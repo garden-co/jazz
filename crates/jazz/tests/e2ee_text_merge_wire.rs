@@ -1449,6 +1449,87 @@ fn a_writer_behind_a_relay_gets_its_mark_with_its_fate() {
     );
 }
 
+/// Alice edits the sealed body and the plain title offline, and comes back
+/// through a relay that lacks the doc: the relay passes the edit on as she
+/// sent it, so the authority marks it over b's and she gets that mark, as
+/// through a relay that holds the doc (jazz#6847).
+#[test]
+fn an_offline_edit_through_a_relay_that_lacks_the_doc_is_marked_all_the_same() {
+    for relay_holds in [true, false] {
+        for offline_relay in [false, true] {
+            let case = format!("relay holds {relay_holds}, offline first {offline_relay}");
+            let mut net = Net::new();
+            let b = net.join(0x52, "red");
+            let all = current_wire_features();
+            let alice = author(0x60);
+            let tab = open(0x61, true);
+            block_on(tab.set_identity_claims(alice, claims("red")));
+            let (_, _, direct) = link_kept(&net.core, &tab, alice, "red", (all, all));
+            let _tab_sub = subscribe_doc(&tab);
+            let pump = |dbs: &[&Db]| {
+                for _ in 0..12 {
+                    for db in dbs.iter().chain(dbs.iter().rev()) {
+                        block_on(db.tick()).unwrap();
+                    }
+                }
+            };
+            pump(&[&tab, &net.core]);
+            assert!(tab.detach_connection(&direct));
+            let cells = BTreeMap::from([
+                ("body".to_owned(), Value::Bytes(seal("from tab"))),
+                ("title".to_owned(), Value::String("new".to_owned())),
+            ]);
+            block_on(tab.update("docs", doc(), cells, UpdateOptions::default())).unwrap();
+            net.write_body(b, "from b");
+            net.sync_only(&[b]);
+            let held = latest_seq(&net.core);
+
+            let relay = open_as(0x63, true, alice);
+            block_on(relay.set_identity_claims(alice, claims("red")));
+            let mut relay_sub = None;
+            if relay_holds {
+                let (_, _, up) = link_kept(&net.core, &relay, alice, "red", (all, all));
+                relay_sub = Some(subscribe_doc(&relay));
+                pump(&[&relay, &net.core]);
+                assert!(relay.detach_connection(&up));
+            }
+            if offline_relay {
+                block_on(relay.set_remote_link_hint(jazz::db::RemoteLinkHint::Failed));
+                link_with(&relay, &tab, alice, "red", (all, all));
+                pump(&[&tab, &relay]);
+                assert_eq!(relay.pending_upload_count(), 1, "{case}");
+                link_with(&net.core, &relay, alice, "red", (all, all));
+                block_on(relay.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+            } else {
+                link_with(&net.core, &relay, alice, "red", (all, all));
+                link_with(&relay, &tab, alice, "red", (all, all));
+            }
+            pump(&[&tab, &relay, &net.core]);
+
+            assert_eq!(relay.pending_upload_count(), 0, "{case}");
+            let marks = net.marks();
+            assert_eq!(marks.len(), 1, "{case}: marked once");
+            assert!(marks[0] > held, "{case}");
+            for db in [&net.core, &tab, &relay] {
+                let query = db.prepare_query(&Query::from("docs")).unwrap();
+                let rows = block_on(db.all(&query, ReadOpts::default())).unwrap();
+                let title = rows[0].cell("title");
+                assert_eq!(title, Some(Value::String("new".to_owned())), "{case}");
+                // Nobody without the keys merges: her value, marked.
+                let body = rows[0].cell("body");
+                assert_eq!(body, Some(Value::Bytes(seal("from tab"))), "{case}");
+            }
+            assert_eq!(
+                tab.received_origin_for_test("docs", doc(), MAIN, "body", marks[0])
+                    .unwrap(),
+                Some(CellOrigin::Pending(MAIN.to_vec(), marks[0])),
+                "{case}"
+            );
+            drop(relay_sub);
+        }
+    }
+}
+
 /// SPEC 8 §8.1.1: a link that did not negotiate the feature carries none of
 /// it: no merge row (not even through the target row's watch), no
 /// `MergeRows`. Its rows ship as plain `Rows`, as on `main`.

@@ -429,3 +429,18 @@ mod transaction_read_prefix;
 
 #[path = "../listed_view_required_relations.rs"]
 mod listed_view_required_relations;
+
+#[path = "../relay_missing_rows.rs"]
+mod relay_missing_rows;
+
+#[path = "../relay_missing_rows_long_values.rs"]
+mod relay_missing_rows_long_values;
+
+#[path = "../relay_missing_rows_settle.rs"]
+mod relay_missing_rows_settle;
+
+#[path = "../relay_missing_rows_branches.rs"]
+mod relay_missing_rows_branches;
+
+#[path = "../relay_missing_rows_identity.rs"]
+mod relay_missing_rows_identity;
