@@ -14,6 +14,8 @@ import tools.jazz.include
 import jazzapp.Tasks
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import tools.jazz.Jazz
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -544,8 +546,8 @@ class StagePlanTest {
     /**
      * A session's link (`linkDeviceAccount`) goes on with a client for the
      * linked login, without reopening the app: the session and its new
-     * client report that login, the new client writes as the same account,
-     * and the device's client is replaced for good.
+     * client report that login, the new client writes as the same account
+     * with that login, and the device's client is replaced for good.
      */
     @Test
     fun a_sessions_link_goes_on_with_a_client_for_the_linked_login(): Unit = runBlocking {
@@ -586,13 +588,24 @@ class StagePlanTest {
             linked.insert(jazzapp.Shows, show("After"), tier = tools.jazz.WriteTier.Global)
 
             // Both writes are the account's, and the server has them.
-            // (Which login each carries, `$createdBy.identity`, needs jazz-ffi to
-            // read row authors: a check to add once it can.)
             assertEquals(
                 listOf("After", "Before"),
                 linked.all(jazzapp.Shows.where(jazzapp.Shows.chiefAccount eq device.account), tools.jazz.ReadTier.Remote)
                     .map { it.name }.sorted(),
             )
+            // Each carries the login that wrote it: the device's before the
+            // link, the linked user's after. (A condition by hand: the
+            // generated columns don't include a row's authors yet.)
+            suspend fun createdBy(login: tools.jazz.JazzUser): List<String> {
+                val identity = buildJsonObject {
+                    put("issuer", login.issuer)
+                    put("subject", login.subject)
+                }
+                val byLogin = tools.jazz.Condition("\$createdBy.identity", "eq", identity)
+                return linked.all(jazzapp.Shows.where(byLogin), tools.jazz.ReadTier.Remote).map { it.name }
+            }
+            assertEquals(listOf("Before"), createdBy(device))
+            assertEquals(listOf("After"), createdBy(user))
 
             // The device's client never recovers.
             repeat(2) {

@@ -62,6 +62,10 @@ In the data grid, a value over 32 KB shows as a summary such as "‹large bytes 
 can't be edited there; the CLI and MCP `get` read it in parts (see
 [Large values](/docs/tooling/cli-and-mcp#large-values)).
 
+Your backend holds no keys to [encrypted columns](/docs/e2ee/getting-started), so the Inspector, the CLI and
+the MCP tools show a table's other columns and `"[encrypted]"` for those, empty or not. You can't filter,
+sort or write by them, and a table that has any can't show its rows' history yet.
+
 Besides the data grid, it has:
 
 - **View as user**: browse the data under one user's permissions. If your permissions read `session.claims`, give that user's claims too ("with claims"): without them you see what a session with no claims would, and the Inspector says so.
@@ -120,6 +124,9 @@ mountInspector(db);
 It docks the Inspector in the page, loaded from `<serverUrl>/inspect/embedded.html`. The page and
 your backend must share an origin; another origin is refused as not supported yet. Importing
 `jazz-tools/inspector` is safe on a server: the overlay loads on first mount.
+
+In an app with [encrypted columns](/docs/e2ee/getting-started), the overlay can't show any rows yet, not
+even those of tables without encrypted columns. The Inspector page can show those tables.
 
 ## Explain
 

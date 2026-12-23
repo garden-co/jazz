@@ -132,6 +132,9 @@ array), and `isNull` (with a boolean); which ones apply depends on the column's 
 JSON: timestamps as ISO strings, 64-bit integers as strings, and bytes as `{ "$bytes": "<base64>" }`.
 Any other key is refused. A token can't filter or sort by a column that is redacted for agents.
 
+A column your app encrypts end to end reads as `"[encrypted]"`, since the backend holds no keys. You can't
+filter, sort or write by it, and its table's `history` isn't supported yet. `schema` marks it `"encrypted": true`.
+
 Add `--as <user>` (your backend's user ID) to `query`, `get`, `insert`, `update`, `delete`,
 `explain` and `link` to run under that user's permissions, seeing and writing what they could.
 Without it, commands use the backend's authority and see every row. If your policies read

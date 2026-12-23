@@ -24,7 +24,7 @@ import { createJazzClient } from "jazz-tools/client";
 const session = await createJazzClient({
   serverUrl: "/jazz",
   initial: "device",
-  // Local data, so a guest keeps working offline once its first visit has reached the backend.
+  // Local data, so a guest can work offline once this client has loaded and taken over.
   client: () => import("jazz-tools/local-first"),
 });
 ```

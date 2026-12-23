@@ -314,3 +314,76 @@ fn a_relays_one_shot_answered_from_its_own_store_is_not_global() {
     assert!(globals.iter().all(|global| !global), "{globals:?}");
     net.tab.abandon_transaction_handle(open).unwrap();
 }
+
+fn bodies_of(read: &LedgerRead) -> Vec<String> {
+    let mut out: Vec<String> = read
+        .rows
+        .iter()
+        .map(|(row, _)| match row.cell("body") {
+            Some(Value::String(body)) => body,
+            other => panic!("body {other:?}"),
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn hold(core: &Db) -> (jazz::db::shard::CommitRef, u64) {
+    let part = jazz::db::shard::CommitRef {
+        node: [9; 16],
+        tx: 1,
+    };
+    match block_on(core.shard().hold(part, &[], b"part")).unwrap() {
+        jazz::db::shard::Held::At(at) => (part, at),
+        other => panic!("not held: {other:?}"),
+    }
+}
+
+/// Contract: while a cross-shard hold stands and the authority has
+/// numbered a write above it, a tab's ledger read through its worker is
+/// answered at the settled cut, below the hold, with only settled rows,
+/// and reports that the authority did not answer it: the worker holds the
+/// version above the hold that the authority sent. The worker's own read
+/// reports `authority`. Once the hold goes, the tab's read reports
+/// `authority` again, with every row.
+///
+/// ```text
+/// core: hold at h, note above h ──► worker
+/// tab ──ledger read──► worker: cut < h, settled rows, not authority
+/// hold released: tab ──ledger read──► every row, authority
+/// ```
+#[test]
+fn a_relayed_ledger_read_under_a_hold_is_not_the_authoritys() {
+    let net = Net::new();
+    note(&net.core, "before");
+    net.pump();
+    let (part, held) = hold(&net.core);
+    note(&net.core, "core above the hold");
+    for _ in 0..3 {
+        net.pump();
+    }
+    assert_eq!(net.core.shard().served_through(), held - 1);
+    net.settled_globals();
+
+    let read = ledger_read(&net.tab, || net.pump());
+    assert!(read.through < held, "cut below the hold: {}", read.through);
+    assert_eq!(bodies_of(&read), ["before"]);
+    assert!(
+        !read.authority,
+        "a relayed read under a hold with a write above it is not the authority's"
+    );
+    assert!(net.settled_globals().iter().all(|global| !global));
+    let read = ledger_read(&net.worker, || net.pump());
+    assert!(read.through < held);
+    assert_eq!(bodies_of(&read), ["before"]);
+    assert!(read.authority);
+
+    block_on(net.core.shard().release(part)).unwrap();
+    for _ in 0..3 {
+        net.pump();
+    }
+    let read = ledger_read(&net.tab, || net.pump());
+    assert!(read.through > held);
+    assert!(read.authority);
+    assert_eq!(bodies_of(&read), ["before", "core above the hold"]);
+}
