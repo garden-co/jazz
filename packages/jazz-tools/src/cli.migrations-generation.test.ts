@@ -567,9 +567,8 @@ export const permissions = definePermissions({
 `,
         );
       const step = async (name: string) => {
-        const created = await createAppMigration({ cwd: root, name });
+        await createAppMigration({ cwd: root, name });
         await generateApp({ cwd: root });
-        return created.file;
       };
       const FIRST = "title: s.string()";
       const SECOND = `${FIRST}, n: s.string().optional()`;
@@ -579,10 +578,23 @@ export const permissions = definePermissions({
       await write(SECOND);
       await step("add-n");
       await write(SECOND, INDEX);
-      const index = await step("index");
+      await step("index");
       await write(`${SECOND}, secret: s.string().optional().encrypted()`, INDEX, true);
       await step("add-secret");
-      if (index) await rm(join(root, "migrations", index.split("/").at(-1)!));
+      // As beta.11 wrote it: no step for the index, and the next one leads on
+      // from the version with it.
+      const dir = join(root, "migrations");
+      const [, index, secret] = (await stubs(root)).filter((file) => /-\w{12}\.ts$/.test(file));
+      const [, before, indexed] = /-(\w{12})-(\w{12})\.ts$/.exec(index!)!;
+      const text = await readFile(join(dir, secret!), "utf8");
+      expect(text).toContain(`fromHash: "${before}"`);
+      await rm(join(dir, index!));
+      await rm(join(dir, secret!));
+      await writeFile(
+        join(dir, secret!.replace(before!, indexed!)),
+        text.replace(before!, indexed!),
+      );
+      await generateApp({ cwd: root });
 
       await write(FIRST);
       const message = await refusal(createAppMigration({ cwd: root, name: "undo" }));
