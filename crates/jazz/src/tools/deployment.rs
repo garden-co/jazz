@@ -55,9 +55,6 @@ pub struct PreparedDeployment {
     schemas: Vec<Schema>,
     migrations: Vec<Lens>,
     active_schema: JazzSchema,
-    /// The migrations the app itself sent, by source and target: `migrations`
-    /// also has those only the store holds. For errors only.
-    sent: Vec<(SchemaHash, SchemaHash)>,
 }
 
 impl PreparedDeployment {
@@ -600,11 +597,6 @@ fn prepare(
             migrations.insert(edge, lens.clone());
         }
     }
-    let sent = request
-        .migrations
-        .iter()
-        .map(|lens| (lens.source_hash, lens.target_hash))
-        .collect();
     let representatives = compatible::connect_compatible_schemas(
         stored,
         &schemas,
@@ -662,7 +654,6 @@ fn prepare(
                 .collect(),
             migrations,
             active_schema,
-            sent,
         },
         warnings,
     ))

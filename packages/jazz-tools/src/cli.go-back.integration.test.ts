@@ -628,4 +628,62 @@ describe("an app that went back", () => {
     await project.goTo(Q);
     expect((await (await project.deploy()).rows()).at(-1)).toEqual({ title: "4", q: 4 });
   }, 60_000);
+
+  it("keeps two stores working whose branches led to the same version", async () => {
+    const N = ", n: s.string().optional()";
+    const Z = todos(", z: s.int().optional()");
+    const NM = todos(`${N}, m: s.string().optional()`);
+    const staging = await Project.create(todos());
+    const first = await staging.commit();
+    await (await staging.deploy()).insert("todos", { title: "1" });
+    await staging.migrate(todos(N));
+    await (await staging.deploy()).insert("todos", { title: "2", n: "kept" });
+
+    const production = await Project.create(todos());
+    await production.checkOut(first);
+    await (await production.deploy()).insert("todos", { title: "1" });
+    await production.migrate(Z);
+    await (await production.deploy()).insert("todos", { title: "2", z: 2 });
+    await production.migrate(todos(N));
+    await (await production.deploy()).insert("todos", { title: "3", n: "kept" });
+
+    // Merged, and on to a version of its own.
+    for (const [file, text] of Object.entries(await production.commit()))
+      if (file.startsWith("migrations/")) await writeFile(join(staging.root, file), text);
+    await staging.generate();
+    const refusal = () =>
+      staging.deploy().then(
+        () => "",
+        (refused: Error) => refused.message,
+      );
+    const error = await refusal();
+    const never = error.indexOf("was never deployed to another store");
+    expect(never).toBeGreaterThan(0);
+    expect(error.indexOf("remove the one")).toBeGreaterThan(never);
+    const [, other] = /remove the one that ends with (\w{12}-\w{12})\./.exec(error)!;
+    const [, own] = /this store has the migration (\w{12}-\w{12}),/.exec(error)!;
+    await staging.migrate(NM);
+    expect(await refusal()).toContain("already published with different predecessors");
+    const merged = await staging.commit();
+
+    // Each from a branch without the other's migration.
+    for (const [project, drop] of [
+      [staging, other],
+      [production, own],
+    ] as const)
+      await project.checkOut(
+        Object.fromEntries(
+          Object.entries(merged).filter(([file]) => !file.endsWith(`-${drop}.ts`)),
+        ),
+      );
+    expect(await (await staging.deploy()).rows()).toEqual([
+      { title: "1", n: null, m: null },
+      { title: "2", n: "kept", m: null },
+    ]);
+    expect(await (await production.deploy()).rows()).toEqual([
+      { title: "1", n: null, m: null },
+      { title: "2", n: null, m: null },
+      { title: "3", n: "kept", m: null },
+    ]);
+  }, 60_000);
 });

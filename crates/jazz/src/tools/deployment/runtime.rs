@@ -168,11 +168,6 @@ pub fn prepare_catalogue_change(
         lenses.dedup();
         lenses
     };
-    let sent = prepared
-        .sent
-        .iter()
-        .map(|(from, to)| (hashes[from].version_id(), hashes[to].version_id()))
-        .collect::<BTreeSet<_>>();
     let mut admit = Vec::new();
     for schema in versions
         .iter()
@@ -183,42 +178,27 @@ pub fn prepare_catalogue_change(
             for (source, lens) in &incoming[&id] {
                 let Some(stored) = known.get(&(*source, id)) else {
                     let target = stored_hash(&id);
-                    let names = |sources: &[SchemaVersionId]| {
-                        let mut names = sources
-                            .iter()
-                            .map(|from| format!("{}-{target}", stored_hash(from)))
-                            .collect::<Vec<_>>();
-                        names.sort();
-                        names.join(", ")
-                    };
-                    let (shipped, missing): (Vec<_>, Vec<_>) = known
+                    let migrations = known
                         .keys()
                         .filter(|(_, to)| *to == id)
-                        .map(|(from, _)| *from)
-                        .partition(|from| sent.contains(&(*from, id)));
-                    let migrations = names(&[shipped, missing.clone()].concat());
+                        .map(|(from, _)| format!("{}-{target}", stored_hash(from)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
                     let other = versions
                         .iter()
                         .find(|schema| schema.version_id() == *source)
                         .map(|schema| SchemaHash::compute(schema.public_schema()).to_string())
                         .map_or_else(|| stored_hash(source), |hash| hash[..12].to_owned());
-                    // With the store's migrations in the app, no file is missing: two
-                    // branches led to the same version.
-                    let advice = if missing.is_empty() {
-                        "Publish a new convergent target".to_owned()
-                    } else {
-                        format!(
-                            "If the file in migrations/ whose name ends with {} was deleted, \
-                             restore it and every other file deleted from migrations/ and its \
-                             snapshots from version control, and remove the one that ends with \
-                             {other}-{target}. Otherwise publish a new convergent target",
-                            names(&missing)
-                        )
-                    };
                     return Err(format!(
                         "schema {target} is already published with different predecessors: this \
                          store has the migration {migrations}, and the app has {other}-{target}. \
-                         {advice}"
+                         A store takes no second migration into a version it has, and a newer \
+                         version doesn't change that. If the file in migrations/ whose name ends \
+                         with {migrations} was deleted, restore it and every other file deleted from \
+                         migrations/ and its snapshots from version control. Only if \
+                         {other}-{target} was never deployed to another store, remove the one that \
+                         ends with {other}-{target}. If it was, keep it for that store, and deploy \
+                         to this one from a branch without it"
                     ));
                 };
                 if !stored.contains(lens) {
@@ -328,7 +308,6 @@ mod tests {
                 Lens::new(hash(&indexed), hash(&b), adds_a(default)),
             ],
             active_schema: JazzSchema::new(&b).unwrap(),
-            sent: Vec::new(),
         };
         prepare_catalogue_change(&prepared, &stored, CataloguePut::default())
     }
@@ -366,7 +345,6 @@ mod tests {
                 LensTransform::with_ops(Vec::new()),
             )],
             active_schema: JazzSchema::new(&indexed).unwrap(),
-            sent: Vec::new(),
         };
         prepare_catalogue_change(&prepared, &stored, CataloguePut::default()).unwrap()
     }
@@ -431,7 +409,6 @@ mod tests {
             schemas: deployed.iter().map(|schema| (*schema).clone()).collect(),
             migrations,
             active_schema: JazzSchema::new(deployed.last().unwrap()).unwrap(),
-            sent: Vec::new(),
         };
         prepare_catalogue_change(&prepared, &rows, CataloguePut::default())
     }

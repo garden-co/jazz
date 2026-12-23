@@ -396,32 +396,6 @@ async fn deploy_runtime_predecessor_validation_precedes_storage_writes() {
             "{error}"
         );
     }
-    assert!(
-        error["error"].as_str().unwrap().contains("was deleted"),
-        "{error}"
-    );
-    // Two branches that led to the same version, merged: no file is missing.
-    let (status, error) = http(
-        &router,
-        "POST",
-        "/bundles",
-        request(
-            &d,
-            &[&a, &b, &c, &d],
-            vec![
-                migration(&a, &b, &["a"]),
-                migration(&b, &d, &["b"]),
-                migration(&a, &c, &["b"]),
-                migration(&c, &d, &["a"]),
-            ],
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
-    let message = error["error"].as_str().unwrap();
-    assert!(message.contains("different predecessors"), "{error}");
-    assert!(!message.contains("deleted"), "{error}");
-    assert!(!message.contains("remove"), "{error}");
     assert_eq!(graph(&router).await, before);
     server.shutdown().await;
 }
