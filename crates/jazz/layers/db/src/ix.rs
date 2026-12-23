@@ -309,6 +309,13 @@ pub(crate) fn unsupported_upstream(table: &str, index: &str) -> Error {
     )
 }
 
+/// A search of rows other than the current ones.
+pub(crate) fn unsupported_cut() -> Error {
+    crate::values::unsupported(
+        "index search at Remote tier or as of a cut (searches read the current rows)",
+    )
+}
+
 pub(crate) fn building(table: &str, index: &str) -> Error {
     typed(
         ErrorCode::Backpressure,

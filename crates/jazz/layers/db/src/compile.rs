@@ -1418,9 +1418,7 @@ impl<'a> Ctx<'a> {
                 self.cut = None;
                 Ok(())
             }
-            Some(_) => Err(unsupported(
-                "index search at Remote tier or as of a cut (searches read the current rows)",
-            )),
+            Some(_) => Err(crate::ix::unsupported_cut()),
             None => Ok(()),
         }
     }

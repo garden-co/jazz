@@ -24188,6 +24188,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok((result(rows), Vec::new(), None));
         }
         crate::db::check_as_of_query(&prepared.query, &opts)?;
+        // Refused before the server is asked: its answer could be a cap's
+        // refusal, whose advice would not help.
+        if self.is_client()
+            && (opts.tier == ReadTier::Remote || opts.as_of.is_some())
+            && crate::ix::search_of(&prepared.query).is_some()
+        {
+            return Err(crate::ix::unsupported_cut());
+        }
         // A branch view's head is current over a frozen base too: only a
         // snapshot read is wholly this store's.
         let frozen = matches!(opts.read_view.source, ReadViewSourceSpec::Snapshot { .. });
