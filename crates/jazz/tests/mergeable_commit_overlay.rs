@@ -21,7 +21,7 @@ use jazz::db::{
     UpdateOptions, WriteIdentity, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::Query;
+use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{
@@ -1174,6 +1174,96 @@ fn a_dropped_first_commit_leaves_the_commit_position_to_the_next() {
             let (triggers, scans) = position_kept(dir.path(), db, kept);
             assert!(triggers > 0, "{kept:?}, replays: {replays}");
             assert_eq!(scans, 0, "{kept:?}, replays: {replays}");
+        }
+    }
+}
+
+/// The times a kept commit gives its rows are when its transaction's first
+/// write was staged; a commit that applies its writes again gives them its
+/// own. On a core that is `$createdAt` and `$acceptedAt`, on a replica
+/// `$createdAt` until the core accepts the commit and stamps both.
+///
+/// ```text
+/// clock    +1 s     +5 s        +9 s
+///          stage ── commit ──── sync
+/// core     both ──────────────────────────►
+/// replica  $createdAt ───────── both ─────►
+/// ```
+#[test]
+fn a_kept_commit_takes_its_times_from_its_first_staged_write() {
+    let (staged, committed, synced) = (START_MS + 1_000, START_MS + 5_000, START_MS + 9_000);
+    let time = |db: &Db, query: Query, column: &str| {
+        let prepared = db.prepare_query(&query.select([column])).unwrap();
+        let rows = block_on(db.all(&prepared, ReadOpts::default())).unwrap();
+        match rows[0].cell(column) {
+            Some(Value::U64(at)) => at,
+            Some(Value::Nullable(Some(at))) => match *at {
+                Value::U64(at) => at,
+                other => panic!("{column}: {other:?}"),
+            },
+            other => panic!("{column}: {other:?}"),
+        }
+    };
+    let created_at = |db: &Db| time(db, Query::from("boards"), "$createdAt");
+    let accepted_at = |db: &Db, row: RowUuid| {
+        let versions = Query::from("history.boards").filter(eq(col("id"), lit(uuid(row))));
+        // Milliseconds in its high bits, as a transaction's id holds them.
+        time(db, versions, "$acceptedAt") >> 18
+    };
+    for replays in [false, true] {
+        for kept in KEPT {
+            let dir = tempfile::tempdir().unwrap();
+            let (core, clock) = clocked_authority();
+            let replica = {
+                let read = clock.clone();
+                let config = DbConfig::new(schema(), identity(0x0a, alice()));
+                let config = config.with_clock(move || read.get());
+                block_on(Db::open_at(
+                    config,
+                    &dir.path().join("replica.sqlite"),
+                    FileOptions::default(),
+                ))
+                .unwrap()
+            };
+            block_on(replica.become_replica());
+            let db = match kept {
+                Kept::Core => &core,
+                Kept::Replica => &replica,
+            };
+            let set_clock = |ms: u64| {
+                clock.set(ms);
+                core.set_clock_for_test(Some(ms as i64));
+                replica.set_clock_for_test(Some(ms as i64));
+            };
+            set_clock(staged);
+            let open = begin(db);
+            let board = stage_board(db, open, "open");
+            set_clock(committed);
+            if replays {
+                states(db);
+            }
+            block_on(db.commit_mergeable_handle(open)).unwrap();
+            let written = if replays { committed } else { staged };
+            let case = format!("{kept:?}, replays: {replays}");
+            assert_eq!(created_at(db), written, "{case}");
+
+            set_clock(synced);
+            let (up, down) = common::duplex_transport::duplex();
+            let _upstream = block_on(replica.connect_upstream(up));
+            core.accept_subscriber(down, alice()).unwrap();
+            for _ in 0..50 {
+                block_on(replica.tick()).unwrap();
+                block_on(core.tick()).unwrap();
+            }
+            let accepted = match kept {
+                Kept::Core => written,
+                Kept::Replica => synced,
+            };
+            assert_eq!(accepted_at(&core, board), accepted, "{case}");
+            assert_eq!(created_at(&core), accepted, "{case}");
+            if kept == Kept::Replica {
+                assert_eq!(created_at(&replica), accepted, "{case}, settled");
+            }
         }
     }
 }

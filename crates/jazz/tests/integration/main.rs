@@ -193,6 +193,8 @@ mod many_own_writes;
 mod maybe_conflicting;
 #[path = "../merge_after_reopen.rs"]
 mod merge_after_reopen;
+#[path = "../mergeable_commit_comparison.rs"]
+mod mergeable_commit_comparison;
 #[path = "../mergeable_commit_overlay.rs"]
 mod mergeable_commit_overlay;
 #[path = "../mirrored_lens_defaults.rs"]
