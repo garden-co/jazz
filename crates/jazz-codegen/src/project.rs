@@ -396,6 +396,7 @@ pub fn migrations_create(
         ));
     }
     outcome.notes.extend(created.note.clone());
+    outcome.warnings.extend(created.warnings);
     if created.todos.is_empty() {
         let generated = generate(dir, langs, false)?;
         outcome.notes.extend(generated.notes);

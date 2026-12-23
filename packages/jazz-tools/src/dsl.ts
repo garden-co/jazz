@@ -15,7 +15,9 @@ import type {
   JsonValue,
   AddOp,
   DropOp,
+  MakeOptionalOp,
   RenameOp,
+  RequireOp,
   ScalarSqlType,
   TSTypeFromSqlType,
   TSInitFromSqlType,
@@ -941,4 +943,51 @@ export const migrationOperations = {
     _type: "rename",
     oldName,
   }),
+  /**
+   * Make an optional column required. Stored rows stay as they are: from
+   * this version on, a null of the column reads as `default`. With `from`,
+   * the column is renamed too.
+   */
+  require: <
+    const TDefault extends NullDefaultValue,
+    const TOldName extends string | undefined = undefined,
+  >(options: {
+    default: TDefault;
+    from?: TOldName;
+  }): RequireOp<TDefault, TOldName> => ({
+    _type: "require",
+    default: options.default,
+    from: options.from as TOldName,
+  }),
+  /**
+   * Make a required column optional. Clients on the older schema, which
+   * require it, read a null of the column as `backwardsDefault`. With
+   * `from`, the column is renamed too.
+   *
+   * Once deployed, clients built with a Jazz version from before this
+   * operation can't sync until they update, and the server's store can't be
+   * opened by such a version again.
+   */
+  optional: <
+    const TBackwardsDefault extends NullDefaultValue,
+    const TOldName extends string | undefined = undefined,
+  >(options: {
+    backwardsDefault: TBackwardsDefault;
+    from?: TOldName;
+  }): MakeOptionalOp<TBackwardsDefault, TOldName> => ({
+    _type: "makeOptional",
+    backwardsDefault: options.backwardsDefault,
+    from: options.from as TOldName,
+  }),
 };
+
+/** What a null can read as: any value of a column but null itself. */
+type NullDefaultValue =
+  | string
+  | number
+  | boolean
+  | bigint
+  | unknown[]
+  | Date
+  | Uint8Array
+  | { [key: string]: unknown };

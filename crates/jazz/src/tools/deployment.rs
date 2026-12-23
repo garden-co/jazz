@@ -251,7 +251,9 @@ fn check_system_table_lenses(
             | LensOp::RemoveTable { table, .. }
             | LensOp::AddColumn { table, .. }
             | LensOp::RemoveColumn { table, .. }
-            | LensOp::RenameColumn { table, .. } => table,
+            | LensOp::RenameColumn { table, .. }
+            | LensOp::RequireColumn { table, .. }
+            | LensOp::RelaxColumn { table, .. } => table,
         };
         is_system_table(table).then_some(table)
     }
@@ -1037,6 +1039,80 @@ fn validate_public_operations(lens: &Lens, source: &Schema, target: &Schema) -> 
                     return Err(format!("table declaration does not match {table}"));
                 }
             }
+            LensOp::RequireColumn {
+                table,
+                column,
+                column_type,
+                default,
+            }
+            | LensOp::RelaxColumn {
+                table,
+                column,
+                column_type,
+                default,
+            } => {
+                let mut with_default = target.clone();
+                let descriptor = with_default
+                    .get_mut(&TableName::from(table.as_str()))
+                    .and_then(|table| {
+                        table
+                            .columns
+                            .columns
+                            .iter_mut()
+                            .find(|candidate| candidate.name.as_str() == column)
+                    })
+                    .ok_or_else(|| format!("unknown column {table}.{column}"))?;
+                if &descriptor.column_type != column_type {
+                    return Err(format!("column type does not match {table}.{column}"));
+                }
+                if *default == Value::Null {
+                    return Err(format!(
+                        "{table}.{column}: the default a null reads as must not itself be null"
+                    ));
+                }
+                descriptor.default = Some(default.clone());
+                JazzSchema::new(&with_default).map_err(|error| error.to_string())?;
+                if matches!(op, LensOp::RelaxColumn { .. }) {
+                    // The source is what reads it: an enum may have gained
+                    // the variant only now.
+                    let old = |now: &str, renames: &dyn Fn(&LensOp) -> Option<String>| {
+                        lens.forward
+                            .ops
+                            .iter()
+                            .find_map(renames)
+                            .unwrap_or_else(|| now.to_owned())
+                    };
+                    let source_table = old(table, &|op| match op {
+                        LensOp::RenameTable { old_name, new_name } if new_name == table => {
+                            Some(old_name.clone())
+                        }
+                        _ => None,
+                    });
+                    let source_column = old(column, &|op| match op {
+                        LensOp::RenameColumn {
+                            table: renamed,
+                            old_name,
+                            new_name,
+                        } if renamed == table && new_name == column => Some(old_name.clone()),
+                        _ => None,
+                    });
+                    let mut with_default = source.clone();
+                    let descriptor = with_default
+                        .get_mut(&TableName::from(source_table.as_str()))
+                        .and_then(|table| {
+                            table
+                                .columns
+                                .columns
+                                .iter_mut()
+                                .find(|candidate| candidate.name.as_str() == source_column)
+                        })
+                        .ok_or_else(|| format!("unknown column {source_table}.{source_column}"))?;
+                    descriptor.default = Some(default.clone());
+                    JazzSchema::new(&with_default).map_err(|error| {
+                        format!("the older schema reads the backwardsDefault: {error}")
+                    })?;
+                }
+            }
             LensOp::RenameTable { .. } | LensOp::RenameColumn { .. } => {}
         }
     }
@@ -1157,6 +1233,15 @@ fn project(mut state: Projection, lens: &Lens) -> Result<Projection, String> {
                     .remove(old_name)
                     .ok_or_else(|| format!("unknown column {table}.{old_name}"))?;
                 columns.insert(new_name.clone(), origin);
+            }
+            LensOp::RequireColumn { table, column, .. }
+            | LensOp::RelaxColumn { table, column, .. } => {
+                if !state
+                    .get(table)
+                    .is_some_and(|table| table.columns.contains_key(column))
+                {
+                    return Err(format!("unknown column {table}.{column}"));
+                }
             }
         }
     }

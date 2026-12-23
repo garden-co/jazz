@@ -1308,14 +1308,63 @@ fn read_migration(
                     let _ = schema;
                     Ok(ty)
                 };
-                l.operations.push(if op.get("add").is_some() {
+                // Its value is the default a null reads as, so it can't be null.
+                let null_default = |key: &str, ty: &ColumnType| -> Result<Value, Refusal> {
+                    match op.get(key) {
+                        Some(Json::Null) | None => Err(refuse(
+                            &op_path,
+                            format!(
+                                "needs `{key}`: the value a null of this column reads as where the column is required"
+                            ),
+                        )),
+                        Some(v) => read_value(v, ty, &format!("{op_path}.{key}")),
+                    }
+                };
+                let renamed = |operations: &mut Vec<PublishLensOp>| -> Result<(), Refusal> {
+                    if let Some(old) = op.get("renameFrom") {
+                        operations.push(PublishLensOp::Rename {
+                            column: string(old, &format!("{op_path}.renameFrom"))?.to_string(),
+                            value: column.clone(),
+                        });
+                    }
+                    Ok(())
+                };
+                let step = if op.get("require").is_some() {
+                    only_keys(fields, &["require", "renameFrom", "default"], &op_path)?;
+                    let column_type = ty_in(target, "require")?;
+                    let value = null_default("default", &column_type)?;
+                    renamed(&mut l.operations)?;
+                    PublishLensOp::Require {
+                        column: column.clone(),
+                        column_type,
+                        value,
+                    }
+                } else if op.get("optional").is_some() {
+                    only_keys(
+                        fields,
+                        &["optional", "renameFrom", "backwardsDefault"],
+                        &op_path,
+                    )?;
+                    let column_type = ty_in(target, "optional")?;
+                    let value = null_default("backwardsDefault", &column_type)?;
+                    renamed(&mut l.operations)?;
+                    PublishLensOp::Relax {
+                        column: column.clone(),
+                        column_type,
+                        value,
+                    }
+                } else if op.get("add").is_some() {
                     only_keys(fields, &["add", "default"], &op_path)?;
                     let ty = ty_in(target, "add")?;
                     let value = match op.get("default") {
                         Some(v) => read_value(v, &ty, &format!("{op_path}.default"))?,
                         None => Value::Null,
                     };
-                    PublishLensOp::Introduce { column: column.clone(), column_type: ty, value }
+                    PublishLensOp::Introduce {
+                        column: column.clone(),
+                        column_type: ty,
+                        value,
+                    }
                 } else if op.get("drop").is_some() {
                     only_keys(fields, &["drop", "backwardsDefault"], &op_path)?;
                     let ty = ty_in(source, "drop")?;
@@ -1323,7 +1372,11 @@ fn read_migration(
                         Some(v) => read_value(v, &ty, &format!("{op_path}.backwardsDefault"))?,
                         None => Value::Null,
                     };
-                    PublishLensOp::Drop { column: column.clone(), column_type: ty, value }
+                    PublishLensOp::Drop {
+                        column: column.clone(),
+                        column_type: ty,
+                        value,
+                    }
                 } else if let Some(old) = op.get("renameFrom") {
                     only_keys(fields, &["renameFrom"], &op_path)?;
                     PublishLensOp::Rename {
@@ -1333,9 +1386,10 @@ fn read_migration(
                 } else {
                     return Err(refuse(
                         op_path,
-                        "a column change is { \"add\": <type>, \"default\": <value> }, { \"drop\": <type>, \"backwardsDefault\": <value> } or { \"renameFrom\": <old name> }",
+                        "a column change is { \"add\": <type>, \"default\": <value> }, { \"drop\": <type>, \"backwardsDefault\": <value> }, { \"renameFrom\": <old name> }, { \"require\": <type>, \"default\": <value> } or { \"optional\": <type>, \"backwardsDefault\": <value> }",
                     ));
-                });
+                };
+                l.operations.push(step);
             }
             lenses.insert(table.clone(), l);
         }
@@ -1940,11 +1994,51 @@ fn write_migration(
             }
             continue;
         }
+        // A column renamed as its optionality changes is one entry.
+        let renamed_from = |column: &str| {
+            lens.operations.iter().find_map(|op| match op {
+                PublishLensOp::Rename { column: old, value } if value == column => Some(old),
+                _ => None,
+            })
+        };
+        let changes_optionality = |op: &PublishLensOp| match op {
+            PublishLensOp::Rename { value, .. } => lens.operations.iter().any(|op| {
+                matches!(
+                    op,
+                    PublishLensOp::Require { column, .. } | PublishLensOp::Relax { column, .. }
+                        if column == value
+                )
+            }),
+            _ => false,
+        };
+        let optionality = |column: &str,
+                           column_type: &ColumnType,
+                           value: &Value,
+                           [kind, default]: [&str; 2]|
+         -> Result<(String, Json), String> {
+            let mut fields = vec![(kind.to_string(), write_type(column_type)?)];
+            if let Some(old) = renamed_from(column) {
+                fields.push(("renameFrom".into(), Json::string(old)));
+            }
+            fields.push((default.to_string(), write_value(value, column_type)?));
+            Ok((column.to_string(), Json::Object(fields)))
+        };
         let ops = lens
             .operations
             .iter()
+            .filter(|op| !changes_optionality(op))
             .map(|op| {
                 Ok(match op {
+                    PublishLensOp::Require {
+                        column,
+                        column_type,
+                        value,
+                    } => optionality(column, column_type, value, ["require", "default"])?,
+                    PublishLensOp::Relax {
+                        column,
+                        column_type,
+                        value,
+                    } => optionality(column, column_type, value, ["optional", "backwardsDefault"])?,
                     PublishLensOp::Introduce {
                         column,
                         column_type,

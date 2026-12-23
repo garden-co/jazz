@@ -90,6 +90,53 @@ describe("migration lenses from jazz.app.json", () => {
     ]);
   });
 
+  it("compiles optionality changes, with a rename in the same step", () => {
+    const forward = forwardLens(
+      { todos: { columns: { rank: "int?", note: "string" } } },
+      { todos: { columns: { place: "int", note: "string?" } } },
+      {
+        migrate: {
+          todos: {
+            place: { require: "int", renameFrom: "rank", default: 3 },
+            note: { optional: "string", backwardsDefault: "" },
+          },
+        },
+      },
+    );
+
+    expect(forward).toMatchObject([
+      {
+        operations: [
+          { type: "rename", column: "rank", value: "place" },
+          {
+            type: "require",
+            column: "place",
+            column_type: { type: "Integer" },
+            value: { type: "Integer", value: 3 },
+          },
+          {
+            type: "relax",
+            column: "note",
+            column_type: { type: "Text" },
+            value: { type: "Text", value: "" },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("refuses an optionality change without a default, or that isn't one", () => {
+    const change = (step: unknown) => () =>
+      forwardLens(
+        { todos: { columns: { rank: "int?" } } },
+        { todos: { columns: { rank: "int" } } },
+        { migrate: { todos: { rank: step } } },
+      );
+    expect(change({ require: "int" })).toThrow(/needs `default`/);
+    expect(change({ require: "int", default: null })).toThrow(/needs `default`/);
+    expect(change({ optional: "int", backwardsDefault: 3 })).toThrow(/the wrong way/);
+  });
+
   it("compiles table renames", () => {
     const forward = forwardLens(
       { users: { columns: { email: "string" } } },

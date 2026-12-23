@@ -10785,4 +10785,109 @@ mod tests {
         .expect("the update refusal");
         assert_update_required(&error);
     }
+
+    /// Once a deploy makes a required column optional, a client on a Jazz
+    /// that would read a null in it is refused and told to update. A current client is
+    /// served. A deploy that makes an optional column required refuses no one.
+    ///
+    /// ```text
+    /// older ──Hello──► core ──Hello──► older
+    /// backend ──deploy: todos.done optional──► core
+    /// older ──Hello──► core ──Error(update)──► older
+    /// ```
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_a_client_that_would_misread_a_column_made_optional_is_refused() {
+        use crate::server::deployment::{DeployRequest, DeploySchema, deploy_body};
+        use jazz::tools::deployment::published::PublishMigrationRequest;
+        use jazz::tools::public_schema::SchemaHash;
+        use jazz::wire::{FEATURE_NULL_DEFAULTS, FEATURE_TYPED_ERROR_REASON};
+
+        let schema = |done_optional: bool, note_optional: bool| {
+            let mut table = PublicTableSchema::builder("todos").column("title", ColumnType::Text);
+            for (name, optional) in [("done", done_optional), ("note", note_optional)] {
+                table = if optional {
+                    table.nullable_column(name, ColumnType::Boolean)
+                } else {
+                    table.column(name, ColumnType::Boolean)
+                };
+            }
+            SchemaBuilder::new().table(table).build()
+        };
+        let versions = [
+            schema(false, true),
+            schema(false, false),
+            schema(true, false),
+        ];
+        let hash = |schema: &Schema| SchemaHash::compute(schema).to_string();
+        let step = |from: usize, column: &str, kind: &str| -> PublishMigrationRequest {
+            serde_json::from_value(serde_json::json!({
+                "fromHash": hash(&versions[from]),
+                "toHash": hash(&versions[from + 1]),
+                "forward": [{ "table": "todos", "operations": [{
+                    "type": kind, "column": column,
+                    "column_type": { "type": "Boolean" },
+                    "value": { "type": "Boolean", "value": false },
+                }] }],
+            }))
+            .expect("a migration")
+        };
+        let migrations = [step(0, "note", "require"), step(1, "done", "relax")];
+        let deploy = async |state: &Arc<ServerState>, last: usize| {
+            let request = DeployRequest {
+                target_schema_hash: hash(&versions[last]),
+                schemas: versions[..=last]
+                    .iter()
+                    .map(|schema| DeploySchema {
+                        hash: hash(schema),
+                        schema: schema.clone(),
+                    })
+                    .collect(),
+                migrations: migrations[..last].to_vec(),
+                permissions: [("todos".into(), public_table_policies())].into(),
+                allow_dropping_history: false,
+            };
+            deploy_body(state.clone(), request.into())
+                .await
+                .unwrap_or_else(|error| panic!("deploy: {}", error.body));
+        };
+        let refusal = |frame: &WireFrame| {
+            let WireFrame::Error(error) = frame else {
+                panic!("expected the update refusal, got {frame:?}")
+            };
+            assert_eq!(error.code, WireErrorCode::UnsupportedFeature, "{error:?}");
+            assert_eq!(error.retry, WireRetry::Never);
+            assert!(
+                error.message.starts_with("jazz_update_required"),
+                "{error:?}"
+            );
+        };
+
+        let state = ServerBuilder::new(AppId::random())
+            .with_auth_config(AuthConfig {
+                admin_secret: Some("admin-secret".to_owned()),
+                backend_secret: Some("backend-secret".to_owned()),
+                ..Default::default()
+            })
+            .with_storage(StorageBackend::InMemory)
+            .build()
+            .await
+            .expect("build the core")
+            .state;
+        let addr = start_ws_test_server(state.clone()).await;
+        let identity = AuthorSubject::for_test_bytes([0xc5; 16]);
+        let current = current_wire_features() | FEATURE_TYPED_ERROR_REASON;
+        let older = current & !FEATURE_NULL_DEFAULTS;
+        for last in [0, 1] {
+            deploy(&state, last).await;
+            for features in [older, current] {
+                let frame = ws_first_frame(addr, &state, identity, features).await;
+                assert!(matches!(frame, WireFrame::Hello(_)), "{last}: {frame:?}");
+            }
+        }
+
+        deploy(&state, 2).await;
+        refusal(&ws_first_frame(addr, &state, identity, older).await);
+        let frame = ws_first_frame(addr, &state, identity, current).await;
+        assert!(matches!(frame, WireFrame::Hello(_)), "{frame:?}");
+    }
 }

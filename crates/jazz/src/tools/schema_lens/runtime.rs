@@ -80,6 +80,30 @@ pub fn compile_lens(
                     backwards_default: public_value_to_core(default.clone())?,
                 },
             ),
+            LensOp::RequireColumn {
+                table,
+                column,
+                default,
+                ..
+            } => (
+                table.as_str(),
+                CoreLensOp::RequireColumn {
+                    column: column.clone(),
+                    default: public_value_to_core(default.clone())?,
+                },
+            ),
+            LensOp::RelaxColumn {
+                table,
+                column,
+                default,
+                ..
+            } => (
+                table.as_str(),
+                CoreLensOp::RelaxColumn {
+                    column: column.clone(),
+                    backwards_default: public_value_to_core(default.clone())?,
+                },
+            ),
             LensOp::RenameColumn {
                 table,
                 old_name,

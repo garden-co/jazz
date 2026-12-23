@@ -293,6 +293,8 @@ export interface CreateMigrationResult {
   snapshot?: string;
   /** What the stub leaves to resolve. */
   todos: string[];
+  /** What deploying the migration costs, for the author to weigh first. */
+  warnings: string[];
   /** That the app moved to newer system tables or system policies. */
   note?: string;
 }
@@ -326,6 +328,7 @@ export async function createAppMigration(
     ...(result.file ? { file: join(migrationsDir, result.file) } : {}),
     ...(result.snapshot ? { snapshot: join(migrationsDir, result.snapshot) } : {}),
     todos: result.todos ?? [],
+    warnings: result.warnings ?? [],
     ...(result.note ? { note: result.note } : {}),
   };
 }

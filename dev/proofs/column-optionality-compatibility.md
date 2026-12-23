@@ -4,12 +4,12 @@ Two lens operations, `RequireColumn` and `RelaxColumn` (SPEC 10.11). They add
 bytes in four places. An app that uses neither writes the bytes it wrote
 before, on disk and on the wire, except the feature bit in its `Hello`.
 
-| What | Name | Who sees it | Pinned by |
-| --- | --- | --- | --- |
-| Lens operations, tags 7 and 8 of `jazz-migration-lens-v1` | the lens codec | whoever is given the lens | `optionality_lens_ops_are_pinned` |
+| What                                                                   | Name                        | Who sees it                        | Pinned by                                 |
+| ---------------------------------------------------------------------- | --------------------------- | ---------------------------------- | ----------------------------------------- |
+| Lens operations, tags 7 and 8 of `jazz-migration-lens-v1`              | the lens codec              | whoever is given the lens          | `optionality_lens_ops_are_pinned`         |
 | Catalogue cells with `source` `$null-default` or `$null-default-older` | `catalogue-null-default-v1` | links with `FEATURE_NULL_DEFAULTS` | `null_default_catalogue_cells_are_pinned` |
-| `_jazz_null_defaults`, created with the first default | part of the store | the store | the format-2 corpus |
-| `_jazz_format` = 2, set by the first `RelaxColumn` | storage format 2 | whoever opens the store | the format-2 corpus |
+| `_jazz_null_defaults`, created with the first default                  | part of the store           | the store                          | the format-2 corpus                       |
+| `_jazz_format` = 2, set by the first `RelaxColumn`                     | storage format 2            | whoever opens the store            | the format-2 corpus                       |
 
 `FEATURE_NULL_DEFAULTS` is bit 24 of the negotiated features. No earlier build
 set it.

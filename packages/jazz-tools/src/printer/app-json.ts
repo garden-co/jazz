@@ -52,7 +52,9 @@ export interface MigrationJson {
 export type MigrateOpJson =
   | { add: ColumnJson; default?: unknown }
   | { drop: ColumnJson; backwardsDefault?: unknown }
-  | { renameFrom: string };
+  | { renameFrom: string }
+  | { require: ColumnJson; default: unknown; renameFrom?: string; $comment?: string }
+  | { optional: ColumnJson; backwardsDefault: unknown; renameFrom?: string; $comment?: string };
 
 export interface AppJson {
   format: 1;

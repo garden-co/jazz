@@ -343,6 +343,76 @@ fn the_writer_reproduces_each_fixture_byte_for_byte() {
     }
 }
 
+/// A migration that makes a renamed column required and another one optional
+/// is written into the app file as the DSL says it, and reads back to the same
+/// steps.
+#[test]
+fn a_change_of_optionality_round_trips_through_the_app_file() {
+    let v1 = schema(vec![(
+        "tasks",
+        table(vec![
+            nullable("assignee", ColumnType::Text),
+            ColumnDescriptor::new("points", ColumnType::Integer),
+        ]),
+    )]);
+    let v2 = schema(vec![(
+        "tasks",
+        table(vec![
+            ColumnDescriptor::new("owner", ColumnType::Text),
+            nullable("points", ColumnType::Integer),
+        ]),
+    )]);
+    let (h1, h2) = (SchemaHash::compute(&v1), SchemaHash::compute(&v2));
+    let migration: PublishMigrationRequest = serde_json::from_value(serde_json::json!({
+        "fromHash": h1.to_string(),
+        "toHash": h2.to_string(),
+        "forward": [{
+            "table": "tasks",
+            "operations": [
+                {"type": "rename", "column": "assignee", "value": "owner"},
+                {"type": "require", "column": "owner",
+                 "column_type": {"type": "Text"},
+                 "value": {"type": "Text", "value": "nobody"}},
+                {"type": "relax", "column": "points",
+                 "column_type": {"type": "Integer"},
+                 "value": {"type": "Integer", "value": 0}}
+            ]
+        }]
+    }))
+    .unwrap();
+    let input = ArtifactInput {
+        current: h2.to_string(),
+        schemas: vec![v1, v2],
+        migrations: vec![migration],
+        permissions: Permissions::from([(TableName::from("tasks"), always())]),
+        codegen: Codegen::default(),
+    };
+    let written = write(input).unwrap();
+    let app: serde_json::Value = serde_json::from_str(&written.app).unwrap();
+    assert_eq!(
+        app["migrations"][0]["migrate"]["tasks"],
+        serde_json::json!({
+            "owner": { "require": "string", "renameFrom": "assignee", "default": "nobody" },
+            "points": { "optional": "int", "backwardsDefault": 0 }
+        })
+    );
+    let loaded = load(written.app.as_bytes(), written.permissions.as_bytes()).unwrap();
+    assert_eq!(loaded.current_hash(), h2);
+
+    // A default a null could be itself, or none at all, is refused.
+    for (with, why) in [
+        ("\"default\": null", "null default"),
+        ("\"$comment\": \"\"", "missing default"),
+    ] {
+        let broken = written.app.replace("\"default\": \"nobody\"", with);
+        assert_ne!(broken, written.app);
+        assert!(
+            load(broken.as_bytes(), written.permissions.as_bytes()).is_err(),
+            "{why} accepted"
+        );
+    }
+}
+
 #[test]
 fn written_files_read_back_to_the_engine_input() {
     for input in [todo_server(), shared_todos()] {

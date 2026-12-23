@@ -142,6 +142,23 @@ export interface DropOp<TSqlType extends SqlType = SqlType, TBackwardsDefault = 
   backwardsDefault: TBackwardsDefault;
 }
 
+/** An optional column becomes required; its nulls read as `default`. */
+export interface RequireOp<TDefault = unknown, TOldName extends string | undefined = undefined> {
+  _type: "require";
+  default: TDefault;
+  from: TOldName;
+}
+
+/** A required column becomes optional; the older schema reads its nulls as `backwardsDefault`. */
+export interface MakeOptionalOp<
+  TBackwardsDefault = unknown,
+  TOldName extends string | undefined = undefined,
+> {
+  _type: "makeOptional";
+  backwardsDefault: TBackwardsDefault;
+  from: TOldName;
+}
+
 export interface RenameOp<TOldName extends string = string> {
   _type: "rename";
   oldName: TOldName;

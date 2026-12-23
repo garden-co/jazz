@@ -308,17 +308,78 @@ fn an_enum_gaining_variants_at_the_end_needs_no_step() {
 }
 
 #[test]
-fn type_and_optionality_changes_are_not_supported_yet() {
-    let error = refused(
+fn an_optional_column_made_required_takes_its_default_or_asks_for_one() {
+    let created = migrate(
+        r#"{ "todos": { "columns": { "title": "string", "note": "string?", "rank": "int?" } } }"#,
+        r#"{ "todos": { "columns": { "title": "string", "note": "string", "rank": { "type": "int", "default": 3 } } } }"#,
+    );
+    let text = migration(&created);
+    assert!(
+        text.contains(r#""rank": { "require": "int", "default": 3 }"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""require": "string""#)
+            && text.contains("needs the value its nulls read as"),
+        "{text}"
+    );
+    assert_eq!(
+        created.todos,
+        vec!["migrations[0].migrate.todos.note.default".to_string()]
+    );
+}
+
+/// The author chooses what older clients read a null as, and is told what
+/// the step costs.
+#[test]
+fn a_required_column_made_optional_asks_for_a_backwards_default_and_warns() {
+    let created = migrate(
         TODOS,
         r#"{ "todos": { "columns": { "title": "string?", "done": "boolean" } } }"#,
     );
+    let text = migration(&created);
     assert!(
-        error.contains(
-            "Changing column `todos.title` from required to optional is not supported yet"
-        ),
-        "{error}"
+        text.contains(r#""optional": "string""#)
+            && text.contains(jazz_codegen::migrations::MAKE_OPTIONAL_WARNING),
+        "{text}"
     );
+    assert_eq!(
+        created.todos,
+        vec!["migrations[0].migrate.todos.title.backwardsDefault".to_string()]
+    );
+    // Filled in, it loads.
+    let filled = created.app.replace(
+        r#""TODO: column `title` becomes optional and needs the value clients on the older schema read a null as; replace this with it.""#,
+        r#""untitled""#,
+    );
+    App::load(filled.as_bytes()).unwrap();
+}
+
+/// Only a plain column's null can be read as a default.
+#[test]
+fn a_column_that_is_not_plain_keeps_its_optionality() {
+    for (before, after) in [
+        (
+            r#"{ "todos": { "columns": { "owner": { "type": "uuid", "optional": true, "references": "users" } } }, "users": { "columns": { "name": "string" } } }"#,
+            r#"{ "todos": { "columns": { "owner": { "type": "uuid", "references": "users" } } }, "users": { "columns": { "name": "string" } } }"#,
+        ),
+        (
+            r#"{ "todos": { "columns": { "owner": "int?" } } }"#,
+            r#"{ "todos": { "columns": { "owner": { "type": "int", "merge": "counter" } } } }"#,
+        ),
+    ] {
+        let error = refused(before, after);
+        assert!(
+            error.contains(
+                "Changing column `todos.owner` from optional to required is not supported"
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn type_changes_are_not_supported_yet() {
     let error = refused(
         TODOS,
         r#"{ "todos": { "columns": { "title": "int", "done": "boolean" } } }"#,

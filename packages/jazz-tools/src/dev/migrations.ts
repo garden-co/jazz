@@ -272,13 +272,13 @@ function renderColumnOperationExpression(
  * schema, so it cannot deploy.
  */
 export const UNFILLED_STUB_TODO =
-  /\/\/ TODO: ((?:Added|Removed)(?: required)? column "([^"]+)" (?:needs an explicit (?:default|backwardsDefault)|may be a rename of [^:]+:[^\n]*)\.)/;
+  /\/\/ TODO: ((?:Added|Removed|Kept)(?: required)? column "([^"]+)" (?:needs an explicit (?:default|backwardsDefault)|may be a rename of [^:]+:[^\n]*|becomes (?:required|optional):[^\n]*)\.)/;
 
 /**
  * What a migration between two snapshots does, as Rust decides it
  * (jazz-napi `migrationDiff`, the diff `jazz.app.json`'s `migrations create`
- * writes too). It refuses a change no step does (a kept column's type or
- * optionality, a reference moving to another table).
+ * writes too). It refuses a change no step does (a kept column's type, a
+ * reference moving to another table).
  */
 export interface MigrationDiff {
   createTables: string[];
@@ -297,7 +297,9 @@ export type MigrationDiffStep =
   | { step: "add"; column: string; needsDefault: boolean }
   | { step: "drop"; column: string; needsBackwardsDefault: boolean }
   | { step: "maybeRenamed"; column: string; candidates: string[] }
-  | { step: "maybeRenamedAway"; column: string };
+  | { step: "maybeRenamedAway"; column: string }
+  | { step: "require"; column: string; needsDefault: boolean }
+  | { step: "makeOptional"; column: string };
 
 async function migrationDiff(fromSchema: WasmSchema, toSchema: WasmSchema): Promise<MigrationDiff> {
   const napi = await jazzNapi();
@@ -320,6 +322,12 @@ function authoredTables(schema: WasmSchema): WasmSchema {
     Object.entries(schema).filter(([table]) => !table.startsWith(SYSTEM_PREFIX)),
   );
 }
+
+/** What making a required column optional costs, for the author to weigh before deploying it. */
+export const MAKE_OPTIONAL_WARNING = [
+  "Once this is deployed, clients built with a Jazz version from before m.optional",
+  "can't sync until they update, and the server's store can't be opened by such a version again.",
+];
 
 /** A table's steps as stub lines: `// TODO:` where only the author can decide. */
 function renderTableSteps(
@@ -378,6 +386,26 @@ function renderTableSteps(
         );
         break;
       }
+      case "require": {
+        const descriptor = column(toTable, step.column);
+        lines.push(
+          step.needsDefault
+            ? `// TODO: Kept column ${name} becomes required: give it the step ` +
+                `m.require({ default: ... }), the value its nulls read as from now on.`
+            : `${name}: m.require({ default: ${fill(descriptor)} }),`,
+        );
+        break;
+      }
+      case "makeOptional":
+        lines.push(
+          ...MAKE_OPTIONAL_WARNING.map(
+            (line, index) => `// ${index === 0 ? "Warning: " : ""}${line}`,
+          ),
+          `// TODO: Kept column ${name} becomes optional: give it the step ` +
+            `m.optional({ backwardsDefault: ... }), the value clients on the older schema read ` +
+            `a null of it as.`,
+        );
+        break;
     }
   }
   for (const { column: name, variants } of table.addedVariants) {
@@ -1511,6 +1539,8 @@ export interface CreateMigrationResult {
   snapshot?: string;
   /** The stub's TODO lines, left for the author. */
   todos?: string[];
+  /** What deploying the migration costs, for the author to weigh first. */
+  warnings?: string[];
   /** That the app moved to newer system tables or system policies. */
   note?: string;
 }
@@ -1703,6 +1733,8 @@ export async function createMigration(options: {
   const toShort = shortSchemaHash(current.hash);
   const name = options.name ? normalizeMigrationName(options.name) : "unnamed";
   const file = `${timestamp}-${name}-${shortSchemaHash(baseline.hash)}-${toShort}.ts`;
+  const steps =
+    diff ?? (await migrationDiff(authoredTables(baseline.schema), authoredTables(current.schema)));
   const stub = renderMigrationStub(
     {
       fromHash: baseline.hash,
@@ -1711,7 +1743,7 @@ export async function createMigration(options: {
       toSchema: current.schema,
       toEncryption: currentEntries,
     },
-    diff ?? (await migrationDiff(authoredTables(baseline.schema), authoredTables(current.schema))),
+    steps,
   );
   const snapshot = await writeSnapshot({ file, stub });
   await movePolicies();
@@ -1723,6 +1755,14 @@ export async function createMigration(options: {
     file,
     snapshot,
     todos: stub.split("\n").filter((line) => UNFILLED_STUB_TODO.test(line)),
+    warnings: steps.migrate.flatMap((table) =>
+      table.steps
+        .filter((step) => step.step === "makeOptional")
+        .map(
+          (step) =>
+            `${table.table}.${step.column} becomes optional. ${MAKE_OPTIONAL_WARNING.join(" ")}`,
+        ),
+    ),
     ...(note ? { note } : {}),
   };
 }
