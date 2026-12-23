@@ -258,7 +258,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// they were; their next edits still apply ([`Store::earlier_forms`]).
     /// A write that reuses a chunk only removed versions held is refused
     /// with [`Reason::BaseTruncated`]. Rows an older version of Jazz
-    /// truncated are rewritten when they are truncated again.
+    /// truncated are rewritten when they are truncated again, and get
+    /// another version then.
     /// Ids the table does not hold are skipped. All rows go in one
     /// transaction.
     ///
@@ -1123,7 +1124,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             // A truncation leaves one accepted base and no as-sent copies.
             // A later deletion can also have no content, but changes the
-            // deletion bit or leaves another accepted version behind.
+            // deletion bit or leaves another accepted version behind. The
+            // base holds what the row holds, unless an older version's
+            // truncation kept both as edits, which hold what they replaced:
+            // then replicas need a version that tells them of the rewrite.
+            let rewritten: String = self
+                .chunked_columns(&table.stored)
+                .iter()
+                .map(|column| {
+                    let name = quote(column);
+                    format!(" OR (typeof(h.{name}) = 'integer' AND h.{name} IS NOT c.{name})")
+                })
+                .collect();
             let more = self
                 .conn
                 .cached_row(
@@ -1135,36 +1147,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                        WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
                        AND _clock BETWEEN 0 AND ?3 - 1 AND (_state & {STATE_DELETED}) <> ?4) \
                      OR EXISTS(SELECT 1 FROM {history} WHERE id = ?1 AND _branch = ?2 \
-                       AND _clock < 0 AND (_state & {STATE_AS_SENT}) <> 0)"
+                       AND _clock < 0 AND (_state & {STATE_AS_SENT}) <> 0) \
+                     OR EXISTS(SELECT 1 FROM {history} h JOIN {current} c \
+                       ON c.id = h.id AND c._branch = h._branch \
+                       WHERE h.id = ?1 AND h._branch = ?2 AND h._writer = X'' \
+                       AND h._clock BETWEEN 0 AND ?3 - 1 AND (0{rewritten}))",
+                        current = quote(&table.stored)
                     ),
                     crate::storage::params![id.clone(), key, kept, state & STATE_DELETED],
                     |row| row.get::<_, i64>(0),
                 )
                 .await
                 .map_err(storage)?;
-            // Edits over a tree keep what they replaced, so a value with
-            // some is history too.
             if more == 0 && self.edited_cells(table, row, key).await?.is_empty() {
-                // The base holds what the row holds, but an older version's
-                // truncation left it as edits: it takes the row's cells.
-                for column in self.chunked_columns(&table.stored) {
-                    let name = quote(&column);
-                    let current = format!(
-                        "(SELECT {name} FROM {} WHERE id = ?1 AND _branch = ?2)",
-                        quote(&table.stored)
-                    );
-                    self.exec(
-                        &format!(
-                            "UPDATE {history} SET {name} = {current} \
-                             WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
-                             AND _clock BETWEEN 0 AND ?3 - 1 AND typeof({name}) = 'integer' \
-                             AND typeof({current}) = 'integer' AND {name} <> {current}"
-                        ),
-                        crate::storage::params![id.clone(), key, kept],
-                    )
-                    .await
-                    .map_err(storage)?;
-                }
                 return Ok(Some(0));
             }
         }

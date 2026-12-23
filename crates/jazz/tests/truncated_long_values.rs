@@ -265,6 +265,18 @@ fn body_cell(path: &Path, n: u32) -> i64 {
     .unwrap()
 }
 
+/// The position of note `n`'s current version in the store at `path`.
+fn version(path: &Path, n: u32) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT _clock FROM notes WHERE id = ?1",
+            [row(n).0.as_bytes().to_vec()],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 /// Alice adds a passage to a long note and takes it out again. The backend
 /// truncates the note's history: it reads as before, the file no longer
 /// holds the passage, and a repeated call finds nothing left to do.
@@ -736,7 +748,8 @@ fn pinned_forms() -> (Forms, Forms) {
 /// passage, lost it, and had its history truncated. Bob's note was given the
 /// same text as one that then got the passage and was erased. Both calls left
 /// the passage in the file. Truncating each note drops it, and both read the
-/// same.
+/// same. Each gets a new version, which tells replicas of the rewrite;
+/// truncating once more gives none.
 #[test]
 fn a_store_truncated_by_beta_11_is_rewritten_by_the_next_truncation() {
     let dir = tempfile::tempdir().unwrap();
@@ -754,7 +767,12 @@ fn a_store_truncated_by_beta_11_is_rewritten_by_the_next_truncation() {
     assert!(read() == notes);
     for n in [1, 3] {
         assert_eq!(tables_holding_it(&path), ["_jazz_lv_epoch"], "note {n}");
+        let before = version(&path, n);
         truncate(&db, n);
+        let after = version(&path, n);
+        assert!(after > before, "note {n}");
+        truncate(&db, n);
+        assert_eq!(version(&path, n), after, "note {n}");
     }
     assert_eq!(tables_holding_it(&path), Vec::<String>::new());
     assert!(read() == notes);
