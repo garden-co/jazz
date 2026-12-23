@@ -776,18 +776,17 @@ describe("the schema printer", () => {
     expect(stub).toContain('todo: s.uuid().references("todos").optional()');
   });
 
-  it("prints a column made required or optional, with its default and rename", async () => {
+  it("prints a column made required, with its default and rename", async () => {
     const app = {
       format: 1,
-      tables: { tasks: { columns: { owner: "string", points: "int?" } } },
-      history: { v1: { tables: { tasks: { columns: { assignee: "string?", points: "int" } } } } },
+      tables: { tasks: { columns: { owner: "string" } } },
+      history: { v1: { tables: { tasks: { columns: { assignee: "string?" } } } } },
       migrations: [
         {
           from: "v1",
           migrate: {
             tasks: {
               owner: { require: "string", renameFrom: "assignee", default: "nobody" },
-              points: { optional: "int", backwardsDefault: 0 },
             },
           },
         },
@@ -800,6 +799,5 @@ describe("the schema printer", () => {
     expect(out.unsupported).toEqual([]);
     const stub = Object.entries(out.files).find(([path]) => path.endsWith(".ts"))![1];
     expect(stub).toContain('owner: m.require({ from: "assignee", default: "nobody" }),');
-    expect(stub).toContain("points: m.optional({ backwardsDefault: 0 }),");
   });
 });

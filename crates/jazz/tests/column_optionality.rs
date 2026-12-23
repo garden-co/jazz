@@ -1,6 +1,6 @@
-//! A migration that makes an optional column required, or a required column
-//! optional (SPEC 10.11): stored rows stay as they are, and every version that
-//! requires the column reads a stored null as that version's null default.
+//! A migration that makes an optional column required (SPEC 10.11): stored rows
+//! stay as they are, and every version that requires the column reads a stored
+//! null as that version's null default.
 //!
 //! The differential tests compare each query shape with a store that holds
 //! the defaults themselves, so a read that forgets the default, wherever it
@@ -8,13 +8,9 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
-
-use base64::Engine as _;
-use sha2::{Digest as _, Sha256};
 
 use crate::common::{allow_all_policies, allow_all_writes, compile_schema, exists, outer_eq};
 use jazz::db::*;
@@ -30,7 +26,7 @@ use jazz::tools::{
 
 const NULL: Value = Value::Nullable(None);
 
-/// The columns whose optionality the task app's migration changes.
+/// The columns the task app's migration makes required.
 const CHANGED: [&str; 4] = ["priority", "status", "note", "code"];
 
 fn text(value: &str) -> Value {
@@ -115,26 +111,13 @@ fn require(column: &str, default: Value) -> LensOp {
     }
 }
 
-fn relax(column: &str, backwards_default: Value) -> LensOp {
-    LensOp::RelaxColumn {
-        column: column.into(),
-        backwards_default,
-    }
-}
-
-/// The two versions of the task app and the lens between them, starting from
-/// the one whose columns are optional or from the other.
-fn task_versions(optional_first: bool) -> (JazzSchema, JazzSchema, MigrationLens) {
-    let (from, to) = (task_app(optional_first), task_app(!optional_first));
+/// The two versions of the task app, whose columns are optional and then
+/// required, and the lens between them.
+fn task_versions() -> (JazzSchema, JazzSchema, MigrationLens) {
+    let (from, to) = (task_app(true), task_app(false));
     let ops = CHANGED
         .iter()
-        .map(|column| {
-            if optional_first {
-                require(column, null_default(column))
-            } else {
-                relax(column, null_default(column))
-            }
-        })
+        .map(|column| require(column, null_default(column)))
         .collect();
     let lens = MigrationLens::new(
         from.version_id(),
@@ -445,16 +428,11 @@ fn seed(db: &Db) {
 /// alice (optional) ──null──▶ server ──rows of one query──▶ bob ×21
 ///        └──────── the same write, by value ─────────▶ reference
 /// ```
-fn matches_reference(optional_first: bool, bob_optional: bool, admit_late: bool) {
-    let versions = task_versions(optional_first);
+fn matches_reference(bob_optional: bool) {
+    let versions = task_versions();
     let (from, to, lens) = &versions;
     let server = core(from, 0);
-    let admit = || {
-        block_on(server.admit_schema_with_lenses(to.clone(), std::slice::from_ref(lens))).unwrap()
-    };
-    if !admit_late {
-        admit();
-    }
+    block_on(server.admit_schema_with_lenses(to.clone(), std::slice::from_ref(lens))).unwrap();
     let schema = task_app(bob_optional);
     let reference = core(&schema, 1);
     let shapes = shapes();
@@ -468,11 +446,6 @@ fn matches_reference(optional_first: bool, bob_optional: bool, admit_late: bool)
         .map(|((_, query), bob)| (Live::open(bob, query), Live::open(&reference, query)))
         .collect();
     pump(&server, &bobs);
-    if admit_late {
-        // Bob's live queries of the first version are open as the second
-        // comes, and nulls with it.
-        admit();
-    }
     let alice = open(version_config(&task_app(true), 2, &versions));
     links.push(connect(&alice, &server));
     let everyone: Vec<&Db> = bobs.iter().chain([&alice]).collect();
@@ -507,35 +480,17 @@ fn matches_reference(optional_first: bool, bob_optional: bool, admit_late: bool)
     );
 }
 
-/// After optional→required, the new version reads alice's nulls as the
-/// default in every query shape, live and once.
+/// The new version reads alice's nulls as the default in every query shape,
+/// live and once.
 #[test]
 fn required_version_reads_older_nulls_as_the_default() {
-    matches_reference(true, false, false);
+    matches_reference(false);
 }
 
-/// After required→optional, the older version reads newer nulls as the
-/// backwards default in every query shape.
+/// The version whose column is optional goes on reading null as null.
 #[test]
-fn older_required_version_reads_newer_nulls_as_the_backwards_default() {
-    matches_reference(false, false, false);
-}
-
-/// The same for live queries bob's older version opened before the server
-/// admitted the version that can write nulls.
-#[test]
-fn queries_open_before_the_column_became_optional_read_the_backwards_default() {
-    matches_reference(false, false, true);
-}
-
-/// Versions whose column is optional go on reading null as null, whichever
-/// version came first.
-#[test]
-fn optional_versions_read_nulls_as_null() {
-    std::thread::scope(|scope| {
-        scope.spawn(|| matches_reference(true, true, false));
-        scope.spawn(|| matches_reference(false, true, false));
-    });
+fn optional_version_reads_nulls_as_null() {
+    matches_reference(true);
 }
 
 fn millis() -> u64 {
@@ -550,59 +505,56 @@ fn millis() -> u64 {
 #[test]
 fn history_and_time_travel_read_the_default() {
     let directory = tempfile::tempdir().unwrap();
-    for optional_first in [true, false] {
-        let versions = task_versions(optional_first);
-        let (from, to, lens) = &versions;
-        let (optional, required) = (task_app(true), task_app(false));
-        let path = directory.path().join(format!("{optional_first}.sqlite"));
-        let at = |schema: &JazzSchema| {
-            let db = block_on(Db::open_at(
-                version_config(schema, 0, &versions),
-                &path,
-                FileOptions::default(),
-            ))
-            .unwrap();
-            block_on(db.set_authority()).unwrap();
-            db
-        };
-        let db = at(from);
-        block_on(db.admit_schema_with_lenses(to.clone(), std::slice::from_ref(lens))).unwrap();
-        drop(db);
-        let reference = core(&required, 1);
-        let mut moments = Vec::new();
-        let db = at(&optional);
-        seed(&db);
-        seed(&reference);
-        for write in writes() {
-            write.apply(&db, true);
-            write.apply(&reference, false);
-            std::thread::sleep(Duration::from_millis(4));
-            moments.push(millis());
-            std::thread::sleep(Duration::from_millis(4));
+    let versions = task_versions();
+    let (from, to, lens) = &versions;
+    let path = directory.path().join("core.sqlite");
+    let at = |schema: &JazzSchema| {
+        let db = block_on(Db::open_at(
+            version_config(schema, 0, &versions),
+            &path,
+            FileOptions::default(),
+        ))
+        .unwrap();
+        block_on(db.set_authority()).unwrap();
+        db
+    };
+    let db = at(from);
+    block_on(db.admit_schema_with_lenses(to.clone(), std::slice::from_ref(lens))).unwrap();
+    drop(db);
+    let reference = core(to, 1);
+    let mut moments = Vec::new();
+    let db = at(from);
+    seed(&db);
+    seed(&reference);
+    for write in writes() {
+        write.apply(&db, true);
+        write.apply(&reference, false);
+        std::thread::sleep(Duration::from_millis(4));
+        moments.push(millis());
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    drop(db);
+    let db = at(to);
+    for (shape, query) in shapes() {
+        for moment in std::iter::once(None).chain(moments.iter().copied().map(Some)) {
+            assert_eq!(
+                read_at(&db, &query, moment).unwrap(),
+                read_at(&reference, &query, moment).unwrap(),
+                "{shape} at {moment:?}"
+            );
         }
-        drop(db);
-        let db = at(&required);
-        for (shape, query) in shapes() {
-            for moment in std::iter::once(None).chain(moments.iter().copied().map(Some)) {
-                assert_eq!(
-                    read_at(&db, &query, moment).unwrap(),
-                    read_at(&reference, &query, moment).unwrap(),
-                    "{shape} at {moment:?}, optional first: {optional_first}"
-                );
-            }
-        }
-        let history = Query::from("history.tasks")
-            .filter(eq(col("id"), lit(Value::Uuid(id(1).0))))
-            .order_by("$acceptedAt", OrderDirection::Asc)
-            .select(["title", "priority", "status", "note"]);
-        let filtered = history
-            .clone()
-            .filter(eq(col("priority"), lit(Value::I32(3))));
-        for query in [history, filtered] {
-            let rows = read(&db, &query);
-            assert!(!rows.is_empty());
-            assert_eq!(rows, read(&reference, &query));
-        }
+    }
+    let history = Query::from("history.tasks")
+        .filter(eq(col("id"), lit(Value::Uuid(id(1).0))))
+        .order_by("$acceptedAt", OrderDirection::Asc)
+        .select(["title", "priority", "status", "note"]);
+    let filtered = history
+        .clone()
+        .filter(eq(col("priority"), lit(Value::I32(3))));
+    for query in [history, filtered] {
+        let rows = read(&db, &query);
+        assert!(!rows.is_empty());
+        assert_eq!(rows, read(&reference, &query));
     }
 }
 
@@ -781,60 +733,22 @@ fn offline_writes_of_both_versions_meet() {
     );
 }
 
-/// Each version that requires the column keeps its own default as the column
-/// goes back and forth, and a version that only goes on requiring it inherits
-/// its source's.
+/// A version that only goes on requiring the column reads by its source's
+/// default.
 #[test]
-fn repeated_changes_keep_each_versions_default() {
-    let distinct = |name: &str, optional, column: &str| {
-        let mut table = TableSchemaBuilder::new("t").column("title", ColumnType::Text);
-        table = if optional {
-            table.nullable_column(name, ColumnType::Integer)
-        } else {
-            table.column(name, ColumnType::Integer)
-        };
-        compile_schema(
-            &SchemaBuilder::new()
-                .table(
-                    table
-                        .nullable_column(column, ColumnType::Text)
-                        .policies(allow_all_policies()),
-                )
-                .build(),
-        )
-    };
-    let swap = |drop: &str, add: &str| {
-        [
-            LensOp::DropColumn {
-                column: drop.into(),
-                backwards_default: NULL,
-            },
-            LensOp::AddColumn {
-                column: add.into(),
-                default: NULL,
-            },
-        ]
-    };
-    let mut to_optional = vec![relax("n", Value::I32(3))];
-    to_optional.extend(swap("b", "c"));
-    let mut to_required = vec![require("n", Value::I32(7))];
-    to_required.extend(swap("c", "d"));
+fn a_later_version_inherits_the_default() {
     let lineage = Lineage::open(
         vec![
             small("n", true, false),
             small("n", false, false),
-            distinct("n", false, "b"),
-            distinct("n", true, "c"),
-            distinct("n", false, "d"),
+            small("n", false, true),
         ],
         vec![
             vec![require("n", Value::I32(3))],
             vec![LensOp::AddColumn {
-                column: "b".into(),
+                column: "extra".into(),
                 default: NULL,
             }],
-            to_optional,
-            to_required,
         ],
     );
     insert(
@@ -843,92 +757,34 @@ fn repeated_changes_keep_each_versions_default() {
         1,
         &[("title", text("a")), ("n", NULL)],
     );
-    insert(
-        &lineage.clients[3],
-        "t",
-        2,
-        &[("title", text("b")), ("n", NULL), ("c", NULL)],
-    );
     lineage.sync();
-    assert_eq!(lineage.reads(0, "n"), [NULL, NULL]);
-    assert_eq!(lineage.reads(1, "n"), [Value::I32(3), Value::I32(3)]);
-    assert_eq!(lineage.reads(2, "n"), [Value::I32(3), Value::I32(3)]);
-    assert_eq!(lineage.reads(3, "n"), [NULL, NULL]);
-    assert_eq!(lineage.reads(4, "n"), [Value::I32(7), Value::I32(7)]);
+    assert_eq!(lineage.reads(0, "n"), [NULL]);
+    assert_eq!(lineage.reads(1, "n"), [Value::I32(3)]);
+    assert_eq!(lineage.reads(2, "n"), [Value::I32(3)]);
 }
 
-/// Every earlier version that requires the column reads by the backwards
-/// default, not only the one the migration starts from.
+/// One migration may rename the column and make it required.
 #[test]
-fn a_backwards_default_reaches_every_earlier_version() {
+fn a_column_can_be_renamed_as_it_becomes_required() {
     let lineage = Lineage::open(
-        vec![
-            small("n", false, false),
-            small("n", false, true),
-            small("n", true, true),
-        ],
-        vec![
-            vec![LensOp::AddColumn {
-                column: "extra".into(),
-                default: NULL,
-            }],
-            vec![relax("n", Value::I32(5))],
-        ],
+        vec![small("n", true, false), small("rank", false, false)],
+        vec![vec![
+            LensOp::RenameColumn {
+                from: "n".into(),
+                to: "rank".into(),
+            },
+            require("rank", Value::I32(3)),
+        ]],
     );
     insert(
-        &lineage.clients[2],
+        &lineage.clients[0],
         "t",
         1,
-        &[("title", text("a")), ("n", NULL), ("extra", NULL)],
+        &[("title", text("a")), ("n", NULL)],
     );
     lineage.sync();
-    assert_eq!(lineage.reads(0, "n"), [Value::I32(5)]);
-    assert_eq!(lineage.reads(1, "n"), [Value::I32(5)]);
-    assert_eq!(lineage.reads(2, "n"), [NULL]);
-}
-
-/// One migration may rename the column and change its optionality.
-#[test]
-fn a_column_can_be_renamed_as_its_optionality_changes() {
-    for optional_first in [true, false] {
-        let change = if optional_first {
-            require("rank", Value::I32(3))
-        } else {
-            relax("rank", Value::I32(3))
-        };
-        let lineage = Lineage::open(
-            vec![
-                small("n", optional_first, false),
-                small("rank", !optional_first, false),
-            ],
-            vec![vec![
-                LensOp::RenameColumn {
-                    from: "n".into(),
-                    to: "rank".into(),
-                },
-                change,
-            ]],
-        );
-        let (optional, name) = if optional_first {
-            (0, "n")
-        } else {
-            (1, "rank")
-        };
-        let (required, other) = if optional_first {
-            (1, "rank")
-        } else {
-            (0, "n")
-        };
-        insert(
-            &lineage.clients[optional],
-            "t",
-            1,
-            &[("title", text("a")), (name, NULL)],
-        );
-        lineage.sync();
-        assert_eq!(lineage.reads(required, other), [Value::I32(3)]);
-        assert_eq!(lineage.reads(optional, name), [NULL]);
-    }
+    assert_eq!(lineage.reads(1, "rank"), [Value::I32(3)]);
+    assert_eq!(lineage.reads(0, "n"), [NULL]);
 }
 
 fn admit(from: &JazzSchema, to: &JazzSchema, ops: Vec<LensOp>) -> Result<(), String> {
@@ -950,86 +806,53 @@ fn a_default_must_be_a_value_of_the_column() {
         assert!(error.contains("t.n"), "{error}");
     }
     // The wrong direction.
-    admit(&optional, &required, vec![relax("n", Value::I32(1))]).unwrap_err();
     admit(&required, &optional, vec![require("n", Value::I32(1))]).unwrap_err();
 }
 
-/// Once a version reads nulls by a default, no later migration gives it
-/// another: rows it has shown would change.
+/// Two lenses into one version must agree on what it reads a null as.
+///
+/// ```text
+/// v1 (n optional) ──3──▶ v2 (n required) ──▶ v3 (n required)
+///        └─────────────────5, refused────────▲
+/// ```
 #[test]
 fn a_versions_default_cannot_change() {
     let schemas = [
         small("n", true, false),
         small("n", false, false),
-        small("n", true, true),
+        small("n", false, true),
     ];
     let db = core(&schemas[0], 0);
-    block_on(db.admit_schema_with_lenses(
-        schemas[1].clone(),
-        &[small_lens(
-            &schemas[0],
-            &schemas[1],
-            vec![require("n", Value::I32(3))],
-        )],
-    ))
-    .unwrap();
-    let add = LensOp::AddColumn {
-        column: "extra".into(),
-        default: NULL,
-    };
-    let to_optional = |default| {
-        let ops = vec![add.clone(), relax("n", Value::I32(default))];
-        block_on(db.admit_schema_with_lenses(
-            schemas[2].clone(),
-            &[small_lens(&schemas[1], &schemas[2], ops)],
-        ))
-    };
-    let error = to_optional(5).unwrap_err().message;
-    assert!(error.contains("another default"), "{error}");
-    // The refused migration left nothing behind.
-    to_optional(3).unwrap();
-}
-
-/// Two migrations from one version that requires the column must give it the
-/// same backwards default; each version then reads as it says.
-///
-/// ```text
-/// v1 (n required) ──▶ v2 (n optional, 3)
-///        └──────────▶ v3 (n optional, 5: refused; 3: admitted)
-/// ```
-#[test]
-fn branches_agree_on_an_earlier_versions_default() {
-    let schemas = [
-        small("n", false, false),
-        small("n", true, false),
-        small("n", true, true),
-    ];
-    let db = core(&schemas[0], 0);
-    let ops = |default| vec![relax("n", Value::I32(default))];
+    let ops = |default| vec![require("n", Value::I32(default))];
     block_on(db.admit_schema_with_lenses(
         schemas[1].clone(),
         &[small_lens(&schemas[0], &schemas[1], ops(3))],
     ))
     .unwrap();
-    let branch = |default| {
-        let mut ops = ops(default);
-        ops.push(LensOp::AddColumn {
+    let both = |default| {
+        let add = LensOp::AddColumn {
             column: "extra".into(),
             default: NULL,
-        });
+        };
+        let mut direct = ops(default);
+        direct.push(add.clone());
         block_on(db.admit_schema_with_lenses(
             schemas[2].clone(),
-            &[small_lens(&schemas[0], &schemas[2], ops)],
+            &[
+                small_lens(&schemas[1], &schemas[2], vec![add]),
+                small_lens(&schemas[0], &schemas[2], direct),
+            ],
         ))
     };
-    let error = branch(5).unwrap_err().message;
+    let error = both(5).unwrap_err().message;
     assert!(error.contains("another default"), "{error}");
-    branch(3).unwrap();
+    // The refused migration left nothing behind.
+    both(3).unwrap();
 }
 
-/// Branch columns, references and merging columns can't change optionality.
+/// A merging column can't become required.
 #[test]
-fn columns_that_are_not_plain_are_refused() {
+fn a_merging_column_cannot_become_required() {
     let build = |change: &dyn Fn(ColumnDescriptor) -> ColumnDescriptor, optional: bool| {
         let mut n = change(ColumnDescriptor::new("n", ColumnType::Integer));
         n.nullable = optional;
@@ -1074,57 +897,38 @@ fn a_column_read_by_a_default_cannot_become_a_counter() {
     assert!(error.contains("merge strategy on t.n"), "{error}");
 }
 
-/// A store opened again reads by the same defaults, and finds rows by them
+/// A store opened again reads by the same default, and finds rows by it
 /// through an index.
 #[test]
 fn a_reopened_store_seeks_by_the_default() {
     let directory = tempfile::tempdir().unwrap();
-    for optional_first in [true, false] {
-        let path = directory.path().join(format!("{optional_first}.sqlite"));
-        let from = small("n", optional_first, false);
-        let to = small("n", !optional_first, false);
-        let change = if optional_first {
-            require("n", Value::I32(3))
+    let path = directory.path().join("core.sqlite");
+    let (from, to) = (small("n", true, false), small("n", false, false));
+    let lens = small_lens(&from, &to, vec![require("n", Value::I32(3))]);
+    let versions = (from.clone(), to.clone(), lens.clone());
+    let at = |schema: &JazzSchema| {
+        let config = version_config(schema, 0, &versions);
+        let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
+        block_on(db.set_authority()).unwrap();
+        db
+    };
+    let db = at(&from);
+    block_on(db.admit_schema_with_lenses(to.clone(), &[lens])).unwrap();
+    for n in 1..=100 {
+        let value = if n == 50 {
+            NULL
         } else {
-            relax("n", Value::I32(3))
+            some(Value::I32(100 + i32::from(n)))
         };
-        let lens = small_lens(&from, &to, vec![change]);
-        let at = |schema: &JazzSchema| {
-            let versions = (from.clone(), to.clone(), lens.clone());
-            let db = block_on(Db::open_at(
-                version_config(schema, 0, &versions),
-                &path,
-                FileOptions::default(),
-            ))
-            .unwrap();
-            block_on(db.set_authority()).unwrap();
-            db
-        };
-        let db = at(&from);
-        block_on(db.admit_schema_with_lenses(to.clone(), std::slice::from_ref(&lens))).unwrap();
-        drop(db);
-        let (optional, required) = if optional_first {
-            (&from, &to)
-        } else {
-            (&to, &from)
-        };
-        let db = at(optional);
-        for n in 1..=100 {
-            let value = if n == 50 {
-                NULL
-            } else {
-                some(Value::I32(100 + i32::from(n)))
-            };
-            insert(&db, "t", n, &[("title", text("x")), ("n", value)]);
-        }
-        drop(db);
-        let db = at(required);
-        let query = Query::from("t").filter(eq(col("n"), lit(Value::I32(3))));
-        assert_eq!(read(&db, &query).len(), 1);
-        let prepared = db.prepare_query(&query).unwrap();
-        let (_, plan) = block_on(db.explain_query_plan(&prepared, None)).unwrap();
-        assert!(plan.contains("SEARCH") && plan.contains("INDEX"), "{plan}");
+        insert(&db, "t", n, &[("title", text("x")), ("n", value)]);
     }
+    drop(db);
+    let db = at(&to);
+    let query = Query::from("t").filter(eq(col("n"), lit(Value::I32(3))));
+    assert_eq!(read(&db, &query).len(), 1);
+    let prepared = db.prepare_query(&query).unwrap();
+    let (_, plan) = block_on(db.explain_query_plan(&prepared, None)).unwrap();
+    assert!(plan.contains("SEARCH") && plan.contains("INDEX"), "{plan}");
 }
 
 /// Renumbering an enum's tags (a version that lists its variants in another
@@ -1201,15 +1005,12 @@ impl Transport for Pipe {
 
 /// A client whose Jazz lacks null defaults isn't told of a version that reads
 /// by them, which it would read wrongly, and goes on syncing its own.
-/// (Refusing one that could misread its own version is the server
-/// runtime's: [`Db::relaxed_required_columns`].)
 #[test]
 fn an_older_jazz_is_not_told_of_a_version_it_would_misread() {
     let (from, to) = (small("n", true, false), small("n", false, false));
     let lens = small_lens(&from, &to, vec![require("n", Value::I32(3))]);
     let server = core(&from, 0);
     block_on(server.admit_schema_with_lenses(to.clone(), &[lens])).unwrap();
-    assert!(!server.relaxed_required_columns());
     let current = jazz::wire::current_wire_features();
     let older = current & !jazz::wire::FEATURE_NULL_DEFAULTS;
     assert_ne!(current, older);
@@ -1235,158 +1036,49 @@ fn an_older_jazz_is_not_told_of_a_version_it_would_misread() {
     }
 }
 
-/// Only a migration that makes a required column optional moves a store to
-/// storage format 2, which an earlier Jazz refuses to open: under the
-/// version that requires the column, it would read the nulls themselves.
+/// The default is recorded as pinned here, in a table made with the first
+/// one. The store stays in storage format 1, so an earlier Jazz opens it.
 #[test]
-fn only_a_required_column_made_optional_moves_the_storage_format() {
+fn a_default_is_recorded_without_a_new_storage_format() {
     let directory = tempfile::tempdir().unwrap();
-    for (optional_first, format) in [(true, 1), (false, 2)] {
-        let path = directory.path().join(format!("{optional_first}.sqlite"));
-        let from = small("n", optional_first, false);
-        let to = small("n", !optional_first, false);
-        let default = Value::I32(3);
-        let change = if optional_first {
-            require("n", default)
-        } else {
-            relax("n", default)
-        };
-        let db = block_on(Db::open_at(config(&from, 0), &path, FileOptions::default())).unwrap();
-        block_on(db.set_authority()).unwrap();
-        assert_eq!(storage_format(&path), 1);
-        block_on(db.admit_schema_with_lenses(to.clone(), &[small_lens(&from, &to, vec![change])]))
-            .unwrap();
-        assert_eq!(db.relaxed_required_columns(), !optional_first);
-        drop(db);
-        assert_eq!(storage_format(&path), format);
-    }
+    let path = directory.path().join("core.sqlite");
+    let (from, to) = (small("n", true, false), small("n", false, false));
+    let db = block_on(Db::open_at(config(&from, 0), &path, FileOptions::default())).unwrap();
+    block_on(db.set_authority()).unwrap();
+    assert_eq!(null_default_tables(&path), Vec::<String>::new());
+    let lens = small_lens(&from, &to, vec![require("n", Value::I32(3))]);
+    block_on(db.admit_schema_with_lenses(to.clone(), &[lens])).unwrap();
+    drop(db);
+    assert_eq!(
+        null_default_tables(&path),
+        [
+            "CREATE TABLE _jazz_null_defaults (tbl TEXT NOT NULL, col TEXT NOT NULL, \
+             since BLOB NOT NULL, dflt NOT NULL, PRIMARY KEY (tbl, col, since)) WITHOUT ROWID"
+        ]
+    );
+    let file = rusqlite::Connection::open(&path).unwrap();
+    let recorded: (String, String, Vec<u8>, i64) = file
+        .query_row(
+            "SELECT tbl, col, since, dflt FROM _jazz_null_defaults",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    let since = to.version_id().as_bytes().to_vec();
+    assert_eq!(recorded, ("t".into(), "n~6e0658".into(), since, 3));
+    let format: i64 = file
+        .query_row("SELECT version FROM _jazz_format", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(format, 1);
 }
 
-fn storage_format(path: &Path) -> i64 {
+fn null_default_tables(path: &Path) -> Vec<String> {
     rusqlite::Connection::open(path)
         .unwrap()
-        .query_row("SELECT version FROM _jazz_format", [], |row| row.get(0))
+        .prepare("SELECT sql FROM sqlite_schema WHERE name = '_jazz_null_defaults'")
         .unwrap()
-}
-
-const CORPUS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/fixtures/sqlite-storage-v2/server.sqlite.gz.base64"
-);
-/// SHA-256 of the decoded file (see `fixtures/sqlite-storage-v2/README.md`).
-const CORPUS_SHA256: &str = "d2d6b3367e344424f9bea812616e8a331d2680dffc497767ed6d1de43e2dadc2";
-
-/// The versions of the format-2 corpus: `t(title, n)`, `n` required, then
-/// optional and renamed `rank`.
-fn corpus_versions() -> (JazzSchema, JazzSchema, MigrationLens) {
-    let (from, to) = (small("n", false, false), small("rank", true, false));
-    let lens = small_lens(
-        &from,
-        &to,
-        vec![
-            LensOp::RenameColumn {
-                from: "n".into(),
-                to: "rank".into(),
-            },
-            relax("rank", Value::I32(3)),
-        ],
-    );
-    (from, to, lens)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Writes the corpus when `JAZZ_WRITE_SQLITE_STORAGE_CORPUS=2`. Once a
-/// release wrote format 2, the committed file is never written again.
-#[test]
-#[ignore = "#1787: manual corpus producer; run once per new storage format"]
-fn produce_sqlite_storage_corpus_v2() {
-    if std::env::var("JAZZ_WRITE_SQLITE_STORAGE_CORPUS").as_deref() != Ok("2") {
-        return;
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("server.sqlite");
-    let versions = corpus_versions();
-    let (from, to, lens) = &versions;
-    let write = |db: &Db, n: u8, row: &[(&str, Value)]| {
-        let options = InsertOptions {
-            row_id: Some(id(n)),
-            updated_at_ms: Some(1_700_000_000_000 + u64::from(n)),
-            ..Default::default()
-        };
-        block_on(db.insert("t", cells(row), options)).unwrap();
-    };
-    let at = |schema: &JazzSchema| {
-        let config = version_config(schema, 0, &versions);
-        let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
-        block_on(db.set_authority()).unwrap();
-        db
-    };
-    let db = at(from);
-    write(&db, 1, &[("title", text("a")), ("n", Value::I32(7))]);
-    block_on(db.admit_schema_with_lenses(to.clone(), std::slice::from_ref(lens))).unwrap();
-    drop(db);
-    let db = at(to);
-    write(&db, 2, &[("title", text("b")), ("rank", NULL)]);
-    drop(db);
-    let bytes = std::fs::read(&path).unwrap();
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    gz.write_all(&bytes).unwrap();
-    std::fs::create_dir_all(Path::new(CORPUS).parent().unwrap()).unwrap();
-    let encoded = base64::engine::general_purpose::STANDARD.encode(gz.finish().unwrap());
-    std::fs::write(CORPUS, encoded).unwrap();
-    println!("sha256 {}", hex(&Sha256::digest(&bytes)));
-}
-
-fn install_corpus(directory: &Path) -> PathBuf {
-    let encoded = std::fs::read_to_string(CORPUS).unwrap();
-    let gz = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .unwrap();
-    let mut bytes = Vec::new();
-    flate2::read::GzDecoder::new(gz.as_slice())
-        .read_to_end(&mut bytes)
-        .unwrap();
-    assert_eq!(hex(&Sha256::digest(&bytes)), CORPUS_SHA256);
-    let path = directory.join("server.sqlite");
-    std::fs::write(&path, bytes).unwrap();
-    path
-}
-
-/// A committed format-2 store reads by its recorded default under both its
-/// versions, and its record is the one pinned here.
-#[test]
-fn a_committed_format_2_store_reads_by_its_default() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = install_corpus(directory.path());
-    assert_eq!(storage_format(&path), 2);
-    let versions = corpus_versions();
-    let recorded: Vec<(String, String, Vec<u8>, i64, i64)> = rusqlite::Connection::open(&path)
-        .unwrap()
-        .prepare("SELECT tbl, col, since, dflt, older FROM _jazz_null_defaults")
-        .unwrap()
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
-        })
+        .query_map([], |row| row.get(0))
         .unwrap()
         .collect::<Result<_, _>>()
-        .unwrap();
-    let from = versions.0.version_id().as_bytes().to_vec();
-    assert_eq!(recorded, [("t".into(), "n~6d2e9e".into(), from, 3, 1)]);
-    for (schema, name, expected) in [
-        (&versions.0, "n", [Value::I32(7), Value::I32(3)]),
-        (&versions.1, "rank", [some(Value::I32(7)), NULL]),
-    ] {
-        let config = version_config(schema, 0, &versions);
-        let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
-        assert_eq!(column_of(&db, name), expected);
-    }
+        .unwrap()
 }

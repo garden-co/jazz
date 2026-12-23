@@ -272,13 +272,6 @@ const CASES: Record<string, Case> = {
     one: { write: {}, v1: { n: null }, v2: { n: 7 } },
     two: same({ n: 1 }),
   },
-  "a required column made optional": {
-    v1: todos(", n: s.int()"),
-    v2: todos(", n: s.int().optional()"),
-    fill: [TODO, '"n": m.optional({ backwardsDefault: 7 }),'],
-    one: same({ n: 1 }),
-    two: { write: {}, v1: { n: 7 }, v2: { n: null } },
-  },
   "an added composite index": {
     v1: todos(", n: s.int()"),
     v2: todos(", n: s.int()", '.compositeIndex(["n", "title"])'),

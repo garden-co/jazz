@@ -329,32 +329,6 @@ fn an_optional_column_made_required_takes_its_default_or_asks_for_one() {
     );
 }
 
-/// The author chooses what older clients read a null as, and is told what
-/// the step costs.
-#[test]
-fn a_required_column_made_optional_asks_for_a_backwards_default_and_warns() {
-    let created = migrate(
-        TODOS,
-        r#"{ "todos": { "columns": { "title": "string?", "done": "boolean" } } }"#,
-    );
-    let text = migration(&created);
-    assert!(
-        text.contains(r#""optional": "string""#)
-            && text.contains(jazz_codegen::migrations::MAKE_OPTIONAL_WARNING),
-        "{text}"
-    );
-    assert_eq!(
-        created.todos,
-        vec!["migrations[0].migrate.todos.title.backwardsDefault".to_string()]
-    );
-    // Filled in, it loads.
-    let filled = created.app.replace(
-        r#""TODO: column `title` becomes optional and needs the value clients on the older schema read a null as; replace this with it.""#,
-        r#""untitled""#,
-    );
-    App::load(filled.as_bytes()).unwrap();
-}
-
 /// Only a plain column's null can be read as a default.
 #[test]
 fn a_column_that_is_not_plain_keeps_its_optionality() {
@@ -379,7 +353,17 @@ fn a_column_that_is_not_plain_keeps_its_optionality() {
 }
 
 #[test]
-fn type_changes_are_not_supported_yet() {
+fn type_and_optionality_changes_are_not_supported_yet() {
+    let error = refused(
+        TODOS,
+        r#"{ "todos": { "columns": { "title": "string?", "done": "boolean" } } }"#,
+    );
+    assert!(
+        error.contains(
+            "Changing column `todos.title` from required to optional is not supported yet"
+        ),
+        "{error}"
+    );
     let error = refused(
         TODOS,
         r#"{ "todos": { "columns": { "title": "int", "done": "boolean" } } }"#,

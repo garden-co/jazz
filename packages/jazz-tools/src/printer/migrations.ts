@@ -265,26 +265,16 @@ function stripRelations(table: TableJson): TableJson {
 }
 
 function printOp(op: MigrateOpJson, path: string, unsupported: Unsupported[]): string {
-  if ("require" in op)
-    return printOptionalityOp(
-      "require",
-      op.require,
-      op.renameFrom,
-      "default",
-      op.default,
-      path,
-      unsupported,
-    );
-  if ("optional" in op)
-    return printOptionalityOp(
-      "optional",
-      op.optional,
-      op.renameFrom,
-      "backwardsDefault",
-      op.backwardsDefault,
-      path,
-      unsupported,
-    );
+  if ("require" in op) {
+    if (typeof op.default === "string" && op.default.startsWith("TODO:"))
+      unsupported.push({
+        path,
+        text: op.default,
+        reason: "a migration with a TODO left to the author",
+      });
+    const from = op.renameFrom === undefined ? "" : `from: ${JSON.stringify(op.renameFrom)}, `;
+    return `m.require({ ${from}default: ${printDefault(op.require, op.default)} })`;
+  }
   if ("renameFrom" in op) return `m.renameFrom(${JSON.stringify(op.renameFrom)})`;
   if ("add" in op)
     return printTypedOp("add", op.add, "default", op.default ?? null, path, unsupported);
@@ -296,22 +286,6 @@ function printOp(op: MigrateOpJson, path: string, unsupported: Unsupported[]): s
     path,
     unsupported,
   );
-}
-
-function printOptionalityOp(
-  kind: "require" | "optional",
-  type: ColumnJson,
-  renameFrom: string | undefined,
-  key: string,
-  value: unknown,
-  path: string,
-  unsupported: Unsupported[],
-): string {
-  if (typeof value === "string" && value.startsWith("TODO:")) {
-    unsupported.push({ path, text: value, reason: "a migration with a TODO left to the author" });
-  }
-  const from = renameFrom === undefined ? "" : `from: ${JSON.stringify(renameFrom)}, `;
-  return `${member("m", kind)}({ ${from}${key}: ${printDefault(type, value)} })`;
 }
 
 function printTypedOp(

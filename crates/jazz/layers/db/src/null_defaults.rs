@@ -1,14 +1,13 @@
-//! Columns whose optionality a migration changed (SPEC 10.11).
+//! Optional columns a migration made required (SPEC 10.11).
 //!
-//! `LensOp::RequireColumn` and `LensOp::RelaxColumn` keep a column's stored
-//! column and rewrite no row: a null stays stored, and each version that
-//! requires the column reads it as that version's default. A version that
-//! declares the column optional reads the null.
+//! `LensOp::RequireColumn` keeps the column's stored column and rewrites no
+//! row: a null stays stored, and each version that requires the column reads
+//! it as that version's default. A version that declares the column optional
+//! reads the null.
 //!
 //! A version's default never changes once set: rows it read as one value
-//! must not read as another. So a later version keeps the default its source
-//! reads by, a column made optional again needs no new one, and a lens that
-//! asks for another is refused.
+//! must not read as another. A later version that goes on requiring the
+//! column keeps the default its source reads by.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,12 +21,10 @@ use crate::values::{ColumnTags, Sql, storage};
 /// keeps its file as it was.
 ///
 /// `_jazz_null_defaults`: what version `since` reads a null of stored column
-/// `col` as (`dflt`; an enum's by its variant's name). `older` 1: the
-/// version is one whose clients may run a Jazz from before these defaults
-/// (see [`NullDefault::older`]).
+/// `col` as (`dflt`; an enum's by its variant's name).
 const DDL: &str = "\
     CREATE TABLE IF NOT EXISTS _jazz_null_defaults (tbl TEXT NOT NULL, col TEXT NOT NULL, \
-     since BLOB NOT NULL, dflt NOT NULL, older INTEGER NOT NULL, \
+     since BLOB NOT NULL, dflt NOT NULL, \
      PRIMARY KEY (tbl, col, since)) WITHOUT ROWID;";
 
 const TABLE: &str = "_jazz_null_defaults";
@@ -43,10 +40,6 @@ pub(crate) struct NullDefault {
     /// A cell, except that an enum's names its variant: tags are a store's
     /// own.
     pub(crate) default: Sql,
-    /// The version was published before the lens that set this default (one
-    /// making the column optional), so an app of that version may run a
-    /// Jazz that reads the null itself, and misreads it.
-    pub(crate) older: bool,
 }
 
 /// Every null default a store knows.
@@ -64,14 +57,12 @@ impl NullDefaults {
         }
         let mut statement = conn
             .prepare(
-                "SELECT tbl, col, since, dflt, older FROM _jazz_null_defaults",
+                "SELECT tbl, col, since, dflt FROM _jazz_null_defaults",
                 false,
             )
             .map_err(storage)?;
-        let rows: Vec<(String, String, Vec<u8>, Sql, i64)> = statement
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })
+        let rows: Vec<(String, String, Vec<u8>, Sql)> = statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .await
             .map_err(storage)?
             .collect()
@@ -79,7 +70,7 @@ impl NullDefaults {
             .map_err(storage)?;
         let entries = rows
             .into_iter()
-            .map(|(table, column, since, default, older)| {
+            .map(|(table, column, since, default)| {
                 let since = since.try_into().map_err(|_| {
                     Error::new(
                         ErrorCode::Storage,
@@ -91,16 +82,13 @@ impl NullDefaults {
                     column,
                     since: SchemaVersionId::from_bytes(since),
                     default,
-                    older: older != 0,
                 })
             })
             .collect::<Result<_, Error>>()?;
         Ok(Self { entries })
     }
 
-    /// Write `defaults` to the file, once each. The first `older` one also
-    /// marks the file as one an earlier Jazz must not open
-    /// ([`crate::format::NULL_READS_FORMAT`]).
+    /// Write `defaults` to the file, once each.
     pub(crate) async fn record<Driver: SqlConnection + Send>(
         conn: &Storage<Driver>,
         defaults: &[NullDefault],
@@ -111,21 +99,17 @@ impl NullDefaults {
         conn.execute_batch(DDL).await.map_err(storage)?;
         for default in defaults {
             conn.execute(
-                "INSERT OR IGNORE INTO _jazz_null_defaults (tbl, col, since, dflt, older) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR IGNORE INTO _jazz_null_defaults (tbl, col, since, dflt) \
+                 VALUES (?1, ?2, ?3, ?4)",
                 crate::storage::params![
                     default.table,
                     default.column,
                     default.since.as_bytes().to_vec(),
-                    default.default,
-                    i64::from(default.older)
+                    default.default
                 ],
             )
             .await
             .map_err(storage)?;
-        }
-        if defaults.iter().any(|default| default.older) {
-            crate::format::require_null_reads(conn).await?;
         }
         Ok(())
     }
@@ -187,16 +171,10 @@ impl NullDefaults {
             .any(|d| d.table == table && d.column == column)
     }
 
-    /// Whether `version` was published with a Jazz that has null defaults,
-    /// and reads some column by one.
-    pub(crate) fn introduced_by(&self, version: &SchemaVersionId) -> bool {
-        self.entries.iter().any(|d| d.since == *version && !d.older)
-    }
-
-    /// Whether a client on a Jazz without null defaults could misread this
-    /// store's rows.
-    pub(crate) fn misread_by_older_clients(&self) -> bool {
-        self.entries.iter().any(|d| d.older)
+    /// Whether `version` reads some column by a default, which only a Jazz
+    /// that has them can do.
+    pub(crate) fn read_by(&self, version: &SchemaVersionId) -> bool {
+        self.entries.iter().any(|d| d.since == *version)
     }
 }
 

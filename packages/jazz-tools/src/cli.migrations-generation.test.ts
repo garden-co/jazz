@@ -115,42 +115,31 @@ describe("migrations create", () => {
     expect(app.migrations[0].migrate.todos.priority).toEqual({ add: "int", default: 0 });
   });
 
-  it("makes a column optional or required once the author gives the default", async () => {
+  it("refuses a same-column nullability change instead of writing a stub", async () => {
     const root = await baseline({ todos: TODOS });
     await writeSchema(root, {
       todos: "s.table({ title: s.string().optional(), done: s.boolean() }, {})",
     });
-    const optional = await createAppMigration({ cwd: root, name: "optional-title" });
-    // The step costs older clients and a way back: say so before deploying.
-    expect(optional.warnings).toHaveLength(1);
-    expect(optional.warnings[0]).toMatch(/^todos\.title becomes optional\. .*can't sync/);
-    expect(await stubText(root, optional.file)).toContain("// Warning: Once this is deployed");
-    expect(optional.todos).toHaveLength(1);
-    expect(optional.todos[0]).toContain("m.optional({ backwardsDefault: ... })");
-    await expect(generateApp({ cwd: root })).rejects.toThrow(/"title" becomes optional/);
-    await fillIn(root, optional.file, 'title: m.optional({ backwardsDefault: "untitled" }),');
-    await generateApp({ cwd: root });
+    await expect(createAppMigration({ cwd: root, name: "optional-title" })).rejects.toThrow(
+      /title/,
+    );
+    expect(await stubs(root)).toEqual([]);
+  });
 
-    // With another change: going straight back to an earlier version is refused.
-    await writeSchema(root, {
-      todos: "s.table({ title: s.string(), done: s.boolean(), notes: s.string().optional() }, {})",
-    });
+  it("makes a column required once the author gives the default", async () => {
+    const root = await baseline({ todos: "s.table({ title: s.string().optional() }, {})" });
+    await writeSchema(root, { todos: "s.table({ title: s.string() }, {})" });
     const required = await createAppMigration({ cwd: root, name: "required-title" });
-    expect(required.warnings).toEqual([]);
     expect(required.todos).toHaveLength(1);
+    expect(required.todos[0]).toContain("m.require({ default: ... })");
+    await expect(generateApp({ cwd: root })).rejects.toThrow(/"title" becomes required/);
     await fillIn(root, required.file, 'title: m.require({ default: "none" }),');
     await generateApp({ cwd: root });
 
     const app = JSON.parse(await readFile(join(root, "jazz.app.json"), "utf8"));
-    expect(app.migrations.map((m: { migrate: unknown }) => m.migrate)).toEqual([
-      { todos: { title: { optional: "string", backwardsDefault: "untitled" } } },
-      {
-        todos: {
-          title: { require: "string", default: "none" },
-          notes: { add: "string", default: null },
-        },
-      },
-    ]);
+    expect(app.migrations[0].migrate).toEqual({
+      todos: { title: { require: "string", default: "none" } },
+    });
   });
 
   it("fills in the default a column made required declares", async () => {

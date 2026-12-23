@@ -65,13 +65,6 @@ pub enum PublishLensOp {
         column_type: ColumnType,
         value: Value,
     },
-    /// Make a required column (named as in the target) optional; earlier
-    /// versions read a null as `value`.
-    Relax {
-        column: String,
-        column_type: ColumnType,
-        value: Value,
-    },
 }
 
 /// Lower a deployment migration against its resolved source and target schemas.
@@ -183,16 +176,6 @@ pub fn lower_migration(
                     column_type,
                     value,
                 } => LensOp::RequireColumn {
-                    table: table_name.clone(),
-                    column,
-                    column_type,
-                    default: value,
-                },
-                PublishLensOp::Relax {
-                    column,
-                    column_type,
-                    value,
-                } => LensOp::RelaxColumn {
                     table: table_name.clone(),
                     column,
                     column_type,

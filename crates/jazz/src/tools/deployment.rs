@@ -1044,12 +1044,6 @@ fn validate_public_operations(lens: &Lens, source: &Schema, target: &Schema) -> 
                 column,
                 column_type,
                 default,
-            }
-            | LensOp::RelaxColumn {
-                table,
-                column,
-                column_type,
-                default,
             } => {
                 let mut with_default = target.clone();
                 let descriptor = with_default
@@ -1072,46 +1066,11 @@ fn validate_public_operations(lens: &Lens, source: &Schema, target: &Schema) -> 
                 }
                 descriptor.default = Some(default.clone());
                 JazzSchema::new(&with_default).map_err(|error| error.to_string())?;
-                if matches!(op, LensOp::RelaxColumn { .. }) {
-                    // The source is what reads it: an enum may have gained
-                    // the variant only now.
-                    let old = |now: &str, renames: &dyn Fn(&LensOp) -> Option<String>| {
-                        lens.forward
-                            .ops
-                            .iter()
-                            .find_map(renames)
-                            .unwrap_or_else(|| now.to_owned())
-                    };
-                    let source_table = old(table, &|op| match op {
-                        LensOp::RenameTable { old_name, new_name } if new_name == table => {
-                            Some(old_name.clone())
-                        }
-                        _ => None,
-                    });
-                    let source_column = old(column, &|op| match op {
-                        LensOp::RenameColumn {
-                            table: renamed,
-                            old_name,
-                            new_name,
-                        } if renamed == table && new_name == column => Some(old_name.clone()),
-                        _ => None,
-                    });
-                    let mut with_default = source.clone();
-                    let descriptor = with_default
-                        .get_mut(&TableName::from(source_table.as_str()))
-                        .and_then(|table| {
-                            table
-                                .columns
-                                .columns
-                                .iter_mut()
-                                .find(|candidate| candidate.name.as_str() == source_column)
-                        })
-                        .ok_or_else(|| format!("unknown column {source_table}.{source_column}"))?;
-                    descriptor.default = Some(default.clone());
-                    JazzSchema::new(&with_default).map_err(|error| {
-                        format!("the older schema reads the backwardsDefault: {error}")
-                    })?;
-                }
+            }
+            LensOp::RelaxColumn { table, column, .. } => {
+                return Err(format!(
+                    "making the required column {table}.{column} optional is not supported"
+                ));
             }
             LensOp::RenameTable { .. } | LensOp::RenameColumn { .. } => {}
         }

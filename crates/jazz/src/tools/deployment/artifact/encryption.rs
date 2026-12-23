@@ -604,13 +604,13 @@ pub fn check_transition(
                     (old, column, value, "backwardsDefault")
                 }
                 PublishLensOp::Rename { .. } => continue,
-                PublishLensOp::Require { column, .. } | PublishLensOp::Relax { column, .. } => {
+                PublishLensOp::Require { column, .. } => {
                     if new.is_some_and(|e| e.columns.contains_key(column))
                         || is_equality_token_column(new, column)
                     {
                         return Err(format!(
-                            "{}.{column}: an encrypted column cannot change between optional and \
-                             required: Jazz reads a null as the migration's default, which it \
+                            "{}.{column}: an encrypted column cannot become required: \
+                             Jazz reads a null as the migration's default, which it \
                              cannot encrypt",
                             lens.table
                         ));

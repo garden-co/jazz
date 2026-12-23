@@ -22,7 +22,6 @@ import type {
   AddOp,
   Column,
   DropOp,
-  MakeOptionalOp,
   RenameOp,
   RenameTableFromOp,
   RequireOp,
@@ -260,33 +259,32 @@ type SqlTypesCompatible<TLeft, TRight> = [TLeft, TRight] extends [TRight, TLeft]
   : SqlTypeAddsEnumVariants<TLeft, TRight>;
 
 /**
- * The operation that turns `TLeft` into `TRight` when they differ in
- * optionality alone (an enum may also gain variants): `m.require`,
- * `m.optional`, or `never` if no operation does.
+ * `m.require` when `TRight` is `TLeft` made required and nothing else (an
+ * enum may also gain variants), or `never`.
  */
-type OptionalityOperation<
+type RequireOperation<
   TLeft extends AnyTypedColumnBuilder,
   TRight extends AnyTypedColumnBuilder,
   TOldName extends string | undefined,
-> = [ColumnBuilderReferences<TLeft>, ColumnBuilderReferences<TRight>] extends [undefined, undefined]
-  ? SqlTypesCompatible<ColumnBuilderSqlType<TLeft>, ColumnBuilderSqlType<TRight>> extends true
-    ? [ColumnBuilderOptional<TLeft>, ColumnBuilderOptional<TRight>] extends [true, false]
-      ? RequireOp<ColumnValue<TRight>, TOldName>
-      : [ColumnBuilderOptional<TLeft>, ColumnBuilderOptional<TRight>] extends [false, true]
-        ? MakeOptionalOp<ColumnValue<TLeft>, TOldName>
-        : never
-    : never
+> = [
+  ColumnBuilderReferences<TLeft>,
+  ColumnBuilderReferences<TRight>,
+  ColumnBuilderOptional<TLeft>,
+  ColumnBuilderOptional<TRight>,
+  SqlTypesCompatible<ColumnBuilderSqlType<TLeft>, ColumnBuilderSqlType<TRight>>,
+] extends [undefined, undefined, true, false, true]
+  ? RequireOp<ColumnValue<TRight>, TOldName>
   : never;
 
-/** The columns of `TTable` that both versions name and that change in optionality alone. */
-type OptionalityChangedColumnName<
+/** The columns of `TTable` that both versions name and that become required. */
+type RequiredColumnName<
   TFrom extends SchemaLike,
   TTo extends SchemaLike,
   TRenameTables,
   TTable extends MigratedTableName<TFrom, TTo, TRenameTables> & TableName<TTo>,
 > = {
   [TColumn in CommonColumnName<TTo, TTable, SourceColumnName<TFrom, TTo, TRenameTables, TTable>>]: [
-    OptionalityOperation<
+    RequireOperation<
       BuilderForSourceColumn<TFrom, TTo, TRenameTables, TTable, TColumn>,
       BuilderForTargetColumn<TTo, TTable, TColumn>,
       undefined
@@ -296,15 +294,15 @@ type OptionalityChangedColumnName<
     : TColumn;
 }[CommonColumnName<TTo, TTable, SourceColumnName<TFrom, TTo, TRenameTables, TTable>>];
 
-/** `m.require({ from, … })` or `m.optional({ from, … })` for an added column, by its old name. */
-type RenamedOptionalityOperation<
+/** `m.require({ from, … })` for an added column, by its old name. */
+type RenamedRequireOperation<
   TFrom extends SchemaLike,
   TTo extends SchemaLike,
   TRenameTables,
   TTable extends MigratedTableName<TFrom, TTo, TRenameTables> & TableName<TTo>,
   TColumn extends AddedColumnName<TFrom, TTo, TRenameTables, TTable>,
 > = {
-  [TOldName in RemovedColumnName<TFrom, TTo, TRenameTables, TTable>]: OptionalityOperation<
+  [TOldName in RemovedColumnName<TFrom, TTo, TRenameTables, TTable>]: RequireOperation<
     BuilderForSourceColumn<TFrom, TTo, TRenameTables, TTable, TOldName>,
     BuilderForTargetColumn<TTo, TTable, TColumn>,
     TOldName
@@ -331,11 +329,9 @@ type MigrationTableShape<
     [TColumn in AddedColumnName<TFrom, TTo, TRenameTables, TTable>]?:
       | AddOperationForBuilder<BuilderForTargetColumn<TTo, TTable, TColumn>>
       | RenameOp<RemovedColumnName<TFrom, TTo, TRenameTables, TTable>>
-      | RenamedOptionalityOperation<TFrom, TTo, TRenameTables, TTable, TColumn>;
+      | RenamedRequireOperation<TFrom, TTo, TRenameTables, TTable, TColumn>;
   } & {
-    [
-      TColumn in OptionalityChangedColumnName<TFrom, TTo, TRenameTables, TTable>
-    ]?: OptionalityOperation<
+    [TColumn in RequiredColumnName<TFrom, TTo, TRenameTables, TTable>]?: RequireOperation<
       BuilderForSourceColumn<TFrom, TTo, TRenameTables, TTable, TColumn>,
       BuilderForTargetColumn<TTo, TTable, TColumn>,
       undefined
@@ -382,7 +378,6 @@ type RenameSourcesForTable<TTableOps> =
         [TColumn in Extract<keyof TTableOps, string>]: TTableOps[TColumn] extends
           | RenameOp<infer TOldName extends string>
           | RequireOp<unknown, infer TOldName extends string>
-          | MakeOptionalOp<unknown, infer TOldName extends string>
           ? TOldName
           : never;
       }[Extract<keyof TTableOps, string>]
@@ -438,14 +433,14 @@ type UnknownMigrationColumns<
     Extract<keyof TableOpsFor<TMigrate, TTable>, string>,
     | AddedColumnName<TFrom, TTo, TRenameTables, TTable>
     | RemovedColumnName<TFrom, TTo, TRenameTables, TTable>
-    | OptionalityChangedColumnName<TFrom, TTo, TRenameTables, TTable>
+    | RequiredColumnName<TFrom, TTo, TRenameTables, TTable>
   > extends infer TUnknownColumn
     ? [TUnknownColumn] extends [never]
       ? never
       : {
           readonly table: TTable;
           readonly column: Extract<TUnknownColumn, string>;
-          readonly problem: "Migration tables may only mention columns that are added, removed or change optionality";
+          readonly problem: "Migration tables may only mention columns that are added, removed or made required";
         }
     : never;
 }[MigratedTableName<TFrom, TTo, TRenameTables> & TableName<TTo>];
@@ -467,7 +462,7 @@ type ValidateAddedColumnOperation<
         }
       : TOperation extends
             | AddOperationForBuilder<BuilderForTargetColumn<TTo, TTable, TColumn>>
-            | RenamedOptionalityOperation<TFrom, TTo, TRenameTables, TTable, TColumn>
+            | RenamedRequireOperation<TFrom, TTo, TRenameTables, TTable, TColumn>
         ? never
         : TOperation extends RenameOp<infer TOldName extends string>
           ? TOldName extends RemovedColumnName<TFrom, TTo, TRenameTables, TTable>
@@ -561,10 +556,10 @@ type RemovedColumnOperationErrors<
   }[RemovedColumnName<TFrom, TTo, TRenameTables, TTable>];
 }[MigratedTableName<TFrom, TTo, TRenameTables> & TableName<TTo>];
 
-type OptionalityProblem<TTable extends string, TColumn extends string> = {
+type RequireProblem<TTable extends string, TColumn extends string> = {
   readonly table: TTable;
   readonly column: TColumn;
-  readonly problem: "A column made required must use m.require({ default }), one made optional m.optional({ backwardsDefault })";
+  readonly problem: "A column made required must use m.require({ default })";
 };
 
 type SharedColumnErrors<
@@ -583,7 +578,7 @@ type SharedColumnErrors<
     > extends true
       ? never
       : [
-            OptionalityOperation<
+            RequireOperation<
               BuilderForSourceColumn<TFrom, TTo, TRenameTables, TTable, TColumn>,
               BuilderForTargetColumn<TTo, TTable, TColumn>,
               undefined
@@ -593,13 +588,13 @@ type SharedColumnErrors<
           ? {
               readonly table: TTable;
               readonly column: TColumn;
-              readonly problem: "Columns with the same name must keep the same type and ref target (an enum may only gain variants at the end)";
+              readonly problem: "Columns with the same name must keep the same type and ref target (an enum may only gain variants at the end), and a required one stays required";
             }
           : [TableOpFor<TMigrate, TTable, TColumn>] extends [never]
-            ? OptionalityProblem<TTable, TColumn>
+            ? RequireProblem<TTable, TColumn>
             : [TableOpFor<TMigrate, TTable, TColumn>] extends [TOperation]
               ? never
-              : OptionalityProblem<TTable, TColumn>
+              : RequireProblem<TTable, TColumn>
         : never;
   }[CommonColumnName<TTo, TTable, SourceColumnName<TFrom, TTo, TRenameTables, TTable>>];
 }[MigratedTableName<TFrom, TTo, TRenameTables> & TableName<TTo>];
@@ -685,8 +680,7 @@ type ReadableColumnStep =
   | { add: ReadableJson; default: ReadableJson }
   | { drop: ReadableJson; backwardsDefault: ReadableJson }
   | { renameFrom: string }
-  | { require: ReadableJson; renameFrom?: string; default: ReadableJson }
-  | { optional: ReadableJson; renameFrom?: string; backwardsDefault: ReadableJson };
+  | { require: ReadableJson; renameFrom?: string; default: ReadableJson };
 
 /** What a migration does, in `jazz.app.json`'s readable form (without `from` / `to`). */
 export interface ReadableMigrationSteps {
@@ -851,14 +845,7 @@ function buildSteps(config: {
       renamedSources.add(oldName);
     };
     for (const [column, op] of Object.entries(
-      rawOps as Record<
-        string,
-        | AddOp
-        | DropOp
-        | RenameOp
-        | RequireOp<unknown, string | undefined>
-        | MakeOptionalOp<unknown, string | undefined>
-      >,
+      rawOps as Record<string, AddOp | DropOp | RenameOp | RequireOp<unknown, string | undefined>>,
     )) {
       if (
         op &&
@@ -870,8 +857,7 @@ function buildSteps(config: {
           `${table}.${column}: declare encryption on the whole column in schema.ts. Migration operations describe stored types (use m.add.bytes or m.drop.bytes for ciphertext).`,
         );
       switch (op?._type) {
-        case "require":
-        case "makeOptional": {
+        case "require": {
           const target = targetColumns?.[column];
           if (!target)
             throw new Error(`Migration references unknown target column ${table}.${column}.`);
@@ -881,34 +867,23 @@ function buildSteps(config: {
             throw new Error(
               `Migration references unknown source column ${sourceName}.${op.from ?? column}.`,
             );
-          const require = op._type === "require";
-          if (!!source.nullable !== require || !!target.nullable === require)
+          if (!source.nullable || target.nullable)
             throw new Error(
-              `migrate.${table}.${column}: ${
-                require
-                  ? "m.require(...) makes an optional column required"
-                  : "m.optional(...) makes a required column optional"
-              }, but it is ${source.nullable ? "optional" : "required"} in the source schema and ${
+              `migrate.${table}.${column}: m.require(...) makes an optional column required, but it is ${
+                source.nullable ? "optional" : "required"
+              } in the source schema and ${
                 target.nullable ? "optional" : "required"
               } in the target schema.`,
             );
-          const value = require ? op.default : op.backwardsDefault;
-          if (value === null || value === undefined)
+          if (op.default === null || op.default === undefined)
             throw new Error(
-              `migrate.${table}.${column}: ${require ? "default" : "backwardsDefault"} must be a value, not ${value}: it is what a null reads as.`,
+              `migrate.${table}.${column}: default must be a value, not ${op.default}: it is what a null reads as.`,
             );
-          const renameFrom = op.from === undefined ? {} : { renameFrom: op.from };
-          steps[column] = require
-            ? {
-                require: stepType(target.sqlType),
-                ...renameFrom,
-                default: readableValue(value, target.sqlType),
-              }
-            : {
-                optional: stepType(target.sqlType),
-                ...renameFrom,
-                backwardsDefault: readableValue(value, source.sqlType),
-              };
+          steps[column] = {
+            require: stepType(target.sqlType),
+            ...(op.from === undefined ? {} : { renameFrom: op.from }),
+            default: readableValue(op.default, target.sqlType),
+          };
           break;
         }
         case "rename": {
@@ -942,7 +917,7 @@ function buildSteps(config: {
         }
         default:
           throw new Error(
-            `migrate.${table}.${column} must be m.add.<type>(...), m.drop.<type>(...), m.renameFrom(...), m.require(...) or m.optional(...).`,
+            `migrate.${table}.${column} must be m.add.<type>(...), m.drop.<type>(...), m.renameFrom(...) or m.require(...).`,
           );
       }
     }

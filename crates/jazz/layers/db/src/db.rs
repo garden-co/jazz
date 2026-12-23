@@ -1676,10 +1676,7 @@ fn null_default_cell(
         None
     };
     if let Some(kind) = kind {
-        return Err(unsupported(format!(
-            "changing whether {kind} {} is optional",
-            what()
-        )));
+        return Err(unsupported(format!("making {kind} {} required", what())));
     }
     let mut default = default;
     while let Value::Nullable(Some(inner)) = default {
@@ -5404,8 +5401,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let stored = physical_schema.tables.get(&table.stored);
                 for column in &mut table.columns {
                     let earlier = earlier_types.get(&(table.stored.clone(), column.stored.clone()));
-                    // `check_types` holds a column whose optionality a
-                    // migration changed to its stored type.
+                    // `check_types` holds a column that a
+                    // migration made required to its stored type.
                     let changes = names
                         .null_defaults()
                         .has_column(&table.stored, &column.stored);
@@ -5443,11 +5440,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     }
                 }
             }
-            let relaxes = nulls.iter().any(|null| null.older);
             inner.write_admission(&target, cells, nulls, false).await?;
-            if relaxes {
-                inner.build_older_null_indexes().await?;
-            }
             if !inner
                 .admitted()
                 .iter()
@@ -5855,9 +5848,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             if !self.admitted().iter().any(|(id, _)| *id == version) {
                 Rc::make_mut(&mut *self.admitted.borrow_mut()).push((version, jazz));
             }
-        }
-        if nulls.iter().any(|null| null.older) {
-            self.build_older_null_indexes().await?;
         }
         let conn = &self.conn;
         if cells.is_empty() {
@@ -6343,7 +6333,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         if !renumbered.is_empty() {
-            self.build_older_null_indexes().await?;
+            self.build_null_read_indexes().await?;
         }
         Ok(())
     }
@@ -6705,9 +6695,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The null defaults (SPEC 10.11) the lenses into `target` set.
     ///
     /// `target` reads by a lens's `RequireColumn` default, and a column it
-    /// goes on requiring by its source's. A `RelaxColumn` default is for
-    /// every version admitted so far that requires the column and has none:
-    /// the lens's source, and those before it.
+    /// goes on requiring by its source's.
     fn lens_null_defaults(
         &self,
         target: &Schema,
@@ -6719,24 +6707,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut set: Vec<NullDefault> = Vec::new();
         for lens in lenses.iter().filter(|lens| lens.target == target.version) {
             let effects = LensEffects::of(lens)?;
-            if known.is_empty() && effects.optionality.is_empty() {
+            if known.is_empty() && effects.required.is_empty() {
                 continue;
             }
             for table in target.tables.values() {
                 for column in &table.columns {
-                    let mut add = |since, default, older| -> Result<(), Error> {
+                    let mut add = |default| -> Result<(), Error> {
                         let null = NullDefault {
                             table: table.stored.clone(),
                             column: column.stored.clone(),
-                            since,
+                            since: target.version,
                             default,
-                            older,
                         };
-                        match set.iter().find(|other| {
-                            other.since == null.since
-                                && other.table == null.table
-                                && other.column == null.column
-                        }) {
+                        match set
+                            .iter()
+                            .find(|other| other.table == null.table && other.column == null.column)
+                        {
                             Some(other) if other.default == null.default => {}
                             Some(_) => return Err(other_null_default(table, column)),
                             None => set.push(null),
@@ -6745,72 +6731,41 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     };
                     let source = known.of(&lens.source, &table.stored, &column.stored);
                     let asked = effects
-                        .optionality
+                        .required
                         .get(&(table.name.clone(), column.name.clone()));
                     let Some(asked) = asked else {
                         if let Some(default) = source.filter(|_| !column.nullable()) {
                             // A change to a stored null has no number to add to.
                             if column.merge != crate::schema::MergeStrategy::Lww {
                                 return Err(unsupported(format!(
-                                    "a merge strategy on {}.{}, which reads a null as a default since a migration made it required or optional; add a new column for it",
+                                    "a merge strategy on {}.{}, which reads a null as a default since a migration made it required; add a new column for it",
                                     table.name, column.name
                                 )));
                             }
-                            add(target.version, default.clone(), false)?;
+                            add(default.clone())?;
                         }
                         continue;
                     };
-                    let (required, asked) = asked;
-                    if *required == column.nullable() {
+                    if column.nullable() {
                         return Err(schema_error(format!(
-                            "a lens makes {}.{} {}, but its target declares it otherwise",
-                            table.name,
-                            column.name,
-                            if *required { "required" } else { "optional" }
+                            "a lens makes {}.{} required, but its target declares it optional",
+                            table.name, column.name
                         )));
                     }
                     let default = null_default_cell(table, column, asked)?;
                     if source.is_some_and(|source| *source != default) {
                         return Err(other_null_default(table, column));
                     }
-                    if *required {
-                        add(target.version, default, false)?;
-                        continue;
-                    }
-                    let owner = self.owner();
-                    let admitted = self.admitted();
-                    for (version, earlier) in admitted
-                        .iter()
-                        .map(|(version, jazz)| (*version, jazz))
-                        .chain([(self.owner_version.get(), &owner.jazz)])
-                    {
-                        let earlier = self.named(earlier);
-                        let Some((earlier_table, earlier_column)) =
-                            earlier.by_stored(&table.stored).and_then(|table| {
-                                Some((table, table.by_stored_column(&column.stored)?))
-                            })
-                        else {
-                            continue;
-                        };
-                        if !earlier_column.nullable()
-                            && known.of(&version, &table.stored, &column.stored).is_none()
-                        {
-                            // It must be able to read it: an enum may have
-                            // gained the variant only since.
-                            null_default_cell(earlier_table, earlier_column, asked)?;
-                            add(version, default.clone(), true)?;
-                        }
-                    }
+                    add(default)?;
                 }
             }
         }
         Ok(set)
     }
 
-    /// Build the indexes ([`Table::null_read_indexes`]) of versions admitted
-    /// before the migration that made them read nulls by a default. A later
-    /// version's are built as it is admitted.
-    async fn build_older_null_indexes(&self) -> Result<(), Error> {
+    /// Build again the indexes over null defaults ([`Table::null_read_indexes`])
+    /// of every version, which are otherwise built as it is admitted.
+    async fn build_null_read_indexes(&self) -> Result<(), Error> {
         let mut schemas = vec![self.named(&self.owner().jazz)];
         schemas.extend(self.admitted().iter().map(|(_, jazz)| self.named(jazz)));
         let mut ddl: Vec<String> = schemas

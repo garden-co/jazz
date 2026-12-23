@@ -617,10 +617,6 @@ impl<'a> ProtocolCodecCursor<'a> {
                 column: self.string()?,
                 default: self.value()?,
             },
-            8 => LensOp::RelaxColumn {
-                column: self.string()?,
-                backwards_default: self.value()?,
-            },
             _ => return Err("invalid migration lens op"),
         })
     }
@@ -676,14 +672,6 @@ fn put_lens_op(bytes: &mut Vec<u8>, op: &LensOp) {
             bytes.push(7);
             put_str(bytes, column);
             put_value(bytes, default);
-        }
-        LensOp::RelaxColumn {
-            column,
-            backwards_default,
-        } => {
-            bytes.push(8);
-            put_str(bytes, column);
-            put_value(bytes, backwards_default);
         }
     }
 }
@@ -878,14 +866,6 @@ pub enum LensOp {
         /// What the target reads a null as.
         default: Value,
     },
-    /// A required source column the target makes optional. The source reads
-    /// a null the target writes as `backwards_default`.
-    RelaxColumn {
-        /// The column, by its target name.
-        column: String,
-        /// What the source reads a null as.
-        backwards_default: Value,
-    },
 }
 
 #[cfg(test)]
@@ -1031,20 +1011,14 @@ mod tests {
         assert!(decode_canonical_lens_bytes(&planted).is_err());
     }
 
-    /// The bytes of the two operations that change a column's optionality:
-    /// tag, column, default. Released once written; never changed.
+    /// The bytes of the operation that makes a column required: tag, column,
+    /// default. Released once written; never changed.
     #[test]
-    fn optionality_lens_ops_are_pinned() {
-        let ops = vec![
-            LensOp::RequireColumn {
-                column: "a".into(),
-                default: Value::I32(3),
-            },
-            LensOp::RelaxColumn {
-                column: "b".into(),
-                backwards_default: Value::String("n/a".into()),
-            },
-        ];
+    fn the_require_column_lens_op_is_pinned() {
+        let ops = vec![LensOp::RequireColumn {
+            column: "a".into(),
+            default: Value::I32(3),
+        }];
         let lens = MigrationLens::new(
             schema_id(1),
             schema_id(2),
@@ -1059,10 +1033,7 @@ mod tests {
         assert_eq!(decode_canonical_lens_bytes(&bytes).unwrap(), lens);
         // After the marker, both versions, the table count and the names.
         let ops = 4 + "jazz-migration-lens-v1".len() + 16 + 16 + 4 + (4 + 1) * 2;
-        assert_eq!(
-            hex::encode(&bytes[ops..]),
-            "020000000701000000610e0300000008010000006206030000006e2f61"
-        );
+        assert_eq!(hex::encode(&bytes[ops..]), "010000000701000000610e03000000");
     }
 
     #[test]

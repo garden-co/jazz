@@ -8,7 +8,7 @@
 //! byte-for-byte as it was:
 //!
 //! - a file without Jazz metadata is new, even if it holds unrelated tables;
-//! - a file stamped with `STORAGE_FORMAT` or [`NULL_READS_FORMAT`] opens;
+//! - a file stamped with `STORAGE_FORMAT` opens;
 //! - any other stamp, unstamped Jazz metadata, or a recognized legacy Groove
 //!   store is refused with
 //!   [`ErrorCode::UnsupportedStorageCodecs`].
@@ -30,13 +30,6 @@ use crate::values::storage;
 /// The storage format this build writes and reads.
 const STORAGE_FORMAT: i64 = 1;
 
-/// The format of a store whose migrations made a required column optional
-/// (SPEC 10.11): the layout of format 1, but a version requiring the column
-/// must read its nulls as a default. A Jazz that doesn't would hand them out
-/// as they are, so it must not open the file: it refuses this stamp. A store
-/// is stamped with it when it records such a change, never before.
-pub(crate) const NULL_READS_FORMAT: i64 = 2;
-
 const STAMP_TABLE: &str = "_jazz_format";
 
 /// A store this build cannot read, with what gave it away.
@@ -45,7 +38,7 @@ pub(crate) fn unsupported(detail: impl std::fmt::Display) -> Error {
         ErrorCode::UnsupportedStorageCodecs,
         format!(
             "unsupported storage format: {detail}; this build reads Jazz SQLite storage format \
-             {STORAGE_FORMAT} and {NULL_READS_FORMAT}. Delete the local store and resync from Core"
+             {STORAGE_FORMAT}. Delete the local store and resync from Core"
         ),
     )
 }
@@ -59,20 +52,6 @@ pub(crate) async fn admit(conn: &Storage<impl SqlConnection>) -> Result<(), Erro
             )).await.map_err(storage)
         }).await?;
     }
-    Ok(())
-}
-
-/// Stamp the store with [`NULL_READS_FORMAT`], inside the transaction that
-/// records what needs it.
-pub(crate) async fn require_null_reads(
-    conn: &Storage<impl SqlConnection + Send>,
-) -> Result<(), Error> {
-    conn.execute(
-        &format!("UPDATE {STAMP_TABLE} SET version = {NULL_READS_FORMAT}"),
-        [],
-    )
-    .await
-    .map_err(storage)?;
     Ok(())
 }
 
@@ -120,7 +99,7 @@ pub(crate) async fn check(conn: &Storage<impl SqlConnection>) -> Result<bool, Er
     .await
     .map_err(storage)?;
     match versions.as_slice() {
-        [crate::storage::Value::Integer(STORAGE_FORMAT | NULL_READS_FORMAT)] => Ok(true),
+        [crate::storage::Value::Integer(STORAGE_FORMAT)] => Ok(true),
         [crate::storage::Value::Integer(version)] => Err(unsupported(format!(
             "this store was written in Jazz SQLite storage format {version}"
         ))),

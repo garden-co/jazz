@@ -1819,7 +1819,7 @@ mod core_host {
                 None
             };
             if !link.thin {
-                if let Err(error) = core.admit_link_features(hello.features) {
+                if let Err(error) = core.admit_encryption_features(hello.features) {
                     return refused(error_frame(
                         &error.durable_object_refusal(),
                         client_features,

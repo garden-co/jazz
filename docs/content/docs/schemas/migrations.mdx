@@ -173,9 +173,6 @@ What happens to data written while the later version was live, if you undo:
 - **A dropped column:** rows written without it read as the `backwardsDefault` in the migration.
 - **A rename:** the rows and values read under the old name.
 - **A column made required:** a stored `null` reads as `null` again.
-- **A column made optional:** a stored `null` reads as the `backwardsDefault` in the migration. Clients
-  on a Jazz version that doesn't know `m.optional` stay refused, and the server still can't go back to
-  such a version.
 - **An added enum variant:** rows that have it still return it, though the earlier version's types
   don't list it. Handle a value your code doesn't know, for example with a `default` case in every
   `switch` on that column. A filter on one of the listed variants doesn't match these rows.
@@ -282,8 +279,7 @@ column is optional.
 
 - **A dropped required column.** Clients still on the older schema need a value to read back
   (`backwardsDefault`).
-- **A column that becomes required or optional.** The schema that requires it needs a value to read
-  where a row has `null`.
+- **A column that becomes required.** Your new schema needs a value to read where a row has `null`.
 
 When you run `generate` with a TODO left, it names each one with its file and path:
 
@@ -337,8 +333,8 @@ export default m.defineMigration({
   the other column types). The default fills it for rows written under the older schema.
 - `m.drop.<type>({ backwardsDefault })` drops a column; older clients read `backwardsDefault`.
 - `m.renameFrom("oldName")` renames a column of the same type. Values carry over.
-- `m.require({ default })` makes an optional column required, and `m.optional({ backwardsDefault })`
-  a required one optional. See [Making a column required or optional](#making-a-column-required-or-optional).
+- `m.require({ default })` makes an optional column required. See
+  [Making an optional column required](#making-an-optional-column-required).
 - `renameTables` (`newName: m.renameTableFrom("oldName")`), `createTables` and `dropTables` cover
   tables that exist on only one side.
 - `//` comments say why, anywhere in the file.
@@ -346,47 +342,21 @@ export default m.defineMigration({
 `generate` rejects a migration that doesn't cover every change, or that fails the lens checks a
 deployment runs.
 
-### Making a column required or optional
+### Making an optional column required
 
-To make an optional column required, say what a `null` in it reads as from now on:
+Say what a `null` in the column reads as from now on:
 
 ```ts
 // from: priority: s.int().optional()   to: priority: s.int()
 priority: m.require({ default: 0 }),
 ```
 
-To make a required column optional, say what clients on the older schema, which still require it,
-read when a row has `null`:
+Stored rows don't change. A `null` stays stored: clients on the older schema go on reading `null`,
+and clients on the new one read the default, in filters, sorting, aggregates, relations and
+permissions too. A client that edits another column of the row keeps the `null`. To rename the
+column in the same migration, add the old name: `m.require({ from: "oldName", default: 0 })`.
 
-```ts
-// from: assignee: s.string()   to: assignee: s.string().optional()
-assignee: m.optional({ backwardsDefault: "nobody" }),
-```
-
-Stored rows don't change. A `null` stays stored: clients on the schema where the column is optional
-read `null`, and clients on the one where it's required read the default, in filters, sorting,
-aggregates, relations and permissions too. A client that edits another column of the row keeps the
-`null`. To rename the column in the same migration, add the old name:
-`m.require({ from: "oldName", default: 0 })`.
-
-A schema version keeps its default for good. If you later make the same column optional again,
-`backwardsDefault` must be the default that version already has.
-
-<Callout type="warn" title="Before you make a required column optional">
-  Jazz versions before X.Y.Z don't know that a required column can hold `null`. Once you deploy a
-  migration that uses `m.optional`:
-
-- **Clients on a Jazz version before X.Y.Z can't sync.** Your server refuses them with
-  `jazz_update_required` until they load a build of your app with a newer version. They can still
-  read and write offline, and those writes sync after the update.
-- **Your server can't go back to a Jazz version before X.Y.Z.** An older version refuses to open the
-  store. Its error suggests deleting the store: don't, it holds your data. Upgrade Jazz again
-  instead. You can still roll back your own app's code.
-
-Deploy Jazz X.Y.Z or later first, and wait until most clients have loaded it before you deploy the
-migration. `m.require` has neither limit.
-
-</Callout>
+You can't change the default later: every later version that requires the column reads the same one.
 
 ### Adding enum variants
 
@@ -421,9 +391,11 @@ older client can't write `"blocked"`.
 - **Changing a column's type.** `migrations create` refuses it. Adding a column
   under a new name and dropping the old one works, but it does not carry values over: every row
   gets the new column's default, with no warning. There is no value-mapping step yet.
-- **Changing whether some columns are optional.** References, encrypted columns, `branchBy` columns
-  and columns with a `.merge(...)` keep their optionality. Other columns can change, as above. A
-  column that reads `null` as a default can't get a `.merge(...)` later: add a new column instead.
+- **Making a required column optional.** `migrations create` refuses it. Add an optional column
+  under a new name instead. As above, that doesn't carry values over.
+- **Making some columns required.** References, encrypted columns, `branchBy` columns and columns
+  with a `.merge(...)` stay optional. A column that reads `null` as a default can't get a
+  `.merge(...)` later either: add a new column instead.
 - **Moving data between tables.** A lens maps one table's rows; it can't copy values into another
   table.
 

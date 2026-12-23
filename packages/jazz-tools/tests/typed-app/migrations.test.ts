@@ -90,15 +90,14 @@ describe("migration lenses from jazz.app.json", () => {
     ]);
   });
 
-  it("compiles optionality changes, with a rename in the same step", () => {
+  it("compiles a column made required, with a rename in the same step", () => {
     const forward = forwardLens(
-      { todos: { columns: { rank: "int?", note: "string" } } },
-      { todos: { columns: { place: "int", note: "string?" } } },
+      { todos: { columns: { rank: "int?" } } },
+      { todos: { columns: { place: "int" } } },
       {
         migrate: {
           todos: {
             place: { require: "int", renameFrom: "rank", default: 3 },
-            note: { optional: "string", backwardsDefault: "" },
           },
         },
       },
@@ -114,18 +113,12 @@ describe("migration lenses from jazz.app.json", () => {
             column_type: { type: "Integer" },
             value: { type: "Integer", value: 3 },
           },
-          {
-            type: "relax",
-            column: "note",
-            column_type: { type: "Text" },
-            value: { type: "Text", value: "" },
-          },
         ],
       },
     ]);
   });
 
-  it("refuses an optionality change without a default, or that isn't one", () => {
+  it("refuses to make a column required without a default, or one optional", () => {
     const change = (step: unknown) => () =>
       forwardLens(
         { todos: { columns: { rank: "int?" } } },
@@ -134,7 +127,7 @@ describe("migration lenses from jazz.app.json", () => {
       );
     expect(change({ require: "int" })).toThrow(/needs `default`/);
     expect(change({ require: "int", default: null })).toThrow(/needs `default`/);
-    expect(change({ optional: "int", backwardsDefault: 3 })).toThrow(/the wrong way/);
+    expect(change({ optional: "int", backwardsDefault: 3 })).toThrow();
   });
 
   it("compiles table renames", () => {

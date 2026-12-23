@@ -113,10 +113,9 @@ pub struct LensEffects {
     columns: BTreeMap<(String, String), String>,
     /// Copied columns: (target table, copy) -> source column.
     pub(crate) copies: BTreeMap<(String, String), String>,
-    /// Columns whose optionality changes: (target table, target name) ->
-    /// whether the target requires it, and what the side that does reads a
-    /// null as (see [`crate::null_defaults`]).
-    pub(crate) optionality: BTreeMap<(String, String), (bool, Value)>,
+    /// Optional columns the target requires: (target table, target name) ->
+    /// what it reads a null as (see [`crate::null_defaults`]).
+    pub(crate) required: BTreeMap<(String, String), Value>,
 }
 
 impl LensEffects {
@@ -174,17 +173,8 @@ impl LensEffects {
                     }
                     LensOp::RequireColumn { column, default } => {
                         effects
-                            .optionality
-                            .insert((target.clone(), column.clone()), (true, default.clone()));
-                    }
-                    LensOp::RelaxColumn {
-                        column,
-                        backwards_default,
-                    } => {
-                        effects.optionality.insert(
-                            (target.clone(), column.clone()),
-                            (false, backwards_default.clone()),
-                        );
+                            .required
+                            .insert((target.clone(), column.clone()), default.clone());
                     }
                     other => return Err(unsupported(format!("lens op {other:?}"))),
                 }
@@ -1433,14 +1423,14 @@ impl Names {
                 // is stored with is a new column: values of one type are
                 // never read as another's. The rows already stored have no
                 // value in it, so a required one needs a default.
-                // One whose optionality a lens changed keeps its stored
+                // An optional one a lens made required keeps its stored
                 // column: each side reads the nulls its own way.
                 let retyped = source_columns
                     .and_then(|columns| columns.get(from))
                     .and_then(|kept| Some((kept, self.stored_type(&stored, kept)?)))
                     .is_some_and(|(kept, ty)| {
                         let changes = effects
-                            .optionality
+                            .required
                             .contains_key(&(name.clone(), column.name.clone()))
                             || self.null_defaults.has_column(&stored, kept);
                         *ty != column.stored_type()

@@ -70,8 +70,8 @@ pub enum LensOp {
         column_type: ColumnType,
         default: Value,
     },
-    /// Make a required column optional: earlier versions, which require it,
-    /// read a null as `default` (SPEC 10.11).
+    /// What [`Self::RequireColumn`] is backwards: a null reads as null again.
+    /// No migration may ask for it.
     RelaxColumn {
         table: String,
         /// Its name in the target schema.

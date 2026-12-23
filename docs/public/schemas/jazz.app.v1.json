@@ -791,24 +791,6 @@
                 {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["optional", "backwardsDefault"],
-                  "properties": {
-                    "optional": {
-                      "$ref": "#/$defs/columnType"
-                    },
-                    "renameFrom": {
-                      "type": "string"
-                    },
-                    "backwardsDefault": {},
-                    "$comment": {
-                      "type": "string"
-                    }
-                  },
-                  "description": "A required column becomes optional; clients on the older schema read a null as `backwardsDefault`."
-                },
-                {
-                  "type": "object",
-                  "additionalProperties": false,
                   "required": ["renameFrom"],
                   "properties": {
                     "renameFrom": {

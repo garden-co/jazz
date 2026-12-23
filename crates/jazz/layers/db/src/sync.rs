@@ -2217,23 +2217,13 @@ pub struct CatalogueCell {
 /// take it for a copy.
 const NULL_DEFAULT: &str = "$null-default";
 
-/// [`NULL_DEFAULT`] for a version published before the migration that set
-/// its default (see `crate::null_defaults::NullDefault::older`).
-const NULL_DEFAULT_OLDER: &str = "$null-default-older";
-
 impl CatalogueCell {
     fn null_default(default: &crate::null_defaults::NullDefault) -> Self {
         Self {
             table: default.table.clone(),
             column: default.column.clone(),
             since: *default.since.as_bytes(),
-            source: Some(
-                match default.older {
-                    true => NULL_DEFAULT_OLDER,
-                    false => NULL_DEFAULT,
-                }
-                .to_owned(),
-            ),
+            source: Some(NULL_DEFAULT.to_owned()),
             default: Cell::from(default.default.clone()),
         }
     }
@@ -2242,17 +2232,14 @@ impl CatalogueCell {
     pub(crate) fn as_null_default(
         &self,
     ) -> Result<Option<crate::null_defaults::NullDefault>, Error> {
-        let older = match self.source.as_deref() {
-            Some(NULL_DEFAULT) => false,
-            Some(NULL_DEFAULT_OLDER) => true,
-            _ => return Ok(None),
-        };
+        if self.source.as_deref() != Some(NULL_DEFAULT) {
+            return Ok(None);
+        }
         Ok(Some(crate::null_defaults::NullDefault {
             table: self.table.clone(),
             column: self.column.clone(),
             since: crate::ids::SchemaVersionId::from_bytes(self.since),
             default: Sql::try_from(&self.default)?,
-            older,
         }))
     }
 }
@@ -11486,7 +11473,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             // A client that can't read nulls by a default is not told of a
             // version that does: it keeps to its own.
-            if !reads_nulls && self.names().null_defaults().introduced_by(&version) {
+            if !reads_nulls && self.names().null_defaults().read_by(&version) {
                 continue;
             }
             let jazz = if version == self.owner_version.get() {
@@ -18008,18 +17995,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return None;
         }
         Some(transport.features() & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
-    }
-
-    /// Whether a migration made a column optional that an earlier version of
-    /// this store requires (SPEC 10.11): from then on a client without
-    /// [`crate::wire::FEATURE_NULL_DEFAULTS`] could read a null in it, so an
-    /// authority must not serve one.
-    pub fn relaxed_required_columns(&self) -> bool {
-        self.inner
-            .without_overlay()
-            .names()
-            .null_defaults()
-            .misread_by_older_clients()
     }
 
     /// Counts the changes of [`Db::encryption_stage`], from 0, so a caller
@@ -24550,30 +24525,21 @@ mod tests {
     /// Released once written; never changed.
     #[test]
     fn null_default_catalogue_cells_are_pinned() {
-        for (older, pinned) in [
-            (
-                false,
-                "0174016e07070707070707070707070707070707010d246e756c6c2d64656661756c740106",
-            ),
-            (
-                true,
-                "0174016e070707070707070707070707070707070113246e756c6c2d64656661756c742d6f6c6465720106",
-            ),
-        ] {
-            let default = crate::null_defaults::NullDefault {
-                table: "t".into(),
-                column: "n".into(),
-                since: crate::ids::SchemaVersionId::from_bytes([7; 16]),
-                default: crate::values::Sql::Integer(3),
-                older,
-            };
-            let cell = super::CatalogueCell::null_default(&default);
-            let bytes = postcard::to_allocvec(&cell).unwrap();
-            let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            assert_eq!(hex, pinned);
-            let read: super::CatalogueCell = postcard::from_bytes(&bytes).unwrap();
-            assert_eq!(read.as_null_default().unwrap(), Some(default));
-        }
+        let default = crate::null_defaults::NullDefault {
+            table: "t".into(),
+            column: "n".into(),
+            since: crate::ids::SchemaVersionId::from_bytes([7; 16]),
+            default: crate::values::Sql::Integer(3),
+        };
+        let cell = super::CatalogueCell::null_default(&default);
+        let bytes = postcard::to_allocvec(&cell).unwrap();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "0174016e07070707070707070707070707070707010d246e756c6c2d64656661756c740106"
+        );
+        let read: super::CatalogueCell = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(read.as_null_default().unwrap(), Some(default));
     }
 
     /// Alice's read may reach its deadline before the host arms it. Test

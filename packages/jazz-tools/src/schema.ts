@@ -149,16 +149,6 @@ export interface RequireOp<TDefault = unknown, TOldName extends string | undefin
   from: TOldName;
 }
 
-/** A required column becomes optional; the older schema reads its nulls as `backwardsDefault`. */
-export interface MakeOptionalOp<
-  TBackwardsDefault = unknown,
-  TOldName extends string | undefined = undefined,
-> {
-  _type: "makeOptional";
-  backwardsDefault: TBackwardsDefault;
-  from: TOldName;
-}
-
 export interface RenameOp<TOldName extends string = string> {
   _type: "rename";
   oldName: TOldName;

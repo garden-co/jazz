@@ -72,43 +72,41 @@ fn enum_variants_problem(produced: &ColumnSchema, target: &ColumnSchema) -> Opti
     })
 }
 
-/// Make `column` (its target name) required, or optional: every version reads
-/// a stored null either as null or as one default (SPEC 10.11), which only a
-/// plain column can do.
-fn change_optionality(
+/// Make optional `column` (its target name) required: the target reads a
+/// stored null as one default (SPEC 10.11), which only a plain column can do.
+fn require_column(
     columns: &mut BTreeMap<String, ColumnSchema>,
     source: &TableSchema,
     target: &TableSchema,
     column: &String,
-    to_optional: bool,
 ) -> Result<(), Error> {
     let refuse = |reason| Err(Error::InvalidCatalogueUpdate(reason));
     let Some(changed) = columns.get_mut(column) else {
-        return refuse("column whose optionality changes is unknown");
+        return refuse("column made required is unknown");
     };
     let Some(target_column) = target.columns.iter().find(|found| found.name == *column) else {
-        return refuse("column whose optionality changes is absent from target");
+        return refuse("column made required is absent from target");
     };
-    if optional(changed) == to_optional || optional(target_column) != to_optional {
-        return refuse("migration changes a column's optionality the wrong way");
+    let ValueType::Nullable(inner) = &changed.column_type else {
+        return refuse("column made required is not optional in the source");
+    };
+    if optional(target_column) {
+        return refuse("column made required is optional in the target");
     }
     if source.branch_by.contains(column) || target.branch_by.contains(column) {
         return refuse("a branch column's optionality is immutable");
     }
     if target.references.contains_key(column) {
-        return refuse("changing whether a reference is optional is not supported");
+        return refuse("making a reference required is not supported");
     }
     if target
         .merge_strategies
         .get(column)
         .is_some_and(|merge| *merge != crate::schema::MergeStrategy::Lww)
     {
-        return refuse("changing whether a merging column is optional is not supported");
+        return refuse("making a merging column required is not supported");
     }
-    changed.column_type = match &changed.column_type {
-        ValueType::Nullable(inner) => (**inner).clone(),
-        required => ValueType::Nullable(Box::new(required.clone())),
-    };
+    changed.column_type = (**inner).clone();
     Ok(())
 }
 
@@ -248,10 +246,7 @@ pub fn validate_migration_lens_between(
                     columns.insert(column.clone(), target_column.clone());
                 }
                 LensOp::RequireColumn { column, .. } => {
-                    change_optionality(&mut columns, source_table, target_table, column, false)?;
-                }
-                LensOp::RelaxColumn { column, .. } => {
-                    change_optionality(&mut columns, source_table, target_table, column, true)?;
+                    require_column(&mut columns, source_table, target_table, column)?;
                 }
                 LensOp::RejectSourceDelta { .. } => {}
             }
