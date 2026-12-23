@@ -97,10 +97,10 @@ pub enum DeploymentError {
         from: SchemaHash,
         to: SchemaHash,
         /// `table.column`, by the names after the migration.
-        column: String,
+        column: Box<str>,
         /// Both as an app author writes them.
-        deployed: String,
-        submitted: String,
+        deployed: Box<str>,
+        submitted: Box<str>,
     },
     #[error("invalid migration from {from} to {to}: {reason}")]
     InvalidMigration {
@@ -225,9 +225,9 @@ fn changed_require_default(deployed: &Lens, submitted: &Lens) -> Option<Deployme
         (before != *default).then(|| DeploymentError::ChangedRequireDefault {
             from: submitted.source_hash,
             to: submitted.target_hash,
-            column: format!("{table}.{column}"),
-            deployed: value_text(&before),
-            submitted: value_text(default),
+            column: format!("{table}.{column}").into(),
+            deployed: value_text(&before).into(),
+            submitted: value_text(default).into(),
         })
     })
 }
