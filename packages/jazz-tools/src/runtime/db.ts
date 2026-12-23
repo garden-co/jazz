@@ -80,7 +80,11 @@ import {
   runAfterPreparation,
   WritePreparation,
 } from "./write-preparation.js";
-import { nativeCoreErrorCode, unreadableTargetError } from "./native-runtime/native-error-code.js";
+import {
+  isRowNotHeld,
+  nativeCoreErrorCode,
+  unreadableTargetError,
+} from "./native-runtime/native-error-code.js";
 import { writeRow } from "./write-row.js";
 import {
   ComputedReadState,
@@ -163,6 +167,7 @@ import {
   type MemberAddress,
   type MemberRow,
 } from "../encryption/index.js";
+import { pendingSpace } from "../encryption/key-retry.js";
 import { pendingEncryption } from "../encryption/pending-handle.js";
 import { resolveSchemaSource } from "../schema-source.js";
 import type { BrowserEncryptionConfig } from "../encryption/browser-host.js";
@@ -4430,23 +4435,29 @@ export class Db {
         // An update stages against the row's current cells. When this
         // replica has not loaded the row yet (a fresh process, another
         // instance), read it through the caller's session and stage again;
-        // later writes wait behind this one, so their order holds.
-        if (nativeCoreErrorCode(error) !== "not_observed") throw error;
+        // later writes wait behind this one, so their order holds. A missing
+        // space key is `not_observed` too, but no read brings it: it is
+        // thrown on, so `runWrite` waits for the key as for any other write.
+        if (nativeCoreErrorCode(error) !== "not_observed" || pendingSpace(error)) throw error;
         // The read's row count is not the answer: this replica may filter
         // out a row it now holds, lacking the rows that grant the session
         // access, and only the authority decides whether the session may
-        // write it. Stage again whatever came back.
-        return loadRow(client, table, id, context?.readSession, normalized?.branch).then(() => {
-          try {
-            return submit(record);
-          } catch (retryError) {
-            // Still not held: the server sent no row, so it does not exist
-            // or the session may not read it, and the two are refused alike,
-            // with the denial's code, as the authority answers.
-            if (nativeCoreErrorCode(retryError) !== "not_observed") throw retryError;
-            throw unreadableTargetError("Update", table._table);
-          }
-        });
+        // write it. Stage again whatever came back, waiting here for a key
+        // the loaded row turns out to need.
+        return loadRow(client, table, id, context?.readSession, normalized?.branch).then(() =>
+          client.retryAfterKey(() => {
+            try {
+              return submit(record);
+            } catch (retryError) {
+              // Still not held: the server sent no row, so it does not exist
+              // or the session may not read it, and the two are refused alike,
+              // with the denial's code, as the authority answers. Any other
+              // failure says nothing about the row and is thrown as it is.
+              if (!isRowNotHeld(retryError)) throw retryError;
+              throw unreadableTargetError("Update", table._table);
+            }
+          }),
+        );
       }
     }
     return this.coverRootWrite(

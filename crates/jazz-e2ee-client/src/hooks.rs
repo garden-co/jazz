@@ -694,12 +694,19 @@ impl E2eeHooks for Hooks {
                 && table == SPACE_ROOTS
             {
                 let id = uuid::Uuid::from_bytes(*row).to_string();
-                if keys
+                if let Some(space) = keys
                     .held
                     .space(&id)
-                    .is_some_and(crate::spaces::has_unpublished)
+                    .filter(|space| crate::spaces::has_unpublished(space))
                 {
                     creations.refused.insert(id, error.clone());
+                    // Writes already sealed under its key may be accepted:
+                    // the background pass repairs them, or tells the app.
+                    self.shared
+                        .member_watch
+                        .borrow_mut()
+                        .background_requests
+                        .insert(space.address().clone());
                 }
             }
         }
@@ -973,7 +980,8 @@ impl E2eeHooks for Hooks {
                     && lookups.under_refused_key(&address, record.epoch_id)
                 {
                     self.shared
-                        .note_repairable(site.table, row_uuid, &address, name);
+                        .repairable
+                        .note(site.table, row_uuid, &address, name);
                 }
                 if let Some(space) = stale {
                     report(&mut outcome, notice(UnreadableCode::StaleSpace, &space));

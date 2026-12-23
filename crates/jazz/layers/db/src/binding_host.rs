@@ -1193,6 +1193,11 @@ pub fn mutation_error_parts(error: &Error, upstream: bool) -> (&'static str, Str
             "Write rejected by server authorization".to_owned(),
         ),
         (true, false) => ("permission_denied", error.message.clone()),
+        // The write may be in place: an app must not blindly make it again.
+        (false, _) if error.reason == Some(crate::options::Reason::OutcomeUnknown) => (
+            crate::options::Reason::OutcomeUnknown.as_str(),
+            error.message.clone(),
+        ),
         (false, _) => (error.code.as_str(), error.message.clone()),
     }
 }

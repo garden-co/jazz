@@ -251,8 +251,10 @@ another thread.
   `{"transaction", "message", "code", "reason", "denied", "serializable"}`,
   where `code` and `reason` are TS's `MutationErrorEvent`'s (`code`:
   `permission_denied`, `serialization_conflict`, `transaction_conflict`,
-  `client_clock_too_far_ahead` or `write_rejected`). Refusals from
-  before the first watch come first.
+  `client_clock_too_far_ahead`, `outcome_unknown` or `write_rejected`).
+  Refusals from before the first watch come first. With `outcome_unknown` the
+  server may have applied the write already: read the row before writing it
+  again.
 - Every watch (session, sync, mutation errors) ends when the app closes,
   whichever way (`shutdown`, `sign_out`, `delete_client_storage`): a last
   state `{"kind": "closed", "message"}` (UniFFI), or a last callback with
