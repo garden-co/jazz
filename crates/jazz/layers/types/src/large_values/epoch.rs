@@ -51,6 +51,22 @@ impl Cursor {
         }
     }
 
+    /// The cursor after edits that made a value of these lengths, the last
+    /// of which ended at these offsets.
+    pub fn after(len: u64, utf16_len: Option<u64>, end: u64, utf16_end: u64) -> Self {
+        Self {
+            len,
+            utf16_len: utf16_len.unwrap_or(0),
+            end,
+            utf16_end,
+        }
+    }
+
+    /// Where the last edit ended, in bytes and UTF-16 units.
+    pub fn end(&self) -> (u64, u64) {
+        (self.end, self.utf16_end)
+    }
+
     fn step(&mut self, edit: &ReplaceEdit) -> Result<(), Error> {
         let inserted = edit.insert_bytes.len() as u64;
         self.len = self
@@ -212,7 +228,16 @@ pub fn decode_edits(
     bytes: &[u8],
     limit: Option<usize>,
 ) -> Result<(Vec<ReplaceEdit>, Cursor), Error> {
-    let mut cursor = Cursor::new(len, utf16_len);
+    decode_edits_after(kind, Cursor::new(len, utf16_len), bytes, limit)
+}
+
+/// [`decode_edits`] for edits that follow those `cursor` has seen.
+pub fn decode_edits_after(
+    kind: LargeValueKind,
+    mut cursor: Cursor,
+    bytes: &[u8],
+    limit: Option<usize>,
+) -> Result<(Vec<ReplaceEdit>, Cursor), Error> {
     let mut reader = Reader { bytes, at: 0 };
     let mut edits = Vec::new();
     while reader.at < bytes.len() && limit.is_none_or(|limit| edits.len() < limit) {
@@ -287,7 +312,7 @@ pub fn decode_edits(
 }
 
 /// Whether `edits` over a tree of these lengths fit one epoch.
-pub(crate) fn fits_epoch(
+pub fn fits_epoch(
     kind: LargeValueKind,
     len: u64,
     utf16_len: Option<u64>,

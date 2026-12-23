@@ -525,7 +525,7 @@ impl Logical<'_> {
     }
 }
 
-fn corrupt(error: lv::Error) -> Error {
+pub(crate) fn corrupt(error: lv::Error) -> Error {
     Error::new(ErrorCode::Storage, format!("large value: {error}"))
 }
 
@@ -1154,6 +1154,20 @@ impl Chunks {
         );
     }
 
+    /// Drop from the cached epochs the edits [`trim_epoch`] dropped, once
+    /// its transaction committed.
+    pub(crate) fn trimmed(&self, epochs: &[Trimmed]) {
+        let mut state = self.state.lock().expect("chunk cache");
+        for trimmed in epochs {
+            if let Some(epoch) = state.epochs.get_mut(&trimmed.id)
+                && epoch.count > trimmed.count
+            {
+                epoch.count = trimmed.count;
+                epoch.edits = Bytes::copy_from_slice(&epoch.edits[..trimmed.bytes]);
+            }
+        }
+    }
+
     /// The epoch `id`: from the cache, or the file.
     async fn epoch(&self, id: i64) -> Result<CachedEpoch, Error> {
         let gone = || corrupt(lv::Error::MalformedScalar);
@@ -1747,6 +1761,67 @@ pub(crate) async fn intern<Driver: SqlConnection + Send>(
     Ok(id * SPAN + n as i64)
 }
 
+/// `_jazz_lv_form` names, for a cell whose edits a history truncation worked
+/// into the tree `root`, how many edits (`count`) a form replicas may still
+/// hold has over the same value, and where the last of them ended (`last`,
+/// and `last16` in UTF-16 units): what applying their next edits takes.
+/// Created by the first truncation that needs it.
+pub(crate) const FORM_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS _jazz_lv_form (tbl TEXT NOT NULL, id BLOB NOT NULL, \
+ key BLOB NOT NULL, col TEXT NOT NULL, count INTEGER NOT NULL, root BLOB NOT NULL, \
+ last INTEGER NOT NULL, last16 INTEGER NOT NULL, PRIMARY KEY (tbl, id, key, col, count)) \
+ WITHOUT ROWID;";
+
+/// Whether the store has the table [`FORM_DDL`] creates.
+pub(crate) async fn has_forms<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
+    crate::schema_objects::has_table(conn, "_jazz_lv_form").await
+}
+
+/// An epoch cut to its first `count` edits, `bytes` long.
+pub(crate) struct Trimmed {
+    id: i64,
+    count: usize,
+    bytes: usize,
+}
+
+/// Keep only the first `n` edits of epoch `id`: no cell names a later one.
+/// The caller passes the result to [`Chunks::trimmed`].
+pub(crate) async fn trim_epoch<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    id: i64,
+    n: usize,
+) -> Result<Trimmed, Error> {
+    let (base, held): (Vec<u8>, Vec<u8>) = conn
+        .cached_row(
+            "SELECT base, edits FROM _jazz_lv_epoch WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .await
+        .map_err(storage)?;
+    let base = lv::decode_large_value_ref(&base).map_err(corrupt)?;
+    let (kind, len, utf16_len) = (base.kind, base.byte_length, base.utf16_length);
+    let (kept, _) = epoch::decode_edits(kind, len, utf16_len, &held, Some(n)).map_err(corrupt)?;
+    let edits = epoch::encode_edits(kind, len, utf16_len, &kept).map_err(corrupt)?;
+    if !held.starts_with(&edits) {
+        return Err(corrupt(lv::Error::MalformedScalar));
+    }
+    let bytes = edits.len();
+    conn.execute(
+        "UPDATE _jazz_lv_epoch SET edits = ?2, count = ?3 WHERE id = ?1",
+        crate::storage::params![id, edits, n as i64],
+    )
+    .await
+    .map_err(storage)?;
+    Ok(Trimmed {
+        id,
+        count: n,
+        bytes,
+    })
+}
+
 pub(crate) async fn mark_unpushed<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     hash: &lv::ContentHash,
@@ -1767,7 +1842,7 @@ pub(crate) async fn mark_unpushed<Driver: SqlConnection + Send>(
 /// records an edge to each child, whether or not the child is stored yet;
 /// a new leaf is queued for the chunk store, if there is one.
 /// The caller verified `chunk` against its hash (or produced it).
-async fn store_chunk<Driver: SqlConnection + Send>(
+pub(crate) async fn store_chunk<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     chunks: &Chunks,
     cache: bool,
@@ -2390,6 +2465,9 @@ pub(crate) struct Possession {
     pub(crate) checked: bool,
     /// The roots of those readable versions' chunked values.
     pub(crate) roots: BTreeSet<[u8; 32]>,
+    /// Whether one of those versions had chunked values rewritten by a
+    /// history truncation: its writer may still name their old chunks.
+    pub(crate) rewritten: bool,
     /// Roots this commit's cells proved through receipts. Their receipts
     /// settle once the whole commit applies, so a later cell of the same
     /// commit sharing nodes with an earlier one is proved by them too.

@@ -23,7 +23,92 @@
 //! Reads at a past cut omit what was removed: the versions are gone.
 
 use super::*;
+use crate::db::sync::large_delta::{self, EarlierForm};
 use crate::db::sync::{Built, WireBase, WireOp};
+use jazz_types::large_values::{
+    ConsolidationContinuation, LargeValueRef, NodeRef, epoch::EPOCH_CELL_SPAN,
+};
+
+/// The most earlier forms of a value kept for replicas' next edits: one is
+/// added by each truncation whose value was edited since the one before.
+const EARLIER_FORMS: usize = 16;
+
+/// The value bytes one [`Db::removal_step`] rewrites before it stops:
+/// some tens of milliseconds of work.
+const STEP_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The size up to which a truncation reads a value whole and chunks it
+/// anew. A larger one has only its edits worked in, to bound the memory.
+const CHUNKED_ANEW_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The rows one [`Db::removal_step`] looks through for values that share an
+/// epoch with the rows removed.
+const SEARCH_ROWS: usize = 10_000;
+
+/// The most rows its last step reads again. With more, it goes by what the
+/// search counted, if no row that names the epoch was written meanwhile.
+const HOLDERS: usize = 1_000;
+
+/// How often a removal looks for them again because they changed meanwhile.
+const SEARCHES: u32 = 5;
+
+/// A truncation or erasure under way ([`Db::truncation`], [`Db::erasure`]).
+/// It changes nothing readers see until its last [`Db::removal_step`],
+/// which removes everything in one transaction; dropped before that, it
+/// removed nothing, and the same call starts over.
+pub struct RowRemoval {
+    removal: Removal,
+    table: String,
+    /// The stored table's name, once prepared.
+    stored: String,
+    ids: Vec<RowUuid>,
+    /// How many of `ids` are prepared.
+    prepared: usize,
+    /// Whether a row waits for its chunks to be fetched.
+    fetching: bool,
+    /// How many cells of each epoch with edits the prepared rows hold.
+    named: BTreeMap<i64, i64>,
+    /// The epochs other rows may share, and the rows (by stored table)
+    /// found to name one. Found rows are only where to look: the last step
+    /// checks that they account for every cell.
+    shared: BTreeSet<i64>,
+    holders: BTreeSet<(String, RowUuid)>,
+    /// What the search counted: for each of those epochs, how many cells of
+    /// rows not in `ids` name it, and the most edits one of them applies.
+    counted: BTreeMap<i64, (i64, i64)>,
+    /// Every write since the search began has a position above this one.
+    since: i64,
+    /// Where the search is: the table it reads next, after which row.
+    search: Option<(usize, After)>,
+    searches: u32,
+}
+
+/// How far a search is into a table: a current table goes by `rid`, its
+/// order on disk, and a history table by its key's `id`.
+#[derive(Clone)]
+enum After {
+    Start,
+    Rid(i64),
+    Id(Vec<u8>),
+}
+
+impl After {
+    fn sql(self) -> Sql {
+        match self {
+            After::Start => Sql::Null,
+            After::Rid(rid) => Sql::Integer(rid),
+            After::Id(id) => Sql::Blob(id),
+        }
+    }
+}
+
+/// What a finished [`RowRemoval`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Removed {
+    pub at: u64,
+    pub rows: Vec<RowUuid>,
+    pub versions_deleted: u64,
+}
 
 /// What [`Db::truncate_history`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +147,28 @@ fn base_truncated(table: &str, row: RowUuid, seq: u64) -> Error {
     )
 }
 
+/// A row's chunks are being fetched: the same call finds them later.
+fn chunks_wanted() -> Error {
+    Error::with_reason(
+        ErrorCode::Storage,
+        Reason::MissingChunks,
+        "long values of the rows are being read from the chunk store: retry".to_owned(),
+    )
+}
+
+/// A write that puts back a chunk only versions or edits a truncation
+/// removed still held.
+pub(crate) fn chunk_truncated(column: &str) -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        Reason::BaseTruncated,
+        format!(
+            "`{column}`: the write reuses part of an earlier value, which a history truncation \
+             removed"
+        ),
+    )
+}
+
 /// A write, restore or re-insert of an erased row.
 pub(crate) fn row_erased(table: &str, row: RowUuid) -> Error {
     Error::with_reason(
@@ -90,11 +197,49 @@ impl Removal {
     }
 }
 
-/// What one call removed.
-struct Removed {
-    at: u64,
-    rows: Vec<RowUuid>,
-    versions_deleted: u64,
+impl From<Removed> for HistoryTruncation {
+    fn from(removed: Removed) -> Self {
+        HistoryTruncation {
+            at: removed.at,
+            rows: removed.rows,
+            versions_deleted: removed.versions_deleted,
+        }
+    }
+}
+
+impl From<Removed> for RowErasure {
+    fn from(removed: Removed) -> Self {
+        RowErasure {
+            at: removed.at,
+            rows: removed.rows,
+            versions_deleted: removed.versions_deleted,
+        }
+    }
+}
+
+impl RowRemoval {
+    fn new(removal: Removal, table: &str, ids: &[RowUuid]) -> Self {
+        RowRemoval {
+            removal,
+            table: table.to_owned(),
+            stored: String::new(),
+            ids: ids.to_vec(),
+            prepared: 0,
+            fetching: false,
+            named: BTreeMap::new(),
+            shared: BTreeSet::new(),
+            holders: BTreeSet::new(),
+            counted: BTreeMap::new(),
+            since: 0,
+            search: None,
+            searches: 0,
+        }
+    }
+
+    /// Whether this removes the same rows the same way as `other`.
+    pub fn same_as(&self, other: &RowRemoval) -> bool {
+        self.removal == other.removal && self.table == other.table && self.ids == other.ids
+    }
 }
 
 impl<Driver: SqlConnection + Send> Db<Driver> {
@@ -106,6 +251,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// every older version is deleted, with the large-value chunks only
     /// those versions referenced (reclaimed by their refcounts, SPEC 19).
     /// Repeating the truncation before another write leaves it in place.
+    ///
+    /// Chunked values kept as edits over a tree are rewritten as trees of
+    /// their own, in the current version and its base: the edits, and what
+    /// they replaced, are stored no more. Replicas may hold the values as
+    /// they were; their next edits still apply ([`Store::earlier_forms`]).
+    /// A write that reuses a chunk only removed versions held is refused
+    /// with [`Reason::BaseTruncated`]. Rows an older version of Jazz
+    /// truncated are rewritten when they are truncated again.
     /// Ids the table does not hold are skipped. All rows go in one
     /// transaction.
     ///
@@ -119,21 +272,142 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ///   cells may derive from merge inputs kept in history, or one with
     ///   `branchBy`, whose branch views read frozen bases from history;
     /// - `Backpressure` while a cross-shard commit holds one of the rows,
-    ///   or one of them changed since sessions were last sent changes:
-    ///   retry later.
+    ///   or one of them changed since sessions were last sent changes, or
+    ///   rows sharing a long value with one keep changing: retry later.
     pub async fn truncate_history(
         &self,
         table: &str,
         ids: &[RowUuid],
     ) -> Result<HistoryTruncation, Error> {
+        self.finish_removal(self.truncation(table, ids))
+            .await
+            .map(Into::into)
+    }
+
+    /// [`Self::truncate_history`], to run by [`Self::removal_step`].
+    pub fn truncation(&self, table: &str, ids: &[RowUuid]) -> RowRemoval {
+        RowRemoval::new(Removal::Truncate, table, ids)
+    }
+
+    /// [`Self::erase_rows`], to run by [`Self::removal_step`].
+    pub fn erasure(&self, table: &str, ids: &[RowUuid]) -> RowRemoval {
+        RowRemoval::new(Removal::Erase, table, ids)
+    }
+
+    async fn finish_removal(&self, mut work: RowRemoval) -> Result<Removed, Error> {
+        loop {
+            if let Some(removed) = self.removal_step(&mut work).await? {
+                return Ok(removed);
+            }
+        }
+    }
+
+    /// The next part of `work`, some tens of milliseconds long, so that a
+    /// host can serve other sessions in between; what it did once it is
+    /// finished. The parts, in order:
+    ///
+    /// 1. A truncation rewrites long values stored as edits over a tree as
+    ///    trees without edits, each row in its own transaction. No row
+    ///    changes what it holds.
+    /// 2. If other rows share an epoch with the ones removed (rows given
+    ///    the same long value do), every table that may name it is searched
+    ///    for them, some rows at a time. No index leads from an epoch to
+    ///    its cells, and without them the edits only removed rows used
+    ///    would stay stored.
+    /// 3. One transaction removes everything, unless a cell of a shared
+    ///    epoch is in no row found: then the search starts over.
+    ///
+    /// With [`Self::deferring_chunk_fetches`] it fails with the
+    /// missing-chunks error while chunks are fetched; the same `work` goes
+    /// on afterwards.
+    pub async fn removal_step(&self, work: &mut RowRemoval) -> Result<Option<Removed>, Error> {
+        let declared = self.removal_table(work.removal, &work.table)?;
+        work.stored.clone_from(&declared.stored);
+        let inner = self.inner.without_overlay();
+        let mut rewritten = 0;
+        while let Some(id) = work.ids.get(work.prepared).copied() {
+            if rewritten >= STEP_BYTES {
+                return Ok(None);
+            }
+            let row = self
+                .fetching(&[], async || {
+                    inner.refuse_held(&[*id.0.as_bytes()])?;
+                    let mut bytes = 0;
+                    if work.removal == Removal::Truncate {
+                        let conn = inner.conn.clone();
+                        bytes = conn
+                            .db_scope("w", async || {
+                                let mut bytes = 0;
+                                for key in inner.branch_keys(&declared.stored, id).await? {
+                                    bytes += inner.consolidate_cells(&declared, id, &key).await?;
+                                }
+                                Ok::<_, Error>(bytes)
+                            })
+                            .await?;
+                    }
+                    let named = inner.epochs_of(&declared.stored, id).await?;
+                    Ok::<_, Error>((bytes, named))
+                })
+                .await;
+            match row {
+                Ok((bytes, named)) => {
+                    // At least a little for a row that needed nothing.
+                    rewritten += bytes.max(1024);
+                    for (epoch, (cells, _)) in named {
+                        *work.named.entry(epoch).or_default() += cells;
+                    }
+                }
+                Err(error) if crate::large::is_missing(&error) => work.fetching = true,
+                Err(error) => return Err(error),
+            }
+            work.prepared += 1;
+        }
+        if std::mem::take(&mut work.fetching) {
+            // Rows already rewritten are quick the next time.
+            work.prepared = 0;
+            work.named.clear();
+            return Err(chunks_wanted());
+        }
+        if !work.named.is_empty() {
+            let _operation = self.write_operation().await;
+            for (epoch, cells) in std::mem::take(&mut work.named) {
+                if inner
+                    .epoch_state(epoch)
+                    .await?
+                    .is_some_and(|(refs, _)| refs > cells)
+                {
+                    work.shared.insert(epoch);
+                }
+            }
+            if !work.shared.is_empty() {
+                inner.begin_search(work);
+                return Ok(None);
+            }
+        }
+        if work.search.is_some() {
+            let _operation = self.write_operation().await;
+            inner.search_holders(work).await?;
+            return Ok(None);
+        }
+        // A row edited since is rewritten with the rest.
         let removed = self
-            .run_history_removal(Removal::Truncate, table, ids)
+            .fetching(&[], async || self.run_history_removal(work).await)
             .await?;
-        Ok(HistoryTruncation {
-            at: removed.at,
-            rows: removed.rows,
-            versions_deleted: removed.versions_deleted,
-        })
+        if removed.is_none() {
+            work.searches += 1;
+            if work.searches >= SEARCHES {
+                return Err(Error::new(
+                    ErrorCode::Backpressure,
+                    format!(
+                        "rows sharing long values with rows of `{}` keep changing: nothing was \
+                         removed, retry later",
+                        work.table
+                    ),
+                ));
+            }
+            inner.begin_search(work);
+        }
+        Ok(removed)
     }
 
     /// Erase rows `ids` of table `table` (this handle's name for it), on
@@ -159,22 +433,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ///   or one of them changed since sessions were last sent changes:
     ///   retry later.
     pub async fn erase_rows(&self, table: &str, ids: &[RowUuid]) -> Result<RowErasure, Error> {
-        let removed = self.run_history_removal(Removal::Erase, table, ids).await?;
-        Ok(RowErasure {
-            at: removed.at,
-            rows: removed.rows,
-            versions_deleted: removed.versions_deleted,
-        })
+        self.finish_removal(self.erasure(table, ids))
+            .await
+            .map(Into::into)
     }
 
-    /// Validate and apply a batch of row history changes in one authority transaction.
-    async fn run_history_removal(
-        &self,
-        removal: Removal,
-        table: &str,
-        ids: &[RowUuid],
-    ) -> Result<Removed, Error> {
-        let _operation = self.write_operation().await;
+    /// Table `table`, if this store may remove its rows' history.
+    fn removal_table(&self, removal: Removal, table: &str) -> Result<Table, Error> {
         let inner = self.inner.without_overlay();
         if !inner.authority.get() {
             return Err(Error::new(
@@ -216,6 +481,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 column.name
             )));
         }
+        Ok(declared)
+    }
+
+    /// Validate and apply a batch of row history changes in one authority
+    /// transaction, or nothing (`None`) when an epoch the rows share is
+    /// named by a cell of no row in `work.holders`: it is then in
+    /// `work.shared`. The caller holds the write lease.
+    async fn run_history_removal(&self, work: &mut RowRemoval) -> Result<Option<Removed>, Error> {
+        let (removal, table) = (work.removal, work.table.clone());
+        let (table, ids) = (table.as_str(), work.ids.clone());
+        let inner = self.inner.without_overlay();
+        let declared = self.removal_table(removal, table)?;
         let stored = declared.stored.clone();
         let rows: Vec<[u8; 16]> = ids.iter().map(|id| *id.0.as_bytes()).collect();
         inner.refuse_held(&rows)?;
@@ -239,6 +516,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let mark = inner.changed.borrow().len();
         inner.cover_commit_seq().await?;
         let conn = inner.conn.clone();
+        let mut unaccounted = false;
         let removed = conn
             .db_scope("w", async || {
                 let mut removed = Removed {
@@ -246,8 +524,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     rows: Vec::new(),
                     versions_deleted: 0,
                 };
-                for id in ids {
+                let mut epochs = BTreeSet::new();
+                for id in &ids {
                     let keys = inner.branch_keys(&stored, *id).await?;
+                    epochs.extend(inner.epochs_of(&declared.stored, *id).await?.into_keys());
                     let mut any = false;
                     for key in keys {
                         let deleted = match removal {
@@ -267,22 +547,26 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         removed.rows.push(*id);
                     }
                 }
-                Ok::<_, Error>(removed)
+                let trimmed = inner.trim_epochs(epochs, work, &mut unaccounted).await?;
+                Ok::<_, Error>((removed, trimmed))
             })
             .await;
         match removed {
-            Ok(mut removed) => {
+            Ok((mut removed, trimmed)) => {
                 if inner.changed.borrow().len() > mark {
                     inner.seq.set(inner.seq.get().max(seq));
                 } else if removal == Removal::Truncate {
                     removed.at = inner.seq.get();
                 }
-                drop(_operation);
+                inner.chunks.trimmed(&trimmed);
                 self.notify().await;
-                Ok(removed)
+                Ok(Some(removed))
             }
             Err(error) => {
                 inner.changed.borrow_mut().truncate(mark);
+                if unaccounted {
+                    return Ok(None);
+                }
                 Err(error)
             }
         }
@@ -322,6 +606,498 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await
             .optional()
             .map_err(storage)
+    }
+
+    /// The columns of stored table `stored` that may hold chunked values.
+    fn chunked_columns(&self, stored: &str) -> Vec<String> {
+        self.physical()
+            .tables
+            .get(stored)
+            .map_or(Vec::new(), |table| {
+                table
+                    .stored()
+                    .filter(|column| crate::large::large_capable(column))
+                    .map(|column| column.stored.clone())
+                    .collect()
+            })
+    }
+
+    /// The chunked cells of row `row`'s current version on `key` that apply
+    /// edits: each one's stored column and cell. Edits later in their epochs
+    /// are dropped by [`Self::trim_epochs`].
+    async fn edited_cells(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<Vec<(String, i64)>, Error> {
+        let mut edited = Vec::new();
+        for column in self.chunked_columns(&table.stored) {
+            let name = quote(&column);
+            let cell: Option<i64> = self
+                .conn
+                .cached_row(
+                    &format!(
+                        "SELECT CASE typeof({name}) WHEN 'integer' THEN \
+                         nullif({name} % {EPOCH_CELL_SPAN}, 0) + \
+                         {name} / {EPOCH_CELL_SPAN} * {EPOCH_CELL_SPAN} END \
+                         FROM {} WHERE id = ?1 AND _branch = ?2",
+                        quote(&table.stored)
+                    ),
+                    crate::storage::params![row.0.as_bytes().to_vec(), key],
+                    |r| r.get(0),
+                )
+                .await
+                .map_err(storage)?;
+            if let Some(cell) = cell {
+                edited.push((column, cell));
+            }
+        }
+        Ok(edited)
+    }
+
+    /// `value`, stored with edits, as a cell without any: they are worked
+    /// into a new tree.
+    pub(crate) async fn consolidated_cell(
+        &self,
+        value: &LargeValueRef,
+    ) -> Result<(i64, NodeRef), Error> {
+        // Chunked as a new value is, the tree holds every chunk a replica
+        // finds unchanged in its own copy, and may leave out of a write. An
+        // edit worked into a tree can leave other chunks around it.
+        let prepared = if value.byte_length <= CHUNKED_ANEW_BYTES {
+            let bytes = self.chunks.value_bytes(value).await?;
+            jazz_types::large_values::prepare(value.kind, &bytes).map_err(crate::large::corrupt)?
+        } else {
+            let mut continuation =
+                ConsolidationContinuation::new(value.clone()).map_err(crate::large::corrupt)?;
+            loop {
+                if let Some(prepared) = self.chunks.run(|inputs| continuation.step(inputs)).await? {
+                    break prepared;
+                }
+            }
+        };
+        for chunk in &prepared.staged_chunks {
+            crate::large::store_chunk(&self.conn, &self.chunks, true, chunk).await?;
+        }
+        let cell = crate::large::intern(&self.conn, &self.chunks, &prepared.value_ref).await?;
+        Ok((cell, prepared.value_ref.root))
+    }
+
+    /// Work the edits of row `row`'s chunked values on `key` into their
+    /// trees, so that nothing stored for it holds what they replaced, and
+    /// note the forms replicas hold them in: their next edits still apply
+    /// ([`Self::earlier_forms`]). Returns the size of the values rewritten.
+    async fn consolidate_cells(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<u64, Error> {
+        let id = row.0.as_bytes().to_vec();
+        let mut bytes = 0;
+        for (column, cell) in self.edited_cells(table, row, key).await? {
+            let value = self.chunks.descriptor(cell).await?;
+            bytes += value.byte_length;
+            let count = value.edit_tail.len();
+            let end = large_delta::last_end(&value).ok_or_else(|| {
+                crate::large::corrupt(jazz_types::large_values::Error::MalformedScalar)
+            })?;
+            let mut forms = vec![EarlierForm { count, end }];
+            // Forms from before an earlier truncation had these edits too.
+            forms.extend(
+                self.earlier_forms((&table.stored, row, key), &column, &value)
+                    .await?
+                    .into_iter()
+                    .map(|form| EarlierForm {
+                        count: form.count + count,
+                        end,
+                    }),
+            );
+            let (fresh, root) = self.consolidated_cell(&value).await?;
+            self.exec(
+                &format!(
+                    "UPDATE {} SET {} = ?1 WHERE id = ?2 AND _branch = ?3",
+                    quote(&table.stored),
+                    quote(&column)
+                ),
+                crate::storage::params![fresh, id.clone(), key],
+            )
+            .await
+            .map_err(storage)?;
+            self.conn
+                .execute_batch(crate::large::FORM_DDL)
+                .await
+                .map_err(storage)?;
+            self.exec(
+                "DELETE FROM _jazz_lv_form WHERE tbl = ?1 AND id = ?2 AND key = ?3 AND col = ?4",
+                crate::storage::params![table.stored.clone(), id.clone(), key, column.clone()],
+            )
+            .await
+            .map_err(storage)?;
+            for form in forms.iter().take(EARLIER_FORMS) {
+                self.exec(
+                    "INSERT INTO _jazz_lv_form (tbl, id, key, col, count, root, last, last16) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    crate::storage::params![
+                        table.stored.clone(),
+                        id.clone(),
+                        key,
+                        column.clone(),
+                        form.count as i64,
+                        root.object_hash.0.to_vec(),
+                        form.end.0 as i64,
+                        form.end.1 as i64
+                    ],
+                )
+                .await
+                .map_err(storage)?;
+            }
+        }
+        self.forget_current(&table.stored, row, key);
+        Ok(bytes)
+    }
+
+    /// The references to epoch `id` and its edits, if both are above zero.
+    async fn epoch_state(&self, id: i64) -> Result<Option<(i64, i64)>, Error> {
+        self.conn
+            .cached_row(
+                "SELECT refs, count FROM _jazz_lv_epoch \
+                 WHERE id = ?1 AND refs > 0 AND count > 0",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .await
+            .optional()
+            .map_err(storage)
+    }
+
+    /// The epochs that row `row`'s versions in stored table `stored` name,
+    /// on any branch: how many of its cells name each, and the most edits
+    /// one of them applies.
+    async fn epochs_of(
+        &self,
+        stored: &str,
+        row: RowUuid,
+    ) -> Result<BTreeMap<i64, (i64, i64)>, Error> {
+        let mut epochs: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        for column in self.chunked_columns(stored) {
+            let name = quote(&column);
+            for table in [stored.to_owned(), format!("{stored}__h")] {
+                let mut statement = self
+                    .conn
+                    .prepare(
+                        &format!(
+                            "SELECT {name} / {EPOCH_CELL_SPAN}, count(*), \
+                             max({name} % {EPOCH_CELL_SPAN}) FROM {} \
+                             WHERE id = ?1 AND typeof({name}) = 'integer' GROUP BY 1",
+                            quote(&table)
+                        ),
+                        true,
+                    )
+                    .map_err(storage)?;
+                let found: Vec<(i64, i64, i64)> = statement
+                    .query_map([row.0.as_bytes().to_vec()], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .await
+                    .map_err(storage)?
+                    .collect::<_>()
+                    .await
+                    .map_err(storage)?;
+                for (epoch, cells, most) in found {
+                    let entry = epochs.entry(epoch).or_default();
+                    *entry = (entry.0 + cells, entry.1.max(most));
+                }
+            }
+        }
+        Ok(epochs)
+    }
+
+    fn begin_search(&self, work: &mut RowRemoval) {
+        work.search = Some((0, After::Start));
+        work.holders.clear();
+        work.counted.clear();
+        // A part held for a cross-shard commit may still land at its hold.
+        let held = self.shard.borrow().lowest_hold();
+        work.since = held.map_or(self.seq.get(), |held| self.seq.get().min(held - 1)) as i64;
+    }
+
+    /// Look through the next [`SEARCH_ROWS`] rows for ones that name an
+    /// epoch of `work.shared`.
+    async fn search_holders(&self, work: &mut RowRemoval) -> Result<(), Error> {
+        let Some((at, after)) = work.search.take() else {
+            return Ok(());
+        };
+        let tables: Vec<String> = self.physical().tables.keys().cloned().collect();
+        let Some(stored) = tables.get(at / 2) else {
+            return Ok(());
+        };
+        let columns = self.chunked_columns(stored);
+        let next = Some((at + 1, After::Start));
+        if columns.is_empty() {
+            work.search = next;
+            return Ok(());
+        }
+        let current = at % 2 == 0;
+        let (table, key) = if current {
+            (quote(stored), "rid")
+        } else {
+            (quote(&format!("{stored}__h")), "id")
+        };
+        let after = match after {
+            After::Start if current => After::sql(After::Rid(0)),
+            After::Start => After::sql(After::Id(Vec::new())),
+            after => After::sql(after),
+        };
+        // The rows removed are read once they are.
+        let removed: BTreeSet<RowUuid> = if *stored == work.stored {
+            work.ids.iter().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        // The page ends with a row, whose versions stay together.
+        let last: Option<After> = self
+            .conn
+            .cached_row(
+                &format!(
+                    "SELECT {key} FROM {table} WHERE {key} > ?1 ORDER BY {key} LIMIT 1 OFFSET ?2"
+                ),
+                crate::storage::params![after.clone(), SEARCH_ROWS as i64 - 1],
+                |r| {
+                    Ok(if current {
+                        After::Rid(r.get(0)?)
+                    } else {
+                        After::Id(r.get(0)?)
+                    })
+                },
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        let to = if last.is_some() {
+            format!("AND {key} <= ?2")
+        } else {
+            "AND ?2 IS NULL".to_owned()
+        };
+        let until = last.clone().map_or(Sql::Null, After::sql);
+        for column in columns {
+            let name = quote(&column);
+            let mut statement = self
+                .conn
+                .prepare(
+                    &format!(
+                        "SELECT id, {name} / {EPOCH_CELL_SPAN}, {name} % {EPOCH_CELL_SPAN} \
+                         FROM {table} \
+                         WHERE {key} > ?1 {to} AND typeof({name}) = 'integer'"
+                    ),
+                    true,
+                )
+                .map_err(storage)?;
+            let found: Vec<(Vec<u8>, i64, i64)> = statement
+                .query_map(crate::storage::params![after.clone(), until.clone()], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .await
+                .map_err(storage)?
+                .collect::<_>()
+                .await
+                .map_err(storage)?;
+            for (id, epoch, edits) in found {
+                if !work.shared.contains(&epoch) {
+                    continue;
+                }
+                let Ok(id) = <[u8; 16]>::try_from(id.as_slice()) else {
+                    continue;
+                };
+                let row = RowUuid::from_bytes(id);
+                if removed.contains(&row) {
+                    continue;
+                }
+                let entry = work.counted.entry(epoch).or_default();
+                *entry = (entry.0 + 1, entry.1.max(edits));
+                // One more than are read again says that there are more.
+                if work.holders.len() <= HOLDERS {
+                    work.holders.insert((stored.clone(), row));
+                }
+            }
+        }
+        work.search = last.map_or(next, |last| Some((at, last)));
+        Ok(())
+    }
+
+    /// The rows with a current version above position `since`, in the tables
+    /// that may hold chunked values.
+    async fn written_since(&self, since: i64) -> Result<Vec<(String, RowUuid)>, Error> {
+        let mut rows = Vec::new();
+        for stored in self.physical().tables.keys() {
+            if self.chunked_columns(stored).is_empty() {
+                continue;
+            }
+            let mut statement = self
+                .conn
+                .prepare(
+                    &format!("SELECT id FROM {} WHERE _clock > ?1", quote(stored)),
+                    true,
+                )
+                .map_err(storage)?;
+            let found: Vec<Vec<u8>> = statement
+                .query_map([since], |r| r.get(0))
+                .await
+                .map_err(storage)?
+                .collect::<_>()
+                .await
+                .map_err(storage)?;
+            rows.extend(
+                found
+                    .iter()
+                    .filter_map(|id| <[u8; 16]>::try_from(id.as_slice()).ok())
+                    .map(|id| (stored.clone(), RowUuid::from_bytes(id))),
+            );
+        }
+        Ok(rows)
+    }
+
+    /// Drop the edits no cell names any more from those of `epochs` that
+    /// rows other than the ones just removed still use: a row given the
+    /// same value shares its epoch, and would keep the removed rows' edits.
+    /// What those rows hold does not change. Returns the epochs trimmed,
+    /// which the caller reports ([`crate::large::Chunks::trimmed`])
+    /// once the transaction committed. Fails, `unaccounted` set, unless the
+    /// search found every cell that names one.
+    async fn trim_epochs(
+        &self,
+        epochs: BTreeSet<i64>,
+        work: &mut RowRemoval,
+        unaccounted: &mut bool,
+    ) -> Result<Vec<crate::large::Trimmed>, Error> {
+        let mut left: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        for id in epochs {
+            if let Some(state) = self.epoch_state(id).await? {
+                left.insert(id, state);
+            }
+        }
+        if left.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut named: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
+        let mut read: BTreeSet<(String, RowUuid)> = work
+            .ids
+            .iter()
+            .map(|row| (work.stored.clone(), *row))
+            .collect();
+        if work.holders.len() > HOLDERS {
+            // A row that names one and was written since may have been
+            // counted as it was. A cell that went leaves the count too high.
+            for row in self.written_since(work.since).await? {
+                if !read.contains(&row)
+                    && self
+                        .epochs_of(&row.0, row.1)
+                        .await?
+                        .keys()
+                        .any(|epoch| left.contains_key(epoch))
+                {
+                    *unaccounted = true;
+                }
+            }
+            named.clone_from(&work.counted);
+        } else {
+            read.extend(work.holders.iter().cloned());
+        }
+        for (stored, row) in &read {
+            for (epoch, (cells, most)) in self.epochs_of(stored, *row).await? {
+                let entry = named.entry(epoch).or_default();
+                *entry = (entry.0 + cells, entry.1.max(most));
+            }
+        }
+        let mut trimmed = Vec::new();
+        for (id, (refs, count)) in left {
+            match named.get(&id) {
+                Some(&(cells, most)) if cells == refs => {
+                    if most < count {
+                        trimmed
+                            .push(crate::large::trim_epoch(&self.conn, id, most as usize).await?);
+                    }
+                }
+                _ => {
+                    work.shared.insert(id);
+                    *unaccounted = true;
+                }
+            }
+        }
+        if *unaccounted {
+            return Err(Error::new(
+                ErrorCode::Backpressure,
+                "a row sharing a long value with a removed one is not accounted for",
+            ));
+        }
+        Ok(trimmed)
+    }
+
+    /// Whether a truncation rewrote a chunked value of row `row` on `key`.
+    pub(crate) async fn has_earlier_forms(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<bool, Error> {
+        if !crate::large::has_forms(&self.conn).await? {
+            return Ok(false);
+        }
+        self.conn
+            .cached_row(
+                "SELECT EXISTS (SELECT 1 FROM _jazz_lv_form \
+                 WHERE tbl = ?1 AND id = ?2 AND key = ?3)",
+                crate::storage::params![table.to_owned(), row.0.as_bytes().to_vec(), key],
+                |r| r.get(0),
+            )
+            .await
+            .map_err(storage)
+    }
+
+    /// The forms replicas may hold `value`'s tree in, from before a
+    /// truncation worked their edits into it.
+    pub(crate) async fn earlier_forms(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        column: &str,
+        value: &LargeValueRef,
+    ) -> Result<Vec<EarlierForm>, Error> {
+        if !crate::large::has_forms(&self.conn).await? {
+            return Ok(Vec::new());
+        }
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT count, last, last16 FROM _jazz_lv_form \
+                 WHERE tbl = ?1 AND id = ?2 AND key = ?3 AND col = ?4 AND root = ?5 \
+                 ORDER BY count",
+                true,
+            )
+            .map_err(storage)?;
+        let forms: Vec<(i64, i64, i64)> = statement
+            .query_map(
+                crate::storage::params![
+                    table.to_owned(),
+                    row.0.as_bytes().to_vec(),
+                    key,
+                    column.to_owned(),
+                    value.root.object_hash.0.to_vec()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .await
+            .map_err(storage)?
+            .collect::<_>()
+            .await
+            .map_err(storage)?;
+        Ok(forms
+            .into_iter()
+            .map(|(count, last, last16)| EarlierForm {
+                count: count as usize,
+                end: (last as u64, last16 as u64),
+            })
+            .collect())
     }
 
     /// Give row `row` on `key` a truncation's version at `seq` and delete
@@ -366,10 +1142,33 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 )
                 .await
                 .map_err(storage)?;
-            if more == 0 {
+            // Edits over a tree keep what they replaced, so a value with
+            // some is history too.
+            if more == 0 && self.edited_cells(table, row, key).await?.is_empty() {
+                // The base holds what the row holds, but an older version's
+                // truncation left it as edits: it takes the row's cells.
+                for column in self.chunked_columns(&table.stored) {
+                    let name = quote(&column);
+                    let current = format!(
+                        "(SELECT {name} FROM {} WHERE id = ?1 AND _branch = ?2)",
+                        quote(&table.stored)
+                    );
+                    self.exec(
+                        &format!(
+                            "UPDATE {history} SET {name} = {current} \
+                             WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
+                             AND _clock BETWEEN 0 AND ?3 - 1 AND typeof({name}) = 'integer' \
+                             AND typeof({current}) = 'integer' AND {name} <> {current}"
+                        ),
+                        crate::storage::params![id.clone(), key, kept],
+                    )
+                    .await
+                    .map_err(storage)?;
+                }
                 return Ok(Some(0));
             }
         }
+        self.consolidate_cells(table, row, key).await?;
         // The version superseded stays in history, as the base of writes
         // made over it: it holds what the row holds now.
         self.snapshot(false, table, row, key, seq).await?;
@@ -491,6 +1290,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         .await
         .map_err(storage)?;
         self.forget_current(&table.stored, row, key);
+        if crate::large::has_forms(&self.conn).await? {
+            self.exec(
+                "DELETE FROM _jazz_lv_form WHERE tbl = ?1 AND id = ?2 AND key = ?3",
+                crate::storage::params![table.stored.clone(), id.clone(), key],
+            )
+            .await
+            .map_err(storage)?;
+        }
         let deleted = self
             .exec(
                 &format!(

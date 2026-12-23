@@ -71,12 +71,34 @@ impl From<jazz::db::RowErasure> for RowsResponse {
     }
 }
 
+/// What either route answers, with status 503, when it did part of the work
+/// and the same request goes on with the rest: a Durable Object serves
+/// nothing else during a request, so it splits a long one. Nothing is
+/// removed until a request answers 200.
+#[derive(Debug, Serialize)]
+pub struct Unfinished {
+    error: &'static str,
+    unfinished: bool,
+}
+
+impl Default for Unfinished {
+    fn default() -> Self {
+        Self {
+            error: "part of the work is done and nothing is removed yet: send the request again",
+            unfinished: true,
+        }
+    }
+}
+
 /// The HTTP status a store's refusal answers with: a refusal the caller
 /// may retry (a row held by a cross-shard commit, or changed since the
-/// last tick) 503; an unknown or unsupported table 400; a store that is
+/// last tick, or whose chunks are being fetched) 503; an unknown or unsupported table 400; a store that is
 /// not the authority 409.
 pub fn refusal_status(error: &jazz::db::Error) -> u16 {
     use jazz::db::ErrorCode;
+    if error.reason == Some(jazz::db::Reason::MissingChunks) {
+        return 503;
+    }
     match error.code {
         ErrorCode::Backpressure => 503,
         ErrorCode::Schema | ErrorCode::Query => 400,

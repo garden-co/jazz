@@ -82,6 +82,48 @@ pub(crate) fn apply(base: &LargeValueRef, delta: &WireDelta) -> Option<LargeValu
     })
 }
 
+/// A form a value had before its edits were worked into its tree: how many
+/// edits, and where the last one ended (bytes, UTF-16 units).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EarlierForm {
+    pub count: usize,
+    pub end: (u64, u64),
+}
+
+/// [`apply`] where the sender holds `base` in one of its earlier `forms`:
+/// its new edits, over the form held here.
+pub(crate) fn apply_over(
+    base: &LargeValueRef,
+    forms: &[EarlierForm],
+    delta: &WireDelta,
+) -> Option<LargeValueRef> {
+    let form = forms
+        .iter()
+        .find(|form| form.count + base.edit_tail.len() == delta.base as usize)?;
+    let (tree, edits) = split(base)?;
+    let (mut edit_tail, mut cursor) =
+        epoch::decode_edits(tree.kind, tree.byte_length, tree.utf16_length, &edits, None).ok()?;
+    if edit_tail.is_empty() {
+        cursor = epoch::Cursor::after(cursor.len, tree.utf16_length, form.end.0, form.end.1);
+    }
+    let (more, cursor) = epoch::decode_edits_after(tree.kind, cursor, &delta.edits, None).ok()?;
+    edit_tail.extend(more);
+    Some(LargeValueRef {
+        byte_length: cursor.len,
+        utf16_length: tree.utf16_length.map(|_| cursor.utf16_len),
+        edit_tail,
+        ..tree
+    })
+}
+
+/// Where the last of `value`'s edits ended.
+pub(crate) fn last_end(value: &LargeValueRef) -> Option<(u64, u64)> {
+    let (tree, edits) = split(value)?;
+    let (_, cursor) =
+        epoch::decode_edits(tree.kind, tree.byte_length, tree.utf16_length, &edits, None).ok()?;
+    Some(cursor.end())
+}
+
 /// The innermost value of a cell, and how many nullable wrappers it is in.
 pub(crate) fn unwrap(value: &mut Value) -> (&mut Value, u8) {
     let mut depth = 0;

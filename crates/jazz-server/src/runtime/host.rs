@@ -13,6 +13,12 @@ use jazz::account_registry::{AccountCommand, AccountCommandResult, Principal};
 
 type JobReply<T> = oneshot::Sender<Result<T, String>>;
 
+/// What one step of a truncation or erasure answers.
+pub(in crate::runtime) enum RemovalStep {
+    More(Box<jazz::db::RowRemoval>),
+    Done(Result<jazz::db::Removed, jazz::db::Error>),
+}
+
 pub(super) enum Job {
     Open(
         bool,
@@ -46,16 +52,13 @@ pub(super) enum Job {
         JobReply<(usize, Result<(), CatalogueApplyError>)>,
     ),
     Reload(JobReply<()>),
-    TruncateHistory(
-        String,
-        Vec<jazz::ids::RowUuid>,
-        JobReply<Result<jazz::db::HistoryTruncation, jazz::db::Error>>,
-    ),
-    EraseRows(
-        String,
-        Vec<jazz::ids::RowUuid>,
-        JobReply<Result<jazz::db::RowErasure, jazz::db::Error>>,
-    ),
+    BeginRemoval {
+        erase: bool,
+        table: String,
+        ids: Vec<jazz::ids::RowUuid>,
+        reply: JobReply<jazz::db::RowRemoval>,
+    },
+    RemovalStep(Box<jazz::db::RowRemoval>, JobReply<RemovalStep>),
     Encrypts(JobReply<bool>),
     Registry(JobReply<bool>),
     Sheds(JobReply<EgressSheds>),
@@ -134,11 +137,27 @@ impl Job {
             Self::Reload(reply) => {
                 let _ = reply.send(owner.reload_catalogue());
             }
-            Self::TruncateHistory(table, ids, reply) => {
-                let _ = reply.send(Ok(block_on(owner.db.truncate_history(&table, &ids))));
+            Self::BeginRemoval {
+                erase,
+                table,
+                ids,
+                reply,
+            } => {
+                let _ = reply.send(Ok(if erase {
+                    owner.db.erasure(&table, &ids)
+                } else {
+                    owner.db.truncation(&table, &ids)
+                }));
             }
-            Self::EraseRows(table, ids, reply) => {
-                let _ = reply.send(Ok(block_on(owner.db.erase_rows(&table, &ids))));
+            // It doesn't wait for the chunk store on this thread, which
+            // serves every session.
+            Self::RemovalStep(mut work, reply) => {
+                let step = block_on(owner.db.deferring_handle().removal_step(&mut work));
+                let _ = reply.send(Ok(match step {
+                    Ok(None) => RemovalStep::More(work),
+                    Ok(Some(removed)) => RemovalStep::Done(Ok(removed)),
+                    Err(error) => RemovalStep::Done(Err(error)),
+                }));
             }
             Self::Encrypts(reply) => {
                 let _ = reply.send(Ok(owner.encrypts()));
@@ -2542,8 +2561,32 @@ impl ServerRuntimeHandle {
         table: String,
         ids: Vec<jazz::ids::RowUuid>,
     ) -> Result<Result<jazz::db::HistoryTruncation, jazz::db::Error>, String> {
-        self.request(|reply| Job::TruncateHistory(table, ids, reply))
-            .await
+        Ok(self.remove_rows(false, table, ids).await?.map(Into::into))
+    }
+
+    /// Run a truncation or erasure in steps, so other sessions are served
+    /// in between.
+    async fn remove_rows(
+        &self,
+        erase: bool,
+        table: String,
+        ids: Vec<jazz::ids::RowUuid>,
+    ) -> Result<Result<jazz::db::Removed, jazz::db::Error>, String> {
+        let mut work = Box::new(
+            self.request(|reply| Job::BeginRemoval {
+                erase,
+                table,
+                ids,
+                reply,
+            })
+            .await?,
+        );
+        loop {
+            match self.request(|reply| Job::RemovalStep(work, reply)).await? {
+                RemovalStep::More(rest) => work = rest,
+                RemovalStep::Done(result) => return Ok(result),
+            }
+        }
     }
 
     /// Erase rows `ids` of table `table` ([`jazz::db::Db::erase_rows`]):
@@ -2553,8 +2596,7 @@ impl ServerRuntimeHandle {
         table: String,
         ids: Vec<jazz::ids::RowUuid>,
     ) -> Result<Result<jazz::db::RowErasure, jazz::db::Error>, String> {
-        self.request(|reply| Job::EraseRows(table, ids, reply))
-            .await
+        Ok(self.remove_rows(true, table, ids).await?.map(Into::into))
     }
 
     /// The store's catalogue: every schema, lens and permissions revision.
