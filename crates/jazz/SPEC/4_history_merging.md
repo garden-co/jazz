@@ -161,6 +161,10 @@ the order the versions were admitted in nor on whether the store has reopened
 since. It applies to every client's writes, whichever version they were made
 under. So a text strategy a later version adds to an existing column takes
 effect, and one it drops does not stop the column merging.
+In a table any admitted version declares latest-only (§4.9) another
+version's text strategy does not apply: a write there never merges, and the
+table holds no chunked value, which a merging column makes of far shorter
+texts.
 
 An editor can write the column as a text edit (`LargeValueUpdate::TextEdit`;
 `editedFrom` on `update` in TypeScript): its whole new text, and the value

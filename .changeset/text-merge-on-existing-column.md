@@ -11,3 +11,5 @@ If your app has such a column, you'll notice after upgrading the server:
 - Edits already lost don't come back.
 
 Removing a text merge in a later schema version doesn't stop the column merging.
+
+Tables that any schema version declares `.history("latest")` are the exception: there, a text merge from another version doesn't apply.
