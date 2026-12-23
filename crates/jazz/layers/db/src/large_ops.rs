@@ -441,7 +441,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
         column: &str,
         (from, to): (sync::Rank, sync::Rank),
-        reader: Option<AuthorSubject>,
+        reader: Option<&Principal>,
         policies: &Schema,
     ) -> Result<Vec<LargeValueDeltaSplice>, Error> {
         let table = &t.name;
@@ -458,16 +458,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .ok_or_else(|| not_large(table, column))?;
         let text = crate::large::kind(col) != lv::LargeValueKind::Bytes;
         // Losing read access takes effect at once, for earlier versions too.
-        if let Some(author) = reader
+        if let Some(reader) = reader
             && !self
-                .check_in(
-                    policies,
-                    governed,
-                    row,
-                    &[],
-                    &Principal::registered(author),
-                    Operation::Select,
-                )
+                .check_in(policies, governed, row, &[], reader, Operation::Select)
                 .await?
         {
             return Err(Error::new(
@@ -477,17 +470,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let mut cells = Vec::with_capacity(2);
         for at in [from, to] {
-            if let Some(author) = reader
+            if let Some(reader) = reader
                 && !self
-                    .check_version(
-                        policies,
-                        governed,
-                        row,
-                        &[],
-                        at,
-                        &Principal::registered(author),
-                        Operation::Select,
-                    )
+                    .check_version(policies, governed, row, &[], at, reader, Operation::Select)
                     .await?
             {
                 return Err(Error::new(
@@ -1027,7 +1012,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     row,
                     column,
                     ((from, None), (to, None)),
-                    inner.reader().map(|principal| principal.author),
+                    inner.reader().as_ref(),
                     schema.policy_schema(),
                 )
                 .await
