@@ -185,11 +185,12 @@ impl ServerBuilder {
         self
     }
 
+    /// Experimental.
     /// Serve thin clients' one-shot queries on `workers` read workers beside
     /// the store thread, so a slow query holds up neither writes nor other
     /// sessions' reads (see [`crate::runtime::StorageConfig::with_read_workers`]).
     /// Only a persistent store runs them. Defaults to `JAZZ_READ_WORKERS`,
-    /// else [`crate::runtime::ReadWorkers::Auto`].
+    /// else [`crate::runtime::ReadWorkers::Off`].
     pub fn with_read_workers(mut self, workers: crate::runtime::ReadWorkers) -> Self {
         self.read_workers = Some(workers);
         self
