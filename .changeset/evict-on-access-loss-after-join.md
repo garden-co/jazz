@@ -2,4 +2,4 @@
 "jazz-tools": patch
 ---
 
-A row that reaches a client because it joined a related row the client already has (a team added under an org she reads through its teams) now leaves her client when a change to what its read rule checks ends her access (its grant row deleted, say), as one she had from the start does. Before, it stayed on her client until it was next written.
+While a live query is open and the client is connected, a row that arrives because it joins a related row the client already has (a team added under an org the user reads through its teams) now leaves the client when the row that granted access to it is deleted. Before, it stayed until it was next written.
