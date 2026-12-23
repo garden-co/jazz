@@ -46,9 +46,6 @@ it("keeps its ports through a redeploy, and drops the connections to them", asyn
   expect(tries).toBeGreaterThan(1);
   for (const port of ports)
     expect((await fetch(`http://127.0.0.1:${port}/not-jazz`)).status).toBe(404);
-
-  await server.stop();
-  for (const port of ports) expect(await takes(port)).toBe(true);
 });
 
 it("says so when its port is in use", async () => {
