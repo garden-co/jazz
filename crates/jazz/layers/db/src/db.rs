@@ -16639,7 +16639,12 @@ fn migration_path(
         index.schemas.entry(schema.version_id()).or_insert(schema);
     }
     for lens in &migrations.lenses {
-        index.into.entry(lens.target).or_default().push(lens);
+        // An index-only change has a step of its own, from a version to
+        // itself: single-column indexes are outside the version id. It leads
+        // nowhere new, and deployment skips it too.
+        if lens.source != lens.target {
+            index.into.entry(lens.target).or_default().push(lens);
+        }
     }
     for lenses in index.into.values_mut() {
         lenses.sort_by_key(|lens| lens.source);
