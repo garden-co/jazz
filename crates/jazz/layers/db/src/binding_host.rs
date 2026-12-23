@@ -2372,6 +2372,20 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         })))
     }
 
+    /// Resolves once the server answered every local write so far, accepted
+    /// or refused; `None` when it has them all.
+    pub fn pending_writes_answered(&self) -> Option<HostFuture<()>> {
+        let writes = self.db.pending_writes();
+        if writes.is_empty() {
+            return None;
+        }
+        let db = self.db.clone();
+        Some(Box::pin(self.hooks.progress.parked(async move {
+            db.writes_answered(writes).await;
+            Ok(())
+        })))
+    }
+
     /// How many local commits still wait for the server's verdict.
     pub fn pending_upload_count(&self) -> usize {
         self.db.pending_upload_count()

@@ -360,6 +360,8 @@ type NativeDb = {
   serveThinTransaction?(request: Uint8Array): NativeReadResult;
   /** End the thin session's open transactions. */
   releaseThinTransactions?(): NativeReadResult;
+  /** NAPI: once the server answered every write made before the call; nothing when it has. */
+  pendingWritesAnswered?(): PendingNativeRead | null;
   /** WASM settles its promise-shaped wait early once `cancelled` settles. */
   waitForPendingWrites?(
     tier: string,
@@ -3456,6 +3458,7 @@ export class NativeRuntimeAdapter implements Runtime {
     sessionJson?: string | null,
     tier?: string | null,
     optionsJson?: string | null,
+    opensWith?: Promise<string | undefined>,
   ): number {
     assertSupportedReadOptions(tier, optionsJson);
     this.noteFirstLoadWait(optionsJson);
@@ -3463,7 +3466,7 @@ export class NativeRuntimeAdapter implements Runtime {
     const readContext = this.nativeReadContext(session);
     assertNoUnsupportedPermissionIntrospection(queryJson);
     const handle = this.nextSubscriptionId++;
-    const opts = readOptions(tier, queryIncludesDeleted(queryJson), optionsJson);
+    let opts = readOptions(tier, queryIncludesDeleted(queryJson), optionsJson);
     this.subscriptions.set(handle, {
       openingAbort: new AbortController(),
       reading: false,
@@ -3507,7 +3510,12 @@ export class NativeRuntimeAdapter implements Runtime {
         : native;
     };
     try {
-      const claims = this.ensureClientSessionClaims(session);
+      const admitted = this.ensureClientSessionClaims(session);
+      const claims = opensWith
+        ? Promise.all([opensWith, admitted]).then(([json]) => {
+            opts = readOptions(tier, queryIncludesDeleted(queryJson), json);
+          })
+        : admitted;
       const opening = claims instanceof Promise ? claims.then(open) : open();
       if (opening instanceof Promise) void opening.then(install).catch(fail);
       else install(opening);
@@ -4284,6 +4292,20 @@ export class NativeRuntimeAdapter implements Runtime {
       signal?.removeEventListener("abort", forwardAbort);
       stop.abort(new Error("waitForPendingWrites ended"));
     }
+  }
+
+  /**
+   * How to wait until the server answered every write made before this call,
+   * accepted or refused: `undefined` when it has them all. The wait reports
+   * no refusal, and fails with a reported outage or `signal`'s reason.
+   */
+  pendingWritesAnswered(): ((signal: AbortSignal) => Promise<void>) | undefined {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.pendingWritesAnswered();
+    const pending = this.db.pendingWritesAnswered?.();
+    if (!pending) return undefined;
+    return async (signal) => {
+      await this.awaitNativeRead(pending, "global", signal);
+    };
   }
 
   async flushLocalSettlements(): Promise<void> {

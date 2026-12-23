@@ -46,7 +46,7 @@ pub use transaction::OpenTransactionId;
 pub use client::{
     ClientActivity, ClientEncryption, ConnectionTurn, EncryptionRuntime, JazzClient,
     JazzTransaction, MutationError, PermissionAdviceRequest, ReadGuard, StartEncryption,
-    StreamingUpload,
+    StreamingUpload, WritesElsewhere,
 };
 
 pub use crate::object::{BranchName, ObjectId, ResultKey};

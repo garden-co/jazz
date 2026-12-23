@@ -13,6 +13,7 @@ import {
   DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS,
   JazzClient,
   PersistedWriteRejectedError,
+  type EarlierWrites,
   type ExplainedRows,
   type MutationErrorEvent,
   type MutationErrorListenerOptions,
@@ -378,6 +379,59 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     return client;
   }
 
+  /**
+   * The writes the backend and the other users it acts for made so far that
+   * the server hasn't answered: a read from this store waits for them, as it
+   * would on one connection. Not for those of a user who waits for a
+   * connection, which would let one at the limit hold up everyone else.
+   */
+  private writesElsewhere(): EarlierWrites | undefined {
+    const root = this.parent ?? this;
+    const writes: Array<{ ended(): boolean; answered: (signal: AbortSignal) => Promise<void> }> =
+      [];
+    const links: NativeRuntimeAdapter[] = [];
+    for (const source of [root, ...root.users]) {
+      const { runtime } = source;
+      if (source === this || !(runtime instanceof NativeRuntimeAdapter)) continue;
+      const answered = runtime.pendingWritesAnswered();
+      if (!answered) continue;
+      links.push(runtime);
+      const connected = () => source === root || root.connections.has(source);
+      writes.push({
+        ended: () => source.runtime !== runtime || source.isDisconnected || !connected(),
+        answered,
+      });
+    }
+    if (writes.length === 0) return undefined;
+    if (this.runtime instanceof NativeRuntimeAdapter) links.push(this.runtime);
+    return {
+      answered: async ({ signal, withinMs }) => {
+        const stop = new AbortController();
+        const end = () => stop.abort();
+        const timer = withinMs === undefined ? undefined : setTimeout(end, withinMs);
+        signal?.addEventListener("abort", end, { signal: stop.signal });
+        const check = () => {
+          const down = () => links.some((link) => link.remoteLinkState() === "unavailable");
+          if (signal?.aborted || writes.every(({ ended }) => ended())) end();
+          if (withinMs !== undefined && down()) end();
+        };
+        for (const link of links) link.onRemoteLinkStateChange(check, stop.signal);
+        check();
+        try {
+          await Promise.all(
+            writes.map(({ ended, answered }) =>
+              // What ends the wait early ends the read as it would have without it.
+              ended() ? undefined : answered(stop.signal).catch(() => undefined),
+            ),
+          );
+        } finally {
+          clearTimeout(timer);
+          end();
+        }
+      },
+    };
+  }
+
   /** The client of the backend this user's source belongs to. */
   backendClient(): JazzClient {
     const { client } = this.parent!;
@@ -733,6 +787,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.client.onMutationError((event) => this.handleMutationError(event), {
       includeHandled: true,
     });
+    this.client.readAfter(() => this.writesElsewhere());
     this.client.observeCommittedWrites((txId, session, attribution) =>
       this.recordWriter(txId, { session, attribution }),
     );

@@ -4902,6 +4902,8 @@ export class Db {
     encryptionDeadline?: number,
   ): Promise<T[]> {
     const client = this.getClient(query._schema);
+    // Writes made from here on don't hold it up.
+    const after = client.earlierWrites?.(options);
     const preparation = getOwnerPreparation(client);
     // A write waiting for the local-first client isn't made yet, so this
     // read couldn't see it anyway: it doesn't wait behind it.
@@ -4933,6 +4935,7 @@ export class Db {
       const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
       const prepared = prepareTransformRead(query, builtQuery, outputTable);
       const queryOptions = normalizeQueryOptions(query._schema, builtQuery.table, options);
+      const firstOptions = after === undefined ? queryOptions : { ...queryOptions, after };
       const wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical);
       const usesRelationTraversal = queryUsesRelationTraversal(builtQuery);
       const context = this.getAccessContext();
@@ -4969,12 +4972,12 @@ export class Db {
       await this.ensureReady(effectiveTier === "remote" ? "server" : "runtime");
       const rows =
         context || usesRelationTraversal
-          ? await client.queryInternal(wasmQuery, queryOptions, context?.readSession)
-          : await client.queryInternal(wasmQuery, queryOptions);
+          ? await client.queryInternal(wasmQuery, firstOptions, context?.readSession)
+          : await client.queryInternal(wasmQuery, firstOptions);
       return await finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
         client.queryInternal(
           translateQuery(builderJson, planningSchema, physical),
-          queryOptions,
+          after === undefined ? queryOptions : { ...queryOptions, after: null },
           context?.readSession,
         ),
       );

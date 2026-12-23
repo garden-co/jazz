@@ -378,6 +378,11 @@ export declare class NapiDb {
    */
   waitForPendingWrites(tier: string): Uint8Array | PendingNativeRead
   /**
+   * Complete once the server answered every local write made before this
+   * call, accepted or refused; nothing when it has answered them all.
+   */
+  pendingWritesAnswered(): PendingNativeRead | null
+  /**
    * TS `waitForSync`: complete once `writer`'s writes so far (a trusted
    * session's author bytes; none for this database's own) reached `tier`,
    * failing with a rejection of theirs, including one that settled

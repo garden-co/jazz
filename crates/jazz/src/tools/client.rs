@@ -23,6 +23,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use base64::Engine;
+use futures::FutureExt as _;
+use futures::future::LocalBoxFuture;
 use serde::Deserialize;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use uuid::Uuid;
@@ -178,6 +180,13 @@ pub trait ConnectionTurn {
     fn request(&self, keep: bool);
 }
 
+/// What a read from the server waits for first, given whether it shows local
+/// data once a link is down: the writes other clients of the same trusted
+/// client made before it, taken note of when called. `None` when the server
+/// answered them all. See [`JazzClient::read_after`].
+#[doc(hidden)]
+pub type WritesElsewhere = Rc<dyn Fn(bool) -> Option<LocalBoxFuture<'static, ()>>>;
+
 /// What a client's connection carries: see [`JazzClient::activity`].
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -271,6 +280,8 @@ struct Shared {
     opened_with: Option<OpenedWith>,
     /// On such a user's client: who grants its connection.
     turn: Option<Rc<dyn ConnectionTurn>>,
+    /// What its reads from the server wait for ([`JazzClient::read_after`]).
+    writes_elsewhere: RefCell<Option<WritesElsewhere>>,
     /// How long a local-first read that names no wait waits for the server
     /// before its first answer; `None` answers at once.
     first_load: Option<Duration>,
@@ -1330,6 +1341,7 @@ impl JazzClient {
             serverless: connector.is_none(),
             opened_with,
             turn,
+            writes_elsewhere: RefCell::default(),
             first_load,
             unreported: RefCell::new(unreported.into()),
             uploads_open: Arc::new(()),
@@ -1672,10 +1684,10 @@ impl JazzClient {
                 "subscriptions in a transaction are not supported".to_owned(),
             ));
         }
-        let opts = self.first_load_opts(opts);
+        let mut opts = self.first_load_opts(opts);
         let unsettleable = self.shared.serverless && opts.tier != ReadTier::LocalOnly;
         let _turn = if waits_for_server(&opts) {
-            self.turn().await?
+            self.turn_for(&mut opts).await?
         } else {
             None
         };
@@ -1772,7 +1784,7 @@ impl JazzClient {
 
     async fn read_query(&self, query: Query, opts: ReadOpts) -> Result<Vec<QueryResult>> {
         let read = with_history_identity(&query);
-        let opts = self.first_load_opts(self.branch_opts(opts));
+        let mut opts = self.first_load_opts(self.branch_opts(opts));
         let rows = if let Some(transaction_id) = self.open_transaction()? {
             let hydrates = opts.tier == ReadTier::Remote
                 || !self
@@ -1808,7 +1820,7 @@ impl JazzClient {
                 }
             })?
         } else if waits_for_server(&opts) {
-            let _turn = self.turn().await?;
+            let _turn = self.turn_for(&mut opts).await?;
             let mut stream = self.open_core_subscription(&read, opts)?;
             let answer = self
                 .unless_waits_end(self.shared.until(|| stream.try_next_event()))
@@ -3177,9 +3189,108 @@ impl JazzClient {
     }
 
     /// Before work that waits for the server: on a client whose connection
-    /// its host grants, waits for it. The guard is held until the work is
-    /// done.
+    /// its host grants, waits for it; then for the writes other clients made
+    /// before the work started. The guard is held until the work is done.
     async fn turn(&self) -> Result<Option<ReadGuard>> {
+        let earlier = self.earlier_writes(false);
+        let guard = self.connection_turn().await?;
+        if let Some(earlier) = earlier {
+            self.unless_waits_end(earlier.map(Ok)).await?;
+        }
+        Ok(guard)
+    }
+
+    /// [`Self::turn`] for a read with `opts`. What a local-first one waits
+    /// for other clients' writes counts towards its own time limit.
+    async fn turn_for(&self, opts: &mut ReadOpts) -> Result<Option<ReadGuard>> {
+        let FirstLoad::WaitForRemote { timeout_ms } = opts.first_load else {
+            return self.turn().await;
+        };
+        if opts.tier == ReadTier::Remote {
+            return self.turn().await;
+        }
+        let earlier = self.earlier_writes(true);
+        let guard = self.connection_turn().await?;
+        if let Some(earlier) = earlier {
+            let started = tokio::time::Instant::now();
+            let limit = Duration::from_millis(timeout_ms);
+            self.unless_waits_end(async {
+                let _ = tokio::time::timeout(limit, async {
+                    tokio::select! {
+                        () = earlier => {}
+                        () = self.link_down() => {}
+                    }
+                })
+                .await;
+                Ok(())
+            })
+            .await?;
+            let left = limit.saturating_sub(started.elapsed());
+            opts.first_load = local_first_opts(left).first_load;
+        }
+        Ok(guard)
+    }
+
+    fn earlier_writes(&self, local_first: bool) -> Option<LocalBoxFuture<'static, ()>> {
+        let writes = self.shared.writes_elsewhere.borrow().clone()?;
+        writes(local_first)
+    }
+
+    /// Has this client's reads from the server wait for `writes`, those the
+    /// host's other clients made before them. Owned by `jazz-app-support`:
+    /// not public API.
+    #[doc(hidden)]
+    pub fn read_after(&self, writes: WritesElsewhere) {
+        self.shared.writes_elsewhere.replace(Some(writes));
+    }
+
+    /// The writes the server hasn't answered, for
+    /// [`JazzClient::writes_answered`]. Not public API.
+    #[doc(hidden)]
+    pub fn unanswered_writes(&self) -> Vec<u64> {
+        self.shared.db.pending_writes()
+    }
+
+    /// Wait until the server answered `writes`, accepted or refused, or can't
+    /// any more. `or_down`: only until the link is down. Reports no refusal.
+    /// Not public API.
+    #[doc(hidden)]
+    pub async fn writes_answered(&self, writes: Vec<u64>, or_down: bool) {
+        let down = async {
+            match or_down {
+                true => self.link_down().await,
+                false => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = self.shared.settle_upstream(self.shared.db.writes_answered(writes)) => {}
+            () = down => {}
+        }
+    }
+
+    /// Ready once this client's link is known to be down.
+    async fn link_down(&self) {
+        let mut progress = self.shared.progress.subscribe();
+        loop {
+            let paused = *self.shared.upstream_paused.borrow();
+            let down = self
+                .shared
+                .state
+                .borrow()
+                .link_status
+                .as_ref()
+                .is_some_and(|status| match status.phase {
+                    // Let go online, until its keeper runs.
+                    crate::link::LinkPhase::Offline => paused,
+                    ref phase => matches!(phase.remote_link_hint(), RemoteLinkHint::Failed),
+                });
+            if down || progress.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    async fn connection_turn(&self) -> Result<Option<ReadGuard>> {
         let Some(turn) = &self.shared.turn else {
             return Ok(None);
         };

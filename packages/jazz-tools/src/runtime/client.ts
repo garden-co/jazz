@@ -319,11 +319,13 @@ export interface Runtime {
     tier?: string | null,
     options_json?: string | null,
   ): Promise<any>;
+  /** `opensWith`: it opens once this resolves, with those options. */
   createSubscription(
     query_json: string,
     session_json?: string | null,
     tier?: string | null,
     options_json?: string | null,
+    opensWith?: Promise<string | undefined>,
   ): number;
   /** Install the subscription's callback and start delivery. May only be called once per handle. */
   executeSubscription(
@@ -615,6 +617,8 @@ export type InternalQueryExecutionOptions = Omit<QueryExecutionOptions, "tier"> 
   backlogRows?: number;
   /** A one-shot read of the database as it was at this time, in Unix ms (see `QueryOptions.asOf`). */
   asOfMs?: number;
+  /** What {@link JazzClient.earlierWrites} gave when the read started; absent: it starts now. */
+  after?: EarlierWrites | null;
 };
 
 export interface ResolvedQueryExecutionOptions {
@@ -808,6 +812,16 @@ export interface ConnectionTurn {
   admission(options?: { signal?: AbortSignal; patient?: boolean }): Promise<void> | undefined;
   /** Connect when there is a place; `keep`: wait for one, else only if there is one now. */
   request(keep: boolean): void;
+}
+
+/** @internal The writes other clients of the same backend made before a read. */
+export interface EarlierWrites {
+  /**
+   * Resolves once the server answered them, accepted or refused, or none of
+   * them can reach it now. It never rejects. `withinMs` is for a read that
+   * shows local data after that long, or as soon as a link is down.
+   */
+  answered(options: { signal?: AbortSignal; withinMs?: number }): Promise<void>;
 }
 
 export function resolveEffectiveQueryExecutionOptions(
@@ -1442,6 +1456,43 @@ export class JazzClient {
     this.turn = turn;
   }
 
+  private writesBefore: (() => EarlierWrites | undefined) | undefined;
+
+  /** @internal Reads from the server wait for `writes`, those other clients made before them. */
+  readAfter(writes: () => EarlierWrites | undefined): void {
+    this.writesBefore = writes;
+  }
+
+  /**
+   * @internal The writes a read that starts now with `options` waits for:
+   * `null` when there are none, `undefined` when this client never waits.
+   */
+  earlierWrites(
+    options?: Pick<InternalQueryExecutionOptions, "tier" | "firstLoadRemoteWaitMs">,
+  ): EarlierWrites | null | undefined {
+    if (!this.writesBefore) return undefined;
+    const { tier, firstLoadRemoteWaitMs = 0 } = this.normalizeQueryExecutionOptions(options);
+    const waits = tier === ReadTier.Remote || (tier !== "local-only" && firstLoadRemoteWaitMs > 0);
+    return (waits && this.writesBefore()) || null;
+  }
+
+  /** Waits for `earlier`, and returns `options` with what is left of their time limit. */
+  private async afterWrites(
+    earlier: EarlierWrites,
+    options: ResolvedInternalQueryExecutionOptions,
+    signal?: AbortSignal,
+  ): Promise<ResolvedInternalQueryExecutionOptions> {
+    const { tier, firstLoadRemoteWaitMs } = options;
+    if (tier === ReadTier.Remote || firstLoadRemoteWaitMs === undefined) {
+      await earlier.answered({ signal });
+      return options;
+    }
+    const started = Date.now();
+    await earlier.answered({ signal, withinMs: firstLoadRemoteWaitMs });
+    const left = Math.max(0, firstLoadRemoteWaitMs - (Date.now() - started));
+    return { ...options, firstLoadRemoteWaitMs: left };
+  }
+
   /** @internal Whether transaction `id` is open: neither committed nor rolled back. */
   hasOpenTransaction(id: OpenTransactionId): boolean {
     const state = this.transactionPreparations.get(id);
@@ -1475,10 +1526,12 @@ export class JazzClient {
   }
 
   private async inTurn<T>(work: () => Promise<T>): Promise<T> {
-    if (!this.turn) return work();
+    const earlier = this.writesBefore?.();
+    if (!this.turn && !earlier) return work();
     const ended = this.readingFromServer();
     try {
-      await this.turn.admission();
+      await this.turn?.admission();
+      await earlier?.answered({});
       this.admittedReads++;
       try {
         return await work();
@@ -2420,13 +2473,18 @@ export class JazzClient {
     const sessionJson = effectiveSession
       ? JSON.stringify(serializeRuntimeSession(effectiveSession))
       : undefined;
-    const optionsJson = encodeQueryExecutionOptions(normalizedOptions);
+    let optionsJson = encodeQueryExecutionOptions(normalizedOptions);
     this.reads++;
     try {
+      const earlier = options?.after === undefined ? this.earlierWrites(options) : options.after;
       const turn = this.turnFor(normalizedOptions);
       if (turn) await turn;
       this.admittedReads++;
       try {
+        if (earlier)
+          optionsJson = encodeQueryExecutionOptions(
+            await this.afterWrites(earlier, normalizedOptions),
+          );
         const results = await this.runtime.query(
           query,
           sessionJson,
@@ -2741,16 +2799,25 @@ export class JazzClient {
       : undefined;
     const optionsJson = encodeQueryExecutionOptions(normalizedOptions);
 
+    const earlier = this.earlierWrites(options) ?? undefined;
+    const ended = this.turn || earlier ? new AbortController() : undefined;
+    let begin!: () => void;
+    const begun = new Promise<void>((resolve) => (begin = resolve));
+    let turn: Promise<void> | undefined;
     const handle = this.runtime.createSubscription(
       query,
       sessionJson,
       normalizedOptions.tier,
       optionsJson,
+      earlier &&
+        begun
+          .then(() => turn)
+          .then(() => this.afterWrites(earlier, normalizedOptions, ended!.signal))
+          .then(encodeQueryExecutionOptions),
     );
 
     let terminal = false;
     let nativeHandleReleased = false;
-    const ended = this.turn ? new AbortController() : undefined;
     const releaseNativeHandle = () => {
       if (nativeHandleReleased) return;
       nativeHandleReleased = true;
@@ -2806,10 +2873,11 @@ export class JazzClient {
       this.releaseSubscription(handle);
       throw error;
     }
-    if (ended && !terminal)
-      this.turnFor(normalizedOptions, ended.signal)?.catch((error) =>
-        terminate(toError(error), true),
-      );
+    if (ended && !terminal) {
+      turn = this.turnFor(normalizedOptions, ended.signal);
+      turn?.catch((error) => terminate(toError(error), true));
+    }
+    begin();
 
     return handle;
   }

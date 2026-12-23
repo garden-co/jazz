@@ -300,6 +300,11 @@ Handles for the same user, login and claims share one connection.
   connection is down, the read returns local data without waiting. For a user this process hasn't
   read before, that is an empty list, and nothing marks it as incomplete. Use the default
   `"remote"` tier when you need to know that the server answered.
+- **Reads see earlier writes.** A `"remote"` read, a transaction's first read and a live read's first
+  callback include what the client and its other users wrote before it, even if nobody waited for
+  those writes: the read first waits until the server has answered them. It doesn't wait for a write
+  that is still queued at the connection limit, or once a connection is down. A `"local-first"` read
+  on the client's own `db` doesn't include its users' writes.
 - **Their number is limited.** A client keeps at most 256 users' connections open, and 16 for one
   user (who has more than one only with different claims). At the limit, the one unused for longest
   closes for the next user. When all are in use, a read waits up to 5 seconds for one, then fails

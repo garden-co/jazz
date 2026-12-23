@@ -375,3 +375,104 @@ async fn a_first_local_first_read_waits_for_the_server_but_not_for_a_dead_link()
     world.relay.set_unreachable(false);
     world.end(job).await;
 }
+
+/// Runs `write` while what clients send is held back, long enough for a
+/// read that doesn't wait for it to get ahead.
+async fn held_back<F: Future>(world: &World, write: impl FnOnce() -> F) -> F::Output {
+    let delay = world.relay.upload_delay();
+    delay(Duration::from_millis(500));
+    let written = write().await;
+    // It is on its way, with that delay, once it left the client.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    delay(Duration::ZERO);
+    written
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_has_what_the_client_and_its_other_users_wrote_before_it() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(LONG)).await;
+    let own = owner(&world.a);
+    let as_a = acting_for(&job, "a").await;
+    // Another store and connection of the same user.
+    let elsewhere = job
+        .for_user("a", serde_json::json!({ "room": "b" }))
+        .await
+        .unwrap();
+    for user in [&job, &as_a, &elsewhere] {
+        assert_eq!(bodies(user).await, [""; 0]);
+    }
+    let write = async |by: &Jazz, body: &str| {
+        by.insert(NewNote::new(own, body)).await.unwrap();
+    };
+    held_back(&world, || write(&as_a, "1 a user's")).await;
+    assert_eq!(bodies(&elsewhere).await, ["1 a user's"]);
+    held_back(&world, || write(&job, "2 the job's")).await;
+    assert_eq!(bodies(&as_a).await, ["1 a user's", "2 the job's"]);
+    held_back(&world, || write(&as_a, "3 a user's")).await;
+    assert_eq!(bodies(&job).await.len(), 3);
+
+    // A transaction's first read, and a subscription's first rows.
+    held_back(&world, || write(&as_a, "4 a user's")).await;
+    let transaction = elsewhere.begin_serializable_transaction().await.unwrap();
+    let read = transaction.all(notes::query()).await;
+    assert_eq!(read.unwrap().len(), 4);
+    transaction.rollback().await.unwrap();
+    held_back(&world, || write(&as_a, "5 a user's")).await;
+    let mut live = elsewhere.subscribe(notes::query()).await.unwrap();
+    assert_eq!(live.next().await.unwrap().unwrap().added.len(), 5);
+    drop(live);
+
+    // One the server refuses neither fails the read nor is reported by it.
+    let as_b = acting_for(&job, "b").await;
+    bodies(&as_b).await;
+    held_back(&world, || write(&as_b, "not b's")).await;
+    assert_eq!(bodies(&as_a).await.len(), 5);
+    assert!(matches!(
+        as_b.wait_for_sync().await,
+        Err(Error::WriteRejected { .. })
+    ));
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_ends_as_without_the_write_before_it_offline_and_at_the_limit() {
+    let world = World::start().await;
+    let full = UserConnections::default().idle(LONG).max(1);
+    let job = world.job(full.wait(Duration::from_millis(50))).await;
+    let as_a = acting_for(&job, "a").await;
+    let as_b = acting_for(&job, "b").await;
+    let mut live = as_a.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    // Queued: it holds up no user who has a connection.
+    as_b.insert(NewNote::new(owner(&world.b), "queued"))
+        .await
+        .unwrap();
+    assert_eq!(bodies(&as_a).await, [""; 0]);
+    let elsewhere = job
+        .for_user("a", serde_json::json!({ "room": "b" }))
+        .await
+        .unwrap();
+    let limited = elsewhere.all(notes::query()).await;
+    assert!(
+        matches!(limited, Err(Error::UserConnectionLimit(_))),
+        "{limited:?}"
+    );
+    drop(live);
+    job.shutdown().await.unwrap();
+
+    // A link that is down answers a local-first read at once.
+    let job = world.job(UserConnections::default().idle(LONG)).await;
+    let as_a = acting_for(&job, "a").await;
+    let as_b = acting_for(&job, "b").await;
+    bodies(&as_b).await;
+    world.relay.set_unreachable(true);
+    as_b.insert(NewNote::new(owner(&world.b), "unsent"))
+        .await
+        .unwrap();
+    let local = as_a.all_with(notes::query(), ReadTier::LocalFirst);
+    let local = tokio::time::timeout(Duration::from_secs(4), local).await;
+    assert_eq!(local.expect("ended").unwrap(), vec![]);
+    world.relay.set_unreachable(false);
+    world.end(job).await;
+}

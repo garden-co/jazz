@@ -13,7 +13,7 @@ use futures_util::future::LocalBoxFuture;
 use jazz::db::UploadStatus;
 use jazz::tools::{
     ConnectionTurn, DurabilityTier, JazzClient, JazzError, MutationError, ReadGuard, Session,
-    TransactionId, UserConnectionLimit, UserConnectionLimitKind,
+    TransactionId, UserConnectionLimit, UserConnectionLimitKind, WritesElsewhere,
 };
 use tokio::sync::{Notify, OnceCell, oneshot};
 use tokio::time::Instant;
@@ -298,6 +298,24 @@ impl<C: Connection> Pool<C> {
             .values()
             .map(|store| Rc::clone(&store.connection))
             .collect()
+    }
+
+    /// Every open store but `other`'s, with its id.
+    fn others(&self, other: Option<u64>) -> Vec<(u64, Rc<C>)> {
+        let state = self.state.borrow();
+        let others = state.stores.iter().filter(|(id, _)| Some(**id) != other);
+        others
+            .map(|(id, store)| (*id, Rc::clone(&store.connection)))
+            .collect()
+    }
+
+    fn is_online(&self) -> bool {
+        !self.state.borrow().offline
+    }
+
+    /// Whether `id` holds a place now, online.
+    fn is_connected(&self, id: u64) -> bool {
+        self.is_online() && self.state.borrow().open.contains(&id)
     }
 
     pub(crate) fn any(&self) -> bool {
@@ -861,7 +879,53 @@ pub(crate) fn start(main: &JazzClient, options: UserConnections, renew: Box<dyn 
         renew,
         renewals: Cell::new((None, RENEW_AGAIN)),
     });
+    main.read_after(writes_elsewhere(&users, None));
     USERS.with(|here| *here.borrow_mut() = Some(users));
+}
+
+/// The writes `reader`'s reads wait for (`None`: the trusted client's own):
+/// those the trusted client and its other users made so far and the server
+/// hasn't answered, as on one connection. Not those of a user who waits for
+/// a connection, which would let one at the limit hold up everyone else.
+fn writes_elsewhere(users: &Rc<Users>, reader: Option<u64>) -> WritesElsewhere {
+    let users = Rc::downgrade(users);
+    Rc::new(move |or_down| {
+        let users = users.upgrade()?;
+        let main = reader.map(|_| (users.main.clone(), users.main.unanswered_writes()));
+        let main = main.filter(|(_, writes)| !writes.is_empty());
+        let others: Vec<_> = users
+            .pool
+            .others(reader)
+            .into_iter()
+            .map(|(id, user)| (id, user.client.unanswered_writes(), user))
+            .filter(|(_, writes, _)| !writes.is_empty())
+            .collect();
+        if main.is_none() && others.is_empty() {
+            return None;
+        }
+        let pool = Rc::downgrade(&users.pool);
+        Some(
+            async move {
+                let main = async {
+                    if let Some((main, writes)) = main
+                        && pool.upgrade().is_some_and(|pool| pool.is_online())
+                    {
+                        main.writes_answered(writes, or_down).await;
+                    }
+                };
+                let others = others.into_iter().map(|(id, writes, user)| {
+                    let connected = pool.upgrade().is_some_and(|pool| pool.is_connected(id));
+                    async move {
+                        if connected {
+                            user.client.writes_answered(writes, or_down).await;
+                        }
+                    }
+                });
+                futures::future::join(main, futures::future::join_all(others)).await;
+            }
+            .boxed_local(),
+        )
+    })
 }
 
 /// The client `user`'s calls run on: theirs, opened (or opened again after
@@ -1083,6 +1147,7 @@ impl Users {
                     )
                     .await?;
                 client.track_mutation_errors();
+                client.read_after(writes_elsewhere(self, Some(id)));
                 let user = Rc::new(UserClient {
                     client,
                     user: format!("{}\0{}", user.session.issuer, user.session.user_id),
