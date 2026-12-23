@@ -6,4 +6,4 @@ After a device wrote encrypted rows under a key the server refused, Jazz now enc
 
 If you deploy permissions that allow the update later, an open app connected directly to the server now tries again when it reconnects. A browser tab still needs a reload.
 
-`db.encryption.onReport` tells an app when a row it reported as `row-unreadable-to-others` is fixed, with `repair: "repaired"`.
+`db.encryption.onReport` tells an app when others can read such a row again: `row-unreadable-to-others` with `repair: "repaired"`.

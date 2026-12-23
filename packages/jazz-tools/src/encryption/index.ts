@@ -163,9 +163,10 @@ export type EncryptionReport =
    * example because the server refused it. With `repair` `"waiting-for-key"`,
    * Jazz encrypts the row again once this device gets the space's real key.
    * With `"refused"`, the app's rules don't let this user update the row, so
-   * Jazz can't. Told once per row and `repair` value, and again after a
-   * restart if it still holds. `"repaired"` follows either of them once Jazz
-   * has encrypted the row again: other members can now read it.
+   * Jazz can't. These two are told once per row, and again after a restart if
+   * they still hold. `"repaired"`: Jazz has encrypted the row again and other
+   * members can now read it. Told for every such row, also one not told of
+   * since the app started.
    */
   | {
       type: "row-unreadable-to-others";

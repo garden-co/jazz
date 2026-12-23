@@ -284,14 +284,30 @@ pub enum Report {
     },
 }
 
-/// The refusals of one table's repair in one space.
+/// Where the repair of one table in one space stands.
 #[derive(Debug)]
-pub(crate) struct RepairRefusals {
+pub(crate) struct TableRepair {
     /// The connection contexts (`Db::upstream_context`: identity,
-    /// permissions, claims) it was refused under, `None` if unknown.
+    /// permissions, claims) under which every row was tried and the
+    /// authority refused some, `None` if unknown.
     pub contexts: BTreeSet<Option<[u8; 32]>>,
-    /// When it was last refused.
+    /// When its last attempt began, or ended with a refusal.
     pub last: web_time::Instant,
+    /// The attempt that has not tried every row: it runs, or was cut short
+    /// (the connection dropped, an error, a step stopped for other work).
+    pub unfinished: Option<RepairAttempt>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RepairAttempt {
+    /// The connection context it began under.
+    pub context: Option<[u8; 32]>,
+    /// The rows refused by themselves so far: going on under the same
+    /// context leaves them out.
+    pub refused: BTreeSet<RowUuid>,
+    /// The halves of the batches refused so far: it goes on with those that
+    /// hold rows still to repair, so every refusal brings it further.
+    pub halves: Vec<Vec<RowUuid>>,
 }
 
 /// What the repair of a row only this device can read waits for (protocol
@@ -715,14 +731,15 @@ pub(crate) struct KeyState {
     /// member account changed since. A space whose members never did skips
     /// the read before a write: no removed device can hold its versions.
     pub(crate) space_removals: BTreeMap<SpaceAddress, bool>,
-    /// Tables, by space, whose repair the authority refused (this device may
-    /// not update the rows it wrote): the natural moments repair such a
-    /// table again only under a connection context it was not refused
-    /// under, and go on with the space's other tables; an explicit call
-    /// always attempts (protocol §3.2).
-    pub(crate) repair_refused: BTreeMap<(SpaceAddress, String), RepairRefusals>,
-    /// The tables of `repair_refused` that the runtime handed to the
-    /// background pass, with the context it did so under: once each.
+    /// Tables, by space, whose repair is not done: it was cut short, or the
+    /// authority refused rows (this device may not update them). The natural
+    /// moments go on with the first; they try the second again only under a
+    /// connection context it was not refused under, and go on with the
+    /// space's other tables. An explicit call always attempts (protocol
+    /// §3.2).
+    pub(crate) repairs: BTreeMap<(SpaceAddress, String), TableRepair>,
+    /// The tables of `repairs` that the runtime handed to the background
+    /// pass, with the context it did so under: once each.
     pub(crate) repair_queued: BTreeMap<(SpaceAddress, String), [u8; 32]>,
     /// Rotation attempts made during a host preparation (`Some` of its
     /// number), and grants that its next retry consumes when sealing (`None`).
@@ -1099,6 +1116,9 @@ pub(crate) struct MemberWatch {
     /// Tests: a repair of this table finds rows not accepted yet.
     #[cfg(any(test, feature = "testing"))]
     pub repair_waits: Option<String>,
+    /// Tests: the next repair transaction fails on the store.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_repair: bool,
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
@@ -1861,40 +1881,37 @@ impl Shared {
         );
     }
 
-    /// Tells the app which of `rows`, now repaired, it was told only this
-    /// device can read.
+    /// Tells the app that `rows` are repaired, also those it was not told of
+    /// before: it may keep what an earlier run told it.
     pub(crate) fn rows_repaired(
         &self,
         space: &SpaceAddress,
         table: &str,
         rows: Vec<(RowUuid, BTreeSet<String>)>,
     ) {
-        let mut told = Vec::new();
         {
             let mut published = self.published.borrow_mut();
             let mut forgotten = BTreeSet::new();
-            for (id, columns) in rows {
-                let before = forgotten.len();
+            for (id, _) in &rows {
                 for repair in [RepairState::WaitingForKey, RepairState::Refused] {
-                    let key = unreadable_to_others_key(table, id, repair);
+                    let key = unreadable_to_others_key(table, *id, repair);
                     if published.events.remove(&key) {
                         forgotten.insert(key);
                     }
-                }
-                if forgotten.len() > before {
-                    told.push(Report::RowUnreadableToOthers {
-                        table: table.to_owned(),
-                        id,
-                        columns: columns.into_iter().collect(),
-                        space: db_address(space),
-                        repair: RepairState::Repaired,
-                    });
                 }
             }
             if !forgotten.is_empty() {
                 published.event_order.retain(|key| !forgotten.contains(key));
             }
         }
+        let report = |(id, columns): (RowUuid, BTreeSet<String>)| Report::RowUnreadableToOthers {
+            table: table.to_owned(),
+            id,
+            columns: columns.into_iter().collect(),
+            space: db_address(space),
+            repair: RepairState::Repaired,
+        };
+        let told: Vec<_> = rows.into_iter().map(report).collect();
         if !told.is_empty() {
             self.flush(told);
         }

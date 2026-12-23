@@ -940,7 +940,7 @@ impl E2eeClient {
         }
         if outcome.is_ok()
             && self.may_need_repair(space)
-            && let Err(error) = self.repair_auto(db, space).await
+            && let Err(error) = self.repair_auto(db, space, resume).await
         {
             outcome = Err(error);
         }

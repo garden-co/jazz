@@ -338,10 +338,16 @@ Jazz tells the member's app about each such row with `row-unreadable-to-others`,
   it reconnects, or up to 10 minutes later if the server refused many times before. In a browser,
   reload the tab. If your permissions depend on a row, such as a role, and only that row changes,
   Jazz tries again after the app restarts.
-- `repaired`: Jazz has encrypted a row it reported before again. Other members can now read it.
+- `repaired`: Jazz has encrypted the row again. Other members can now read it. This comes for every
+  such row, even if your app wasn't told about it since it started.
 
 The first two come once per row, and again after a restart if they still hold. Jazz reports at most
 10,000 such rows of a table at a time, and with that many it can report the same row more than once.
+
+If your app keeps a list of these rows, don't rely on `repaired` alone to clear it. It doesn't come
+for a row that is deleted first, or if the device goes offline before the server confirms the repair.
+Clear the list when the app starts. Once it's online, Jazz reports the rows that others still can't
+read.
 
 ## On the backend
 

@@ -880,7 +880,9 @@ impl OpenApp {
             block_on(server.tick()).unwrap();
             let arrived = self.wire.borrow().len() > seen;
             if !self.asked.replace(false) && !arrived {
-                assert_eq!(self.runtime.state()["stage"], "idle");
+                // Or in a background step that a test holds.
+                let stage = self.runtime.state()["stage"].clone();
+                assert!(stage == "idle" || stage == "background pass", "{stage}");
                 return;
             }
             block_on(self.device.db.tick()).unwrap();
@@ -954,5 +956,25 @@ fn a_running_app_repairs_an_open_room_once_new_permissions_allow_it() {
     for bundle in [third, first] {
         assert_eq!(app.reconnect(&server, bundle), none, "nothing to repair");
     }
+    app.runtime.stop();
+}
+
+/// Contract: a retry that was queued under new permissions, but did not run
+/// before the connection came back under the old ones, is queued again when
+/// the new ones return.
+#[test]
+fn a_retry_missed_under_new_permissions_comes_when_they_return() {
+    let creator = "$createdBy.account = session.user";
+    let (server, alice, bob, room, first) = stuck_note();
+    let mut app = OpenApp::new(bob, room);
+    app.reconnect(&server, first);
+    let allowed = deploy_rules(&server, creator, creator);
+    app.device.client.hold_background_steps_for_test(true);
+    assert!(app.reconnect(&server, allowed).contains(&"background"));
+    app.device.client.hold_background_steps_for_test(false);
+    app.reconnect(&server, first);
+    assert_eq!(alice.read(&server, room).len(), 1);
+    app.reconnect(&server, allowed);
+    assert_eq!(alice.read(&server, room).len(), 2);
     app.runtime.stop();
 }
