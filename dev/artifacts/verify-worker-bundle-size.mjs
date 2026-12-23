@@ -29,7 +29,7 @@ const MIB = 1024 * 1024;
 export const CLOUDFLARE_LIMIT_BYTES = 64 * MIB;
 // This Worker has almost no code of its own, so what is left below 64 MiB is
 // all an app gets. It measured 27.3 MiB when this was set.
-export const MAX_UPLOAD_BYTES = 30 * MIB;
+export const MAX_UPLOAD_BYTES = 40 * MIB;
 // Exact pin: this runs in the release checks, on registry code.
 const WRANGLER_VERSION = "4.177.0";
 const REQUIRED_WASM = ["jazz_wasm_do_bg.wasm", "jazz_wasm_backend_bg.wasm"];

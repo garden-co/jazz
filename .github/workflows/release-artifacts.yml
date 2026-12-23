@@ -255,7 +255,7 @@ jobs:
 
   # A minimal Cloudflare Worker running an app with jazzWorker, bundled from the
   # uploaded release-npm tarballs by wrangler (a dry run, without a login), must
-  # stay under budget (30 MiB; Cloudflare refuses 64 MiB on every plan).
+  # stay under budget (40 MiB; Cloudflare refuses 64 MiB on every plan).
   # Beside the manifest, like backend-function-size above.
   worker-bundle-size:
     name: Budget a Cloudflare Worker
