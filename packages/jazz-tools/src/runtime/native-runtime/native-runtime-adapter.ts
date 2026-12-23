@@ -2484,6 +2484,7 @@ export class NativeRuntimeAdapter implements Runtime {
     }
     this.encryptionState?.serving.stop({ cancelPending: true });
     this.subscriptions.clear();
+    this.claimedWaits.clear();
     this.pendingTxs.clear();
     this.completedTxs.clear();
     this.writes.clear();
@@ -3312,9 +3313,11 @@ export class NativeRuntimeAdapter implements Runtime {
     } catch (error) {
       // Reported if it fails with what its settlement did, whatever the code
       // (`settleWait` gives the known ones a `kind`). An abort, a transport
-      // failure or closing the runtime says nothing of a refusal.
-      const kind = (error as { kind?: unknown } | null)?.kind;
-      if (refused && (error === refused.error || kind === "rejected")) claims.reported = true;
+      // failure, closing the runtime or a failure of this device's own store
+      // says nothing of a refusal, which may still come.
+      const { kind, code } = (error ?? {}) as { kind?: unknown; code?: unknown };
+      if (refused && (kind === "rejected" || (error === refused.error && code !== "storage")))
+        claims.reported = true;
       throw error;
     } finally {
       claims.open--;
