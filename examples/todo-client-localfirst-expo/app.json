@@ -14,7 +14,8 @@
       "bundleIdentifier": "dev.jazz.todo.localfirstexpo"
     },
     "experiments": {
-      "autolinkingModuleResolution": true
+      "autolinkingModuleResolution": true,
+      "tsconfigPaths": false
     }
   }
 }
