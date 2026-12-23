@@ -66,6 +66,8 @@ mod deleted_rows;
 mod denial_messages;
 #[path = "../deployment_preparation.rs"]
 mod deployment_preparation;
+#[path = "../draft_first_edits.rs"]
+mod draft_first_edits;
 #[path = "../dynamic_schema_views.rs"]
 mod dynamic_schema_views;
 #[path = "../e2ee_author_columns.rs"]
