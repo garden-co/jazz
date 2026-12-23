@@ -381,6 +381,10 @@ export async function createMigration(options: CreateMigrationOptions): Promise<
     return null;
   }
   if (!result.file) {
+    if (result.back) {
+      console.log(`No migration needed: ${result.back}`);
+      return null;
+    }
     console.log(
       result.snapshot
         ? `Wrote the snapshot ${relative(process.cwd(), result.snapshot) || result.snapshot}: no migration is needed for this change.`
