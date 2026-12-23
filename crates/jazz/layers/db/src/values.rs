@@ -526,6 +526,33 @@ impl Column {
         matches!(self.ty, ValueType::Nullable(_))
     }
 
+    /// Take `other`'s text merge into this stored column, where `other` is
+    /// the same column as another version declares it. Versions may disagree:
+    /// one that merges wins over one that does not, then Html over Markdown
+    /// over Text, then the newer merge function. That is a maximum, so the
+    /// versions' order never matters and a reopened store, which starts from
+    /// the column's name alone, ends where the live one was.
+    ///
+    /// Counters and g-sets are left out: a column only other versions name
+    /// reads as nullable (see [`other_versions_column`]), which their merges
+    /// refuse, so restoring them would refuse writes a reopened store takes.
+    fn join_text_merge(&mut self, other: &Column) {
+        use crate::schema::MergeStrategy::{Counter, GSet, Html, Lww, Markdown, Text};
+        let rank = |column: &Column| {
+            let strategy = match column.merge {
+                Lww | Counter | GSet => return None,
+                Text => 0,
+                Markdown => 1,
+                Html => 2,
+            };
+            Some((strategy, column.merge_fn))
+        };
+        if rank(other) > rank(self) {
+            self.merge = other.merge;
+            self.merge_fn = other.merge_fn;
+        }
+    }
+
     /// Whether the column holds enum values.
     pub(crate) fn is_enum(&self) -> bool {
         self.variants.is_some()
@@ -1739,6 +1766,7 @@ impl Schema {
                             stored.json = column.json;
                             stored.variants = column.variants.clone();
                             stored.tags = column.tags.clone();
+                            stored.join_text_merge(column);
                             continue;
                         }
                         // An enum default is its tag (see [`EnumTags`]).
