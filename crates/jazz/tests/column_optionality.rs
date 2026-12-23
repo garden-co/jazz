@@ -133,13 +133,12 @@ fn task_versions() -> (JazzSchema, JazzSchema, MigrationLens) {
 }
 
 fn config(schema: &JazzSchema, node: u8) -> DbConfig {
-    DbConfig::new(
-        schema.clone(),
-        DbIdentity {
-            node: NodeUuid::from_bytes([node; 16]),
-            author: AuthorSubject::SYSTEM,
-        },
-    )
+    config_as(schema, node, AuthorSubject::SYSTEM)
+}
+
+fn config_as(schema: &JazzSchema, node: u8, author: AuthorSubject) -> DbConfig {
+    let node = NodeUuid::from_bytes([node; 16]);
+    DbConfig::new(schema.clone(), DbIdentity { node, author })
 }
 
 /// `config` for `schema`, with the lenses into it when it is `to`.
@@ -167,9 +166,13 @@ fn core(schema: &JazzSchema, node: u8) -> Db {
 }
 
 fn connect(client: &Db, server: &Db) -> Upstream {
+    connect_as(client, server, AuthorSubject::SYSTEM)
+}
+
+fn connect_as(client: &Db, server: &Db, author: AuthorSubject) -> Upstream {
     let (up, down) = duplex();
     let link = block_on(client.connect_upstream(up));
-    block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
+    block_on(server.accept_subscriber(down, author)).unwrap();
     link
 }
 
@@ -428,18 +431,41 @@ fn seed(db: &Db) {
 /// alice (optional) ──null──▶ server ──rows of one query──▶ bob ×21
 ///        └──────── the same write, by value ─────────▶ reference
 /// ```
+///
+/// Bob is a signed-in user, so the rows he gets are also those his version's
+/// permissions allow: the server runs with the permissions of that version.
 fn matches_reference(bob_optional: bool) {
+    let bob_user = AuthorSubject::for_test_bytes([9; 16]);
     let versions = task_versions();
     let (from, to, lens) = &versions;
-    let server = core(from, 0);
-    block_on(server.admit_schema_with_lenses(to.clone(), std::slice::from_ref(lens))).unwrap();
+    let server = if bob_optional {
+        let server = core(from, 0);
+        block_on(server.admit_schema_with_lenses(to.clone(), std::slice::from_ref(lens))).unwrap();
+        server
+    } else {
+        let server = open(version_config(to, 0, &versions));
+        block_on(server.set_authority()).unwrap();
+        server
+    };
     let schema = task_app(bob_optional);
-    let reference = core(&schema, 1);
+    let reference_server = core(&schema, 1);
+    let reference = open(config_as(&schema, 9, bob_user));
+    let _reference_link = connect_as(&reference, &reference_server, bob_user);
     let shapes = shapes();
     let bobs: Vec<Db> = (0..shapes.len())
-        .map(|n| open(version_config(&schema, 10 + n as u8, &versions)))
+        .map(|n| {
+            let config = config_as(&schema, 10 + n as u8, bob_user);
+            open(if bob_optional {
+                config
+            } else {
+                config.with_migrations(vec![from.clone()], vec![lens.clone()])
+            })
+        })
         .collect();
-    let mut links: Vec<_> = bobs.iter().map(|bob| connect(bob, &server)).collect();
+    let mut links: Vec<_> = bobs
+        .iter()
+        .map(|bob| connect_as(bob, &server, bob_user))
+        .collect();
     let mut live: Vec<_> = shapes
         .iter()
         .zip(&bobs)
@@ -450,11 +476,12 @@ fn matches_reference(bob_optional: bool) {
     links.push(connect(&alice, &server));
     let everyone: Vec<&Db> = bobs.iter().chain([&alice]).collect();
     seed(&alice);
-    seed(&reference);
+    seed(&reference_server);
     let mut wrong = Vec::new();
     for (n, write) in writes().iter().enumerate() {
         write.apply(&alice, true);
-        write.apply(&reference, bob_optional);
+        write.apply(&reference_server, bob_optional);
+        pump(&reference_server, [&reference]);
         pump(&server, everyone.iter().copied());
         for (((shape, query), bob), (live, expected)) in shapes.iter().zip(&bobs).zip(&mut live) {
             let (live, expected) = (live.rows(), expected.rows());
@@ -472,6 +499,9 @@ fn matches_reference(bob_optional: bool) {
             }
         }
     }
+    // Row 1 has the default priority, or a null, and the others are gone.
+    let allowed = usize::from(!bob_optional);
+    assert_eq!(read(&reference, &Query::from("secrets")).len(), allowed);
     assert!(
         wrong.is_empty(),
         "{} differ:\n{}",
