@@ -118,6 +118,16 @@ pub async fn login(
     account_registry::login(&mut Sql(storage), principal).await
 }
 
+/// Whether `login`'s answer says the identity was revoked: its key was
+/// retired. One the registry never saw, or that only signs in, is not.
+pub fn identity_revoked(login: Result<Assignment, RegistryError>) -> Result<bool, RegistryError> {
+    match login {
+        Ok(_) | Err(RegistryError::Decision(AccountError::NotAssigned)) => Ok(false),
+        Err(RegistryError::Decision(AccountError::NotAuthorized)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 /// Atomically resolve an external identity or durably create its first
 /// assignment, as `new_account` (called only when one is created). Only an
 /// unassigned identity may register; revocation is never undone.

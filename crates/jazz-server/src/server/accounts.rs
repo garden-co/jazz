@@ -74,6 +74,13 @@ pub(crate) struct SessionsRevoked {
     pub(crate) before_ms: u64,
 }
 
+impl SessionsRevoked {
+    /// Whether it ends the session `session` checks for.
+    pub(crate) fn ends(&self, session: &crate::portable::admission::SessionRevocation) -> bool {
+        self.principal == session.principal && self.before_ms > session.authenticated_at_ms
+    }
+}
+
 /// Revocations a slow subscriber may fall behind by before it re-checks its
 /// own user in the registry instead.
 const REVOCATIONS_BUFFERED: usize = 256;

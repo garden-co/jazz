@@ -498,6 +498,37 @@ pub(super) async fn admit_stage(
     }
 }
 
+/// The stage, for a device account's session the backend states, as
+/// [`device_account_keys::stated_admits`] judges it.
+pub(super) async fn admit_stated_device_account(
+    state: &ServerState,
+    principal: &Principal,
+    vouched: bool,
+) -> Result<(), AdmissionError> {
+    let refusal = match admit_stage(state, principal, false).await {
+        Err(
+            refusal @ AdmissionError::Refused {
+                reason: jazz::wire::WireErrorReason::PostQuantumRequired,
+                ..
+            },
+        ) if vouched => refusal,
+        judged => return judged,
+    };
+    let Some(registry) = &state.accounts else {
+        return Err(AdmissionError::Unavailable);
+    };
+    let login = registry.login(principal.clone()).await;
+    let published = async || {
+        let key = published_device_account_key(state, principal.subject.clone());
+        Ok::<_, AdmissionError>(key.await?.is_some())
+    };
+    if device_account_keys::vouchable(login, published).await? {
+        Ok(())
+    } else {
+        Err(refusal)
+    }
+}
+
 /// Authentication denial and temporary registry availability are different wire outcomes.
 #[derive(Debug)]
 pub(in crate::server) enum AdmissionError {
