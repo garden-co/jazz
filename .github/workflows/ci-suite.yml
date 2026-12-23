@@ -185,6 +185,12 @@ jobs:
       - name: Run CI-equivalent differential oracle partition
         if: ${{ !cancelled() }}
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-differential
+      # jazz-core's integration tests without the client encryption hooks: a
+      # build of its own, here because this job finishes early. It still runs
+      # when a step above fails so every result is reported.
+      - name: Run CI-equivalent jazz-core without encryption partition
+        if: ${{ !cancelled() }}
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-core-plain
       - name: Report sccache statistics
         if: always()
         run: sccache --show-stats
@@ -278,6 +284,11 @@ jobs:
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent jazz-wasm Durable Object partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition wasm-durable-object
+      # The bindings' encryption tests and jazz-e2ee's wasm32 vectors: builds of
+      # their own, here because this job finishes early.
+      - name: Run CI-equivalent binding encryption partition
+        if: ${{ !cancelled() }}
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-binding-encryption
       - name: Report sccache statistics
         if: always()
         run: sccache --show-stats
