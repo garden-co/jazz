@@ -15,6 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { parse, stringify } from "yaml";
 import { patchInstalledJazzNapi, variantEnv } from "../examples-e2e/run.mjs";
 import { VARIANTS } from "../examples-e2e/variants.mjs";
@@ -31,12 +32,25 @@ export function nextVariants() {
   });
 }
 
-/** Runs pnpm; returns whether it succeeded and what it printed. */
-function pnpm(args, options) {
+/**
+ * The variables of this process a build gets. In a merge group the job holds
+ * credentials that can write caches later builds trust, and tokens that can
+ * request more; package code running here needs none, so only these pass.
+ */
+const BUILD_VARIABLES = ["PATH", "HOME", "TMPDIR", "LANG", "CI", "PNPM_HOME", "XDG_DATA_HOME"];
+
+export function buildEnv(env = process.env) {
+  return Object.fromEntries(
+    BUILD_VARIABLES.filter((name) => env[name] !== undefined).map((name) => [name, env[name]]),
+  );
+}
+
+/** Runs pnpm, by default with only `buildEnv()`; returns whether it succeeded and what it printed. */
+export function pnpm(args, { cwd, env = buildEnv() }) {
   const output = [];
   return new Promise((done) => {
     const finish = (ok) => done({ ok, output: Buffer.concat(output).toString("utf8") });
-    const child = spawn("pnpm", args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("pnpm", args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
     for (const stream of [child.stdout, child.stderr]) stream.on("data", (d) => output.push(d));
     child.on("error", (error) => {
       output.push(Buffer.from(String(error)));
@@ -64,8 +78,19 @@ export function standalone(lockfile, manifest, packageManager) {
   };
 }
 
+/** The registry packages of `copied` that `root` doesn't lock with the same content. */
+export function unlockedPackages(copied, root) {
+  return Object.entries(copied.packages ?? {})
+    .filter(([key, { resolution }]) => {
+      // The workspace's own packages, copied from this checkout.
+      if (resolution?.type === "directory") return false;
+      return !isDeepStrictEqual(resolution, root.packages[key]?.resolution);
+    })
+    .map(([key]) => key);
+}
+
 /** Copies the example in `dir` to `appDir` and installs it there, as the header says. */
-async function installCopy(dir, appDir) {
+async function installCopy(dir, appDir, rootLock) {
   // Next.js leaves a native addon alone only inside node_modules, where the
   // workspace has a link, so the example can't build in place.
   // `pnpm deploy` writes the copy and its lockfile, then refuses its own
@@ -87,6 +112,9 @@ async function installCopy(dir, appDir) {
     readFileSync(manifestPath, "utf8"),
     packageManager,
   );
+  const unlocked = unlockedPackages(parse(files.lockfile), rootLock);
+  if (unlocked.length)
+    return { ok: false, output: `not locked in pnpm-lock.yaml: ${unlocked.join(", ")}` };
   writeFileSync(lockPath, files.lockfile);
   writeFileSync(manifestPath, files.manifest);
   const installed = await pnpm(["install", "--frozen-lockfile", "--offline", "--ignore-scripts"], {
@@ -99,15 +127,19 @@ async function installCopy(dir, appDir) {
 
 async function buildNextExamples(workDir) {
   const queue = nextVariants();
+  const rootLock = parse(readFileSync(join(root, "pnpm-lock.yaml"), "utf8"));
   const failed = [];
   const worker = async () => {
     for (let variant = queue.shift(); variant; variant = queue.shift()) {
       const started = Date.now();
       const appDir = join(workDir, variant.name);
-      let result = await installCopy(variant.dir, appDir);
+      let result = await installCopy(variant.dir, appDir, rootLock);
       const installed = ((Date.now() - started) / 1000).toFixed(1);
       if (result.ok) {
-        const env = variantEnv(variant, { dataPath: join(workDir, `${variant.name}-data`) });
+        const env = variantEnv(variant, {
+          dataPath: join(workDir, `${variant.name}-data`),
+          baseEnv: buildEnv(),
+        });
         result = await pnpm(["build"], { cwd: appDir, env });
       }
       failed.push(...report(`next build ${variant.name} (install ${installed}s)`, started, result));

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { parse } from "yaml";
-import { nextVariants, standalone } from "../example-builds.mjs";
+import { nextVariants, pnpm, standalone, unlockedPackages } from "../example-builds.mjs";
 import { planFor } from "../local-ci-equivalent.mjs";
 import { VARIANTS } from "../../examples-e2e/variants.mjs";
 
@@ -40,4 +41,50 @@ test("a copied example keeps the locked versions and uses the repo's pnpm", () =
     ...JSON.parse(manifest),
     packageManager: "pnpm@10.14.0",
   });
+});
+
+test("the builds see none of the job's credentials", async () => {
+  const secrets = [
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "TURBO_TOKEN",
+    "TURBO_REMOTE_CACHE_SIGNATURE_KEY",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "GITHUB_ENV",
+    "GITHUB_PATH",
+    "GITHUB_OUTPUT",
+  ];
+  const before = { ...process.env };
+  try {
+    for (const name of secrets) process.env[name] = "dummy-credential";
+    const script = "console.log('names=' + JSON.stringify(process.env))";
+    const { ok, output } = await pnpm(["exec", "node", "-e", script], { cwd: tmpdir() });
+    assert.ok(ok, output);
+    assert.match(output, /"PATH":/);
+    assert.doesNotMatch(output, /dummy-credential/);
+    for (const name of secrets) assert.ok(!output.includes(`"${name}"`), `${name} is passed on`);
+  } finally {
+    for (const name of secrets) {
+      if (before[name] === undefined) delete process.env[name];
+      else process.env[name] = before[name];
+    }
+  }
+});
+
+test("a copied example may hold only packages the repo's lockfile has, with the same hash", () => {
+  const entry = (integrity) => ({ resolution: { integrity } });
+  const root = { packages: { "a@1.0.0": entry("sha512-a"), "b@1.0.0": entry("sha512-b") } };
+  const copied = {
+    packages: {
+      "a@1.0.0": entry("sha512-a"),
+      "b@1.0.0": entry("sha512-other"),
+      "c@1.0.0": entry("sha512-c"),
+      "jazz-tools@file:packages/jazz-tools": {
+        resolution: { directory: "packages/jazz-tools", type: "directory" },
+      },
+    },
+  };
+  assert.deepEqual(unlockedPackages(copied, root), ["b@1.0.0", "c@1.0.0"]);
 });
