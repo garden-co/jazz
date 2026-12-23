@@ -11683,8 +11683,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// purged of a table the read depends on (the purged row left no
     /// version to find). A session's claims are part of its read context:
     /// the callers resume only from a `since` settled under the same
-    /// context, so a live or one-shot read of a session with claims
-    /// resumes as one without.
+    /// context, so a live read of a session with claims resumes as one
+    /// without. A one-shot read of a session with claims never gets here:
+    /// it opens fresh.
     ///
     /// A store with encryption hooks never resumes: the rows it shipped
     /// were the ones its hooks could open (and its residual kept), which
@@ -21114,11 +21115,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .await?;
                 }
                 let support = inner.support_of(schema, &prepared.query, namespace)?;
-                let resume = if mode != Some(PinnedRead::Past)
+                // A one-shot read of a session with claims, at the present or
+                // at a transaction's snapshot, opens fresh whatever `since`
+                // it names: a live read of the same query can settle past
+                // rows its replica was never sent, and stores that position
+                // as the point this read would resume from.
+                let resume = if claims.is_none()
+                    && mode != Some(PinnedRead::Past)
                     && matches!(opts.read_view.source, ReadViewSourceSpec::Current)
                 {
-                    // Only from a result settled under this session's bundle
-                    // and claims.
+                    // Only from a result settled under this session's bundle.
                     let context = inner.read_context(index);
                     let then = db
                         .settled_under(index, since.as_ref(), context, |db| {
