@@ -117,9 +117,10 @@ describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-o
     expect(await on.onServer()).toEqual(["synced", "unsent"]);
   }, 90_000);
 
-  it.for(["before the sign-out gives up waiting", "while signing-out"])(
-    "says it was lost when the server is back %s and refuses the login",
-    async (when, { expect }) => {
+  for (const when of ["before the sign-out gives up waiting", "while signing-out"])
+    it(`says it was lost when the server is back ${when} and refuses the login`, async ({
+      expect,
+    }) => {
       const on = await signedIn(expect);
       await goOfflineAndWrite(on, write);
       // The app's own sign-out clears its cookie first.
@@ -141,9 +142,7 @@ describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-o
       await on.session.loginWithBackend();
       expect(on.session.getSnapshot()).toMatchObject({ status: "ready" });
       expect(on.session.getSnapshot().error).toBeUndefined();
-    },
-    90_000,
-  );
+    }, 90_000);
 
   it("signs out when the server is back and refuses the change itself", async ({ expect }) => {
     const on = await signedIn(expect);
@@ -156,9 +155,8 @@ describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-o
     expect(on.session.getSnapshot().error).toBeUndefined();
   }, 90_000);
 
-  it.for(["before the sign-out gives up waiting", "while signing-out"])(
-    "is discarded on request %s",
-    async (when, { expect }) => {
+  for (const when of ["before the sign-out gives up waiting", "while signing-out"])
+    it(`is discarded on request ${when}`, async ({ expect }) => {
       const on = await signedIn(expect);
       await goOfflineAndWrite(on, write);
       const leaving = on.session.logout();
@@ -171,9 +169,7 @@ describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-o
       expect(on.session.getSnapshot().error).toBeUndefined();
       on.net.up();
       expect(await on.onServer()).toEqual(["synced"]);
-    },
-    90_000,
-  );
+    }, 90_000);
 
   it("closes while signing-out without waiting for the server", async ({ expect }) => {
     const on = await signedIn(expect);
