@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use crate::account::AccountRead;
+use crate::account::{AccountRead, AccountWatch};
 use crate::state::{RETRY_FIRST, RETRY_LAST};
 use crate::{
     AccountStatus, ClientConfig, ClientError, DeviceStatus, E2eeClient, PendingApproval,
@@ -670,6 +670,17 @@ impl Encryption {
     }
 
     fn drive_once(&self) {
+        // The app's reads that wait for the server, a live query's held
+        // opening among them, are polled after a tick only. One may wait
+        // for this answer, or for what the loop does with it below.
+        if self
+            .bridge_store
+            .as_ref()
+            .is_some_and(|store| store.take_answered())
+            && self.client.waiting_reads_in_flight()
+        {
+            (self.wake)();
+        }
         self.preparations.settle();
         let turn_was_held = self.gate.held.get();
         let mut main = self.main.borrow_mut();
@@ -2625,7 +2636,27 @@ async fn main_loop(this: Rc<Encryption>) {
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
                 && client.failed_retry_due(sync_retry.is_none()));
-        if this.reconnected.get()
+        // So is what the watches received, and the rows reads left out for
+        // want of a key, while this turn waited for the server: the turn
+        // looked before they came, and the host's drive that brought them
+        // is over. After a failed sync they wait for its retry.
+        let arrived = account.as_mut().is_some_and(AccountWatch::take_in)
+            || (synced_ok
+                && (client.reads_due()
+                    || spaces.as_mut().is_some_and(|watch| {
+                        client.sync_owed(watch)
+                            // The background pass's listing waits for the
+                            // opening of the deliveries.
+                            || (background_due
+                                && background_retry.is_none()
+                                && watch.delivery_opening().is_some())
+                    })))
+            || (this.status.get() == Some(AccountStatus::AwaitingApproval)
+                && approval.as_mut().is_some_and(|(_, watches)| {
+                    watches.iter_mut().any(|rows| rows.take_in(|_| Some(())))
+                }));
+        if arrived
+            || this.reconnected.get()
             || this.first_online.get()
             || (background_now && starves_at.is_none())
             || pass_owed
@@ -3246,6 +3277,16 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::DeliveryFailed { space: at, reason } => {
             json!({ "type": "delivery-failed", "space": space(at), "reason": reason })
         }
+        Report::RowUnreadableToOthers {
+            table,
+            id,
+            columns,
+            space: at,
+            repair,
+        } => json!({
+            "type": "row-unreadable-to-others", "table": table, "id": id.0.to_string(),
+            "columns": columns, "space": space(at), "repair": repair.as_str(),
+        }),
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
         }

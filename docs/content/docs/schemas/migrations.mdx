@@ -108,8 +108,8 @@ Commit `schema.ts`, the `migrations/` directory (snapshots included), and the fi
 writes (`jazz.app.json`, `jazz.permissions.json` and `jazz.generated.ts`) together. Two branches
 that each added a migration from the same version add separate migration files, but both change
 the generated files: keep both branches' migration files and snapshots when you merge, take either
-side of the generated files, and run `npx jazz-tools generate` to write them again. Then see
-[Handling concurrent migrations](#handling-concurrent-migrations).
+side of the generated files, and run `npx jazz-tools generate` to write them again before you edit
+`schema.ts` further. Then see [Handling concurrent migrations](#handling-concurrent-migrations).
 
 ### Changes that keep every row
 
@@ -132,22 +132,12 @@ in a separate deploy.
 
 </Callout>
 
-After adding any index, single-column or composite, record it with `migrations create`, even when
-`generate` accepts the edit without asking for it:
+After adding an index, run `generate`. If it asks for a migration, run `migrations create`; if it
+doesn't, there is nothing more to do: when a later change needs a migration, `migrations create`
+records the index too. You can also run `migrations create` right after adding a composite index, for
+example so that a branch you merge has it recorded.
 
-```bash
-npx jazz-tools migrations create --name <name>
-```
-
-Commit the snapshot it writes. It may say that no migration is needed for this change; that's
-expected. Without that snapshot, the next change that needs a migration, such as a new column, can
-get stuck: `generate` keeps asking for a migration you have already created
-([jazz#6792](https://github.com/garden-co/jazz/issues/6792)).
-
-In an app that has a migration, you can't remove a composite index yet: even if `generate` succeeds,
-your main backend refuses the new version when you deploy it, with `migration_cycle`. To undo the
-removal, restore `schema.ts`, `migrations/` and the files `generate` writes from git, and delete the
-migration and snapshot files the removal added. That keeps the index.
+You can remove an index again at any time.
 
 Composite indexes (`.compositeIndex([...])`), `.history("latest")`, a column's `.merge(...)`, its
 default and the column order are part of the schema version. When `generate` asks for a migration
@@ -167,6 +157,63 @@ changing one needs no migration.
 
 Permission-only changes in `definePermissions` don't need a migration; they go live when your main
 backend restarts with them. See [Declarative Permissions](/docs/schemas/policies) for details.
+
+### Going back to an earlier version
+
+To undo a schema change you deployed, put `schema.ts` back as it was, run
+`npx jazz-tools generate` and deploy. Keep the undone change's migration and snapshot:
+`generate` ships both, so clients still on the later version keep working. You need no new migration. If
+the change was only an index or the order of columns, `generate` can ask you to run
+`npx jazz-tools migrations create --name <name>` first, which records the version you go back from.
+
+What happens to data written while the later version was live, if you undo:
+
+- **An added column or table:** its values stay in the store, but the earlier version doesn't show
+  them. They show again when `schema.ts` is at the later version again.
+- **A dropped column:** rows written without it read as the `backwardsDefault` in the migration.
+- **A rename:** the rows and values read under the old name.
+- **A column made required:** a stored `null` reads as `null` again.
+- **A column made optional:** a stored `null` reads as the `backwardsDefault` in the migration. Clients
+  on a Jazz version that doesn't know `m.optional` stay refused, and the server still can't go back to
+  such a version.
+- **An added enum variant:** rows that have it still return it, though the earlier version's types
+  don't list it. Handle a value your code doesn't know, for example with a `default` case in every
+  `switch` on that column. A filter on one of the listed variants doesn't match these rows.
+- **A number made a counter, or a counter made a number:** the column keeps its value, and clients on
+  either version can go on updating it. An update that a client made offline can be rejected with
+  [`outcome_unknown`](/docs/writing/writing-data#handling-mutation-errors).
+
+You can go on from there with a different change. It leads on from the earlier version, beside the
+undone one, so a new column doesn't take over the undone column's values, even with the same name.
+
+Undo first, and run `generate` before you make that change. In one edit with another change, putting a
+dropped column back adds a new, empty column instead of the old one with its values.
+
+Going back is refused in two cases, and `generate` says so:
+
+- **To a version from before the app had encryption.** That version can't serve encrypted data.
+- **While the undone change's migration still has TODOs.** Resolve them first.
+
+Keep the files of every version you deployed: the server and its clients rely on that history. If a
+change was never deployed anywhere, also not by a teammate or to a test server, you can remove it
+completely instead. Restore `migrations/` and the generated files from version control, as they were
+before the change in a commit that has every version deployed so far, and remove the files added to
+`migrations/` since. Without version control, keep the files: that is always fine.
+
+If a deployed version's files are gone, a later deploy can fail with "already published with different
+predecessors". The error names the migration to restore from version control.
+
+Going back is a new build, so open tabs of the later version reload, as after any
+[deploy](/docs/writing/writing-data#a-new-deploy-and-tabs-of-the-previous-build). In two cases Jazz
+can't tell which build is newer, and new tabs wait until the browser's open tabs of the other build
+reload or close:
+
+- You deploy the later version again unchanged: it is the same build as the first time.
+- You go from one change to another that you made separately from the same earlier version, and both
+  builds ship the same versions.
+
+If your app has no `schema.ts` and you edit `jazz.app.json` itself, you can't go back by editing
+`tables` yet: a version can't be both in `history` and the current one.
 
 ## The migration file
 
@@ -375,7 +422,8 @@ older client can't write `"blocked"`.
   under a new name and dropping the old one works, but it does not carry values over: every row
   gets the new column's default, with no warning. There is no value-mapping step yet.
 - **Changing whether some columns are optional.** References, encrypted columns, `branchBy` columns
-  and columns with a `.merge(...)` keep their optionality. Other columns can change, as above.
+  and columns with a `.merge(...)` keep their optionality. Other columns can change, as above. A
+  column that reads `null` as a default can't get a `.merge(...)` later: add a new column instead.
 - **Moving data between tables.** A lens maps one table's rows; it can't copy values into another
   table.
 

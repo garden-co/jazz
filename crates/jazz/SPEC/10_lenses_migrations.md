@@ -1311,7 +1311,8 @@ optional reads null, and one that requires it reads its **null default**.
 - **Plain columns only.** Branch columns, references, merging columns
   (counters, g-sets, text) and encrypted columns are refused, as is a default
   that is null, NaN, too large to store inline, or not a value of the column
-  in every version that would read it.
+  in every version that would read it. A later version can't give a merge
+  strategy to a column it would read by a default.
 - **Storage.** `_jazz_null_defaults (tbl, col, since, dflt, older)`, created
   with the first default. `older` is 1 for a default set by a `RelaxColumn`:
   that version was published before it, so its apps may run a Jazz that hands

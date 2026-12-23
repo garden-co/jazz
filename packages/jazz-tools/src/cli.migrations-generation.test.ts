@@ -3,7 +3,7 @@
  * snapshots in migrations/snapshots, `m.defineMigration` stubs beside them
  * (the .64 model, restored for alpha.66).
  */
-import { readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createCliFixtures } from "../tests/cli/fixtures.js";
@@ -330,15 +330,141 @@ describe("migrations create", () => {
     });
   });
 
+  // `generate` takes these edits without a migration, so nothing has made it
+  // ask for `migrations create`: the next edit must still start from them.
+  describe("the edit after one `generate` took without a migration", () => {
+    const table = (columns = "", options = "") =>
+      `s.table({ title: s.string(), done: s.boolean()${columns} }, {})${options}`;
+    const N = ", n: s.string().optional()";
+    const composite = '.compositeIndex(["done", "title"])';
+    const cases: [name: string, migrated: boolean, first: string, next: string][] = [
+      [
+        "a composite index, then a column",
+        true,
+        composite,
+        table(`${N}, m: s.int().optional()`, composite),
+      ],
+      [
+        "a composite index, then a second one",
+        true,
+        composite,
+        table(N, `${composite}.compositeIndex(["title", "done"])`),
+      ],
+      ["a composite index, then none", true, composite, table(`${N}, m: s.int().optional()`)],
+      [
+        "a single-column index, then a column",
+        true,
+        '.indexOnly(["title"])',
+        table(`${N}, m: s.int().optional()`, '.indexOnly(["title"])'),
+      ],
+      [
+        "a single-column index in an app without migrations, then a column",
+        false,
+        '.indexOnly(["title"])',
+        table(N, '.indexOnly(["title"])'),
+      ],
+    ];
+
+    /** The app after `first`: generated, `migrations create` never run for it. */
+    async function generatedOnly(migrated: boolean, first: string): Promise<string> {
+      const root = await baseline({ todos: table() });
+      if (migrated) {
+        await writeSchema(root, { todos: table(N) });
+        await createAppMigration({ cwd: root, name: "add-n" });
+        await generateApp({ cwd: root });
+      }
+      await writeSchema(root, { todos: table(migrated ? N : "", first) });
+      await generateApp({ cwd: root });
+      return root;
+    }
+
+    it.each(cases)("%s", async (_, migrated, first, next) => {
+      const root = await generatedOnly(migrated, first);
+      await writeSchema(root, { todos: next });
+      const created = await createAppMigration({ cwd: root, name: "next" });
+      expect(created.file).toBeDefined();
+      expect(created.todos).toEqual([]);
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+
+    it.each([
+      ["a composite index", composite, true],
+      ["a single-column index", '.indexOnly(["title"])', true],
+      ["a single-column index in an app without migrations", '.indexOnly(["title"])', false],
+    ] as const)("still suggests renaming the table after %s", async (_, index, migrated) => {
+      const root = await generatedOnly(migrated, index);
+      await writeSchema(root, { tasks: table(migrated ? N : "", index) });
+      const created = await createAppMigration({ cwd: root, name: "rename" });
+      const stub = (await stubs(root)).find((file) => file.includes("rename"))!;
+      const texts = await Promise.all(
+        (await stubs(root)).map((file) => stubText(root, join(root, "migrations", file))),
+      );
+      expect(stub).toBeDefined();
+      expect(texts.join("\n")).toContain('tasks: m.renameTableFrom("todos")');
+      expect(created.changed).toBe(true);
+    });
+
+    it("records an encrypted app's declarations with its version", async () => {
+      const { root } = await createWorkspace();
+      const write = (columns: string, index = "") =>
+        writeFile(
+          join(root, "schema.ts"),
+          `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted(), rank: s.int()${columns} }, {}, { space: "id" })${index},
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});
+`,
+        );
+      const index = '.compositeIndex(["rank", "$createdAt"])';
+      const M = ", m: s.string().optional().encrypted()";
+      await write("");
+      await generateApp({ cwd: root });
+      await write(M);
+      await createAppMigration({ cwd: root, name: "add-m" });
+      await generateApp({ cwd: root });
+      await write(M, index);
+      await generateApp({ cwd: root });
+      const before = await readdir(join(root, "migrations", "snapshots"));
+
+      await write(`${M}, done: s.boolean().optional()`, index);
+      await createAppMigration({ cwd: root, name: "add-done" });
+      await generateApp({ cwd: root });
+      const written = (await readdir(join(root, "migrations", "snapshots")))
+        .filter((file) => !before.includes(file))
+        .sort();
+      expect(written).toHaveLength(4);
+      const texts = await Promise.all(
+        written
+          .filter((file) => file.endsWith(".encryption.json"))
+          .map((file) => readFile(join(root, "migrations", "snapshots", file), "utf8")),
+      );
+      expect(texts).toHaveLength(2);
+      for (const text of texts) expect(text).toMatch(/"m":/);
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+  });
+
   // #6776: a version is named by its content, so undoing an edit gives the
   // earlier version back, and a migration to it would close a loop.
   describe("undoing an edit that has a migration", () => {
     const EDITED =
       "s.table({ title: s.string(), done: s.boolean(), n: s.string().optional() }, {})";
     const GENERATED = ["jazz.app.json", "jazz.permissions.json", "jazz.generated.ts"];
-    /** The generated files' texts, as version control keeps them. */
-    const committed = (root: string) =>
-      Promise.all(GENERATED.map((file) => readFile(join(root, file), "utf8")));
+    /** `migrations/` and the generated files, as version control keeps them. */
+    async function committed(root: string): Promise<Record<string, string>> {
+      const migrations = (await readdir(join(root, "migrations"), { recursive: true }))
+        .filter((file) => /\.\w+$/.test(file))
+        .map((file) => `migrations/${file}`);
+      const texts: Record<string, string> = {};
+      for (const file of [...GENERATED, ...migrations])
+        texts[file] = await readFile(join(root, file), "utf8");
+      return texts;
+    }
 
     async function refusal(work: Promise<unknown>): Promise<string> {
       return work.then(
@@ -349,14 +475,29 @@ describe("migrations create", () => {
       );
     }
 
-    /** Follows the message's steps: deletes the files it lists and restores the generated ones. */
-    async function follow(root: string, message: string, before: string[]): Promise<void> {
-      const steps = message.slice(message.indexOf("1. Delete"), message.indexOf("2. Restore"));
-      const files = [...steps.matchAll(/^ {2}(migrations\/\S+)$/gm)].map((match) => match[1]!);
-      expect(files.length).toBeGreaterThan(0);
-      for (const file of files) await rm(join(root, file));
-      for (const [index, file] of GENERATED.entries())
-        await writeFile(join(root, file), before[index]!);
+    /** What `generate` says after going back, which it takes. */
+    async function note(root: string): Promise<string> {
+      const { warnings } = await generateApp({ cwd: root });
+      const said = warnings.filter((warning) => warning.includes("back at an earlier version"));
+      expect(said).toHaveLength(1);
+      return said[0]!;
+    }
+
+    /** Undoes an edit that was never deployed as the message says: restores what was committed. */
+    async function follow(
+      root: string,
+      message: string,
+      before: Record<string, string>,
+    ): Promise<void> {
+      // It can't know what was deployed, so it names no files to delete.
+      expect(message).not.toMatch(/1\. Delete|snapshots\//);
+      expect(message).toContain("every file in migrations/");
+      const never = message.indexOf("Only if this edit was never deployed anywhere");
+      expect(never).toBeGreaterThan(message.indexOf("every file in migrations/"));
+      expect(message.slice(never)).toContain("restore migrations/ and the generated files");
+      for (const file of Object.keys(await committed(root)))
+        if (!(file in before)) await rm(join(root, file));
+      for (const [file, text] of Object.entries(before)) await writeFile(join(root, file), text);
     }
 
     it("says how to undo one that was never deployed, and the steps work", async () => {
@@ -368,21 +509,16 @@ describe("migrations create", () => {
       const files = await stubs(root);
 
       await writeSchema(root, { todos: TODOS });
-      const message = await refusal(generateApp({ cwd: root }));
-      expect(await refusal(createAppMigration({ cwd: root, name: "undo" }))).toBe(message);
+      const undo = await createAppMigration({ cwd: root, name: "undo" });
+      expect(undo.changed).toBe(false);
+      const message = await note(root);
+      expect(undo.back).toBe(message);
       expect(await stubs(root)).toEqual(files);
 
-      // The condition comes before any file to delete, and a deployed edit
-      // is never told to delete its migration.
-      const [never, deployed] = [
-        message.indexOf("Only if this edit was never deployed"),
-        message.indexOf("If it was deployed"),
-      ];
-      expect(never).toBeGreaterThan(0);
-      expect(message.indexOf("1. Delete")).toBeGreaterThan(never);
-      expect(deployed).toBeGreaterThan(message.indexOf("3. Run"));
-      expect(message.slice(deployed)).toContain("keep its migration");
-      expect(message.slice(deployed)).toContain("https://github.com/garden-co/jazz/issues/6776");
+      expect(message).toContain(
+        "Keep every file in migrations/, and deploy: nothing else is needed.",
+      );
+      expect(message).toContain("Without version control, keep the files: that is always fine.");
 
       await follow(root, message, before);
       await generateApp({ cwd: root });
@@ -398,12 +534,14 @@ describe("migrations create", () => {
       expect((await createAppMigration({ cwd: root, name: "add-priority" })).todos).toHaveLength(1);
       await writeSchema(root, { todos: TODOS });
       const message = await refusal(generateApp({ cwd: root }));
-      expect(message).toContain("Only if this edit was never deployed");
+      // Without version control, finishing the migration is the way forward.
+      expect(message).toMatch(/\.ts has 1 unresolved TODO.*"priority" needs an explicit default/);
+      expect(message).toContain("Without version control, finish the migration.");
       await follow(root, message, before);
       await generateApp({ cwd: root });
     });
 
-    it("lists every version made since, also those without a migration", async () => {
+    it("undoes every version made since, also those without a migration", async () => {
       const root = await baseline({ todos: TODOS });
       const before = await committed(root);
       for (const [name, table] of [
@@ -416,7 +554,7 @@ describe("migrations create", () => {
         await generateApp({ cwd: root });
       }
       await writeSchema(root, { todos: TODOS });
-      const message = await refusal(generateApp({ cwd: root }));
+      const message = await note(root);
       await follow(root, message, before);
       expect(await stubs(root)).toEqual([]);
       expect(await readdir(join(root, "migrations", "snapshots"))).toHaveLength(1);
@@ -451,15 +589,14 @@ export const permissions = definePermissions({
       await generateApp({ cwd: root });
 
       await write(columns, encrypted);
-      const message = await refusal(generateApp({ cwd: root }));
-      expect(message).toContain(".encryption.json");
-      expect(message.includes("migrations/system-policies.ts")).toBe(!encrypted);
+      const message = encrypted ? await note(root) : await refusal(generateApp({ cwd: root }));
+      expect(message.includes("Put the edit back in schema.ts")).toBe(!encrypted);
       await follow(root, message, before);
       await generateApp({ cwd: root });
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
     });
 
-    it("doesn't list a snapshot from before the undone edit", async () => {
+    it("keeps a snapshot from before the undone edit", async () => {
       const root = await baseline({ todos: TODOS });
       // An index added and removed again: a snapshot each, no migration.
       for (const [name, table] of [
@@ -479,7 +616,7 @@ export const permissions = definePermissions({
       await generateApp({ cwd: root });
 
       await writeSchema(root, { todos: TODOS });
-      await follow(root, await refusal(generateApp({ cwd: root })), before);
+      await follow(root, await note(root), before);
       expect(await snapshots()).toEqual(earlier);
       await generateApp({ cwd: root });
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
@@ -488,30 +625,62 @@ export const permissions = definePermissions({
     it("lists no files to delete when another branch leads to the same versions", async () => {
       const root = await baseline({ todos: TODOS });
       await writeSchema(root, { todos: EDITED });
-      const created = await createAppMigration({ cwd: root, name: "add-n" });
-      const to = /-([0-9a-f]{12})\.ts$/.exec(created.file!)![1]!;
-      await writeFile(
-        join(root, "migrations", `20260101T000000-other-branch-aaaaaaaaaaaa-${to}.ts`),
-        'import { migration as m } from "jazz-tools";\n' +
-          `export default m.defineMigration({ migrate: {}, fromHash: "aaaaaaaaaaaa", toHash: "${to}", from: {}, to: {} });\n`,
-      );
+      await createAppMigration({ cwd: root, name: "add-n" });
+      const other = await baseline({
+        todos: TODOS.replace("done: s", "p: s.string().optional(), done: s"),
+      });
+      await writeSchema(other, { todos: EDITED });
+      await createAppMigration({ cwd: other, name: "other-branch" });
+      await cp(join(other, "migrations"), join(root, "migrations"), { recursive: true });
       await writeSchema(root, { todos: TODOS });
+      // The other branch's migration has a TODO: `p` may have become `n`.
+      const refused = await refusal(generateApp({ cwd: root }));
+      expect(refused).toContain("unresolved TODO");
+      const [file] = (await stubs(root)).filter((name) => name.includes("other-branch"));
+      const path = join(root, "migrations", file!);
+      await writeFile(
+        path,
+        (await readFile(path, "utf8")).replace(
+          /\/\/ TODO: Added.*/,
+          '"n": m.add.string({ default: null }),\n"p": m.drop.string({ backwardsDefault: null }),',
+        ),
+      );
+      const { back } = await createAppMigration({ cwd: root, name: "undo" });
+      // Filled in, it still starts from a version that nothing here leads to.
       const message = await refusal(generateApp({ cwd: root }));
-      expect(message).toContain("can't simply be deleted");
-      expect(message).toContain("https://github.com/garden-co/jazz/issues/6776");
-      expect(message).not.toContain("1. Delete");
+      expect(message).toContain("The server takes only one first version");
+      for (const said of [back, refused]) expect(said).toContain("Keep every file in migrations/");
+      for (const said of [back, refused, message]) expect(said).not.toContain("1. Delete");
     });
 
-    it("refuses undoing one together with a column reorder, as the server does", async () => {
+    it("takes undoing one together with a column reorder, from the version before it", async () => {
       const root = await baseline({ todos: TODOS });
       await writeSchema(root, { todos: EDITED });
       await createAppMigration({ cwd: root, name: "add-n" });
       await generateApp({ cwd: root });
       await writeSchema(root, { todos: "s.table({ done: s.boolean(), title: s.string() }, {})" });
-      await createAppMigration({ cwd: root, name: "undo" });
+      // Rows of the version before the undone edit pass as they are.
+      const undo = await createAppMigration({ cwd: root, name: "undo" });
+      expect(undo.changed).toBe(true);
+      expect(undo.file).toBeUndefined();
+      await generateApp({ cwd: root });
+    });
+
+    it("refuses that where beta.11 led a migration on from the undone edit, as the server does", async () => {
+      const root = await baseline({ todos: TODOS });
+      await writeSchema(root, { todos: EDITED });
+      await createAppMigration({ cwd: root, name: "add-n" });
+      await generateApp({ cwd: root });
+      // The migration beta.11 wrote: from the edited version to the reordered one.
+      const reordered = "s.table({ done: s.boolean(), title: s.string() }, {})";
+      const other = await baseline({ todos: EDITED });
+      await writeSchema(other, { todos: reordered });
+      await createAppMigration({ cwd: other, name: "undo" });
+      const [undo] = await stubs(other);
+      await cp(join(other, "migrations", undo!), join(root, "migrations", undo!));
+      await writeSchema(root, { todos: reordered });
       const message = await refusal(generateApp({ cwd: root }));
       expect(message).toContain("refuses such a history as a cycle");
-      expect(message).toContain("https://github.com/garden-co/jazz/issues/6777");
     });
   });
 

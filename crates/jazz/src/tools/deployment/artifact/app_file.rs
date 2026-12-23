@@ -51,7 +51,9 @@ pub struct AppFile {
     /// The top-level `encryption` settings.
     pub settings: Option<EncryptionSettings>,
     /// Migrations, with `from`/`to` still as version names (`None` = current).
-    pub migrations: Vec<(String, Option<String>, Vec<PublishTableLens>)>,
+    /// One from the current version leads to a later one the app went back
+    /// from.
+    pub migrations: Vec<(Option<String>, Option<String>, Vec<PublishTableLens>)>,
     pub codegen: Codegen,
     /// What loads but is ignored (a .63 file's `slices` and `tsOnly`).
     pub warnings: Vec<String>,
@@ -1226,7 +1228,7 @@ fn read_migration(
     path: &str,
     history: &[(String, Schema)],
     current: &Schema,
-) -> Result<(String, Option<String>, Vec<PublishTableLens>), Refusal> {
+) -> Result<(Option<String>, Option<String>, Vec<PublishTableLens>), Refusal> {
     let fields = object(item, path)?;
     only_keys(fields, MIGRATION_KEYS, path)?;
     let version = |key: &str| -> Result<Option<String>, Refusal> {
@@ -1248,14 +1250,21 @@ fn read_migration(
     if let Some(name) = item.get("name") {
         string(name, &format!("{path}.name"))?;
     }
-    let from = version("from")?
-        .ok_or_else(|| refuse(path, "a migration needs `from`, a version of `history`"))?;
+    let from = version("from")?;
     let to = version("to")?;
-    let source = &history.iter().find(|(n, _)| *n == from).expect("checked").1;
-    let target = match &to {
+    if from.is_none() && to.is_none() {
+        return Err(refuse(
+            path,
+            "a migration needs `from`, a version of `history` (or `to`, if it leads from the \
+             current version to one the app went back from)",
+        ));
+    }
+    let schema_of = |name: &Option<String>| match name {
         Some(name) => &history.iter().find(|(n, _)| n == name).expect("checked").1,
         None => current,
     };
+    let source = schema_of(&from);
+    let target = schema_of(&to);
     let mut lenses: BTreeMap<String, PublishTableLens> = BTreeMap::new();
     let lens = |lenses: &mut BTreeMap<String, PublishTableLens>, table: &str| -> PublishTableLens {
         lenses.remove(table).unwrap_or(PublishTableLens {
@@ -1954,9 +1963,10 @@ fn write_migration(
     to: Option<&str>,
     migration: &PublishMigrationRequest,
 ) -> Result<Json, String> {
-    let from =
-        from.ok_or_else(|| super::expr::unsupported("a migration from the current version"))?;
-    let mut fields = vec![("from".to_string(), Json::string(from))];
+    let mut fields = Vec::new();
+    if let Some(from) = from {
+        fields.push(("from".to_string(), Json::string(from)));
+    }
     if let Some(to) = to {
         fields.push(("to".into(), Json::string(to)));
     }

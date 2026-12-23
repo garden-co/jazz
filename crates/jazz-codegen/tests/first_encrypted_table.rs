@@ -42,6 +42,34 @@ fn a_plain_app_adds_its_first_encrypted_table() {
     }
 }
 
+/// The deploy refuses it, so `generate` says so first.
+#[test]
+fn an_app_cannot_go_back_to_a_version_from_before_encryption() {
+    let undone = r#"{
+  "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+  "tables": { "todos": { "columns": { "title": "string" } } },
+  "history": {
+    "later": {
+      "tables": {
+        "notes": {
+          "columns": { "detail": "bytes" },
+          "encryption": { "space": "id", "scope": "notes", "columns": { "detail": "string" } }
+        },
+        "todos": { "columns": { "title": "string" } }
+      }
+    }
+  },
+  "migrations": [{ "to": "later", "createTables": ["notes"] }]
+}"#;
+    let error = generate(Lang::TypeScript, undone.as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("can't go back to a version from before encryption"),
+        "{error}"
+    );
+}
+
 /// Alice upgrades a shipped v1 app, then archives its v2 successor. Each
 /// source version reconstructs the schema its generated bindings recorded.
 #[test]

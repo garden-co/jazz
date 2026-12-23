@@ -183,19 +183,23 @@ pub fn create(
     let history_version = artifact::declared_history_version(from, &recorded.encryption)
         .map_err(CodegenError::from_artifact)?;
     versions.push((version.clone(), history_version));
-    // Every migration written without `to` was written for the bindings'
-    // version, which is in `history` now: name it, so the edited `tables`
-    // don't become its target.
+    // Every migration written without `to`, or without `from` (to a version
+    // the app went back from), was written for the bindings' version, which is
+    // in `history` now: name it, so the edited `tables` don't take its place.
     if let Some((_, Json::Array(items))) = top.iter_mut().find(|(k, _)| k == "migrations") {
         for item in items {
-            if let Json::Object(fields) = item
-                && !fields.iter().any(|(k, _)| k == "to")
-            {
-                let at = fields
-                    .iter()
-                    .position(|(k, _)| k == "from")
-                    .map_or(fields.len(), |i| i + 1);
-                fields.insert(at, ("to".to_string(), Json::string(&version)));
+            let Json::Object(fields) = item else { continue };
+            let at =
+                |fields: &[(String, Json)], key: &str| fields.iter().position(|(k, _)| k == key);
+            match (at(fields, "from"), at(fields, "to")) {
+                (from, None) => {
+                    let at = from.map_or(fields.len(), |i| i + 1);
+                    fields.insert(at, ("to".to_string(), Json::string(&version)));
+                }
+                (None, Some(to)) => {
+                    fields.insert(to, ("from".to_string(), Json::string(&version)));
+                }
+                _ => {}
             }
         }
     }

@@ -2544,6 +2544,11 @@ fn an_unknown_outcome_is_reconciled_after_a_restart() {
 /// The test app with `projects` that only their owner updates: a member
 /// who is not the owner may not create the space (R15).
 fn owned_schema() -> jazz::schema::JazzSchema {
+    owned_schema_with(allow_all())
+}
+
+/// [`owned_schema`] with `notes` as the policies of the notes.
+fn owned_schema_with(notes: jazz::tools::TablePolicies) -> jazz::schema::JazzSchema {
     use jazz::tools::deployment::artifact::system_tables::{
         derive_e2ee_policies, with_e2ee_fragment,
     };
@@ -2573,7 +2578,7 @@ fn owned_schema() -> jazz::schema::JazzSchema {
                 .column("attachment", ColumnType::Bytea)
                 .column("rank", ColumnType::Bytea)
                 .nullable_column("plainNote", ColumnType::Text)
-                .policies(allow_all()),
+                .policies(notes),
         )
         .table(
             TableSchemaBuilder::new("vaults")
@@ -10876,5 +10881,648 @@ fn an_offline_delivery_on_the_first_drop_after_a_noted_live_link_fails_offline()
                 "{order:?}: {reason}"
             );
         }
+    });
+}
+
+/// Bob's runtime on a host that, like the real ones, ticks and drives only
+/// when frames arrive or the runtime asks.
+struct QuietHost {
+    runtime: Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    device: Rc<E2eeClient>,
+    db: Rc<Db>,
+    wire: Rc<RefCell<Vec<u8>>>,
+    /// How much of `wire` its last tick had seen.
+    seen: std::cell::Cell<usize>,
+    asked: Rc<std::cell::Cell<bool>>,
+    _link: Option<jazz::db::Upstream>,
+    _live: Vec<jazz::db::SubscriptionStream>,
+}
+
+impl QuietHost {
+    fn new((device, wire): Wired) -> Self {
+        let store = Rc::new(jazz_e2ee_client::host::bridge::JsStore::default());
+        let asked = Rc::new(std::cell::Cell::new(true));
+        let ask = Rc::clone(&asked);
+        store.set_wake(Box::new(move || ask.set(true)));
+        let (client, db) = (Rc::new(device.client), Rc::new(device.db));
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            store,
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let seen = std::cell::Cell::new(wire.borrow().len());
+        Self {
+            runtime,
+            device: client,
+            db,
+            wire,
+            seen,
+            asked,
+            _link: device._link,
+            _live: device.live.into_inner(),
+        }
+    }
+
+    /// One round of the server and this host; `false` when neither had
+    /// anything to do.
+    fn step(&self, server: &Db) -> bool {
+        block_on(server.tick()).unwrap();
+        let arrived = self.wire.borrow().len() > self.seen.get();
+        if !self.asked.replace(false) && !arrived {
+            return false;
+        }
+        block_on(self.db.tick()).unwrap();
+        self.seen.set(self.wire.borrow().len());
+        self.runtime.drive();
+        true
+    }
+
+    /// Steps until nothing is left to do.
+    fn settle(&self, server: &Db) {
+        let mut steps = 0;
+        while self.step(server) {
+            steps += 1;
+            assert!(steps < 500, "it never rests: {}", self.runtime.state());
+        }
+        assert_eq!(self.runtime.state()["stage"], "idle");
+    }
+
+    /// Ends the runtime, which must rest: driven again with nothing new, it
+    /// asks for no other turn.
+    fn stop_at_rest(&self) {
+        for _ in 0..20 {
+            self.runtime.drive();
+            assert!(!self.asked.get(), "an idle runtime asks for another turn");
+        }
+        self.runtime.stop();
+    }
+
+    /// Steps until the runtime waits inside its sync of the watched spaces,
+    /// then `more` steps.
+    fn run_into_a_sync(&self, server: &Db, more: usize) {
+        for _ in 0..100 {
+            if self.runtime.state()["stage"] == "syncing the watched spaces" {
+                for _ in 0..more {
+                    self.step(server);
+                }
+                return;
+            }
+            self.step(server);
+        }
+        panic!("no sync began: {}", self.runtime.state());
+    }
+}
+
+/// A device and the frames it receives.
+type Wired = (Device, Rc<RefCell<Vec<u8>>>);
+
+/// Alice and Bob, active, and a space of Alice's with a note.
+fn alice_with_a_space(server: &Db) -> (Device, Wired, uuid::Uuid) {
+    let alice = device(server, account(0xa1), MemoryStore::new(), 1);
+    alice.activate(server);
+    let (bob, wire) = device_with_wire(server, account(0xb0), MemoryStore::new(), 2);
+    bob.activate(server);
+    let space = new_project(server, &alice, "plans");
+    write_note(server, &alice, space, SECRET).unwrap();
+    pump(server, &alice.db);
+    drive(server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+    (alice, (bob, wire), space)
+}
+
+/// Contract: a delivery that reaches Bob, a member waiting for the key,
+/// while his runtime reads the space at an earlier position is acquired right
+/// after, wherever in that sync it arrives, with nothing else waking his host.
+///
+/// ```text
+/// alice adds bob again ► bob's sync reads space at cut 1 ─┐
+/// alice delivers ───────────► arrives, past cut 1         │
+/// bob: no key at cut 1 ◄──────────────────────────────────┘ ──► another turn: held
+/// ```
+#[test]
+fn a_delivery_arriving_during_a_sync_is_acquired_without_another_wake() {
+    for more in 0..6 {
+        within(move || {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (alice, bob, space) = alice_with_a_space(&server);
+            let bob_id = bob.0.id();
+            let host = QuietHost::new(bob);
+            host.runtime
+                .use_space(true, "projects".to_owned(), space.to_string());
+            host.settle(&server);
+            let address = address(&alice.db, space);
+            let held = || {
+                host.device
+                    .with_held(|held| !held.roots_of(&address).is_empty())
+            };
+
+            add_member(&server, &alice, space, &bob_id);
+            host.settle(&server);
+            // Again: starts a sync that ends with nothing new to watch, whose
+            // answer would wake the host.
+            add_member(&server, &alice, space, &bob_id);
+            host.run_into_a_sync(&server, more);
+            assert!(!held());
+            assert_eq!(deliver(&server, &alice, &[], space), 1);
+
+            host.settle(&server);
+            assert!(held(), "delivered {more} steps into the sync");
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: a row Bob's live query leaves out for want of a key while his
+/// runtime is in a sync is settled right after: he learns that he has no
+/// key to it, and his runtime then rests, although the key never comes.
+///
+/// ```text
+/// alice adds bob again ► bob's sync of "plans" waits ────────┐
+/// alice writes to "other" ──► bob's query leaves the row out │
+/// bob: ◄─────────────────────────────────────────────────────┘ ──► key-unavailable
+/// ```
+#[test]
+fn a_row_left_out_during_a_sync_is_settled_without_another_wake() {
+    for more in 0..6 {
+        within(move || {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (alice, bob, space) = alice_with_a_space(&server);
+            bob.0.follow_notes(&server);
+            let bob_id = bob.0.id();
+            let reports = reports_of(&bob.0);
+            let host = QuietHost::new(bob);
+            host.runtime
+                .use_space(true, "projects".to_owned(), space.to_string());
+            host.settle(&server);
+            let other = new_project(&server, &alice, "other");
+
+            add_member(&server, &alice, space, &bob_id);
+            host.settle(&server);
+            // Again: starts a sync that ends with nothing new to watch, whose
+            // answer would wake the host.
+            add_member(&server, &alice, space, &bob_id);
+            host.run_into_a_sync(&server, more);
+            write_note(&server, &alice, other, SECRET).unwrap();
+            pump(&server, &alice.db);
+
+            host.settle(&server);
+            let other = other.to_string();
+            assert!(
+                reports.borrow().iter().any(|report| matches!(report,
+                    Report::Unreadable(unreadable)
+                        if unreadable.code == UnreadableCode::KeyUnavailable
+                            && unreadable.space.as_ref().is_some_and(|at| at.identifier == other))),
+                "written {more} steps into the sync: {:?}",
+                reports.borrow()
+            );
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: the key of a space that reaches Bob while the first turns of a
+/// newly opened client run opens its rows, whenever it arrives, with nothing
+/// else waking his host.
+///
+/// ```text
+/// bob (member, no key) opens ──► first turns: account, watches, reads
+/// alice delivers ──► arrives during them ──► bob's query shows the note
+/// ```
+#[test]
+fn a_key_arriving_while_a_client_opens_shows_its_rows() {
+    for steps in 0..10 {
+        within(move || {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let store = MemoryStore::new();
+            let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+            alice.activate(&server);
+            device(&server, account(0xb0), store.clone(), 2).activate(&server);
+            let space = new_project(&server, &alice, "plans");
+            write_note(&server, &alice, space, SECRET).unwrap();
+            pump(&server, &alice.db);
+            drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+            let reopened = device_with_wire(&server, account(0xb0), store, 3);
+            reopened.0.follow_notes(&server);
+            add_member(&server, &alice, space, &reopened.0.id());
+
+            let host = QuietHost::new(reopened);
+            for _ in 0..steps {
+                host.step(&server);
+            }
+            assert_eq!(deliver(&server, &alice, &[], space), 1);
+            host.settle(&server);
+            let shown = all(&host.db, Query::from("notes")).unwrap();
+            assert_eq!(shown.len(), 1, "delivered {steps} steps after the opening");
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: changes that arrive in every turn give the runtime one turn
+/// each, not a loop of its own: each host step ends, the app's own call is
+/// still answered meanwhile, and the runtime rests once they stop.
+///
+/// ```text
+/// alice adds a member per step ──► bob's runtime: one more turn each
+/// app: keysDeliver ──► answered while they keep coming
+/// ```
+#[test]
+fn changes_that_keep_arriving_do_not_hold_back_other_work() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = alice_with_a_space(&server);
+        let bob_id = bob.0.id();
+        let host = QuietHost::new(bob);
+        host.settle(&server);
+        add_member(&server, &alice, space, &bob_id);
+        assert_eq!(deliver(&server, &alice, &[], space), 1);
+
+        let mut call = host
+            .runtime
+            .call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut answered = None;
+        for step in 0..60_u8 {
+            add_member(&server, &alice, space, &account_id(account(step)));
+            host.step(&server);
+            if answered.is_none()
+                && let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context)
+            {
+                answered = Some((step, answer.unwrap()));
+            }
+        }
+        assert!(
+            answered.is_some(),
+            "the app's call waits behind the changes"
+        );
+        host.settle(&server);
+        host.stop_at_rest();
+    });
+}
+
+/// Alice owns a project that only she may update, and bob is a member of
+/// it. Nothing encrypted has been written, so the space has no root, and
+/// the authority refuses one bob makes.
+fn member_of_a_space_without_a_root() -> (Db, Device, Device, uuid::Uuid) {
+    let server = block_on(Db::open(jazz::db::DbConfig::new(
+        owned_schema(),
+        identity(0),
+    )))
+    .unwrap();
+    block_on(server.set_authority()).unwrap();
+    let alice = owned_device(&server, account(0xa1), MemoryStore::new(), 1);
+    alice.activate(&server);
+    let bob = owned_device(&server, account(0xb0), MemoryStore::new(), 2);
+    bob.activate(&server);
+    let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+    let space = block_on(alice.db.insert(
+        "projects",
+        BTreeMap::from([
+            ("name".to_owned(), text("plans")),
+            ("ownerId".to_owned(), owner),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid()
+    .0;
+    pump(&server, &alice.db);
+    add_member(&server, &alice, space, &alice.id());
+    add_member(&server, &alice, space, &bob.id());
+    alice.follow_notes(&server);
+    bob.follow_notes(&server);
+    pump(&server, &bob.db);
+    (server, alice, bob, space)
+}
+
+/// Contract: once the authority has refused bob's root, his next write is
+/// not sealed under that root's key: it fails `space-pending`, and the
+/// server holds no row that only his device can open.
+///
+/// ```text
+/// bob (not owner) ──note 1 + root──► server ✗ refused
+/// bob ──note 2──✗ space-pending (nothing sent)
+/// ```
+#[test]
+fn a_write_after_a_refused_creation_is_not_sealed_under_its_key() {
+    within(|| {
+        let (server, _alice, bob, space) = member_of_a_space_without_a_root();
+        write_note(&server, &bob, space, "first").unwrap();
+        pump(&server, &bob.db);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 0));
+
+        let second = write_note(&server, &bob, space, "second");
+        pump(&server, &bob.db);
+        assert_eq!(
+            (count(&server, SPACES), count(&server, "notes")),
+            (0, 0),
+            "the server took a note under a key with no root"
+        );
+        match second {
+            Err(ClientError::Database(error)) => {
+                assert_eq!(error.reason, Some(jazz::db::Reason::SpacePending));
+            }
+            other => panic!("expected space-pending, got {other:?}"),
+        }
+    });
+}
+
+/// The rows a client was told no other device can read, and their repair.
+type Told = Vec<(jazz::ids::RowUuid, jazz_e2ee_client::RepairState)>;
+
+fn told_unreadable(reports: &Rc<RefCell<Vec<Report>>>) -> Told {
+    let mut told: Told = reports
+        .borrow()
+        .iter()
+        .filter_map(|report| match report {
+            Report::RowUnreadableToOthers {
+                table,
+                id,
+                columns,
+                repair,
+                ..
+            } => {
+                assert_eq!(table, "notes");
+                assert!(columns.contains(&"body".to_owned()), "{columns:?}");
+                Some((*id, *repair))
+            }
+            _ => None,
+        })
+        .collect();
+    told.sort_by_key(|(id, repair)| (*id, repair.as_str()));
+    told
+}
+
+/// Bob's device on its own files, with a host.
+struct BobFiles {
+    dir: tempfile::TempDir,
+    store: MemoryStore,
+    schema: jazz::schema::JazzSchema,
+}
+
+impl BobFiles {
+    fn open(&self, server: &Db) -> Wired {
+        let settings = EncryptionSettings::default();
+        let who = account(0xb0);
+        let client = open_account(Rc::new(self.store.clone()), who, settings, None);
+        let path = self.dir.path().join("bob");
+        let (db, link, wire) =
+            recorded_session_with(&client, server, who, self.schema.clone(), 2, Some(&path));
+        let device = Device {
+            who,
+            client,
+            db,
+            _link: Some(link),
+            live: Default::default(),
+        };
+        (device, wire)
+    }
+
+    /// Bob's client, its runtime and what it is told, driven until it rests.
+    fn host(
+        &self,
+        server: &Db,
+        watched: Option<uuid::Uuid>,
+    ) -> (QuietHost, Rc<RefCell<Vec<Report>>>) {
+        let bob = self.open(server);
+        let reports = reports_of(&bob.0);
+        // The background pass retries after a wait: only a test ends it.
+        bob.0.client.advance_settle_clock(std::time::Duration::ZERO);
+        let host = QuietHost::new(bob);
+        if let Some(space) = watched {
+            host.runtime
+                .use_space(true, "projects".to_owned(), space.to_string());
+        }
+        host.settle(server);
+        (host, reports)
+    }
+}
+
+/// Alice's project, which only she may update, with bob as a member and no
+/// encrypted row yet. Notes have the given policies.
+fn bob_in_a_space_without_a_root(
+    notes: jazz::tools::TablePolicies,
+) -> (Db, Device, BobFiles, uuid::Uuid) {
+    let schema = owned_schema_with(notes);
+    let config = jazz::db::DbConfig::new(schema.clone(), identity(0));
+    let server = block_on(Db::open(config)).unwrap();
+    block_on(server.set_authority()).unwrap();
+    let settings = EncryptionSettings::default();
+    let who = account(0xa1);
+    let client = open_account(Rc::new(MemoryStore::new()), who, settings, None);
+    let (db, link, _) = recorded_session_with(&client, &server, who, schema.clone(), 1, None);
+    let alice = Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    };
+    alice.activate(&server);
+    let files = BobFiles {
+        dir: tempfile::tempdir().unwrap(),
+        store: MemoryStore::new(),
+        schema,
+    };
+    let (bob, _) = files.open(&server);
+    bob.activate(&server);
+    let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+    let space = block_on(alice.db.insert(
+        "projects",
+        BTreeMap::from([
+            ("name".to_owned(), text("plans")),
+            ("ownerId".to_owned(), owner),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid()
+    .0;
+    pump(&server, &alice.db);
+    add_member(&server, &alice, space, &alice.id());
+    add_member(&server, &alice, space, &bob.id());
+    alice.follow_notes(&server);
+    bob.follow_notes(&server);
+    pump(&server, &bob.db);
+    (server, alice, files, space)
+}
+
+/// [`bob_in_a_space_without_a_root`], where bob wrote two notes before the
+/// authority refused his root: it holds the second, which only his device
+/// can read.
+fn a_note_only_bob_can_read(
+    notes: jazz::tools::TablePolicies,
+) -> (Db, Device, BobFiles, uuid::Uuid, jazz::ids::RowUuid) {
+    let (server, alice, files, space) = bob_in_a_space_without_a_root(notes);
+    let (bob, _) = files.open(&server);
+    bob.activate(&server);
+    write_note(&server, &bob, space, "first").unwrap();
+    let stuck = write_note(&server, &bob, space, "second")
+        .unwrap()
+        .row_uuid();
+    pump(&server, &bob.db);
+    assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 1));
+    (server, alice, files, space, stuck)
+}
+
+/// Alice's first encrypted write, and her delivery of the space's key.
+fn write_and_deliver(server: &Db, alice: &Device, space: uuid::Uuid) {
+    write_note(server, alice, space, "owner").unwrap();
+    pump(server, &alice.db);
+    drive(server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+    assert_eq!(deliver(server, alice, &[], space), 1);
+}
+
+/// Contract: a client whose rows only it can read tells its app each of
+/// them once: first that they wait for the space's real key, then that the
+/// authority refused their repair, and again after a restart, whether or
+/// not the app watches the space.
+///
+/// ```text
+/// bob: note 1 + root ✗ refused, note 2 ✓ ──► told: waiting-for-key
+/// alice ──root, delivery──► bob's repair ✗ refused ──► told: refused
+/// bob restarts ──► told: refused
+/// ```
+#[test]
+fn a_row_no_other_device_can_read_is_told_to_its_writer() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    use jazz_e2ee_client::RepairState::{Refused, WaitingForKey};
+    for watched in [true, false] {
+        within(move || {
+            let read_and_insert = TablePolicies::new()
+                .with_select(PolicyExpr::True)
+                .with_insert(PolicyExpr::True);
+            let (server, alice, files, space, stuck) = a_note_only_bob_can_read(read_and_insert);
+            let watch = watched.then_some(space);
+            let (host, reports) = files.host(&server, watch);
+            assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+
+            write_and_deliver(&server, &alice, space);
+            host.settle(&server);
+            assert_eq!(
+                told_unreadable(&reports),
+                [(stuck, Refused), (stuck, WaitingForKey)],
+                "watched: {watched}"
+            );
+            assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 1);
+            host.stop_at_rest();
+            drop(host);
+
+            let (host, reports) = files.host(&server, watch);
+            assert_eq!(told_unreadable(&reports), [(stuck, Refused)]);
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: where the app lets a row's creator update it, the repair
+/// rewrites the row once the real key arrives: everyone reads it, and the
+/// client tells no refusal.
+#[test]
+fn a_row_its_creator_may_update_is_repaired_and_not_told_as_refused() {
+    use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, TablePolicies};
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let creator = PolicyExpr::Cmp {
+            column: "$createdBy.account".to_owned(),
+            op: CmpOp::Eq,
+            value: PolicyValue::SessionRef(vec!["user".to_owned()]),
+        };
+        let notes = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(creator.clone()), creator);
+        let (server, alice, files, space, stuck) = a_note_only_bob_can_read(notes);
+        let (host, reports) = files.host(&server, Some(space));
+        write_and_deliver(&server, &alice, space);
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+        pump(&server, &alice.db);
+        assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 2);
+        host.stop_at_rest();
+        drop(host);
+
+        let (host, reports) = files.host(&server, Some(space));
+        assert_eq!(told_unreadable(&reports), []);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: an app that stays open is told without another write, a
+/// restart or a change in the space: the refusal of bob's root alone makes
+/// his runtime tell the note it leaves.
+#[test]
+fn a_refusal_alone_tells_the_rows_it_leaves_unreadable() {
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let (server, _alice, files, space) = bob_in_a_space_without_a_root(allow_all());
+        let (host, reports) = files.host(&server, None);
+        host.runtime.set_online(false);
+        let mut rows = Vec::new();
+        for body in ["first", "second"] {
+            let written = block_on(host_write(&host.device, &host.db, async || {
+                host.db
+                    .insert("notes", note(space, body), Default::default())
+                    .await
+            }));
+            rows.push(written.unwrap().row_uuid());
+        }
+        host.runtime.set_online(true);
+        host.settle(&server);
+        // The background pass takes the space up after a short wait.
+        host.device
+            .advance_settle_clock(std::time::Duration::from_millis(2_100));
+        host.runtime.drive();
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(rows[1], WaitingForKey)]);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: an app that stays online throughout is told too, with no
+/// reconnect to start a pass: the refusal itself queues the space.
+#[test]
+fn a_refusal_tells_an_app_that_never_went_offline() {
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let (server, _alice, files, space) = bob_in_a_space_without_a_root(allow_all());
+        let (host, reports) = files.host(&server, None);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        // Driven like the host's own calls: the first write reads the space
+        // before it prepares a root.
+        let mut write = |body: &'static str, turns: usize| {
+            let mut write = std::pin::pin!(host_write(&host.device, &host.db, async || {
+                host.db
+                    .insert("notes", note(space, body), Default::default())
+                    .await
+            }));
+            for _ in 0..turns {
+                if let std::task::Poll::Ready(written) = write.as_mut().poll(&mut context) {
+                    return written.unwrap().row_uuid();
+                }
+                block_on(server.tick()).unwrap();
+                block_on(host.db.tick()).unwrap();
+                host.runtime.drive();
+            }
+            panic!("the write never ended: {}", host.runtime.state());
+        };
+        write("first", 500);
+        // Before the refusal of the first arrives: sealed under the same key.
+        let stuck = write("second", 1);
+        host.settle(&server);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 1));
+        host.device
+            .advance_settle_clock(std::time::Duration::from_millis(2_100));
+        host.runtime.drive();
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+        // One turn may follow the pass; then it rests.
+        host.runtime.drive();
+        host.settle(&server);
+        host.stop_at_rest();
     });
 }

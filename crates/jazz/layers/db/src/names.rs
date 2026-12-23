@@ -769,11 +769,6 @@ impl Names {
             .find_map(|(_, names)| names.tables.get(logical).map(|(stored, _)| stored.as_str()))
     }
 
-    /// How many versions are named.
-    pub(crate) fn len(&self) -> usize {
-        self.versions.len()
-    }
-
     pub(crate) fn get(&self, version: &SchemaVersionId) -> Option<&StoredNames> {
         self.versions.get(version).map(|(_, names)| names)
     }

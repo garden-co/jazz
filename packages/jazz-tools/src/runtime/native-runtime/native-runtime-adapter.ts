@@ -1105,6 +1105,18 @@ const NATIVE_RUNTIME_PHASE_ORDER: Record<NativeRuntimePhase, number> = {
   closed: 3,
 };
 
+/** The callers' waits for one write (see `claimedWaits`). */
+interface ClaimedWaits {
+  /** Waits that have not ended. */
+  open: number;
+  /** Waits, ended ones included, whose tier the write has not reached. */
+  unsettled: number;
+  /** Whether one of them ended with the write's rejection. */
+  reported: boolean;
+  /** The rejection's event, until the open waits show whether one reports it. */
+  missed: MutationErrorEvent | null;
+}
+
 export class NativeRuntimeAdapter implements Runtime {
   private readonly auxiliaryReceiveDeadlines = new Map<Transport, AuxiliaryReceiveDeadline>();
   private readonly pendingNativeAdmissionCancels = new Set<() => void>();
@@ -1173,6 +1185,12 @@ export class NativeRuntimeAdapter implements Runtime {
     | ((error: Error, state: { retrying: boolean }) => void)
     | null = null;
   private readonly deliveredMutationErrors = new Set<string>();
+  /**
+   * The writes a caller waited for that have no outcome yet. The binding
+   * counts a rejection as handled from the moment a wait starts, so this
+   * tells a wait that reported it from one that ended first.
+   */
+  private readonly claimedWaits = new Map<string, ClaimedWaits>();
   private serverTransport: Transport | null = null;
   private peerUpstreamAttached = false;
   private nonDurableClient = false;
@@ -3277,13 +3295,83 @@ export class NativeRuntimeAdapter implements Runtime {
     if (!write) {
       throw new Error(`Wait for transaction failed: unknown transaction ${txId}`);
     }
-    const { signal } = options;
     // Claim the error as soon as the transaction ID is available, before any
     // readiness or transport awaits. Reuse this wait across transport wakes.
     const settlement = options.observeOnly ? write.wait(tier, true) : write.wait(tier);
     // Readiness can outlive a rejected settlement. Observe it now so the host
     // never sees an unhandled Promise rejection while readiness is pending.
     void settlement.catch(() => undefined);
+    if (options.observeOnly) return this.settleWait(txId, tier, settlement, options);
+    const claims = this.claimWait(txId, tier, settlement);
+    let refused: { error: unknown } | undefined;
+    void settlement.catch((error: unknown) => {
+      refused = { error };
+    });
+    try {
+      await this.settleWait(txId, tier, settlement, options);
+    } catch (error) {
+      // Reported if it fails with what its settlement did, whatever the code
+      // (`settleWait` gives the known ones a `kind`). An abort, a transport
+      // failure or closing the runtime says nothing of a refusal.
+      const kind = (error as { kind?: unknown } | null)?.kind;
+      if (refused && (error === refused.error || kind === "rejected")) claims.reported = true;
+      throw error;
+    } finally {
+      claims.open--;
+      this.deliverMissedRejection(txId, claims);
+    }
+  }
+
+  /** Counts a caller's wait for `txId`, until `settlement` says its outcome. */
+  private claimWait(txId: TxId, tier: string, settlement: Promise<unknown>): ClaimedWaits {
+    let claims = this.claimedWaits.get(txId);
+    if (!claims) {
+      claims = { open: 0, unsettled: 0, reported: false, missed: null };
+      this.claimedWaits.set(txId, claims);
+    }
+    const counted = claims;
+    counted.open++;
+    counted.unsettled++;
+    void settlement.then(
+      () => {
+        // No rejection of it is claimed: it reached every tier waited for, or
+        // the server accepted it, whatever became of the local waits.
+        if (--counted.unsettled === 0 || tier === "global") this.claimedWaits.delete(txId);
+      },
+      () => {
+        // The rejection's event takes the entry, unless it came before or has
+        // nobody to go to. One held for a wait still needs it.
+        if (counted.missed) return;
+        if (this.deliveredMutationErrors.has(txId) || !this.mutationErrorCallback)
+          this.claimedWaits.delete(txId);
+      },
+    );
+    return counted;
+  }
+
+  /** Hands on a rejection held for waits that all ended without reporting it. */
+  private deliverMissedRejection(txId: TxId, claims: ClaimedWaits): void {
+    const event = claims.missed;
+    if (!event || (claims.open > 0 && !claims.reported)) return;
+    claims.missed = null;
+    this.claimedWaits.delete(txId);
+    // A closed runtime reports nothing more.
+    if (this.closed) return;
+    try {
+      this.emitMutationError(claims.reported ? event : { ...event, handled: false });
+    } catch (error) {
+      // A listener that throws must not change how a wait ends.
+      console.error("A Jazz mutation error listener threw", error);
+    }
+  }
+
+  private async settleWait(
+    txId: TxId,
+    tier: string,
+    settlement: Promise<unknown>,
+    options: RuntimeWriteWaitOptions,
+  ): Promise<void> {
+    const { signal } = options;
     if (options.ready) {
       if (signal) {
         // A wait abandoned while readiness is pending must not park here.
@@ -4298,6 +4386,20 @@ export class NativeRuntimeAdapter implements Runtime {
     const transactionId = event.transaction.transactionId;
     if (this.deliveredMutationErrors.has(transactionId)) return;
     this.deliveredMutationErrors.add(transactionId);
+    const claims = this.claimedWaits.get(transactionId);
+    if (event.handled && claims) {
+      // The binding counts it as handled since a wait started. That holds
+      // only if one reports it: they may all have ended before (a timeout,
+      // a lost worker), or still do.
+      claims.missed = event;
+      this.deliverMissedRejection(transactionId, claims);
+      return;
+    }
+    this.claimedWaits.delete(transactionId);
+    this.emitMutationError(event);
+  }
+
+  private emitMutationError(event: MutationErrorEvent): void {
     // A rejection a wait handled goes only to a callback that asked for it.
     if (event.handled && !this.mutationErrorsIncludeHandled) return;
     this.mutationErrorCallback?.(event);
@@ -6922,6 +7024,9 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   base_truncated: "write_rejected",
   // A write to a row `jazz.eraseRows` erased: refused by the authority.
   row_erased: "write_rejected",
+  // The write may be in place, as when a thin client's connection ends
+  // before the answer: an app must not blindly make it again.
+  outcome_unknown: "outcome_unknown",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */

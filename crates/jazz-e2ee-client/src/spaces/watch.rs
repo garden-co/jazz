@@ -60,6 +60,12 @@ impl SpaceWatch {
         }
     }
 
+    /// Whether this device's own member rows or deliveries changed since
+    /// the last sync read them.
+    fn take_in(&mut self) -> bool {
+        self.own.iter_mut().any(|(_, rows)| rows.take_in(row_space))
+    }
+
     pub(super) fn covers_delivery(&self, space: &SpaceAddress) -> bool {
         self.interest.contains(space) && !self.unserved.contains(space)
     }
@@ -692,6 +698,21 @@ impl E2eeClient {
         }
     }
 
+    /// Whether something the next [`E2eeClient::sync_spaces`] serves arrived
+    /// after the last one looked: a sync waits for the server's answers, and
+    /// what comes in meanwhile (a delivery behind the position it reads at)
+    /// wakes nothing by itself.
+    pub(crate) fn sync_owed(&self, watch: &mut SpaceWatch) -> bool {
+        self.shared.notice_member_changes();
+        let members_changed = !self
+            .shared
+            .member_watch
+            .borrow()
+            .changed
+            .is_disjoint(&watch.interest);
+        watch.take_in() || members_changed
+    }
+
     /// Acquires the keys of every space of interest (see
     /// [`E2eeClient::watch_spaces`]) when something the device watches
     /// changed, or a space joined the watch: a delivery or a new version
@@ -993,7 +1014,7 @@ impl E2eeClient {
             // Rows written under a refused creation's key, now that the real
             // key may be held (protocol §3.2).
             if state.is_ok()
-                && self.holds_refused_key(&space)
+                && self.may_need_repair(&space)
                 && let Err(error) = self.repair_auto(db, &space).await
             {
                 state = Err(error);

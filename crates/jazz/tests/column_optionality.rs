@@ -1052,6 +1052,28 @@ fn columns_that_are_not_plain_are_refused() {
     assert!(error.contains("merging column"), "{error}");
 }
 
+/// A column that a version reads nulls of by a default can't become a counter
+/// in a later one: an update adds to the stored value, and a null has none.
+#[test]
+fn a_column_read_by_a_default_cannot_become_a_counter() {
+    let n = ColumnDescriptor::new("n", ColumnType::Integer)
+        .merge_strategy(ColumnMergeStrategy::Counter);
+    let table = jazz::tools::TableSchema::with_policies(
+        jazz::tools::RowDescriptor::new(vec![ColumnDescriptor::new("title", ColumnType::Text), n]),
+        allow_all_policies(),
+    );
+    let counter = compile_schema(&[("t".into(), table)].into_iter().collect());
+    let (optional, required) = (small("n", true, false), small("n", false, false));
+    let db = core(&optional, 0);
+    let admit = |from: &JazzSchema, to: &JazzSchema, ops| {
+        let lens = small_lens(from, to, ops);
+        block_on(db.admit_schema_with_lenses(to.clone(), &[lens]))
+    };
+    admit(&optional, &required, vec![require("n", Value::I32(3))]).unwrap();
+    let error = admit(&required, &counter, vec![]).unwrap_err().message;
+    assert!(error.contains("merge strategy on t.n"), "{error}");
+}
+
 /// A store opened again reads by the same defaults, and finds rows by them
 /// through an index.
 #[test]

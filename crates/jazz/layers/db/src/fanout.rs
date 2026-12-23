@@ -3430,6 +3430,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return;
         };
         let policies = schema.policy_schema();
+        // Checked with the claims the result is read with.
+        let reader = group.identity.map(|author| Principal {
+            author,
+            claims: group
+                .prepared
+                .fixed_claims_for(author)
+                .cloned()
+                .map(Arc::new),
+        });
         for out in updated {
             let Some(before) = prior.get(&out.row.id) else {
                 continue;
@@ -3486,7 +3495,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         out.row.id,
                         column,
                         (from, to),
-                        group.identity,
+                        reader.as_ref(),
                         policies,
                     )
                     .await

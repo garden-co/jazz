@@ -157,6 +157,23 @@ export type EncryptionReport =
    * Told at most once per space in a round of the runtime's passes.
    */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
+  /**
+   * No other device can read `columns` of row `id`. This device wrote them
+   * under a key it made for `space` that did not become the space's key, for
+   * example because the server refused it. With `repair` `"waiting-for-key"`,
+   * Jazz encrypts the row again once this device gets the space's real key.
+   * With `"refused"`, the app's rules don't let this user update the row, so
+   * Jazz can't. Told once per row and `repair` value, and again after a
+   * restart if it still holds.
+   */
+  | {
+      type: "row-unreadable-to-others";
+      table: string;
+      id: string;
+      columns: string[];
+      space: ReportSpace;
+      repair: "waiting-for-key" | "refused";
+    }
   /** Compaction retained deliveries for this reason, reported once per space and reason. */
   | { type: "compaction-skipped"; space: ReportSpace; reason: string }
   /**
