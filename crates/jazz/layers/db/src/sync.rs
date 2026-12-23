@@ -11664,6 +11664,44 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
+    /// Whether a row of stored `tables` changed after `since` whose version
+    /// as of then an erasure or a history truncation dropped. Only a row its
+    /// state marks so costs a lookup in history. The mark stays on the row's
+    /// later versions, but once `since` is past the drop, the version as of
+    /// then is there again.
+    async fn lost_versions_since(
+        &self,
+        tables: &BTreeSet<String>,
+        since: u64,
+    ) -> Result<bool, Error> {
+        for table in tables {
+            if self.owner().by_stored(table).is_none() {
+                continue;
+            }
+            let (name, history) = (quote(table), quote(&format!("{table}__h")));
+            let lost: Option<i64> = self
+                .conn
+                .cached_row(
+                    &format!(
+                        "SELECT 1 FROM {name} AS c WHERE c._clock > ?1 \
+                         AND c._state & {} <> 0 AND NOT EXISTS (\
+                         SELECT 1 FROM {history} AS h WHERE h.id = c.id \
+                         AND h._branch = c._branch AND h._clock BETWEEN 0 AND ?1) LIMIT 1",
+                        STATE_HISTORY_DROPPED | STATE_PURGED
+                    ),
+                    [since as i64],
+                    |r| r.get(0),
+                )
+                .await
+                .optional()
+                .map_err(storage)?;
+            if lost.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// How a subscription resuming from `since` opens (see [`Resume`]):
     /// `None` opens it fresh, shipping the whole result.
     ///
@@ -11674,13 +11712,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// its rows. A read at a transaction's snapshot resumes as of that
     /// cut, from a `since` at or before it. A flat-join, aggregate,
     /// relation or history read opens fresh, as does a `since` past the
-    /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
-    /// policies may read differently), or one below a delete this store
-    /// purged of a table the read depends on (the purged row left no
-    /// version to find). A session's claims are part of its read context:
-    /// the callers resume only from a `since` settled under the same
-    /// context, so a live or one-shot read of a session with claims
-    /// resumes as one without.
+    /// cut or past what this store serves (a reset store), one at or before
+    /// the current schema's activation (its policies may read differently),
+    /// one below a delete this store purged of a table the read depends on
+    /// (the purged row left no version to find), or one whose version of a
+    /// row the read depends on was dropped since (see
+    /// [`lost_versions_since`](Self::lost_versions_since)). A session's
+    /// claims are part of its read context: the callers resume only from a
+    /// `since` settled under the same context, so a live or one-shot read of
+    /// a session with claims resumes as one without.
     ///
     /// A store with encryption hooks never resumes: the rows it shipped
     /// were the ones its hooks could open (and its residual kept), which
@@ -11812,6 +11852,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             self.purged_through(table)
                 .is_some_and(|at| at.t() > since as i64)
         }) {
+            return Ok(None);
+        }
+        // A result as of `since` read without a version of then takes in rows
+        // the replica was never sent: those from below a window that held
+        // the row, or those another row kept out. Once such a
+        // version was dropped, the read opens fresh.
+        if self.lost_versions_since(&inputs, since).await? {
             return Ok(None);
         }
         for table in &inputs {
