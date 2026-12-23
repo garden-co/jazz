@@ -43,4 +43,4 @@ Both operations are unsupported on [branched tables](/docs/recipes/drafts-and-br
 
 Both methods skip IDs the table doesn't hold. If a row is still busy after retries, the call throws with status `503`. Retry later.
 
-Compatible devices drop the affected history when they sync the removal. Older or offline devices can keep their copies. Backups made before the operation can still hold the data, and removed versions may remain on the core's disk until it scrubs freed pages.
+Compatible devices drop the affected history when they sync the removal. Older or offline devices can keep their copies. A device that already synced the row's ordinary deletion can keep its copy. Backups made before the operation can still hold the data, and removed versions may remain on the core's disk until it scrubs freed pages.

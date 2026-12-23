@@ -1169,8 +1169,9 @@ What reads the erased row:
 - **Serializable transactions** that read the row conflict.
 
 Replicas that held the row keep the versions they received until they
-learn of the erasure; until the store scrubs freed SQLite pages the
-removal is logical on the authority's disk too; and backups taken before
+learn of the erasure. A device that already synced the row's ordinary
+deletion can keep its copy. Until the store scrubs freed SQLite pages the
+removal is logical on the authority's disk too, and backups taken before
 the erasure still hold the row.
 
 ## Open Questions
