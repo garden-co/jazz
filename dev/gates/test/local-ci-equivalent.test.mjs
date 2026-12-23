@@ -691,6 +691,7 @@ test("the workspace Rust tests check read workers against the store thread", () 
   assert.ok(rust);
   // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
   assert.deepEqual(rust.env, {
+    JAZZ_READ_WORKERS: "auto",
     JAZZ_READ_WORKERS_SHADOW: "1",
     JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
   });

@@ -10,7 +10,7 @@
  * Without --tarball-dir the harness packs jazz-tools, jazz-napi and jazz-wasm
  * from this checkout, so build them first (`pnpm build:examples-e2e`).
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
@@ -99,10 +99,16 @@ export function resolveManifest(manifest, { tarballs, catalogs }) {
   return resolved;
 }
 
-/** The standalone project's pnpm-workspace.yaml: pin the packed packages everywhere. */
-export function renderPnpmWorkspace(tarballs) {
+/**
+ * The standalone project's pnpm-workspace.yaml: pin the packed packages
+ * everywhere, and leave out the platform packages jazz-napi names. Those are
+ * not on npm during a release run, and pnpm 12 fails an install over an
+ * optional dependency it can't find; patchInstalledJazzNapi supplies the binary.
+ */
+export function renderPnpmWorkspace(tarballs, platformPackages = []) {
   const lines = [
     ...Object.entries(tarballs).map(([pkg, tgz]) => [pkg, `file:${tgz}`]),
+    ...platformPackages.map((pkg) => [pkg, "-"]),
     ...Object.entries(UPSTREAM_PINS),
   ].map(([pkg, value]) => `  ${JSON.stringify(pkg)}: ${JSON.stringify(value)}`);
   return `overrides:\n${lines.join("\n")}\n`;
@@ -184,6 +190,14 @@ function findTarball(dir, pkg) {
   return path.join(dir, matches.at(-1));
 }
 
+/** The per-platform binary packages a packed jazz-napi depends on. */
+function platformPackagesOf(napiTarball) {
+  const manifest = execFileSync("tar", ["-xOf", napiTarball, "package/package.json"], {
+    encoding: "utf8",
+  });
+  return Object.keys(JSON.parse(manifest).optionalDependencies ?? {});
+}
+
 async function packTarballs(destDir, verbose) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const pkg of PACKAGES_TO_PACK) {
@@ -225,7 +239,10 @@ function stageVariant(variant, appDir, tarballs) {
   }
   const resolved = resolveManifest(manifest, { tarballs, catalogs: workspace.catalogs });
   fs.writeFileSync(manifestPath, `${JSON.stringify(resolved, null, 2)}\n`);
-  fs.writeFileSync(path.join(appDir, "pnpm-workspace.yaml"), renderPnpmWorkspace(tarballs));
+  fs.writeFileSync(
+    path.join(appDir, "pnpm-workspace.yaml"),
+    renderPnpmWorkspace(tarballs, platformPackagesOf(tarballs["jazz-napi"])),
+  );
 }
 
 /**

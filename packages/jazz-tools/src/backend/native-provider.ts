@@ -76,10 +76,10 @@ class MemoryProvider implements JazzProvider {
  * refuses to start on serverless hosts with no lasting disk (Vercel, AWS
  * Lambda, Netlify): use `vercel()` or `remote()` there.
  *
- * `readWorkers` sets how many read workers answer thin clients' one-shot
- * queries beside the store thread (see {@link ReadWorkers}); it wins over
- * `JAZZ_READ_WORKERS`. Unset, the variable decides, else `"auto"`, which in
- * this process runs one.
+ * `readWorkers` (experimental) sets how many read workers answer thin
+ * clients' one-shot queries beside the store thread (see {@link ReadWorkers}); it wins over
+ * `JAZZ_READ_WORKERS`. Unset, the variable decides, else there are none.
+ * `"auto"` runs one in this process.
  */
 export function sqlite(options: {
   path: string;

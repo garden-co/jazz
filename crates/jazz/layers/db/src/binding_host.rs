@@ -3094,9 +3094,17 @@ impl<Driver: SqlConnection + Send> Link<Driver> {
     /// Detach the link; `false` when already closed.
     pub fn close(&mut self) -> bool {
         match &mut self.kind {
-            LinkKind::Upstream(upstream) => upstream
-                .take()
-                .is_some_and(|upstream| self.binding.db.detach_connection(&upstream)),
+            LinkKind::Upstream(upstream) => {
+                let detached = upstream
+                    .take()
+                    .is_some_and(|upstream| self.binding.db.detach_connection(&upstream));
+                if detached {
+                    // A subscription's opening held for this link's answer is
+                    // released by a tick.
+                    self.binding.hooks.schedule_tick();
+                }
+                detached
+            }
             LinkKind::Subscriber { id, .. } => match id.take() {
                 Some(id) => {
                     self.binding.db.disconnect_subscriber(id);

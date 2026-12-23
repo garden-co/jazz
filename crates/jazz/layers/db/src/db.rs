@@ -14600,9 +14600,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.ids.borrow_mut().next_row_id()
     }
 
-    /// How many staged writes have been replayed into transaction overlays:
-    /// staging a batch write by write replays each write at most once
-    /// unless something else used the store in between.
     /// The deadlines (store-clock ms) a ledger read waiting for its
     /// transaction's own accepted commits asked its host to be woken at, in
     /// order. A white-box record: the host's wakes are deduplicated on the
@@ -14614,6 +14611,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.own_settle_wakes.borrow().clone()
     }
 
+    /// How many staged writes have been replayed into transaction overlays:
+    /// staging a batch write by write replays each write at most once
+    /// unless something else used the store in between.
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn overlay_replays_for_test(&self) -> usize {
@@ -16639,7 +16639,12 @@ fn migration_path(
         index.schemas.entry(schema.version_id()).or_insert(schema);
     }
     for lens in &migrations.lenses {
-        index.into.entry(lens.target).or_default().push(lens);
+        // An index-only change has a step of its own, from a version to
+        // itself: single-column indexes are outside the version id. It leads
+        // nowhere new, and deployment skips it too.
+        if lens.source != lens.target {
+            index.into.entry(lens.target).or_default().push(lens);
+        }
     }
     for lenses in index.into.values_mut() {
         lenses.sort_by_key(|lens| lens.source);

@@ -367,6 +367,25 @@ fn row_writes_do_not_reopen_a_worker() {
     assert_eq!(fixture.pool.stats().opened, 1);
 }
 
+/// A worker measures its schema and statement memory when it opens, not at
+/// each read (SQLite walks the whole schema for it, so with many tables it
+/// would cost far more than a small read); a schema change opens the store
+/// again, which measures again.
+#[test]
+fn reads_do_not_measure_the_schema_each_time() {
+    let fixture = Fixture::new("measured", 1);
+    for n in 0..20 {
+        insert(&fixture.writer, "items", "label", &format!("i{n:02}"));
+        fixture.done(&fixture.pool.submit(labels));
+        assert!(fixture.pool.worker_memory()[0] > 0);
+    }
+    assert_eq!(fixture.pool.stats().measured, 1);
+    block_on(fixture.writer.admit_schema_with_lenses(v2(), &[])).unwrap();
+    fixture.done(&fixture.pool.submit(labels));
+    let stats = fixture.pool.stats();
+    assert_eq!((stats.opened, stats.measured), (2, 2));
+}
+
 // ---- caches across a writer's transaction, and failures outside a read ----
 
 /// v1 with one more enum variant on `items.kind`: a new schema version

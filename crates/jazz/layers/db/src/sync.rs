@@ -11791,6 +11791,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     }
                 }
             }
+            // Not bounded at the cut: the earlier answer was judged when it
+            // was answered, by versions the cut may not cover.
             for table in &judged {
                 if self.owner().by_stored(table).is_none() {
                     return Ok(None);
@@ -21217,6 +21219,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // version after `since` may have been left out of the
                 // result the replica holds from then, though its version
                 // at this cut is the one it had. It counts as changed.
+                // Not bounded at the cut: such a version is always past it,
+                // since the row's version at the cut is at or before `since`.
                 let unchanged = match (&pinned, &resume) {
                     (Some(_), Some(resume)) if !unchanged.is_empty() => {
                         let newer = inner

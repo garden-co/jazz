@@ -1201,6 +1201,75 @@ fn a_client_detaches_from_an_upstream_whose_frame_does_not_decode() {
     assert_eq!(titles(&tab), ["offline"]);
 }
 
+/// A tab's one-shot read that asks the server returns every row the server
+/// holds, though its worker hears that the read is settled before it hears
+/// the connection's new position (a slow socket delivers them apart). The
+/// worker used to answer as of its old position, and the tab hid the rows it
+/// had just been sent.
+///
+/// ```text
+/// server ──rows, read settled──► worker ──rows, read settled──► tab reads
+///        ──connection settled──► worker        (only now, too late for it)
+/// ```
+#[test]
+fn a_tabs_one_shot_read_misses_no_row_when_messages_arrive_one_by_one() {
+    for options in [
+        json!({ "tier": "remote" }),
+        json!({ "tier": "local-first", "first_load_remote_wait_ms": 60_000 }),
+    ] {
+        let server = authority();
+        let worker = open(0xc0);
+        worker.set_remote_link_hint("live").unwrap();
+        let up = worker.connect_upstream();
+        let down = server
+            .accept_subscriber(worker.author(), Default::default())
+            .unwrap();
+        let (tab, tab_up, tab_down) = tab_over(&worker, open(0xc1));
+        pump(&[(&up, &down), (&tab_up, &tab_down)]);
+
+        let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+        for held in 1..=3 {
+            server
+                .insert("notes", &title(&format!("note {held}")), &none())
+                .unwrap();
+            let mut read = pin!(tab.all(query.clone(), &options, None, None, None).unwrap());
+            let mut context = Context::from_waker(Waker::noop());
+            // Polled once, the read asks.
+            assert!(read.as_mut().poll(&mut context).is_pending());
+            let mut answer = None;
+            for _ in 0..50 {
+                block_on(tab.tick()).unwrap();
+                tab_down.receive(tab_up.take_outbound());
+                block_on(worker.tick()).unwrap();
+                down.receive(up.take_outbound());
+                block_on(server.tick()).unwrap();
+                // The worker serves the tab after each message, and the tab
+                // reads as soon as it is answered.
+                for frame in down.take_outbound() {
+                    up.receive([frame]);
+                    block_on(worker.tick()).unwrap();
+                    tab_up.receive(tab_down.take_outbound());
+                    block_on(tab.tick()).unwrap();
+                    if answer.is_none()
+                        && let Poll::Ready(rows) = read.as_mut().poll(&mut context)
+                    {
+                        answer = Some(rows.unwrap());
+                    }
+                }
+                if answer.is_some() {
+                    break;
+                }
+            }
+            let rows = jazz::binding_codec::decode_rows(&answer.expect("the read answers"))
+                .unwrap()
+                .iter()
+                .map(|batch| batch.rows.len())
+                .sum::<usize>();
+            assert_eq!(rows, held, "{options}");
+        }
+    }
+}
+
 /// The opening's rows of a fresh subscription on `binding`.
 fn opening_rows(links: &[(&Link, &Link)], binding: &Binding) -> usize {
     let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
@@ -2651,7 +2720,8 @@ fn an_attempts_ended_window_does_not_spin_the_host_of_a_live_link() {
 }
 
 /// The same for a subscription made while the last link, about to be
-/// replaced, is still attached: its detach asks for no tick.
+/// replaced, is still attached: it asks for that tick itself, and doesn't
+/// rely on the one the link's detach asks for.
 #[test]
 fn a_subscription_made_before_the_old_link_detaches_asks_for_that_tick_too() {
     let backend = open(0xb4);
@@ -2663,5 +2733,35 @@ fn a_subscription_made_before_the_old_link_detaches_asks_for_that_tick_too() {
         soonest.is_some_and(|ms| ms <= window),
         "asked back after {:?} ms",
         waiting.later
+    );
+}
+
+/// A subscription told to wait for the server on a live link opens on local
+/// data once that link closes, on a host that ticks only when asked: the
+/// close asks for the tick. While the link stands, the opening stays held.
+#[test]
+fn a_dropped_live_link_asks_for_the_tick_that_opens_a_subscription() {
+    let client = open(0xb5);
+    let mut upstream = client.connect_upstream();
+    let asked = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&asked);
+    *client.hooks.schedule_tick.borrow_mut() = Some(Box::new(move || flag.set(true)));
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let wait = json!({ "tier": "local-first", "first_load_remote_wait_ms": 600_000 });
+    let mut stream = client.subscribe(&query, &wait, None, None).unwrap();
+    for _ in 0..8 {
+        asked.set(false);
+        block_on(client.tick()).unwrap();
+        assert!(stream.try_next_event().is_none(), "the live link holds it");
+    }
+    assert!(!asked.get(), "nothing else asks for a tick");
+
+    assert!(upstream.close());
+    assert!(asked.replace(false), "the host is asked for a tick");
+    block_on(client.tick()).unwrap();
+    assert!(stream.try_next_event().is_some(), "the opening is released");
+    assert!(
+        !upstream.close() && !asked.get(),
+        "a closed link asks no more"
     );
 }

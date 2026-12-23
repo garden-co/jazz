@@ -1351,39 +1351,91 @@ fn a_foreground_reads_a_server_with_schema_history() {
         block_on(server.accept_subscriber(Fixture::author(0x47), Default::default())).unwrap();
     let foreground = fixture.open(&capability);
 
-    for _ in 0..200 {
-        let mut response = fixture.execute(
-            foreground,
-            ForegroundDbCommandRequest::All {
-                query: todos_query(),
-                options_json: r#"{"tier":"remote"}"#.into(),
-                transaction: None,
-            },
+    assert_eq!(
+        remote_titles(&fixture, relay, &upstream, foreground),
+        ["from the server"]
+    );
+    fixture.close(foreground);
+}
+
+/// The titles of one `remote` read of `todos`, carried to its end, sorted.
+fn remote_titles(
+    fixture: &Fixture,
+    relay: u64,
+    server: &jazz::binding_host::Link,
+    foreground: u64,
+) -> Vec<String> {
+    let mut response = fixture.execute(
+        foreground,
+        ForegroundDbCommandRequest::All {
+            query: todos_query(),
+            options_json: r#"{"tier":"remote"}"#.into(),
+            transaction: None,
+        },
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while let ForegroundDbCommandResponse::Pending { operation } = response {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read never answered"
         );
-        while let ForegroundDbCommandResponse::Pending { operation } = response {
-            fixture.carry(relay, &upstream);
-            fixture.tick(foreground);
-            response = fixture.execute(foreground, ForegroundDbCommandRequest::Poll { operation });
-        }
-        let ForegroundDbCommandResponse::Rows { rows } = response else {
-            panic!("All: {response:?}");
-        };
-        let titles = titles(&rows);
-        if !titles.is_empty() {
-            assert_eq!(
-                titles
-                    .into_iter()
-                    .map(|(_, title)| title)
-                    .collect::<Vec<_>>(),
-                ["from the server"]
-            );
-            fixture.close(foreground);
-            return;
-        }
-        fixture.carry(relay, &upstream);
+        fixture.carry(relay, server);
         fixture.tick(foreground);
+        response = fixture.execute(foreground, ForegroundDbCommandRequest::Poll { operation });
     }
-    panic!("the server's row never reached the foreground");
+    let ForegroundDbCommandResponse::Rows { rows } = response else {
+        panic!("All: {response:?}");
+    };
+    let mut titles: Vec<_> = titles(&rows).into_iter().map(|(_, title)| title).collect();
+    titles.sort();
+    titles
+}
+
+/// Every `remote` read of alice's foreground returns all the server holds,
+/// the first on a new store as well as one after a new row. The relay takes
+/// the server's messages one by one, so it answers the foreground once the
+/// read is settled and before it hears the connection's new position. It used
+/// to answer as of the old position, which hid the rows it had just sent.
+///
+/// ```text
+/// server ──rows, read settled──► relay ──rows, read settled──► alice reads
+///        ──connection settled──► relay        (only now, too late for her)
+/// ```
+#[test]
+fn a_remote_read_misses_no_row_the_server_just_sent() {
+    let (server, head) = server_with_history(&renamed_label_bundle());
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let capability = fixture.admit_app(
+        &directory.path().join("alice.sqlite"),
+        "alice",
+        0x47,
+        &head,
+        Some(&renamed_label_bundle()),
+    );
+    let relay = fixture.open_relay(&capability);
+    let upstream =
+        block_on(server.accept_subscriber(Fixture::author(0x47), Default::default())).unwrap();
+    let alice = fixture.open(&capability);
+
+    let mut expected = vec!["from the server".to_owned()];
+    assert_eq!(
+        remote_titles(&fixture, relay, &upstream, alice),
+        expected,
+        "the first read"
+    );
+    for title in ["later 1", "later 2"] {
+        server
+            .insert("todos", &title_cells(title), &serde_json::Value::Null)
+            .unwrap();
+        expected.push(title.to_owned());
+        assert_eq!(
+            remote_titles(&fixture, relay, &upstream, alice),
+            expected,
+            "after {title}"
+        );
+    }
+    fixture.close(alice);
 }
 
 /// `startsWith` and `endsWith` reach the server through the native relay when
