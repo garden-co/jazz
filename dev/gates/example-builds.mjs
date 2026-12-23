@@ -12,8 +12,7 @@
 // npm instead, as a new user would.) All builds run even if one fails.
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { parse, stringify } from "yaml";
@@ -163,7 +162,9 @@ async function bundleExpoApp(workDir) {
 }
 
 async function main() {
-  const workDir = mkdtempSync(join(tmpdir(), "example-builds-"));
+  // Beside the checkout, not in the system's temporary directory: pnpm keeps a
+  // store per disk, and only the checkout's has the packages.
+  const workDir = mkdtempSync(join(dirname(root), "example-builds-"));
   try {
     const failed = (await Promise.all([buildNextExamples(workDir), bundleExpoApp(workDir)])).flat();
     if (failed.length) {
