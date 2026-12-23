@@ -272,6 +272,8 @@ async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise
   });
 }
 
+type Tooling = Awaited<ReturnType<typeof migrationsTooling>>;
+
 export interface CreateMigrationOptions {
   cwd: string;
   /** The migration's name, recorded in its file name. */
@@ -298,6 +300,36 @@ export interface CreateMigrationResult {
 }
 
 /**
+ * The version `jazz.app.json` holds: the last one `generate` took. Undefined
+ * without a file `generate` wrote: one edited by hand says nothing about the
+ * app's history.
+ */
+async function generatedVersion(
+  dir: string,
+): Promise<Parameters<Tooling["createMigration"]>[0]["generated"]> {
+  const path = join(dir, APP_FILE);
+  if (!existsSync(path)) return undefined;
+  const text = await readFile(path, "utf8");
+  try {
+    if ((await verifyGenerated(text)) !== "match") return undefined;
+    const app = JSON.parse(text);
+    // A migration without `to` leads to the current version.
+    const into = ((app.migrations ?? []) as { from: string; to?: string }[]).filter(
+      ({ to }) => !to,
+    );
+    return {
+      tables: app.tables,
+      systemTablesVersion: app.systemTablesVersion ?? 1,
+      history: Object.keys(app.history ?? {}),
+      ...(into.length === 1 ? { follows: into[0]!.from } : {}),
+    };
+  } catch {
+    // Conflict markers, say: `generate` reports a file it can't read.
+    return undefined;
+  }
+}
+
+/**
  * `jazz-tools migrations create --name <name>`: when the schema differs from
  * the latest snapshot in migrations/snapshots, write its snapshot and a
  * migration stub (`m.defineMigration`) to fill in, as alpha.64 did.
@@ -319,6 +351,7 @@ export async function createAppMigration(
     currentTables: app.app.tables as Parameters<typeof tooling.createMigration>[0]["currentTables"],
     name: options.name,
     loadModule: options.loadModule ?? loadModule,
+    generated: await generatedVersion(app.dir),
   });
   return {
     dir: app.dir,
