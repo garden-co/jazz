@@ -10,6 +10,9 @@ name: Nightly tests
 #   runtime is measured. PR CI runs one bounded seed.
 # - browser-soak: the two JAZZ_BROWSER_SOAK worker-bridge tests, which no
 #   other workflow enables.
+# - webkit-small-stack: reads many row versions in WebKit with a small stack
+#   and its interpreter only. SQL nested one level per version overflows a
+#   Safari worker's stack (jazz#6844), and no other job runs WebKit.
 # - benchmark-api: benchmark-smoke.sh --compile-ci, which checks every
 #   maintained benchmark API (including `cargo check -p jazz-sim --benches`).
 #   This is its only CI home since the realistic benchmark workflow was
@@ -210,6 +213,49 @@ jobs:
           # reaching the config, would otherwise pass with every test skipped.
           grep -E "Tests +2 passed" "${RUNNER_TEMP}/browser-soak.log"
 
+  webkit-small-stack:
+    name: WebKit with a small stack
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      # The image holds Chromium only, in a read-only directory.
+      PLAYWRIGHT_BROWSERS_PATH: /tmp/playwright-webkit
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      - name: Install WebKit
+        run: pnpm exec playwright install --with-deps webkit
+      - name: Build correctness artifacts
+        run: node dev/gates/ensure-correctness-artifacts.mjs
+      - name: Read many row versions on a small stack
+        env:
+          JAZZ_BROWSER: webkit
+          # WebKit keeps 128 KB of this in reserve, so 128 KB are usable. The
+          # interpreter takes more stack than compiled code, and always the
+          # same.
+          JSC_maxPerThreadStackUsage: "262144"
+          JSC_useBBQJIT: "0"
+          JSC_useOMGJIT: "0"
+          NO_COLOR: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir packages/jazz-tools test:browser:focused -- \
+            tests/browser/many-row-versions.server.test.ts \
+            | tee "${RUNNER_TEMP}/webkit-small-stack.log"
+          # The test skips itself when the stack is not small.
+          grep -E "Tests +1 passed" "${RUNNER_TEMP}/webkit-small-stack.log"
+
   benchmark-api:
     name: Benchmark API compile
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -313,6 +359,7 @@ jobs:
         e2ee-text-merge-editors,
         e2ee-text-merge-load,
         browser-soak,
+        webkit-small-stack,
         benchmark-api,
         durable-object-release-host,
         commit-seq-older-core,
