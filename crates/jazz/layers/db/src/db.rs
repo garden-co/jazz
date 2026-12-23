@@ -10004,6 +10004,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if matches!(bare, Value::Large(_)) {
             return Ok(bare);
         }
+        // A moved row keeps a null its version reads by a default.
+        if cells == Cells::Carried
+            && matches!(bare, Value::Nullable(None))
+            && column.null_cell().is_some()
+        {
+            return Ok(bare);
+        }
         let ty = match (&column.ty, value) {
             (ValueType::Nullable(inner), value) if !matches!(value, Value::Nullable(_)) => inner,
             (ty, _) => ty,

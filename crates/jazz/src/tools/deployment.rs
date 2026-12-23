@@ -1117,6 +1117,21 @@ fn validate_public_operations(lens: &Lens, source: &Schema, target: &Schema) -> 
                         "{table}.{column}: the default a null reads as must not itself be null"
                     ));
                 }
+                // The store keeps the default in its statements and indexes.
+                let too_long = |len| len > crate::large_values::INLINE_VALUE_MAX_BYTES;
+                let bad = match default {
+                    Value::Text(text) if text.contains('\0') => {
+                        Some("must not contain a NUL character")
+                    }
+                    Value::Text(text) if too_long(text.len()) => Some("is too long"),
+                    Value::Bytea(bytes) if too_long(bytes.len()) => Some("is too long"),
+                    _ => None,
+                };
+                if let Some(bad) = bad {
+                    return Err(format!(
+                        "{table}.{column}: the default a null reads as {bad}"
+                    ));
+                }
                 descriptor.default = Some(default.clone());
                 JazzSchema::new(&with_default).map_err(|error| error.to_string())?;
             }

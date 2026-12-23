@@ -388,8 +388,11 @@ fn a_column_made_required_round_trips_through_the_app_file() {
     assert_eq!(loaded.current_hash(), h2);
 
     // A default a null could be itself, or none at all, is refused, as is
-    // another step in the same one.
+    // another step in the same one, and one the store couldn't keep.
+    let long = format!("\"default\": \"{}\"", "x".repeat(70_000));
     for (with, why) in [
+        (long.as_str(), "too long a default"),
+        (r#""default": "a\u0000b""#, "default with a NUL"),
         ("\"default\": null", "null default"),
         ("\"$comment\": \"\"", "missing default"),
         (

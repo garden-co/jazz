@@ -15,7 +15,7 @@ use std::time::Duration;
 use crate::common::{allow_all_policies, allow_all_writes, compile_schema, exists, outer_eq};
 use jazz::db::*;
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::protocol::{LensOp, MigrationLens, TableLens};
+use jazz::protocol::{BranchSelector, LensOp, MigrationLens, TableLens};
 use jazz::query::*;
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
@@ -722,6 +722,51 @@ fn writes_of_a_required_version_keep_a_null_until_they_set_the_column() {
     lineage.sync();
     assert_eq!(lineage.reads(0, "n"), [some(Value::I32(3))]);
     assert_eq!(lineage.reads(1, "n"), [Value::I32(3)]);
+}
+
+/// Moving a row to another branch writes no column, so it keeps a null.
+#[test]
+fn a_moved_row_keeps_its_null() {
+    let schema = |optional| {
+        let table = TableSchemaBuilder::new("t").column("space", ColumnType::Text);
+        let table = if optional {
+            table.nullable_column("n", ColumnType::Integer)
+        } else {
+            table.column("n", ColumnType::Integer)
+        };
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(table.branch_by("space").policies(allow_all_policies()))
+                .build(),
+        )
+    };
+    let (from, to) = (schema(true), schema(false));
+    let db = core(&from, 0);
+    let lens = small_lens(&from, &to, vec![require("n", Value::I32(3))]);
+    block_on(db.admit_schema_with_lenses(to.clone(), &[lens])).unwrap();
+    let new = block_on(db.register_schema_view(to)).unwrap();
+    let space = |name| BranchSelector::new([("space", text(name))]);
+    let read = |db: &Db, name| {
+        let prepared = db.prepare_query(&Query::from("t").select(["n"])).unwrap();
+        let on = ReadOpts::default().branch_view(space(name), None);
+        let rows = block_on(db.all(&prepared, on)).unwrap();
+        rows.iter().map(show).collect::<Vec<_>>()
+    };
+    let options = InsertOptions {
+        row_id: Some(id(1)),
+        target: ExactWriteTarget::Branch(space("a")),
+        ..Default::default()
+    };
+    block_on(db.insert("t", cells(&[("n", NULL)]), options)).unwrap();
+    // To a branch without the row, and back over the tombstone it left.
+    for (source, destination) in [("a", "b"), ("b", "a")] {
+        let tx = block_on(new.mergeable_tx()).unwrap();
+        block_on(tx.move_between_branches("t", space(source), space(destination), id(1))).unwrap();
+        block_on(tx.commit()).unwrap();
+        assert_eq!(read(&new, destination), ["n=Some(I32(3))"]);
+        assert_eq!(read(&db, destination), ["n=Some(Nullable(None))"]);
+        assert!(read(&db, source).is_empty());
+    }
 }
 
 /// A version that requires the column can't create a row without it, though
