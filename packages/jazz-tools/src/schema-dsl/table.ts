@@ -242,6 +242,9 @@ export class DefinedTable<
    * only the rows the device holds, and so does one made offline or whose wait
    * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
    * Searches at `"remote"`, a backend's default tier, are not supported yet.
+   * A backend searching for one of its users (`forSession`) can only make a
+   * one-shot `"local-first"` search that does not wait, over the rows the
+   * backend already holds; its other searches for a user are refused.
    *
    * @example
    * ```ts
@@ -264,6 +267,9 @@ export class DefinedTable<
    * only the rows the device holds, and so does one made offline or whose wait
    * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
    * Searches at `"remote"`, a backend's default tier, are not supported yet.
+   * A backend searching for one of its users (`forSession`) can only make a
+   * one-shot `"local-first"` search that does not wait, over the rows the
+   * backend already holds; its other searches for a user are refused.
    *
    * @example
    * ```ts
@@ -285,6 +291,9 @@ export class DefinedTable<
    * only the rows the device holds, and so does one made offline or whose wait
    * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
    * Searches at `"remote"`, a backend's default tier, are not supported yet.
+   * A backend searching for one of its users (`forSession`) can only make a
+   * one-shot `"local-first"` search that does not wait, over the rows the
+   * backend already holds; its other searches for a user are refused.
    *
    * @example
    * ```ts
