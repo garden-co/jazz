@@ -1317,9 +1317,9 @@ fn read_migration(
                     let _ = schema;
                     Ok(ty)
                 };
-                let step = if op.get("require").is_some() {
-                    only_keys(fields, &["require", "renameFrom", "default"], &op_path)?;
-                    let column_type = ty_in(target, "require")?;
+                l.operations.push(if op.get("require").is_some() {
+                    only_keys(fields, &["require", "default"], &op_path)?;
+                    let ty = ty_in(target, "require")?;
                     // A null reads as it, so it can't be null.
                     let value = match op.get("default") {
                         Some(Json::Null) | None => {
@@ -1328,19 +1328,9 @@ fn read_migration(
                                 "needs `default`: the value a null of this column reads as",
                             ));
                         }
-                        Some(v) => read_value(v, &column_type, &format!("{op_path}.default"))?,
+                        Some(v) => read_value(v, &ty, &format!("{op_path}.default"))?,
                     };
-                    if let Some(old) = op.get("renameFrom") {
-                        l.operations.push(PublishLensOp::Rename {
-                            column: string(old, &format!("{op_path}.renameFrom"))?.to_string(),
-                            value: column.clone(),
-                        });
-                    }
-                    PublishLensOp::Require {
-                        column: column.clone(),
-                        column_type,
-                        value,
-                    }
+                    PublishLensOp::Require { column: column.clone(), column_type: ty, value }
                 } else if op.get("add").is_some() {
                     only_keys(fields, &["add", "default"], &op_path)?;
                     let ty = ty_in(target, "add")?;
@@ -1348,11 +1338,7 @@ fn read_migration(
                         Some(v) => read_value(v, &ty, &format!("{op_path}.default"))?,
                         None => Value::Null,
                     };
-                    PublishLensOp::Introduce {
-                        column: column.clone(),
-                        column_type: ty,
-                        value,
-                    }
+                    PublishLensOp::Introduce { column: column.clone(), column_type: ty, value }
                 } else if op.get("drop").is_some() {
                     only_keys(fields, &["drop", "backwardsDefault"], &op_path)?;
                     let ty = ty_in(source, "drop")?;
@@ -1360,11 +1346,7 @@ fn read_migration(
                         Some(v) => read_value(v, &ty, &format!("{op_path}.backwardsDefault"))?,
                         None => Value::Null,
                     };
-                    PublishLensOp::Drop {
-                        column: column.clone(),
-                        column_type: ty,
-                        value,
-                    }
+                    PublishLensOp::Drop { column: column.clone(), column_type: ty, value }
                 } else if let Some(old) = op.get("renameFrom") {
                     only_keys(fields, &["renameFrom"], &op_path)?;
                     PublishLensOp::Rename {
@@ -1376,8 +1358,7 @@ fn read_migration(
                         op_path,
                         "a column change is { \"add\": <type>, \"default\": <value> }, { \"drop\": <type>, \"backwardsDefault\": <value> }, { \"renameFrom\": <old name> } or { \"require\": <type>, \"default\": <value> }",
                     ));
-                };
-                l.operations.push(step);
+                });
             }
             lenses.insert(table.clone(), l);
         }
@@ -1983,24 +1964,9 @@ fn write_migration(
             }
             continue;
         }
-        // A column renamed as it becomes required is one entry.
-        let renamed_from = |column: &str| {
-            lens.operations.iter().find_map(|op| match op {
-                PublishLensOp::Rename { column: old, value } if value == column => Some(old),
-                _ => None,
-            })
-        };
-        let becomes_required = |op: &PublishLensOp| match op {
-            PublishLensOp::Rename { value, .. } => lens
-                .operations
-                .iter()
-                .any(|op| matches!(op, PublishLensOp::Require { column, .. } if column == value)),
-            _ => false,
-        };
         let ops = lens
             .operations
             .iter()
-            .filter(|op| !becomes_required(op))
             .map(|op| {
                 Ok(match op {
                     PublishLensOp::Require {
@@ -2008,12 +1974,22 @@ fn write_migration(
                         column_type,
                         value,
                     } => {
-                        let mut fields = vec![("require".into(), write_type(column_type)?)];
-                        if let Some(old) = renamed_from(column) {
-                            fields.push(("renameFrom".into(), Json::string(old)));
+                        // The file has one step per column.
+                        if lens.operations.iter().any(
+                            |op| matches!(op, PublishLensOp::Rename { value, .. } if value == column),
+                        ) {
+                            return Err(format!(
+                                "{}.{column} is renamed and made required in one migration; use two",
+                                lens.table
+                            ));
                         }
-                        fields.push(("default".into(), write_value(value, column_type)?));
-                        (column.clone(), Json::Object(fields))
+                        (
+                            column.clone(),
+                            Json::Object(vec![
+                                ("require".into(), write_type(column_type)?),
+                                ("default".into(), write_value(value, column_type)?),
+                            ]),
+                        )
                     }
                     PublishLensOp::Introduce {
                         column,

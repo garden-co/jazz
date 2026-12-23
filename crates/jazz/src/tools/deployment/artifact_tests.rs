@@ -343,13 +343,13 @@ fn the_writer_reproduces_each_fixture_byte_for_byte() {
     }
 }
 
-/// A migration that makes a renamed column required is written into the app
-/// file as the DSL says it, and reads back to the same steps.
+/// A migration that makes a column required is written into the app file as the
+/// DSL says it, and reads back to the same steps.
 #[test]
 fn a_column_made_required_round_trips_through_the_app_file() {
     let v1 = schema(vec![(
         "tasks",
-        table(vec![nullable("assignee", ColumnType::Text)]),
+        table(vec![nullable("owner", ColumnType::Text)]),
     )]);
     let v2 = schema(vec![(
         "tasks",
@@ -362,7 +362,6 @@ fn a_column_made_required_round_trips_through_the_app_file() {
         "forward": [{
             "table": "tasks",
             "operations": [
-                {"type": "rename", "column": "assignee", "value": "owner"},
                 {"type": "require", "column": "owner",
                  "column_type": {"type": "Text"},
                  "value": {"type": "Text", "value": "nobody"}}
@@ -382,16 +381,21 @@ fn a_column_made_required_round_trips_through_the_app_file() {
     assert_eq!(
         app["migrations"][0]["migrate"]["tasks"],
         serde_json::json!({
-            "owner": { "require": "string", "renameFrom": "assignee", "default": "nobody" }
+            "owner": { "require": "string", "default": "nobody" }
         })
     );
     let loaded = load(written.app.as_bytes(), written.permissions.as_bytes()).unwrap();
     assert_eq!(loaded.current_hash(), h2);
 
-    // A default a null could be itself, or none at all, is refused.
+    // A default a null could be itself, or none at all, is refused, as is
+    // another step in the same one.
     for (with, why) in [
         ("\"default\": null", "null default"),
         ("\"$comment\": \"\"", "missing default"),
+        (
+            "\"default\": \"nobody\", \"renameFrom\": \"assignee\"",
+            "rename",
+        ),
     ] {
         let broken = written.app.replace("\"default\": \"nobody\"", with);
         assert_ne!(broken, written.app);

@@ -90,14 +90,14 @@ describe("migration lenses from jazz.app.json", () => {
     ]);
   });
 
-  it("compiles a column made required, with a rename in the same step", () => {
+  it("compiles a column made required", () => {
     const forward = forwardLens(
       { todos: { columns: { rank: "int?" } } },
-      { todos: { columns: { place: "int" } } },
+      { todos: { columns: { rank: "int" } } },
       {
         migrate: {
           todos: {
-            place: { require: "int", renameFrom: "rank", default: 3 },
+            rank: { require: "int", default: 3 },
           },
         },
       },
@@ -106,10 +106,9 @@ describe("migration lenses from jazz.app.json", () => {
     expect(forward).toMatchObject([
       {
         operations: [
-          { type: "rename", column: "rank", value: "place" },
           {
             type: "require",
-            column: "place",
+            column: "rank",
             column_type: { type: "Integer" },
             value: { type: "Integer", value: 3 },
           },

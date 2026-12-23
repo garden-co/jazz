@@ -778,13 +778,7 @@
                     "require": {
                       "$ref": "#/$defs/columnType"
                     },
-                    "renameFrom": {
-                      "type": "string"
-                    },
-                    "default": {},
-                    "$comment": {
-                      "type": "string"
-                    }
+                    "default": {}
                   },
                   "description": "An optional column becomes required; its nulls read as `default`."
                 },

@@ -272,8 +272,7 @@ function printOp(op: MigrateOpJson, path: string, unsupported: Unsupported[]): s
         text: op.default,
         reason: "a migration with a TODO left to the author",
       });
-    const from = op.renameFrom === undefined ? "" : `from: ${JSON.stringify(op.renameFrom)}, `;
-    return `m.require({ ${from}default: ${printDefault(op.require, op.default)} })`;
+    return `m.require({ default: ${printDefault(op.require, op.default)} })`;
   }
   if ("renameFrom" in op) return `m.renameFrom(${JSON.stringify(op.renameFrom)})`;
   if ("add" in op)

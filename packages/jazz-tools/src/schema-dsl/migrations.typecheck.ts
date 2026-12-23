@@ -44,19 +44,12 @@ m.defineMigration({
 m.require({ default: null });
 
 const before = { t: s.table({ rank: s.int().optional() }, {}) };
-const after = { t: s.table({ place: s.int() }, {}) };
 
+// @ts-expect-error renaming it too takes another migration
 m.defineMigration({
   from: before,
-  to: after,
-  migrate: { t: { place: m.require({ from: "rank", default: 3 }) } },
-});
-
-m.defineMigration({
-  from: before,
-  to: after,
-  // @ts-expect-error no such column to rename
-  migrate: { t: { place: m.require({ from: "score", default: 3 }) } },
+  to: { t: s.table({ place: s.int() }, {}) },
+  migrate: { t: { place: m.renameFrom("rank") } },
 });
 
 // @ts-expect-error the type changes too

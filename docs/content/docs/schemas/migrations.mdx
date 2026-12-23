@@ -353,8 +353,10 @@ priority: m.require({ default: 0 }),
 
 Stored rows don't change. A `null` stays stored: clients on the older schema go on reading `null`,
 and clients on the new one read the default, in filters, sorting, aggregates, relations and
-permissions too. A client that edits another column of the row keeps the `null`. To rename the
-column in the same migration, add the old name: `m.require({ from: "oldName", default: 0 })`.
+permissions too. A client that edits another column of the row keeps the `null`.
+
+A migration takes one step per column. To rename the column too, use two migrations: one renames it,
+the next makes it required.
 
 You can't change the default later: every later version that requires the column reads the same one.
 

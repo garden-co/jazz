@@ -944,19 +944,13 @@ export const migrationOperations = {
   }),
   /**
    * Make an optional column required. Stored rows stay as they are: from
-   * this version on, a null of the column reads as `default`. With `from`,
-   * the column is renamed too.
+   * this version on, a null of the column reads as `default`.
    */
-  require: <
-    const TDefault extends NullDefaultValue,
-    const TOldName extends string | undefined = undefined,
-  >(options: {
+  require: <const TDefault extends NullDefaultValue>(options: {
     default: TDefault;
-    from?: TOldName;
-  }): RequireOp<TDefault, TOldName> => ({
+  }): RequireOp<TDefault> => ({
     _type: "require",
     default: options.default,
-    from: options.from as TOldName,
   }),
 };
 

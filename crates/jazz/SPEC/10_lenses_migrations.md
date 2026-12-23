@@ -968,8 +968,8 @@ the readable form of `defineMigration`:
   - `{"drop": <Column type>, "backwardsDefault": <Value>}` (`m.drop.*`);
   - `{"renameFrom": "<old>"}` (`m.renameFrom`);
   - `{"require": <Column type>, "default": <Value>}` (`m.require`), which
-    makes an optional column required (§10.11), with an optional
-    `"renameFrom": "<old>"`. The value can't be `null`.
+    makes an optional column required (§10.11). The value can't be
+    `null`.
 
 Every migration must pass the lens checks a deployment runs (§10.6).
 
