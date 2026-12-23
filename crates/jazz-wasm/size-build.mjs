@@ -86,6 +86,10 @@ export function sizeTunedBuild({
     "--strip-producers",
     "--low-memory-unused",
     "--all-features",
+    // Keep this: with every feature allowed, binaryen 123+ turns calls into
+    // tail calls, which these builds never used and older Workers runtimes
+    // may not load. Leaving them out costs about 1 KB.
+    "--disable-tail-call",
     wasm,
     "-o",
     wasm,

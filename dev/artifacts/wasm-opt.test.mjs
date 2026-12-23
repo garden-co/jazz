@@ -60,3 +60,12 @@ test("every WASM build that runs wasm-opt gets it from wasm-opt.mjs", () => {
     assert.doesNotMatch(read(path), /version_\d/);
   }
 });
+
+test("the size-tuned builds keep tail calls out of the WASM a Worker loads", () => {
+  const build = readFileSync(
+    fileURLToPath(new URL("../../crates/jazz-wasm/size-build.mjs", import.meta.url)),
+    "utf8",
+  );
+  // The last flag wins, so it has to follow --all-features.
+  assert.match(build, /"--all-features",[^"]*"--disable-tail-call",/);
+});
