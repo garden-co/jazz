@@ -352,29 +352,7 @@ priority: m.require({ default: 0 }),
 ```
 
 Stored rows don't change. A `null` stays stored: clients on the older schema go on reading `null`,
-and clients on the new one read the default, in filters, sorting, aggregates, relations and
-permissions too. A client that edits another column of the row keeps the `null`.
-
-For a foreign key, the default is the id of a row that a `null` points to, such as an inbox project:
-
-```ts
-// from: projectId: s.uuid().optional()   to: projectId: s.uuid()
-projectId: m.require({ default: "00000000-0000-4000-8000-000000000001" }),
-```
-
-Create that row, with that id, in every environment the app runs in. Jazz doesn't check that it exists.
-Until it does, the rows act like any with a
-[missing reference](/docs/reading/includes-and-relations#missing-references). If they inherit their
-permissions through the foreign key, whoever may read the default row may also read them.
-
-A migration takes one step per column. To rename the column too, use two migrations: one renames it,
-the next makes it required.
-
-You can't change the default once the migration is deployed: `deploy` refuses it. Every later version
-that requires the column reads the same one.
-
-Each index that contains the column gets a second copy for the new schema. Writes that change it take
-longer and the store grows, also if you later go back to the older schema.
+and clients on the new one read the default.
 
 <Callout type="warn">
   Once an `m.require` migration is deployed, don't roll the server back to a Jazz version without
