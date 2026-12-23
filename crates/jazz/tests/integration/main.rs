@@ -44,6 +44,8 @@ mod claims_registry_refresh;
 mod column_defaults;
 #[path = "../column_operators.rs"]
 mod column_operators;
+#[path = "../column_optionality.rs"]
+mod column_optionality;
 #[path = "../commit_atomicity_frames.rs"]
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
@@ -427,3 +429,18 @@ mod transaction_read_prefix;
 
 #[path = "../listed_view_required_relations.rs"]
 mod listed_view_required_relations;
+
+#[path = "../relay_missing_rows.rs"]
+mod relay_missing_rows;
+
+#[path = "../relay_missing_rows_long_values.rs"]
+mod relay_missing_rows_long_values;
+
+#[path = "../relay_missing_rows_settle.rs"]
+mod relay_missing_rows_settle;
+
+#[path = "../relay_missing_rows_branches.rs"]
+mod relay_missing_rows_branches;
+
+#[path = "../relay_missing_rows_identity.rs"]
+mod relay_missing_rows_identity;

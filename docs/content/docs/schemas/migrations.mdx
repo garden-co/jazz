@@ -172,6 +172,7 @@ What happens to data written while the later version was live, if you undo:
   them. They show again when `schema.ts` is at the later version again.
 - **A dropped column:** rows written without it read as the `backwardsDefault` in the migration.
 - **A rename:** the rows and values read under the old name.
+- **A column made required:** a stored `null` reads as `null` again.
 - **An added enum variant:** rows that have it still return it, though the earlier version's types
   don't list it. Handle a value your code doesn't know, for example with a `default` case in every
   `switch` on that column. A filter on one of the listed variants doesn't match these rows.
@@ -197,7 +198,12 @@ before the change in a commit that has every version deployed so far, and remove
 `migrations/` since. Without version control, keep the files: that is always fine.
 
 If a deployed version's files are gone, a later deploy can fail with "already published with different
-predecessors". The error names the migration to restore from version control.
+predecessors". Restore every file deleted from `migrations/` from version control. The error names the
+migration it needs, and the one to remove if you never deployed it to another store.
+
+You get the same error when two branches led to the same version by different migrations, were deployed
+to different stores and then merged. A store takes no second migration into a version it has. Keep both
+migrations, and deploy to each store from a branch without the other's.
 
 Going back is a new build, so open tabs of the later version reload, as after any
 [deploy](/docs/writing/writing-data#a-new-deploy-and-tabs-of-the-previous-build). In two cases Jazz
@@ -278,6 +284,7 @@ column is optional.
 
 - **A dropped required column.** Clients still on the older schema need a value to read back
   (`backwardsDefault`).
+- **A column that becomes required.** Your new schema needs a value to read where a row has `null`.
 
 When you run `generate` with a TODO left, it names each one with its file and path:
 
@@ -331,12 +338,32 @@ export default m.defineMigration({
   the other column types). The default fills it for rows written under the older schema.
 - `m.drop.<type>({ backwardsDefault })` drops a column; older clients read `backwardsDefault`.
 - `m.renameFrom("oldName")` renames a column of the same type. Values carry over.
+- `m.require({ default })` makes an optional column required. See
+  [Making an optional column required](#making-an-optional-column-required).
 - `renameTables` (`newName: m.renameTableFrom("oldName")`), `createTables` and `dropTables` cover
   tables that exist on only one side.
 - `//` comments say why, anywhere in the file.
 
 `generate` rejects a migration that doesn't cover every change, or that fails the lens checks a
 deployment runs.
+
+### Making an optional column required
+
+Say what a `null` in the column reads as from now on:
+
+```ts
+// from: priority: s.int().optional()   to: priority: s.int()
+priority: m.require({ default: 0 }),
+```
+
+Stored rows don't change. A `null` stays stored: clients on the older schema go on reading `null`,
+and clients on the new one read the default.
+
+<Callout type="warn">
+  Once an `m.require` migration is deployed, don't roll the server back to a Jazz version without
+  support for it (2.0.0-beta.11 or earlier): it won't start, and clients stop syncing. If that
+  happened, update the server again. Clients keep the writes they made meanwhile and then send them.
+</Callout>
 
 ### Adding enum variants
 
@@ -371,8 +398,11 @@ older client can't write `"blocked"`.
 - **Changing a column's type.** `migrations create` refuses it. Adding a column
   under a new name and dropping the old one works, but it does not carry values over: every row
   gets the new column's default, with no warning. There is no value-mapping step yet.
-- **Making an optional column required.** There's no step for it yet, and adding a required column
-  while dropping the optional one resets every row to the default, as above.
+- **Making a required column optional.** `migrations create` refuses it. Add an optional column
+  under a new name instead. As above, that doesn't carry values over.
+- **Making some columns required.** Encrypted columns, `branchBy` columns and columns
+  with a `.merge(...)` stay optional. A column that reads `null` as a default can't get a
+  `.merge(...)` later either: add a new column instead.
 - **Moving data between tables.** A lens maps one table's rows; it can't copy values into another
   table.
 

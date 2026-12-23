@@ -502,6 +502,15 @@ commit, and a writer's commits reach the authority in the order written
 A relay that receives a session's commit stores it as its own pending commit
 and uploads it under the session's id. It does not decide it (`INV-TX-23`).
 
+A relay can lack a version such a commit was built on: its store came back
+without its newest changes, or the writer reached another relay. From a
+session of its own identity it still stores and uploads the commit, as the
+session sent it. While it lacks the row it does not apply the commit, so its
+reads and other sessions do not show it. The authority's fate ends it like
+any pending commit. A session of any other identity is refused such a commit.
+It never waits for a chunked value's unchanged nodes (SPEC 19 §19.8), so no
+later commit waits behind it.
+
 #### 8.2.1 Order and read-your-writes (`INV-SYNC-49`)
 
 A link is one ordered stream, and the server processes a session's messages in
