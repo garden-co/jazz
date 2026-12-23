@@ -117,10 +117,19 @@ side of the generated files, and run `npx jazz-tools generate` to write them aga
   type="warn"
   title="Before 2.0.0-beta.12, a single-column index could break an app with a migration"
 >
-  Once deployed, backend reads failed with `StoreOpenedWithoutMigrations`, new local-first browsers
-  showed no rows, and some writes made in reopened browsers were lost. To recover, upgrade Jazz and
-  redeploy. A browser that first opened the app while it was broken also needs `await
-  db.deleteClientStorage()`, which drops its unsynced writes.
+  Once deployed, backend reads failed with `StoreOpenedWithoutMigrations`, and new local-first
+  browsers showed no rows. To recover:
+
+1. Upgrade Jazz and redeploy. The generated files don't change, and data on the server is safe.
+2. Reload open tabs. Browsers that used the app before the index was added need nothing else.
+3. In a browser that first opened the app while it was broken, call
+   `await db.deleteClientStorage()`, then reopen the app.
+
+Writes made in local-first browsers while the app was broken can't be recovered.
+
+If you can't upgrade yet, remove the index and redeploy. You can then add a composite index instead,
+in a separate deploy.
+
 </Callout>
 
 After adding any index, single-column or composite, record it with `migrations create`, even when
