@@ -434,3 +434,28 @@ fn typing_on_another_tabs_edit_lands_after_signing_up() {
         )
     );
 }
+
+/// Alice likes the doc on top of Bob's edit, then types.
+#[test]
+fn typing_after_a_plain_change_on_another_tabs_edit_keeps_what_others_wrote() {
+    let net = Net::new();
+    edit(&net.server, net.row, "carol", "one\ntwo by carol\nthree\n");
+    edit(&net.bob, net.row, "bob", "one bob\ntwo\nthree\n");
+    pump(&[&net.alice, &net.bob, &net.worker]);
+    let likes = Value::I64(read(&net.alice, net.row).likes + 1);
+    for (column, value) in [
+        ("likes", likes),
+        (
+            "body",
+            Value::String("one bob\ntwo\nthree alice\n".to_owned()),
+        ),
+    ] {
+        let cells = BTreeMap::from([(column.to_owned(), value)]);
+        block_on(net.alice.update("docs", net.row, cells, Default::default())).unwrap();
+    }
+    pump(&[&net.worker, &net.server]);
+    assert_eq!(
+        net.end(),
+        doc("one bob\ntwo by carol\nthree alice\n", 3, &["bob", "carol"])
+    );
+}
