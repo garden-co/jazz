@@ -2206,8 +2206,8 @@ impl<'a> Ctx<'a> {
         let ids = self.bind(ids);
         let source = self.source(table)?;
         let sql = format!(
-            "SELECT t.id, t.{} FROM {source} AS t WHERE t.id IN (SELECT unhex(value) FROM json_each({ids}))",
-            quote(&column.stored)
+            "SELECT t.id, {} FROM {source} AS t WHERE t.id IN (SELECT unhex(value) FROM json_each({ids}))",
+            column.read_sql(format!("t.{}", quote(&column.stored)))
         );
         Ok((
             CellRead {
@@ -2238,8 +2238,8 @@ impl<'a> Ctx<'a> {
         let id_param = self.params.len();
         let id = self.bind(Sql::Blob(id.0.as_bytes().to_vec()));
         let sql = format!(
-            "SELECT t.{} FROM {source} AS t WHERE t.id = {id}",
-            quote(&column.stored)
+            "SELECT {} FROM {source} AS t WHERE t.id = {id}",
+            column.read_sql(format!("t.{}", quote(&column.stored)))
         );
         Ok(CellRead {
             sql,
@@ -4349,13 +4349,13 @@ pub(crate) fn column_sql(table: &Table, alias: &str, column: &str) -> Result<Str
     if crate::values::elided_as(column).is_some() {
         return Ok(stored_sql(alias, column));
     }
-    if table.column(column).is_none() {
+    let Some(found) = table.column(column) else {
         return Err(query_error(format!(
             "unknown column `{}.{column}`",
             table.name
         )));
-    }
-    Ok(format!("{alias}.{}", quote(table.stored_name(column))))
+    };
+    Ok(found.read_sql(format!("{alias}.{}", quote(table.stored_name(column)))))
 }
 
 /// The first deletion column a query's root selects, filters or orders by.

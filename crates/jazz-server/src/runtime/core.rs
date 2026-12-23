@@ -279,14 +279,15 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
         self.settle(session, opened)
     }
 
-    /// Refuses a sync link that negotiated `features` when the app's
-    /// encryption settings refuse older clients. A session open when they
+    /// Refuses a sync link that negotiated `features` when the app needs a
+    /// newer client: its encryption settings refuse older ones, or a
+    /// migration made a required column optional. A session open when they
     /// start to, or restored after, ends at the next tick.
-    pub fn admit_encryption_features(
+    pub fn admit_link_features(
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<(), SessionOpenError> {
-        self.owner.admit_encryption_features(features)
+        self.owner.admit_link_features(features)
     }
 
     /// The wire features `session`'s link negotiated, before its first

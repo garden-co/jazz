@@ -31,7 +31,7 @@ Invariant digest:
 - `INV-LENS-19`: Policy evaluation under lenses MUST translate data into the pinned permission evaluation schema and MUST NOT translate policy bundles.
 - `INV-LENS-20`: Published physical lineages and authored schema variants MUST NOT be automatically garbage-collected.
 - `INV-LENS-21`: A compatible table rename MUST retain its `PhysicalTableId`; deletion history and combined-current state therefore continue under that id without copying, rewriting, or rescanning unrelated lineages.
-- `INV-LENS-23`: A store MUST be reopened only by the storage format it was written in (`_jazz_format`); another format, an unstamped or damaged file, or a pre-SQLite store MUST be refused with a typed error, the file left unchanged.
+- `INV-LENS-23`: A store MUST be reopened only by a build that reads the storage format it was written in (`_jazz_format`: 1, or 2 per §10.11); any other format, an unstamped or damaged file, or a pre-SQLite store MUST be refused with a typed error, the file left unchanged.
 - `INV-LENS-25`: The deploy catalogue MUST be the store's typed catalogue tables (§10.2), written in the same transaction as the admission they describe. A change that fails leaves no rows; nothing is recovered from blobs or replayed on open; permissions revisions a store recorded before are kept and read.
 - `INV-LENS-22`: A content version's explicit authored-column presence MUST be stored only as a nullable, strictly increasing array of nonzero local `PhysicalColumnId`s; the exact authored schema/table mapping converts it to or from logical wire names, and malformed or unmapped ids MUST fail before any derived current row is persisted.
 - `INV-LENS-24`: A stored table or column name MUST never be reused for another logical column; only a compatible re-addition keeps its predecessor's identity (§10.7).
@@ -611,7 +611,8 @@ the core.
 
 **Implementation status.** The current core supports `LensOp::{RenameTable,
 RenameColumn, CopyColumn, AddColumn, DropColumn, TransformColumn,
-RejectSourceDelta}`. Natural projection accepts `TransformColumn` only for a
+RequireColumn, RelaxColumn, RejectSourceDelta}`. `RequireColumn` and
+`RelaxColumn` are in §10.11. Natural projection accepts `TransformColumn` only for a
 registered transform that declares bijective, canonical-equality-preserving
 semantics (`INV-LENS-17`). The current registry contains only the identity/no-op
 keys `jazz.identity` and `identity`; `registered_transform_column_identity_is_accepted_and_projected`
@@ -966,7 +967,11 @@ the readable form of `defineMigration`:
     carries no `?`, as a lens carries no nullability, and a missing
     `default` is `null`;
   - `{"drop": <Column type>, "backwardsDefault": <Value>}` (`m.drop.*`);
-  - `{"renameFrom": "<old>"}` (`m.renameFrom`).
+  - `{"renameFrom": "<old>"}` (`m.renameFrom`);
+  - `{"require": <Column type>, "default": <Value>}` (`m.require`) and
+    `{"optional": <Column type>, "backwardsDefault": <Value>}`
+    (`m.optional`), which change a column's optionality (§10.11), each with
+    an optional `"renameFrom": "<old>"`. The value can't be `null`.
 
 Every migration must pass the lens checks a deployment runs (§10.6).
 
@@ -1272,12 +1277,54 @@ exactly one added one; columns added with their default or `null`, dropped
 with theirs; enums gaining variants at the end need no step). What only the
 author can decide is a `TODO:` string: a required column's value for
 existing rows, an added column shaped like a removed one (a rename, or an
-add and a drop), or a table change no step describes. A kept column's
-type or optionality can't change in place and is refused with the
-supported alternative.
+add and a drop), what a null of a column whose optionality changes reads as,
+or a table change no step describes. A kept column's type can't change in
+place and is refused with the supported alternative.
 
 Fixtures: `crates/jazz/fixtures/app-artifact/`; generated bindings:
 `crates/jazz-codegen/tests/apps/`.
+
+### 10.11 Null defaults (SQLite engine)
+
+`RequireColumn{column, default}` makes an optional column required and
+`RelaxColumn{column, backwards_default}` a required one optional; `column` is
+its name in the target. Both keep the stored column and rewrite no row
+(`crates/jazz/layers/db/src/null_defaults.rs`). A null stays stored, and each
+schema version reads it its own way: a version that declares the column
+optional reads null, and one that requires it reads its **null default**.
+
+- **One default per version and stored column.** A `RequireColumn` sets its
+  target's. A `RelaxColumn` sets it for every version admitted so far that
+  requires the column and has none: the lens's source and those before it. A
+  later version that goes on requiring the column takes its source's. Once
+  set, a default never changes, so rows a version has shown never read as
+  another value; a lens that would change its source's is refused.
+- **Everywhere a version reads the column** it reads
+  `IFNULL(column, default)`: values, filters, order, groups, aggregates,
+  joins, policies, history and time travel. What an authority sends and what
+  wakes a live query compare stored images, so they consider a null under both
+  readings. A version's composite indexes on such a column have a twin over
+  the expression (`<table>__nx(…)`).
+- **Writes are as sent.** A version that requires the column can't write null.
+  Editing another column of a row keeps its null; writing the default stores
+  the default, for every version.
+- **Plain columns only.** Branch columns, references, merging columns
+  (counters, g-sets, text) and encrypted columns are refused, as is a default
+  that is null, NaN, too large to store inline, or not a value of the column
+  in every version that would read it.
+- **Storage.** `_jazz_null_defaults (tbl, col, since, dflt, older)`, created
+  with the first default. `older` is 1 for a default set by a `RelaxColumn`:
+  that version was published before it, so its apps may run a Jazz that hands
+  out the null. The first such default moves the file to storage format 2,
+  which an earlier Jazz refuses to open (`INV-LENS-23`). Format 2 has format
+  1's layout. A store without one stays in format 1.
+- **On the wire** (`catalogue-null-default-v1`). The catalogue carries each
+  default as a cell whose `source` is `$null-default`, or
+  `$null-default-older`. Only a link with `FEATURE_NULL_DEFAULTS` gets these
+  cells, and the versions a `RequireColumn` introduced. Once a store has an
+  `older` default its server refuses links without the feature
+  (`unsupported_feature`, never retried, `jazz_update_required`): a null could
+  reach a version that requires the column.
 
 ### Current schema and local schema
 

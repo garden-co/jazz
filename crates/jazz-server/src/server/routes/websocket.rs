@@ -1952,8 +1952,8 @@ fn session_open_wire_error(error: &crate::runtime::SessionOpenError) -> WireErro
         SessionOpenError::Runtime(message) => {
             WireError::new(WireErrorCode::Internal, WireRetry::Later, message.clone())
         }
-        // The app's encryption stage needs a newer client: update.
-        SessionOpenError::UpdateRequired => error
+        // The app needs a newer client: update.
+        SessionOpenError::UpdateRequired(_) => error
             .update_required()
             .expect("an update refusal names its reason"),
         // Reconnects after a schema change are paced, alike on every host.

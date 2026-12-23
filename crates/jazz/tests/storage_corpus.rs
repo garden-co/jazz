@@ -1322,7 +1322,8 @@ fn edited_server_corpus(name: &str, sql: &str) -> PathBuf {
 #[test]
 fn another_storage_format_is_refused_without_changing_the_file() {
     for (name, sql) in [
-        ("newer", "UPDATE _jazz_format SET version = version + 1"),
+        // 2 is a format this build reads (SPEC 10.11).
+        ("newer", "UPDATE _jazz_format SET version = 3"),
         ("older", "UPDATE _jazz_format SET version = 0"),
         // Tables but no stamp: not a file Jazz wrote.
         ("unstamped", "DROP TABLE _jazz_format"),
