@@ -647,10 +647,11 @@ export interface DeleteOptions extends TimestampOverrideOptions {
 }
 
 /**
- * The branch column `name`, from the first table that branches by it: tables
- * that share a branch column are meant to give it one type, though a deploy
- * doesn't check that. Any other table may have a column of that name with
- * another type, also one of the tables Jazz adds to apps with encryption.
+ * The branch column `name`, from the first table that branches by it. Tables
+ * that share a branch column give it one type, though a deploy accepts a
+ * string in one and an enum in another. Any other table may have a column of
+ * that name with another type, also one of the tables Jazz adds to apps with
+ * encryption.
  */
 function branchColumn(schema: WasmSchema, name: string): ColumnDescriptor {
   const column = Object.values(schema)
