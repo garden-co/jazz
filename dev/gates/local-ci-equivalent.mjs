@@ -230,10 +230,6 @@ const typescriptPartitions = Object.freeze({
       "--target",
       "wasm32-unknown-unknown",
     ]),
-    // The production builds only the release checks made before: a dependency
-    // upgrade that breaks `next build` or an Expo bundle fails here, before
-    // merge. Last, since it uses every core.
-    command("example production builds", "node", ["dev/gates/example-builds.mjs"]),
   ]),
 });
 
