@@ -1560,8 +1560,9 @@ fn version_schemas(file: &app_file::AppFile) -> (Vec<Schema>, Schema) {
         loop {
             let mut changed = false;
             for (from, to, _) in &file.migrations {
+                let from = from.as_deref().unwrap_or(CURRENT);
                 let to = to.as_deref().unwrap_or(CURRENT);
-                if carried.get(from.as_str()).copied().unwrap_or(false)
+                if carried.get(from).copied().unwrap_or(false)
                     && !carried.get(to).copied().unwrap_or(false)
                 {
                     carried.insert(to, true);
@@ -1633,10 +1634,12 @@ fn check_history(file: &app_file::AppFile) -> Result<History, ArtifactError> {
         .migrations
         .iter()
         .map(|(from, to, forward)| {
-            let (from_hash, source) = by_name[from];
-            let (to_hash, target) = to
-                .as_ref()
-                .map_or((current, current_fragment), |to| by_name[to]);
+            let version = |name: &Option<String>| {
+                name.as_ref()
+                    .map_or((current, current_fragment), |name| by_name[name])
+            };
+            let (from_hash, source) = version(from);
+            let (to_hash, target) = version(to);
             let mut forward = forward.clone();
             // Dropping `__e2ee_merge_resolutions` is a downgrade too.
             if !system_tables::keeps(source, target) {

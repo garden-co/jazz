@@ -705,7 +705,7 @@
     "migration": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["from"],
+      "anyOf": [{ "required": ["from"] }, { "required": ["to"] }],
       "properties": {
         "name": {
           "type": "string",
@@ -716,7 +716,7 @@
         },
         "from": {
           "type": "string",
-          "description": "A version of `history`."
+          "description": "A version of `history`; absent means the current tables, which the app went back to from `to`."
         },
         "to": {
           "type": "string",
