@@ -20,8 +20,12 @@ use jazz::e2ee::EncryptionSettings;
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
-use jazz_e2ee_client::testing::StoreWithSaveHook;
-use jazz_e2ee_client::{AccountStatus, E2eeClient, MemoryStore, PrivateStore, REMOTE_WAIT_LIMIT};
+use jazz_e2ee::OsRandom;
+use jazz_e2ee::registry::Registry;
+use jazz_e2ee_client::testing::{StoreWithSaveHook, answer_memory_store};
+use jazz_e2ee_client::{
+    AccountStatus, ClientConfig, E2eeClient, MemoryStore, PrivateStore, REMOTE_WAIT_LIMIT,
+};
 use serde_json::json;
 
 const MEMBERS: &str = "__e2ee_members";
@@ -658,6 +662,125 @@ fn a_waiting_subscription_waits_for_a_settle_already_in_flight() {
         let opening = opening.expect("it opens");
         assert_eq!(added(&opening), [row], "the opening carries the note");
         assert!(left_out(&opening).is_empty());
+    });
+}
+
+/// Contract: on a host that answers the private store between ticks, and
+/// ticks only when frames arrive or the runtime asks (a browser tab, Node), a
+/// waiting subscription opens once the last store answer it waits for is in,
+/// with no timer: also when it learns that bob has no key to the row.
+///
+/// ```text
+/// bob subscribes ──► server answers: note left out ──► is there a key?
+///   └─ last step reads the private store ··answer··► tick ──► opening
+/// ```
+#[test]
+fn a_store_answer_a_waiting_subscription_waits_for_brings_a_tick() {
+    use jazz_e2ee_client::host::bridge::JsStore;
+    use jazz_e2ee_client::host::runtime::{Built, Encryption};
+
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = alice(&server);
+        let (space, row) = alices_note(&server, &alice);
+        let memory = MemoryStore::new();
+        // Bob's device is active before his app opens again.
+        drop(bob_on(&server, Rc::new(memory.clone()), None, true));
+
+        let store = Rc::new(JsStore::default());
+        let asked = Rc::new(Cell::new(true));
+        let ask = Rc::clone(&asked);
+        store.set_wake(Box::new(move || ask.set(true)));
+        // Answers the store's requests; whether there were any.
+        let answer_store = || {
+            let requests = store.take_requests();
+            for request in &requests {
+                let id: serde_json::Value = serde_json::from_str(request).unwrap();
+                let id = id["id"].as_str().unwrap().parse().unwrap();
+                let (ok, payload) = answer_memory_store(&memory, request.clone());
+                store.reply(id, ok, &payload);
+            }
+            !requests.is_empty()
+        };
+        let who = account_id(account(0xb0));
+        let client = {
+            let mut opening = std::pin::pin!(E2eeClient::open(ClientConfig {
+                store: store.clone(),
+                declarations: declarations_with(settings.clone()),
+                account_id: who,
+                registry: Registry::builtin(),
+                random: Box::new(OsRandom),
+                device_account: None,
+            }));
+            loop {
+                if let Some(client) = opening.as_mut().now_or_never() {
+                    break Rc::new(client.unwrap());
+                }
+                assert!(answer_store(), "opening waits for the store only");
+            }
+        };
+        let (db, _link, wire) =
+            recorded_session(&client, &server, account(0xb0), &settings, 3, None);
+        let binding = block_on(Binding::new(db, bob_identity(), false));
+        let runtime = Encryption::new(
+            Built {
+                spaces: json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::clone(&store),
+            Rc::clone(&binding.db),
+        );
+        binding.set_waiting_reader(Some(runtime.waiting_reader()));
+        runtime.set_online(true);
+
+        let mut stream = None;
+        let mut seen = 0;
+        let mut opening = None;
+        while opening.is_none() {
+            block_on(server.tick()).unwrap();
+            let arrived = wire.borrow().len() > seen;
+            if asked.replace(false) || arrived {
+                block_on(binding.db.tick()).unwrap();
+                seen = wire.borrow().len();
+                runtime.drive();
+                opening = stream.as_mut().and_then(SubscriptionStream::try_next_event);
+            } else if answer_store() {
+                runtime.drive();
+            } else {
+                assert!(stream.is_none(), "nothing wakes the host any more");
+                assert_eq!(runtime.state()["status"], "active");
+                stream = Some(
+                    binding
+                        .subscribe(&notes_of(space), &waits(30_000), None, None)
+                        .unwrap(),
+                );
+                asked.set(true);
+            }
+        }
+        let opening = opening.unwrap();
+        assert!(added(&opening).is_empty());
+        assert_eq!(left_out(&opening), [(row, "key-unavailable")]);
+
+        // Then the host rests, and with no read waiting a store answer asks
+        // for no tick.
+        while asked.replace(false) || answer_store() || wire.borrow().len() > seen {
+            block_on(binding.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            seen = wire.borrow().len();
+            runtime.drive();
+        }
+        let mut load = std::pin::pin!(store.load("any", "document"));
+        assert!(load.as_mut().now_or_never().is_none());
+        assert!(asked.replace(false), "a request asks for a tick");
+        assert!(answer_store());
+        for _ in 0..20 {
+            runtime.drive();
+            assert!(!asked.get(), "no read waits for the answer");
+        }
+        assert!(load.as_mut().now_or_never().is_some());
+        runtime.stop();
     });
 }
 

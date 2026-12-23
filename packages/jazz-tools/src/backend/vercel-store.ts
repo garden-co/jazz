@@ -115,10 +115,11 @@ export interface VercelStoreOptions {
   /** vCPUs for the core (2 GB of memory each). Defaults to 1. Fixed at creation. */
   vcpus?: number;
   /**
+   * Experimental.
    * Read workers beside the core's store thread, so a slow query holds up
    * neither writes nor other users' reads (see {@link ReadWorkers}).
-   * Unset, `"auto"`: one per vCPU, at least 2 and at most 4; the core closes
-   * them under memory pressure. Applies from the core's next start (a
+   * Unset, `"off"`. `"auto"` runs one per vCPU, at least 2 and at most 4; the
+   * core closes them under memory pressure. Applies from the core's next start (a
    * running core keeps its workers), and in dev to the default `local`
    * store.
    */
@@ -874,7 +875,7 @@ function coreOptions(
     // store and its live subscriptions hold nears its memory: its cgroup
     // limit, else 2 GiB per vCPU.
     ...(core === undefined ? {} : { memoryWarning: { core } }),
-    // Unset, the core runs Auto (or JAZZ_READ_WORKERS, if its Sandbox sets it).
+    // Unset, the core runs none (or JAZZ_READ_WORKERS, if its Sandbox sets it).
     ...(start.readWorkers === undefined ? {} : { readWorkers: start.readWorkers }),
     // The core warms its store unless told not to (`vercel({ warm: false })`).
     ...(start.warm === false ? { warmStore: false } : {}),

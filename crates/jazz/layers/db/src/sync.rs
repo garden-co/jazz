@@ -301,6 +301,10 @@ pub struct Since {
 
 /// The digest of who a session's reads are evaluated for and under: its
 /// identity, its bundle and its claims (see [`Store::read_context`]).
+///
+/// v3: a live read's result settled under an earlier version may lack rows
+/// its session wrote while another session of its login had other claims.
+/// A new version opens each read fresh once.
 fn read_context_of(
     identity: AuthorSubject,
     bundle: Option<crate::catalogue::BundleId>,
@@ -308,7 +312,7 @@ fn read_context_of(
 ) -> [u8; 32] {
     let bytes = postcard::to_allocvec(&(identity, bundle.map(|bundle| bundle.0), claims))
         .expect("a session's identity, bundle and claims encode");
-    jazz_types::sha256::derive_key("jazz session read context v2", &bytes)
+    jazz_types::sha256::derive_key("jazz session read context v3", &bytes)
 }
 
 /// `_clock` of the first version of kind `n`: `_clock < band_start(PENDING)` is
@@ -8560,15 +8564,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     let placeholders: Vec<String> = (1..=size).map(|i| format!("?{i}")).collect();
                     format!("id IN ({})", placeholders.join(", "))
                 }
-                (2, _) => {
-                    let terms: Vec<String> = (0..size)
-                        .map(|i| {
-                            let at = 2 * i;
-                            format!("(id = ?{} AND +_clock = ?{})", at + 1, at + 2)
-                        })
-                        .collect();
-                    terms.join(" OR ")
-                }
+                (2, _) => versions_filter(size),
                 _ => unreachable!("a key binds a row id or a version"),
             };
             let last = chunk.last().expect("a chunk is never empty");
@@ -15389,6 +15385,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         };
                         if let Err(error) = &result {
                             let origins = inner.relayed_origins(tx)?;
+                            // The keys this store's own commit rested on are
+                            // out of use from here on, before the next write
+                            // is sealed.
+                            #[cfg(feature = "e2ee-client")]
+                            if !relayed
+                                && origins.is_empty()
+                                && let Some(hooks) = inner.e2ee_hooks()
+                            {
+                                let ops = pending::ops(&inner.conn, "_jazz_pending", tx).await?;
+                                hooks.transaction_refused(&ops, error);
+                            }
                             // The originating store keeps its own refused
                             // payload, for a host that reports refusals,
                             // until the host has (INV-TX-9). A relay keeps
@@ -18322,6 +18329,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if !inner.sessions.borrow()[index].open {
                 continue;
             }
+            // The session's policies read its own claims, as when it is
+            // served: those bound to its login are of the session opened
+            // last. Copied only where they differ: the tick holds the write
+            // operation, so nothing binds others meanwhile.
+            let vouched = {
+                let session = &inner.sessions.borrow()[index];
+                let identity = session.identity;
+                session
+                    .claims
+                    .as_ref()
+                    .filter(|claims| {
+                        identity != AuthorSubject::SYSTEM
+                            && inner.claims.borrow().get(&identity) != Some(*claims)
+                    })
+                    .map(|claims| (identity, claims.clone()))
+            };
+            let _claims = vouched.map(|(author, claims)| self.bind_claims(author, claims));
             // What fails while fanning out to one session (a storage
             // failure, a value it cannot judge) ends that session alone,
             // as serving what it sent does: the others are still served
@@ -20479,30 +20503,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
         f: impl AsyncFnOnce() -> R,
     ) -> R {
-        let Some((author, claims)) = vouched else {
-            return f().await;
-        };
-        struct Restore<'a, Driver: SqlConnection + Send> {
-            db: &'a Db<Driver>,
-            author: AuthorSubject,
-            previous: Option<BTreeMap<String, Value>>,
-        }
-        impl<Driver: SqlConnection + Send> Drop for Restore<'_, Driver> {
-            fn drop(&mut self) {
-                let mut claims = self.db.inner.claims.borrow_mut();
-                match self.previous.take() {
-                    Some(previous) => claims.insert(self.author, previous),
-                    None => claims.remove(&self.author),
-                };
-            }
-        }
+        let _claims = vouched.map(|(author, claims)| self.bind_claims(author, claims));
+        f().await
+    }
+
+    /// Binds `claims` to `author` until the returned guard drops, which
+    /// restores those bound before.
+    fn bind_claims(
+        &self,
+        author: AuthorSubject,
+        claims: BTreeMap<String, Value>,
+    ) -> BoundClaims<'_, Driver> {
         let previous = self.inner.claims.borrow_mut().insert(author, claims);
-        let _restore = Restore {
+        BoundClaims {
             db: self,
             author,
             previous,
-        };
-        f().await
+        }
     }
 
     async fn serve_as(
@@ -23472,6 +23489,23 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// An author's claims bound for one session's work ([`Db::bind_claims`]).
+struct BoundClaims<'a, Driver: SqlConnection + Send> {
+    db: &'a Db<Driver>,
+    author: AuthorSubject,
+    previous: Option<BTreeMap<String, Value>>,
+}
+
+impl<Driver: SqlConnection + Send> Drop for BoundClaims<'_, Driver> {
+    fn drop(&mut self) {
+        let mut claims = self.db.inner.claims.borrow_mut();
+        match self.previous.take() {
+            Some(previous) => claims.insert(self.author, previous),
+            None => claims.remove(&self.author),
+        };
+    }
+}
+
 /// Whether `identity` may read a row of stored table `table`, by
 /// `policies`' policies (the session's: see [`Store::session_policies`]).
 async fn readable<Driver: SqlConnection + Send>(
@@ -24267,6 +24301,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 }
 
+/// A filter matching any of `count` versions, each bound as a row id and a
+/// `_clock`. The terms nest in halves: SQLite recurses once per level of an
+/// expression, and a flat chain of 512 terms can overflow the small stack
+/// of a Safari worker.
+fn versions_filter(count: usize) -> String {
+    let terms: Vec<String> = (0..count)
+        .map(|i| {
+            let at = 2 * i;
+            format!("(id = ?{} AND +_clock = ?{})", at + 1, at + 2)
+        })
+        .collect();
+    crate::compile::or(&terms)
+}
+
 #[cfg(test)]
 mod tests {
     /// Alice's read may reach its deadline before the host arms it. Test
@@ -24319,6 +24367,74 @@ mod tests {
         let decoded: super::CatalogueVersion = postcard::from_bytes(&bytes).unwrap();
         assert!(matches!(decoded.schema, super::CatalogueSchema::Known(_)));
         assert_eq!(decoded, version);
+    }
+
+    /// The lookup of many row versions reads the same rows by the same
+    /// primary-key searches as a flat `OR` chain, from an expression that
+    /// stays shallow however many versions it names. A catch-up only shows
+    /// a deep one as a stack overflow on Safari, so this checks the SQL
+    /// itself, against SQLite's own depth limit.
+    #[test]
+    fn a_lookup_of_many_versions_stays_shallow_and_searches_by_key() {
+        use rusqlite::limits::Limit;
+        const LOOKUP: &str = "SELECT id, _clock FROM \
+             (SELECT * FROM t__h WHERE (_state & 4) = 0) WHERE ";
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t__h (id BLOB NOT NULL, _branch BLOB NOT NULL, _clock INTEGER NOT NULL, \
+             _writer BLOB NOT NULL, _state INTEGER NOT NULL, \
+             PRIMARY KEY (id, _branch, _clock, _writer)) WITHOUT ROWID; \
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2399) \
+             INSERT INTO t__h SELECT CAST(printf('%016d', i / 4) AS BLOB), x'', i % 4, x'', 0 FROM n;",
+        )
+        .unwrap();
+        let read = |filter: &str, count: usize| -> Vec<(Vec<u8>, i64)> {
+            let mut statement = conn.prepare(&format!("{LOOKUP}{filter}")).unwrap();
+            for i in 0..count {
+                let id = format!("{i:016}").into_bytes();
+                statement.raw_bind_parameter(2 * i + 1, id).unwrap();
+                statement
+                    .raw_bind_parameter(2 * i + 2, (i % 4) as i64)
+                    .unwrap();
+            }
+            let mut rows = statement.raw_query();
+            let mut found = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                found.push((row.get(0).unwrap(), row.get(1).unwrap()));
+            }
+            found.sort();
+            found
+        };
+        for count in [1, 8, 50, 64, 65, 512] {
+            let flat: Vec<String> = (0..count)
+                .map(|i| format!("(id = ?{} AND +_clock = ?{})", 2 * i + 1, 2 * i + 2))
+                .collect();
+            let expected = read(&flat.join(" OR "), count);
+            assert_eq!(expected.len(), count);
+
+            let filter = super::versions_filter(count);
+            let default = conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 48).unwrap();
+            assert_eq!(read(&filter, count), expected, "{count} versions");
+            let mut plan = Vec::<String>::new();
+            let mut explain = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {LOOKUP}{filter}"))
+                .unwrap();
+            let mut steps = explain.raw_query();
+            while let Some(step) = steps.next().unwrap() {
+                plan.push(step.get("detail").unwrap());
+            }
+            conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, default)
+                .unwrap();
+            let searches = plan
+                .iter()
+                .filter(|step| *step == "SEARCH t__h USING PRIMARY KEY (id=?)")
+                .count();
+            assert_eq!(searches, count, "{plan:?}");
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{plan:?}"
+            );
+        }
     }
 
     /// Pulls a chunk store fails while a wait is on share that wait; each

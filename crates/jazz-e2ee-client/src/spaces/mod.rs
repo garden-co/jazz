@@ -1752,8 +1752,7 @@ impl E2eeClient {
             || keys.needs_evaluation(&address)
             || !self.shared.member_removals.borrow().is_empty();
         if !pending
-            || crate::hooks::write_key(&keys, &self.shared.creations.borrow().dropped, &address)
-                .is_err()
+            || crate::hooks::write_key(&keys, &self.shared.creations.borrow(), &address).is_err()
         {
             return Ok(false);
         }
@@ -1922,8 +1921,7 @@ impl E2eeClient {
             // below: told to try again now, it would fail the same way.
             let holds_current = {
                 let keys = self.shared.keys.borrow();
-                crate::hooks::write_key(&keys, &self.shared.creations.borrow().dropped, space)
-                    .is_ok()
+                crate::hooks::write_key(&keys, &self.shared.creations.borrow(), space).is_ok()
             };
             // Granted the held key without a save: checked for a wipe as
             // an acquisition is.
