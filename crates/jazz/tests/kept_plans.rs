@@ -164,6 +164,81 @@ fn a_live_results_relation_statement_is_kept_across_runs() {
     );
 }
 
+/// G1b. The statement of a relation below a level read per parent value is
+/// kept too: points matched by a real number can't share one bound list,
+/// so they read per bucket, and all their notes in one kept statement. The
+/// reader sees notes of their role only; notes come and go, a point moves
+/// to another bucket, and every run reads what a fresh read does (and the
+/// plan oracle finds each kept statement equal to a fresh one).
+///
+/// ```
+/// buckets ──► points (real key: per bucket) ──kept stmt──► notes (by role)
+/// ```
+#[test]
+fn a_relation_below_a_level_read_per_parent_keeps_its_statement() {
+    const BUCKET: u8 = 0x55;
+    const POINT: u8 = 0x56;
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("buckets")
+                    .column("at", ColumnType::Double)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("points")
+                    .column("at", ColumnType::Double)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .fk_column("point", "points")
+                    .column("role", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq(
+                        "role",
+                        &["claims", "role"],
+                    ))),
+            )
+            .build(),
+    );
+    let db = open(schema, 1);
+    block_on(db.set_authority()).unwrap();
+    block_on(db.set_identity_claims(user(0), claims("todo")));
+    let at = |n: usize| Value::F64(n as f64 / 2.0);
+    for n in 0..2 {
+        insert(&db, "buckets", id(BUCKET, n), &[("at", at(n))]);
+    }
+    for n in 0..4 {
+        insert(&db, "points", id(POINT, n), &[("at", at(n % 2))]);
+    }
+    let query = Query::from("buckets").array_subquery(
+        ArraySubquery::new("points", "points", "at", "at")
+            .nested(ArraySubquery::new("notes", "notes", "point", "id")),
+    );
+    let mut lives = vec![subscribe(&db, "buckets", query, Some(user(0)))];
+    check(&db, &mut lives, "subscribe");
+    for n in 0..4 {
+        for role in ["todo", "other"] {
+            insert(
+                &db,
+                "notes",
+                id(NOTE, 2 * n + usize::from(role == "other")),
+                &[("point", uuid(id(POINT, n))), ("role", text(role))],
+            );
+            check(&db, &mut lives, &format!("a {role} note of point {n}"));
+        }
+    }
+    update(&db, "points", id(POINT, 0), &[("at", at(1))]);
+    check(&db, &mut lives, "point 0 moves to bucket 1");
+    update(&db, "notes", id(NOTE, 0), &[("role", text("other"))]);
+    check(&db, &mut lives, "point 0's note is no longer readable");
+    assert!(
+        db.fanout_stats().kept_plans >= 2,
+        "the later runs reused the notes' statement: {:?}",
+        db.fanout_stats()
+    );
+}
+
 /// G2. A re-check's root statement is compiled once per number of ids and
 /// reused: each later re-check of one id binds it into the kept statement.
 #[test]
