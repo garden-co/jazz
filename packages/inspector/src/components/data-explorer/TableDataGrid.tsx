@@ -47,6 +47,7 @@ import { TableFilterBuilder, type TableFilterClause } from "./TableFilterBuilder
 import {
   formatMutationFieldValue,
   getFieldReadOnlyReason,
+  isEncryptedColumn,
   parseMutationFieldValue,
 } from "./row-mutation-form.js";
 import { buildRelationFilterHref } from "./relation-navigation.js";
@@ -95,6 +96,12 @@ const RELATION_LABEL_COLUMN_PRIORITY = [
 
 const PAGE_SIZE_OPTIONS = [10, 25, 50] as const;
 const DEFAULT_PAGE_SIZE = 25;
+// The overlay's own client has none of the page's encryption, and a database
+// refuses to open an app that declares it without: no table opens, encrypted or not.
+const ENCRYPTED_APP_IN_OVERLAY =
+  "This app has encrypted columns, so the Inspector can't show its rows inside the page, " +
+  "not even those of tables without encrypted columns. To browse the tables without encrypted " +
+  "columns, open your backend's Inspector page, by default at /jazz/inspect/.";
 const EMPTY_ROWS: DynamicTableRow[] = [];
 const CELL_UPDATE_ANIMATION_MS = 1_200;
 const ROW_ADDED_ANIMATION_MS = 2_000;
@@ -429,7 +436,7 @@ function createAnimatedGridRow(row: DynamicTableRow): AnimatedGridRow {
 }
 
 function isDisplayFriendlyColumn(column: ColumnDescriptor): boolean {
-  if (column.name === "id" || column.references) {
+  if (column.name === "id" || column.references || isEncryptedColumn(column)) {
     return false;
   }
 
@@ -1055,6 +1062,10 @@ export function TableDataGrid() {
     () => new Map(schemaColumns.map((column) => [column.name, column])),
     [schemaColumns],
   );
+  const filterableColumns = useMemo(
+    () => schemaColumns.filter((column) => !isEncryptedColumn(column)),
+    [schemaColumns],
+  );
   const activeSort = sorting[0] ?? { columnKey: "id", direction: "ASC" };
   const sortColumn = activeSort.columnKey;
   const sortDirection = activeSort.direction === "DESC" ? "desc" : "asc";
@@ -1105,7 +1116,7 @@ export function TableDataGrid() {
         id: column.name,
         accessorKey: column.name,
         header: column.name,
-        enableSorting: isColumnSortable(column.column_type),
+        enableSorting: !isEncryptedColumn(column) && isColumnSortable(column.column_type),
       })),
       ...PROVENANCE_GRID_COLUMNS,
     ],
@@ -1386,7 +1397,7 @@ export function TableDataGrid() {
   return (
     <section className={styles.container}>
       <TableFilterBuilder
-        schemaColumns={schemaColumns}
+        schemaColumns={filterableColumns}
         clauses={filters}
         onClausesChange={(nextFilters) => {
           setFilters(nextFilters);
@@ -1457,7 +1468,10 @@ export function TableDataGrid() {
         <div className={styles.gridFrame}>
           {queryError ? (
             <div className={styles.emptyState} role="alert">
-              Could not load rows: {queryError.message}
+              {runtime === "overlay" &&
+              queryError.message.includes("declares end-to-end encryption")
+                ? ENCRYPTED_APP_IN_OVERLAY
+                : `Could not load rows: ${queryError.message}`}
             </div>
           ) : isInitialLoading ? (
             <GridSkeleton />
@@ -1954,6 +1968,17 @@ function NullCellMarker() {
   );
 }
 
+function EncryptedCellMarker() {
+  return (
+    <i
+      className={`${styles.cellContent} ${styles.nullCellMarker}`}
+      title="Encrypted — the backend holds no keys, so only the app's own clients can read or write this value"
+    >
+      encrypted
+    </i>
+  );
+}
+
 function UnsetCellMarker() {
   return (
     <i
@@ -2305,6 +2330,10 @@ function PlainTableView({
 
           if (row.isStagedInsert && rawValue === undefined) {
             return <UnsetCellMarker />;
+          }
+
+          if (schemaColumn && isEncryptedColumn(schemaColumn)) {
+            return <EncryptedCellMarker />;
           }
 
           if (rawValue === null) {

@@ -153,6 +153,18 @@ as a large value (ch. 19), and a write to it travels as its plain value.
 Only Core merges concurrent writes; replicas apply a pending text write as
 sent, like any patched cell, until Core's image arrives.
 
+Core merges a column by its current schema's setting. A column only other
+admitted versions declare (a server core runs under its genesis schema, so
+every column added later) merges by theirs. Where those disagree on a text
+strategy, a version that merges text wins over one that does not, then
+`Html` over `Markdown` over `Text`, then the newer merge function: a choice
+that depends neither on the order the versions were admitted in nor on
+whether the store has reopened since. So a later version that drops such a
+column's text strategy does not stop it merging. In a table any admitted
+version declares latest-only (§4.9) no such text strategy applies: a write
+there never merges, and the table holds no chunked value, which a merging
+column makes of far shorter texts.
+
 An editor can write the column as a text edit (`LargeValueUpdate::TextEdit`;
 `editedFrom` on `update` in TypeScript): its whole new text, and the value
 it made it from, the one it last showed or wrote. Between a merged value

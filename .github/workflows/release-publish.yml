@@ -399,6 +399,10 @@ jobs:
       - name: Budget a jazz-tools/backend function (linux-x64)
         run: node dev/artifacts/verify-backend-function-size.mjs art/release-npm "${VERSION}"
 
+      # Cloudflare refuses Workers over 64 MiB, the app's own code included.
+      - name: Budget a Cloudflare Worker
+        run: node dev/artifacts/verify-worker-bundle-size.mjs art/release-npm "${VERSION}"
+
       - name: Server binaries
         working-directory: art/release-server
         run: |

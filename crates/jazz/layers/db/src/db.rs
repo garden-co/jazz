@@ -6424,22 +6424,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The current schema named by stored names: the schema replicated
     /// writes travel and apply by (see [`Schema::stored_view`]).
     fn stored_view(&self) -> Rc<Schema> {
-        let columns = self
-            .physical()
-            .tables
-            .values()
-            .map(|table| table.columns.len() + 1)
-            .sum();
-        let owner = Rc::as_ptr(&self.owner());
+        // The view keeps the physical schema it was built from, so another
+        // admission replaces that one rather than changing it in place: a
+        // version that adds no column can still change how one merges.
+        let (owner, physical, latest) = (self.owner(), self.physical(), self.retention());
         let mut cached = self.stored_view.borrow_mut();
-        if let Some((built, count, view)) = &*cached
-            && *built == owner
-            && *count == columns
+        if let Some((built, from, kept, view)) = &*cached
+            && *built == Rc::as_ptr(&owner)
+            && Rc::ptr_eq(from, &physical)
+            && Rc::ptr_eq(kept, &latest)
         {
             return view.clone();
         }
-        let view = Rc::new(Schema::stored_view(&self.owner(), &self.physical()));
-        *cached = Some((owner, columns, view.clone()));
+        let view = Rc::new(Schema::stored_view(&owner, &physical, &latest));
+        *cached = Some((Rc::as_ptr(&owner), physical, latest, view.clone()));
         view
     }
 
@@ -13134,8 +13132,10 @@ struct Store<
     as_sent: RefCell<AsSent>,
     /// The current schema named by stored names, which replicated writes
     /// apply under ([`Schema::stored_view`]), keyed by the owner it was
-    /// built from and how many stored columns there were.
-    stored_view: RefCell<Option<(*const Schema, usize, Rc<Schema>)>>,
+    /// built from, with the physical schema and latest-only tables it was
+    /// built from.
+    #[allow(clippy::type_complexity)]
+    stored_view: RefCell<Option<(*const Schema, Rc<Schema>, Rc<BTreeSet<String>>, Rc<Schema>)>>,
     /// [`Store::retention`], keyed by how many versions were named and
     /// admitted and the owner's version.
     retention: RefCell<

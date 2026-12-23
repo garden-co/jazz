@@ -8981,6 +8981,75 @@ fn after_a_restart_a_failed_check_still_rotates_before_the_write() {
     });
 }
 
+/// Contract: as `after_a_restart_a_failed_check_still_rotates_before_the_write`,
+/// when the check fails because her store does: a failed store call marks
+/// the space for rotation all the same, and the write rotates first
+/// (protocol §3.5). After her restart another runtime of her device
+/// rotates to K1, so her check has a key to store; her store fails that
+/// save, until the check has failed.
+///
+/// ```text
+/// alice removes bob    (restart)    other runtime ──rotate──► K1
+/// alice ──write──► check ✗ (storing K1 fails; marked) ──► rotate ──► note under K2
+/// ```
+#[test]
+fn after_a_restart_a_check_failed_by_the_store_still_rotates_before_the_write() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = FaultyStore::default();
+        let alice = device_on(&server, account(0xa1), store.store(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let root = all(&server, Query::from(SPACES)).unwrap()[0]
+            .cell("epochId")
+            .unwrap();
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        drop(alice);
+
+        let alice = device_on(&server, account(0xa1), store.store(), 3);
+        alice.activate(&server);
+        let other = device_on(&server, account(0xa1), store.store(), 4);
+        other.activate(&server);
+        other
+            .rotate(&server, &space_address(&other, space))
+            .unwrap();
+        let first = all(&server, Query::from("__e2ee_space_successors")).unwrap()[0]
+            .cell("epochId")
+            .unwrap();
+        let checks = Rc::new(RefCell::new(0));
+        alice.client.on_report({
+            let checks = checks.clone();
+            let failing = store.failing.clone();
+            move |report| {
+                if matches!(report, Report::RotationCheckFailed { .. }) {
+                    *checks.borrow_mut() += 1;
+                    failing.set(false);
+                }
+            }
+        });
+        store.failing.set(true);
+        let note = write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(*checks.borrow(), 1, "the check failed once");
+        assert_eq!(count(&server, "__e2ee_space_successors"), 2);
+        let epoch = note_epoch(&server, &note);
+        assert!(epoch != root && epoch != first, "no rotation came first");
+    });
+}
+
 /// Contract: a rotation before a write that is cut off by the write's
 /// deadline, after staging its rows and before publishing them, is a
 /// failure the app is told of (`rotation-failed`, timed out), not "no key
