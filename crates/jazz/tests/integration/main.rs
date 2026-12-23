@@ -155,6 +155,8 @@ mod large_value_tx_update;
 mod large_values;
 #[path = "../late_enum_tags.rs"]
 mod late_enum_tags;
+#[path = "../latest_only_erasure.rs"]
+mod latest_only_erasure;
 #[path = "../latest_only_tables.rs"]
 mod latest_only_tables;
 #[cfg(feature = "e2ee-client")]
