@@ -707,6 +707,16 @@ impl E2eeClient {
     ) -> Result<bool, ClientError> {
         self.check_stage(db)?;
         let receipt = db.commit_serializable_handle(tx).await?;
+        self.accepted_unless_offline(db, receipt).await
+    }
+
+    /// Whether the authority accepted the transaction of `receipt`: `false`
+    /// if the client went offline before it was known.
+    pub(crate) async fn accepted_unless_offline(
+        &self,
+        db: &Db,
+        receipt: jazz::db::TxReceipt,
+    ) -> Result<bool, ClientError> {
         let accepted = async {
             #[cfg(any(test, feature = "testing"))]
             self.confirmation_hold().await;

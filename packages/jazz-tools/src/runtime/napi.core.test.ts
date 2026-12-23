@@ -839,6 +839,52 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
     expect(event!.detail).not.toContain("authorization_denied");
   }, 15_000);
 
+  it("tells of an edit built on the app's own refused transaction", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime } = await refusingServerRuntime(
+      "core-napi-refused-predecessor",
+      "00000000-0000-0000-0000-00000000d008",
+    );
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event));
+
+    const session = { issuer: "https://issuer.example", user_id: ALICE_ID };
+    const transaction = createOpenTransactionId();
+    runtime.beginTransaction("serializable", transaction, JSON.stringify(session));
+    const inserted = runtime.insert(
+      "todos",
+      {
+        title: { type: "Text", value: "refused with its transaction" },
+        done: { type: "Boolean", value: false },
+        owner_id: { type: "Text", value: ALICE_ID },
+      },
+      JSON.stringify({ transaction_id: transaction, session }),
+    );
+    const refused = await runtime.commitTransaction(transaction);
+    const edited = await committedTxId(
+      runtime.update(
+        "todos",
+        inserted.id,
+        { title: { type: "Text", value: "built on it" } },
+        JSON.stringify(session),
+      ),
+    );
+
+    await waitFor(
+      async () => (events.length > 1 ? events : undefined),
+      "the refusals did not reach onMutationError",
+      10_000,
+    );
+    const rows = [{ table: "todos", id: inserted.id }];
+    expect(events).toMatchObject([
+      { code: "permission_denied", rows, transaction: { transactionId: refused } },
+      { code: "write_rejected", rows, transaction: { transactionId: edited } },
+    ]);
+    expect(events[1]!.reason).toMatch(
+      /^the write was built on a write the authority rejected \(permission denied: /,
+    );
+  }, 15_000);
+
   it("gives a refusal a global wait handled to an includeHandled listener only", async () => {
     globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
     const { runtime, insertAsAlice } = await refusingServerRuntime(

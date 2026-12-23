@@ -503,6 +503,20 @@ on the one before) is rejected too, with reason `predecessor_rejected`: its
 image carried `P`'s values, and applying it would bring them back. How an app
 retries such a chain is its own (`INV-HIST-21`).
 
+**A write made over a repair does not share its refusal.** A repair (E2EE
+§3.2) encrypts rows again and leaves their values as they were, so a write
+made over one saw nothing that its refusal takes away. The same goes for a
+serializable commit that read such a row. The store that uploads to Core keeps
+such a commit, and what was committed after it, until the repair is decided.
+If the repair was refused, a base or a read that names it names the version the
+repair was built on instead. A relay does the same for its sessions, also for a
+repair it refuses itself, and remembers what is beneath every refused repair,
+also over a restart, since a session may write over one before it is told and
+send that much later. A commit is marked as a repair by the entry 0 in its `own` list, which no commit has as
+its seq; Core passes over it, as over any commit there that it does not know.
+A marked commit with an op that names more than two bases, or whose bases take
+more than 64 KiB, is no repair: it is handled as any other commit.
+
 **Validating the base at Core.** For an incoming write `W` from node `N`
 built on a pending predecessor `P` of `N`, Core refuses the write when `P`
 is not older than `W`; a `P` of another node (a relay's session built on a

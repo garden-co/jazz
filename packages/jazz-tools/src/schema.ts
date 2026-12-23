@@ -142,12 +142,6 @@ export interface DropOp<TSqlType extends SqlType = SqlType, TBackwardsDefault = 
   backwardsDefault: TBackwardsDefault;
 }
 
-/** An optional column becomes required; its nulls read as `default`. */
-export interface RequireOp<TDefault = unknown> {
-  _type: "require";
-  default: TDefault;
-}
-
 export interface RenameOp<TOldName extends string = string> {
   _type: "rename";
   oldName: TOldName;

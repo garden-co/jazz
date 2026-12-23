@@ -12,8 +12,8 @@ use std::rc::Rc;
 use futures::future::LocalBoxFuture;
 use jazz::app_id::AppId;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ErrorCode, FileOptions, ReadOpts, ReadTier, SyncMessage, Transport,
-    TransportError, Upstream, block_on, encode_frames,
+    Db, DbConfig, DbIdentity, ErrorCode, FileOptions, ReadOpts, ReadTier, SubscriberId,
+    SyncMessage, Transport, TransportError, Upstream, block_on, encode_frames,
 };
 use jazz::e2ee::{
     E2eeDeclarations, EncryptedColumn, EncryptionEntry, EncryptionSettings, PlainType,
@@ -341,7 +341,16 @@ pub fn link_with_features(
     refusals: Option<ReadRefusals>,
     features: jazz::wire::WireFeatures,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
-    link_with(client, server, who, refusals, None, features)
+    let (link, _, wire) = link_with(client, server, who, refusals, None, features);
+    (link, wire)
+}
+
+/// [`link_as`], with the server's end of it: once that is disconnected, what
+/// the client sent and the server did not take yet is lost.
+pub fn link_to_lose(client: &Db, server: &Db, who: AuthorSubject) -> (Upstream, SubscriberId) {
+    let none = jazz::wire::FEATURE_NONE;
+    let (link, subscriber, _) = link_with(client, server, who, None, None, none);
+    (link, subscriber)
 }
 
 fn link_with(
@@ -351,7 +360,7 @@ fn link_with(
     refusals: Option<ReadRefusals>,
     rewrite: Option<Rewrite>,
     features: jazz::wire::WireFeatures,
-) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+) -> (Upstream, SubscriberId, Rc<RefCell<Vec<u8>>>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let wire = Rc::new(RefCell::new(Vec::new()));
@@ -363,7 +372,7 @@ fn link_with(
         rewrite: None,
         features,
     })));
-    jazz::db::block_on(server.accept_subscriber(
+    let subscriber = jazz::db::block_on(server.accept_subscriber(
         Box::new(Recorded {
             out: down,
             inbound: up,
@@ -375,7 +384,7 @@ fn link_with(
         who,
     ))
     .unwrap();
-    (link, wire)
+    (link, subscriber, wire)
 }
 
 /// `client` connected to `server` as `who`'s session pinned to `bundle`:
@@ -386,6 +395,23 @@ pub fn link_pinned(
     who: AuthorSubject,
     bundle: jazz::catalogue::BundleId,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+    let features = jazz::wire::FEATURE_NONE;
+    let (link, _, wire) = link_pinned_with(client, server, who, bundle, None, features, None);
+    (link, wire)
+}
+
+/// [`link_pinned`] for a session with its own claims, over a link that
+/// negotiated `features`, `rewrite` changing what the server sends; the
+/// server's side of it too.
+pub fn link_pinned_with(
+    client: &Db,
+    server: &Db,
+    who: AuthorSubject,
+    bundle: jazz::catalogue::BundleId,
+    claims: Option<BTreeMap<String, Value>>,
+    features: jazz::wire::WireFeatures,
+    rewrite: Option<Rewrite>,
+) -> (Upstream, SubscriberId, Rc<RefCell<Vec<u8>>>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let wire = Rc::new(RefCell::new(Vec::new()));
@@ -395,23 +421,23 @@ pub fn link_pinned(
         wire: wire.clone(),
         refusals: None,
         rewrite: None,
-        features: jazz::wire::FEATURE_NONE,
+        features,
     })));
-    block_on(server.accept_pinned_subscriber(
+    let session = block_on(server.accept_pinned_subscriber(
         Box::new(Recorded {
             out: down,
             inbound: up,
             wire: wire.clone(),
             refusals: None,
-            rewrite: None,
-            features: jazz::wire::FEATURE_NONE,
+            rewrite,
+            features,
         }),
         who,
-        None,
+        claims,
         Some(bundle),
     ))
     .unwrap();
-    (link, wire)
+    (link, session, wire)
 }
 
 pub fn pump(server: &Db, client: &Db) {
@@ -949,7 +975,7 @@ fn session_on(
         Some(path) => block_on(Db::open_at(config, path, FileOptions::default())).unwrap(),
         None => block_on(Db::open(config)).unwrap(),
     };
-    let (link, wire) = link_with(&db, server, who, None, rewrite, features);
+    let (link, _, wire) = link_with(&db, server, who, None, rewrite, features);
     pump(server, &db);
     assert!(
         jazz::db::block_on(client.prepare(&db)).unwrap(),

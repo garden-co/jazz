@@ -1015,7 +1015,7 @@ impl E2eeClient {
             // key may be held (protocol §3.2).
             if state.is_ok()
                 && self.may_need_repair(&space)
-                && let Err(error) = self.repair_auto(db, &space).await
+                && let Err(error) = self.repair_auto(db, &space, false).await
             {
                 state = Err(error);
             }

@@ -292,7 +292,7 @@ impl From<DeploymentError> for DeployError {
                 "invalid_permissions",
                 serde_json::json!({"schema":schema.to_string()}),
             ),
-            ConflictingMigration { from, to } | ChangedRequireDefault { from, to, .. } => (
+            ConflictingMigration { from, to } => (
                 "conflicting_migration",
                 serde_json::json!({"fromHash":from.to_string(),"toHash":to.to_string()}),
             ),

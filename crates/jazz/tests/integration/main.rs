@@ -44,8 +44,6 @@ mod claims_registry_refresh;
 mod column_defaults;
 #[path = "../column_operators.rs"]
 mod column_operators;
-#[path = "../column_optionality.rs"]
-mod column_optionality;
 #[path = "../commit_atomicity_frames.rs"]
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]

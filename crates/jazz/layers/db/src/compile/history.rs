@@ -291,7 +291,6 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
-            null_reads: None,
             counting: None,
         });
     }
@@ -309,7 +308,6 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
-            null_reads: None,
             counting: None,
         });
     }

@@ -775,29 +775,4 @@ describe("the schema printer", () => {
     expect(stub).toContain('status: m.add.enum("open", "done", { default: null }),');
     expect(stub).toContain('todo: s.uuid().references("todos").optional()');
   });
-
-  it("prints a column made required, with its default", async () => {
-    const app = {
-      format: 1,
-      tables: { tasks: { columns: { owner: "string" } } },
-      history: { v1: { tables: { tasks: { columns: { owner: "string?" } } } } },
-      migrations: [
-        {
-          from: "v1",
-          migrate: {
-            tasks: {
-              owner: { require: "string", default: "nobody" },
-            },
-          },
-        },
-      ],
-    } as unknown as AppJson;
-    let n = 0;
-    const out = await printMigrations(app, {
-      snapshot: (tables) => ({ hash: `${++n}`.padStart(64, "0"), schema: { tables } }),
-    });
-    expect(out.unsupported).toEqual([]);
-    const stub = Object.entries(out.files).find(([path]) => path.endsWith(".ts"))![1];
-    expect(stub).toContain('owner: m.require({ default: "nobody" }),');
-  });
 });
