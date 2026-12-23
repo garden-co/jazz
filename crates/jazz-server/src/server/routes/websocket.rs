@@ -294,19 +294,38 @@ impl RevocationWatch {
         };
         loop {
             match revocations.recv().await {
-                Ok(revoked) => {
-                    if revoked.principal == revocation.principal
-                        && revoked.before_ms > revocation.authenticated_at_ms
-                    {
-                        return RevocationWake::Revoked;
-                    }
-                }
+                Ok(revoked) if revoked.ends(revocation) => return RevocationWake::Revoked,
+                Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     return RevocationWake::Recheck;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     *self = Self::Unwatched;
                     return RevocationWake::RegistryGone;
+                }
+            }
+        }
+    }
+
+    /// What [`Self::wake`] would return at once, if anything.
+    fn pending(&mut self) -> Option<RevocationWake> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let Self::Registry {
+            revocation,
+            revocations,
+        } = self
+        else {
+            return None;
+        };
+        loop {
+            match revocations.try_recv() {
+                Ok(revoked) if revoked.ends(revocation) => return Some(RevocationWake::Revoked),
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Lagged(_)) => return Some(RevocationWake::Recheck),
+                Err(TryRecvError::Closed) => {
+                    *self = Self::Unwatched;
+                    return Some(RevocationWake::RegistryGone);
                 }
             }
         }
@@ -329,6 +348,19 @@ async fn session_not_revoked(
     if crate::portable::accounts::session_revoked(mark, revocation.authenticated_at_ms) {
         return Err(super::accounts::AdmissionError::Revoked);
     }
+    stated_key_not_revoked(state, Some(revocation)).await
+}
+
+/// The half of [`session_not_revoked`] a registry change can alter: whether a
+/// device account's key is retired. (Revocation marks are announced on their
+/// own channel: [`RevocationWatch`].)
+async fn stated_key_not_revoked(
+    state: &ServerState,
+    revocation: Option<&SessionRevocation>,
+) -> Result<(), super::accounts::AdmissionError> {
+    let (Some(revocation), Some(registry)) = (revocation, state.accounts.as_ref()) else {
+        return Ok(());
+    };
     if revocation.is_device_account()
         && crate::portable::accounts::identity_revoked(
             registry.login(revocation.principal.clone()).await,
@@ -338,6 +370,42 @@ async fn session_not_revoked(
             "account identity revoked",
             WireErrorReason::Revoked,
         ));
+    }
+    Ok(())
+}
+
+/// Whether a stated session goes on after `wake`.
+async fn session_goes_on(
+    state: &ServerState,
+    revocation: Option<&SessionRevocation>,
+    wake: RevocationWake,
+) -> Result<(), super::accounts::AdmissionError> {
+    match wake {
+        RevocationWake::Revoked => Err(super::accounts::AdmissionError::Revoked),
+        RevocationWake::Recheck => session_not_revoked(state, revocation).await,
+        RevocationWake::RegistryGone => Err(super::accounts::AdmissionError::Unavailable),
+    }
+}
+
+/// Per-message admission check for a live session the backend stated, as
+/// [`account_admission_current`] is for an account's: a message is refused
+/// once a revocation completed, whichever the connection hears of first. It
+/// looks something up only when the registry announced a change; both watches
+/// were subscribed before the session's admission check.
+async fn stated_admission_current(
+    state: &ServerState,
+    revocation: Option<&SessionRevocation>,
+    revocations: &mut RevocationWatch,
+    key_changes: &mut AccountWatch,
+) -> Result<(), super::accounts::AdmissionError> {
+    if let Some(wake) = revocations.pending() {
+        session_goes_on(state, revocation, wake).await?;
+    }
+    if let AccountWatch::Registry(changes) = key_changes
+        && changes.has_changed().unwrap_or(true)
+    {
+        changes.borrow_and_update();
+        stated_key_not_revoked(state, revocation).await?;
     }
     Ok(())
 }
@@ -1287,16 +1355,7 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
             // `jazz.revokeUser`, from any backend instance: an idle session
             // ends at once too, not on its next message.
             wake = revocations.wake() => {
-                let refused = match wake {
-                    RevocationWake::Revoked => Err(super::accounts::AdmissionError::Revoked),
-                    RevocationWake::Recheck => {
-                        session_not_revoked(&state, session_revocation.as_ref()).await
-                    }
-                    RevocationWake::RegistryGone => {
-                        Err(super::accounts::AdmissionError::Unavailable)
-                    }
-                };
-                if let Err(error) = refused {
+                if let Err(error) = session_goes_on(&state, session_revocation.as_ref(), wake).await {
                     queue_ws_error(&writer_tx, client_features, error.into_wire());
                     break;
                 }
@@ -1329,7 +1388,7 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
             wake = stated_key_changes.wake() => {
                 let admitted = match wake {
                     AccountWake::Recheck => {
-                        session_not_revoked(&state, session_revocation.as_ref()).await
+                        stated_key_not_revoked(&state, session_revocation.as_ref()).await
                     }
                     AccountWake::RegistryGone => Err(super::accounts::AdmissionError::Unavailable),
                 };
@@ -1391,7 +1450,11 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
                         break;
                     }
                 };
-                if let Err(error) = account_admission_current(&state, account_identity, &mut account_changes).await {
+                let admitted = match account_admission_current(&state, account_identity, &mut account_changes).await {
+                    Ok(()) => stated_admission_current(&state, session_revocation.as_ref(), &mut revocations, &mut stated_key_changes).await,
+                    refused => refused,
+                };
+                if let Err(error) = admitted {
                     drop(permit);
                     output.egress_release().release(held_bytes);
                     queue_ws_error(&writer_tx, client_features, error.into_wire());
@@ -1448,7 +1511,11 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
                 admission_registration.heard();
                 match msg {
                 Some(Ok(Message::Binary(bytes))) => {
-                    if let Err(error) = account_admission_current(&state, account_identity, &mut account_changes).await {
+                    let admitted = match account_admission_current(&state, account_identity, &mut account_changes).await {
+                        Ok(()) => stated_admission_current(&state, session_revocation.as_ref(), &mut revocations, &mut stated_key_changes).await,
+                        refused => refused,
+                    };
+                    if let Err(error) = admitted {
                         queue_ws_error(&writer_tx, client_features, error.into_wire());
                         break;
                     }
@@ -5785,6 +5852,228 @@ mod tests {
                 .is_err(),
             "the first frame checked after revocation completes must be refused"
         );
+        core.shutdown().await;
+    }
+
+    /// A socket that runs `before` in the very poll that hands over its last
+    /// message: whatever it announces, the connection sees the message first.
+    #[cfg(feature = "embedded-server")]
+    struct ScriptedSocket {
+        messages: std::collections::VecDeque<Message>,
+        before_last: Option<Box<dyn FnOnce() + Send>>,
+        sent: Arc<std::sync::Mutex<Vec<Message>>>,
+    }
+
+    #[cfg(feature = "embedded-server")]
+    impl futures::Stream for ScriptedSocket {
+        type Item = Result<Message, axum::Error>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            if self.messages.len() == 1
+                && let Some(before) = self.before_last.take()
+            {
+                before();
+            }
+            match self.messages.pop_front() {
+                Some(message) => std::task::Poll::Ready(Some(Ok(message))),
+                None => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    #[cfg(feature = "embedded-server")]
+    impl futures::Sink<Message> for ScriptedSocket {
+        type Error = axum::Error;
+        fn poll_ready(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), axum::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn start_send(self: std::pin::Pin<&mut Self>, message: Message) -> Result<(), axum::Error> {
+            self.sent.lock().unwrap().push(message);
+            Ok(())
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), axum::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_close(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), axum::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A message of a session the backend stated is refused once the user's
+    /// sessions were revoked, or the device account's key retired, also when
+    /// the connection takes the message before it hears of that.
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn a_stated_sessions_message_after_its_revocation_is_refused() {
+        use crate::server::testing::{JazzServer, TEST_JWT_ISSUER};
+        use jazz::account_registry::{AccountCommand, Principal};
+        use jazz::tools::identity::{DEVICE_ACCOUNT_ISSUER, derive_user_id};
+
+        #[derive(Debug, PartialEq)]
+        enum Before {
+            Nothing,
+            SessionsRevoked,
+            KeyRetired,
+        }
+        let schema = SchemaBuilder::new()
+            .table(
+                PublicTableSchema::builder("todos")
+                    .column("title", ColumnType::Text)
+                    .policies(public_table_policies()),
+            )
+            .build();
+        let core = JazzServer::start_with_schema(schema)
+            .await
+            .expect("start test server");
+        let state = core.server_state();
+        let account = enroll(&core, "alice").await;
+        let device = derive_user_id(&[0x74; 32]).to_string();
+        state
+            .accounts
+            .as_ref()
+            .expect("account registry")
+            .execute(AccountCommand::FoundDeviceAccount {
+                principal: Principal {
+                    issuer: DEVICE_ACCOUNT_ISSUER.to_owned(),
+                    subject: device.clone(),
+                },
+                app: *state.app_id.uuid(),
+            })
+            .await
+            .expect("found the account");
+        let device_account =
+            jazz::account_registry::device_account_id(*state.app_id.uuid(), &device);
+
+        for (issuer, subject, account, auth_mode, before) in [
+            (
+                TEST_JWT_ISSUER,
+                "alice",
+                account,
+                "external",
+                Before::Nothing,
+            ),
+            (
+                TEST_JWT_ISSUER,
+                "alice",
+                account,
+                "external",
+                Before::SessionsRevoked,
+            ),
+            (
+                DEVICE_ACCOUNT_ISSUER,
+                &device,
+                device_account,
+                "device-account",
+                Before::KeyRetired,
+            ),
+        ] {
+            let identity = if issuer == DEVICE_ACCOUNT_ISSUER {
+                AuthorSubject::reserved(issuer, subject)
+            } else {
+                AuthorSubject::authenticated(issuer, subject)
+            }
+            .expect("principal")
+            .with_account(account);
+            let prelude = serde_json::json!({
+                "peer_identity": identity.canonical(),
+                "bundle": core.latest_bundle(),
+                "auth": {
+                    "backend_secret": JazzServer::BACKEND_SECRET,
+                    "backend_session": {
+                        "account_id": account,
+                        "issuer": issuer,
+                        "user_id": subject,
+                        "claims": {},
+                        "authMode": auth_mode,
+                        "authenticatedAt": 1_000,
+                    },
+                },
+            });
+            let principal = Principal {
+                issuer: issuer.to_owned(),
+                subject: subject.to_owned(),
+            };
+            let expected = match before {
+                // The message, which is no frame batch, is read.
+                Before::Nothing => (WireErrorCode::MalformedFrame, "decode"),
+                _ => (WireErrorCode::AuthFailed, "revoked"),
+            };
+            let name = format!("{before:?}");
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let registry_state = Arc::clone(&state);
+            let socket = ScriptedSocket {
+                messages: [
+                    prelude.to_string().into_bytes(),
+                    ws_client_hello_batch_with_features(current_wire_features()),
+                    vec![0xff; 3],
+                ]
+                .map(|bytes| Message::Binary(bytes.into()))
+                .into(),
+                // The registry answers from its own thread, once announced.
+                before_last: Some(Box::new(move || {
+                    let registry = registry_state.accounts.as_ref().expect("account registry");
+                    match before {
+                        Before::Nothing => {}
+                        Before::SessionsRevoked => {
+                            futures::executor::block_on(registry.revoke_sessions(principal, 2_000))
+                                .expect("revoked");
+                        }
+                        Before::KeyRetired => {
+                            futures::executor::block_on(registry.execute(AccountCommand::Revoke {
+                                approver: principal.clone(),
+                                target: principal,
+                            }))
+                            .expect("retired");
+                        }
+                    }
+                })),
+                sent: Arc::clone(&sent),
+            };
+            let guard = state.shutdown.try_enter_websocket().expect("a slot");
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                handle_ws_connection(
+                    socket,
+                    Arc::clone(&state),
+                    HeaderMap::new(),
+                    guard,
+                    Handshake::Network,
+                    None,
+                ),
+            )
+            .await
+            .expect("the connection ends");
+            let frames: Vec<WireFrame> = sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Binary(bytes) => Some(WsMessage::Binary(bytes.to_vec().into())),
+                    _ => None,
+                })
+                .flat_map(|message| decode_ws_message(&message))
+                .collect();
+            assert!(
+                frames.iter().any(|f| matches!(f, WireFrame::Hello(_))),
+                "{name}: admitted first: {frames:?}"
+            );
+            let Some(WireFrame::Error(error)) = frames.last() else {
+                panic!("{name}: {frames:?}");
+            };
+            assert_eq!(error.code, expected.0, "{name}: {error:?}");
+            assert!(error.message.contains(expected.1), "{name}: {error:?}");
+        }
         core.shutdown().await;
     }
 
