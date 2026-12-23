@@ -538,6 +538,11 @@ other's.
   from history) reloads too. If it loads the very same build again (a CDN that hasn't caught up, or
   a rollback to the previous build, which Jazz orders as older), it doesn't reload again in that tab's
   session: it waits as described above, and joins once the newer build's tabs have gone.
+- A build that [went back to an earlier schema version](/docs/schemas/migrations#going-back-to-an-earlier-version)
+  is newer than the one it went back from. If you then deploy the later version again unchanged, it is
+  the same build as before, which Jazz orders as older: its tabs reload once, then wait for tabs of the
+  build that went back to reload or close. After 30 seconds they report `held-by-another-tab`, and they
+  join on their own.
 - Builds Jazz can't order, because neither history contains the other (unrelated builds on one
   origin) or one ships none, don't take the store from each other: the newer tab waits.
 

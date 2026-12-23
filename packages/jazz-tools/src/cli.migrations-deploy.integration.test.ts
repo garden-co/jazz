@@ -65,9 +65,11 @@ export const permissions = schema.definePermissions({ todos: {} });
     );
   }
 
-  async generate(): Promise<void> {
-    await generateApp({ cwd: this.root });
+  /** Generates, and returns what it said about going back to an earlier version. */
+  async generate(): Promise<string | undefined> {
+    const { warnings } = await generateApp({ cwd: this.root });
     await generateApp({ cwd: this.root, check: true });
+    return warnings.find((warning) => warning.includes("back at an earlier version"));
   }
 
   create(name = "next") {
@@ -284,58 +286,49 @@ describe("removing an index again", () => {
     await project.deployFresh();
   });
 
-  // A deploy would refuse the step back as a cycle (#6776).
   it.each([
     ["`generate` took", false],
     ["`migrations create` recorded", true],
-  ])("refuses a composite one %s, and both ways out work", async (_, recorded) => {
+  ])("takes a composite one %s, and putting it back", async (_, recorded) => {
     const base = N;
     const project = await start(true);
     await project.deploy({ title: "1" });
     const before = await project.generated();
+    const first = await project.files();
     await project.take(base, COMPOSITE);
     if (recorded) await project.create("index");
-    const files = await project.files();
+    const neverDeployed = await project.branch();
+    await neverDeployed.edit(base);
+    await project.deploy({ title: "2" });
 
     await project.edit(base);
-    await expect(project.generate()).rejects.toThrow(/the schema changed since/);
-    const message = await project.create("undo").then(
-      () => "",
-      (error: Error) => error.message,
-    );
-    expect(message).toContain("back at an earlier version");
-    expect(message).toContain("Only if this edit was never deployed");
-    expect(message).toContain("https://github.com/garden-co/jazz/issues/6776");
-    expect(await project.files()).toEqual(files);
+    await project.create("undo");
+    const message = await project.generate();
+    expect(await project.deploy({ title: "3" })).toHaveLength(3);
+    await project.deployFresh();
+    const onward = await project.branch();
 
     // Never deployed: the steps it prints.
-    const undone = await project.branch();
-    for (const [, file] of message.matchAll(/^ {2}(migrations\/\S+)$/gm))
-      await rm(join(undone.root, file!));
-    await undone.restore(before);
-    await undone.generate();
-    expect(await undone.deploy({ title: "2" })).toHaveLength(2);
-    await undone.migrate(base + M);
-    await undone.deployFresh();
+    await neverDeployed.merge(project);
+    await follow(neverDeployed, message!, before);
+    expect(await neverDeployed.files()).toEqual(first);
+    await neverDeployed.migrate(base + M);
+    await neverDeployed.deployFresh();
 
-    // Deployed: the index back in place.
     await project.take(base, COMPOSITE);
-    expect(await project.deploy({ title: "3" })).toHaveLength(3);
+    expect(await project.deploy({ title: "4" })).toHaveLength(4);
     await project.migrate(base + M, COMPOSITE);
-    expect(await project.deploy({ title: "4", m: 4 })).toHaveLength(4);
+    expect(await project.deploy({ title: "5", m: 5 })).toHaveLength(5);
     await project.deployFresh();
+
+    // And a column added while the index is gone.
+    await onward.migrate(base + O);
+    expect(await onward.deploy({ title: "6", o: 6 })).toHaveLength(6);
+    await onward.deployFresh();
   });
 });
 
-/** What refuses the work, as the CLI prints it. */
-async function refusal(work: Promise<unknown>): Promise<string> {
-  return work.then(
-    () => expect.fail("expected a refusal"),
-    (error: Error) => error.message,
-  );
-}
-
-/** Follows the steps a refusal prints for an edit that was never deployed. */
+/** Follows the steps printed for an edit that was never deployed. */
 async function follow(project: Project, message: string, before: string[]): Promise<void> {
   const steps = message.slice(0, message.indexOf("If it was deployed"));
   expect(steps).toContain("Only if this edit was never deployed");
@@ -353,25 +346,31 @@ describe("undoing edits around an index", () => {
   it.each([
     ["an index and a column after it", SINGLE, M, SINGLE],
     ["an index, swapped for a composite one", SINGLE, "", COMPOSITE],
-  ])("refuses undoing %s, and the steps work", async (_, index, columns, next) => {
-    const project = await start(false);
-    const before = await project.generated();
-    await project.deploy({ title: "1" });
-    await project.take("", index);
-    await project.migrate(columns, next);
-    const files = await project.files();
-    await project.edit("");
-    const message = await refusal(project.generate());
-    expect(await refusal(project.create("undo"))).toBe(message);
-    expect(await project.files()).toEqual(files);
+  ])(
+    "takes undoing %s, and the steps for one never deployed work",
+    async (_, index, columns, next) => {
+      const project = await start(false);
+      const before = await project.generated();
+      await project.deploy({ title: "1" });
+      await project.take("", index);
+      await project.migrate(columns, next);
+      const files = await project.files();
+      await project.edit("");
+      const { changed, back } = await project.create("undo");
+      expect(changed).toBe(false);
+      expect(await project.files()).toEqual(files);
 
-    const undone = await project.branch();
-    await follow(undone, message, before);
-    expect(await undone.deploy({ title: "2" })).toHaveLength(2);
+      const undone = await project.branch();
+      await follow(undone, back!, before);
+      expect(await undone.deploy({ title: "2" })).toHaveLength(2);
 
-    await project.take(columns, next);
-    expect(await project.deploy({ title: "3" })).toHaveLength(3);
-  });
+      await project.take(columns, next);
+      expect(await project.deploy({ title: "3" })).toHaveLength(3);
+      await project.take("", "");
+      expect(await project.deploy({ title: "4" })).toHaveLength(4);
+      await project.deployFresh();
+    },
+  );
 
   it.each([
     ["an app without migrations", false, true],
@@ -459,16 +458,22 @@ describe("undoing edits around an index", () => {
     await project.deployFresh();
   });
 
-  it("refuses going back to a version an index was added to, before a deploy would", async () => {
+  it("takes going back to a version an index was added to", async () => {
     const project = await start(false);
+    await project.deploy({ title: "1" });
     await project.edit("", SINGLE);
     await project.create("index");
     await project.generate();
+    await project.deploy({ title: "2" });
     await project.edit(M, SINGLE);
     await project.create("column");
     await project.generate();
+    await project.deploy({ title: "3", m: 3 });
     await project.edit("");
-    await expect(project.create("undo").then(() => project.generate())).rejects.toThrow();
+    await project.create("undo");
+    await project.generate();
+    expect(await project.deploy({ title: "4" })).toHaveLength(4);
+    await project.deployFresh();
   });
 
   it("takes swapping a column for a single-column index", async () => {

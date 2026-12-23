@@ -3,7 +3,7 @@
  * snapshots in migrations/snapshots, `m.defineMigration` stubs beside them
  * (the .64 model, restored for alpha.66).
  */
-import { readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createCliFixtures } from "../tests/cli/fixtures.js";
@@ -421,6 +421,14 @@ export const permissions = definePermissions({
       );
     }
 
+    /** What `generate` says after going back, which it takes. */
+    async function note(root: string): Promise<string> {
+      const { warnings } = await generateApp({ cwd: root });
+      const said = warnings.filter((warning) => warning.includes("back at an earlier version"));
+      expect(said).toHaveLength(1);
+      return said[0]!;
+    }
+
     /** Follows the message's steps: deletes the files it lists and restores the generated ones. */
     async function follow(root: string, message: string, before: string[]): Promise<void> {
       const steps = message.slice(message.indexOf("1. Delete"), message.indexOf("2. Restore"));
@@ -440,8 +448,10 @@ export const permissions = definePermissions({
       const files = await stubs(root);
 
       await writeSchema(root, { todos: TODOS });
-      const message = await refusal(generateApp({ cwd: root }));
-      expect(await refusal(createAppMigration({ cwd: root, name: "undo" }))).toBe(message);
+      const undo = await createAppMigration({ cwd: root, name: "undo" });
+      expect(undo.changed).toBe(false);
+      const message = await note(root);
+      expect(undo.back).toBe(message);
       expect(await stubs(root)).toEqual(files);
 
       // The condition comes before any file to delete, and a deployed edit
@@ -454,7 +464,7 @@ export const permissions = definePermissions({
       expect(message.indexOf("1. Delete")).toBeGreaterThan(never);
       expect(deployed).toBeGreaterThan(message.indexOf("3. Run"));
       expect(message.slice(deployed)).toContain("keep its migration");
-      expect(message.slice(deployed)).toContain("https://github.com/garden-co/jazz/issues/6776");
+      expect(message.slice(never, deployed)).toContain("breaks the history");
 
       await follow(root, message, before);
       await generateApp({ cwd: root });
@@ -488,7 +498,7 @@ export const permissions = definePermissions({
         await generateApp({ cwd: root });
       }
       await writeSchema(root, { todos: TODOS });
-      const message = await refusal(generateApp({ cwd: root }));
+      const message = await note(root);
       await follow(root, message, before);
       expect(await stubs(root)).toEqual([]);
       expect(await readdir(join(root, "migrations", "snapshots"))).toHaveLength(1);
@@ -523,7 +533,7 @@ export const permissions = definePermissions({
       await generateApp({ cwd: root });
 
       await write(columns, encrypted);
-      const message = await refusal(generateApp({ cwd: root }));
+      const message = encrypted ? await note(root) : await refusal(generateApp({ cwd: root }));
       expect(message).toContain(".encryption.json");
       expect(message.includes("migrations/system-policies.ts")).toBe(!encrypted);
       await follow(root, message, before);
@@ -551,7 +561,7 @@ export const permissions = definePermissions({
       await generateApp({ cwd: root });
 
       await writeSchema(root, { todos: TODOS });
-      await follow(root, await refusal(generateApp({ cwd: root })), before);
+      await follow(root, await note(root), before);
       expect(await snapshots()).toEqual(earlier);
       await generateApp({ cwd: root });
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
@@ -560,30 +570,30 @@ export const permissions = definePermissions({
     it("lists no files to delete when another branch leads to the same versions", async () => {
       const root = await baseline({ todos: TODOS });
       await writeSchema(root, { todos: EDITED });
-      const created = await createAppMigration({ cwd: root, name: "add-n" });
-      const to = /-([0-9a-f]{12})\.ts$/.exec(created.file!)![1]!;
-      await writeFile(
-        join(root, "migrations", `20260101T000000-other-branch-aaaaaaaaaaaa-${to}.ts`),
-        'import { migration as m } from "jazz-tools";\n' +
-          `export default m.defineMigration({ migrate: {}, fromHash: "aaaaaaaaaaaa", toHash: "${to}", from: {}, to: {} });\n`,
-      );
+      await createAppMigration({ cwd: root, name: "add-n" });
+      const other = await baseline({
+        todos: TODOS.replace("done: s", "p: s.int().optional(), done: s"),
+      });
+      await writeSchema(other, { todos: EDITED });
+      await createAppMigration({ cwd: other, name: "other-branch" });
+      await cp(join(other, "migrations"), join(root, "migrations"), { recursive: true });
       await writeSchema(root, { todos: TODOS });
-      const message = await refusal(generateApp({ cwd: root }));
+      const { back: message } = await createAppMigration({ cwd: root, name: "undo" });
       expect(message).toContain("can't simply be deleted");
-      expect(message).toContain("https://github.com/garden-co/jazz/issues/6776");
       expect(message).not.toContain("1. Delete");
     });
 
-    it("refuses undoing one together with a column reorder, as the server does", async () => {
+    it("takes undoing one together with a column reorder, from the version before it", async () => {
       const root = await baseline({ todos: TODOS });
       await writeSchema(root, { todos: EDITED });
       await createAppMigration({ cwd: root, name: "add-n" });
       await generateApp({ cwd: root });
       await writeSchema(root, { todos: "s.table({ done: s.boolean(), title: s.string() }, {})" });
-      await createAppMigration({ cwd: root, name: "undo" });
-      const message = await refusal(generateApp({ cwd: root }));
-      expect(message).toContain("refuses such a history as a cycle");
-      expect(message).toContain("https://github.com/garden-co/jazz/issues/6777");
+      // Rows of the version before the undone edit pass as they are.
+      const undo = await createAppMigration({ cwd: root, name: "undo" });
+      expect(undo.changed).toBe(true);
+      expect(undo.file).toBeUndefined();
+      await generateApp({ cwd: root });
     });
   });
 

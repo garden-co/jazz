@@ -149,6 +149,8 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
   // if the bindings refuse, both files go back to what they were.
   let outcome: Awaited<ReturnType<typeof generateForDir>>;
   let policiesFile: string | undefined;
+  // Said once, when jazz.app.json goes back.
+  if (app.back && stale.some(({ file }) => file === APP_FILE)) warnings.push(app.back);
   try {
     for (const { file, text } of stale) await writeFile(join(app.dir, file), text);
     outcome = await generateForDir(app.dir, { ...bindingsOptions, check: false });
@@ -297,6 +299,8 @@ export interface CreateMigrationResult {
   todos: string[];
   /** That the app moved to newer system tables or system policies. */
   note?: string;
+  /** What to say when the schema is an earlier version again. */
+  back?: string;
 }
 
 /**
@@ -360,6 +364,7 @@ export async function createAppMigration(
     ...(result.snapshot ? { snapshot: join(migrationsDir, result.snapshot) } : {}),
     todos: result.todos ?? [],
     ...(result.note ? { note: result.note } : {}),
+    ...(result.back ? { back: result.back } : {}),
   };
 }
 

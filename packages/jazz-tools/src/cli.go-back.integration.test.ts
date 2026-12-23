@@ -1,0 +1,371 @@
+/**
+ * An app that goes back to an earlier version of its schema after deploying a
+ * later one (#6776): on one store it runs v1, v2, v1 again beside a client
+ * still on v2, v2 again, and a different edit made from v1. No row or value
+ * may be lost on the way.
+ */
+import { readFile, readdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createCliFixtures } from "../tests/cli/fixtures.js";
+import type { AppPermissionsFile } from "./backend/create-jazz.js";
+import { createJazzClient } from "./backend/index.js";
+import { createAppMigration, generateApp } from "./dev/project.js";
+import { startTestJazz, testApp, type TestJazz } from "./testing/index.js";
+
+const { createWorkspace } = createCliFixtures(import.meta.url);
+const ALLOW = { read: "true", insert: "true", update: "true", delete: "true" };
+
+type Row = Record<string, unknown>;
+const parse = (text: string) => testApp(text);
+type App = ReturnType<typeof parse>;
+
+const servers: TestJazz[] = [];
+const sessions: { close(): Promise<unknown> }[] = [];
+afterEach(async () => {
+  await Promise.all(sessions.splice(0).map((session) => session.close()));
+  await Promise.all(servers.splice(0).map((server) => server.stop()));
+});
+
+class Project {
+  server?: TestJazz;
+  constructor(readonly root: string) {}
+
+  static async create(tables: string): Promise<Project> {
+    const project = new Project((await createWorkspace()).root);
+    await project.edit(tables);
+    await project.generate();
+    return project;
+  }
+
+  async edit(tables: string): Promise<void> {
+    await writeFile(
+      join(this.root, "schema.ts"),
+      `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({ ${tables} });
+`,
+    );
+  }
+
+  async generate(): Promise<string[]> {
+    const { warnings } = await generateApp({ cwd: this.root });
+    await generateApp({ cwd: this.root, check: true });
+    return warnings;
+  }
+
+  create() {
+    return createAppMigration({ cwd: this.root, name: "next" });
+  }
+
+  /** Edits, writes the migration, fills it in and generates. */
+  async migrate(tables: string, fill?: readonly [RegExp, string]): Promise<void> {
+    await this.edit(tables);
+    const { file } = await this.create();
+    if (file && fill) await writeFile(file, (await readFile(file, "utf8")).replace(...fill));
+    await this.generate();
+  }
+
+  /** Goes to a version the app had: nothing is written for it. */
+  async goTo(tables: string): Promise<string[]> {
+    const files = await this.files();
+    await this.edit(tables);
+    expect((await this.create()).changed).toBe(false);
+    const warnings = await this.generate();
+    expect(await this.files()).toEqual(files);
+    return warnings;
+  }
+
+  async files(): Promise<string[]> {
+    return (await readdir(join(this.root, "migrations"), { recursive: true })).sort();
+  }
+
+  text(): Promise<string> {
+    return readFile(join(this.root, "jazz.app.json"), "utf8");
+  }
+
+  /** Deploys over the last version (or to a store of its own) and opens a client on it. */
+  async deploy(fresh = false): Promise<Client> {
+    const app = parse(await this.text());
+    const names = Object.keys(JSON.parse(await this.text()).tables);
+    const permissions: AppPermissionsFile = {
+      format: 1,
+      tables: Object.fromEntries(names.map((name) => [name, ALLOW])),
+    };
+    if (this.server && !fresh) await this.server.redeploy({ app, permissions });
+    else {
+      const server = await startTestJazz({ app, permissions });
+      servers.push(server);
+      if (fresh) return client(server, app, permissions);
+      this.server = server;
+    }
+    return client(this.server!, app, permissions);
+  }
+}
+
+type Client = Awaited<ReturnType<typeof client>>;
+
+/** A user's own client of this version, which stays on it when the app redeploys. */
+async function client(server: TestJazz, app: App, permissions: AppPermissionsFile) {
+  const login = await server.as(`user-${sessions.length}`);
+  let stored: string | null = null;
+  const session = await createJazzClient({
+    app,
+    permissions,
+    appId: server.appId,
+    serverUrl: login.serverUrl,
+    driver: { type: "memory" },
+    store: {
+      read: async () => stored,
+      update: async (transform) => void (stored = transform(stored)),
+    },
+  });
+  sessions.push(session);
+  await session.refresh();
+  const { db } = session;
+  const tables = app as unknown as Record<string, never>;
+  return {
+    async insert(table: string, row: Row): Promise<string> {
+      const write = db.insert(tables[table]!, row as never);
+      await write.wait({ tier: "global" });
+      return (write.value as { id: string }).id;
+    },
+    async update(table: string, id: string, row: Row): Promise<void> {
+      await db.update(tables[table]!, id, row as never).wait({ tier: "global" });
+    },
+    /** The table's rows without ids, by title. */
+    async rows(table = "todos"): Promise<Row[]> {
+      const rows = (await db.all(tables[table]!, { tier: "remote" })) as Row[];
+      return rows
+        .map(({ id: _, ...row }) => row)
+        .sort((a, b) => String(a.title).localeCompare(String(b.title)));
+    },
+  };
+}
+
+const todos = (columns = "", after = "") =>
+  `todos: s.table({ title: s.string()${columns} }, {})${after}`;
+const TODO = /\/\/ TODO.*/;
+
+interface Case {
+  v1: string;
+  v2: string;
+  fill?: readonly [RegExp, string];
+  /** The columns of a row written under v1, as each version reads them. */
+  one: { write: Row; v1: Row; v2: Row };
+  /** The same of a row written under v2. */
+  two: { write: Row; v1: Row; v2: Row };
+  /** The table that has v2's rows, where that isn't `todos`. */
+  table2?: string;
+}
+
+const same = (row: Row) => ({ write: row, v1: row, v2: row });
+
+const CASES: Record<string, Case> = {
+  "an added optional column": {
+    v1: todos(),
+    v2: todos(", n: s.string().optional()"),
+    one: { write: {}, v1: {}, v2: { n: null } },
+    two: { write: { n: "x" }, v1: {}, v2: { n: "x" } },
+  },
+  "an added required column": {
+    v1: todos(),
+    v2: todos(", n: s.int()"),
+    fill: [TODO, '"n": m.add.int({ default: 7 }),'],
+    one: { write: {}, v1: {}, v2: { n: 7 } },
+    two: { write: { n: 1 }, v1: {}, v2: { n: 1 } },
+  },
+  "a dropped column": {
+    v1: todos(", n: s.string()"),
+    v2: todos(),
+    fill: [TODO, '"n": m.drop.string({ backwardsDefault: "none" }),'],
+    one: { write: { n: "x" }, v1: { n: "x" }, v2: {} },
+    two: { write: {}, v1: { n: "none" }, v2: {} },
+  },
+  "a renamed column": {
+    v1: todos(", n: s.string().optional()"),
+    v2: todos(", m: s.string().optional()"),
+    fill: [TODO, '"m": m.renameFrom("n"),'],
+    one: { write: { n: "x" }, v1: { n: "x" }, v2: { m: "x" } },
+    two: { write: { m: "y" }, v1: { n: "y" }, v2: { m: "y" } },
+  },
+  "a renamed table": {
+    v1: todos(),
+    v2: "tasks: s.table({ title: s.string() }, {})",
+    fill: [TODO, ""],
+    table2: "tasks",
+    one: same({}),
+    two: same({}),
+  },
+  "an added enum variant": {
+    v1: todos(', kind: s.enum("a", "b")'),
+    v2: todos(', kind: s.enum("a", "b", "c")'),
+    one: same({ kind: "a" }),
+    // v1's types don't list it: the app must expect a value it doesn't know.
+    two: same({ kind: "c" }),
+  },
+  "an added composite index": {
+    v1: todos(", n: s.int()"),
+    v2: todos(", n: s.int()", '.compositeIndex(["n", "title"])'),
+    one: same({ n: 1 }),
+    two: same({ n: 2 }),
+  },
+  "a removed composite index": {
+    v1: todos(", n: s.int()", '.compositeIndex(["n", "title"])'),
+    v2: todos(", n: s.int()"),
+    one: same({ n: 1 }),
+    two: same({ n: 2 }),
+  },
+};
+
+describe("going back from", () => {
+  it.each(Object.entries(CASES))(
+    "%s keeps every row and value",
+    async (_, { v1, v2, fill, one, two, table2 = "todos" }) => {
+      const project = await Project.create(v1);
+      const first = await project.deploy();
+      await first.insert("todos", { title: "1", ...one.write });
+
+      await project.migrate(v2, fill);
+      const secondText = await project.text();
+      const second = await project.deploy();
+      await second.insert(table2, { title: "2", ...two.write });
+      const onTwo = [
+        { title: "1", ...one.v2 },
+        { title: "2", ...two.v2 },
+      ];
+      expect(await second.rows(table2)).toEqual(onTwo);
+
+      await project.goTo(v1);
+      const back = await project.deploy();
+      expect(await back.rows()).toEqual([
+        { title: "1", ...one.v1 },
+        { title: "2", ...two.v1 },
+      ]);
+      const three = await back.insert("todos", { title: "3", ...one.write });
+      // A client that hasn't reloaded yet is still on v2.
+      await second.insert(table2, { title: "4", ...two.write });
+      expect(await back.rows()).toHaveLength(4);
+      await back.update("todos", three, { title: "3" });
+
+      await project.goTo(v2);
+      expect(await project.text()).toBe(secondText);
+      const again = await project.deploy();
+      const all = [...onTwo, { title: "3", ...one.v2 }, { title: "4", ...two.v2 }];
+      expect(await again.rows(table2)).toEqual(all);
+
+      // A different edit from v1, beside v2.
+      await project.goTo(v1);
+      await project.migrate(
+        v1.replace("title: s.string()", "title: s.string(), z: s.int().optional()"),
+      );
+      const beside = await project.deploy();
+      expect(await beside.rows()).toHaveLength(4);
+      await beside.insert("todos", { title: "5", z: 5, ...one.write });
+      expect(await second.rows(table2)).toHaveLength(5);
+      expect(await (await project.deploy(true)).rows()).toEqual([]);
+    },
+    60_000,
+  );
+});
+
+describe("an app that went back", () => {
+  it("starts a later column of the same name empty, beside clients on the undone one", async () => {
+    const project = await Project.create(todos());
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(todos(", n: s.string().optional()"));
+    const undone = await project.deploy();
+    await undone.insert("todos", { title: "2", n: "undone" });
+
+    await project.goTo(todos());
+    await project.migrate(todos(", n: s.int().optional()"));
+    const beside = await project.deploy();
+    await beside.insert("todos", { title: "3", n: 3 });
+    await undone.insert("todos", { title: "4", n: "still open" });
+    expect(await beside.rows()).toEqual([
+      { title: "1", n: null },
+      { title: "2", n: null },
+      { title: "3", n: 3 },
+      { title: "4", n: null },
+    ]);
+    expect(await undone.rows()).toEqual([
+      { title: "1", n: null },
+      { title: "2", n: "undone" },
+      { title: "3", n: null },
+      { title: "4", n: "still open" },
+    ]);
+
+    // And on from there, which leads on from the new edit alone.
+    await project.migrate(todos(", n: s.int().optional(), o: s.string().optional()"));
+    const on = await project.deploy();
+    await on.insert("todos", { title: "5", n: 5, o: "x" });
+    expect((await on.rows()).map(({ n }) => n)).toEqual([null, null, 3, null, 5]);
+    expect(await undone.rows()).toHaveLength(5);
+  });
+
+  it("goes back over two versions, one of them an index alone, and forward to either", async () => {
+    const versions = [
+      todos(", n: s.int()"),
+      todos(", n: s.int()", '.compositeIndex(["n", "title"])'),
+      todos(", n: s.int(), m: s.string().optional()", '.compositeIndex(["n", "title"])'),
+    ] as const;
+    const project = await Project.create(versions[0]);
+    await (await project.deploy()).insert("todos", { title: "0", n: 0 });
+    await project.migrate(versions[1]);
+    await (await project.deploy()).insert("todos", { title: "1", n: 1 });
+    await project.migrate(versions[2]);
+    await (await project.deploy()).insert("todos", { title: "2", n: 2, m: "kept" });
+    for (const [title, version] of [
+      ["3", 0],
+      ["4", 2],
+      ["5", 1],
+      ["6", 0],
+      ["7", 1],
+      ["8", 2],
+    ] as const) {
+      await project.goTo(versions[version]);
+      const client = await project.deploy();
+      await client.insert("todos", { title, n: 1 });
+      const rows = await client.rows();
+      expect(rows).toHaveLength(Number(title) + 1);
+      if (version === 2) expect(rows[2]).toEqual({ title: "2", n: 2, m: "kept" });
+      expect(await (await project.deploy(true)).rows()).toEqual([]);
+    }
+  });
+
+  // #6777: the migration must lead on from the earlier version, as one from
+  // the undone version would close a loop.
+  it("takes an edit undone together with a column reorder", async () => {
+    const project = await Project.create(todos(", n: s.int()"));
+    await (await project.deploy()).insert("todos", { title: "1", n: 1 });
+    await project.migrate(todos(", n: s.int(), m: s.string().optional()"));
+    const undone = await project.deploy();
+    await undone.insert("todos", { title: "2", n: 2, m: "kept" });
+
+    await project.migrate("todos: s.table({ n: s.int(), title: s.string() }, {})");
+    const reordered = await project.deploy();
+    await reordered.insert("todos", { title: "3", n: 3 });
+    expect(await reordered.rows()).toEqual([
+      { title: "1", n: 1 },
+      { title: "2", n: 2 },
+      { title: "3", n: 3 },
+    ]);
+    expect(await undone.rows()).toEqual([
+      { title: "1", n: 1, m: null },
+      { title: "2", n: 2, m: "kept" },
+      { title: "3", n: 3, m: null },
+    ]);
+    expect(await (await project.deploy(true)).rows()).toEqual([]);
+  });
+
+  it("says so once, and that only an edit never deployed may be deleted", async () => {
+    const project = await Project.create(todos());
+    await project.migrate(todos(", n: s.int().optional()"));
+    const said = (warnings: string[]) =>
+      warnings.filter((warning) => warning.includes("back at an earlier version"));
+    const [note] = said(await project.goTo(todos()));
+    expect(note).toContain("Only if this edit was never deployed, you can remove it by hand");
+    expect(note).toContain("deleting these files breaks the history");
+    expect(note).toContain("If it was deployed: keep its migration.");
+    expect(said(await project.generate())).toEqual([]);
+  });
+});
