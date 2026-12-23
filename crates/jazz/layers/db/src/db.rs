@@ -8251,14 +8251,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Whether `author` may delete `row`, which a commit before the unit at
-    /// `seq` deleted: by its DELETE policy on committed state, or as it stood
-    /// just before the row was deleted, so that of two transactions deleting
-    /// a row with what grants access to it, the later one applies too.
+    /// `seq` deleted: by its DELETE policy on committed state, or if it could
+    /// but for the commit that deleted the row, so that of two transactions
+    /// deleting a row with what grants access to it, the later one applies
+    /// too.
     ///
-    /// The past state counts only if it can't grant more than it did then. A
-    /// truncation or erasure since leaves rows out of it, which only a
-    /// monotone policy survives, and a latest-only table answers no past
-    /// read (`INV-HIST-27`).
+    /// That is asked of committed state with the deleting commit undone, not
+    /// of the past itself: only that commit's rows are read at an older
+    /// version, so the check costs the same however much changed since.
+    /// A latest-only table may have dropped those versions (`INV-HIST-27`).
     async fn may_delete_again(
         &self,
         write: &WriteTable,
@@ -8273,9 +8274,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?
         {
             return Ok(true);
-        }
-        if self.latest_only(&write.table.stored) {
-            return Ok(false);
         }
         let history = quote(&format!("{}__h", write.table.stored));
         let id = row.0.as_bytes().to_vec();
@@ -8313,47 +8311,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(false);
         };
         let session = self.session_of(author);
-        let before = Cut::at(Pos::from_t(deletion - 1));
-        let mut read = BTreeSet::new();
+        let undone = Cut {
+            without: Some(Pos::from_t(deletion)),
+            ..self.before_unit(seq)
+        };
+        let mut exact = !self.latest_only(&write.table.stored);
         let held = self
-            .holds_as_of(policies, source, row, key, Some(before), |ctx| {
+            .holds_as_of(policies, source, row, key, Some(undone), |ctx| {
                 let policy = ctx.operation_policy(source, Operation::Delete, "a", &session)?;
-                read.clone_from(&ctx.tables);
+                exact &= !ctx.tables.iter().any(|table| self.latest_only(table));
                 Ok(policy)
             })
             .await?;
-        if !held || read.iter().any(|table| self.latest_only(table)) {
-            return Ok(false);
-        }
-        let monotone = source.policy(Operation::Delete).is_none_or(|policy| {
-            policy_is_monotone(policies, source, policy, &mut BTreeSet::new())
-        });
-        if monotone {
-            return Ok(true);
-        }
-        for table in &read {
-            if self.history_removed_since(table, deletion).await? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// Whether a truncation or an erasure at `since` or later may have
-    /// removed versions of stored table `table`: each leaves its mark on the
-    /// row's current version (see [`row_history`]).
-    async fn history_removed_since(&self, table: &str, since: i64) -> Result<bool, Error> {
-        let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM {} WHERE _clock >= ?1 \
-             AND (_state & {}) <> 0)",
-            quote(table),
-            STATE_HISTORY_DROPPED | STATE_PURGED
-        );
-        self.conn
-            .cached_row(&sql, crate::storage::params![since], |r| r.get::<_, i64>(0))
-            .await
-            .map(|found| found != 0)
-            .map_err(storage)
+        Ok(held && exact)
     }
 
     /// Resolve which stored row a patch-style write addresses.
@@ -8416,7 +8386,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     let base_key = table.selector_key(base)?;
                     if base_key != head_key
                         && let Some((_, false)) = self
-                            .existing_at(&table.stored, row, &base_key, at.as_ref())
+                            .existing_at(&table.stored, row, &base_key, at.as_deref())
                             .await?
                     {
                         return Ok(Located::Inherited {
@@ -8597,6 +8567,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let own = self.own_rank(self.seq.get() + 1);
         let cut = Cut {
             kind: CutKind::Snapshot,
+            without: None,
             unsettled: false,
             seq: self.own_pos(self.seq.get()),
             own,
@@ -9090,6 +9061,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         loop {
             let cut = Cut {
                 kind: CutKind::Snapshot,
+                without: None,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -9426,6 +9398,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let cut = Cut {
                 kind: CutKind::Snapshot,
+                without: None,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -9508,6 +9481,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let before = seq.saturating_sub(1);
         let cut = Cut {
             kind: CutKind::Snapshot,
+            without: None,
             unsettled: false,
             seq: self.own_pos(before),
             own: self.own_rank(before),
@@ -9587,6 +9561,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     fn before_unit(&self, seq: u64) -> Cut {
         Cut {
             kind: CutKind::Snapshot,
+            without: None,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),
@@ -11808,10 +11783,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let cells = self
                     .merged_cells(table, row, Some(&from), Some((&to, seq)), cells)
                     .await?;
-                self.note_copy(table, row, (&from, &to), at.as_ref(), &cells, seq)
+                self.note_copy(table, row, (&from, &to), at.as_deref(), &cells, seq)
                     .await?;
-                self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
-                    .await?;
+                self.copy_on_write(
+                    stamp,
+                    table,
+                    row,
+                    &from,
+                    &to,
+                    &head_cells,
+                    at.as_deref(),
+                    seq,
+                )
+                .await?;
                 self.set_cells(
                     stamp,
                     table,
@@ -12073,10 +12057,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 // The tombstone carries the base version's cells as stored:
                 // an encrypted text cell whose origin there is a mark keeps
                 // it through a copy row (E2EE §5.7, "Inherited cells").
-                self.note_copy(table, row, (&from, &to), at.as_ref(), &BTreeMap::new(), seq)
-                    .await?;
-                self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
-                    .await?;
+                self.note_copy(
+                    table,
+                    row,
+                    (&from, &to),
+                    at.as_deref(),
+                    &BTreeMap::new(),
+                    seq,
+                )
+                .await?;
+                self.copy_on_write(
+                    stamp,
+                    table,
+                    row,
+                    &from,
+                    &to,
+                    &head_cells,
+                    at.as_deref(),
+                    seq,
+                )
+                .await?;
                 self.set_cells(
                     stamp,
                     table,
@@ -12486,7 +12486,7 @@ enum Target {
         head: BranchSelector,
         base: Option<BranchSelector>,
         /// A frozen base's cut.
-        at: Option<Cut>,
+        at: Option<Box<Cut>>,
     },
 }
 
@@ -12510,7 +12510,7 @@ impl Target {
                     Some(BranchViewBase::Current(base)) => (Some(base.clone()), None),
                     Some(BranchViewBase::Snapshot { branch, snapshot }) => (
                         Some(branch.clone()),
-                        Some(inner.resolve_snapshot(snapshot).await?),
+                        Some(Box::new(inner.resolve_snapshot(snapshot).await?)),
                     ),
                 };
                 Self::View {
@@ -12537,7 +12537,7 @@ enum Located {
         to: Vec<u8>,
         head_cells: BTreeMap<String, Value>,
         /// A frozen base's cut.
-        at: Option<Cut>,
+        at: Option<Box<Cut>>,
     },
     Absent {
         cells: BTreeMap<String, Value>,

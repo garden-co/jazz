@@ -1,7 +1,7 @@
 //! Deletes of a row that is deleted already (SPEC 7, "Deletes of a deleted
 //! row"): the authority applies one as a no-op if the writer may delete the
-//! row now, or could just before it was deleted, and refuses it as it
-//! refuses the delete of a missing row otherwise. And writes that name no
+//! row now, or could if the commit that deleted it were undone, and refuses
+//! it as it refuses the delete of a missing row otherwise. And writes that name no
 //! branch, to a row on several of them.
 
 use crate::common;
@@ -16,8 +16,8 @@ use std::task::{Context, Poll, Waker};
 
 use duplex_transport::duplex;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, Error, ExactWriteTarget, InsertOptions, ReadOpts, ReadTier, Upstream,
-    block_on,
+    Db, DbConfig, DbIdentity, Error, ExactWriteTarget, InsertOptions, ReadOpts, ReadTier,
+    UpdateOptions, UpsertOptions, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::BranchSelector;
@@ -71,8 +71,10 @@ fn inherits_from(operation: Operation) -> PolicyExpr {
 }
 
 /// A project's members delete it, its members, tasks and links. `boards` are
-/// deleted by anyone who isn't in `bans`. `pages`, on branches, and `logs`
-/// are for whoever wrote them.
+/// deleted by anyone who isn't in `bans`, and so are their `cards`. `pages`, on branches, and `logs`
+/// are for whoever wrote them, who deletes `drafts`, on branches too, but
+/// reads none. `rooms` are deleted by their `guests`, a table
+/// that keeps only its latest versions.
 fn schema() -> JazzSchema {
     let member = |column| {
         TablePolicies::new()
@@ -129,9 +131,34 @@ fn schema() -> JazzSchema {
                     ),
             )
             .table(
+                TableSchemaBuilder::new("cards")
+                    .fk_column("board", "boards")
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::False)
+                            .with_delete(PolicyExpr::inherits(Operation::Delete, "board")),
+                    ),
+            )
+            .table(
                 TableSchemaBuilder::new("bans")
                     .fk_column("project", "boards")
                     .column("account", ColumnType::Text)
+                    .policies(TablePolicies::new().with_select(PolicyExpr::False)),
+            )
+            .table(
+                TableSchemaBuilder::new("rooms")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::False)
+                            .with_delete(listed("guests", "id")),
+                    ),
+            )
+            .table(
+                TableSchemaBuilder::new("guests")
+                    .fk_column("project", "rooms")
+                    .column("account", ColumnType::Text)
+                    .latest_only()
                     .policies(TablePolicies::new().with_select(PolicyExpr::False)),
             )
             .table(
@@ -140,6 +167,17 @@ fn schema() -> JazzSchema {
                     .column("account", ColumnType::Text)
                     .branch_by("copy")
                     .policies(own.clone()),
+            )
+            .table(
+                TableSchemaBuilder::new("drafts")
+                    .column("copy", ColumnType::Text)
+                    .column("account", ColumnType::Text)
+                    .branch_by("copy")
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::False)
+                            .with_delete(cmp("account", me())),
+                    ),
             )
             .table(
                 TableSchemaBuilder::new("logs")
@@ -217,9 +255,13 @@ fn put<const N: usize>(db: &Db, table: &str, id: u8, values: [(&str, Value); N])
     block_on(db.insert(table, cells(values), at(row(id)))).unwrap();
 }
 
-fn set_account(db: &Db, table: &str, id: u8, who: AuthorSubject) {
-    let values = cells([("account", account(who))]);
-    block_on(db.update(table, row(id), values, Default::default())).unwrap();
+/// Delete `rows` in one commit of the server's own.
+fn delete_together(server: &Db, rows: &[(&str, u8)]) {
+    let tx = OpenTransactionId::new();
+    block_on(server.begin_mergeable(tx)).unwrap();
+    stage(server, tx, rows);
+    block_on(server.commit_mergeable_handle(tx)).unwrap();
+    block_on(server.tick()).unwrap();
 }
 
 fn remove(db: &Db, table: &str, id: u8) {
@@ -438,20 +480,26 @@ fn two_members_delete_a_project_with_what_grants_them_access() {
     }
 }
 
-/// Access Bob lost before the project was deleted doesn't count; access he
-/// lost after it does.
+/// Access that ended with the project counts, however much changed since.
+/// Access Bob lost in another commit doesn't, before or after.
 #[test]
-fn access_counts_as_it_was_when_the_row_was_deleted() {
-    let server = project();
-    let bob = Device::new(1, bob(), &server);
-    remove(&server, "members", BOB_IN);
-    remove(&server, "projects", PROJECT);
-    refused_like_missing(&server, &bob, "projects", PROJECT);
+fn access_counts_if_the_deleting_commit_ended_it() {
+    for first in [("members", BOB_IN), ("projects", PROJECT)] {
+        let server = project();
+        remove(&server, first.0, first.1);
+        for (table, id) in [("members", BOB_IN), ("projects", PROJECT)] {
+            if (table, id) != first {
+                remove(&server, table, id);
+            }
+        }
+        let bob = Device::new(1, bob(), &server);
+        refused_like_missing(&server, &bob, "projects", PROJECT);
+    }
 
     let server = project();
-    let bob = Device::new(1, bob.author, &server);
-    remove(&server, "projects", PROJECT);
-    remove(&server, "members", BOB_IN);
+    let bob = Device::new(1, bob(), &server);
+    delete_together(&server, &[("projects", PROJECT), ("members", BOB_IN)]);
+    put(&server, "projects", 0x11, [("title", text("later"))]);
     bob.deletes(&server, &[("projects", PROJECT)]).unwrap();
 }
 
@@ -491,18 +539,11 @@ fn an_offline_delete_of_a_row_deleted_meanwhile() {
 /// Without the history that shows Bob had access, only his access now counts.
 #[test]
 fn truncated_history_grants_nothing() {
-    for (table, ids) in [
-        ("projects", [PROJECT, PROJECT]),
-        ("members", [BOB_IN, ALICE_IN]),
-    ] {
+    for (table, id) in [("projects", PROJECT), ("members", BOB_IN)] {
         let server = project();
-        remove(&server, "projects", PROJECT);
-        remove(&server, "members", BOB_IN);
+        delete_together(&server, &[("projects", PROJECT), ("members", BOB_IN)]);
+        block_on(server.truncate_history(table, &[row(id)])).unwrap();
         block_on(server.tick()).unwrap();
-        for _ in 0..2 {
-            block_on(server.truncate_history(table, &ids.map(row))).unwrap();
-            block_on(server.tick()).unwrap();
-        }
         let (alice, bob) = (
             Device::new(1, alice(), &server),
             Device::new(2, bob(), &server),
@@ -512,63 +553,265 @@ fn truncated_history_grants_nothing() {
     }
 }
 
-/// The server with a deleted board, and Bob banned from it, before or after
-/// it was deleted.
-fn board(banned_before: bool) -> Db {
-    let server = authority();
-    let ban = |server: &Db, id| {
-        put(
-            server,
-            "bans",
-            id,
+/// A row the deleting commit wrote counts as a later commit left it: Bob's
+/// membership was restored since, and deleted once more.
+#[test]
+fn a_later_write_replaces_what_the_deleting_commit_ended() {
+    let server = project();
+    delete_together(&server, &[("projects", PROJECT), ("members", BOB_IN)]);
+    let bob = Device::new(1, bob(), &server);
+    bob.deletes(&server, &[("projects", PROJECT)]).unwrap();
+    block_on(server.restore("members", row(BOB_IN), None, Default::default())).unwrap();
+    bob.deletes(&server, &[("projects", PROJECT)]).unwrap();
+    remove(&server, "members", BOB_IN);
+    refused_like_missing(&server, &bob, "projects", PROJECT);
+
+    // Deleted a second time, the project answers by its second deletion.
+    let server = project();
+    remove(&server, "members", BOB_IN);
+    remove(&server, "projects", PROJECT);
+    for (table, id) in [("projects", PROJECT), ("members", BOB_IN)] {
+        block_on(server.restore(table, row(id), None, Default::default())).unwrap();
+    }
+    delete_together(&server, &[("projects", PROJECT), ("members", BOB_IN)]);
+    let bob = Device::new(1, self::bob(), &server);
+    bob.deletes(&server, &[("projects", PROJECT)]).unwrap();
+}
+
+/// The deleting commit also gave Bob's place to Alice. A table that keeps
+/// its history shows he had it, and one that keeps only its latest versions
+/// is not asked, though it may still hold the version before.
+#[test]
+fn a_latest_only_table_shows_only_access_now() {
+    for (table, access, refused) in [("projects", "members", false), ("rooms", "guests", true)] {
+        let server = authority();
+        put(&server, table, PROJECT, [("title", text("t"))]);
+        let of = |who| {
             [
                 ("project", Value::Uuid(row(PROJECT).0)),
-                ("account", account(bob())),
-            ],
+                ("account", account(who)),
+            ]
+        };
+        put(&server, access, BOB_IN, of(bob()));
+        let tx = OpenTransactionId::new();
+        block_on(server.begin_mergeable(tx)).unwrap();
+        stage(&server, tx, &[(table, PROJECT)]);
+        let to_alice = cells(of(alice()));
+        block_on(
+            server
+                .tx_ref(tx)
+                .update(access, row(BOB_IN), to_alice, Default::default()),
+        )
+        .unwrap();
+        block_on(server.commit_mergeable_handle(tx)).unwrap();
+        block_on(server.tick()).unwrap();
+        let (alice, bob) = (
+            Device::new(1, alice(), &server),
+            Device::new(2, bob(), &server),
         );
-    };
+        if refused {
+            refused_like_missing(&server, &bob, table, PROJECT);
+        } else {
+            bob.deletes(&server, &[(table, PROJECT)]).unwrap();
+        }
+        alice.deletes(&server, &[(table, PROJECT)]).unwrap();
+    }
+}
+
+/// A policy that denies by what exists: a ban from before the deletion
+/// still counts, also one the same commit deleted.
+#[test]
+fn a_ban_counts_unless_it_ended_before() {
+    let ban = [
+        ("project", Value::Uuid(row(PROJECT).0)),
+        ("account", account(bob())),
+    ];
+    let server = authority();
     put(&server, "boards", PROJECT, [("title", text("b"))]);
-    if banned_before {
-        ban(&server, 1);
-    }
-    remove(&server, "boards", PROJECT);
-    ban(&server, 2);
-    block_on(server.tick()).unwrap();
-    server
-}
-
-/// A policy that denies by what exists counts as it was then too.
-#[test]
-fn a_ban_counts_if_it_was_there_when_the_board_was_deleted() {
-    for banned_before in [false, true] {
-        let server = board(banned_before);
-        let bob = Device::new(1, bob(), &server);
-        let answer = bob.deletes(&server, &[("boards", PROJECT)]);
-        assert_eq!(answer.is_err(), banned_before, "{answer:?}");
-    }
-}
-
-/// Erasing Bob's ban, or truncating its history, since the board was
-/// deleted must not make him look allowed back then.
-#[test]
-fn a_past_state_with_rows_removed_grants_nothing() {
-    let server = board(true);
-    block_on(server.erase_rows("bans", &[row(1)])).unwrap();
-    block_on(server.tick()).unwrap();
+    put(&server, "bans", 1, ban);
+    delete_together(&server, &[("boards", PROJECT)]);
     let bob = Device::new(1, bob(), &server);
     let refused = bob.deletes(&server, &[("boards", PROJECT)]).unwrap_err();
     assert!(refused.is_authorization_denied(), "{refused:?}");
 
-    let server = board(true);
-    for step in 0..2 {
-        set_account(&server, "bans", 1, if step == 0 { eve() } else { alice() });
+    remove(&server, "bans", 1);
+    bob.deletes(&server, &[("boards", PROJECT)]).unwrap();
+}
+
+/// The same behind an inherited rule: no history removed from a ban, before
+/// or after the card's deletion, lets Bob repeat it while a ban stands. The
+/// commit that deleted the card may have rewritten that ban.
+#[test]
+fn a_ban_behind_an_inherited_rule_counts_without_its_history() {
+    let ban = || {
+        [
+            ("project", Value::Uuid(row(PROJECT).0)),
+            ("account", account(bob())),
+        ]
+    };
+    let board = || {
+        let server = authority();
+        put(&server, "boards", PROJECT, [("title", text("b"))]);
+        let of = Value::Uuid(row(PROJECT).0);
+        put(&server, "cards", TASK, [("board", of)]);
+        put(&server, "bans", 1, ban());
         block_on(server.tick()).unwrap();
+        server
+    };
+    let truncate = |server: &Db| {
         block_on(server.truncate_history("bans", &[row(1)])).unwrap();
         block_on(server.tick()).unwrap();
+    };
+    let refused = |server: &Db| {
+        let bob = Device::new(1, bob(), server);
+        let refused = bob.deletes(server, &[("cards", TASK)]).unwrap_err();
+        assert!(refused.is_authorization_denied(), "{refused:?}");
+    };
+
+    // Banned again after the deletion, and the first ban erased or truncated.
+    for erase in [true, false] {
+        let server = board();
+        refused(&server);
+        delete_together(&server, &[("cards", TASK)]);
+        put(&server, "bans", 2, ban());
+        block_on(server.tick()).unwrap();
+        if erase {
+            block_on(server.erase_rows("bans", &[row(1)])).unwrap();
+            block_on(server.tick()).unwrap();
+        } else {
+            truncate(&server);
+        }
+        refused(&server);
     }
-    let bob = Device::new(1, bob.author, &server);
-    let refused = bob.deletes(&server, &[("boards", PROJECT)]).unwrap_err();
+
+    for (before, after) in [(false, false), (true, false), (false, true), (true, true)] {
+        let server = board();
+        if before {
+            truncate(&server);
+        }
+        let tx = OpenTransactionId::new();
+        block_on(server.begin_mergeable(tx)).unwrap();
+        block_on(
+            server
+                .tx_ref(tx)
+                .update("bans", row(1), cells(ban()), Default::default()),
+        )
+        .unwrap();
+        stage(&server, tx, &[("cards", TASK), ("boards", PROJECT)]);
+        block_on(server.commit_mergeable_handle(tx)).unwrap();
+        block_on(server.tick()).unwrap();
+        if after {
+            truncate(&server);
+        }
+        refused(&server);
+        remove(&server, "bans", 1);
+        Device::new(2, bob(), &server)
+            .deletes(&server, &[("cards", TASK)])
+            .unwrap();
+    }
+}
+
+/// Bob deletes his membership, the project and a log one by one, offline,
+/// after Alice did the first two one by one. Only the project's delete is
+/// refused: it stays gone from his device, and his other writes stand.
+#[test]
+fn a_refused_repeat_rolls_back_nothing_else() {
+    let server = project();
+    let mut bob = Device::new(1, bob(), &server);
+    put(&server, "logs", 1, [("account", account(bob.author))]);
+    let held: Vec<_> = ["projects", "members", "logs"]
+        .into_iter()
+        .map(|table| {
+            let prepared = bob.db.prepare_query(&Query::from(table)).unwrap();
+            block_on(bob.db.subscribe(&prepared, ReadOpts::default())).unwrap()
+        })
+        .collect();
+    let settle = |bob: &Device| {
+        for _ in 0..6 {
+            block_on(bob.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        block_on(bob.db.tick()).unwrap();
+    };
+    settle(&bob);
+    assert_eq!(
+        ["projects", "members", "logs"].map(|table| count(&bob.db, table)),
+        [1, 2, 1]
+    );
+
+    bob.disconnect();
+    let [member, project, log] = [("members", BOB_IN), ("projects", PROJECT), ("logs", 1)]
+        .map(|write| bob.commit(|db, tx| stage(db, tx, &[write])));
+    let added = bob.commit(|db, tx| {
+        let own = cells([("account", account(bob.author))]);
+        block_on(db.tx_ref(tx).insert("logs", own, at(row(2)))).unwrap();
+    });
+    remove(&server, "members", BOB_IN);
+    remove(&server, "projects", PROJECT);
+    bob.connect(&server);
+    bob.verdict(&server, member).unwrap();
+    let refused = bob.verdict(&server, project).unwrap_err();
     assert!(refused.is_authorization_denied(), "{refused:?}");
+    bob.verdict(&server, log).unwrap();
+    bob.verdict(&server, added).unwrap();
+    settle(&bob);
+    for db in [&bob.db, &server] {
+        assert_eq!(count(db, "projects"), 0);
+        assert_eq!(count(db, "logs"), 1);
+    }
+    assert!(count(&bob.db, "members") <= 1);
+    drop(held);
+}
+
+/// The same in one transaction with an unrelated log: all of it is refused,
+/// Bob's device is told, the project stays gone, and it goes on syncing.
+#[test]
+fn a_refused_repeat_refuses_its_transaction() {
+    let server = project();
+    let mut bob = Device::new(1, bob(), &server);
+    let held: Vec<_> = ["projects", "logs"]
+        .into_iter()
+        .map(|table| {
+            let prepared = bob.db.prepare_query(&Query::from(table)).unwrap();
+            block_on(bob.db.subscribe(&prepared, ReadOpts::default())).unwrap()
+        })
+        .collect();
+    let settle = |bob: &Device| {
+        for _ in 0..6 {
+            block_on(bob.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        block_on(bob.db.tick()).unwrap();
+    };
+    settle(&bob);
+    assert_eq!(count(&bob.db, "projects"), 1);
+
+    let log = |db: &Db, tx, id| {
+        let own = cells([("account", account(self::bob()))]);
+        block_on(db.tx_ref(tx).insert("logs", own, at(row(id)))).unwrap();
+    };
+    bob.disconnect();
+    let both = bob.commit(|db, tx| {
+        stage(db, tx, &[("projects", PROJECT)]);
+        log(db, tx, 1);
+    });
+    assert_eq!(count(&bob.db, "logs"), 1);
+    remove(&server, "members", BOB_IN);
+    remove(&server, "projects", PROJECT);
+    bob.connect(&server);
+    let refused = bob.verdict(&server, both).unwrap_err();
+    assert!(refused.is_authorization_denied(), "{refused:?}");
+    settle(&bob);
+    for db in [&bob.db, &server] {
+        assert_eq!([count(db, "projects"), count(db, "logs")], [0, 0]);
+    }
+
+    let next = bob.commit(|db, tx| log(db, tx, 2));
+    bob.verdict(&server, next).unwrap();
+    put(&server, "logs", 3, [("account", account(bob.author))]);
+    settle(&bob);
+    assert_eq!([count(&server, "logs"), count(&bob.db, "logs")], [2, 2]);
+    drop(held);
 }
 
 /// An erased project answers its former member, and a stranger, as a
@@ -589,13 +832,19 @@ fn an_erased_row_answers_as_a_missing_one() {
 
 /// A page on two branches, written to without naming one: its writer is
 /// asked for a branch, and an account that may read neither copy is
-/// answered as for a missing page.
+/// answered as for a missing page. Whoever may delete a draft is asked too,
+/// without reading it, but only for a delete.
 #[test]
 fn a_row_on_several_branches_names_them_only_to_its_readers() {
     let server = authority();
-    for copy in ["main", "next"] {
+    for (table, copy) in [
+        ("pages", "main"),
+        ("pages", "next"),
+        ("drafts", "main"),
+        ("drafts", "next"),
+    ] {
         block_on(server.insert(
-            "pages",
+            table,
             cells([("account", account(alice()))]),
             InsertOptions {
                 row_id: Some(row(1)),
@@ -605,11 +854,43 @@ fn a_row_on_several_branches_names_them_only_to_its_readers() {
         ))
         .unwrap();
     }
-    let (alice, eve) = (
-        Device::new(1, alice(), &server),
-        Device::new(2, eve(), &server),
-    );
-    refused_like_missing(&server, &eve, "pages", 1);
-    let asked = alice.deletes(&server, &[("pages", 1)]).unwrap_err();
-    assert!(asked.message.contains("several branches"), "{asked:?}");
+    // Updates and upserts run in sessions on the server: a device updates
+    // only a row it holds.
+    let update = |who: AuthorSubject, table: &str, id: u8| {
+        let opts = UpdateOptions {
+            identity: server.session_as_bound(who),
+            ..Default::default()
+        };
+        block_on(server.update(table, row(id), cells([("account", account(who))]), opts))
+            .unwrap_err()
+    };
+    let upsert = |who: AuthorSubject, table: &str| {
+        let opts = UpsertOptions {
+            identity: server.session_as_bound(who),
+            ..Default::default()
+        };
+        let own = cells([("account", account(who)), ("copy", text("main"))]);
+        block_on(server.upsert(table, row(1), own, opts)).unwrap_err()
+    };
+    let asked = |error: Error| {
+        assert!(error.message.contains("several branches"), "{error:?}");
+    };
+
+    for (nodes, table) in [([1, 2], "pages"), ([3, 4], "drafts")] {
+        let eve = Device::new(nodes[0], eve(), &server);
+        refused_like_missing(&server, &eve, table, 1);
+        let alice = Device::new(nodes[1], alice(), &server);
+        asked(alice.deletes(&server, &[(table, 1)]).unwrap_err());
+    }
+    asked(update(alice(), "pages", 1));
+    asked(upsert(alice(), "pages"));
+    for (who, table) in [(eve(), "pages"), (alice(), "drafts")] {
+        let (refused, missing) = (update(who, table, 1), update(who, table, MISSING));
+        assert_eq!(
+            (refused.code, refused.reason, refused.message),
+            (missing.code, missing.reason, missing.message)
+        );
+        let refused = upsert(who, table);
+        assert!(refused.is_authorization_denied(), "{refused:?}");
+    }
 }
