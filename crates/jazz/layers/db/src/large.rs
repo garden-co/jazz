@@ -86,9 +86,10 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// the epochs over it.
 /// `_jazz_lv_epoch` holds a tree (`root`, and `base`, its descriptor) and
 /// the edits applied on top of it (`edits`, `count` of them, encoded as
-/// [`epoch`] does); `refs` counts the cells naming it. Edits are only ever
-/// appended, so a cell's value never changes. An epoch no cell names is
-/// deleted, releasing its root.
+/// [`epoch`] does); `refs` counts the cells naming it. Edits are appended,
+/// and only ones no cell names are taken off ([`trim_epoch`]), so a cell's
+/// value never changes. An epoch no cell names is deleted, releasing its
+/// root.
 /// `_jazz_lv_receipt` holds nodes a session (`author`, its identity) pushed
 /// ahead of the commit that references them, until that commit lands or
 /// `expires` (ms); a receipt is the pusher's proof that it holds the node; `_jazz_lv_unpushed` holds nodes
@@ -634,9 +635,17 @@ impl<C: SqlConnection + Send> ChunkReader for futures::lock::Mutex<Storage<C>> {
 }
 struct State {
     nodes: HashMap<[u8; 32], Cached>,
-    /// Epochs read or written here, by id. An epoch only grows, so a cached
-    /// copy answers every cell that names a prefix it holds.
+    /// Epochs read or written here, by id. The edits a cell names never
+    /// change, so a cached copy answers every cell that names a prefix it
+    /// holds.
     epochs: HashMap<i64, CachedEpoch>,
+    /// Epochs whose last edits were dropped ([`trim_epoch`]), which take no
+    /// new ones, and the highest id given to an epoch, which none gets
+    /// again. A read worker may hold an epoch as it was, in its cache or as
+    /// an older snapshot has it: `(epoch, n)` never comes to name another
+    /// value while this store is open, and a worker's cache ends with it.
+    sealed: HashSet<i64>,
+    last_epoch: i64,
     /// Unpinned cached bytes, and the bound on them (`None` for an
     /// in-memory store, whose cache is its only readable copy).
     bytes: usize,
@@ -764,6 +773,8 @@ impl Chunks {
             state: Mutex::new(State {
                 nodes: HashMap::new(),
                 epochs: HashMap::new(),
+                sealed: HashSet::new(),
+                last_epoch: 0,
                 bytes: 0,
                 budget: reader.as_ref().map(|_| CACHE_BYTES),
                 clock: 0,
@@ -1154,6 +1165,22 @@ impl Chunks {
         );
     }
 
+    /// Give epoch `id` no more edits.
+    fn seal(&self, id: i64) {
+        self.state.lock().expect("chunk cache").sealed.insert(id);
+    }
+
+    fn is_sealed(&self, id: i64) -> bool {
+        self.state.lock().expect("chunk cache").sealed.contains(&id)
+    }
+
+    /// The id of a new epoch, above `stored`, the highest in the store.
+    fn new_epoch_id(&self, stored: i64) -> i64 {
+        let mut state = self.state.lock().expect("chunk cache");
+        state.last_epoch = state.last_epoch.max(stored) + 1;
+        state.last_epoch
+    }
+
     /// Drop from the cached epochs the edits [`trim_epoch`] dropped, once
     /// its transaction committed.
     pub(crate) fn trimmed(&self, epochs: &[Trimmed]) {
@@ -1168,14 +1195,16 @@ impl Chunks {
         }
     }
 
-    /// The epoch `id`: from the cache, or the file.
-    async fn epoch(&self, id: i64) -> Result<CachedEpoch, Error> {
+    /// The epoch `id` with its first `n` edits: from the cache, or the file.
+    async fn epoch(&self, id: i64, n: usize) -> Result<CachedEpoch, Error> {
         let gone = || corrupt(lv::Error::MalformedScalar);
         let reader = {
             let mut state = self.state.lock().expect("chunk cache");
             state.clock += 1;
             let used = state.clock;
-            if let Some(epoch) = state.epochs.get_mut(&id) {
+            if let Some(epoch) = state.epochs.get_mut(&id)
+                && (epoch.count >= n || epoch.pinned)
+            {
                 epoch.used = used;
                 return Ok(epoch.clone());
             }
@@ -1186,7 +1215,9 @@ impl Chunks {
         };
         let found = reader.epoch(id).await?;
         let mut state = self.state.lock().expect("chunk cache");
-        if let Some(epoch) = state.epochs.get(&id) {
+        if let Some(epoch) = state.epochs.get(&id)
+            && epoch.count >= n
+        {
             return Ok(epoch.clone());
         }
         let used = state.clock;
@@ -1209,7 +1240,12 @@ impl Chunks {
     /// `n` edits as the tail.
     pub(crate) async fn descriptor(&self, cell: i64) -> Result<LargeValueRef, Error> {
         let (id, n) = split(cell)?;
-        let epoch = self.epoch(id).await?;
+        let epoch = self.epoch(id, n).await;
+        #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+        if epoch.as_ref().map_or(true, |epoch| n > epoch.count) {
+            crate::db::read_pool::note_value_gone();
+        }
+        let epoch = epoch?;
         if n > epoch.count {
             return Err(corrupt(lv::Error::MalformedScalar));
         }
@@ -1689,8 +1725,8 @@ pub(crate) async fn cells_of<Driver: SqlConnection + Send>(
 
 /// The chunked cell of `value`, whose tail fits one epoch: the epoch over
 /// its tree whose edits start with its tail, else one whose edits its tail
-/// extends (appended to), else a new epoch. An epoch only grows, so every
-/// cell already naming one keeps its value.
+/// extends (appended to, unless edits were dropped from it), else a new
+/// epoch. So every cell already naming one keeps its value.
 pub(crate) async fn intern<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     chunks: &Chunks,
@@ -1721,7 +1757,10 @@ pub(crate) async fn intern<Driver: SqlConnection + Send>(
         if held.starts_with(&edits) {
             return Ok(id * SPAN + n as i64);
         }
-        if edits.starts_with(held) && extend.is_none_or(|(_, most)| *count > most) {
+        if edits.starts_with(held)
+            && extend.is_none_or(|(_, most)| *count > most)
+            && !chunks.is_sealed(*id)
+        {
             extend = Some((*id, *count));
         }
     }
@@ -1741,20 +1780,34 @@ pub(crate) async fn intern<Driver: SqlConnection + Send>(
             id
         }
         None => {
+            let stored: i64 = conn
+                .cached_row(
+                    "SELECT coalesce(max(id), 0) FROM _jazz_lv_epoch",
+                    crate::storage::params![],
+                    |r| r.get(0),
+                )
+                .await
+                .map_err(storage)?;
+            let id = chunks.new_epoch_id(stored);
             (async {
                 let mut statement = conn.prepare(
-                    "INSERT INTO _jazz_lv_epoch (root, base, edits, count) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO _jazz_lv_epoch (id, root, base, edits, count) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                     true,
                 )?;
-                {
-                    statement
-                        .execute(crate::storage::params![root, encoded_base, edits, n as i64])
-                        .await
-                }
+                statement
+                    .execute(crate::storage::params![
+                        id,
+                        root,
+                        encoded_base,
+                        edits,
+                        n as i64
+                    ])
+                    .await
             })
             .await
             .map_err(storage)?;
-            conn.last_insert_rowid().await.map_err(storage)?
+            id
         }
     };
     chunks.put_epoch(id, &base, &edits, n);
@@ -1786,13 +1839,15 @@ pub(crate) struct Trimmed {
     bytes: usize,
 }
 
-/// Keep only the first `n` edits of epoch `id`: no cell names a later one.
-/// The caller passes the result to [`Chunks::trimmed`].
+/// Keep only the first `n` edits of epoch `id`: no cell names a later one,
+/// nor will one, as the epoch takes no new edits from here on. The caller passes the result to [`Chunks::trimmed`].
 pub(crate) async fn trim_epoch<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
+    chunks: &Chunks,
     id: i64,
     n: usize,
 ) -> Result<Trimmed, Error> {
+    chunks.seal(id);
     let (base, held): (Vec<u8>, Vec<u8>) = conn
         .cached_row(
             "SELECT base, edits FROM _jazz_lv_epoch WHERE id = ?1",

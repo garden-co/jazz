@@ -869,11 +869,9 @@ export interface Jazz {
    * row to blank what must go (a soft delete alone keeps the values), then
    * truncate its history.
    *
-   * Long texts and other large values stored as edits are rewritten, so the
-   * core also drops content the kept version no longer shows. Edits that
-   * clients made offline still apply if the version they were built on is
-   * kept. Truncate rows again that an older version of the core truncated:
-   * that rewrites them too.
+   * The row's long texts and other large values are stored fresh. Edits
+   * that clients made offline still apply if the version they were built on
+   * is kept.
    *
    * Afterwards, reads at a point in the past before the truncation leave
    * the row out, and a client's text edit or large-value edit made over a

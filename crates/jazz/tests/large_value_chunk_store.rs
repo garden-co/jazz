@@ -2627,8 +2627,8 @@ fn a_session_read_of_a_value_its_authoritys_store_fails_to_read_ends_once_it_rea
 /// whose leaves are all in the bucket. Rewriting the value takes its leaves:
 /// until the host fetched them the step fails with the missing-chunks error,
 /// having removed nothing, and with the bucket unreachable it never says it
-/// is done. Afterwards the doc reads the same, and neither the file nor the
-/// bucket holds what only removed versions showed.
+/// is done. Afterwards the doc reads the same and is stored fresh, and the
+/// bucket has only its leaves.
 ///
 /// ```
 /// removal_step ──✗ leaves wanted      take_chunk_io ──► gets ──► bucket
@@ -2636,7 +2636,7 @@ fn a_session_read_of_a_value_its_authoritys_store_fails_to_read_ends_once_it_rea
 /// ```
 #[test]
 fn a_truncation_goes_on_once_the_host_fetched_its_leaves() {
-    const REPLACED: &str = "#REPLACED#";
+    const MARK: &str = "#MARK#";
     let (_dir, path) = scratch();
     let remote = Remote::default();
     let store: Arc<dyn ChunkStore> = Arc::new(remote.clone());
@@ -2653,11 +2653,7 @@ fn a_truncation_goes_on_once_the_host_fetched_its_leaves() {
     };
     let db = open_host_io(&path, store.clone());
     block_on(db.set_authority()).unwrap();
-    insert(
-        &db,
-        1,
-        &format!("{}{REPLACED}{}", &value[..500], &value[500..]),
-    );
+    insert(&db, 1, &format!("{}{MARK}{}", &value[..500], &value[500..]));
     let body_is = |text: &str| BTreeMap::from([("body".to_owned(), Value::String(text.into()))]);
     let blob_is = |text: &str| {
         let bytes = text.as_bytes().to_vec();
@@ -2669,16 +2665,16 @@ fn a_truncation_goes_on_once_the_host_fetched_its_leaves() {
         block_on(db.tick()).unwrap();
         io(&db);
     }
-    let kept_in_bucket = || {
+    let marked_in_bucket = || {
         let objects = remote.objects();
         let holds = |bytes: &Vec<u8>| {
             bytes
-                .windows(REPLACED.len())
-                .any(|part| part == REPLACED.as_bytes())
+                .windows(MARK.len())
+                .any(|part| part == MARK.as_bytes())
         };
         objects.map.values().filter(|bytes| holds(bytes)).count()
     };
-    assert_eq!(kept_in_bucket(), 2, "one leaf of each column");
+    assert_eq!(marked_in_bucket(), 2, "one leaf of each column");
     drop(db);
 
     let db = open_host_io(&path, store.clone());
@@ -2699,7 +2695,7 @@ fn a_truncation_goes_on_once_the_host_fetched_its_leaves() {
             Ok(None) => {}
             Err(error) => {
                 assert_eq!(error.reason, Some(jazz::db::Reason::MissingChunks));
-                assert_eq!(kept_in_bucket(), 2, "nothing is removed yet");
+                assert_eq!(marked_in_bucket(), 2, "nothing is removed yet");
                 io(&db);
             }
         }
@@ -2711,12 +2707,12 @@ fn a_truncation_goes_on_once_the_host_fetched_its_leaves() {
         block_on(db.tick()).unwrap();
         io(&db);
     }
-    assert_eq!(kept_in_bucket(), 0);
+    assert_eq!(marked_in_bucket(), 0);
     let conn = rusqlite::Connection::open(&path).unwrap();
     let in_edits: i64 = conn
         .query_row(
             "SELECT count(*) FROM _jazz_lv_epoch WHERE instr(edits, CAST(?1 AS BLOB)) > 0",
-            [REPLACED],
+            [MARK],
             |row| row.get(0),
         )
         .unwrap();

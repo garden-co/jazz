@@ -12,7 +12,7 @@ import { hostBuilt } from "./host.js";
 
 const app = testApp({ tables: { notes: { columns: { body: "string" } } } });
 const permissions = { format: 1, tables: { notes: { read: "true", insert: "true" } } };
-const REPLACED = "#REPLACED#";
+const MARK = "#MARK#";
 
 /** Deterministic text without repeats. */
 function text(seed: number, length: number): string {
@@ -62,8 +62,8 @@ describe.skipIf(!hostBuilt && !process.env.CI)("truncating long texts on a Durab
           });
         },
       });
-      const replacedInBucket = () =>
-        [...bucket.values()].filter((object) => object.includes(REPLACED)).length;
+      const markedInBucket = () =>
+        [...bucket.values()].filter((object) => object.includes(MARK)).length;
       const appId = await core.appId();
       const jazz = createJazz({
         app,
@@ -72,13 +72,13 @@ describe.skipIf(!hostBuilt && !process.env.CI)("truncating long texts on a Durab
       });
       const { db, close } = await (await jazz.ready()).createClient();
       try {
-        // Alice's notes, over 2 MB of them: each held a passage at first.
-        // Bob's note was made from the text of one.
+        // Alice's notes, over 2 MB of them, each edited once. Bob's note was
+        // given the text of one.
         const notes = new Map<string, string>();
         for (let n = 1; n <= 24; n++) {
           const body = text(n, 100 * 1024);
           const { id } = await db
-            .insert(app.notes, { body: body.slice(0, 500) + REPLACED + body.slice(500) })
+            .insert(app.notes, { body: body.slice(0, 500) + MARK + body.slice(500) })
             .wait({ tier: "global" });
           await db.update(app.notes, id, { body }).wait({ tier: "global" });
           notes.set(id, body);
@@ -86,12 +86,12 @@ describe.skipIf(!hostBuilt && !process.env.CI)("truncating long texts on a Durab
         const alices = [...notes.keys()];
         const shared = text(99, 100 * 1024);
         const first = await db.insert(app.notes, { body: shared }).wait({ tier: "global" });
-        const edited = shared.slice(0, 500) + REPLACED + shared.slice(500);
+        const edited = shared.slice(0, 500) + MARK + shared.slice(500);
         await db.update(app.notes, first.id, { body: edited }).wait({ tier: "global" });
         const bobs = await db.insert(app.notes, { body: shared }).wait({ tier: "global" });
         notes.set(bobs.id, shared);
         if (blobs === "s3") {
-          await vi.waitFor(() => expect(replacedInBucket()).toBeGreaterThanOrEqual(24), 30_000);
+          await vi.waitFor(() => expect(markedInBucket()).toBeGreaterThanOrEqual(24), 30_000);
         }
 
         // One request does a part, and says that it isn't done.
@@ -118,7 +118,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("truncating long texts on a Durab
         await reader.close();
         expect(new Map(rows.map((row) => [row.id, row.body]))).toEqual(notes);
         if (blobs === "s3") {
-          await vi.waitFor(() => expect(replacedInBucket()).toBe(0), 30_000);
+          await vi.waitFor(() => expect(markedInBucket()).toBe(0), 30_000);
         }
       } finally {
         await close();

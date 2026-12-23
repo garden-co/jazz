@@ -252,14 +252,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// those versions referenced (reclaimed by their refcounts, SPEC 19).
     /// Repeating the truncation before another write leaves it in place.
     ///
-    /// Chunked values kept as edits over a tree are rewritten as trees of
-    /// their own, in the current version and its base: the edits, and what
-    /// they replaced, are stored no more. Replicas may hold the values as
-    /// they were; their next edits still apply ([`Store::earlier_forms`]).
-    /// A write that reuses a chunk only removed versions held is refused
-    /// with [`Reason::BaseTruncated`]. Rows an older version of Jazz
-    /// truncated are rewritten when they are truncated again, and get
-    /// another version then.
+    /// Chunked values kept as edits over a tree are stored as trees without
+    /// edits, in the current version and its base. Replicas may hold the
+    /// values as they were; their next edits still apply
+    /// ([`Store::earlier_forms`]). A write that reuses a chunk only removed
+    /// versions held is refused with [`Reason::BaseTruncated`]. A row whose
+    /// values a repeated truncation rewrites gets another version then.
+    ///
     /// Ids the table does not hold are skipped. All rows go in one
     /// transaction.
     ///
@@ -312,9 +311,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ///    changes what it holds.
     /// 2. If other rows share an epoch with the ones removed (rows given
     ///    the same long value do), every table that may name it is searched
-    ///    for them, some rows at a time. No index leads from an epoch to
-    ///    its cells, and without them the edits only removed rows used
-    ///    would stay stored.
+    ///    for them, some rows at a time: no index leads from an epoch to
+    ///    its cells, and the last part has to know them all.
     /// 3. One transaction removes everything, unless a cell of a shared
     ///    epoch is in no row found: then the search starts over.
     ///
@@ -334,7 +332,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .fetching(&[], async || {
                     inner.refuse_held(&[*id.0.as_bytes()])?;
                     let mut bytes = 0;
-                    if work.removal == Removal::Truncate {
+                    // A row that would then no longer name a shared epoch is
+                    // rewritten with the rest instead.
+                    if work.removal == Removal::Truncate
+                        && !inner.would_leave_epoch(&declared, id).await?
+                    {
                         let conn = inner.conn.clone();
                         bytes = conn
                             .db_scope("w", async || {
@@ -686,8 +688,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Work the edits of row `row`'s chunked values on `key` into their
-    /// trees, so that nothing stored for it holds what they replaced, and
-    /// note the forms replicas hold them in: their next edits still apply
+    /// trees, and note the forms replicas hold them in: their next edits still apply
     /// ([`Self::earlier_forms`]). Returns the size of the values rewritten.
     async fn consolidate_cells(
         &self,
@@ -773,6 +774,44 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)
     }
 
+    /// Whether rewriting row `row`'s current version would leave an epoch
+    /// that other rows share and no older version of this row names.
+    async fn would_leave_epoch(&self, table: &Table, row: RowUuid) -> Result<bool, Error> {
+        let history = format!("{}__h", table.stored);
+        for (epoch, (cells, most)) in self.epochs_of(&table.stored, row).await? {
+            if most == 0
+                || self
+                    .epoch_state(epoch)
+                    .await?
+                    .is_none_or(|(refs, _)| refs <= cells)
+            {
+                continue;
+            }
+            let mut held = false;
+            for column in self.chunked_columns(&table.stored) {
+                let name = quote(&column);
+                held |= self
+                    .conn
+                    .cached_row(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM {} WHERE id = ?1 \
+                             AND typeof({name}) = 'integer' \
+                             AND {name} / {EPOCH_CELL_SPAN} = ?2)",
+                            quote(&history)
+                        ),
+                        crate::storage::params![row.0.as_bytes().to_vec(), epoch],
+                        |r| r.get::<_, bool>(0),
+                    )
+                    .await
+                    .map_err(storage)?;
+            }
+            if !held {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The epochs that row `row`'s versions in stored table `stored` name,
     /// on any branch: how many of its cells name each, and the most edits
     /// one of them applies.
@@ -782,9 +821,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
     ) -> Result<BTreeMap<i64, (i64, i64)>, Error> {
         let mut epochs: BTreeMap<i64, (i64, i64)> = BTreeMap::new();
-        for column in self.chunked_columns(stored) {
-            let name = quote(&column);
-            for table in [stored.to_owned(), format!("{stored}__h")] {
+        for table in [stored.to_owned(), format!("{stored}__h")] {
+            for column in self.chunked_columns(stored) {
+                let name = quote(&column);
                 let mut statement = self
                     .conn
                     .prepare(
@@ -961,7 +1000,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Drop the edits no cell names any more from those of `epochs` that
     /// rows other than the ones just removed still use: a row given the
-    /// same value shares its epoch, and would keep the removed rows' edits.
+    /// same value shares its epoch.
     /// What those rows hold does not change. Returns the epochs trimmed,
     /// which the caller reports ([`crate::large::Chunks::trimmed`])
     /// once the transaction committed. Fails, `unaccounted` set, unless the
@@ -1016,8 +1055,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             match named.get(&id) {
                 Some(&(cells, most)) if cells == refs => {
                     if most < count {
-                        trimmed
-                            .push(crate::large::trim_epoch(&self.conn, id, most as usize).await?);
+                        trimmed.push(
+                            crate::large::trim_epoch(&self.conn, &self.chunks, id, most as usize)
+                                .await?,
+                        );
                     }
                 }
                 _ => {
@@ -1125,9 +1166,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // A truncation leaves one accepted base and no as-sent copies.
             // A later deletion can also have no content, but changes the
             // deletion bit or leaves another accepted version behind. The
-            // base holds what the row holds, unless an older version's
-            // truncation kept both as edits, which hold what they replaced:
-            // then replicas need a version that tells them of the rewrite.
+            // base has the row's cells, unless these were rewritten since:
+            // then replicas need a version that tells them so.
             let rewritten: String = self
                 .chunked_columns(&table.stored)
                 .iter()

@@ -1,19 +1,22 @@
 //! What a history truncation does to values stored in chunks (SPEC 4 §4.10,
-//! SPEC 19): it rewrites a value kept as edits over a tree as a tree of its
-//! own, so the store drops content the kept version no longer shows, and
-//! edits made offline on the earlier form still apply. Rows given the same
-//! value share its record; they keep what they hold.
+//! SPEC 19): it stores a value kept as edits over a tree as a tree of its
+//! own, and edits made offline on the earlier form still apply. Rows given
+//! the same value share its record; they keep what they hold.
 //!
-//! Dropped content has no effect a public read shows, so the tests that pin
-//! it look for it in the SQLite file, as `history_truncation.rs` does.
+//! How a value is stored has no effect a public read shows, so the tests
+//! that pin it look for a mark in the SQLite file, as
+//! `history_truncation.rs` counts rows there.
 
 use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 
+use jazz::db::read_pool::{ReadOutcome, ReadPool, ReadPoolConfig, ReadPoolTuning, ReadTicket};
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, ReadOpts, ReadTier, Reason,
-    RowRemoval, SubscriptionStream, block_on,
+    Db, DbConfig, DbIdentity, Error, ErrorCode, FileOptions, InsertOptions, ReadOpts, ReadTier,
+    Reason, RowRemoval, SubscriptionStream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
@@ -22,8 +25,8 @@ use jazz::tools::{ColumnMergeStrategy, ColumnType, SchemaBuilder, TableName, Tab
 
 use crate::common::{allow_all_policies, compile_schema, duplex_transport::duplex};
 
-/// Text the tests write and then take out again.
-const REPLACED: &str = "#REPLACED#";
+/// A mark some versions have, to look for in the file.
+const MARK: &str = "#REPLACED#";
 /// Above the size from which values are stored in chunks.
 const LONG: usize = 100 * 1024;
 
@@ -212,8 +215,8 @@ fn boundary(text: &str, mut at: usize) -> usize {
     at
 }
 
-/// The tables of the store at `path` that hold [`REPLACED`] somewhere.
-fn tables_holding_it(path: &Path) -> Vec<String> {
+/// The tables of the store at `path` that hold [`MARK`] somewhere.
+fn tables_with_mark(path: &Path) -> Vec<String> {
     let conn = rusqlite::Connection::open(path).unwrap();
     let mut tables = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -235,8 +238,8 @@ fn tables_holding_it(path: &Path) -> Vec<String> {
                     _ => continue,
                 };
                 if bytes
-                    .windows(REPLACED.len())
-                    .any(|part| part == REPLACED.as_bytes())
+                    .windows(MARK.len())
+                    .any(|part| part == MARK.as_bytes())
                 {
                     return true;
                 }
@@ -277,25 +280,25 @@ fn version(path: &Path, n: u32) -> i64 {
         .unwrap()
 }
 
-/// Alice adds a passage to a long note and takes it out again. The backend
-/// truncates the note's history: it reads as before, the file no longer
-/// holds the passage, and a repeated call finds nothing left to do.
+/// Alice edits a long note twice. The backend truncates its history: the
+/// note reads as before and is stored fresh, as a value without edits, and
+/// a repeated call finds nothing left to do.
 #[test]
-fn a_truncation_drops_what_the_kept_version_no_longer_shows() {
+fn a_truncation_stores_a_long_value_fresh() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("jazz.sqlite");
     let db = server_at(&path);
     let note = text(1, LONG);
     insert_into(&db, "notes", Body::Text, 1, &note);
-    set_in(&db, "notes", Body::Text, 1, &with(&note, 500, REPLACED));
+    set_in(&db, "notes", Body::Text, 1, &with(&note, 500, MARK));
     set_in(&db, "notes", Body::Text, 1, &note);
     settle(&db);
-    assert!(!tables_holding_it(&path).is_empty());
+    assert!(!tables_with_mark(&path).is_empty());
 
     let done = block_on(db.truncate_history("notes", &[row(1)])).unwrap();
     settle(&db);
     assert_eq!(done.versions_deleted, 2);
-    assert_eq!(tables_holding_it(&path), Vec::<String>::new());
+    assert_eq!(tables_with_mark(&path), Vec::<String>::new());
     assert_eq!(read_from(&db, "notes", 1).as_ref(), Some(&note));
 
     let again = block_on(db.truncate_history("notes", &[row(1)])).unwrap();
@@ -364,8 +367,8 @@ fn edits_made_offline_apply_over_a_truncated_value() {
     }
 }
 
-/// Alice, offline, makes a small edit, pastes back text that only removed
-/// versions held, and edits once more. The paste leaves out chunks she knows
+/// Alice, offline, makes a small edit, pastes a text that only removed
+/// versions had, and edits once more. The paste leaves out chunks she knows
 /// the server had: it is refused with `base_truncated`, and the edit built
 /// on it with it. The edit before it stays.
 #[test]
@@ -438,7 +441,7 @@ fn edits_made_offline_apply_through_an_edge() {
         let mut note = text(5, LONG);
         insert_into(&tab, "notes", kind, 1, &note);
         sync();
-        set_in(&tab, "notes", kind, 1, &with(&note, 500, REPLACED));
+        set_in(&tab, "notes", kind, 1, &with(&note, 500, MARK));
         sync();
         set_in(&tab, "notes", kind, 1, &note);
         sync();
@@ -465,9 +468,9 @@ fn edits_made_offline_apply_through_an_edge() {
 }
 
 /// Three rows, in two tables, are given one text and share its record. One
-/// gets a passage and loses it again; then its history is truncated, or the
-/// row erased. The others read as before, also after their own edits and a
-/// reopen, and the file no longer holds the passage.
+/// is edited; then its history is truncated, or the row erased. The others
+/// read as before, also after their own edits and a reopen, and the record
+/// has only the edits rows use.
 #[test]
 fn rows_given_the_same_text_keep_it_when_one_is_truncated_or_erased() {
     for erase in [false, true] {
@@ -482,10 +485,10 @@ fn rows_given_the_same_text_keep_it_when_one_is_truncated_or_erased() {
         let kept = with(&note, 700, "(kept)");
         set_in(&db, "notes", kind, 1, &kept);
         set_in(&db, "copies", kind, 3, &kept);
-        set_in(&db, "notes", kind, 1, &with(&kept, 500, REPLACED));
+        set_in(&db, "notes", kind, 1, &with(&kept, 500, MARK));
         set_in(&db, "notes", kind, 1, &note);
         settle(&db);
-        assert!(!tables_holding_it(&path).is_empty());
+        assert!(!tables_with_mark(&path).is_empty());
 
         if erase {
             block_on(db.erase_rows("notes", &[row(1)])).unwrap();
@@ -493,7 +496,7 @@ fn rows_given_the_same_text_keep_it_when_one_is_truncated_or_erased() {
             block_on(db.truncate_history("notes", &[row(1)])).unwrap();
         }
         settle(&db);
-        assert_eq!(tables_holding_it(&path), Vec::<String>::new());
+        assert_eq!(tables_with_mark(&path), Vec::<String>::new());
         if !erase {
             // Queries compare long values by cell (SPEC 19 §19.5).
             assert_eq!(body_cell(&path, 1), body_cell(&path, 2));
@@ -518,6 +521,55 @@ fn rows_given_the_same_text_keep_it_when_one_is_truncated_or_erased() {
     }
 }
 
+/// One transaction inserts a note with a text another note has, and edits it
+/// more than once, so the note has one version, with edits in the shared record. Its
+/// history is truncated, in one go or after a call that stopped at any
+/// step: both notes read as before and the record has only the edits they
+/// use.
+#[test]
+fn a_note_edited_in_its_first_transaction_is_truncated() {
+    let kind = Body::Text;
+    let note = text(15, LONG);
+    let own = with(&note, 90, "(own)");
+    for (stop_after, written) in (0..6).flat_map(|n| [(n, &note), (n, &own)]) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jazz.sqlite");
+        let db = server_at(&path);
+        insert_into(&db, "notes", kind, 2, &note);
+        let cells = |text: &str| BTreeMap::from([("body".to_owned(), value(kind, text))]);
+        block_on(async {
+            let tx = db.mergeable_tx().await.unwrap();
+            let mut first = cells(&note);
+            first.insert("n".to_owned(), Value::I64(0));
+            let options = InsertOptions {
+                row_id: Some(row(1)),
+                ..Default::default()
+            };
+            tx.insert("notes", first, options).await.unwrap();
+            for text in [&with(&note, 500, MARK), &note, written] {
+                tx.update("notes", row(1), cells(text), Default::default())
+                    .await
+                    .unwrap();
+            }
+            tx.commit().await.unwrap();
+        });
+        settle(&db);
+        assert!(!tables_with_mark(&path).is_empty());
+
+        let mut work = db.truncation("notes", &[row(1)]);
+        for _ in 0..stop_after {
+            if block_on(db.removal_step(&mut work)).unwrap().is_some() {
+                break;
+            }
+        }
+        settle(&db);
+        truncate(&db, 1);
+        assert_eq!(tables_with_mark(&path), Vec::<String>::new());
+        assert!(read_from(&db, "notes", 1).as_ref() == Some(written));
+        assert!(read_from(&db, "notes", 2).as_ref() == Some(&note));
+    }
+}
+
 /// What happens between two steps of a removal in
 /// [`writes_between_the_steps_of_a_removal_keep_their_content`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -526,6 +578,8 @@ enum Meanwhile {
     Insert,
     /// A row that shares the record is edited.
     Edit,
+    /// It makes an edit that only the row removed had.
+    TakeRemoved,
     /// It gets a text of its own.
     Leave,
     /// It is deleted.
@@ -540,7 +594,7 @@ enum Meanwhile {
 
 /// The backend truncates or erases a row while the server goes on writing,
 /// between any two steps: rows that share its record keep what they hold,
-/// and the passage is gone. This holds with few such rows, which the last
+/// and the record has only the edits rows use. This holds with few such rows, which the last
 /// step reads again, and with many, where it goes by the search's count. If
 /// new rows keep taking the text the call may give up with `backpressure`,
 /// having removed nothing, and works once they stop.
@@ -557,7 +611,7 @@ fn writes_between_the_steps_of_a_removal_keep_their_content() {
         let db = server_at(&start);
         insert_into(&db, "notes", kind, 1, &note);
         set_in(&db, "notes", kind, 1, &kept);
-        set_in(&db, "notes", kind, 1, &with(&kept, 500, REPLACED));
+        set_in(&db, "notes", kind, 1, &with(&kept, 500, MARK));
         set_in(&db, "notes", kind, 1, &note);
         insert_into(&db, "notes", kind, 2, &note);
         set_in(&db, "notes", kind, 2, &kept);
@@ -572,6 +626,7 @@ fn writes_between_the_steps_of_a_removal_keep_their_content() {
             for meanwhile in [
                 Insert,
                 Edit,
+                TakeRemoved,
                 Leave,
                 Delete,
                 EditRemoved,
@@ -579,7 +634,12 @@ fn writes_between_the_steps_of_a_removal_keep_their_content() {
                 KeepInserting,
             ] {
                 // With many rows a few places are enough.
-                for at in (0..9).step_by(if many { 3 } else { 1 }) {
+                let every = if many && meanwhile != TakeRemoved {
+                    3
+                } else {
+                    1
+                };
+                for at in (0..9).step_by(every) {
                     let case = format!("many {many} erase {erase} {meanwhile:?} at {at}");
                     let path = dir.path().join("jazz.sqlite");
                     std::fs::copy(&start, &path).unwrap();
@@ -605,6 +665,11 @@ fn writes_between_the_steps_of_a_removal_keep_their_content() {
                                 Edit => {
                                     second = Some(with(&kept, 90, "(own)"));
                                     set_in(&db, "notes", kind, 2, second.as_ref().unwrap());
+                                }
+                                TakeRemoved => {
+                                    second = Some(with(&kept, 500, MARK));
+                                    set_in(&db, "notes", kind, 2, second.as_ref().unwrap());
+                                    settle(&db);
                                 }
                                 Leave => {
                                     second = Some("short".to_owned());
@@ -633,7 +698,7 @@ fn writes_between_the_steps_of_a_removal_keep_their_content() {
                             Err(error) => {
                                 assert_eq!(error.code, ErrorCode::Backpressure, "{case}");
                                 assert_eq!(meanwhile, KeepInserting, "{case}");
-                                assert!(!tables_holding_it(&path).is_empty(), "{case}");
+                                assert!(!tables_with_mark(&path).is_empty(), "{case}");
                                 assert!(read_from(&db, "notes", 1) == first, "{case}");
                                 gave_up += 1;
                                 if erase {
@@ -655,12 +720,189 @@ fn writes_between_the_steps_of_a_removal_keep_their_content() {
                     assert!(read_from(&db, "notes", 1) == first, "{case}");
                     assert!(read_from(&db, "notes", 2) == second, "{case}");
                     assert!(read_from(&db, "notes", 3) == third, "{case}");
-                    assert_eq!(tables_holding_it(&path), Vec::<String>::new(), "{case}");
+                    drop(db);
+                    assert!(read_from(&server_at(&path), "notes", 2) == second, "{case}");
+                    // Row 2 has the mark itself.
+                    if meanwhile != TakeRemoved {
+                        assert_eq!(tables_with_mark(&path), Vec::<String>::new(), "{case}");
+                    }
                 }
             }
         }
     }
     assert!(gave_up > 0, "no case showed a call that gives up");
+}
+
+/// A pool of one read worker beside `db`, the store at `path`.
+struct Pool {
+    pool: ReadPool,
+    woken: Receiver<()>,
+}
+
+impl Pool {
+    fn new(db: &Db, path: &Path) -> Self {
+        let (wake, woken) = channel();
+        let wake = Mutex::new(wake);
+        let pool = ReadPool::start_with(
+            path,
+            None,
+            db.track_cache_generation().unwrap(),
+            ReadPoolConfig {
+                workers: 1,
+                cache_kib: 1024,
+                name: "jazz-read-test".to_owned(),
+            },
+            ReadPoolTuning::default(),
+            Arc::new(|file| {
+                block_on(Db::open_file(
+                    config(0, AuthorSubject::SYSTEM, Body::Text),
+                    file,
+                ))
+            }),
+            Arc::new(move || {
+                let _ = wake.lock().unwrap().send(());
+            }),
+        )
+        .unwrap();
+        Self { pool, woken }
+    }
+
+    fn ask(&self, n: u32) -> ReadTicket<Result<Option<String>, Error>> {
+        self.pool.submit(move |db| try_read(db, n))
+    }
+
+    /// The note `ticket` read; `None` when the writer has to answer.
+    fn answer(&self, ticket: &ReadTicket<Result<Option<String>, Error>>) -> Option<String> {
+        loop {
+            match ticket.take() {
+                Some(ReadOutcome::Done { value, .. }) => return value.unwrap(),
+                Some(ReadOutcome::NeedsWriter) => return None,
+                Some(ReadOutcome::Failed(error) | ReadOutcome::Unavailable(error)) => {
+                    panic!("the read failed: {error}")
+                }
+                None => self.woken.recv().unwrap(),
+            }
+        }
+    }
+}
+
+fn try_read(db: &Db, n: u32) -> Result<Option<String>, Error> {
+    let query = Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(row(n).0))));
+    let rows = block_on(db.all(
+        &db.prepare_query(&query)?,
+        ReadOpts {
+            tier: ReadTier::LocalOnly,
+            ..Default::default()
+        },
+    ))?;
+    Ok(rows.first().map(|row| match row.cell("body") {
+        Some(Value::String(text)) => text,
+        other => panic!("body: {other:?}"),
+    }))
+}
+
+/// A read worker reads Alice's note, which is then edited and truncated, or
+/// erased. Bob edits his note, given the same text, or writes a new one: the
+/// worker reads it as written, and each edit after that.
+#[test]
+fn a_read_worker_reads_edits_made_after_a_removal() {
+    let note = text(12, LONG);
+    for shared in [true, false] {
+        for erase in [false, true] {
+            let case = format!("shared {shared} erase {erase}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("jazz.sqlite");
+            let db = server_at(&path);
+            // Another note truncated before, so the schema stays as it is.
+            let other = text(13, LONG);
+            insert_into(&db, "notes", Body::Text, 9, &other);
+            set_in(&db, "notes", Body::Text, 9, &with(&other, 9, "x"));
+            settle(&db);
+            truncate(&db, 9);
+            if shared {
+                insert_into(&db, "notes", Body::Text, 2, &note);
+            }
+            insert_into(&db, "notes", Body::Text, 1, &note);
+            set_in(&db, "notes", Body::Text, 1, &with(&note, 500, MARK));
+            settle(&db);
+            let pool = Pool::new(&db, &path);
+            let read = |n| pool.answer(&pool.ask(n));
+            assert!(read(1).unwrap().contains(MARK), "{case}");
+
+            set_in(&db, "notes", Body::Text, 1, &note);
+            settle(&db);
+            if erase {
+                block_on(db.erase_rows("notes", &[row(1)])).unwrap();
+            } else {
+                truncate(&db, 1);
+            }
+            settle(&db);
+            let written = if shared {
+                with(&note, 90, "(own)")
+            } else {
+                text(14, LONG)
+            };
+            if shared {
+                set_in(&db, "notes", Body::Text, 2, &written);
+            } else {
+                insert_into(&db, "notes", Body::Text, 2, &written);
+            }
+            settle(&db);
+            assert!(read(2).as_ref() == Some(&written), "{case}");
+            // The worker keeps up with edits after what it has read.
+            for n in 0..3 {
+                let written = with(&written, 700, &format!("<{n}>"));
+                set_in(&db, "notes", Body::Text, 2, &written);
+                settle(&db);
+                assert!(read(2).as_ref() == Some(&written), "{case}, edit {n}");
+            }
+        }
+    }
+}
+
+/// A worker's snapshot is pinned as Alice's note is truncated or erased and
+/// Bob edits his, given the same text. Released, the read answers with
+/// Alice's note as of its snapshot, or leaves the answer to the writer.
+#[test]
+fn a_pinned_read_answers_as_of_its_snapshot_or_leaves_it_to_the_writer() {
+    let note = text(12, LONG);
+    let edited = with(&note, 500, MARK);
+    for erase in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jazz.sqlite");
+        let db = server_at(&path);
+        insert_into(&db, "notes", Body::Text, 1, &note);
+        insert_into(&db, "notes", Body::Text, 2, &note);
+        set_in(&db, "notes", Body::Text, 1, &edited);
+        settle(&db);
+        let pool = Pool::new(&db, &path);
+        let (pinned, is_pinned) = channel();
+        let (release, released) = channel::<()>();
+        let first = Mutex::new(Some((pinned, released)));
+        pool.pool.set_pinned_hook_for_test(Some(Arc::new(move || {
+            let held = first.lock().unwrap().take();
+            if let Some((pinned, released)) = held {
+                pinned.send(()).unwrap();
+                let _ = released.recv();
+            }
+        })));
+        let held = pool.ask(1);
+        is_pinned.recv().unwrap();
+
+        if erase {
+            block_on(db.erase_rows("notes", &[row(1)])).unwrap();
+        } else {
+            set_in(&db, "notes", Body::Text, 1, &note);
+            settle(&db);
+            truncate(&db, 1);
+        }
+        settle(&db);
+        set_in(&db, "notes", Body::Text, 2, &with(&note, 90, "(own)"));
+        settle(&db);
+        release.send(()).unwrap();
+        let answer = pool.answer(&held);
+        assert!(answer.is_none() || answer == Some(edited.clone()));
+    }
 }
 
 /// A removal dropped before its last step, as when the process stops,
@@ -673,7 +915,7 @@ fn an_unfinished_removal_removes_nothing() {
     let note = text(8, LONG);
     insert_into(&db, "notes", Body::Text, 1, &note);
     insert_into(&db, "notes", Body::Text, 2, &note);
-    set_in(&db, "notes", Body::Text, 1, &with(&note, 500, REPLACED));
+    set_in(&db, "notes", Body::Text, 1, &with(&note, 500, MARK));
     set_in(&db, "notes", Body::Text, 1, &note);
     settle(&db);
     let mut work = db.truncation("notes", &[row(1)]);
@@ -681,11 +923,11 @@ fn an_unfinished_removal_removes_nothing() {
     drop((work, db));
 
     let db = server_at(&path);
-    assert!(!tables_holding_it(&path).is_empty());
+    assert!(!tables_with_mark(&path).is_empty());
     let done = block_on(db.truncate_history("notes", &[row(1)])).unwrap();
     assert_eq!(done.versions_deleted, 2);
     settle(&db);
-    assert_eq!(tables_holding_it(&path), Vec::<String>::new());
+    assert_eq!(tables_with_mark(&path), Vec::<String>::new());
     assert_eq!(read_from(&db, "notes", 1), Some(note));
 }
 
@@ -744,12 +986,10 @@ fn pinned_forms() -> (Forms, Forms) {
     )
 }
 
-/// The file is one the published 2.0.0-beta.11 wrote. Alice's note got a
-/// passage, lost it, and had its history truncated. Bob's note was given the
-/// same text as one that then got the passage and was erased. Both calls left
-/// the passage in the file. Truncating each note drops it, and both read the
-/// same. Each gets a new version, which tells replicas of the rewrite;
-/// truncating once more gives none.
+/// The file is one the published 2.0.0-beta.11 wrote, with a note it
+/// truncated and one that shares a record with a note it erased. Truncating
+/// each stores it fresh, as a new version, which replicas receive, and both
+/// read the same. Truncating once more changes nothing.
 #[test]
 fn a_store_truncated_by_beta_11_is_rewritten_by_the_next_truncation() {
     let dir = tempfile::tempdir().unwrap();
@@ -766,7 +1006,7 @@ fn a_store_truncated_by_beta_11_is_rewritten_by_the_next_truncation() {
     let notes = (Some(alices), Some(bobs));
     assert!(read() == notes);
     for n in [1, 3] {
-        assert_eq!(tables_holding_it(&path), ["_jazz_lv_epoch"], "note {n}");
+        assert_eq!(tables_with_mark(&path), ["_jazz_lv_epoch"], "note {n}");
         let before = version(&path, n);
         truncate(&db, n);
         let after = version(&path, n);
@@ -774,7 +1014,7 @@ fn a_store_truncated_by_beta_11_is_rewritten_by_the_next_truncation() {
         truncate(&db, n);
         assert_eq!(version(&path, n), after, "note {n}");
     }
-    assert_eq!(tables_holding_it(&path), Vec::<String>::new());
+    assert_eq!(tables_with_mark(&path), Vec::<String>::new());
     assert!(read() == notes);
 }
 
@@ -866,7 +1106,7 @@ fn random_round(seed: u64) {
         sync();
     }
     let at = random.below(note.len());
-    set(&alice, &with(&note, at, REPLACED));
+    set(&alice, &with(&note, at, MARK));
     sync();
     set(&alice, &note);
     sync();
