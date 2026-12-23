@@ -309,6 +309,16 @@ pub(crate) fn unsupported_upstream(table: &str, index: &str) -> Error {
     )
 }
 
+/// A search for one user that another identity's link would ask the server
+/// for (SPEC 20.9).
+pub(crate) fn unsupported_for_another(table: &str, index: &str) -> Error {
+    crate::values::query_error(format!(
+        "index search through the server for a user other than the client's own is not supported \
+         yet (index `{table}.{index}`); a one-shot local-first search that does not wait for the \
+         server works, over the rows this client already holds"
+    ))
+}
+
 /// A search of rows other than the current ones.
 pub(crate) fn unsupported_cut() -> Error {
     crate::values::unsupported(
