@@ -226,10 +226,16 @@ jobs:
           retention-days: 1
 
   e2e:
+    # The variants install without our lockfile, so this job shares nothing with
+    # other builds: a read-only token, no GitHub caches, and a GitHub-hosted
+    # runner, because Blacksmith's come with its own caches.
     needs: prepare
-    name: E2E ${{ matrix.variant }}
+    name: E2E ${{ matrix.variant }}${{ matrix.part != 'all' && format(' ({0})', matrix.part) || '' }}
     if: ${{ inputs.artifacts_run_id != '' || github.event_name == 'workflow_dispatch' || github.head_ref == 'changeset-release/release' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
+    cache-mode: none
+    permissions:
+      contents: read
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -253,6 +259,17 @@ jobs:
           - music-agent-hono
           - auth-betterauth-chat
           - big-label
+        part: [all]
+        # Its browser tests take minutes, so two jobs share them. Every part of
+        # a split must be listed (checked by the same test).
+        exclude:
+          - variant: band-chat-hono-encrypted
+            part: all
+        include:
+          - variant: band-chat-hono-encrypted
+            part: 1/2
+          - variant: band-chat-hono-encrypted
+            part: 2/2
     steps:
       - name: Skip if variant doesn't match dispatch filter
         id: filter
@@ -261,6 +278,8 @@ jobs:
 
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         if: steps.filter.outputs.skip != '1'
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
         if: steps.filter.outputs.skip != '1'
@@ -269,20 +288,6 @@ jobs:
 
       - run: corepack enable
         if: steps.filter.outputs.skip != '1'
-
-      - name: Get pnpm store directory
-        id: pnpm-store
-        if: steps.filter.outputs.skip != '1'
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache pnpm store
-        if: steps.filter.outputs.skip != '1'
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: examples-e2e-pnpm-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            examples-e2e-pnpm-${{ runner.os }}-
 
       - run: pnpm install --frozen-lockfile
         if: steps.filter.outputs.skip != '1'
@@ -294,30 +299,23 @@ jobs:
           name: examples-e2e-build-state
           path: .
 
-      - name: Cache Playwright browsers
+      # System packages only: the harness downloads the browser that the
+      # variant's own Playwright version needs.
+      - name: Install the browser's system packages
         if: steps.filter.outputs.skip != '1'
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-          restore-keys: |
-            playwright-${{ runner.os }}-
-
-      - name: Install Playwright browsers
-        if: steps.filter.outputs.skip != '1'
-        run: pnpm exec playwright install chromium --with-deps
+        run: pnpm exec playwright install-deps chromium
 
       - name: Run the examples E2E harness
         if: steps.filter.outputs.skip != '1'
         # `--keep` retains the staged variant so the step below can upload
         # Playwright traces on failure.
-        run: node dev/examples-e2e/run.mjs ${{ matrix.variant }} --tarball-dir "$GITHUB_WORKSPACE/_e2e-state/tarballs" --verbose --keep
+        run: node dev/examples-e2e/run.mjs ${{ matrix.variant }} ${{ matrix.part != 'all' && format('--shard {0}', matrix.part) || '' }} --tarball-dir "$GITHUB_WORKSPACE/_e2e-state/tarballs" --verbose --keep
 
       - name: Upload Playwright traces on failure
         if: failure() && steps.filter.outputs.skip != '1'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: playwright-traces-${{ matrix.variant }}
+          name: playwright-traces-${{ matrix.variant }}-${{ strategy.job-index }}
           path: /tmp/examples-e2e-${{ matrix.variant }}-*/app/test-results/**
           if-no-files-found: ignore
           retention-days: 7
