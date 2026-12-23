@@ -308,6 +308,11 @@ Handles for the same user, login and claims share one connection.
 - **Unsent writes stay in their own store.** A user's `"local-first"` reads don't show what the
   client's own `db` or other users have written until the server sends it, and `"local-first"` reads
   on the client's `db` don't show what its users have written.
+- **Read a row before a transaction changes it.** A user's store holds only what that user's handle
+  has read or written since it opened, not what the client's own `db` has loaded. In a transaction,
+  read the row through the transaction first. Otherwise an update throws `NotObserved`, and a
+  serializable delete is refused with `serialization_conflict`. Outside a transaction, an update
+  loads the row by itself.
 - **Their number is limited.** A client keeps at most 256 users' connections open, and 16 for one
   user (who has more than one only with different claims). At the limit, the one unused for longest
   closes for the next user. When all are in use, a read waits up to 5 seconds for one, then fails

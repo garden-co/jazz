@@ -9,6 +9,7 @@
 - **`"local-first"` reads** on a user's handle now wait up to 5 seconds for the server on their first load, because the store starts empty. `firstLoadRemoteWaitMs: 0` answers at once.
 - **Reads from the server still see earlier writes** of the backend and its other users: a read first waits until the server has answered those on their way, for `waitMs` at most, and not for one whose connection is lost or that is queued at the connection limit.
 - **`"local-first"` reads see only their own store's unsent writes.** Users no longer see the backend's or each other's, and the backend's own `"local-first"` reads no longer see its users'. The backend's default `"remote"` reads do.
+- **Transactions through `forUser` need the row in the user's own store.** Rows the backend's `db` has loaded no longer count: read the row through the transaction before you update it, or delete it in a serializable transaction.
 - **Unsent writes** of a user are held in memory, also with a persistent driver, so they are lost if the process stops first. Wait for a write (`.wait({ tier: "global", timeoutMs })`) when you need certainty.
 - **`getSyncStatus()`** of the backend client counts its users' unsent writes too.
 - **Reads of the past** (`allAsOf`, `oneAsOf`) now work through `forUser`.
