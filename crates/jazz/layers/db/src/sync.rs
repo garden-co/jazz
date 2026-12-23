@@ -8952,6 +8952,32 @@ fn stranded() -> Error {
 impl Db {
     /// Connect this database to its server. Writes from now on upload, and
     /// subscriptions attach remotely.
+    /// A search's caps (SPEC 20.12) are counted under the searching user's
+    /// read policy. A relay shared by several users reads upstream as
+    /// itself, so until it can search upstream as its session's user it
+    /// refuses such a search by name. A session that reads as the relay's
+    /// own identity (a user's worker or device relay) is served.
+    fn refuse_shared_relay_search(
+        &self,
+        index: usize,
+        query: &Query,
+        local: bool,
+    ) -> Option<Error> {
+        let search = crate::ix::search_of(query)?;
+        let inner = self.inner.borrow();
+        if local
+            || inner.client.is_none()
+            || inner.sessions[index].identity == inner.identity.author
+        {
+            return None;
+        }
+        Some(unsupported(format!(
+            "index search through a relay shared by several users (index `{}.{}`; search \
+             through a relay that reads as you, or the server)",
+            query.table, search.index
+        )))
+    }
+
     pub async fn connect_upstream(&self, transport: Box<dyn Transport>) -> Upstream {
         self.become_replica();
         let mut inner = self.inner.borrow_mut();
@@ -14610,6 +14636,17 @@ impl Db {
                 span: ReadSpan::Live,
             } => {
                 let local = tier == ReadTier::LocalOnly;
+                if let Some(refused) = self.refuse_shared_relay_search(index, &query, local) {
+                    self.inner.borrow_mut().sessions[index]
+                        .outbox
+                        .push(SyncMessage::Refused {
+                            id,
+                            code: refused.code,
+                            message: refused.message,
+                        });
+                    return Ok(());
+                }
+                let searching = crate::ix::search_of(&query).is_some();
                 let prepared = with_claims(db.prepare_query_bound(&query, binding)?);
                 let windowed = crate::db::is_windowed(&query);
                 // The result is kept in the read's view: a branch view's
@@ -14681,7 +14718,10 @@ impl Db {
                     ReadSpec {
                         // A Remote one leaves out this replica's pending
                         // versions: only the authority confirms them.
-                        settled_only: relayed.is_some() && tier == ReadTier::Remote,
+                        // A search reads the relay's current rows (SPEC
+                        // 20.9): it settles once the upstream answers, but
+                        // is never cut to what the upstream settled.
+                        settled_only: relayed.is_some() && tier == ReadTier::Remote && !searching,
                         ..viewed
                     },
                     match relayed {
@@ -14873,6 +14913,18 @@ impl Db {
                 since,
                 span: ReadSpan::Once { at },
             } => {
+                let local = tier == ReadTier::LocalOnly;
+                if let Some(refused) = self.refuse_shared_relay_search(index, &query, local) {
+                    self.inner.borrow_mut().sessions[index]
+                        .outbox
+                        .push(SyncMessage::Refused {
+                            id,
+                            code: refused.code,
+                            message: refused.message,
+                        });
+                    return Ok(());
+                }
+                let searching = crate::ix::search_of(&query).is_some();
                 // The position the read is as of, counted at this store:
                 // refused before anything is asked or served.
                 let pinned = at.map(Pos::at);
@@ -15025,7 +15077,8 @@ impl Db {
                     position: Position::Current,
                     cut: viewed.cut.or(pinned.map(Cut::at)),
                     include_deleted,
-                    settled_only: strict,
+                    // A search reads the current rows (SPEC 20.9).
+                    settled_only: strict && !searching,
                     view: viewed.view,
                     splices: Vec::new(),
                 };

@@ -1520,3 +1520,91 @@ fn a_live_nearest_search_splices_a_closer_row_and_reruns_when_one_drifts() {
     assert_eq!(delta(&mut stream), (vec![2], vec![1]));
     assert_eq!(ids(&db, &query), [3, 2]);
 }
+
+/// `client` follows `server`, which serves it as `identity`, over a link
+/// that offers every feature.
+fn link_as(client: &Db, server: &Db, identity: AuthorSubject) -> jazz::db::Upstream {
+    let (up, down) = jazz::db::duplex();
+    let link = block_on(client.connect_upstream(up));
+    server.accept_subscriber(down, identity).unwrap();
+    link
+}
+
+/// What alice's live search through `relay` delivers: its rows once
+/// settled (a one-shot read over them answers alike), or the refusal.
+fn searched_through(relay: &Db, server: &Db) -> Result<Vec<u8>, String> {
+    let alice_db = client(7, schema());
+    let _link = link_as(&alice_db, relay, alice());
+    let prepared = alice_db.prepare_query(&search("garden")).unwrap();
+    let mut live = block_on(alice_db.subscribe(&prepared, ReadOpts::default())).unwrap();
+    let mut rows = Vec::new();
+    let mut refused = None;
+    for _ in 0..12 {
+        block_on(alice_db.tick()).unwrap();
+        block_on(relay.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+        while let Some(event) = live.try_next_event() {
+            match event {
+                SubscriptionEvent::Rejected { message, .. } => refused = Some(message),
+                SubscriptionEvent::Delta {
+                    reset,
+                    added,
+                    removed,
+                    ..
+                } => {
+                    if reset {
+                        rows.clear();
+                    }
+                    rows.retain(|id| !removed.iter().any(|r| r.row_uuid.0.as_bytes()[0] == *id));
+                    rows.extend(added.iter().map(|a| a.row.row_uuid().0.as_bytes()[0]));
+                }
+                _ => {}
+            }
+        }
+    }
+    rows.sort_unstable();
+    if let Some(message) = refused {
+        return Err(message);
+    }
+    let once = block_on(alice_db.all(&prepared, ReadOpts::default())).unwrap();
+    let mut once: Vec<u8> = once.iter().map(|r| r.row_uuid().0.as_bytes()[0]).collect();
+    once.sort_unstable();
+    assert_eq!(once, rows, "a one-shot read answers as the live one");
+    Ok(rows)
+}
+
+/// A search reaches the authority through a relay that reads as the
+/// searching user (her worker or device relay): the relay serves it as
+/// any other read, and its caps are hers wherever they are counted.
+///
+/// ```
+/// alice ──search──► relay (as alice) ──search──► server (as alice)
+/// ```
+#[test]
+fn a_search_goes_through_a_relay_that_reads_as_its_user() {
+    let server = seeded();
+    let relay = open_as(5, schema(), alice());
+    let _up = link_as(&relay, &server, alice());
+    assert_eq!(searched_through(&relay, &server), Ok(vec![1, 3]));
+}
+
+/// A search's caps are counted under the searching user's read policy
+/// (SPEC 20.12). A relay shared by several users reads upstream as itself,
+/// so it refuses the search by name until it can search as its user.
+///
+/// ```
+/// alice ──search──► relay (system) ──✗
+/// ```
+#[test]
+fn a_shared_relay_refuses_a_search_by_name() {
+    let server = seeded();
+    let relay = open(5, schema());
+    relay.become_replica();
+    let _up = link_as(&relay, &server, AuthorSubject::SYSTEM);
+    let refused = searched_through(&relay, &server).unwrap_err();
+    assert!(
+        refused.contains("through a relay shared by several users")
+            && refused.matches("not supported yet").count() == 1,
+        "{refused}"
+    );
+}
