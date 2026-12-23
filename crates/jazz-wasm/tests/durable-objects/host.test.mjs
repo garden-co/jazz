@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -88,6 +89,30 @@ async function connect(mf, headers = {}) {
 const backend = { "X-Jazz-Backend-Credential": SECRET, "X-Jazz-Backend-Access": "backend" };
 const prelude = JSON.stringify({ peer_identity: fixture.testSystemIdentity(), auth: {} });
 
+/**
+ * The status answering a bundle POST whose body never ends: `send` gets the
+ * request once its headers are out. A connection error rejects, and so does
+ * no answer: a server that waits for the rest would otherwise hang the test.
+ */
+async function unfinishedPublish(mf, headers, send = () => {}) {
+  const url = new URL(`/apps/${APP}/admin/bundles`, await mf.ready);
+  return new Promise((resolve, reject) => {
+    const post = request(url, {
+      method: "POST",
+      agent: false,
+      headers: { "X-Jazz-Admin-Secret": SECRET, ...headers },
+      signal: AbortSignal.timeout(30_000),
+    });
+    post.on("error", reject);
+    post.on("response", (response) => {
+      resolve(response.statusCode);
+      post.destroy();
+    });
+    post.flushHeaders();
+    send(post);
+  });
+}
+
 test("a Durable Object core without a published schema answers health and admits its backend", async () => {
   const mf = new Miniflare({
     modules: true,
@@ -135,13 +160,9 @@ test("a Durable Object core without a published schema answers health and admits
       404,
     );
     // A body is read only once the route and secret hold, and at most 8 MiB.
-    const big = new Uint8Array(9 * 1024 * 1024);
-    const unread = await mf.dispatchFetch(`http://core/apps/${APP}/admin/bundles`, {
-      method: "POST",
-      headers: { "X-Jazz-Admin-Secret": SECRET },
-      body: big,
-    });
-    assert.equal(unread.status, 413);
+    // The announced length alone is refused: a client still sending the body
+    // could see its connection reset before it reads the answer.
+    assert.equal(await unfinishedPublish(mf, { "Content-Length": 9 * 1024 * 1024 }), 413);
     const graph = await mf.dispatchFetch(`http://core/apps/${APP}/admin/migrations/graph`);
     assert.equal(graph.status, 401, "admin routes need the admin secret");
 
@@ -150,6 +171,20 @@ test("a Durable Object core without a published schema answers health and admits
     early.send(prelude);
     early.send(fixture.testThinHello());
     assert.match((await early.next()).error, /no schema has been published/);
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test("a Durable Object core refuses a chunked body once it is over 8 MiB", async () => {
+  const mf = start();
+  try {
+    const status = await unfinishedPublish(mf, { "Transfer-Encoding": "chunked" }, (post) => {
+      // The byte over the limit goes last and alone, so the client has nothing
+      // left to send when the server refuses, whoever closes first.
+      post.write(new Uint8Array(8 * 1024 * 1024), () => post.write(new Uint8Array(1)));
+    });
+    assert.equal(status, 413);
   } finally {
     await mf.dispose();
   }
