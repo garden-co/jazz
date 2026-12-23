@@ -137,9 +137,10 @@ doesn't, there is nothing more to do: when a later change needs a migration, `mi
 records the index too. You can also run `migrations create` right after adding a composite index, for
 example so that a branch you merge has it recorded.
 
-You can remove a single-column index again at any time. In an app that has a migration, you can't
-remove a composite index once it's deployed, because your main backend would refuse the version.
-`migrations create` refuses such a change, and prints how to undo the index if you never deployed it.
+You can remove a single-column index again at any time. In an app that has a migration, removing a
+composite index you added last isn't supported yet, because your main backend would refuse the
+version. `migrations create` refuses such a change, and prints how to undo the index if you never
+deployed it.
 
 Composite indexes (`.compositeIndex([...])`), `.history("latest")`, a column's `.merge(...)`, its
 default and the column order are part of the schema version. When `generate` asks for a migration

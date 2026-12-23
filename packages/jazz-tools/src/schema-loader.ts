@@ -9,13 +9,32 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { build, type Plugin } from "esbuild";
+import { build, type BuildOptions, type Plugin } from "esbuild";
 
 // The authoring DSL alone (`schema`, `migration`): app TS loaded for
 // `generate` never needs the runtime.
-function localJazzToolsEntry(): string {
-  const source = fileURLToPath(new URL("./authoring.ts", import.meta.url));
-  return existsSync(source) ? source : fileURLToPath(new URL("./authoring.js", import.meta.url));
+let authoring: Promise<string> | undefined;
+
+/**
+ * The URL of this copy of the authoring DSL. Node never unloads a module, so
+ * every load shares this one rather than bundling, and keeping, its own.
+ */
+function authoringUrl(): Promise<string> {
+  return (authoring ??= (async () => {
+    const source = fileURLToPath(new URL("./authoring.ts", import.meta.url));
+    if (!existsSync(source)) return new URL("./authoring.js", import.meta.url).href;
+    // Run from source, in Jazz's own tests: Node can't import it as it is.
+    const dir = await mkdtemp(join(tmpdir(), "jazz-authoring-"));
+    try {
+      const outfile = join(dir, "authoring.mjs");
+      await build({ ...BUNDLE, entryPoints: [source], outfile });
+      const url = pathToFileURL(outfile).href;
+      await import(/* @vite-ignore */ url);
+      return url;
+    } finally {
+      await rm(dir, { force: true, recursive: true });
+    }
+  })());
 }
 
 /**
@@ -23,34 +42,38 @@ function localJazzToolsEntry(): string {
  * `npx jazz-tools generate` works in a project without node_modules, and
  * the app's TS and the CLI share one DSL.
  */
-function localJazzToolsPlugin(): Plugin {
+function localJazzToolsPlugin(authoring: string): Plugin {
   return {
     name: "local-jazz-tools",
     setup(build) {
-      build.onResolve({ filter: /^jazz-tools$/ }, () => ({ path: localJazzToolsEntry() }));
+      build.onResolve({ filter: /^jazz-tools$/ }, () => ({ path: authoring, external: true }));
       build.onResolve({ filter: /^file:\/\// }, (args) => ({ path: fileURLToPath(args.path) }));
     },
   };
 }
 
+const BUNDLE = {
+  bundle: true,
+  format: "esm",
+  platform: "node",
+  // Stack traces point at the app's own lines: the permissions DSL names
+  // the line a refused rule comes from.
+  sourcemap: "inline",
+  sourcesContent: false,
+  logLevel: "silent",
+  // jazz-napi must stay external: inlining its loader breaks the relative
+  // require of the platform .node binding once the bundle runs from outside
+  // the package directory.
+  external: ["jazz-napi", "*.node"],
+} satisfies BuildOptions;
+
 async function bundleToTempFile(filePath: string, tempDir: string): Promise<string> {
   const outFile = join(tempDir, `${basename(filePath).replace(/\.[cm]?[jt]sx?$/, "")}.mjs`);
   await build({
+    ...BUNDLE,
     entryPoints: [resolve(filePath)],
-    bundle: true,
-    format: "esm",
-    platform: "node",
     outfile: outFile,
-    // Stack traces point at the app's own lines: the permissions DSL names
-    // the line a refused rule comes from.
-    sourcemap: "inline",
-    sourcesContent: false,
-    logLevel: "silent",
-    // jazz-napi must stay external: inlining its loader breaks the relative
-    // require of the platform .node binding once the bundle runs from outside
-    // the package directory.
-    external: ["jazz-napi", "*.node"],
-    plugins: [localJazzToolsPlugin()],
+    plugins: [localJazzToolsPlugin(await authoringUrl())],
   });
   return outFile;
 }

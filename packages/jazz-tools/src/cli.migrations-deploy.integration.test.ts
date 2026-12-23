@@ -4,11 +4,13 @@
  * store too, and clients read and write each. A history the CLI takes and a
  * deploy refuses, or one that loses another branch's values, fails here.
  */
-import { cp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { cp, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCliFixtures } from "../tests/cli/fixtures.js";
 import { createAppMigration, generateApp } from "./dev/project.js";
+import WIDENED_WITH_BETA_11 from "../tests/fixtures/beta11-encrypted-enum-widened.json" with { type: "json" };
+import SWAPPED_WITH_BETA_11 from "../tests/fixtures/beta11-column-swapped-for-index.json" with { type: "json" };
 import { startTestJazz, testApp, type TestJazz } from "./testing/index.js";
 
 const { createWorkspace } = createCliFixtures(import.meta.url);
@@ -40,6 +42,14 @@ class Project {
     await project.edit("");
     await project.generate();
     return project;
+  }
+
+  /** The files of a project made earlier. */
+  async write(files: Record<string, string>): Promise<void> {
+    for (const [file, text] of Object.entries(files)) {
+      await mkdir(dirname(join(this.root, file)), { recursive: true });
+      await writeFile(join(this.root, file), text);
+    }
   }
 
   /** `schema.ts` with `todos` having these further columns and indexes. */
@@ -368,31 +378,22 @@ describe("undoing edits around an index", () => {
     ["an app with migrations", true, false],
     ["an app with migrations, once recorded", true, true],
   ])(
-    "refuses swapping a composite index for a single-column one, in %s",
+    "takes swapping a composite index for a single-column one, in %s",
     async (_, migrated, recorded) => {
       const base = migrated ? N : "";
       const project = await start(migrated);
-      const before = await project.generated();
+      await project.deploy({ title: "0" });
       await project.edit(base, COMPOSITE);
       if (recorded) await project.create("index");
       await project.generate();
       await project.deploy({ title: "1" });
-      const files = await project.files();
       await project.edit(base, SINGLE);
-      if (!recorded) await expect(project.generate()).rejects.toThrow(/the schema changed since/);
-      const message = await refusal(project.create("swap"));
-      expect(message).toContain("back at an earlier version");
-      expect(await project.files()).toEqual(files);
-
-      const undone = await project.branch();
-      await follow(undone, message, before);
-      await undone.deployFresh();
-
-      // A composite index can gain a single-column one, and lead on.
-      await project.take(base, COMPOSITE + SINGLE);
-      await project.deploy({ title: "2" });
-      await project.migrate(base + M, COMPOSITE + SINGLE);
-      expect(await project.deploy({ title: "3", m: 3 })).toHaveLength(3);
+      await project.create("swap");
+      await project.generate();
+      expect(await project.deploy({ title: "2" })).toHaveLength(3);
+      await project.deployFresh();
+      await project.migrate(base + M, SINGLE);
+      expect(await project.deploy({ title: "3", m: 3 })).toHaveLength(4);
       await project.deployFresh();
     },
   );
@@ -443,15 +444,49 @@ describe("undoing edits around an index", () => {
     expect(await project.deploy({ title: "3" })).toHaveLength(3);
   });
 
-  it("refuses undoing only the column after a single-column index, and the steps work", async () => {
+  it("takes undoing only the column after a single-column index", async () => {
     const project = await start(true);
+    await project.deploy({ title: "1" });
     await project.take(N, SINGLE);
-    const before = await project.generated();
     await project.migrate(N + M, SINGLE);
+    await project.deploy({ title: "2", m: 2 });
     await project.edit(N, SINGLE);
-    const message = await refusal(project.create("undo"));
-    expect(await refusal(project.generate())).toBe(message);
-    await follow(project, message, before);
+    expect((await project.create("undo")).changed).toBe(false);
+    await project.generate();
+    expect(await project.deploy({ title: "3" })).toHaveLength(3);
+    await project.take(N + M, SINGLE);
+    expect(await project.deploy({ title: "4", m: 4 })).toMatchObject([{}, { m: 2 }, {}, { m: 4 }]);
+    await project.deployFresh();
+  });
+
+  it("refuses going back to a version an index was added to, before a deploy would", async () => {
+    const project = await start(false);
+    await project.edit("", SINGLE);
+    await project.create("index");
+    await project.generate();
+    await project.edit(M, SINGLE);
+    await project.create("column");
+    await project.generate();
+    await project.edit("");
+    await expect(project.create("undo").then(() => project.generate())).rejects.toThrow();
+  });
+
+  it("takes swapping a column for a single-column index", async () => {
+    const project = await start(true);
+    await project.deploy({ title: "1", n: "1" });
+    await project.take("", SINGLE);
+    expect(await project.deploy({ title: "2" })).toHaveLength(2);
+    await project.deployFresh();
+  });
+
+  it("takes one swapped with beta.11, unchanged and on to a column", async () => {
+    const project = new Project((await createWorkspace()).root);
+    await project.write(SWAPPED_WITH_BETA_11.files);
+    await project.deploy({ title: "1" });
+    await project.generate();
+    expect(await project.deploy({ title: "2" })).toHaveLength(2);
+    await project.migrate(M, SINGLE);
+    expect(await project.deploy({ title: "3", m: 3 })).toHaveLength(3);
     await project.deployFresh();
   });
 });
@@ -553,6 +588,103 @@ describe("merging a branch whose index `migrations create` recorded", () => {
       await ours.deployFresh();
     },
   );
+});
+
+// An encrypted enum's variants aren't in the schema, only in its declarations:
+// widening one with an index, as the refusal advises, is no version of its own.
+describe("an encrypted enum widened together with a single-column index", () => {
+  const NOTE = ", note: s.string().optional()";
+  const DUE = ", due: s.int().optional()";
+  const RANK = '.indexOnly(["rank"])';
+
+  async function open(first = NOTE) {
+    const root = (await createWorkspace()).root;
+    const project = new Project(root);
+    const edit = (variants: string, columns = "", index = "") =>
+      writeFile(
+        join(root, "schema.ts"),
+        `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ kind: s.enum(${variants}).encrypted(), title: s.string().encrypted(), rank: s.int()${columns} }, {}, { space: "id" })${index},
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});
+`,
+      );
+    const migrate = async (name: string) => {
+      await expect(project.generate()).rejects.toThrow();
+      await project.create(name);
+      await project.generate();
+    };
+    const permissions = async () =>
+      JSON.parse(await readFile(join(root, "jazz.permissions.json"), "utf8"));
+    let server: TestJazz | undefined;
+    const deploy = async () => {
+      const next = { app: await project.app(), permissions: await permissions() };
+      if (server) await server.redeploy(next);
+      else servers.push((server = await startTestJazz(next)));
+      // A fresh store refuses the version an enum was first widened in when it
+      // has the id of the one before: a bug of its own.
+      if (first) servers.push(await startTestJazz(next));
+    };
+    return { project, edit, migrate, deploy };
+  }
+
+  async function widened(first = NOTE) {
+    const { project, edit, migrate, deploy } = await open(first);
+    await edit('"a", "b"');
+    await project.generate();
+    await deploy();
+    if (first) {
+      await edit('"a", "b"', first);
+      await migrate("note");
+      await deploy();
+    }
+    await edit('"a", "b", "c"', first);
+    await expect(project.create("widen")).rejects.toThrow("such as adding an index");
+    await edit('"a", "b", "c"', first, RANK);
+    await project.create("widen");
+    await project.generate();
+    await deploy();
+    return { project, edit, migrate, deploy };
+  }
+
+  it.each([
+    ["in an app with migrations", NOTE],
+    ["in an app without migrations", ""],
+  ])("leads on to a column, and to another, %s", async (_, first) => {
+    const { edit, migrate, deploy } = await widened(first);
+    await edit('"a", "b", "c"', first + DUE, RANK);
+    await migrate("due");
+    await deploy();
+    await edit('"a", "b", "c"', first + DUE + ", m: s.int().optional()", RANK);
+    await migrate("m");
+    await deploy();
+  });
+
+  it("leads on from one widened with beta.11", async () => {
+    const { project, edit, migrate, deploy } = await open();
+    await project.write(WIDENED_WITH_BETA_11.files);
+    await deploy();
+    await project.generate();
+    await deploy();
+    await edit('"a", "b", "c"', NOTE + DUE, RANK);
+    await migrate("due");
+    await deploy();
+  });
+
+  it("takes undoing the column after it", async () => {
+    const { project, edit, migrate, deploy } = await widened();
+    await edit('"a", "b", "c"', NOTE + DUE, RANK);
+    await migrate("due");
+    await deploy();
+    await edit('"a", "b", "c"', NOTE, RANK);
+    await project.create("undo");
+    await project.generate();
+    await deploy();
+  });
 });
 
 it("refuses a history with two first versions, as the deploy does", async () => {

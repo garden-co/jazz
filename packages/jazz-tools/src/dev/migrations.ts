@@ -1318,12 +1318,7 @@ async function refuseEarlierVersion(
   snapshots: readonly SnapshotEntry[],
 ): Promise<void> {
   const current = shortSchemaHash(hash);
-  // Single-column indexes don't make a version: one that differs from this
-  // one only in them is this one, and a migration between two such goes nowhere.
-  const same = new Set([current]);
-  for (const snapshot of snapshots)
-    if (await sameVersion(snapshot.schema, schema)) same.add(shortSchemaHash(snapshot.hash));
-  if (!migrations.some(({ fromHash, toHash }) => same.has(fromHash) && !same.has(toHash))) return;
+  if (!migrations.some((migration) => migration.fromHash === current)) return;
   // A version `migrations create` wrote only a snapshot for follows the one
   // before it whose rows it keeps.
   const steps = migrations.map(({ fromHash, toHash }) => ({ fromHash, toHash }));
@@ -1331,16 +1326,16 @@ async function refuseEarlierVersion(
   const timestamped = snapshots
     .filter((snapshot) => snapshot.timestamp)
     .sort((a, b) => (a.file < b.file ? -1 : 1));
-  const last = timestamped.map((entry) => same.has(shortSchemaHash(entry.hash))).lastIndexOf(true);
+  const last = timestamped.map((entry) => shortSchemaHash(entry.hash)).lastIndexOf(current);
   for (const [index, snapshot] of timestamped.entries()) {
     const hash = shortSchemaHash(snapshot.hash);
-    if (same.has(hash) || reached.has(hash)) continue;
+    if (hash === current || reached.has(hash)) continue;
     for (const before of timestamped.slice(0, index).reverse()) {
       if (!(await rowsPassUnchanged(before.schema, snapshot.schema))) continue;
       const fromHash = shortSchemaHash(before.hash);
       // One older than the current version's last snapshot came before the
       // undone edit, and may have been deployed.
-      if (!same.has(fromHash) || index > last) steps.push({ fromHash, toHash: hash });
+      if (fromHash !== current || index > last) steps.push({ fromHash, toHash: hash });
       break;
     }
   }
@@ -1349,7 +1344,7 @@ async function refuseEarlierVersion(
   for (let size = -1; size !== later.size;) {
     size = later.size;
     for (const { fromHash, toHash } of steps)
-      if (!same.has(toHash) && (same.has(fromHash) || later.has(fromHash))) later.add(toHash);
+      if (toHash !== current && (fromHash === current || later.has(fromHash))) later.add(toHash);
   }
   const removed = migrations.filter(
     ({ fromHash, toHash }) => later.has(fromHash) || later.has(toHash),
@@ -1357,7 +1352,7 @@ async function refuseEarlierVersion(
   const undone = `schema.ts is back at an earlier version of the schema (${current}), which these migrations lead away from:`;
   const list = (files: readonly string[]) => files.map((file) => `  migrations/${file}`).join("\n");
   // Another branch's versions lead into them too: deleting would strand those.
-  const merged = removed.some(({ fromHash }) => !same.has(fromHash) && !later.has(fromHash));
+  const merged = removed.some(({ fromHash }) => fromHash !== current && !later.has(fromHash));
   if (merged)
     throw new Error(
       `${undone}\n${list(removed.map(({ file }) => file))}\n` +
@@ -1588,6 +1583,7 @@ async function versionsBeside(
     | undefined,
   current: string,
   known: () => Promise<ReadonlySet<string>>,
+  migrations: () => Promise<readonly LoadedMigrationFile[]>,
   name: string,
 ): Promise<{ aside: ReadonlySet<string>; record: RecordedVersion[]; unrelated: boolean }> {
   const sorted = [...snapshots].sort((a, b) => (a.file < b.file ? -1 : 1));
@@ -1598,6 +1594,8 @@ async function versionsBeside(
   const order = [...migrated];
   const position = ({ hash }: SnapshotEntry) => order.indexOf(shortSchemaHash(hash));
   const anchors = sorted.filter(isMigrated).sort((a, b) => position(a) - position(b));
+  const declared = async (snapshot: SnapshotEntry) =>
+    snapshotEntries(migrationsDir, snapshot, snapshots, await migrations());
   const aside = new Set<string>();
   const record: RecordedVersion[] = [];
   const place = async (
@@ -1606,7 +1604,14 @@ async function versionsBeside(
     entries?: EncryptionEntries,
     follows?: string,
   ): Promise<boolean> => {
-    for (const anchor of anchors) if (await sameVersion(anchor.schema, version.schema)) return true;
+    // One that declares its encryption differently, a widened enum, is a step
+    // of its own, but only onwards: `generate` leads an older one on itself.
+    for (const anchor of anchors)
+      if (
+        (await sameVersion(anchor.schema, version.schema)) &&
+        ((snapshot && snapshot.file < anchor.file) || sameEntries(await declared(anchor), entries))
+      )
+        return true;
     const kept: SnapshotEntry[] = [];
     for (const anchor of anchors)
       if (await rowsPassUnchanged(anchor.schema, version.schema)) kept.push(anchor);
@@ -1643,8 +1648,7 @@ async function versionsBeside(
   };
   for (const snapshot of sorted) {
     if (isMigrated(snapshot) || snapshot.hash === current) continue;
-    const entries = await snapshotEntries(migrationsDir, snapshot, snapshots, []);
-    if (await place(snapshot, snapshot, entries)) aside.add(snapshot.hash);
+    if (await place(snapshot, snapshot, await declared(snapshot))) aside.add(snapshot.hash);
   }
   // One recorded already is beside the history too when migrations lead on
   // from another version with its rows, and none from it.
@@ -1689,6 +1693,7 @@ async function refuseStepBack(
   version: { hash: string; schema: WasmSchema },
   current: { hash: string; schema: WasmSchema },
   snapshots: readonly SnapshotEntry[],
+  migrated: ReadonlySet<string>,
 ): Promise<void> {
   const short = shortSchemaHash(current.hash);
   if (
@@ -1696,11 +1701,14 @@ async function refuseStepBack(
     (await sameVersion(version.schema, current.schema))
   )
     return;
-  let earlier = false;
-  for (const { hash, schema } of snapshots)
-    if (generated.history.includes(shortSchemaHash(hash)))
-      earlier ||= await sameVersion(schema, current.schema);
-  if (!earlier) return;
+  if (!generated.history.includes(short)) return;
+  // The migrations have the later one: they say what leads where.
+  for (const snapshot of snapshots)
+    if (
+      migrated.has(shortSchemaHash(snapshot.hash)) &&
+      (await sameVersion(snapshot.schema, version.schema))
+    )
+      return;
   const later = shortSchemaHash(version.hash);
   const files = snapshots
     .filter(({ hash }) => hash === version.hash)
@@ -1786,12 +1794,15 @@ export async function createMigration(options: {
   );
   let knownVersions: Promise<ReadonlySet<string>> | undefined;
   const known = () => (knownVersions ??= versionsWithMigrations(migrationsDir, options.loadModule));
+  let loadedMigrations: Promise<LoadedMigrationFile[]> | undefined;
+  const migrations = () =>
+    (loadedMigrations ??= loadMigrationFiles(migrationsDir, options.loadModule, true));
   const name = options.name ? normalizeMigrationName(options.name) : "unnamed";
   const version =
     options.generated &&
     (await snapshotFromVersion(options.generated.tables, options.generated.systemTablesVersion));
   if (options.generated && version)
-    await refuseStepBack(options.generated, version, current, snapshots);
+    await refuseStepBack(options.generated, version, current, snapshots, await known());
   const { aside, record, unrelated } = await versionsBeside(
     migrationsDir,
     snapshots,
@@ -1802,6 +1813,7 @@ export async function createMigration(options: {
     },
     current.hash,
     known,
+    migrations,
     name,
   );
   if (unrelated && baseline?.hash === current.hash)
@@ -1820,21 +1832,25 @@ export async function createMigration(options: {
     !(await sameVersion(baseline.schema, current.schema))
   ) {
     const latest = baseline;
-    const entries = await snapshotEntries(migrationsDir, latest, snapshots, []);
+    const entries = await snapshotEntries(migrationsDir, latest, snapshots, await migrations());
     for (const snapshot of [...timestamped].reverse())
       if (
         (await sameVersion(snapshot.schema, latest.schema)) &&
-        sameEntries(await snapshotEntries(migrationsDir, snapshot, snapshots, []), entries)
+        sameEntries(
+          await snapshotEntries(migrationsDir, snapshot, snapshots, await migrations()),
+          entries,
+        )
       )
         baseline = snapshot;
   }
-  // Back at a version the migrations lead to already, and none leads away
-  // from: `generate` takes it as it is.
+  // Back at a version the migrations have, but for single-column indexes: it
+  // needs no step, and one from the latest version would close a loop. Not if
+  // it came before that one itself: a store may hold the step on (#6776).
   let back = false;
   if (baseline && !(await rowsPassUnchanged(baseline.schema, current.schema)))
-    for (const { hash, schema } of snapshots)
-      if ((await known()).has(shortSchemaHash(hash)))
-        back ||= await sameVersion(schema, current.schema);
+    for (const { hash, file, schema } of snapshots)
+      if ((await known()).has(shortSchemaHash(hash)) && (await sameVersion(schema, current.schema)))
+        back ||= !snapshots.some((other) => other.hash === current.hash && other.file < file);
   // Up to beta.11, `migrations create` left only a snapshot for a change
   // `generate` then refused (#6773). Migrate from the version before it.
   const previous = timestamped.at(-2);
