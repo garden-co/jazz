@@ -12,7 +12,7 @@ test("the example builds cover every Next.js variant the release check tests", (
 });
 
 test("CI runs the example builds after the packages they install are built", () => {
-  const labels = planFor({ partition: "typescript-example-builds" }).map(({ label }) => label);
+  const labels = planFor({ partition: "typescript-examples" }).map(({ label }) => label);
   assert.equal(labels.at(-1), "example production builds");
   assert.ok(labels.indexOf("TypeScript consumers") < labels.length - 1);
 });
