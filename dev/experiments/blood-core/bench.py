@@ -87,6 +87,8 @@ def size():
 
 def compile():
     """From nothing, then after an edit to the core. SQLite is built already for both."""
+    # The copies are outside the repo, so name its Rust version.
+    toolchain = run(["rustup", "show", "active-toolchain"], HERE / "rust").split()[0]
     skip = shutil.ignore_patterns("target", "out", ".blood")
     for lang, cmds in {
         "blood": {"release": [BLOOD, "build", "--release", "-o", "app"]},
@@ -102,7 +104,7 @@ def compile():
                     for part in "blood", "rust":
                         shutil.copytree(HERE / part, f"{d}/{part}", ignore=skip)
                     # Blood caches what it built under the home directory.
-                    env = {"HOME": d} if lang == "blood" else {}
+                    env = {"HOME": d} if lang == "blood" else {"RUSTUP_TOOLCHAIN": toolchain}
                     timed = lambda: (t := time.time(), run(cmd, f"{d}/{lang}", **env), time.time() - t)[2]
                     cold.append(timed())
                     core = Path(d, lang, "core.blood" if lang == "blood" else "src/core.rs")

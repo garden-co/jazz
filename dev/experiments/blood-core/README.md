@@ -41,8 +41,8 @@ Blood 0.0.19, Rust 1.100.0 with mimalloc and overflow checks on (Blood always ch
 
 | Compile, SQLite built already | Blood | Rust, Cargo's release settings | Rust, fat LTO |
 | ----------------------------- | ----- | ------------------------------ | ------------- |
-| From nothing                  | 1.7 s | 4.4 s                          | 7.5 s         |
-| After an edit to the core     | 0.9 s | 0.7 s                          | 3.8 s         |
+| From nothing                  | 1.7 s | 4.2 s                          | 7.2 s         |
+| After an edit to the core     | 0.9 s | 0.7 s                          | 3.7 s         |
 
 The speeds use the fat LTO build. Rust's compile time from nothing includes mimalloc's C code.
 
