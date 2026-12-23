@@ -29,7 +29,7 @@ test("a bundle over budget fails before Cloudflare would refuse it", () => {
   assert.equal(receipt.problems.length, 1);
   assert.match(
     receipt.problems[0],
-    /over the 63\.0 MiB budget \(Cloudflare's limit is 64\.0 MiB\)/,
+    /over the 40\.0 MiB budget \(Cloudflare's limit is 64\.0 MiB\)/,
   );
 });
 
