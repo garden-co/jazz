@@ -121,7 +121,7 @@ performance improvement.
 An upgrade of TypeScript, Next.js, Expo or another build tool can break the
 examples' production builds while every merge-group check passes. Start the
 nightly tests on the upgrade's branch first; on a branch they run only those
-builds (about five minutes), installed fresh from npm:
+builds (about 13 minutes), installed fresh from npm:
 
 ```sh
 gh workflow run nightly-tests.yml --ref <branch>
