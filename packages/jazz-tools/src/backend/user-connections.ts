@@ -23,7 +23,9 @@ export interface UserConnectionOptions {
   /**
    * How long a read waits for a connection when every one is in use, in
    * milliseconds (default 5000), before it fails with a
-   * {@link UserConnectionLimitError}.
+   * {@link UserConnectionLimitError}. Also how long a read waits for the
+   * server to answer what the client and its other users wrote before it;
+   * then it goes ahead.
    */
   waitMs?: number;
 }

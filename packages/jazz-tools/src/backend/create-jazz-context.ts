@@ -380,50 +380,53 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
   }
 
   /**
-   * The writes the backend and the other users it acts for made so far that
-   * the server hasn't answered: a read from this store waits for them, as it
-   * would on one connection. Not for those of a user who waits for a
-   * connection, which would let one at the limit hold up everyone else.
+   * Which writes a read from this store that starts now waits for: those the
+   * backend and the other users it acts for made so far and the server hasn't
+   * answered, as it would on one connection. No one user may hold up the
+   * others: a write stops counting once its connection is down, and the read
+   * goes ahead after `waitMs`. One still queued for a connection never counts.
    */
   private writesElsewhere(): EarlierWrites | undefined {
     const root = this.parent ?? this;
-    const writes: Array<{ ended(): boolean; answered: (signal: AbortSignal) => Promise<void> }> =
-      [];
-    const links: NativeRuntimeAdapter[] = [];
+    const writes: Array<(stop: AbortSignal) => Promise<void> | undefined> = [];
     for (const source of [root, ...root.users]) {
       const { runtime } = source;
       if (source === this || !(runtime instanceof NativeRuntimeAdapter)) continue;
       const answered = runtime.pendingWritesAnswered();
       if (!answered) continue;
-      links.push(runtime);
-      const connected = () => source === root || root.connections.has(source);
-      writes.push({
-        ended: () => source.runtime !== runtime || source.isDisconnected || !connected(),
-        answered,
+      const lost = () =>
+        source.runtime !== runtime ||
+        source.isDisconnected ||
+        runtime.remoteLinkState() === "unavailable" ||
+        (source !== root && !root.connections.has(source));
+      writes.push((stop) => {
+        if (lost()) return undefined;
+        const ended = new AbortController();
+        const signal = AbortSignal.any([stop, ended.signal]);
+        runtime.onRemoteLinkStateChange(() => lost() && ended.abort(), signal);
+        return answered(signal)
+          .catch(() => undefined)
+          .finally(() => ended.abort());
       });
     }
     if (writes.length === 0) return undefined;
-    if (this.runtime instanceof NativeRuntimeAdapter) links.push(this.runtime);
+    const { waitMs } = root.connections.options;
+    const own = this.runtime;
     return {
       answered: async ({ signal, withinMs }) => {
         const stop = new AbortController();
         const end = () => stop.abort();
-        const timer = withinMs === undefined ? undefined : setTimeout(end, withinMs);
+        if (signal?.aborted) return;
         signal?.addEventListener("abort", end, { signal: stop.signal });
-        const check = () => {
-          const down = () => links.some((link) => link.remoteLinkState() === "unavailable");
-          if (signal?.aborted || writes.every(({ ended }) => ended())) end();
-          if (withinMs !== undefined && down()) end();
-        };
-        for (const link of links) link.onRemoteLinkStateChange(check, stop.signal);
-        check();
+        const timer = setTimeout(end, Math.min(waitMs, withinMs ?? waitMs));
+        if (withinMs !== undefined && own instanceof NativeRuntimeAdapter) {
+          // It shows local data as soon as its own link is down.
+          const check = () => own.remoteLinkState() === "unavailable" && end();
+          own.onRemoteLinkStateChange(check, stop.signal);
+          check();
+        }
         try {
-          await Promise.all(
-            writes.map(({ ended, answered }) =>
-              // What ends the wait early ends the read as it would have without it.
-              ended() ? undefined : answered(stop.signal).catch(() => undefined),
-            ),
-          );
+          await Promise.all(writes.map((answered) => answered(stop.signal)));
         } finally {
           clearTimeout(timer);
           end();

@@ -476,3 +476,27 @@ async fn a_read_ends_as_without_the_write_before_it_offline_and_at_the_limit() {
     world.relay.set_unreachable(false);
     world.end(job).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_takes_long_holds_up_other_users_reads_only_so_long() {
+    let world = World::start().await;
+    let brief = UserConnections::default().idle(LONG);
+    let job = world.job(brief.wait(Duration::from_millis(50))).await;
+    let as_b = acting_for(&job, "b").await;
+    bodies(&as_b).await;
+    // Longer than the test: it never arrives.
+    let delay = world.relay.upload_delay();
+    delay(LONG);
+    as_b.insert(NewNote::new(owner(&world.b), "a long upload"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    delay(Duration::ZERO);
+    // Connects only now: none of what it sends is held back.
+    let as_a = acting_for(&job, "a").await;
+    let read = tokio::time::timeout(Duration::from_secs(30), bodies(&as_a)).await;
+    assert_eq!(read.expect("the read goes ahead"), [""; 0]);
+    assert_eq!(job.sync_status().pending_uploads, 1);
+    world.relay.kick();
+    world.end(job).await;
+}

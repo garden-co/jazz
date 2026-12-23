@@ -180,12 +180,11 @@ pub trait ConnectionTurn {
     fn request(&self, keep: bool);
 }
 
-/// What a read from the server waits for first, given whether it shows local
-/// data once a link is down: the writes other clients of the same trusted
-/// client made before it, taken note of when called. `None` when the server
-/// answered them all. See [`JazzClient::read_after`].
+/// What a read from the server waits for first: the writes other clients of
+/// the same trusted client made before it, taken note of when called. `None`
+/// when the server answered them all. See [`JazzClient::read_after`].
 #[doc(hidden)]
-pub type WritesElsewhere = Rc<dyn Fn(bool) -> Option<LocalBoxFuture<'static, ()>>>;
+pub type WritesElsewhere = Rc<dyn Fn() -> Option<LocalBoxFuture<'static, ()>>>;
 
 /// What a client's connection carries: see [`JazzClient::activity`].
 #[doc(hidden)]
@@ -3192,7 +3191,7 @@ impl JazzClient {
     /// its host grants, waits for it; then for the writes other clients made
     /// before the work started. The guard is held until the work is done.
     async fn turn(&self) -> Result<Option<ReadGuard>> {
-        let earlier = self.earlier_writes(false);
+        let earlier = self.earlier_writes();
         let guard = self.connection_turn().await?;
         if let Some(earlier) = earlier {
             self.unless_waits_end(earlier.map(Ok)).await?;
@@ -3209,7 +3208,7 @@ impl JazzClient {
         if opts.tier == ReadTier::Remote {
             return self.turn().await;
         }
-        let earlier = self.earlier_writes(true);
+        let earlier = self.earlier_writes();
         let guard = self.connection_turn().await?;
         if let Some(earlier) = earlier {
             let started = tokio::time::Instant::now();
@@ -3231,9 +3230,9 @@ impl JazzClient {
         Ok(guard)
     }
 
-    fn earlier_writes(&self, local_first: bool) -> Option<LocalBoxFuture<'static, ()>> {
+    fn earlier_writes(&self) -> Option<LocalBoxFuture<'static, ()>> {
         let writes = self.shared.writes_elsewhere.borrow().clone()?;
-        writes(local_first)
+        writes()
     }
 
     /// Has this client's reads from the server wait for `writes`, those the
@@ -3251,20 +3250,13 @@ impl JazzClient {
         self.shared.db.pending_writes()
     }
 
-    /// Wait until the server answered `writes`, accepted or refused, or can't
-    /// any more. `or_down`: only until the link is down. Reports no refusal.
-    /// Not public API.
+    /// Wait until the server answered `writes`, accepted or refused, or the
+    /// link is down. Reports no refusal. Not public API.
     #[doc(hidden)]
-    pub async fn writes_answered(&self, writes: Vec<u64>, or_down: bool) {
-        let down = async {
-            match or_down {
-                true => self.link_down().await,
-                false => std::future::pending().await,
-            }
-        };
+    pub async fn writes_answered(&self, writes: Vec<u64>) {
         tokio::select! {
             _ = self.shared.settle_upstream(self.shared.db.writes_answered(writes)) => {}
-            () = down => {}
+            () = self.link_down() => {}
         }
     }
 
@@ -4931,6 +4923,37 @@ mod tests {
                 assert!(!client.is_connected());
                 tokio::task::yield_now().await;
                 assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+            })
+            .await;
+    }
+
+    /// Waiting for writes' answers ends when the link is lost before they
+    /// come, and at once while it is down.
+    #[tokio::test]
+    async fn waiting_for_answers_ends_once_the_link_is_down() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (fail, first) = oneshot::channel();
+                let (connector, _) = scripted(vec![first]);
+                let client = JazzClient::connect_with_native_transport(notes_context(), connector)
+                    .await
+                    .unwrap();
+                client.insert("notes", note("unsent")).unwrap();
+                let mut answered = Box::pin(client.writes_answered(client.unanswered_writes()));
+                for _ in 0..20 {
+                    assert!(futures::poll!(answered.as_mut()).is_pending());
+                    tokio::task::yield_now().await;
+                }
+                fail.send(Err(NativeTransportError::Retryable("refused".to_owned())))
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), answered)
+                    .await
+                    .expect("the wait ends with the link");
+                assert_eq!(client.unanswered_writes().len(), 1);
+                let again = client.writes_answered(client.unanswered_writes());
+                tokio::time::timeout(Duration::from_secs(5), again)
+                    .await
+                    .expect("a link that is down is not waited for");
             })
             .await;
     }

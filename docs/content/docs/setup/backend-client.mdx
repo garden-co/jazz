@@ -302,9 +302,12 @@ Handles for the same user, login and claims share one connection.
   `"remote"` tier when you need to know that the server answered.
 - **Reads see earlier writes.** A `"remote"` read, a transaction's first read and a live read's first
   callback include what the client and its other users wrote before it, even if nobody waited for
-  those writes: the read first waits until the server has answered them. It doesn't wait for a write
-  that is still queued at the connection limit, or once a connection is down. A `"local-first"` read
-  on the client's own `db` doesn't include its users' writes.
+  those writes: the read first waits until the server has answered them. It stops waiting for a write
+  whose connection is lost, and goes ahead after 5 seconds (`waitMs`), so one slow upload can't hold
+  up every reader. It never waits for a write that is still queued at the connection limit.
+- **Unsent writes stay in their own store.** A user's `"local-first"` reads don't show what the
+  client's own `db` or other users have written until the server sends it, and `"local-first"` reads
+  on the client's `db` don't show what its users have written.
 - **Their number is limited.** A client keeps at most 256 users' connections open, and 16 for one
   user (who has more than one only with different claims). At the limit, the one unused for longest
   closes for the next user. When all are in use, a read waits up to 5 seconds for one, then fails
@@ -332,7 +335,7 @@ const session = await createJazzClient({
     idleMs: 30_000, // how long an unused connection stays open
     max: 256, // open connections, for all users
     maxPerUser: 16, // open connections for one user
-    waitMs: 5_000, // how long a read waits when all are in use
+    waitMs: 5_000, // how long a read waits for a connection, or for earlier writes
   },
 });
 ```

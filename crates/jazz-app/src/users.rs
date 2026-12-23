@@ -41,6 +41,8 @@ pub struct UserConnections {
     pub max_per_user: usize,
     /// How long a read waits for a connection when every one is in use
     /// (default 5 s), before it fails with [`Error::UserConnectionLimit`].
+    /// Also how long a read waits for the server to answer what the client
+    /// and its other users wrote before it; then it goes ahead.
     pub wait: Duration,
 }
 
@@ -309,13 +311,10 @@ impl<C: Connection> Pool<C> {
             .collect()
     }
 
-    fn is_online(&self) -> bool {
-        !self.state.borrow().offline
-    }
-
     /// Whether `id` holds a place now, online.
     fn is_connected(&self, id: u64) -> bool {
-        self.is_online() && self.state.borrow().open.contains(&id)
+        let state = self.state.borrow();
+        !state.offline && state.open.contains(&id)
     }
 
     pub(crate) fn any(&self) -> bool {
@@ -883,13 +882,15 @@ pub(crate) fn start(main: &JazzClient, options: UserConnections, renew: Box<dyn 
     USERS.with(|here| *here.borrow_mut() = Some(users));
 }
 
-/// The writes `reader`'s reads wait for (`None`: the trusted client's own):
+/// Which writes `reader`'s reads wait for (`None`: the trusted client's own):
 /// those the trusted client and its other users made so far and the server
-/// hasn't answered, as on one connection. Not those of a user who waits for
-/// a connection, which would let one at the limit hold up everyone else.
+/// hasn't answered, as on one connection. No one user may hold up the others:
+/// a write stops counting once its connection is down, and the read goes
+/// ahead after [`UserConnections::wait`]. One still queued for a connection
+/// never counts.
 fn writes_elsewhere(users: &Rc<Users>, reader: Option<u64>) -> WritesElsewhere {
     let users = Rc::downgrade(users);
-    Rc::new(move |or_down| {
+    Rc::new(move || {
         let users = users.upgrade()?;
         let main = reader.map(|_| (users.main.clone(), users.main.unanswered_writes()));
         let main = main.filter(|(_, writes)| !writes.is_empty());
@@ -904,24 +905,26 @@ fn writes_elsewhere(users: &Rc<Users>, reader: Option<u64>) -> WritesElsewhere {
             return None;
         }
         let pool = Rc::downgrade(&users.pool);
+        let wait = users.pool.options.wait;
+        let answered = async move {
+            let main = async {
+                if let Some((main, writes)) = main {
+                    main.writes_answered(writes).await;
+                }
+            };
+            let others = others.into_iter().map(|(id, writes, user)| {
+                let connected = pool.upgrade().is_some_and(|pool| pool.is_connected(id));
+                async move {
+                    if connected {
+                        user.client.writes_answered(writes).await;
+                    }
+                }
+            });
+            futures_util::future::join(main, futures_util::future::join_all(others)).await;
+        };
         Some(
             async move {
-                let main = async {
-                    if let Some((main, writes)) = main
-                        && pool.upgrade().is_some_and(|pool| pool.is_online())
-                    {
-                        main.writes_answered(writes, or_down).await;
-                    }
-                };
-                let others = others.into_iter().map(|(id, writes, user)| {
-                    let connected = pool.upgrade().is_some_and(|pool| pool.is_connected(id));
-                    async move {
-                        if connected {
-                            user.client.writes_answered(writes, or_down).await;
-                        }
-                    }
-                });
-                futures::future::join(main, futures::future::join_all(others)).await;
+                let _ = tokio::time::timeout(wait, answered).await;
             }
             .boxed_local(),
         )

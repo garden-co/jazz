@@ -817,9 +817,10 @@ export interface ConnectionTurn {
 /** @internal The writes other clients of the same backend made before a read. */
 export interface EarlierWrites {
   /**
-   * Resolves once the server answered them, accepted or refused, or none of
-   * them can reach it now. It never rejects. `withinMs` is for a read that
-   * shows local data after that long, or as soon as a link is down.
+   * Resolves once the server answered them, accepted or refused, or they no
+   * longer hold the read up: a lost connection, or the limit on the wait. It
+   * never rejects. `withinMs` is for a read that shows local data after that
+   * long, or as soon as its own link is down.
    */
   answered(options: { signal?: AbortSignal; withinMs?: number }): Promise<void>;
 }

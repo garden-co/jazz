@@ -28,7 +28,9 @@ const LONG = 600_000;
 async function startGate(serverUrl: string) {
   const { port, hostname } = new URL(serverUrl);
   const clients: Socket[] = [];
+  let refusing = false;
   const server = createServer((client) => {
+    if (refusing) return void client.destroy();
     clients.push(client);
     const target = connect(Number(port), hostname);
     client.pipe(target).pipe(client);
@@ -48,6 +50,11 @@ async function startGate(serverUrl: string) {
   return {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     clients,
+    /** `lost` close, and nothing opens in their place. */
+    drop(lost: readonly Socket[]) {
+      refusing = true;
+      for (const client of lost) client.destroy();
+    },
     /** The server goes away. */
     down,
   };
@@ -71,7 +78,7 @@ const titles = (rows: readonly { title: string }[]) => rows.map((row) => row.tit
 const read = async (db: Db) => titles(await db.all(app.entries));
 
 /** Opens a client, and holds what it sends from here on, until the returned call. */
-async function held(open: () => Db): Promise<[Db, () => void]> {
+async function held(open: () => Db): Promise<[Db, () => void, readonly Socket[]]> {
   const before = gate.clients.length;
   const db = open();
   await db.all(app.entries);
@@ -80,7 +87,7 @@ async function held(open: () => Db): Promise<[Db, () => void]> {
   const own = opened.length ? opened : [...gate.clients];
   expect(own.length).toBeGreaterThan(0);
   for (const client of own) client.pause();
-  return [db, () => own.forEach((client) => client.resume())];
+  return [db, () => own.forEach((client) => client.resume()), own];
 }
 
 /** Enough round trips on `db`'s connection for whatever does not wait to have ended. */
@@ -220,16 +227,50 @@ it("once the server is gone, reads end as they do without a write before them", 
   await expect(read(bob)).rejects.toThrow();
 });
 
+it("a write whose connection is lost no longer holds up other users", async () => {
+  await start({ waitMs: LONG });
+  const bob = user("bob");
+  await read(bob);
+  const [alice, , connections] = await held(() => user("alice"));
+  alice.insert(app.entries, { title: "unsent" });
+  const reading = follow(read(bob));
+  await roundTrips();
+  expect(reading.ended).toBe(false);
+  gate.drop(connections);
+  expect(await reading.work).toEqual([]);
+  // Nor while its connection is still trying to come back.
+  expect(await read(bob)).toEqual([]);
+  expect(alice.getSyncStatus().pendingUploads).toBe(1);
+});
+
+it("a write that takes long holds up other users for `waitMs` at most", async () => {
+  await start({ waitMs: 50 });
+  const bob = user("bob");
+  await read(bob);
+  const [alice, release] = await held(() => user("alice"));
+  alice.insert(app.entries, { title: "a long upload" });
+  expect(await read(bob)).toEqual([]);
+  release();
+});
+
 it("a write queued for a connection holds up no user who has one", async () => {
-  await start({ max: 1, waitMs: 1 });
-  const [alice, bob, carol] = [user("alice"), user("bob"), user("carol")];
-  let first!: () => void;
-  const opened = new Promise<void>((resolve) => (first = resolve));
-  const stop = alice.subscribe(app.entries, () => first());
-  await opened;
+  await start({ max: 1, waitMs: LONG });
+  const [alice, bob] = [user("alice"), user("bob")];
+  const opened = Promise.withResolvers<void>();
+  const stop = alice.subscribe(app.entries, () => opened.resolve());
+  await opened.promise;
   bob.insert(app.entries, { title: "queued" });
   expect(await read(alice)).toEqual([]);
-  // One who needs a connection too fails at the limit, as without the write.
+  stop();
+});
+
+it("one who needs a connection too fails at the limit, as without the write", async () => {
+  await start({ max: 1, waitMs: 1 });
+  const [alice, bob, carol] = [user("alice"), user("bob"), user("carol")];
+  const opened = Promise.withResolvers<void>();
+  const stop = alice.subscribe(app.entries, () => opened.resolve());
+  await opened.promise;
+  bob.insert(app.entries, { title: "queued" });
   const failed = await read(carol).catch((error: unknown) => error);
   expect(isUserConnectionLimitError(failed)).toBe(true);
   stop();
