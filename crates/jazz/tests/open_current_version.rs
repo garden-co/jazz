@@ -429,3 +429,32 @@ fn offline_writes_survive_the_app_moving_to_another_version() {
         assert_eq!(read(&carol, row, &["title", "old"]), ["a2", old], "{label}");
     }
 }
+
+/// What the tooling computes is committed with the app and read by later
+/// releases, so its encoding is pinned: alice opens by the bytes an earlier
+/// build wrote. A change of its meaning takes another `format` (which an
+/// older or newer build then ignores, opening along the migrations) and a
+/// new fixture beside this one. `JAZZ_UPDATE_FIXTURES=1` writes it.
+#[test]
+fn the_shipped_encoding_is_pinned() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/current_version_v1.json");
+    let versions = versions();
+    let migrations = Migrations {
+        schemas: versions[..3].to_vec(),
+        lenses: lenses(&versions)[..3].to_vec(),
+    };
+    let current = block_on(current_version(&versions[3], &migrations)).unwrap();
+    let computed = serde_json::to_string_pretty(&current).unwrap() + "\n";
+    if std::env::var_os("JAZZ_UPDATE_FIXTURES").is_some() {
+        std::fs::write(&path, &computed).unwrap();
+    }
+    let pinned = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(computed, pinned);
+
+    let alice = config(3, 0xa1, false).with_current_version(serde_json::from_str(&pinned).unwrap());
+    let alice = block_on(Db::open(alice)).unwrap();
+    block_on(alice.become_replica());
+    assert_eq!(alice.skipped_versions_for_test(), 3);
+    let row = insert(&alice, &[("name", "plan"), ("label", "plan")]);
+    assert_eq!(read(&alice, row, &["name", "label", "rank"]).len(), 3);
+}

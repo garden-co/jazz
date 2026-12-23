@@ -26,6 +26,10 @@ code that defines its format.
   including inside other messages. Old readers reject the v1 marker as an
   invalid UTF-8 table name. Upgrade serving replicas before using cursors.
   Query shape identity is independent of this framing.
+- `current_version_v1.json`: what `jazz-tools generate` ships for an app's
+  current version (`jazz-db` `current.rs`, `format` 1), by which a fresh
+  in-memory store opens without the app's earlier versions. A reader ignores
+  another `format` and opens along the migrations instead.
 - `relation_query_postcard.json`: relation IR postcard bytes
   (`jazz-model` `relation_codec.rs`, `ir.test.ts`).
 - `relation_shape_id_preimage.json`: canonical shape-identity preimages

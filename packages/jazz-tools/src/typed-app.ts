@@ -1516,8 +1516,6 @@ export interface CompiledAppSchema {
   /** Every version the app ships, oldest first, the current one last. */
   readonly schemas: ClientMigrations["schemas"];
   readonly migrations: ClientMigrations["migrations"];
-  /** See {@link ClientMigrations.currentVersion}. */
-  readonly currentVersion?: unknown;
   /** Computed fields: table → field → the columns it is computed from. */
   readonly computed?: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>;
   /** Transformed columns: table → column → transform name. */
@@ -1635,6 +1633,12 @@ export type BindAppOptions<TTypes extends SchemaLike, TTransforms extends Transf
   /** `"sha256:<hex>"` of the `jazz.app.json` the bindings were generated from. */
   readonly source: string;
   readonly schema: CompiledAppSchema;
+  /**
+   * What `jazz-tools generate` computed from the schema's migrations for its
+   * current version (see `ClientMigrations.currentVersion`). Beside `schema`,
+   * not in it: only a client's in-memory store reads it.
+   */
+  readonly currentVersion?: unknown;
   readonly relations?: CompiledRelations;
 } & ComputedOption<TTypes> &
   TransformsOption<TTypes, TTransforms>;
@@ -1674,12 +1678,12 @@ export function bindApp<TTypes extends SchemaLike, TTransforms extends Transform
   if (!options || typeof options !== "object" || !options.schema) {
     throw new TypeError(`bindApp: expected the options jazz.generated.ts passes; ${REGENERATE}.`);
   }
-  const { source, schema } = options;
+  const { source, schema, currentVersion } = options;
   if (typeof source !== "string" || !/^sha256:[0-9a-f]{64}$/.test(source)) {
     throw new TypeError(`bindApp: \`source\` must be "sha256:<hex>"; ${REGENERATE}.`);
   }
   const wasmSchema = currentTables(schema, options.relations);
-  const { schemas, migrations, currentVersion } = schema;
+  const { schemas, migrations } = schema;
   shipMigrations(wasmSchema, {
     schemas,
     migrations,

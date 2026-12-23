@@ -137,35 +137,42 @@ impl Compiled {
     /// `{ current, schemas: [{ hash, schema }], migrations }` in the
     /// engine's serde forms, which `published::client_migrations` reads.
     pub fn to_json(&self) -> Json {
-        let schemas = self
-            .schemas
+        let mut fields = vec![
+            ("current".into(), Json::string(self.current.to_string())),
+            ("schemas".into(), serde(&self.published_schemas())),
+            ("migrations".into(), serde(&self.migrations)),
+        ];
+        if let Some(encryption) = &self.encryption {
+            fields.push(("encryption".into(), serde(encryption)));
+        }
+        Json::Object(fields)
+    }
+
+    /// What a client's fresh in-memory store keeps of the history, so that
+    /// it opens by this alone ([`published::current_version`]). `None`
+    /// without migrations, and for a history no store can take: the client
+    /// refuses that as it opens along the migrations.
+    pub fn current_version(&self) -> Option<Json> {
+        if self.migrations.is_empty() {
+            return None;
+        }
+        let bundle = ClientMigrations {
+            schemas: self.published_schemas(),
+            migrations: self.migrations.clone(),
+        };
+        published::current_version(&bundle, &self.current.to_string())
+            .ok()
+            .map(|version| from_serde(&version))
+    }
+
+    fn published_schemas(&self) -> Vec<PublishedSchema> {
+        self.schemas
             .iter()
             .map(|(hash, schema)| PublishedSchema {
                 hash: hash.to_string(),
                 schema: schema.clone(),
             })
-            .collect::<Vec<_>>();
-        let mut fields = vec![
-            ("current".into(), Json::string(self.current.to_string())),
-            ("schemas".into(), serde(&schemas)),
-            ("migrations".into(), serde(&self.migrations)),
-        ];
-        // What a client's fresh store keeps of the history: it opens by
-        // this alone. A history no store can take is left for the client to
-        // refuse, as it opens along the migrations.
-        if !self.migrations.is_empty() {
-            let bundle = ClientMigrations {
-                schemas,
-                migrations: self.migrations.clone(),
-            };
-            if let Ok(version) = published::current_version(&bundle, &self.current.to_string()) {
-                fields.push(("currentVersion".into(), from_serde(&version)));
-            }
-        }
-        if let Some(encryption) = &self.encryption {
-            fields.push(("encryption".into(), serde(encryption)));
-        }
-        Json::Object(fields)
+            .collect()
     }
 
     /// The current version's encryption entries.

@@ -404,7 +404,8 @@ pub fn generate(app: &App) -> Result<String, CodegenError> {
 }
 
 /// The `bindApp` options as JSON, without the callbacks:
-/// `{ source, schema: { current, schemas, migrations, computed?, transforms? }, relations }`.
+/// `{ source, schema: { current, schemas, migrations, computed?, transforms? },
+/// currentVersion?, relations }`.
 pub fn bind_options(app: &App) -> Json {
     let mut schema = match app.compiled.to_json() {
         Json::Object(entries) => entries,
@@ -482,11 +483,16 @@ pub fn bind_options(app: &App) -> Json {
             )
         })
         .collect();
-    Json::Object(vec![
+    let mut options = vec![
         ("source".into(), Json::string(&app.source)),
         ("schema".into(), Json::Object(schema)),
-        ("relations".into(), Json::Object(relations)),
-    ])
+    ];
+    // Beside the schema, whose readers refuse a field they don't know.
+    if let Some(current_version) = app.compiled.current_version() {
+        options.push(("currentVersion".into(), current_version));
+    }
+    options.push(("relations".into(), Json::Object(relations)));
+    Json::Object(options)
 }
 
 fn block(out: &mut String, indent: usize, key: &str, lines: &[String]) {
