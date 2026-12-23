@@ -12,6 +12,8 @@
  */
 import { appendFileSync } from "node:fs";
 
+import { githubGet } from "./github-get.mjs";
+
 export const PREVIEW_WORKFLOW = "preview-jazz-tools-alpha-release.yml";
 
 /**
@@ -49,18 +51,6 @@ export function previewDecision(runs) {
   return { state: "missing" };
 }
 
-async function api(path) {
-  const response = await fetch(`https://api.github.com/repos/${process.env.REPO}/${path}`, {
-    headers: {
-      accept: "application/vnd.github+json",
-      authorization: `Bearer ${process.env.GH_TOKEN}`,
-      "x-github-api-version": "2022-11-28",
-    },
-  });
-  if (!response.ok) throw new Error(`GET ${path} failed: ${response.status}`);
-  return response.json();
-}
-
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function awaitPreview({
@@ -75,13 +65,13 @@ async function awaitPreview({
   for (;;) {
     let runs;
     if (pinnedRunId) {
-      runs = [await api(`actions/runs/${pinnedRunId}`)];
+      runs = [await githubGet(`actions/runs/${pinnedRunId}`)];
       const mismatch = previewRunMismatch(runs[0], { headSha, headBranch });
       if (mismatch) throw new Error(mismatch);
     } else {
       const query = new URLSearchParams({ head_sha: headSha, branch: headBranch, per_page: "20" });
       runs = (
-        await api(`actions/workflows/${PREVIEW_WORKFLOW}/runs?${query}`)
+        await githubGet(`actions/workflows/${PREVIEW_WORKFLOW}/runs?${query}`)
       ).workflow_runs.filter((run) => !previewRunMismatch(run, { headSha, headBranch }));
     }
     const decision = previewDecision(runs);

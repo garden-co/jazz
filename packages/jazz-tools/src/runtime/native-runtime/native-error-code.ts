@@ -155,21 +155,6 @@ export function nativeCoreErrorReason(error: unknown): NativeCoreErrorReason | u
 }
 
 /**
- * Whether an update failed because this replica does not hold the row. The
- * core gives other `not_observed` failures the same code (a missing space
- * key, a merge whose inputs are pending, catalogue identities not synced
- * yet), and a synchronous NAPI throw carries no reason to tell most of them
- * apart, so this reads the core's own message.
- */
-export function isRowNotHeld(error: unknown): boolean {
-  if (nativeCoreErrorCode(error) !== "not_observed" || !(error instanceof Error)) return false;
-  return (
-    /needs the current row, but row \S+ is not loaded locally/.test(error.message) ||
-    /(?:large-value cell|the edited row) is not observed/.test(error.message)
-  );
-}
-
-/**
  * The core's refusal of a session's update or upsert of a row it may not
  * read or that does not exist, as a synchronous write throws it. A caller
  * that decides the same refusal itself (no row came back from the read
