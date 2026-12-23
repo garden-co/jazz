@@ -9,13 +9,22 @@ import type { TestPermissionsFile } from "jazz-tools/testing";
 type AppPermissionsFile = CreateJazzOptions["permissions"] & TestPermissionsFile;
 
 export { app } from "./app/jazz.generated.ts";
+import { app as encryptedApp } from "../../../jazz-tools/tests/fixtures/encrypted/jazz.generated.ts";
 
 const permissionsFile = (name: string): AppPermissionsFile =>
-  JSON.parse(readFileSync(new URL(`./app/${name}`, import.meta.url), "utf8")) as AppPermissionsFile;
+  JSON.parse(readFileSync(new URL(name, import.meta.url), "utf8")) as AppPermissionsFile;
 
 // Embedded Inspector hosts are ordinary sessions and must be able to read.
-export const permissions = permissionsFile("jazz.permissions.json");
+export const permissions = permissionsFile("./app/jazz.permissions.json");
 
 // Standalone Inspector admin reads must use SYSTEM authority rather than
 // succeeding only because the application happens to allow public reads.
-export const standalonePermissions = permissionsFile("standalone.permissions.json");
+export const standalonePermissions = permissionsFile("./app/standalone.permissions.json");
+
+// jazz-tools' own fixture of an app with end-to-end encrypted columns.
+export const encrypted = {
+  app: encryptedApp,
+  permissions: permissionsFile(
+    "../../../jazz-tools/tests/fixtures/encrypted/jazz.permissions.json",
+  ),
+};
