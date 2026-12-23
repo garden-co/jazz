@@ -11,6 +11,9 @@
     },
     "ios": {
       "bundleIdentifier": "dev.jazz.stresstest.expo"
+    },
+    "experiments": {
+      "tsconfigPaths": false
     }
   }
 }
