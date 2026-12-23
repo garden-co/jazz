@@ -13,6 +13,7 @@ use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::ids::SchemaVersionId;
+use crate::null_defaults::{NullDefault, NullDefaults};
 use crate::options::{Error, ErrorCode};
 use crate::protocol::{LensOp, MigrationLens};
 use crate::records::{Value, ValueType};
@@ -112,6 +113,9 @@ pub struct LensEffects {
     columns: BTreeMap<(String, String), String>,
     /// Copied columns: (target table, copy) -> source column.
     pub(crate) copies: BTreeMap<(String, String), String>,
+    /// Optional columns the target requires: (target table, target name) ->
+    /// what it reads a null as (see [`crate::null_defaults`]).
+    pub(crate) required: BTreeMap<(String, String), Value>,
 }
 
 impl LensEffects {
@@ -166,6 +170,11 @@ impl LensEffects {
                             ));
                         }
                         effects.tables.insert(to.clone(), from.clone());
+                    }
+                    LensOp::RequireColumn { column, default } => {
+                        effects
+                            .required
+                            .insert((target.clone(), column.clone()), default.clone());
                     }
                     other => return Err(unsupported(format!("lens op {other:?}"))),
                 }
@@ -263,6 +272,11 @@ pub(crate) struct Names {
     confirmed: HashMap<SchemaVersionId, [u8; 16]>,
     /// Every stored enum column's tags.
     tags: TagRegistry,
+    /// What versions read nulls of columns they require as. Copied to the
+    /// shared [`TagRegistry::null_defaults`] when these names become the
+    /// store's ([`Self::publish_null_defaults`]), so names put back after a
+    /// failure put the defaults back with them.
+    null_defaults: NullDefaults,
     /// By (stored table, stored column): an enum column's default by name,
     /// where its `ADD COLUMN` default tag is stale (`_jazz_enum_defaults`).
     enum_defaults: std::cell::RefCell<BTreeMap<(String, String), String>>,
@@ -280,6 +294,11 @@ fn collision(what: String, stored: &str) -> Error {
     )
 }
 
+/// Whether two types differ at most in being optional.
+fn same_but_optional(a: &ValueType, b: &ValueType) -> bool {
+    crate::values::unwrap_nullable_type(a) == crate::values::unwrap_nullable_type(b)
+}
+
 fn schema_error(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::Schema, message)
 }
@@ -292,7 +311,11 @@ impl Names {
         conn.execute_batch(crate::catalogue::DDL)
             .await
             .map_err(storage)?;
-        let mut names = Self::default();
+        let mut names = Self {
+            null_defaults: NullDefaults::load(conn).await?,
+            ..Self::default()
+        };
+        names.publish_null_defaults();
         let bad = |what: &str| Error::new(ErrorCode::Storage, format!("bad {what}"));
         let mut by_n = HashMap::new();
         let mut statement = conn
@@ -518,6 +541,52 @@ impl Names {
             self.lens_cells.push(cell);
         }
         Ok(())
+    }
+
+    /// What versions read nulls of columns they require as.
+    pub(crate) fn null_defaults(&self) -> &NullDefaults {
+        &self.null_defaults
+    }
+
+    /// Take `defaults`, in memory: [`NullDefaults::record`] writes them.
+    pub(crate) fn add_null_defaults(&mut self, defaults: &[NullDefault]) -> Result<(), Error> {
+        for default in defaults {
+            self.null_defaults.add(default.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Make these names' null defaults the ones every schema of the store
+    /// reads by.
+    pub(crate) fn publish_null_defaults(&self) {
+        let shared = self.tags.null_defaults();
+        if *shared.borrow() != self.null_defaults {
+            shared.replace(self.null_defaults.clone());
+            crate::values::tags_changed();
+        }
+    }
+
+    /// Whether `schema`'s `column` may use a stored column of type `stored`:
+    /// one of its own type, or one that differs only in optionality where
+    /// each version requiring it reads nulls as a default.
+    pub(crate) fn fits_stored(
+        &self,
+        schema: &Schema,
+        table: &crate::values::Table,
+        column: &Column,
+        stored: &ValueType,
+    ) -> bool {
+        let known = self.null_defaults.has_column(&table.stored, &column.stored);
+        let reads_nulls = column.nullable()
+            || self
+                .null_defaults
+                .of(&schema.version, &table.stored, &column.stored)
+                .is_some();
+        if known {
+            reads_nulls && same_but_optional(stored, &column.stored_type())
+        } else {
+            *stored == column.stored_type()
+        }
     }
 
     /// Whether any lens recorded cells to fill.
@@ -800,7 +869,7 @@ impl Names {
             for column in &table.columns {
                 if self
                     .stored_type(&table.stored, &column.stored)
-                    .is_some_and(|ty| *ty != column.stored_type())
+                    .is_some_and(|ty| !self.fits_stored(schema, table, column, ty))
                 {
                     return Err(unsupported(format!(
                         "changing the type of {}.{}",
@@ -1354,10 +1423,19 @@ impl Names {
                 // is stored with is a new column: values of one type are
                 // never read as another's. The rows already stored have no
                 // value in it, so a required one needs a default.
+                // An optional one a lens made required keeps its stored
+                // column: each side reads the nulls its own way.
                 let retyped = source_columns
                     .and_then(|columns| columns.get(from))
-                    .and_then(|stored_column| self.stored_type(&stored, stored_column))
-                    .is_some_and(|ty| *ty != column.stored_type());
+                    .and_then(|kept| Some((kept, self.stored_type(&stored, kept)?)))
+                    .is_some_and(|(kept, ty)| {
+                        let changes = effects
+                            .required
+                            .contains_key(&(name.clone(), column.name.clone()))
+                            || self.null_defaults.has_column(&stored, kept);
+                        *ty != column.stored_type()
+                            && !(changes && same_but_optional(ty, &column.stored_type()))
+                    });
                 if retyped
                     && !column.nullable()
                     && column.default.is_none()

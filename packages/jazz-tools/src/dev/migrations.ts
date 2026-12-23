@@ -272,13 +272,13 @@ function renderColumnOperationExpression(
  * schema, so it cannot deploy.
  */
 export const UNFILLED_STUB_TODO =
-  /\/\/ TODO: ((?:Added|Removed)(?: required)? column "([^"]+)" (?:needs an explicit (?:default|backwardsDefault)|may be a rename of [^:]+:[^\n]*)\.)/;
+  /\/\/ TODO: ((?:Added|Removed|Kept)(?: required)? column "([^"]+)" (?:needs an explicit (?:default|backwardsDefault)|may be a rename of [^:]+:[^\n]*|becomes required:[^\n]*)\.)/;
 
 /**
  * What a migration between two snapshots does, as Rust decides it
  * (jazz-napi `migrationDiff`, the diff `jazz.app.json`'s `migrations create`
- * writes too). It refuses a change no step does (a kept column's type or
- * optionality, a reference moving to another table).
+ * writes too). It refuses a change no step does (a kept column's type,
+ * a required column becoming optional, a reference moving to another table).
  */
 export interface MigrationDiff {
   createTables: string[];
@@ -297,7 +297,8 @@ export type MigrationDiffStep =
   | { step: "add"; column: string; needsDefault: boolean }
   | { step: "drop"; column: string; needsBackwardsDefault: boolean }
   | { step: "maybeRenamed"; column: string; candidates: string[] }
-  | { step: "maybeRenamedAway"; column: string };
+  | { step: "maybeRenamedAway"; column: string }
+  | { step: "require"; column: string; needsDefault: boolean };
 
 async function migrationDiff(fromSchema: WasmSchema, toSchema: WasmSchema): Promise<MigrationDiff> {
   const napi = await jazzNapi();
@@ -375,6 +376,20 @@ function renderTableSteps(
           step.needsBackwardsDefault
             ? `// TODO: Removed required column ${name} needs an explicit backwardsDefault.`
             : `${name}: ${renderColumnOperationExpression("drop", descriptor, fill(descriptor))},`,
+        );
+        break;
+      }
+      case "require": {
+        const descriptor = column(toTable, step.column);
+        lines.push(
+          step.needsDefault
+            ? `// TODO: Kept column ${name} becomes required: give it the step ` +
+                `m.require({ default: ... }), ` +
+                (descriptor.references
+                  ? `the id of the ${JSON.stringify(descriptor.references)} row its nulls point to ` +
+                    `from now on, which must exist wherever the app runs.`
+                  : `the value its nulls read as from now on.`)
+            : `${name}: m.require({ default: ${fill(descriptor)} }),`,
         );
         break;
       }

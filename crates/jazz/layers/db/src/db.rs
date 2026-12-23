@@ -1662,6 +1662,62 @@ fn default_fits(column: &crate::values::Column, value: &Value) -> bool {
     }
 }
 
+/// What a lens gives as a column's null default, as a cell (an enum's
+/// variants by name), if the column can have one.
+fn null_default_cell(
+    table: &Table,
+    column: &crate::values::Column,
+    default: &Value,
+) -> Result<Sql, Error> {
+    let what = || format!("{}.{}", table.name, column.name);
+    let kind = if table.branch_by.contains(&column.name) {
+        Some("branch column")
+    } else if column.merge != crate::schema::MergeStrategy::Lww {
+        Some("merging column (a counter, g-set or merged text)")
+    } else {
+        None
+    };
+    if let Some(kind) = kind {
+        return Err(unsupported(format!("making {kind} {} required", what())));
+    }
+    let mut default = default;
+    while let Value::Nullable(Some(inner)) = default {
+        default = inner;
+    }
+    let bad = |why: &str| schema_error(format!("the default for a null in {} {why}", what()));
+    let mut required = column.clone();
+    while let ValueType::Nullable(inner) = &required.ty {
+        required.ty = (**inner).clone();
+    }
+    if matches!(default, Value::Nullable(None)) {
+        return Err(bad("must not itself be null"));
+    }
+    if !default_fits(&required, default) {
+        return Err(bad("is not a value of the column"));
+    }
+    let cell = crate::values::to_sql(default)?.ok_or_else(|| bad("must not be NaN"))?;
+    // It is part of the statements and indexes that read the column.
+    if let Sql::Text(bytes) | Sql::Blob(bytes) = &cell
+        && bytes.len() > crate::large::inline_max(&required)
+    {
+        return Err(bad("is too long"));
+    }
+    if let Sql::Text(bytes) = &cell
+        && bytes.contains(&0)
+    {
+        return Err(bad("must not contain a NUL character"));
+    }
+    Ok(cell)
+}
+
+/// A column's null default can't be changed once a version reads by one.
+fn other_null_default(table: &Table, column: &crate::values::Column) -> Error {
+    schema_error(format!(
+        "{}.{} already reads a null as another default in the version this migration starts from; use that default",
+        table.name, column.name
+    ))
+}
+
 /// Run a script of statements one at a time. SQLite's statement length
 /// limit applies to the whole text handed to one prepare, and schema DDL
 /// outgrows Durable Object SQLite's 100 KB.
@@ -5211,6 +5267,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let inner = self.inner.without_overlay();
             let (physical, names, admitted, owner, owner_version) = saved;
             inner.physical.replace(physical);
+            names.publish_null_defaults();
             inner.retention_by_version.borrow_mut().clear();
             inner.names.replace(names);
             inner.admitted.replace(admitted);
@@ -5345,20 +5402,28 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 copies.extend(effects.copies);
             }
             let base = inner.owner().names();
-            let mut target = inner.names().resolve(&schema, lenses, Some(&base))?;
+            let mut names = inner.names();
+            let mut target = names.resolve(&schema, lenses, Some(&base))?;
             let cells = inner.lens_cells(&target, lenses)?;
+            let nulls = inner.lens_null_defaults(&target, lenses)?;
+            Rc::make_mut(&mut names).add_null_defaults(&nulls)?;
             let earlier_types = inner.admitted_types();
             // Before a lens's defaults fill in: a branch column's default
             // is the schema's own, so a replica that never saw the lens
             // keys rows the same way.
-            inner.names().check_branches(&target)?;
-            inner.names().check_types(&target)?;
+            names.check_branches(&target)?;
+            names.check_types(&target)?;
             for table in target.tables.values_mut() {
                 let physical_schema = inner.physical();
                 let stored = physical_schema.tables.get(&table.stored);
                 for column in &mut table.columns {
                     let earlier = earlier_types.get(&(table.stored.clone(), column.stored.clone()));
-                    if earlier.is_some_and(|earlier| *earlier != column.ty) {
+                    // `check_types` holds a column that a
+                    // migration made required to its stored type.
+                    let changes = names
+                        .null_defaults()
+                        .has_column(&table.stored, &column.stored);
+                    if !changes && earlier.is_some_and(|earlier| *earlier != column.ty) {
                         return Err(unsupported(format!(
                             "changing the type of {}.{}",
                             table.name, column.name
@@ -5392,7 +5457,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     }
                 }
             }
-            inner.write_admission(&target, cells, false).await?;
+            inner.write_admission(&target, cells, nulls, false).await?;
             if !inner
                 .admitted()
                 .iter()
@@ -5474,6 +5539,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mirrored = !versions.is_empty();
         if mirrored {
             self.mirror_versions(versions, cells, defaults).await?;
+        } else {
+            // The versions have the names this store knows, and their
+            // defaults must be the ones it reads by.
+            for cell in &cells {
+                if let Some(null) = cell.as_null_default()? {
+                    self.names().null_defaults().check(&null)?;
+                }
+            }
         }
         let learned = known.is_none() && namespace.is_some();
         if let (true, Some(namespace)) = (learned, namespace) {
@@ -5545,6 +5618,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if let Err(error) = mirrored {
             self.retention_by_version.borrow_mut().clear();
             self.physical.replace(physical);
+            names.publish_null_defaults();
             self.names.replace(names);
             self.admitted.replace(admitted);
             self.names().tags().restore(tags);
@@ -5682,6 +5756,27 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .iter()
             .map(|d| ((d.table.as_str(), d.column.as_str()), &d.default))
             .collect();
+        // What versions read nulls as comes first: it says which versions may
+        // share a stored column though they disagree on its optionality.
+        let mut nulls = Vec::new();
+        let mut lens_cells = Vec::with_capacity(cells.len());
+        for cell in cells {
+            match cell.as_null_default()? {
+                Some(null)
+                    if self
+                        .names()
+                        .null_defaults()
+                        .of(&null.since, &null.table, &null.column)
+                        != Some(&null.default) =>
+                {
+                    nulls.push(null)
+                }
+                Some(_) => {}
+                None => lens_cells.push(cell),
+            }
+        }
+        self.take_null_defaults(&nulls).await?;
+        let cells = lens_cells;
         // A dropped column's default is a stored value, never chunked: one
         // that is is malformed, and refused.
         let cells: Vec<LensCell> = cells
@@ -5768,8 +5863,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // with another type (each re-added it while apart): its values
             // are never read as this store's.
             self.names().check_types(&target)?;
-            self.write_admission(&target, fills, version == self.owner_version.get())
-                .await?;
+            self.write_admission(
+                &target,
+                fills,
+                Vec::new(),
+                version == self.owner_version.get(),
+            )
+            .await?;
             if !self.admitted().iter().any(|(id, _)| *id == version) {
                 Rc::make_mut(&mut *self.admitted.borrow_mut()).push((version, jazz));
             }
@@ -5884,6 +5984,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         target: &Schema,
         cells: Vec<crate::names::LensCell>,
+        nulls: Vec<crate::null_defaults::NullDefault>,
         current: bool,
     ) -> Result<(), Error> {
         let (physical, names) = (self.physical(), self.names());
@@ -5892,7 +5993,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let conn = self.conn.clone();
         let written = conn
             .db_scope("jazz_admit", async || {
-                self.write_admission_steps(target, cells, current).await
+                self.write_admission_steps(target, cells, nulls, current)
+                    .await
             })
             .await;
         if written.is_err() {
@@ -5900,6 +6002,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             #[cfg(any(test, feature = "testing"))]
             crate::values::note_deferred_tables(self.conn.key(), deferred.as_ref());
             self.deferred_ddl.replace(deferred);
+            names.publish_null_defaults();
             self.names.replace(names);
             self.names().tags().restore(tags);
         }
@@ -6128,8 +6231,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         target: &Schema,
         cells: Vec<crate::names::LensCell>,
+        nulls: Vec<crate::null_defaults::NullDefault>,
         current: bool,
     ) -> Result<(), Error> {
+        self.take_null_defaults(&nulls).await?;
         // Variants are tagged before any DDL, so an enum column added with
         // a default stores the default's tag. A new copy starts with its
         // source's tags.
@@ -6188,6 +6293,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// Record `defaults` in the file, and read by them from now on.
+    async fn take_null_defaults(
+        &self,
+        defaults: &[crate::null_defaults::NullDefault],
+    ) -> Result<(), Error> {
+        if defaults.is_empty() {
+            return Ok(());
+        }
+        let mut names = self.names();
+        Rc::make_mut(&mut names).add_null_defaults(defaults)?;
+        crate::null_defaults::NullDefaults::record(&self.conn, defaults).await?;
+        names.publish_null_defaults();
+        self.names.replace(names);
+        Ok(())
+    }
+
     /// Fill copy `column` of stored table `table`, in every row version,
     /// from `source`. An enum copy's tags are its own: a source cell is
     /// mapped to the copy's tag for the same name, which is the same tag
@@ -6214,6 +6335,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// [`crate::names::Names::align`]), rewriting each changed column's
     /// cells in every row version.
     async fn align_tags(&self, schema: &Schema) -> Result<(), Error> {
+        let mut renumbered = BTreeSet::new();
         for table in schema.tables.values() {
             for column in &table.columns {
                 let Some(variants) = &column.variants else {
@@ -6240,7 +6362,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .collect();
                 self.write_enum_cells(&table.stored, &column.stored, &column.stored, &arms)
                     .await?;
+                if self
+                    .names()
+                    .null_defaults()
+                    .has_column(&table.stored, &column.stored)
+                {
+                    renumbered.insert(table.stored.clone());
+                }
             }
+        }
+        // An index over a null default holds the default's tag.
+        for table in &renumbered {
+            let prefix = format!("{table}{}(", crate::values::NULL_READ_INDEX);
+            for index in crate::schema_objects::indexes_of(&self.conn, table).await? {
+                if index.starts_with(&prefix) {
+                    execute_script(&self.conn, &format!("DROP INDEX {};\n", quote(&index))).await?;
+                }
+            }
+        }
+        if !renumbered.is_empty() {
+            self.build_null_read_indexes().await?;
         }
         Ok(())
     }
@@ -6597,6 +6738,96 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             *value = Value::Large(Box::new(prepared.value_ref));
         }
         Ok(())
+    }
+
+    /// The null defaults (SPEC 10.11) the lenses into `target` set.
+    ///
+    /// `target` reads by a lens's `RequireColumn` default, and a column it
+    /// goes on requiring by its source's.
+    fn lens_null_defaults(
+        &self,
+        target: &Schema,
+        lenses: &[MigrationLens],
+    ) -> Result<Vec<crate::null_defaults::NullDefault>, Error> {
+        use crate::null_defaults::NullDefault;
+        let names = self.names();
+        let known = names.null_defaults();
+        let mut set: Vec<NullDefault> = Vec::new();
+        for lens in lenses.iter().filter(|lens| lens.target == target.version) {
+            let effects = LensEffects::of(lens)?;
+            if known.is_empty() && effects.required.is_empty() {
+                continue;
+            }
+            for table in target.tables.values() {
+                for column in &table.columns {
+                    let mut add = |default| -> Result<(), Error> {
+                        let null = NullDefault {
+                            table: table.stored.clone(),
+                            column: column.stored.clone(),
+                            since: target.version,
+                            default,
+                        };
+                        match set
+                            .iter()
+                            .find(|other| other.table == null.table && other.column == null.column)
+                        {
+                            Some(other) if other.default == null.default => {}
+                            Some(_) => return Err(other_null_default(table, column)),
+                            None => set.push(null),
+                        }
+                        Ok(())
+                    };
+                    let source = known.of(&lens.source, &table.stored, &column.stored);
+                    let asked = effects
+                        .required
+                        .get(&(table.name.clone(), column.name.clone()));
+                    let Some(asked) = asked else {
+                        if let Some(default) = source.filter(|_| !column.nullable()) {
+                            // A change to a stored null has no number to add to.
+                            if column.merge != crate::schema::MergeStrategy::Lww {
+                                return Err(unsupported(format!(
+                                    "a merge strategy on {}.{}, which reads a null as a default since a migration made it required; add a new column for it",
+                                    table.name, column.name
+                                )));
+                            }
+                            add(default.clone())?;
+                        }
+                        continue;
+                    };
+                    if column.nullable() {
+                        return Err(schema_error(format!(
+                            "a lens makes {}.{} required, but its target declares it optional",
+                            table.name, column.name
+                        )));
+                    }
+                    let default = null_default_cell(table, column, asked)?;
+                    if source.is_some_and(|source| *source != default) {
+                        return Err(other_null_default(table, column));
+                    }
+                    add(default)?;
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// Build again the indexes over null defaults ([`Table::null_read_indexes`])
+    /// of every version, which are otherwise built as it is admitted.
+    async fn build_null_read_indexes(&self) -> Result<(), Error> {
+        let mut schemas = vec![self.named(&self.owner().jazz)];
+        schemas.extend(self.admitted().iter().map(|(_, jazz)| self.named(jazz)));
+        let mut ddl: Vec<String> = schemas
+            .iter()
+            .flat_map(|schema| schema.tables.values())
+            .flat_map(Table::null_read_indexes)
+            .collect();
+        ddl.sort_unstable();
+        ddl.dedup();
+        if let Some(deferred) = &mut *self.deferred_ddl.borrow_mut() {
+            deferred.after(&ddl.concat());
+            return Ok(());
+        }
+        execute_script(&self.conn, &ddl.concat()).await
     }
 
     /// The lens cells the lenses into `target` make on this store: a copy
@@ -9813,6 +10044,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if matches!(bare, Value::Large(_)) {
             return Ok(bare);
         }
+        // A moved row keeps a null its version reads by a default.
+        if cells == Cells::Carried
+            && matches!(bare, Value::Nullable(None))
+            && column.null_cell().is_some()
+        {
+            return Ok(bare);
+        }
         let ty = match (&column.ty, value) {
             (ValueType::Nullable(inner), value) if !matches!(value, Value::Nullable(_)) => inner,
             (ty, _) => ty,
@@ -11245,7 +11483,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     continue;
                 }
                 (None, Some(default)) => Some((default, Cells::Authored)),
-                (None, None) if column.nullable() => None,
+                (None, None) if write.may_omit(column) => None,
                 (None, None) => {
                     return Err(missing_required(
                         table_name,
@@ -11613,8 +11851,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         }
                         let value = match &column.default {
                             Some(default) => default.clone(),
-                            None if column.nullable() => Value::Nullable(None),
-                            None => return Err(missing_required(table_name, &column.name)),
+                            None if write.may_omit(column) => Value::Nullable(None),
+                            None => {
+                                return Err(missing_required(
+                                    table_name,
+                                    write.column_name(&column.stored),
+                                ));
+                            }
                         };
                         cells.insert(column.name.clone(), value);
                     }
@@ -12049,7 +12292,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let value = match (content.get(&column.name), &column.default) {
                     (Some(value), _) => value.clone(),
                     (None, Some(default)) => default.clone(),
-                    (None, None) if column.nullable() => Value::Nullable(None),
+                    (None, None) if write.may_omit(column) => Value::Nullable(None),
                     (None, None) => {
                         return Err(missing_required(
                             table_name,
@@ -12391,6 +12634,21 @@ struct WriteTable {
     policies: Rc<Schema>,
     version: crate::ids::SchemaVersionId,
     stored_names: bool,
+}
+
+impl WriteTable {
+    /// Whether a new row may leave out `column` of the layout, which then
+    /// holds null. The store may hold nulls in a column the writer's version
+    /// requires (SPEC 10.11); only a received or persisted commit, whose
+    /// writer's version may declare it optional, writes one.
+    fn may_omit(&self, column: &crate::values::Column) -> bool {
+        column.nullable()
+            && (self.stored_names
+                || self
+                    .source
+                    .by_stored_column(&column.stored)
+                    .is_none_or(crate::values::Column::nullable))
+    }
 }
 
 struct WriteLayouts {
@@ -12927,7 +13185,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let logical = inner.names().resolve(&schema, &[], Some(&base))?;
             inner.names().check_branches(&logical)?;
             inner.names().check_types(&logical)?;
-            inner.write_admission(&logical, Vec::new(), false).await?;
+            inner
+                .write_admission(&logical, Vec::new(), Vec::new(), false)
+                .await?;
             if !inner.admitted().iter().any(|(id, _)| *id == version) {
                 Rc::make_mut(&mut *inner.admitted.borrow_mut()).push((version, schema.clone()));
             }
