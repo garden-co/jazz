@@ -337,6 +337,52 @@ describe("going back from", () => {
   );
 });
 
+describe("a deployed m.require default", () => {
+  it("can't change, and a deploy says which column has which default", async () => {
+    const project = await Project.create(todos(", n: s.int().optional()"));
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(todos(", n: s.int()"), [TODO, '"n": m.require({ default: 3 }),']);
+    const second = await project.deploy();
+    expect(await second.rows()).toEqual([{ title: "1", n: 3 }]);
+
+    const deployed = await project.commit();
+    const file = Object.keys(deployed).find((name) => /^migrations\/[^/]*-\w{12}\.ts$/.test(name))!;
+    const edited = deployed[file]!.replace("default: 3", "default: 5");
+    expect(edited).not.toBe(deployed[file]);
+    await writeFile(join(project.root, file), edited);
+    await project.generate();
+    await expect(project.deploy()).rejects.toThrow(
+      /deployed with `m\.require\(\{ default: 3 \}\)` for `todos\.n`, and can't change it to 5/,
+    );
+    expect(await second.rows()).toEqual([{ title: "1", n: 3 }]);
+
+    await project.checkOut(deployed);
+    expect(await (await project.deploy()).rows()).toEqual([{ title: "1", n: 3 }]);
+  }, 60_000);
+
+  it("deploys again unchanged, whatever its type", async () => {
+    const columns = (suffix: (value: string) => string) =>
+      Object.entries({
+        "s.int()": "-1",
+        "s.float()": "0.1",
+        "s.boolean()": "true",
+        "s.string()": '"é"',
+        's.enum("a", "b")': '"b"',
+        "s.timestamp()": "new Date(1700000000123)",
+        "s.array(s.int())": "[1, 2]",
+        "s.bytes()": "new Uint8Array([0, 255])",
+      })
+        .map(([type, value], index) => `, c${index}: ${type}${suffix(value)}`)
+        .join("");
+    const project = await Project.create(todos(columns(() => ".optional()")));
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(todos(columns((value) => `.default(${value})`)));
+    const [before] = await (await project.deploy()).rows();
+    expect(Object.values(before!)).not.toContain(null);
+    expect(await (await project.deploy()).rows()).toEqual([before]);
+  }, 60_000);
+});
+
 describe("an app that went back", () => {
   it("starts a later column of the same name empty, beside clients on the undone one", async () => {
     const project = await Project.create(todos());

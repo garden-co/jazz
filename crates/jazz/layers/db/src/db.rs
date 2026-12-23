@@ -5522,6 +5522,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mirrored = !versions.is_empty();
         if mirrored {
             self.mirror_versions(versions, cells, defaults).await?;
+        } else {
+            // The versions have the names this store knows, and their
+            // defaults must be the ones it reads by.
+            for cell in &cells {
+                if let Some(null) = cell.as_null_default()? {
+                    self.names().null_defaults().check(&null)?;
+                }
+            }
         }
         let learned = known.is_none() && namespace.is_some();
         if let (true, Some(namespace)) = (learned, namespace) {
@@ -11428,7 +11436,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     continue;
                 }
                 (None, Some(default)) => Some((default, Cells::Authored)),
-                (None, None) if column.nullable() => None,
+                (None, None) if write.may_omit(column) => None,
                 (None, None) => {
                     return Err(missing_required(
                         table_name,
@@ -11796,8 +11804,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         }
                         let value = match &column.default {
                             Some(default) => default.clone(),
-                            None if column.nullable() => Value::Nullable(None),
-                            None => return Err(missing_required(table_name, &column.name)),
+                            None if write.may_omit(column) => Value::Nullable(None),
+                            None => {
+                                return Err(missing_required(
+                                    table_name,
+                                    write.column_name(&column.stored),
+                                ));
+                            }
                         };
                         cells.insert(column.name.clone(), value);
                     }
@@ -12232,7 +12245,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let value = match (content.get(&column.name), &column.default) {
                     (Some(value), _) => value.clone(),
                     (None, Some(default)) => default.clone(),
-                    (None, None) if column.nullable() => Value::Nullable(None),
+                    (None, None) if write.may_omit(column) => Value::Nullable(None),
                     (None, None) => {
                         return Err(missing_required(
                             table_name,
@@ -12574,6 +12587,21 @@ struct WriteTable {
     policies: Rc<Schema>,
     version: crate::ids::SchemaVersionId,
     stored_names: bool,
+}
+
+impl WriteTable {
+    /// Whether a new row may leave out `column` of the layout, which then
+    /// holds null. The store may hold nulls in a column the writer's version
+    /// requires (SPEC 10.11); only a received or persisted commit, whose
+    /// writer's version may declare it optional, writes one.
+    fn may_omit(&self, column: &crate::values::Column) -> bool {
+        column.nullable()
+            && (self.stored_names
+                || self
+                    .source
+                    .by_stored_column(&column.stored)
+                    .is_none_or(crate::values::Column::nullable))
+    }
 }
 
 struct WriteLayouts {

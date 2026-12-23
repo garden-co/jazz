@@ -86,6 +86,22 @@ pub enum DeploymentError {
     InvalidPermissions { schema: SchemaHash, reason: String },
     #[error("conflicting migrations from {from} to {to}")]
     ConflictingMigration { from: SchemaHash, to: SchemaHash },
+    #[error(
+        "the migration from {} to {} is deployed with `m.require({{ default: {deployed} }})` for `{column}`, \
+         and can't change it to {submitted}: clients already read its nulls as {deployed}. Put the default \
+         {deployed} back in that migration, generate and deploy again",
+        short_hash(Some(.from)),
+        short_hash(Some(.to))
+    )]
+    ChangedRequireDefault {
+        from: SchemaHash,
+        to: SchemaHash,
+        /// `table.column`, by the names after the migration.
+        column: String,
+        /// Both as an app author writes them.
+        deployed: String,
+        submitted: String,
+    },
     #[error("invalid migration from {from} to {to}: {reason}")]
     InvalidMigration {
         from: SchemaHash,
@@ -179,6 +195,41 @@ fn value_text(value: &Value) -> String {
         Value::Null => "null".into(),
         other => serde_json::to_string(other).unwrap_or_else(|_| "a value".into()),
     }
+}
+
+/// The first column two migrations between the same versions both require,
+/// with different defaults.
+fn changed_require_default(deployed: &Lens, submitted: &Lens) -> Option<DeploymentError> {
+    let default_of = |lens: &Lens, table: &str, column: &str| {
+        lens.forward.ops.iter().find_map(|op| match op {
+            LensOp::RequireColumn {
+                table: t,
+                column: c,
+                default,
+                ..
+            } if t == table && c == column => Some(default.clone()),
+            _ => None,
+        })
+    };
+    submitted.forward.ops.iter().find_map(|op| {
+        let LensOp::RequireColumn {
+            table,
+            column,
+            default,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        let before = default_of(deployed, table, column)?;
+        (before != *default).then(|| DeploymentError::ChangedRequireDefault {
+            from: submitted.source_hash,
+            to: submitted.target_hash,
+            column: format!("{table}.{column}"),
+            deployed: value_text(&before),
+            submitted: value_text(default),
+        })
+    })
 }
 
 /// Where two projections of one schema first differ, by table and column.
@@ -590,10 +641,12 @@ fn prepare(
                 || previous.forward.draft_ops != lens.forward.draft_ops
                 || previous.backward.draft_ops != lens.backward.draft_ops
             {
-                return Err(DeploymentError::ConflictingMigration {
-                    from: lens.source_hash,
-                    to: lens.target_hash,
-                });
+                return Err(changed_require_default(previous, lens).unwrap_or(
+                    DeploymentError::ConflictingMigration {
+                        from: lens.source_hash,
+                        to: lens.target_hash,
+                    },
+                ));
             }
         } else {
             migrations.insert(edge, lens.clone());

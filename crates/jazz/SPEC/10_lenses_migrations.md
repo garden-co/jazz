@@ -1295,14 +1295,18 @@ optional reads null, and one that requires it reads its **null default**.
   target's. A later version that goes on requiring the column takes its
   source's. Once set, a default never changes, so rows a version has shown
   never read as another value; lenses that would give a version two are
-  refused.
+  refused. A deploy that edits a deployed default is refused, naming the
+  column and both defaults, and so is an upstream whose catalogue has another
+  default for a version than the client's app: the client's remote reads fail
+  and say why.
 - **Everywhere a version reads the column** it reads
   `IFNULL(column, default)`: values, filters, order, groups, aggregates,
   joins, policies, history and time travel. What an authority sends and what
   wakes a live query compare stored images, so they consider a null under both
   readings. A version's composite indexes on such a column have a twin over
   the expression (`<table>__nx(…)`).
-- **Writes are as sent.** A version that requires the column can't write null.
+- **Writes are as sent.** A version that requires the column can't write null,
+  nor create a row without it.
   Editing another column of a row keeps its null; writing the default stores
   the default, for every version.
 - **Plain columns only.** Branch columns, references, merging columns
@@ -1311,8 +1315,9 @@ optional reads null, and one that requires it reads its **null default**.
   in every version that would read it. A later version can't give a merge
   strategy to a column it would read by a default.
 - **Storage.** `_jazz_null_defaults (tbl, col, since, dflt)`, created with the
-  first default. The store stays in storage format 1: an earlier Jazz opens it
-  under the version whose column is optional, and reads the nulls.
+  first default. The store stays in storage format 1. An earlier server doesn't
+  start on it, as it can't read the lens; see
+  `dev/proofs/column-optionality-compatibility.md`.
 - **On the wire** (`catalogue-null-default-v1`). The catalogue carries each
   default as a cell whose `source` is `$null-default`. Only a link with
   `FEATURE_NULL_DEFAULTS` gets these cells, and the versions that read by

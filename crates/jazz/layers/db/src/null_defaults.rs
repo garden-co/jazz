@@ -116,20 +116,34 @@ impl NullDefaults {
 
     /// Add `default`, refusing another one than its version has.
     pub(crate) fn add(&mut self, default: NullDefault) -> Result<(), Error> {
-        match self.of(&default.since, &default.table, &default.column) {
-            Some(known) if *known == default.default => {}
-            Some(_) => {
-                return Err(Error::new(
-                    ErrorCode::Schema,
-                    format!(
-                        "schema version {} already reads a null in stored column {}.{} as another default",
-                        default.since.0, default.table, default.column
-                    ),
-                ));
-            }
-            None => self.entries.push(default),
+        self.check(&default)?;
+        if self
+            .of(&default.since, &default.table, &default.column)
+            .is_none()
+        {
+            self.entries.push(default);
         }
         Ok(())
+    }
+
+    /// Refuse `default` if its version has another one.
+    pub(crate) fn check(&self, default: &NullDefault) -> Result<(), Error> {
+        match self.of(&default.since, &default.table, &default.column) {
+            Some(known) if *known != default.default => Err(Error::new(
+                ErrorCode::Schema,
+                format!(
+                    "schema version {} already reads a null in stored column {}.{} as {}, and \
+                     can't read it as another default, {}: an `m.require` default can't change \
+                     once deployed. Put the deployed default back in the migration",
+                    default.since.0,
+                    default.table,
+                    default.column,
+                    cell_text(known),
+                    cell_text(&default.default)
+                ),
+            )),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -175,6 +189,17 @@ impl NullDefaults {
     /// that has them can do.
     pub(crate) fn read_by(&self, version: &SchemaVersionId) -> bool {
         self.entries.iter().any(|d| d.since == *version)
+    }
+}
+
+/// A default, for an error message.
+fn cell_text(cell: &Sql) -> String {
+    match cell {
+        Sql::Null => "null".into(),
+        Sql::Integer(n) => n.to_string(),
+        Sql::Real(n) => n.to_string(),
+        Sql::Text(text) => format!("{:?}", String::from_utf8_lossy(text)),
+        Sql::Blob(bytes) => format!("{} bytes", bytes.len()),
     }
 }
 

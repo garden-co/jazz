@@ -724,6 +724,70 @@ fn writes_of_a_required_version_keep_a_null_until_they_set_the_column() {
     assert_eq!(lineage.reads(1, "n"), [Value::I32(3)]);
 }
 
+/// A version that requires the column can't create a row without it, though
+/// the store would hold the null.
+#[test]
+fn a_new_row_of_a_required_version_needs_the_column() {
+    let lineage = Lineage::open(
+        vec![small("n", true, false), small("m", false, false)],
+        vec![vec![
+            LensOp::RenameColumn {
+                from: "n".into(),
+                to: "m".into(),
+            },
+            require("m", Value::I32(3)),
+        ]],
+    );
+    let [alice, bob] = &lineage.clients[..] else {
+        unreachable!()
+    };
+    let options = |n| InsertOptions {
+        row_id: Some(id(n)),
+        ..Default::default()
+    };
+    let title = || cells(&[("title", text("x"))]);
+    let refused = |result: Result<(), Error>| {
+        let error = result.unwrap_err().message;
+        assert!(
+            error.contains("missing required field `m` in `t`"),
+            "{error}"
+        );
+    };
+    let create = |db: &Db, n| block_on(db.insert("t", title(), options(n))).map(drop);
+    let upsert =
+        |db: &Db, n| block_on(db.upsert("t", id(n), title(), Default::default())).map(drop);
+    let restore =
+        |db: &Db, n| block_on(db.restore("t", id(n), Some(title()), Default::default())).map(drop);
+
+    refused(create(bob, 1));
+    refused(upsert(bob, 1));
+    let view = lineage
+        .server
+        .register_schema_view(lineage.schemas[1].clone());
+    refused(create(&block_on(view).unwrap(), 1));
+    // The optional version may, and the row arrives with its null.
+    create(alice, 1).unwrap();
+    lineage.sync();
+    assert_eq!(lineage.reads(1, "m"), [Value::I32(3)]);
+    // An upsert of a row that exists is an edit, which keeps the null.
+    upsert(bob, 1).unwrap();
+    lineage.sync();
+    assert_eq!(lineage.reads(0, "n"), [NULL]);
+
+    block_on(bob.delete("t", id(1), Default::default())).unwrap();
+    refused(restore(bob, 1));
+    lineage.sync();
+    restore(alice, 1).unwrap();
+    lineage.sync();
+    assert_eq!(lineage.reads(0, "n"), [NULL]);
+    assert_eq!(lineage.reads(1, "m"), [Value::I32(3)]);
+
+    // An upsert in the transaction that deleted the row creates it again.
+    let tx = block_on(bob.mergeable_tx()).unwrap();
+    block_on(tx.delete("t", id(1), Default::default())).unwrap();
+    refused(block_on(tx.upsert("t", id(1), title(), Default::default())).map(drop));
+}
+
 /// Writes both versions made offline read alike once synced.
 ///
 /// ```text
@@ -878,6 +942,60 @@ fn a_versions_default_cannot_change() {
     assert!(error.contains("another default"), "{error}");
     // The refused migration left nothing behind.
     both(3).unwrap();
+}
+
+/// A client whose app bundle has another default than its server doesn't
+/// quietly miss rows: its remote reads fail and say why.
+#[test]
+fn a_client_with_another_default_than_its_server_is_refused() {
+    let lineage = Lineage::open(
+        vec![small("n", true, false), small("n", false, false)],
+        vec![vec![require("n", Value::I32(3))]],
+    );
+    let [optional, required] = &lineage.schemas[..] else {
+        unreachable!()
+    };
+    insert(
+        &lineage.clients[0],
+        "t",
+        1,
+        &[("title", text("a")), ("n", NULL)],
+    );
+    lineage.sync();
+    let read = |default: i32, node| {
+        let lens = small_lens(optional, required, vec![require("n", Value::I32(default))]);
+        let client = open(
+            config(required, node).with_migrations(vec![optional.clone()], vec![lens.clone()]),
+        );
+        let _link = connect(&client, &lineage.server);
+        let query = postcard::to_allocvec(&Query::from("t")).unwrap();
+        let mut read = std::pin::pin!(client.all_serialized_query(
+            &query,
+            ReadOpts::for_read_tier(ReadTier::Remote),
+            None,
+            None,
+            None,
+        ));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..20 {
+            if let std::task::Poll::Ready(result) = read.as_mut().poll(&mut context) {
+                return result
+                    .map(|result| match result {
+                        SerializedReadResult::Rows(rows) => rows.len(),
+                        _ => panic!("a read of one table answers rows"),
+                    })
+                    .map_err(|error| error.message);
+            }
+            pump(&lineage.server, [&client]);
+        }
+        panic!("the read never settled");
+    };
+    assert_eq!(read(3, 8), Ok(1));
+    let error = read(5, 9).unwrap_err();
+    assert!(
+        error.contains("as 5, and can't read it as another default, 3"),
+        "{error}"
+    );
 }
 
 /// A merging column can't become required.
