@@ -18,6 +18,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { WASM_OPT_VERSION } from "./wasm-opt.mjs";
 
 const here = resolve(fileURLToPath(new URL(".", import.meta.url)), "../..");
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
@@ -60,10 +61,7 @@ function wasmPackToolVersion(root, name) {
     if (!existsSync(wasmPackCache)) continue;
     for (const entry of readdirSync(wasmPackCache)) {
       if (!entry.startsWith(`${name}-`)) continue;
-      const executable =
-        name === "wasm-opt"
-          ? join(wasmPackCache, entry, "bin", name)
-          : join(wasmPackCache, entry, name);
+      const executable = join(wasmPackCache, entry, name);
       if (existsSync(executable)) candidates.push(executable);
     }
   }
@@ -322,6 +320,7 @@ const sharedInputs = [
   "dev/artifacts/stage-native-fingerprints.mjs",
   "dev/artifacts/stage-napi-manifests.mjs",
   "dev/artifacts/wasm-names.mjs",
+  "dev/artifacts/wasm-opt.mjs",
   "dev/artifacts/linux-napi/Dockerfile",
   "dev/artifacts/linux-napi/build.sh",
 ];
@@ -523,7 +522,10 @@ export function artifactTools(root, kind) {
     rustc: toolVersion(root, "rustc", ["-Vv"]),
     wasmPack: isWasmKind(kind) ? toolVersion(root, "wasm-pack") : "not-applicable",
     wasmBindgen: isWasmKind(kind) ? wasmPackToolVersion(root, "wasm-bindgen") : "not-applicable",
-    wasmOpt: isWasmKind(kind) ? wasmPackToolVersion(root, "wasm-opt") : "not-applicable",
+    // build.mjs runs exactly this version, downloading it when needed.
+    wasmOpt: isWasmKind(kind)
+      ? process.env[toolEnvName("wasm-opt")] || WASM_OPT_VERSION
+      : "not-applicable",
     napi: kind === "napi" ? toolVersion(root, "napi") : "not-applicable",
     ...(kind === "napi" && process.platform === "linux"
       ? {
