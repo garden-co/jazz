@@ -373,7 +373,7 @@ catalogue version on its own and skips one it cannot read with
 `SchemaVersionUnsupported`, 8.10.) The gate keeps such a peer's link up. It
 does not make mixed versions safe for a vector or point column (20.13).
 
-`FEATURE_SPECIALISED_INDEXES` is bit 16 (`1 << 16`), above every bit
+`FEATURE_SPECIALISED_INDEXES` is bit 25 (`1 << 25`), above every bit
 v2.0.0-beta.0 defines: 12 `FEATURE_SERIALIZABLE_BRANCH_READS`, 13
 `FEATURE_TEXT_AFFIX_PREDICATES`, 14 `FEATURE_TYPED_ERROR_REASON` and 15
 `FEATURE_REPLACE_HOLDS` are released and mean what they mean there. A peer
@@ -392,8 +392,9 @@ or a branch view with a base (not supported yet).
 reads the current rows. A search under an explicit cut, a snapshot, a read
 as of a position, or a `Remote` read of settled rows (`settled_only`), is
 refused: "index search at Remote tier or as of a cut is not supported yet"
-(cut-consistent search: jazz#6037). A replica may also cut a live read back
-to what its upstream has settled for it, while another writer's versions
+(cut-consistent search: jazz#6037). A client refuses it before asking the
+server, so no cap's refusal comes first. A replica may also cut a live read
+back to what its upstream has settled for it, while another writer's versions
 are in flight (8.4). That cut is the replica's own, not the reader's: a
 search drops it and reads the current rows, its own pending writes
 included, exactly as a LocalFirst read would.
@@ -608,6 +609,25 @@ lands.
 A local result covers only the rows the replica holds: it is complete for
 data the client's subscriptions cover, and otherwise grows as the authority's
 answer arrives.
+
+A one-shot `LocalFirst` search that does not wait for the server covers only
+the rows the replica holds, as every such read does, and so does one made
+offline or whose wait runs out: it is not refused for a cap that only the
+server's rows cross. A caller that needs the server's answer waits for it, or
+subscribes.
+
+**Relays.** A relay reads from its upstream as one user, and serves that
+user's devices:
+
+- The upstream counts a search's caps (20.12) as the user the relay reads
+  for, over the rows that user may read, as for a direct client. The relay
+  passes a refusal on as it is, so a search is answered or refused the same
+  through a relay as directly, whatever either replica already holds. For
+  what it answers from its own copy, a relay counts the same caps over the
+  rows it holds.
+- A relay that serves several users (a shared relay) refuses searches by
+  name. That refusal depends only on the query and the relay's setup, never
+  on the data, so it reveals nothing about any row.
 
 ## 20.10 Kinds
 
