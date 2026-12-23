@@ -1857,8 +1857,8 @@ describe("a refusal that arrives after a wait for its write ended", () => {
       listener,
       tiers,
       /** The server refuses the write, which the binding takes as handled. */
-      refuse: async () => {
-        tiers.global.reject(denied());
+      refuse: async (error: Error = denied()) => {
+        tiers.global.reject(error);
         await new Promise((resolve) => setTimeout(resolve, 0));
         emit(refusal(TX, { handled: true }));
       },
@@ -1909,6 +1909,47 @@ describe("a refusal that arrives after a wait for its write ended", () => {
     await runtime.waitForTransaction(TX, "local");
     await refuse();
     expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: false }));
+  });
+
+  it("stays with a wait that reports it under any code", async () => {
+    // A refusal the wire has no code for arrives as `protocol`.
+    const protocol = Object.assign(new Error("refused by the server"), { code: "protocol" });
+    for (const includeHandled of [false, true]) {
+      const { runtime, listener, refuse } = await waitedWrite({ includeHandled });
+      const reported = expect(runtime.waitForTransaction(TX, "global")).rejects.toBe(protocol);
+      await refuse(protocol);
+      await reported;
+      if (includeHandled)
+        expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: true }));
+      else expect(listener).not.toHaveBeenCalled();
+    }
+  });
+
+  it("reaches its wait though the listener throws", async () => {
+    const { runtime, listener, refuse } = await waitedWrite({ includeHandled: true });
+    listener.mockImplementation(() => {
+      throw new Error("the listener failed");
+    });
+    const ready = settledByTest();
+    const wait = runtime.waitForTransaction(TX, "global", { ready: ready.promise });
+    const reported = expect(wait).rejects.toMatchObject({ kind: "rejected" });
+    await refuse();
+    expect(listener).not.toHaveBeenCalled();
+
+    // The listener runs on its own, so its error is an uncaught one.
+    const tasks: Array<() => void> = [];
+    const queue = vi.spyOn(globalThis, "queueMicrotask").mockImplementation((task) => {
+      tasks.push(task);
+    });
+    try {
+      ready.resolve();
+      await reported;
+    } finally {
+      queue.mockRestore();
+    }
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toThrow("the listener failed");
+    expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: true }));
   });
 
   it("goes to onMutationError once a wait that held it back ends", async () => {

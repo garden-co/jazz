@@ -3303,10 +3303,18 @@ export class NativeRuntimeAdapter implements Runtime {
     void settlement.catch(() => undefined);
     if (options.observeOnly) return this.settleWait(txId, tier, settlement, options);
     const claims = this.claimWait(txId, settlement);
+    let refused: { error: unknown } | undefined;
+    void settlement.catch((error: unknown) => {
+      refused = { error };
+    });
     try {
       await this.settleWait(txId, tier, settlement, options);
     } catch (error) {
-      if ((error as { kind?: unknown } | null)?.kind === "rejected") claims.reported = true;
+      // Reported if it fails with what its settlement did, whatever the code
+      // (`settleWait` gives the known ones a `kind`). An abort, a transport
+      // failure or closing the runtime says nothing of a refusal.
+      const kind = (error as { kind?: unknown } | null)?.kind;
+      if (refused && (error === refused.error || kind === "rejected")) claims.reported = true;
       throw error;
     } finally {
       claims.open--;
@@ -3342,7 +3350,9 @@ export class NativeRuntimeAdapter implements Runtime {
     const event = claims.missed;
     if (!event || (claims.open > 0 && !claims.reported)) return;
     claims.missed = null;
-    this.emitMutationError(claims.reported ? event : { ...event, handled: false });
+    const outcome = claims.reported ? event : { ...event, handled: false };
+    // On its own: a listener that throws must not change how a wait ends.
+    queueMicrotask(() => this.emitMutationError(outcome));
   }
 
   private async settleWait(
