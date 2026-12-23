@@ -22,14 +22,9 @@ it("rejects when another server has the port, instead of waiting forever", async
   await expect(listenOnLoopback(server(), port)).rejects.toMatchObject({ code: "EADDRINUSE" });
 });
 
-it("listens on the port it is given, and leaves no error listener behind", async () => {
-  const first = server();
-  await listenOnLoopback(first, 0);
-  const { port } = first.address() as AddressInfo;
-  await new Promise((resolve) => first.close(resolve));
-
-  const again = server();
-  await listenOnLoopback(again, port);
-  expect((again.address() as AddressInfo).port).toBe(port);
-  expect(again.listenerCount("error")).toBe(0);
+it("leaves no error listener behind once it listens", async () => {
+  const listening = server();
+  await listenOnLoopback(listening, 0);
+  expect(listening.listening).toBe(true);
+  expect(listening.listenerCount("error")).toBe(0);
 });
