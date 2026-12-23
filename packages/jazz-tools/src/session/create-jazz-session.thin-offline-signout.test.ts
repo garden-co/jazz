@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, it, type ExpectStatic } from "vitest";
 import {
   cleanUpTestApp,
   memoryTestAccountStore as memoryStore,
@@ -36,8 +36,12 @@ afterAll(async () => {
   await cleanUpTestApp(cleanups);
 }, 60_000);
 
-/** Alice signed in through a connection that can go away; `login.token` is her cookie. */
-async function signedIn() {
+/**
+ * Alice signed in through a connection that can go away; `login.token` is
+ * her cookie. The tests run concurrently, so each passes its own `expect`:
+ * the global one belongs to whichever test ran last.
+ */
+async function signedIn(expect: ExpectStatic) {
   const host = await serveThinTestApp(app, permissions, cleanups);
   const origin = new URL(host.serverUrl).origin;
   const net = await createTransportControl(origin);
@@ -54,6 +58,7 @@ async function signedIn() {
   const { db } = session.getSnapshot().client!;
   await db.insert(app.notes, { text: "synced" }).wait({ tier: "global" });
   return {
+    expect,
     session,
     db,
     net,
@@ -87,18 +92,18 @@ const kinds = {
 /** The connection goes, then the app writes. */
 async function goOfflineAndWrite(on: SignedIn, write: (on: SignedIn) => void) {
   on.net.down();
-  await expect.poll(() => on.db.getSyncStatus().link.state).not.toBe("connected");
+  await on.expect.poll(() => on.db.getSyncStatus().link.state).not.toBe("connected");
   write(on);
   // An app that warns before the user leaves reads this.
-  await expect.poll(() => on.db.getSyncStatus().pendingUploads).toBe(1);
+  await on.expect.poll(() => on.db.getSyncStatus().pendingUploads).toBe(1);
 }
 const status = (on: SignedIn) => on.session.getSnapshot().status;
 const signsOut = (on: SignedIn) =>
-  expect.poll(() => status(on), { timeout: 30_000 }).toBe("signed-out");
+  on.expect.poll(() => status(on), { timeout: 30_000 }).toBe("signed-out");
 
 describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-out", (_, write) => {
-  it("is signing-out until the server is back, then uploads", async () => {
-    const on = await signedIn();
+  it("is signing-out until the server is back, then uploads", async ({ expect }) => {
+    const on = await signedIn(expect);
     await goOfflineAndWrite(on, write);
     const leaving = on.session.logout();
     await expect.poll(() => status(on)).toBe("transitioning");
@@ -112,10 +117,10 @@ describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-o
     expect(await on.onServer()).toEqual(["synced", "unsent"]);
   }, 90_000);
 
-  it.each(["before the sign-out gives up waiting", "while signing-out"])(
+  it.for(["before the sign-out gives up waiting", "while signing-out"])(
     "says it was lost when the server is back %s and refuses the login",
-    async (when) => {
-      const on = await signedIn();
+    async (when, { expect }) => {
+      const on = await signedIn(expect);
       await goOfflineAndWrite(on, write);
       // The app's own sign-out clears its cookie first.
       on.login.token = undefined;
@@ -140,8 +145,8 @@ describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-o
     90_000,
   );
 
-  it("signs out when the server is back and refuses the change itself", async () => {
-    const on = await signedIn();
+  it("signs out when the server is back and refuses the change itself", async ({ expect }) => {
+    const on = await signedIn(expect);
     await goOfflineAndWrite(on, () => write(on, "locked"));
     const leaving = on.session.logout();
     on.net.up();
@@ -151,10 +156,10 @@ describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-o
     expect(on.session.getSnapshot().error).toBeUndefined();
   }, 90_000);
 
-  it.each(["before the sign-out gives up waiting", "while signing-out"])(
+  it.for(["before the sign-out gives up waiting", "while signing-out"])(
     "is discarded on request %s",
-    async (when) => {
-      const on = await signedIn();
+    async (when, { expect }) => {
+      const on = await signedIn(expect);
       await goOfflineAndWrite(on, write);
       const leaving = on.session.logout();
       if (when === "while signing-out") await leaving;
@@ -170,8 +175,8 @@ describe.concurrent.each(Object.entries(kinds))("%s waiting at an offline sign-o
     90_000,
   );
 
-  it("closes while signing-out without waiting for the server", async () => {
-    const on = await signedIn();
+  it("closes while signing-out without waiting for the server", async ({ expect }) => {
+    const on = await signedIn(expect);
     await goOfflineAndWrite(on, write);
     await on.session.logout();
     expect(status(on)).toBe("signing-out");
