@@ -133,7 +133,11 @@ async function buildNextExamples(workDir) {
     for (let variant = queue.shift(); variant; variant = queue.shift()) {
       const started = Date.now();
       const appDir = join(workDir, variant.name);
-      let result = await installCopy(variant.dir, appDir, rootLock);
+      // Report what one example throws like a failed build, so the rest still run.
+      let result = await installCopy(variant.dir, appDir, rootLock).catch((error) => ({
+        ok: false,
+        output: String(error?.stack ?? error),
+      }));
       const installed = ((Date.now() - started) / 1000).toFixed(1);
       if (result.ok) {
         const env = variantEnv(variant, {
@@ -163,6 +167,14 @@ async function bundleExpoApp(workDir) {
 }
 
 async function main() {
+  // `pnpm pack` runs this script, which puts the native loader and binary this
+  // checkout built into the package; `pnpm deploy` doesn't.
+  const staged = await pnpm(["run", "prepack"], { cwd: join(root, "crates", "jazz-napi") });
+  if (!staged.ok) {
+    console.log(`jazz-napi has no release build to use\n${staged.output}`);
+    process.exitCode = 1;
+    return;
+  }
   // Beside the checkout, not in the system's temporary directory: pnpm keeps a
   // store per disk, and only the checkout's has the packages.
   const workDir = mkdtempSync(join(dirname(root), "example-builds-"));
