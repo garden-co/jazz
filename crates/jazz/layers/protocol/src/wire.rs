@@ -128,6 +128,12 @@ pub const FEATURE_EARLY_ACCEPT: WireFeatures = 1 << 20;
 /// Opt in explicitly. Ordinary reads retain their existing clamping rules.
 pub const FEATURE_EXACT_SNAPSHOTS: WireFeatures = 1 << 23;
 
+/// The peer reads a null of a column a migration made required as the
+/// default its schema version has for it (SPEC 10.11, and
+/// `catalogue-null-default-v1` in the catalogue). A client without it is not
+/// told of versions that read by such a default. Every build advertises it.
+pub const FEATURE_NULL_DEFAULTS: WireFeatures = 1 << 24;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -703,6 +709,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_ROWS_V1
         | FEATURE_HIDDEN_CURRENT
         | FEATURE_ENCRYPTED_TEXT_MERGE
+        | FEATURE_NULL_DEFAULTS
         | runtime_transport_compression_features()
 }
 
