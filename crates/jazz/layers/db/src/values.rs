@@ -364,11 +364,6 @@ pub(crate) async fn column_from_sql(
     cell: ValueRef<'_>,
     chunks: &crate::large::Chunks,
 ) -> Result<Option<Value>, Error> {
-    if matches!(cell, ValueRef::Null)
-        && let Some(null) = column.null_cell()
-    {
-        return cell_from_sql(&column.ty, column.tags.as_ref(), null.as_ref(), chunks).await;
-    }
     cell_from_sql(&column.ty, column.tags.as_ref(), cell, chunks).await
 }
 
@@ -497,10 +492,6 @@ fn decode_fixed(ty: &ValueType, cell: ValueRef<'_>) -> Option<Value> {
     })
 }
 
-/// What the name of an index over null defaults has after its table's (see
-/// [`Table::null_read_indexes`]).
-pub(crate) const NULL_READ_INDEX: &str = "__nx";
-
 /// One application column.
 #[derive(Clone, Debug)]
 pub struct Column {
@@ -528,11 +519,6 @@ pub struct Column {
     /// with (SPEC 4 `INV-HIST-24`): its schema's pin, else 1. Unused for
     /// other strategies.
     pub(crate) merge_fn: u32,
-    /// Where the default this version reads a stored null as is found, if
-    /// it requires the column and a migration changed that (see
-    /// [`crate::null_defaults`]); `None` in a schema named by stored names,
-    /// which reads the null itself.
-    pub(crate) null_reads: Option<crate::null_defaults::NullReads>,
     /// How a number written to the column reads, by the versions that
     /// declare it; `None` where none is known to (a reopened store's column
     /// before a version is taken into it).
@@ -554,27 +540,6 @@ pub(crate) enum Counting {
 }
 
 impl Column {
-    /// The cell this version reads a stored null as, when it requires the
-    /// column and a migration changed that.
-    pub(crate) fn null_cell(&self) -> Option<Sql> {
-        if self.nullable() {
-            return None;
-        }
-        self.null_reads
-            .as_ref()?
-            .cell(&self.stored, self.tags.as_ref())
-    }
-
-    /// SQL reading `cell` (this column's) as this version does: a null as
-    /// its default.
-    pub(crate) fn read_sql(&self, cell: String) -> String {
-        match self.null_cell().map(|null| sql_literal(Some(null))) {
-            Some(Ok(null)) => format!("IFNULL({cell}, {null})"),
-            // A default without a literal is refused when it is recorded.
-            _ => cell,
-        }
-    }
-
     pub(crate) fn nullable(&self) -> bool {
         matches!(self.ty, ValueType::Nullable(_))
     }
@@ -902,16 +867,9 @@ pub(crate) fn tags_changed() {
 #[derive(Clone, Debug, Default)]
 pub struct TagRegistry {
     map: Rc<RefCell<BTreeMap<(String, String), ColumnTags>>>,
-    /// The store's null defaults, which its schemas read by as they do by
-    /// its tags.
-    null_defaults: crate::null_defaults::SharedNullDefaults,
 }
 
 impl TagRegistry {
-    pub(crate) fn null_defaults(&self) -> &crate::null_defaults::SharedNullDefaults {
-        &self.null_defaults
-    }
-
     /// Stored column `column` of stored table `table`'s tags (none yet: an
     /// empty entry).
     pub(crate) fn column(&self, table: &str, column: &str) -> ColumnTags {
@@ -1305,7 +1263,6 @@ fn stored_provenance_columns() -> Vec<Column> {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
-            null_reads: None,
             counting: None,
         })
         .collect()
@@ -1391,7 +1348,6 @@ fn provenance_columns() -> Vec<Column> {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
-            null_reads: None,
             counting: None,
         })
         .collect()
@@ -1454,11 +1410,6 @@ impl Table {
             .collect();
         for column in &mut table.columns {
             column.name = column.stored.clone();
-            // The store holds the null itself.
-            if column.null_cell().is_some() {
-                column.ty = ValueType::Nullable(Box::new(column.ty.clone()));
-            }
-            column.null_reads = None;
         }
         table.branch_by = self
             .branch_by
@@ -1576,7 +1527,6 @@ impl Schema {
                             .copied()
                             .unwrap_or_default(),
                         merge_fn: table.effective_merge_fn(&column.name).unwrap_or(1),
-                        null_reads: None,
                         counting: Some(match table.merge_strategies.get(&column.name) {
                             Some(crate::schema::MergeStrategy::Counter) => Counting::Changes,
                             _ => Counting::Plain,
@@ -1666,17 +1616,10 @@ impl Schema {
         schema
     }
 
-    /// Give each enum column its stored column's tags, and each column the
-    /// store's null defaults.
+    /// Give each enum column its stored column's tags.
     fn attach_tags(&mut self, tags: &TagRegistry) {
         for table in self.tables.values_mut() {
-            let null_reads = crate::null_defaults::NullReads {
-                defaults: tags.null_defaults().clone(),
-                version: self.version,
-                table: Rc::from(table.stored.as_str()),
-            };
             for column in &mut table.columns {
-                column.null_reads = Some(null_reads.clone());
                 if column.is_enum() {
                     column.tags = Some(tags.column(&table.stored, &column.stored));
                 }
@@ -1890,9 +1833,6 @@ impl Schema {
             match self.tables.get_mut(name) {
                 None => {
                     ddl.create(table);
-                    for index in table.null_read_indexes() {
-                        ddl.push(&index);
-                    }
                     self.tables.insert(name.clone(), table.physical());
                 }
                 Some(physical) => {
@@ -1904,12 +1844,7 @@ impl Schema {
                             .find(|stored| stored.stored == column.stored)
                         {
                             // A reopened store knows a column by name only.
-                            // It holds nulls if any version may write them,
-                            // whichever is admitted last.
-                            stored.ty = match column.null_cell() {
-                                Some(_) => ValueType::Nullable(Box::new(column.ty.clone())),
-                                None => column.ty.clone(),
-                            };
+                            stored.ty = column.ty.clone();
                             stored.json = column.json;
                             stored.variants = column.variants.clone();
                             stored.tags = column.tags.clone();
@@ -1924,7 +1859,6 @@ impl Schema {
                         ddl.add_column(name, format!("{} DEFAULT {default}", column_def(column)));
                         let mut stored = column.clone();
                         stored.name = column.stored.clone();
-                        stored.null_reads = None;
                         if crate::large::large_capable(column) {
                             large.push(stored.clone());
                         }
@@ -1944,9 +1878,6 @@ impl Schema {
                             physical.indexes.push(index.clone());
                             ddl.push(&physical.index_ddl(&index));
                         }
-                    }
-                    for index in table.null_read_indexes() {
-                        ddl.push(&index);
                     }
                 }
             }
@@ -2023,13 +1954,6 @@ pub(crate) struct DeferredDdl {
     added: BTreeMap<String, Vec<String>>,
     /// Everything else, in order, to run after the tables exist.
     after: String,
-}
-
-impl DeferredDdl {
-    /// Run `sql` once the tables exist.
-    pub(crate) fn after(&mut self, sql: &str) {
-        self.after.push_str(sql);
-    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -2133,7 +2057,6 @@ impl Table {
                     tags: None,
                     merge: Default::default(),
                     merge_fn: 1,
-                    null_reads: None,
                     counting: None,
                 })
                 .collect(),
@@ -2181,59 +2104,6 @@ impl Table {
             quote(&table.stored),
             keys.join(", ")
         )
-    }
-
-    /// The indexes this version needs beside its own ones ([`Self::index_ddl`])
-    /// to search and order by columns it reads through a null default: over
-    /// what it reads, `IFNULL(column, default)`. Each is named by what it
-    /// holds, so that one another version built serves this one too.
-    pub(crate) fn null_read_indexes(&self) -> Vec<String> {
-        let mut ddl = Vec::new();
-        for index in &self.indexes {
-            let mut read = false;
-            let (mut names, mut keys) = (Vec::new(), Vec::new());
-            for name in index {
-                let stored = self.stored_name(name);
-                match self.column(name).map(|column| column.null_cell()) {
-                    Some(Some(null)) => {
-                        let Ok(literal) = sql_literal(Some(null)) else {
-                            continue;
-                        };
-                        read = true;
-                        names.push(format!("{stored}={literal}"));
-                        keys.push(format!("IFNULL({}, {literal})", quote(stored)));
-                    }
-                    _ => {
-                        names.push(stored.to_owned());
-                        keys.push(match elided_as(stored) {
-                            Some(created) => {
-                                format!("COALESCE({}, {})", quote(stored), quote(created))
-                            }
-                            None => quote(stored),
-                        });
-                    }
-                }
-            }
-            if read {
-                let lead = if self.branch_by.is_empty() {
-                    ""
-                } else {
-                    "_branch, "
-                };
-                ddl.push(format!(
-                    "CREATE INDEX IF NOT EXISTS {} ON {}({lead}{}, id);\n",
-                    quote(&format!(
-                        "{}{}({})",
-                        self.stored,
-                        NULL_READ_INDEX,
-                        names.join(",")
-                    )),
-                    quote(&self.stored),
-                    keys.join(", ")
-                ));
-            }
-        }
-        ddl
     }
 
     /// DDL for one table. Columns are declared without a type so SQLite
@@ -2297,7 +2167,7 @@ fn column_def(column: &Column) -> String {
 }
 
 /// A cell as an SQL literal, for DDL defaults.
-pub(crate) fn sql_literal(cell: Option<Sql>) -> Result<String, Error> {
+fn sql_literal(cell: Option<Sql>) -> Result<String, Error> {
     let hex = |v: &[u8]| v.iter().map(|b| format!("{b:02x}")).collect::<String>();
     Ok(match cell {
         None => return Err(unsupported("a NaN default")),

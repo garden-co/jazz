@@ -604,19 +604,6 @@ pub fn check_transition(
                     (old, column, value, "backwardsDefault")
                 }
                 PublishLensOp::Rename { .. } => continue,
-                PublishLensOp::Require { column, .. } => {
-                    if new.is_some_and(|e| e.columns.contains_key(column))
-                        || is_equality_token_column(new, column)
-                    {
-                        return Err(format!(
-                            "{}.{column}: an encrypted column cannot become required: \
-                             Jazz reads a null as the migration's default, which it \
-                             cannot encrypt",
-                            lens.table
-                        ));
-                    }
-                    continue;
-                }
             };
             if !is_empty_cell(value)
                 && (entry.is_some_and(|e| e.columns.contains_key(column))
