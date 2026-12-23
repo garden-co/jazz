@@ -9,7 +9,7 @@ use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
@@ -125,11 +125,25 @@ impl Lineage {
     }
 }
 
-fn config(schema: JazzSchema, node: u8) -> DbConfig {
+/// A node of its own for each client: they are in memory, so one that reused
+/// an earlier client's node would number its writes from the start again.
+/// Never a server's, whose nodes start with 0xc0 or more.
+fn next_node() -> NodeUuid {
+    static NODE: AtomicU32 = AtomicU32::new(1);
+    let node = NODE.fetch_add(1, Ordering::Relaxed);
+    NodeUuid::from_bytes([node.to_be_bytes(); 4].concat().try_into().unwrap())
+}
+
+/// A server's node.
+fn server_node(node: u8) -> NodeUuid {
+    NodeUuid::from_bytes([node; 16])
+}
+
+fn config(schema: JazzSchema, node: NodeUuid) -> DbConfig {
     DbConfig::new(
         schema,
         DbIdentity {
-            node: NodeUuid::from_bytes([node; 16]),
+            node,
             author: AuthorSubject::SYSTEM,
         },
     )
@@ -138,7 +152,7 @@ fn config(schema: JazzSchema, node: u8) -> DbConfig {
 /// The authority's file, opened under its genesis as a server core opens it.
 fn core_at(path: &Path) -> Db {
     let core = block_on(Db::open_at(
-        config(genesis(), 0xc0),
+        config(genesis(), server_node(0xc0)),
         path,
         FileOptions::default(),
     ))
@@ -156,10 +170,7 @@ struct Client {
 
 /// `servers` is the core and, for a client of a relay, the relay after it.
 fn client(servers: &[&Db], lineage: &Lineage) -> Client {
-    // A node of its own: these clients are in memory, so one that reused an
-    // earlier client's node would number its writes from the start again.
-    static NODE: AtomicU8 = AtomicU8::new(1);
-    let node = NODE.fetch_add(1, Ordering::Relaxed);
+    let node = next_node();
     let (last, before) = lineage.0.split_last().unwrap();
     let mut history = vec![genesis()];
     history.extend(before.iter().cloned());
@@ -479,7 +490,7 @@ fn clients_of_a_reopened_relay_hold_the_core_s_merge() {
             lineage.admit_into(&core);
         }
         let relay = block_on(Db::open_at(
-            config(genesis(), 0xe0),
+            config(genesis(), server_node(0xe0)),
             &dir.path().join("relay.sqlite"),
             FileOptions::default(),
         ))
@@ -539,7 +550,7 @@ fn a_restarted_core_still_takes_counter_inserts_and_g_set_updates() {
 
     let core = core_at(&path);
     let alice = block_on(Db::open(
-        config(later.clone(), 0xa1).with_migrations(vec![genesis()], vec![lens]),
+        config(later.clone(), server_node(0xa1)).with_migrations(vec![genesis()], vec![lens]),
     ))
     .unwrap();
     alice.track_upstream_rejections();
