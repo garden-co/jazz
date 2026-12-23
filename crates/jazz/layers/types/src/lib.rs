@@ -58,10 +58,6 @@ pub mod sha256;
 /// Logical time and sequence counters.
 pub mod time;
 
-/// Bounded metadata-only delivery diagnostics for native acceptance failures.
-#[doc(hidden)]
-#[cfg(any(test, feature = "testing"))]
-pub mod delivery_diagnostics;
 #[doc(hidden)]
 #[cfg(any(test, feature = "testing"))]
 pub mod legacy_test_future;

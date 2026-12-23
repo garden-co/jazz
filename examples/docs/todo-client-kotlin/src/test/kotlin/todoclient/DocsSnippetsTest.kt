@@ -95,6 +95,9 @@ class DocsSnippetsTest {
             assertEquals(open, readTodoPage(jazz, page = 1).map { it.title })
             assertEquals(listOf("Proofread docs"), readTodoPage(jazz, page = 2, pageSize = 1).map { it.title })
             assertEquals(emptyList(), readTodoPage(jazz, page = 2).map { it.title })
+            val byTitle = Todos.where(Todos.done eq false).orderBy(Todos.title.asc()).limit(1)
+            val first = jazz.all(byTitle).single()
+            assertEquals("Proofread docs", jazz.all(byTitle.after(first)).single().title)
             jazz.waitForSync()
             assertEquals(open, readOpenTodosAtRemoteTier(jazz).map { it.title }.sorted())
 

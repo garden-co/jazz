@@ -166,6 +166,26 @@
             ]
           }
         },
+        "sharding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": { "kind": { "const": "root" } }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "column", "root"],
+              "properties": {
+                "kind": { "const": "routed" },
+                "column": { "type": "string" },
+                "root": { "type": "string" }
+              }
+            }
+          ]
+        },
         "branchBy": {
           "type": "array",
           "items": {
@@ -234,6 +254,11 @@
             "default": {},
             "merge": {
               "enum": ["counter", "g-set", "text", "markdown", "html"]
+            },
+            "mergeFn": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "The merge-function version (MERGE_FN) this text-merging column merges with; omitted means 1."
             },
             "references": {
               "type": "string"

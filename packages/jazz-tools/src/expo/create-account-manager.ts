@@ -3,7 +3,10 @@ import { getItem, getItemAsync, setItem } from "expo-secure-store";
 import { clientRegistryUrl } from "../accounts/account-manager-core.js";
 import type { AccountStore } from "../accounts/persistence.js";
 import type { AppBearer } from "../accounts/enrollment.js";
-import { createAccountManager as createNativeAccountManager } from "../react-native/create-account-manager.js";
+import {
+  createAccountManager as createNativeAccountManager,
+  type AccountManagerOptions,
+} from "../react-native/create-account-manager.js";
 import { importNativeRelay } from "../react-native/native-relay.js";
 
 export interface AccountManagerConfig {
@@ -32,7 +35,10 @@ export interface AccountManagerConfig {
 }
 
 /** Prepare retained accounts without opening a database or a Jazz context. */
-export async function createAccountManager(config: AccountManagerConfig) {
+export async function createAccountManager(
+  config: AccountManagerConfig,
+  options: AccountManagerOptions = {},
+) {
   const registry = clientRegistryUrl(config);
   const native = await importNativeRelay();
   const factory = native.installNativeForegroundRuntime();
@@ -58,5 +64,5 @@ export async function createAccountManager(config: AccountManagerConfig) {
       });
     },
   };
-  return createNativeAccountManager({ ...config, store });
+  return createNativeAccountManager({ ...config, store }, options);
 }

@@ -39,7 +39,6 @@ fn main() {
     run(seed, rows, true);
 }
 
-#[allow(dead_code)]
 pub fn smoke() {
     run(0x5700_0001, 8, false);
 }

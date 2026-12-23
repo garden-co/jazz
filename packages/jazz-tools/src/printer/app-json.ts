@@ -3,27 +3,36 @@
 export type ColumnJson = string | ColumnObject;
 
 export interface ColumnObject {
-  type?: string;
+  type?: ColumnJson;
   enum?: string[];
   json?: unknown;
   array?: ColumnJson;
   optional?: boolean;
   default?: unknown;
   merge?: string;
+  /** A text column's merge-function version pin (SPEC 4 §4.3); 1 is the default. */
+  mergeFn?: unknown;
   references?: string;
   transform?: string;
   $comment?: string;
 }
 
-export type RelationJson =
+type RelationJson =
   | { rel: string; column: string; $comment?: string }
   | { reverse: string; relation: string; $comment?: string };
 
 export interface TableJson {
   columns: Record<string, ColumnJson>;
   relations?: Record<string, RelationJson>;
+  encryption?: {
+    space: string;
+    scope: string;
+    columns: Record<string, string | (ColumnObject & { sealedType?: ColumnJson })>;
+    equality?: string[];
+  };
   indexes?: (string | string[])[];
   branchBy?: string[];
+  sharding?: import("../drivers/types.js").ShardingRule;
   history?: "latest";
   computed?: Record<string, { type: string; from: string[] }>;
   $comment?: string;
@@ -48,9 +57,18 @@ export type MigrateOpJson =
 export interface AppJson {
   format: 1;
   tables: Record<string, TableJson>;
-  history?: Record<string, { tables: Record<string, TableJson>; $comment?: string }>;
+  history?: Record<
+    string,
+    { tables: Record<string, TableJson>; systemTablesVersion?: number; $comment?: string }
+  >;
   migrations?: MigrationJson[];
+  /** The current version's system tables version; left out at the first. */
+  systemTablesVersion?: number;
   transforms?: Record<string, { stored: ColumnJson; view: ColumnJson }>;
+  /** The merge-function version new text columns take; 1 is the default. */
+  defaultMergeFn?: unknown;
+  /** App-wide encryption settings from the app file. */
+  encryption?: Record<string, unknown>;
 }
 
 export type PolicyJson =
@@ -62,6 +80,8 @@ export type PolicyJson =
 
 export interface TablePoliciesJson {
   read?: PolicyJson;
+  /** Who may read past versions (SPEC 7.6): `"true"`, `"false"` or a rule. */
+  readHistory?: PolicyJson;
   insert?: PolicyJson;
   update?: PolicyJson | { old: PolicyJson; new: PolicyJson };
   delete?: PolicyJson;
@@ -78,7 +98,7 @@ export interface PermissionsJson {
 export function columnKind(column: ColumnJson | undefined): string | undefined {
   if (column === undefined) return undefined;
   if (typeof column === "string") return column.replace(/\?$/, "");
-  if (column.type) return column.type;
+  if (column.type) return columnKind(column.type);
   if (column.enum) return "enum";
   if (column.json !== undefined) return "json";
   if (column.array !== undefined) return "array";

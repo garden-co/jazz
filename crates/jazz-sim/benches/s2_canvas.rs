@@ -63,7 +63,6 @@ fn main() {
     failure(&config, true);
 }
 
-#[allow(dead_code)]
 pub fn smoke() {
     let config = Config {
         seed: 0x5200_cafe,

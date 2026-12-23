@@ -3,6 +3,7 @@
 //! view's own result (its window included) and no other branch's rows,
 //! and a frozen-base view keeps its head live.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
@@ -12,7 +13,7 @@ use std::task::{Context, Poll, Waker};
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, ExactWriteTarget, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint,
-    SubscriptionEvent, SyncMessage, Transport, TransportError,
+    SubscriptionEvent, SyncMessage, Transport, TransportError, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec};
@@ -22,17 +23,6 @@ use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 
 use crate::common::{allow_all_policies, compile_schema};
-
-fn block_on<F: Future>(future: F) -> F::Output {
-    let mut context = Context::from_waker(Waker::noop());
-    let mut future = pin!(future);
-    loop {
-        if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-            return value;
-        }
-        std::thread::yield_now();
-    }
-}
 
 /// Todos anyone reads unless they have an owner: then their owner, or
 /// whoever holds a grant.
@@ -172,7 +162,7 @@ fn connect_negotiating(
 /// A server and a durable client connected to it.
 fn connected() -> (Db, Db, Rc<RefCell<usize>>) {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (upstream, shipped) = connect(&server, &client);
     std::mem::forget(upstream);
@@ -337,7 +327,7 @@ fn a_write_to_an_unrelated_branch_wakes_no_branch_view_subscription() {
 #[test]
 fn a_branch_view_subscription_resumes_in_its_view() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (main, draft, other) = (branch(0xd1), branch(0xd2), branch(0xd3));
     put(&server, &main, 0x60, "main", 1);
@@ -422,7 +412,7 @@ fn a_head_tombstone_masks_a_base_row_another_read_holds() {
 #[test]
 fn a_windowed_view_reopening_drops_a_base_row_deleted_while_away() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (main, draft) = (branch(0xf1), branch(0xf2));
     for (row, rank) in [(0x80, 1), (0x81, 2), (0x82, 3), (0x83, 4)] {
@@ -483,11 +473,11 @@ fn a_frozen_base_view_follows_a_head_tombstone_from_another_writer() {
 #[test]
 fn a_tab_keeps_a_windowed_view_over_a_frozen_base() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let worker = open(0x02, alice());
     std::mem::forget(connect(&server, &worker).0);
     let tab = open(0x03, alice());
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     std::mem::forget(connect(&worker, &tab).0);
     let tick = || {
         block_on(tab.tick()).unwrap();
@@ -756,7 +746,7 @@ fn reconnect_then_view(
     bytes: (u8, u8),
 ) -> Vec<String> {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (up, _) = connect(&server, &client);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -859,6 +849,32 @@ fn by_rank() -> Query {
     Query::from("todos").order_by("rank", OrderDirection::Asc)
 }
 
+/// Alice resumes her synced page between two branch copies of the same task.
+#[test]
+fn a_synced_cursor_distinguishes_branch_copies() {
+    let (server, client, _) = connected();
+    let id = RowUuid::from_bytes([7; 16]);
+    put(&server, &branch(1), 7, "main", 10);
+    put(&server, &branch(2), 7, "draft", 10);
+    put(&server, &branch(3), 7, "review", 10);
+    let query = by_rank().limit(2);
+    let cursor = BTreeMap::from([
+        ("id".into(), Value::Uuid(id.0)),
+        ("rank".into(), Value::I32(10)),
+        (
+            "branch_id".into(),
+            Value::Uuid(uuid::Uuid::from_bytes([1; 16])),
+        ),
+    ]);
+    let page = client.prepare_query(&query.clone().after(cursor)).unwrap();
+    let _stream = block_on(client.subscribe(&page, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(
+        titles(&client, &Query::from("todos"), ReadOpts::default()),
+        ["draft", "review"]
+    );
+}
+
 /// The draft moves x to an owner Alice may not read: in her draft view x
 /// is hidden (not main's x, which the draft overrides), while her main
 /// view keeps main's x. The draft's version reaching her again, by a
@@ -926,7 +942,7 @@ fn hidden_before_the_view(
     bytes: (u8, u8),
 ) -> Vec<String> {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (up, _) = connect(&server, &client);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -987,11 +1003,11 @@ fn a_view_opened_after_the_head_hid_a_row_hides_it() {
 #[test]
 fn a_tab_hides_a_row_its_worker_may_not_read_on_the_head() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let worker = open(0x02, alice());
     std::mem::forget(connect(&server, &worker).0);
     let tab = open(0x03, alice());
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     std::mem::forget(connect(&worker, &tab).0);
     let tick = || {
         for _ in 0..6 {
@@ -1042,7 +1058,7 @@ fn a_tab_hides_a_row_its_worker_may_not_read_on_the_head() {
 fn a_resumed_view_follows_access_to_a_head_row_changed_while_away() {
     for granted_while_away in [true, false] {
         let server = open(0x01, AuthorSubject::SYSTEM);
-        server.set_authority();
+        jazz::db::block_on(server.set_authority()).unwrap();
         let client = open(0x02, alice());
         let (up, _) = connect(&server, &client);
         let (main, draft) = (branch(0x71), branch(0x72));
@@ -1126,7 +1142,7 @@ fn a_reopened_store_keeps_hiding_a_row_offline() {
         ReadOpts::default().branch_view(draft.clone(), Some(BranchViewBase::Current(main.clone())));
     {
         let server = open(0x01, AuthorSubject::SYSTEM);
-        server.set_authority();
+        jazz::db::block_on(server.set_authority()).unwrap();
         let client = open_file();
         std::mem::forget(connect(&server, &client).0);
         put(&server, &main, 0x45, "x", 1);
@@ -1248,7 +1264,7 @@ fn set_rank_on(db: &Db, row: u8, on: &BranchSelector, rank: i32) {
 /// ships only head rows written after `since`.
 fn resume_base_enters_filter(tombstone: bool, bytes: (u8, u8)) -> Vec<String> {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (up, _) = connect(&server, &client);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -1309,7 +1325,7 @@ fn inc_schema() -> JazzSchema {
 /// main's list through a main lists read or not.
 fn relation_names(tombstone: bool, bytes: (u8, u8), main_sub: bool) -> (String, String) {
     let server = open_with(inc_schema(), 0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open_with(inc_schema(), 0x02, alice());
     std::mem::forget(connect(&server, &client).0);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -1513,7 +1529,7 @@ fn edits_to_a_hidden_head_row_send_nothing_more() {
 fn a_revoke_without_a_view_keeps_no_marker() {
     let (client, path) = file_client("plain");
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     std::mem::forget(connect(&server, &client).0);
     let main = branch(0xa3);
     put(&server, &main, 0x45, "x", 1);
@@ -1656,7 +1672,7 @@ fn a_dropped_view_stops_following_its_masking_rows() {
 fn a_readers_own_write_she_may_not_read_hides_the_row() {
     let (client, path) = file_client("own");
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     std::mem::forget(connect(&server, &client).0);
     let (main, draft) = (branch(0xa9), branch(0xaa));
     put(&server, &main, 0x45, "x", 1);
@@ -1928,11 +1944,11 @@ fn a_regained_row_goes_cold_after_unsubscribe_and_is_evicted_on_read() {
 fn a_tabs_settled_row_needs_a_live_read_to_stay_current_through_its_worker() {
     for open_view in [false, true] {
         let server = open(0x01, AuthorSubject::SYSTEM);
-        server.set_authority();
+        jazz::db::block_on(server.set_authority()).unwrap();
         let worker = open(0x02, alice());
         std::mem::forget(connect(&server, &worker).0);
         let tab = open(0x03, alice());
-        tab.set_non_durable_client();
+        jazz::db::block_on(tab.set_non_durable_client());
         std::mem::forget(connect(&worker, &tab).0);
         let tick = || {
             for _ in 0..6 {
@@ -2164,7 +2180,7 @@ fn the_server_accepts_a_serializable_branch_read_when_only_another_branch_change
 #[test]
 fn a_serializable_branch_read_needs_a_server_that_negotiated_it() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (upstream, _) = connect_negotiating(&server, &client, jazz::wire::FEATURE_NONE);
     std::mem::forget(upstream);
@@ -2186,7 +2202,7 @@ fn a_serializable_branch_read_needs_a_server_that_negotiated_it() {
 #[test]
 fn an_offline_serializable_branch_read_commits_when_the_link_returns() {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(0x02, alice());
     let (upstream, _) = connect(&server, &client);
     // The app keeps its draft live, so the replica holds its rows offline.
@@ -2222,7 +2238,7 @@ fn cold_tab_over_an_offline_worker(
     bytes: (u8, u8),
 ) -> (Db, Db, [ReadViewSourceSpec; 3], OpenTransactionId) {
     let server = open(0x01, AuthorSubject::SYSTEM);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let worker = open(0x02, alice());
     std::mem::forget(connect(&server, &worker).0);
     let (main, draft) = (branch(bytes.0), branch(bytes.1));
@@ -2247,11 +2263,11 @@ fn cold_tab_over_an_offline_worker(
         ReadOpts::default().branch_view(draft.clone(), Some(BranchViewBase::Current(main.clone()))),
     );
     // The server is gone from here on: nothing ticks it again.
-    worker.set_remote_link_hint(RemoteLinkHint::Failed);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::Failed));
     let tab = open(0x03, alice());
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     std::mem::forget(connect(&worker, &tab).0);
-    tab.set_remote_link_hint(RemoteLinkHint::Failed);
+    jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Failed));
     let id = OpenTransactionId::new();
     block_on(tab.begin_mergeable(id)).unwrap();
     let views = [
@@ -2326,4 +2342,354 @@ fn a_cold_mergeable_read_of_a_live_base_view_loads_from_the_offline_worker() {
 fn a_cold_mergeable_read_of_a_frozen_base_view_loads_from_the_offline_worker() {
     let (tab, worker, [_, _, frozen], id) = cold_tab_over_an_offline_worker((0xe5, 0xe6));
     assert_eq!(cold_view_titles(&tab, &worker, id, &frozen), ["d", "y"]);
+}
+
+/// SPEC 11 (read policy over the effective view) with SPEC 19.8
+/// (`ResendWhole`): a replica that asks again for a row whole it reads only
+/// through a branch view gets the row as that view reads it, never an
+/// eviction from a direct read of the row's own key, which its policy
+/// refuses. Plaintext: todos readable by whoever's claim names the row's
+/// branch; bob's claim names the draft, and the todo is main's, not copied
+/// into the draft.
+///
+/// ```text
+///   server ── todo on main
+///   bob (draft view over main) ── main's todo through the view
+///   bob ── ResendWhole(main's todo) ──► server ── the todo again, no eviction
+/// ```
+#[test]
+fn a_row_asked_for_whole_is_judged_through_the_askers_view() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    let schema = || {
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("todos")
+                        .column("branch_id", ColumnType::Uuid)
+                        .column("title", ColumnType::Text)
+                        .branch_by("branch_id")
+                        .policies(
+                            TablePolicies::new()
+                                .with_select(PolicyExpr::eq_session(
+                                    "branch_id",
+                                    vec!["claims".to_owned(), "branch".to_owned()],
+                                ))
+                                .with_insert(PolicyExpr::True)
+                                .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                                .with_delete(PolicyExpr::True),
+                        ),
+                )
+                .build(),
+        )
+    };
+    let open_with = |node: u8, author: AuthorSubject| {
+        block_on(Db::open(DbConfig::new(
+            schema(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        )))
+        .unwrap()
+    };
+    let bob = AuthorSubject::for_test_bytes([0xb0; 16]);
+    let claims = BTreeMap::from([(
+        jazz::query::provider_claim_key("branch"),
+        Value::Uuid(uuid::Uuid::from_bytes([0x20; 16])),
+    )]);
+    let server = open_with(0x01, AuthorSubject::SYSTEM);
+    block_on(server.set_authority()).unwrap();
+    let todo = RowUuid::from_bytes([0x7d; 16]);
+    block_on(server.insert(
+        "todos",
+        BTreeMap::from([("title".to_owned(), Value::String("main's".to_owned()))]),
+        InsertOptions {
+            row_id: Some(todo),
+            target: ExactWriteTarget::Branch(branch(0x10)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let client = open_with(0x02, bob);
+    block_on(client.set_identity_claims(bob, claims.clone()));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let features = jazz::wire::current_wire_features();
+    std::mem::forget(block_on(client.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        shipped: None,
+        features,
+    }))));
+    let received: Rc<RefCell<Vec<SyncMessage>>> = Rc::default();
+    struct Logged(Pipe, Rc<RefCell<Vec<SyncMessage>>>);
+    impl Transport for Logged {
+        fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+            self.1.borrow_mut().push(message.clone());
+            self.0.send(message)
+        }
+        fn try_recv(&mut self) -> Option<SyncMessage> {
+            self.0.try_recv()
+        }
+        fn features(&self) -> jazz::wire::WireFeatures {
+            self.0.features()
+        }
+    }
+    server
+        .accept_subscriber_with_claims(
+            Box::new(Logged(
+                Pipe {
+                    out: down,
+                    inbound: up.clone(),
+                    shipped: None,
+                    features,
+                },
+                received.clone(),
+            )),
+            bob,
+            Some(claims.clone()),
+        )
+        .unwrap();
+    block_on(server.set_identity_claims(bob, claims));
+    let view = ReadOpts {
+        tier: ReadTier::Remote,
+        ..ReadOpts::default().branch_view(branch(0x20), Some(BranchViewBase::Current(branch(0x10))))
+    };
+    let live = block_on(client.subscribe(
+        &client.prepare_query(&Query::from("todos")).unwrap(),
+        view.clone(),
+    ))
+    .unwrap();
+    pump(&server, &client);
+    let through_view = || {
+        block_on(client.all(
+            &client.prepare_query(&Query::from("todos")).unwrap(),
+            ReadOpts {
+                tier: ReadTier::LocalOnly,
+                ..view.clone()
+            },
+        ))
+        .unwrap()
+        .len()
+    };
+    assert_eq!(through_view(), 1, "bob reads main's todo through the view");
+    // Bob asks for the todo whole, as a replica that could not apply a
+    // delta to it does.
+    let stored = client.stored_column_for_test("todos", "id").0;
+    let main_key = jazz::db::branch_key_for_test(&branch(0x10));
+    received.borrow_mut().clear();
+    up.borrow_mut().push_back(SyncMessage::ResendWhole {
+        rows: vec![(stored.clone(), *todo.0.as_bytes(), main_key.clone(), 0)],
+    });
+    pump(&server, &client);
+    let evicted = received.borrow().iter().any(|message| {
+        matches!(message, SyncMessage::AccessLost { table, id, key, .. }
+            if *table == stored && *id == *todo.0.as_bytes() && *key == main_key)
+    });
+    assert!(!evicted, "the todo bob reads through the view was evicted");
+    let reshipped = received.borrow().iter().any(|message| {
+        matches!(message, SyncMessage::Rows { images, .. }
+            if images.iter().any(|image| image.table == stored && image.key == main_key))
+    });
+    assert!(reshipped, "the todo ships whole again");
+    assert_eq!(through_view(), 1, "bob still reads it through the view");
+    drop(live);
+}
+
+/// A row asked for whole ships through a branch view only as that view
+/// shows it now. Todos are readable when `public`, or by whoever's claim
+/// names the row's branch unless titled `SECRET`. Bob's claim names the
+/// draft; he reads main's public todo, and the draft view over main, live
+/// or as of a capture. Main's todo then turns `SECRET`, and he loses it. Asked for whole, it ships
+/// nothing of the secret version: he may not read it on main, his live
+/// view no longer shows it, and his frozen view shows only the cut's
+/// version (a frozen base's result says nothing of the current one).
+fn resend_after_the_todo_turns_secret(frozen_base: bool) {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    let schema = || {
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("todos")
+                        .column("branch_id", ColumnType::Uuid)
+                        .column("title", ColumnType::Text)
+                        .branch_by("branch_id")
+                        .policies(
+                            TablePolicies::new()
+                                .with_select(PolicyExpr::or(vec![
+                                    PolicyExpr::and(vec![
+                                        PolicyExpr::eq_session(
+                                            "branch_id",
+                                            vec!["claims".to_owned(), "branch".to_owned()],
+                                        ),
+                                        PolicyExpr::not(PolicyExpr::eq_literal(
+                                            "title",
+                                            jazz::tools::Value::Text("SECRET".to_owned()),
+                                        )),
+                                    ]),
+                                    PolicyExpr::eq_literal(
+                                        "title",
+                                        jazz::tools::Value::Text("public".to_owned()),
+                                    ),
+                                ]))
+                                .with_insert(PolicyExpr::True)
+                                .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                                .with_delete(PolicyExpr::True),
+                        ),
+                )
+                .build(),
+        )
+    };
+    let open_with = |node: u8, author: AuthorSubject| {
+        block_on(Db::open(DbConfig::new(
+            schema(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author,
+            },
+        )))
+        .unwrap()
+    };
+    let bob = AuthorSubject::for_test_bytes([0xb0; 16]);
+    let claims = BTreeMap::from([(
+        jazz::query::provider_claim_key("branch"),
+        Value::Uuid(uuid::Uuid::from_bytes([0x20; 16])),
+    )]);
+    let server = open_with(0x01, AuthorSubject::SYSTEM);
+    block_on(server.set_authority()).unwrap();
+    let todo = RowUuid::from_bytes([0x7d; 16]);
+    block_on(server.insert(
+        "todos",
+        BTreeMap::from([("title".to_owned(), Value::String("public".to_owned()))]),
+        InsertOptions {
+            row_id: Some(todo),
+            target: ExactWriteTarget::Branch(branch(0x10)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let client = open_with(0x02, bob);
+    block_on(client.set_identity_claims(bob, claims.clone()));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let features = jazz::wire::current_wire_features();
+    std::mem::forget(block_on(client.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        shipped: None,
+        features,
+    }))));
+    let received: Rc<RefCell<Vec<SyncMessage>>> = Rc::default();
+    struct Logged(Pipe, Rc<RefCell<Vec<SyncMessage>>>);
+    impl Transport for Logged {
+        fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+            self.1.borrow_mut().push(message.clone());
+            self.0.send(message)
+        }
+        fn try_recv(&mut self) -> Option<SyncMessage> {
+            self.0.try_recv()
+        }
+        fn features(&self) -> jazz::wire::WireFeatures {
+            self.0.features()
+        }
+    }
+    server
+        .accept_subscriber_with_claims(
+            Box::new(Logged(
+                Pipe {
+                    out: down,
+                    inbound: up.clone(),
+                    shipped: None,
+                    features,
+                },
+                received.clone(),
+            )),
+            bob,
+            Some(claims.clone()),
+        )
+        .unwrap();
+    block_on(server.set_identity_claims(bob, claims));
+    // Bob holds main's public todo, then reads the draft over main as of a
+    // capture.
+    let todos = client.prepare_query(&Query::from("todos")).unwrap();
+    let on_main =
+        block_on(client.subscribe(&todos, ReadOpts::default().branch_view(branch(0x10), None)))
+            .unwrap();
+    pump(&server, &client);
+    drop(on_main);
+    pump(&server, &client);
+    let base = if frozen_base {
+        BranchViewBase::Snapshot {
+            branch: branch(0x10),
+            snapshot: block_on(client.capture_snapshot()).unwrap(),
+        }
+    } else {
+        BranchViewBase::Current(branch(0x10))
+    };
+    let frozen = block_on(client.subscribe(
+        &todos,
+        ReadOpts {
+            tier: ReadTier::Remote,
+            ..ReadOpts::default().branch_view(branch(0x20), Some(base))
+        },
+    ))
+    .unwrap();
+    pump(&server, &client);
+    // Main's todo turns secret.
+    block_on(server.update(
+        "todos",
+        todo,
+        BTreeMap::from([("title".to_owned(), Value::String("SECRET".to_owned()))]),
+        jazz::db::UpdateOptions {
+            target: jazz::db::WriteTarget::BranchView {
+                head: branch(0x10),
+                base: None,
+            },
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    pump(&server, &client);
+    pump(&server, &client);
+    let stored = client.stored_column_for_test("todos", "id").0;
+    let main_key = jazz::db::branch_key_for_test(&branch(0x10));
+    received.borrow_mut().clear();
+    up.borrow_mut().push_back(SyncMessage::ResendWhole {
+        rows: vec![(stored.clone(), *todo.0.as_bytes(), main_key.clone(), 0)],
+    });
+    pump(&server, &client);
+    let leaked = received.borrow().iter().any(|message| {
+        matches!(message, SyncMessage::Rows { images, .. }
+            if images.iter().any(|image| image.table == stored && image.key == main_key))
+    });
+    assert!(
+        !leaked,
+        "main's secret todo shipped through the {} view",
+        if frozen_base { "frozen" } else { "live" }
+    );
+    let on_main_now = block_on(client.all(
+        &todos,
+        ReadOpts {
+            tier: ReadTier::LocalOnly,
+            ..ReadOpts::default().branch_view(branch(0x10), None)
+        },
+    ))
+    .unwrap();
+    assert!(
+        on_main_now
+            .iter()
+            .all(|row| row.cell("title") != Some(Value::String("SECRET".to_owned()))),
+        "bob's store holds the secret version"
+    );
+    drop(frozen);
+}
+
+#[test]
+fn a_row_asked_for_whole_never_ships_past_a_frozen_view_s_cut() {
+    resend_after_the_todo_turns_secret(true);
+}
+
+#[test]
+fn a_row_asked_for_whole_never_ships_once_a_live_view_drops_it() {
+    resend_after_the_todo_turns_secret(false);
 }

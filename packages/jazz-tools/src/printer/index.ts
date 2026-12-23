@@ -6,13 +6,12 @@
  */
 import type { AppJson, PermissionsJson } from "./app-json.js";
 import { printPermissions, type Unsupported } from "./permissions.js";
-import { printTables } from "./schema.js";
+import { isMergeFnVersion, printTables } from "./schema.js";
 
 export type { AppJson, PermissionsJson } from "./app-json.js";
 export type { Unsupported } from "./permissions.js";
 export { printPermissions } from "./permissions.js";
-export { printTables } from "./schema.js";
-export { formatTs, layout, loadPrettier } from "./format.js";
+export { formatTs, layout } from "./format.js";
 
 export interface PrintOptions {
   /** Comment lines at the top of `schema.ts`. */
@@ -48,6 +47,35 @@ export function printSchemaTs(
     unsupported,
     transforms: app.transforms,
   });
+  let schemaOptions = "";
+  for (const [key, value] of Object.entries(app.encryption ?? {})) {
+    if (key === "allowAccountReset" && typeof value === "boolean") {
+      schemaOptions = `, { encryption: { allowAccountReset: ${value} } }`;
+    } else if (key === "systemPolicies" && isVersion(value)) {
+      // Recorded in the current version's snapshot sidecar (printMigrations), not in schema.ts.
+    } else {
+      unsupported.push({
+        path: `encryption.${key}`,
+        text: JSON.stringify(value),
+        reason:
+          key === "allowAccountReset"
+            ? "allowAccountReset must be a boolean"
+            : key === "systemPolicies"
+              ? "systemPolicies must be a positive integer"
+              : "Printing this app-wide encryption setting is not supported yet",
+      });
+    }
+  }
+  // Like a column's `mergeFn`, the default version 1 is never written back.
+  if (app.defaultMergeFn !== undefined && app.defaultMergeFn !== 1) {
+    unsupported.push({
+      path: "defaultMergeFn",
+      text: JSON.stringify(app.defaultMergeFn),
+      reason: isMergeFnVersion(app.defaultMergeFn)
+        ? "the TS DSL can't declare a default merge-function version other than 1 yet, so it would be lost"
+        : "a merge-function version must be an integer from 1",
+    });
+  }
   // Transforms are spelt on the columns that use them: one no column uses would be lost.
   const used = new Set(
     JSON.stringify(app.tables)
@@ -70,7 +98,7 @@ export function printSchemaTs(
     })),
   );
   const header = options.header ? `${options.header.trimEnd()}\n` : "";
-  const schemaTs = `${header}import { schema as s } from "jazz-tools";\n\nexport const schema = s.defineSchema(${tables});\n`;
+  const schemaTs = `${header}import { schema as s } from "jazz-tools";\n\nexport const schema = s.defineSchema(${tables}${schemaOptions});\n`;
   const files: Record<string, string> = {};
   if (options.separatePermissions) {
     files["schema.ts"] = schemaTs;
@@ -80,4 +108,9 @@ export function printSchemaTs(
     files["schema.ts"] = `${schemaTs}\n${printed.code}`;
   }
   return { files, unsupported };
+}
+
+/** A system tables or system policies version: a positive integer. */
+export function isVersion(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1;
 }

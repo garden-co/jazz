@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { beforeEach, expect, it, vi } from "vitest";
-import { accountToken } from "../accounts/enrollment.js";
-import { accountAppId } from "../accounts/local-first.js";
+import { accountToken, localFirstFoundingOf } from "../accounts/enrollment.js";
+import { accountAppId, localFirstAccountId } from "../accounts/local-first.js";
 import { accountRegistryUrl } from "../accounts/context.js";
 import { createAccountManager } from "./create-account-manager.js";
 
@@ -142,6 +142,30 @@ it("sends the app's bearer when signing in through the backend", async () => {
     expect(signIn).toHaveBeenCalled();
     const headers = new Headers(signIn.mock.calls[0]![1]?.headers);
     expect(headers.get("authorization")).toBe("Bearer expo-app-token");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("founds an endpoint-scoped app's device account under the app id its backend names, kept in SecureStore", async () => {
+  const appId = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+  const fetch = vi.fn(async (input: RequestInfo | URL) =>
+    String(input).endsWith("/accounts/founding")
+      ? Response.json({ appId })
+      : new Response(null, { status: 500 }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  try {
+    const endpoint = { serverUrl: "https://app.example.com/jazz" };
+    const account = (await createAccountManager(endpoint, { encrypts: true })).createLocalFirst();
+    expect(account.id).toBe(localFirstAccountId(appId, account.identity.subject));
+    expect(localFirstFoundingOf(account)).toBe(appId);
+    await vi.waitFor(() => expect(JSON.parse([...values.values()][0]!).foundingApp).toBe(appId));
+    fetch.mockClear();
+    const reopened = (await createAccountManager(endpoint)).getLoggedIn()!;
+    expect(reopened.id).toBe(account.id);
+    expect(localFirstFoundingOf(reopened)).toBe(appId);
+    expect(fetch).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllGlobals();
   }

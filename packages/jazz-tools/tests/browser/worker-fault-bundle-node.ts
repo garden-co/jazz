@@ -22,20 +22,28 @@ const registryHost = process as typeof process & {
 const assetRegistry = (registryHost[assetRegistryKey] ??= new Map());
 
 /** Keep test-only worker capabilities out of both sealed dist and Vite's module transforms. */
-export function createWorkerFaultBundleFixture(wasmPackage: string | undefined): {
+export function createWorkerFaultBundleFixture(
+  wasmPackage: string | undefined,
+  // The plain build (no end-to-end encryption), which the worker also carries.
+  wasmPlainPackage: string | undefined,
+): {
   plugin: Plugin;
   url(): Promise<string>;
 } {
   // The admitted package path identifies an immutable sealed WASM/glue pair.
-  const identity = JSON.stringify([worktreeRoot, wasmPackage && resolve(wasmPackage)]);
+  const identity = JSON.stringify([
+    worktreeRoot,
+    wasmPackage && resolve(wasmPackage),
+    wasmPlainPackage && resolve(wasmPlainPackage),
+  ]);
   const assets = assetRegistry.get(identity) ?? new Map<string, FixtureAsset>();
   assetRegistry.set(identity, assets);
   // Re-evaluating the config must build fresh source, not reuse an older bundle.
   let bundle: Promise<string> | undefined;
 
   async function buildBundle(): Promise<string> {
-    if (!wasmPackage) {
-      throw new Error("Worker fault fixture requires an admitted correctness WASM package");
+    if (!wasmPackage || !wasmPlainPackage) {
+      throw new Error("Worker fault fixture requires admitted correctness WASM packages");
     }
     const target = resolve(worktreeRoot, "target");
     await mkdir(target, { recursive: true });
@@ -60,6 +68,7 @@ export function createWorkerFaultBundleFixture(wasmPackage: string | undefined):
             ...process.env,
             JAZZ_CORRECTNESS_ARTIFACT_RUN: "1",
             JAZZ_CORRECTNESS_WASM_PACKAGE: wasmPackage,
+            JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: wasmPlainPackage,
           },
         },
       );
@@ -70,10 +79,11 @@ export function createWorkerFaultBundleFixture(wasmPackage: string | undefined):
         path: resolve(outputDir, "jazz-broker-worker.js"),
         contentType: "text/javascript",
       });
-      assets.set(`${prefix}/jazz_wasm_bg.wasm`, {
-        path: resolve(outputDir, "jazz_wasm_bg.wasm"),
-        contentType: "application/wasm",
-      });
+      for (const wasm of ["jazz_wasm_bg.wasm", "jazz_wasm_plain_bg.wasm"])
+        assets.set(`${prefix}/${wasm}`, {
+          path: resolve(outputDir, wasm),
+          contentType: "application/wasm",
+        });
       return `${prefix}/jazz-broker-worker.js`;
     } catch (error) {
       await rm(outputDir, { recursive: true, force: true });

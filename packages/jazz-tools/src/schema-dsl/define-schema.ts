@@ -32,10 +32,10 @@ import type {
   TypedClaims,
 } from "../permissions/types.js";
 import { readableApp, type ReadableApp } from "./readable-app.js";
-import { isDefinedTable, type DefinedTable } from "./table.js";
+import { TABLE_SHARDING, isDefinedTable, type DefinedTable } from "./table.js";
 import { assertSchemaNameAllowed } from "../schema-name.js";
 
-export const SCHEMA_BRAND: unique symbol = Symbol.for("jazz.schema") as never;
+const SCHEMA_BRAND: unique symbol = Symbol.for("jazz.schema") as never;
 
 /** What `s.defineSchema` returns. */
 export type Schema<S extends SchemaTables = SchemaTables, Claims = AnyClaims> = PermissionTools<
@@ -54,6 +54,8 @@ export type Schema<S extends SchemaTables = SchemaTables, Claims = AnyClaims> = 
 export interface DefineSchemaOptions<C = unknown> {
   /** The session claims' type: `s.claims<{ join_code: string }>()`. */
   claims?: ClaimsMarker<C>;
+  /** Opt in to account reset for accounts authenticated by the app's own sign-in. */
+  encryption?: ReadableApp["encryption"];
 }
 
 /** `s.claims<T>()`: types `session.claims` as `T`. */
@@ -92,6 +94,24 @@ function checkRelations(tables: Record<string, DefinedTable>): void {
   }
 }
 
+function validateSharding(tables: Record<string, DefinedTable>, meta: SchemaMeta): void {
+  for (const [name, table] of Object.entries(tables)) {
+    const rule = table[TABLE_SHARDING];
+    if (rule?.kind !== "routed") continue;
+    const { column } = rule;
+    const stored = meta.get(name)?.columns.get(column);
+    if (stored?.sqlType !== "UUID" || stored.nullable) {
+      throw new Error(`${name}.routedBy("${column}") requires a stored, non-null UUID column.`);
+    }
+    const relation = Object.values(table.relations).find(
+      (candidate) => candidate.kind === "forward" && candidate.column === column,
+    );
+    if (!relation || tables[relation.table]?.[TABLE_SHARDING]?.kind !== "root") {
+      throw new Error(`${name}.routedBy("${column}") requires a relation to a root table.`);
+    }
+  }
+}
+
 /**
  * Define the app's schema from its tables (`s.table(...)`). The result
  * holds the tables under `.tables` and the permission tools
@@ -101,7 +121,6 @@ export function defineSchema<const S extends Record<string, DefinedTable<any, an
   tables: S,
   options: DefineSchemaOptions<C> = {},
 ): Schema<S, unknown extends C ? AnyClaims : TypedClaims<C>> {
-  void options;
   if (!tables || typeof tables !== "object" || Array.isArray(tables))
     throw new Error("s.defineSchema(tables) takes an object of s.table(...) definitions.");
   const meta = new Map<string, TableMeta>();
@@ -114,12 +133,21 @@ export function defineSchema<const S extends Record<string, DefinedTable<any, an
     meta.set(name, tableMetaOf(table));
   }
   checkRelations(tables);
+  validateSharding(tables, meta);
   const app = readableApp(tables);
+  if (options.encryption !== undefined) app.encryption = options.encryption;
+  // The space tables: what `isMember` accepts, each encryption entry's scope.
+  const spaces = new Set<string>();
+  for (const table of Object.values(app.tables)) {
+    const encryption = table.encryption as { scope: string } | undefined;
+    if (encryption) spaces.add(encryption.scope);
+  }
   const handles: Record<string, unknown> = {};
   for (const [name, table] of Object.entries(tables)) {
     const view: Record<string | symbol, unknown> = Object.create(table) as Record<string, unknown>;
     for (const column of meta.get(name)!.columns.keys()) {
-      if (column in table) continue;
+      // Preserve column handles using names that became sharding builder methods.
+      if (column in table && column !== "root" && column !== "routedBy") continue;
       Object.defineProperty(view, column, {
         enumerable: false,
         value: handle({ k: "tableColumn", table: name, column }),
@@ -129,13 +157,13 @@ export function defineSchema<const S extends Record<string, DefinedTable<any, an
   }
   const schemaMeta: SchemaMeta = meta;
   return Object.freeze({
-    ...permissionTools(schemaMeta),
+    ...permissionTools(schemaMeta, spaces),
     tables: Object.freeze(handles),
     [SCHEMA_BRAND]: { app },
   }) as unknown as Schema<S, unknown extends C ? AnyClaims : TypedClaims<C>>;
 }
 
-/** The readable `jazz.app.json` parts (`tables`, `transforms`) of a schema, or undefined if it isn't one. */
+/** The readable `jazz.app.json` parts of a schema, or undefined if it isn't one. */
 export function readableSchema(value: unknown): ReadableApp | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   return (value as { [SCHEMA_BRAND]?: { app: ReadableApp } })[SCHEMA_BRAND]?.app;

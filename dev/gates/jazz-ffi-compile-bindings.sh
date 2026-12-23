@@ -18,15 +18,14 @@ lib_dir="$root/target/debug"
 jna_version=5.17.0
 jna_sha256=b3a9408e7c51e08ef0e3bfcc08f443f6ec0f6191ba8cd7c18d53d2b22e5bdbc0
 jna="$work/jna-$jna_version.jar"
-curl -sSfL -o "$jna" "https://repo1.maven.org/maven2/net/java/dev/jna/jna/$jna_version/jna-$jna_version.jar"
-echo "$jna_sha256  $jna" | sha256sum -c -
+"$root/dev/ci/fetch-verified.sh" "$jna_sha256" "$jna" \
+  "https://repo1.maven.org/maven2/net/java/dev/jna/jna/$jna_version/jna-$jna_version.jar"
 
 if ! command -v kotlinc >/dev/null; then
   kotlin_version=2.2.21
   kotlin_sha256=a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714
-  curl -sSfL -o "$work/kotlinc.zip" \
+  "$root/dev/ci/fetch-verified.sh" "$kotlin_sha256" "$work/kotlinc.zip" \
     "https://github.com/JetBrains/kotlin/releases/download/v$kotlin_version/kotlin-compiler-$kotlin_version.zip"
-  echo "$kotlin_sha256  $work/kotlinc.zip" | sha256sum -c -
   unzip -q "$work/kotlinc.zip" -d "$work"
   PATH="$work/kotlinc/bin:$PATH"
 fi

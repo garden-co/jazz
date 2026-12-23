@@ -116,7 +116,12 @@ async function openBackend() {
     "open backend",
   );
   backends.add(jazz);
-  return { db: jazz.db };
+  // Older releases give the Jazz a db of its own; newer ones read and write
+  // through a client of it, closed (with `sessions`) before the Jazz.
+  if ("db" in jazz) return { db: jazz.db };
+  const client = await timeout(jazz.createClient(), "open backend client");
+  sessions.add(client);
+  return { db: client.db };
 }
 async function open(name) {
   const session = await timeout(

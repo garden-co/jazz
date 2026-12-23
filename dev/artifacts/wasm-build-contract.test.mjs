@@ -18,7 +18,11 @@ import {
   publishWasmPackage,
   recoverWasmPackageTransaction,
   requireWasmPack,
+  sealWasmStage,
+  wasmBuildCommands,
+  wasmBuilds,
   wasmPackageFiles,
+  wasmPackageFilesFor,
   writeWasmStageManifest,
 } from "./build.mjs";
 import {
@@ -362,4 +366,133 @@ test("independent fast/release producers survive repeated lock handoffs and publ
     else process.env.JAZZ_TEST_ARTIFACT_LOCK_PATH = previous;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// The smallest module exporting each of `names` as a function `() -> ()`.
+function moduleExporting(names) {
+  const bytes = (text) => [...new TextEncoder().encode(text)];
+  const section = (id, payload) => [id, payload.length, ...payload];
+  return Uint8Array.from([
+    ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+    ...section(1, [1, 0x60, 0, 0]),
+    ...section(3, [1, 0]),
+    ...section(7, [
+      names.length,
+      ...names.flatMap((name) => [bytes(name).length, ...bytes(name), 0, 0]),
+    ]),
+    ...section(10, [1, 2, 0, 0x0b]),
+  ]);
+}
+
+test("the plain build stages and publishes its own package beside the full one", () => {
+  const { root, wasmRoot, pkg, lock } = fixture();
+  try {
+    withLock(lock, () => {
+      writePackage(pkg, "full");
+      const plainFiles = wasmPackageFilesFor("wasm-plain");
+      assert.deepEqual(plainFiles.slice(0, 4), [
+        "jazz_wasm_plain_bg.wasm",
+        "jazz_wasm_plain_bg.wasm.d.ts",
+        "jazz_wasm_plain.d.ts",
+        "jazz_wasm_plain.js",
+      ]);
+      const stage = createWasmPackageStage(root, "fast", "wasm-plain");
+      assert.equal(join(stage.path, ".."), join(wasmRoot, "plain"));
+      assert.match(stage.outDir, /^plain\/\.pkg-stage-fast-/);
+      // A full package's file names are not a complete plain package.
+      writePackage(stage.path, "full-named");
+      const plainPkg = join(wasmRoot, wasmBuilds["wasm-plain"].packageDir);
+      assert.throws(
+        () => publishWasmPackage(stage.path, plainPkg, { files: plainFiles }),
+        /incomplete staged package/,
+      );
+      const complete = createWasmPackageStage(root, "fast", "wasm-plain");
+      for (const file of plainFiles) writeFileSync(join(complete.path, file), `plain:${file}`);
+      publishWasmPackage(complete.path, plainPkg, { profile: "fast", files: plainFiles });
+      assert.deepEqual(
+        plainFiles.map((file) => readFileSync(join(plainPkg, file), "utf8")),
+        plainFiles.map((file) => `plain:${file}`),
+      );
+      assert.deepEqual(
+        markers(pkg),
+        wasmPackageFiles.map((file) => `full:${file}`),
+        "publishing the plain build leaves the full package alone",
+      );
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a plain build that exports the encryption runtime is refused before it is sealed", () => {
+  const { root } = fixture();
+  try {
+    const stage = createWasmPackageStage(root, "fast", "wasm-plain");
+    writeFileSync(
+      join(stage.path, "jazz_wasm_plain_bg.wasm"),
+      moduleExporting(["wasmdb_open", "__wbg_encryptionruntime_free"]),
+    );
+    assert.throws(
+      () => sealWasmStage(stage.path, "wasm-plain", "fast"),
+      /plain browser WASM exports the encryption runtime's __wbg_encryptionruntime_free/,
+    );
+    assert.equal(existsSync(join(stage.path, ".jazz-artifact-manifest.json")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the plain build is wasm-pack's crate build without default features, under its own name", () => {
+  const plain = wasmBuildCommands("wasm-plain");
+  const full = wasmBuildCommands("wasm");
+  for (const profile of ["fast", "release", "profiling"]) {
+    const [, packArgs, cargoArgs] = plain[profile];
+    assert.deepEqual(packArgs.slice(-2), ["--out-name", "jazz_wasm_plain"]);
+    assert.deepEqual(cargoArgs.slice(0, 3), [
+      "--no-default-features",
+      "--features",
+      "console_error_panic_hook,transport-compression-ruzstd",
+    ]);
+    // Same compiler settings as the full build, so the two differ only in features.
+    assert.deepEqual(cargoArgs.slice(3), full[profile][2]);
+    assert.equal(full[profile][2].includes("--no-default-features"), false);
+  }
+});
+
+test("sealing the plain build drops wasm-pack's .gitignore, which would keep it out of the tarball", () => {
+  const { root } = fixture();
+  const previous = process.env.JAZZ_WASM_BUILD_FAULT;
+  try {
+    const stage = createWasmPackageStage(root, "fast", "wasm-plain");
+    writeFileSync(join(stage.path, "jazz_wasm_plain_bg.wasm"), moduleExporting(["wasmdb_open"]));
+    writeFileSync(join(stage.path, ".gitignore"), "*");
+    // Stop at the manifest write, after the module's checks: this test seals
+    // nothing, so it never reads this checkout's sources.
+    process.env.JAZZ_WASM_BUILD_FAULT = "manifest-write";
+    assert.throws(
+      () => sealWasmStage(stage.path, "wasm-plain", "fast"),
+      /planted staged manifest write failure/,
+    );
+    assert.equal(existsSync(join(stage.path, ".gitignore")), false);
+  } finally {
+    if (previous === undefined) delete process.env.JAZZ_WASM_BUILD_FAULT;
+    else process.env.JAZZ_WASM_BUILD_FAULT = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("jazz-wasm publishes the plain build's files and exports it as jazz-wasm/plain", () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL("../../crates/jazz-wasm/package.json", import.meta.url), "utf8"),
+  );
+  const { packageDir, outName } = wasmBuilds["wasm-plain"];
+  for (const file of [`${outName}_bg.wasm`, `${outName}.js`, `${outName}.d.ts`])
+    assert.ok(
+      manifest.files.includes(`${packageDir}/${file}`),
+      `jazz-wasm's files list ${packageDir}/${file}`,
+    );
+  assert.deepEqual(manifest.exports["./plain"], {
+    types: `./${packageDir}/${outName}.d.ts`,
+    default: `./${packageDir}/${outName}.js`,
+  });
 });

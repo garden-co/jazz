@@ -4,11 +4,10 @@
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, InsertOptions, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -68,7 +67,7 @@ fn client() -> Db {
     block_on(Db::open(DbConfig::new(schema(), identity(0xa1, alice())))).unwrap()
 }
 
-fn durable(path: &PathBuf) -> Db {
+fn durable(path: &Path) -> Db {
     block_on(Db::open_at(
         DbConfig::new(schema(), identity(0xa1, alice())),
         path,
@@ -80,7 +79,7 @@ fn durable(path: &PathBuf) -> Db {
 fn connect(client: &Db, server: &Db) {
     let (client_side, server_side) = duplex_transport::duplex();
     block_on(client.connect_upstream(client_side));
-    server.accept_subscriber(server_side, alice()).unwrap();
+    block_on(server.accept_subscriber(server_side, alice())).unwrap();
 }
 
 fn pump(client: &Db, server: &Db) {

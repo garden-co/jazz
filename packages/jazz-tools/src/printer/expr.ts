@@ -7,9 +7,9 @@
  */
 
 export type CmpOp = "=" | "!=" | "<" | "<=" | ">" | ">=";
-export type Operation = "read" | "insert" | "update" | "delete";
+type Operation = "read" | "insert" | "update" | "delete";
 
-export type Qual =
+type Qual =
   | { kind: "none" }
   | { kind: "this" }
   | { kind: "outer" }
@@ -31,11 +31,12 @@ export type Operand =
   | { kind: "number"; raw: string }
   | { kind: "bool"; value: boolean }
   | { kind: "typed"; value: Typed }
+  | { kind: "tableId"; table: string }
   | { kind: "null" }
   | { kind: "session"; path: string[] }
   | { kind: "param"; name: string };
 
-export interface Hop {
+interface Hop {
   relation: string;
   conditions: Ast[];
 }
@@ -57,14 +58,17 @@ export type Ast =
       target: { kind: "relation"; name: string } | { kind: "via"; table?: string; column: string };
       maxDepth?: number;
     }
-  | { kind: "call"; name: string; args: Operand[] };
+  | { kind: "call"; name: string; args: Operand[] }
+  /** `hasCurrentAccess()`, `hasHistoricalAccess()`, `past(…)`: `readHistory` only (SPEC 7.6). */
+  | { kind: "currentAccess" | "historicalAccess" }
+  | { kind: "past"; inner: Ast };
 
 // The relation IR, inside `exists ( … )`.
 export interface ColRef {
   scope?: string;
   column: string;
 }
-export type RowId = "row" | "outer" | "frontier";
+type RowId = "row" | "outer" | "frontier";
 export type Key = { kind: "column"; column: ColRef } | { kind: "rowId"; row: RowId };
 export type ValueRef =
   | { kind: "literal"; value: unknown; text: string }
@@ -107,7 +111,7 @@ export type Rel =
       maxDepth: number | "fixpoint";
     };
 
-export class ExprSyntaxError extends Error {
+class ExprSyntaxError extends Error {
   constructor(
     message: string,
     readonly source: string,
@@ -155,45 +159,6 @@ const MAGIC_COLUMNS = [
   "$updatedAt",
   "$deletedAt",
 ];
-
-export const KEYWORDS = new Set([
-  "and",
-  "or",
-  "not",
-  "true",
-  "false",
-  "null",
-  "exists",
-  "in",
-  "contains",
-  "as",
-  "is",
-  "this",
-  "outer",
-  "session",
-  "frontier",
-  "param",
-  "from",
-  "join",
-  "left",
-  "on",
-  "where",
-  "select",
-  "distinct",
-  "order",
-  "by",
-  "limit",
-  "offset",
-  "union",
-  "recursive",
-  "asc",
-  "desc",
-  "via",
-  "allowedTo",
-  "anyOf",
-  "allOf",
-  "fixpoint",
-]);
 
 function lex(source: string): Token[] {
   const out: Token[] = [];
@@ -389,8 +354,23 @@ class Parser {
       }
       if (word === "exists") return this.exists();
       if (word === "allowedTo" && this.isTok(".", 1)) return this.allowed();
+      if ((word === "hasCurrentAccess" || word === "hasHistoricalAccess") && this.isTok("(", 1)) {
+        this.at += 2;
+        this.expect(")", `\`)\`: ${word}() takes no arguments`);
+        return { kind: word === "hasCurrentAccess" ? "currentAccess" : "historicalAccess" };
+      }
+      if (word === "past" && this.isTok("(", 1)) {
+        this.at += 2;
+        const inner = this.expr();
+        this.expect(")", "`)` after past's condition");
+        // `past(hasCurrentAccess())` is how the engine spells hasHistoricalAccess().
+        return inner.kind === "currentAccess"
+          ? { kind: "historicalAccess" }
+          : { kind: "past", inner };
+      }
       if (
         !["this", "session", "null", "outer"].includes(word) &&
+        word !== "table_id" &&
         !TYPED.has(word) &&
         this.isTok("(", 1)
       ) {
@@ -536,6 +516,12 @@ class Parser {
     if (!tok) this.fail("expected a column or a value");
     if (tok.t === "ident" && TYPED.has(tok.v) && tok.v !== "json" && this.isTok("(", 1)) {
       return { kind: "typed", value: this.typedLiteral() };
+    }
+    if (this.isCallOf("table_id")) {
+      this.at += 2;
+      const table = this.stringArg();
+      this.expect(")", "`)`");
+      return { kind: "tableId", table };
     }
     this.at++;
     switch (tok.t) {

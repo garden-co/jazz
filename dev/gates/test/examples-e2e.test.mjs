@@ -49,6 +49,11 @@ test("the standalone workspace pins every packed package", () => {
   assert.match(yaml, /"jazz-napi": "file:\/t\/jazz-napi-1\.tgz"/);
 });
 
+test("the platform packages jazz-napi names are left out, since npm lacks them before a release", () => {
+  const yaml = renderPnpmWorkspace(tarballs, ["@garden-co/jazz-napi-darwin-arm64"]);
+  assert.match(yaml, /"@garden-co\/jazz-napi-darwin-arm64": "-"/);
+});
+
 test("the variant environment never inherits a sync server or app secrets", () => {
   const env = variantEnv(
     { env: { PAYMENT_PROVIDER: "sandbox" } },
@@ -95,6 +100,12 @@ test("the workflow matrix lists exactly the registered variants", () => {
     listed,
     VARIANTS.map((v) => v.name),
   );
+});
+
+test("the encrypted BandChat app is registered for production browser tests", () => {
+  const bandChat = VARIANTS.find((variant) => variant.name === "band-chat-hono-encrypted");
+  assert.equal(bandChat?.dir, "examples/band-chat/apps/react-hono-betterauth-e2ee");
+  assert.equal(bandChat.publicPrefix, "VITE_");
 });
 
 test("every variant is a standalone project the gate can build, start and drive", () => {

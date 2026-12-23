@@ -137,7 +137,17 @@ async fn close_is_idempotent_without_an_serializable_wasm_receiver() {
     let error = db
         .set_non_durable_client()
         .expect_err("an operation admitted after close starts must fail");
-    assert_eq!(error.as_string().as_deref(), Some("WasmDb is closed"));
+    // A JavaScript `Error` with the core's `closed` code, as a wait the
+    // close ended reports it.
+    let code = js_sys::Reflect::get(&error, &"code".into()).expect("error.code");
+    assert_eq!(code.as_string().as_deref(), Some("closed"));
+    let message = js_sys::Reflect::get(&error, &"message".into()).expect("error.message");
+    assert!(
+        message
+            .as_string()
+            .is_some_and(|message| message.contains("WasmDb is closed")),
+        "{message:?}"
+    );
     assert_eq!(await_promise(closing).await.as_bool(), Some(true));
     assert_eq!(await_promise(db.close()).await.as_bool(), Some(false));
 }
@@ -174,6 +184,8 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
         token.clone(),
         app_id.to_owned(),
         claimed_author.clone(),
+        None,
+        None,
     )
     .expect("open with a verified device-account proof");
 
@@ -190,6 +202,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
             app_id.to_owned(),
             claimed_author.clone(),
             None,
+            None,
         )
         .expect("the exact verified proof admits the local worker follower"),
     )
@@ -200,6 +213,7 @@ async fn self_signed_subscriber_admission_requires_the_exact_proof() {
             token,
             "wrong-app".to_owned(),
             claimed_author,
+            None,
             None,
         )
         .is_err());
@@ -318,6 +332,7 @@ async fn public_wasm_large_values_hydrate_before_read_and_subscription_encoding(
             None,
             None,
             None,
+            None,
         )
         .expect("begin text upload");
     await_promise(text_upload.push(text.as_bytes().to_vec())).await;
@@ -336,6 +351,7 @@ async fn public_wasm_large_values_hydrate_before_read_and_subscription_encoding(
             None,
             None,
             None,
+            None,
         )
         .expect("begin bytea upload");
     await_promise(bytes_upload.push(bytes.clone())).await;
@@ -348,6 +364,7 @@ async fn public_wasm_large_values_hydrate_before_read_and_subscription_encoding(
             cells,
             "json".to_owned(),
             Some("update".to_owned()),
+            None,
             None,
             None,
             None,

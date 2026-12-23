@@ -42,8 +42,8 @@ use crate::model::public_api::types::{
     OrderedAdded, OrderedRemoved, OrderedUpdated, QueryResultField,
 };
 use crate::model::public_schema::{
-    ColumnDescriptor, ColumnType, OrderedRowDelta, QueryResult, Row, Schema, Session, TableName,
-    TableSchema, Value, WriteContext, validate_json_value,
+    ColumnDescriptor, ColumnType, E2eeDeclarations, EncryptionEntry, OrderedRowDelta, QueryResult,
+    Row, Schema, Session, TableName, TableSchema, Value, WriteContext, validate_json_value,
 };
 use crate::model::transaction::{OpenTransactionId, TransactionId};
 use crate::object::{ObjectId, OutputOccurrenceId, ResultKey};
@@ -51,6 +51,7 @@ use crate::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec, Snapsh
 use crate::query::Query;
 use crate::records::Value as CoreValue;
 use crate::schema::history;
+use crate::tools::deployment::artifact::encryption::is_equality_token_column;
 use crate::tools::native_transport_connector::{
     NativeTransportConnector, NativeTransportError, NativeTransportFuture, NativeTransportLink,
     NativeTransportRequest, NativeTransportTerminal, NativeTransportTerminalFuture,
@@ -86,6 +87,75 @@ const CLIENT_ID_FILE: &str = "client_id";
 /// The RocksDB store written before the SQLite engine.
 const PRE_SQLITE_STORE: &str = "jazz-core.rocksdb";
 
+/// The end-to-end encryption runtime a client drives: built by the layer
+/// above (which knows the app's declarations and its private store), run
+/// by the client between ticks.
+pub trait EncryptionRuntime {
+    /// Called after every tick: lets the runtime's loop go on as far as it
+    /// can without waiting, and asks for a tick if it owes one.
+    fn after_tick(&self);
+    /// Open an upload, preparing the space first when the hooks ask.
+    /// Await each attempt before starting another. A wait for the space's
+    /// key ends when `ended` does (the client closing):
+    /// [`JazzError::ChannelClosed`].
+    fn begin_streaming_upload<'a>(
+        &self,
+        begin: &'a mut dyn FnMut() -> futures::future::LocalBoxFuture<
+            'a,
+            Result<crate::db::StreamingValueUpload>,
+        >,
+        ended: futures::future::LocalBoxFuture<'a, ()>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<crate::db::StreamingValueUpload>>;
+    /// Called when the connection to the server goes away (`false`) or
+    /// comes back (`true`): while it is down, a write seals under the key
+    /// the device holds instead of waiting for a check that needs the
+    /// server (E2EE protocol §3.5). Told as soon as the client sees the
+    /// change, and once at the start if the link is down then (not while
+    /// its first attempt is still connecting): a runtime never told takes
+    /// the connection for up.
+    fn link_changed(&self, _online: bool) {}
+    /// Called once, when the link is first live and the runtime was told
+    /// nothing before: the runtime took the connection for up already, so
+    /// nothing changes for it (no [`Self::link_changed`]), but from here
+    /// this client tells it when the link goes down, so a step that waits
+    /// for the server may rely on that notice to end its wait.
+    #[doc(hidden)]
+    fn link_first_live(&self) {}
+    /// Called when the client shuts down: ends the loop.
+    fn stop(&self);
+    /// What a read that waits for the server (a `Remote` read, a first load
+    /// that waits for it, such a subscription's opening) runs through: it
+    /// establishes what the read left out (the keys of its rows) within
+    /// the read's deadline. `None`: such reads answer as any other.
+    fn waiting_reader(&self) -> Option<Rc<dyn crate::db::WaitingReader>> {
+        None
+    }
+}
+
+/// Starts an [`EncryptionRuntime`] over the open database; the second
+/// argument asks the client for a tick.
+pub type StartEncryption = Box<dyn FnOnce(Rc<Db>, Rc<dyn Fn()>) -> Rc<dyn EncryptionRuntime>>;
+
+/// What a client opens an app that declares encryption with.
+#[cfg(feature = "e2ee-client")]
+pub struct ClientEncryption {
+    /// The hooks the database is opened with: a device's (the runtime's)
+    /// or a backend's keyless ones.
+    pub hooks: Rc<dyn crate::e2ee::E2eeHooks>,
+    /// A device starts its runtime over the open database; a backend, which
+    /// holds no keys, has none.
+    pub start: Option<StartEncryption>,
+    /// Add the signed-in creator as a member of each space they insert.
+    pub add_creator_as_member: bool,
+}
+
+/// With the `e2ee-client` feature off a client has no hooks to open an
+/// encrypted app with: there is nothing to carry.
+#[cfg(not(feature = "e2ee-client"))]
+pub struct ClientEncryption {
+    _none: std::convert::Infallible,
+}
+
 /// Jazz client for building applications.
 ///
 /// Combines local storage with server sync.
@@ -95,6 +165,9 @@ pub struct JazzClient {
     /// The branch view this client reads and writes through
     /// ([`JazzClient::on_branch`]); `None` is the root branch.
     branch: Option<BranchScope>,
+    /// Ends this client's (and its scoped clones') waits on the server
+    /// once any reads true: [`JazzClient::ending_waits_with`].
+    waits_end: Vec<watch::Receiver<bool>>,
     shared: Rc<Shared>,
 }
 
@@ -103,6 +176,7 @@ impl Clone for JazzClient {
         Self {
             write_context: self.write_context.clone(),
             branch: self.branch.clone(),
+            waits_end: self.waits_end.clone(),
             shared: self.shared.clone(),
         }
     }
@@ -116,7 +190,15 @@ struct BranchScope {
 }
 
 struct Shared {
-    db: Db,
+    db: Rc<Db>,
+    /// The encryption runtime of an app that declares encryption, which the
+    /// layer above built ([`JazzClient::connect_with`]).
+    encryption: Option<Rc<dyn EncryptionRuntime>>,
+    /// Whether the link was up when the encryption runtime last heard
+    /// ([`EncryptionRuntime::link_changed`]); `None` while the first
+    /// attempt connects.
+    encryption_online: Cell<Option<bool>>,
+    encryption_declarations: Option<E2eeDeclarations>,
     /// The app, named in slow-query reports.
     app: String,
     identity: DbIdentity,
@@ -125,6 +207,9 @@ struct Shared {
     work: Arc<Notify>,
     /// Bumped after every tick; waiters re-poll on each change.
     progress: watch::Sender<u64>,
+    /// True once the client is stopping: no wait on the server goes on
+    /// ([`JazzClient::end_waits`]).
+    waits_ended: watch::Sender<bool>,
     /// True while a test holds the upstream detached; the keeper neither
     /// keeps nor re-opens a link until it turns false.
     upstream_paused: watch::Sender<bool>,
@@ -141,6 +226,13 @@ struct Shared {
 #[derive(Default)]
 struct State {
     closed: bool,
+    /// Opened held ([`JazzClient::connect_with_native_transport_bearer_held`])
+    /// and not released yet: only [`JazzClient::release_held`] lets it reach
+    /// the server; `disconnect` and `reconnect` don't.
+    held: bool,
+    /// The host disconnected while held: released, the client stays off
+    /// the server until it reconnects.
+    disconnected_while_held: bool,
     upstream: Option<Upstream>,
     /// Open transactions and whether they staged a write.
     transactions: HashMap<OpenTransactionId, bool>,
@@ -201,7 +293,9 @@ fn classify_tick_driver_error(error: &CoreError) -> TickFailure {
         | Schema
         | Query
         | WriteRejected
-        | HistoricalReadRequiresServer => TickFailure::Fatal,
+        | HistoricalReadRequiresServer
+        // The store closed under the driver: nothing more to tick.
+        | Closed => TickFailure::Fatal,
     }
 }
 
@@ -217,7 +311,8 @@ fn tick_retry_delay(failures: u32) -> Duration {
 fn stopped_driver_error(error: &CoreError) -> JazzError {
     let message = format!("the client's sync driver stopped: {error}");
     match error.code {
-        crate::db::ErrorCode::Storage => JazzError::Storage(message),
+        // A store that closed under the driver reports as before `Closed`.
+        crate::db::ErrorCode::Storage | crate::db::ErrorCode::Closed => JazzError::Storage(message),
         crate::db::ErrorCode::UnsupportedStorageCodecs => JazzError::UnsupportedStorage(message),
         _ => JazzError::Sync(message),
     }
@@ -253,6 +348,10 @@ struct Forwarder {
 }
 
 impl Shared {
+    fn encryption_entry(&self, table: &str) -> Option<&EncryptionEntry> {
+        self.encryption_declarations.as_ref()?.tables.get(table)
+    }
+
     fn state(&self) -> std::cell::RefMut<'_, State> {
         self.state.borrow_mut()
     }
@@ -356,6 +455,42 @@ impl Shared {
         .await?
     }
 
+    /// Tells the encryption runtime whether the link is up, when that
+    /// changed since it was last told: up while it is live and not
+    /// disconnected. A runtime that was never told takes the connection for
+    /// up, so while the first attempt connects nothing is told, and the
+    /// link first live is only noted; a link first seen down (disconnected,
+    /// failed, stopped, or no server) is told, as is every change after.
+    fn tell_encryption_link(&self) {
+        use crate::link::LinkPhase;
+        let Some(encryption) = &self.encryption else {
+            return;
+        };
+        let paused = *self.upstream_paused.borrow();
+        let phase = self
+            .state
+            .borrow()
+            .link_status
+            .as_ref()
+            .map(|status| status.phase.clone());
+        let online = !paused && phase == Some(LinkPhase::Live);
+        match self.encryption_online.get() {
+            // First live: the runtime took the connection for up already;
+            // it is only noted that the link's state is reported from here.
+            None if online => {
+                self.encryption_online.set(Some(true));
+                encryption.link_first_live();
+            }
+            // The first attempt is still on its way: as at any start.
+            None if !paused && matches!(phase, None | Some(LinkPhase::Connecting)) => {}
+            Some(told) if told == online => {}
+            _ => {
+                self.encryption_online.set(Some(online));
+                encryption.link_changed(online);
+            }
+        }
+    }
+
     /// Why waits on the server can no longer succeed, if they cannot.
     fn upstream_ended(&self) -> Option<JazzError> {
         let state = self.state.borrow();
@@ -405,6 +540,11 @@ impl Shared {
             tracing::warn!(app = %self.app, "{line}");
         }
         self.forward();
+        self.tell_encryption_link();
+        // The encryption runtime goes on as far as it can without waiting.
+        if let Some(encryption) = &self.encryption {
+            encryption.after_tick();
+        }
         // Waiters re-poll and see a stopped driver as an error.
         self.progress.send_modify(|generation| *generation += 1);
     }
@@ -434,14 +574,7 @@ impl Shared {
                         settled,
                         coalesced,
                         ..
-                    } => match forwarder.delta(
-                        &self.schema,
-                        &self.db,
-                        reset,
-                        added,
-                        updated,
-                        removed,
-                    ) {
+                    } => match forwarder.delta(self, reset, added, updated, removed) {
                         // Not yet settled at the tier the subscription asked for.
                         Ok(delta) => SubscriptionStreamItem::Delta(OrderedRowDelta {
                             pending: !settled || forwarder.unsettleable,
@@ -485,14 +618,13 @@ impl Forwarder {
 
     fn delta(
         &mut self,
-        schema: &Schema,
-        db: &Db,
+        shared: &Shared,
         reset: bool,
         added_rows: Vec<SubscriptionOutputRow>,
         updated_rows: Vec<SubscriptionOutputRow>,
         removed_rows: Vec<RemovedRow>,
     ) -> Result<OrderedRowDelta> {
-        let decoder = Decoder::new(schema, &self.query, Some(db));
+        let decoder = Decoder::new(shared, &self.query, Some(&shared.db));
         let mut delta = OrderedRowDelta::default();
         if reset {
             // A reset replaces the whole result: everything held leaves,
@@ -772,7 +904,8 @@ struct LinkKeeper {
 }
 
 impl LinkKeeper {
-    fn new() -> Self {
+    /// `held`: offline until released ([`JazzClient::release_held`]).
+    fn new(held: bool) -> Self {
         let seed = Uuid::new_v4().as_u64_pair().0;
         let mut keeper = Self {
             link: UpstreamLink::new(LinkPolicy::default(), seed),
@@ -780,6 +913,9 @@ impl LinkKeeper {
             actions: Vec::new(),
             live: None,
         };
+        if held {
+            keeper.handle(LinkInput::SetOffline(true));
+        }
         keeper.handle(LinkInput::ServerConfigured(true));
         keeper
     }
@@ -792,7 +928,7 @@ impl LinkKeeper {
 
     /// Hand the machine's view to the read gate and the status accessor.
     fn publish(&mut self, shared: &Shared) {
-        shared.db.set_remote_link_hint(self.link.remote_link_hint());
+        crate::db::block_on(shared.db.set_remote_link_hint(self.link.remote_link_hint()));
         let mut changed = false;
         for event in self.link.drain_events() {
             match event {
@@ -809,6 +945,9 @@ impl LinkKeeper {
         }
         // Status readers (`JazzClient::status_changes`) re-read it.
         if changed {
+            // Before anything reads the new status: a write that follows it
+            // must not wait for the next tick to be online or offline.
+            shared.tell_encryption_link();
             shared.progress.send_modify(|generation| *generation += 1);
         }
     }
@@ -874,7 +1013,7 @@ impl JazzClient {
     /// use [`Self::connect_with_native_transport`] from their process or
     /// binding composition crate.
     pub async fn connect(context: AppContext) -> Result<Self> {
-        Self::connect_inner(context, None, None).await
+        Self::connect_inner(context, None, None, None, false).await
     }
 
     /// Connect using a transport selected at a native composition point.
@@ -882,7 +1021,7 @@ impl JazzClient {
         context: AppContext,
         connector: Arc<dyn NativeTransportConnector>,
     ) -> Result<Self> {
-        Self::connect_inner(context, Some(connector), None).await
+        Self::connect_inner(context, Some(connector), None, None, false).await
     }
 
     /// Connect as a user of an app whose backend (`createJazz`) signs its
@@ -897,6 +1036,66 @@ impl JazzClient {
         connector: Arc<dyn NativeTransportConnector>,
         bearer: String,
     ) -> Result<Self> {
+        Self::connect_with(context, Some(connector), Some(bearer), None).await
+    }
+
+    /// [`Self::connect_with_native_transport_bearer`], but nothing reaches
+    /// the server until [`Self::release_held`]: for a session the server has not
+    /// verified yet (one opened offline from what this device remembers), so
+    /// no request is made, and nothing uploads, under it. Local reads and
+    /// writes work meanwhile; writes queue for upload.
+    pub async fn connect_with_native_transport_bearer_held(
+        context: AppContext,
+        connector: Arc<dyn NativeTransportConnector>,
+        bearer: String,
+    ) -> Result<Self> {
+        Self::connect_with_held(context, connector, bearer, None).await
+    }
+
+    /// Any of the connections above, optionally with end-to-end encryption
+    /// ([`ClientEncryption`]): `connector` is the native transport (none for
+    /// an offline client), `bearer` an app's own token (see
+    /// [`Self::connect_with_native_transport_bearer`]).
+    ///
+    /// An app that declares encryption opens only with `encryption`. Build
+    /// its hooks from the same app and schema version as `context.schema`,
+    /// using the app ID and environment this client opens.
+    pub async fn connect_with(
+        context: AppContext,
+        connector: Option<Arc<dyn NativeTransportConnector>>,
+        bearer: Option<String>,
+        encryption: Option<ClientEncryption>,
+    ) -> Result<Self> {
+        let Some(bearer) = bearer else {
+            return Self::connect_inner(context, connector, None, encryption, false).await;
+        };
+        let Some(connector) = connector else {
+            return Err(JazzError::Connection(
+                "a bearer connection needs a native transport".to_owned(),
+            ));
+        };
+        Self::connect_bearer(context, connector, bearer, encryption, false).await
+    }
+
+    /// [`Self::connect_with`] for a bearer, held as
+    /// [`Self::connect_with_native_transport_bearer_held`] is: nothing
+    /// reaches the server until [`Self::release_held`].
+    pub async fn connect_with_held(
+        context: AppContext,
+        connector: Arc<dyn NativeTransportConnector>,
+        bearer: String,
+        encryption: Option<ClientEncryption>,
+    ) -> Result<Self> {
+        Self::connect_bearer(context, connector, bearer, encryption, true).await
+    }
+
+    async fn connect_bearer(
+        context: AppContext,
+        connector: Arc<dyn NativeTransportConnector>,
+        bearer: String,
+        encryption: Option<ClientEncryption>,
+        held: bool,
+    ) -> Result<Self> {
         // A trusted backend client states a stand-in secret its credential
         // on the upgrade vouches for, and the backend replaces with its own.
         let trusted = context.backend_secret.is_some() && context.backend_session.is_none();
@@ -907,13 +1106,22 @@ impl JazzClient {
                     .to_owned(),
             ));
         }
-        Self::connect_inner(context, Some(connector), Some(format!("Bearer {bearer}"))).await
+        Self::connect_inner(
+            context,
+            Some(connector),
+            Some(format!("Bearer {bearer}")),
+            encryption,
+            held,
+        )
+        .await
     }
 
     async fn connect_inner(
         context: AppContext,
         connector: Option<Arc<dyn NativeTransportConnector>>,
         authorization: Option<String>,
+        encryption: Option<ClientEncryption>,
+        held: bool,
     ) -> Result<Self> {
         let has_server = !context.server_url.is_empty();
         let connector = match (has_server, connector) {
@@ -945,6 +1153,27 @@ impl JazzClient {
             .map_err(|error| JazzError::Schema(error.to_string()))?;
         let identity = core_identity(&context, client_id(&context)?, default_session.as_ref())?;
         let mut config = DbConfig::new(core_schema, identity);
+        // An app that declares encryption opens with the hooks the layer
+        // above built from its declarations; without them it is refused.
+        #[cfg(feature = "e2ee-client")]
+        let encryption = match encryption {
+            Some(encryption) => {
+                config = config.with_e2ee(Rc::clone(&encryption.hooks));
+                config.add_creator_as_member = encryption.add_creator_as_member;
+                Some(encryption)
+            }
+            None => None,
+        };
+        #[cfg(not(feature = "e2ee-client"))]
+        let _ = encryption;
+        #[cfg(feature = "e2ee-client")]
+        let encryption_declarations = encryption
+            .as_ref()
+            .map(|encryption| encryption.hooks.declarations().clone());
+        #[cfg(not(feature = "e2ee-client"))]
+        let encryption_declarations = None;
+        crate::binding_host::refuse_encrypted_app(&config)
+            .map_err(|error| JazzError::Schema(error.to_string()))?;
         config.migrations = context.migrations.clone();
         let db = match context.storage {
             ClientStorage::Memory => Db::open(config).await,
@@ -964,18 +1193,36 @@ impl JazzClient {
             _ => JazzError::Storage(error.to_string()),
         })?;
         if let Some(session) = default_session.as_ref() {
-            db.set_identity_claims(identity.author, session_claims_to_core_claims(session)?);
+            crate::db::block_on(
+                db.set_identity_claims(identity.author, session_claims_to_core_claims(session)?),
+            );
         }
+        let db = Rc::new(db);
         let work = Arc::new(Notify::new());
+        // The runtime of an encrypted device, started over the open
+        // database; it asks for a tick through `work`.
+        #[cfg(feature = "e2ee-client")]
+        let runtime = encryption.and_then(|encryption| {
+            let wake = Arc::clone(&work);
+            encryption
+                .start
+                .map(|start| start(Rc::clone(&db), Rc::new(move || wake.notify_one())))
+        });
+        #[cfg(not(feature = "e2ee-client"))]
+        let runtime: Option<Rc<dyn EncryptionRuntime>> = None;
         let (progress, _) = watch::channel(0);
         let shared = Rc::new(Shared {
             db,
+            encryption: runtime,
+            encryption_online: Cell::new(None),
+            encryption_declarations,
             app: context.app_id.to_string(),
             identity,
             schema: context.schema.clone(),
             work: work.clone(),
             progress,
-            upstream_paused: watch::channel(false).0,
+            waits_ended: watch::Sender::new(false),
+            upstream_paused: watch::channel(held).0,
             credentials: watch::channel(Credentials {
                 auth: AuthConfig {
                     // With the backend secret, a client's own proof is the
@@ -988,6 +1235,10 @@ impl JazzClient {
                     backend_secret: context.backend_secret.clone(),
                     admin_secret: context.admin_secret.clone(),
                     backend_session: stated_session(&context, authorization.is_some())?,
+                    // A native client signs its proof for the app id it
+                    // founds under.
+                    local_first_founding: None,
+                    local_first_audience: None,
                 },
                 authorization: authorization.clone(),
             })
@@ -997,13 +1248,16 @@ impl JazzClient {
                 || (context.backend_secret.is_some()
                     && context.backend_session.is_none()
                     && context.jwt_token.is_none()),
-            state: RefCell::new(State::default()),
+            state: RefCell::new(State {
+                held,
+                ..State::default()
+            }),
         });
 
         if connector.is_none() {
             // Still a replica: its writes queue for upload, so a store opened
             // without a server keeps them for the first one it connects to.
-            shared.db.set_remote_link_hint(RemoteLinkHint::NoServer);
+            crate::db::block_on(shared.db.set_remote_link_hint(RemoteLinkHint::NoServer));
         }
         if let Some(connector) = connector {
             let wake = work.clone();
@@ -1024,7 +1278,7 @@ impl JazzClient {
             // attempt runs in the keeper like every later one, so a refusal
             // reaches the link's status (and ends waits it makes hopeless)
             // however fast or slow the server answers it.
-            let mut keeper = LinkKeeper::new();
+            let mut keeper = LinkKeeper::new(held);
             keeper.publish(&shared);
             let keeper = tokio::task::spawn_local(keep_upstream(
                 Rc::downgrade(&shared),
@@ -1037,9 +1291,15 @@ impl JazzClient {
             shared.state().tasks.push(keeper);
             shared.ensure_driven();
         }
+        // The runtime's loop runs between ticks, so a client with one is
+        // driven from the start, with or without a server.
+        if shared.encryption.is_some() {
+            shared.ensure_driven();
+        }
         Ok(Self {
             write_context: None,
             branch: None,
+            waits_end: Vec::new(),
             shared,
         })
     }
@@ -1089,7 +1349,11 @@ impl JazzClient {
 
     /// The explicit session writes run as, with its claims registered for
     /// policy evaluation (and so carried to the core with its writes).
-    fn session_identity(&self) -> Result<Option<AuthorSubject>> {
+    ///
+    /// Handles of one account can carry different claims over the same
+    /// database, so the write names its own claims rather than relying on
+    /// whichever were registered for the account last.
+    fn session_identity(&self) -> Result<Option<WriteIdentity>> {
         let Some(session) = self
             .write_context
             .as_ref()
@@ -1098,10 +1362,9 @@ impl JazzClient {
             return Ok(None);
         };
         let author = session.author_subject()?;
-        self.shared
-            .db
-            .set_identity_claims(author, session_claims_to_core_claims(session)?);
-        Ok(Some(author))
+        let claims = session_claims_to_core_claims(session)?;
+        crate::db::block_on(self.shared.db.set_identity_claims(author, claims.clone()));
+        Ok(Some(WriteIdentity::session(author, claims)))
     }
 
     fn write_identity(&self) -> Result<WriteIdentity> {
@@ -1127,10 +1390,7 @@ impl JazzClient {
             }
             return Ok(WriteIdentity::Attribution(author));
         }
-        Ok(match self.session_identity()? {
-            Some(author) => WriteIdentity::Session(author),
-            None => WriteIdentity::Database,
-        })
+        Ok(self.session_identity()?.unwrap_or(WriteIdentity::Database))
     }
 
     /// Validate a public write-context physical-millisecond timestamp.
@@ -1188,21 +1448,28 @@ impl JazzClient {
     }
 
     fn ordered_values(&self, table: &str, values: &HashMap<String, Value>) -> Result<Vec<Value>> {
+        let encryption = self.shared.encryption_entry(table);
         self.table_schema(table)?
             .columns
             .columns
             .iter()
             .map(|column| {
+                let name = column.name_str();
+                let (default, nullable) = match encryption.and_then(|entry| entry.columns.get(name))
+                {
+                    Some(column) => (&column.plain.default, column.plain.nullable),
+                    None => (&column.default, column.nullable),
+                };
                 values
-                    .get(column.name.as_str())
+                    .get(name)
                     .cloned()
-                    .or_else(|| column.default.clone())
-                    .or_else(|| column.nullable.then_some(Value::Null))
+                    .or_else(|| default.clone())
+                    .or_else(|| nullable.then_some(Value::Null))
+                    // Keep a placeholder in the stored schema's column order
+                    // for a token the encryption hooks generate.
+                    .or_else(|| is_equality_token_column(encryption, name).then_some(Value::Null))
                     .ok_or_else(|| {
-                        JazzError::Write(format!(
-                            "insert is missing required column {}",
-                            column.name.as_str()
-                        ))
+                        JazzError::Write(format!("insert is missing required column {name}"))
                     })
             })
             .collect()
@@ -1362,13 +1629,23 @@ impl JazzClient {
         let (prepared, session) = self.prepare_read(query)?;
         let opts = self.branch_opts(opts);
         let db = self.db()?;
-        crate::db::block_on(async {
+        // An opening that waits for the server also waits, within the same
+        // deadline, for what the encryption runtime establishes.
+        let waiting = opts.waiting_deadline().and_then(|deadline| {
+            let reader = self.shared.encryption.as_ref()?.waiting_reader()?;
+            Some(reader.hold_opening(deadline))
+        });
+        let mut stream = crate::db::block_on(async {
             match session {
                 Some(author) => db.subscribe_for_identity(&prepared, opts, author).await,
                 None => db.subscribe(&prepared, opts).await,
             }
         })
-        .map_err(|error| JazzError::Query(error.to_string()))
+        .map_err(|error| JazzError::Query(error.to_string()))?;
+        if let Some(hold) = waiting {
+            stream.hold_opening(hold);
+        }
+        Ok(stream)
     }
 
     /// One-shot query with read tier.
@@ -1382,7 +1659,16 @@ impl JazzClient {
     /// A [`ReadTier::Remote`] read, and a local-first read that waits for
     /// the server, return the first answer of a subscription held for the
     /// read: the server's settled result once it arrives.
-    pub async fn query_with_opts(&self, query: Query, opts: ReadOpts) -> Result<Vec<QueryResult>> {
+    pub fn query_with_opts(
+        &self,
+        query: Query,
+        opts: ReadOpts,
+    ) -> impl std::future::Future<Output = Result<Vec<QueryResult>>> + '_ {
+        // Concurrent reads would otherwise embed each SQL future in the caller's stack frame.
+        Box::pin(self.read_query(query, opts))
+    }
+
+    async fn read_query(&self, query: Query, opts: ReadOpts) -> Result<Vec<QueryResult>> {
         let read = with_history_identity(&query);
         let opts = self.branch_opts(opts);
         let rows = if let Some(transaction_id) = self.open_transaction()? {
@@ -1393,21 +1679,32 @@ impl JazzClient {
             // which needs ticks to answer. A branch view composes over the
             // staged writes of a mergeable transaction; a serializable one
             // refuses it (its read set is the root view's alone).
-            self.shared
-                .settle(db.tx_ref(transaction_id).all_prepared_in(
-                    &prepared,
-                    false,
-                    session,
-                    ReadTier::LocalFirst,
-                    &opts.read_view.source,
-                ))
-                .await?
-                .map_err(|error| JazzError::Query(error.to_string()))?
+            self.unless_waits_end(
+                self.shared
+                    .settle(db.tx_ref(transaction_id).all_prepared_in(
+                        &prepared,
+                        false,
+                        session,
+                        opts.tier,
+                        &opts.read_view.source,
+                    )),
+            )
+            .await?
+            .map_err(|error| {
+                if opts.tier == ReadTier::Remote {
+                    JazzError::QueryFailed(error)
+                } else {
+                    JazzError::Query(error.to_string())
+                }
+            })?
         } else if opts.tier == ReadTier::Remote
             || matches!(opts.first_load, FirstLoad::WaitForRemote { timeout_ms } if timeout_ms > 0)
         {
             let mut stream = self.open_core_subscription(&read, opts)?;
-            match self.shared.until(|| stream.try_next_event()).await? {
+            let answer = self
+                .unless_waits_end(self.shared.until(|| stream.try_next_event()))
+                .await?;
+            match answer {
                 SubscriptionEvent::Delta { mut added, .. } => {
                     added.sort_by_key(|row| row.index);
                     added.into_iter().map(|row| row.row).collect()
@@ -1428,15 +1725,54 @@ impl JazzClient {
             // A row whose large values are still being fetched answers once
             // their chunks arrive, while the upstream that will send them is
             // connected.
-            self.shared
-                .until(|| match read_local() {
-                    Err(error) if error.is_missing_chunks() && db.awaiting_chunks() => None,
-                    result => Some(result),
-                })
-                .await?
-                .map_err(|error| JazzError::Query(error.to_string()))?
+            self.unless_waits_end(self.shared.until(|| match read_local() {
+                Err(error) if error.is_missing_chunks() && db.awaiting_chunks() => None,
+                result => Some(result),
+            }))
+            .await?
+            .map_err(|error| JazzError::Query(error.to_string()))?
         };
-        Decoder::new(&self.shared.schema, &query, None).results(&rows)
+        Decoder::new(&self.shared, &query, None).results(&rows)
+    }
+
+    /// A one-shot read of the database as it was at `opts`' [`ReadOpts::as_of`]
+    /// moment, answered by the server (SPEC 11.1): the rows, and the
+    /// authority position the read was answered at (a hybrid-clock
+    /// timestamp: [`crate::db::shard::hlc_ms`] gives its time). Waits for the
+    /// server while offline; refused inside a transaction.
+    pub async fn query_as_of(
+        &self,
+        query: Query,
+        opts: ReadOpts,
+    ) -> Result<(Vec<QueryResult>, u64)> {
+        if opts.as_of.is_none() {
+            return Err(JazzError::Query("query_as_of needs ReadOpts::as_of".into()));
+        }
+        if self.open_transaction()?.is_some() {
+            return Err(JazzError::Query(
+                "Reading as of a past time inside a transaction is not supported: a \
+                 transaction reads its own snapshot"
+                    .into(),
+            ));
+        }
+        let read = with_history_identity(&query);
+        let opts = self.branch_opts(opts);
+        let bytes =
+            postcard::to_allocvec(&read).map_err(|error| JazzError::Query(error.to_string()))?;
+        let scope = self.read_session()?;
+        let db = self.db()?;
+        let (result, _, at) =
+            self.unless_waits_end(self.shared.settle_upstream(
+                db.all_serialized_query_answered(&bytes, opts, None, scope, None),
+            ))
+            .await?
+            .map_err(JazzError::QueryFailed)?;
+        let rows = match result {
+            crate::db::SerializedReadResult::Rows(rows) => rows,
+            crate::db::SerializedReadResult::Relation(snapshot) => snapshot.rows,
+        };
+        let at = at.ok_or_else(|| JazzError::Query("the read named no position".into()))?;
+        Ok((Decoder::new(&self.shared, &query, None).results(&rows)?, at))
     }
 
     /// Read a byte range from a bytes or string cell.
@@ -1465,9 +1801,12 @@ impl JazzClient {
             }
         }
         let db = self.db()?;
-        db.read_value_range(table, RowUuid(*object_id.uuid()), column, range)
-            .await
-            .map_err(|error| JazzError::Query(error.to_string()))
+        self.unless_waits_end(async {
+            db.read_value_range(table, RowUuid(*object_id.uuid()), column, range)
+                .await
+                .map_err(|error| JazzError::Query(error.to_string()))
+        })
+        .await
     }
 
     /// Stream one bytes, text or JSON cell into a new row from a reader.
@@ -1502,15 +1841,82 @@ impl JazzClient {
                 ));
             }
         }
-        let cells = self.core_cells(table, values)?;
-        let write = self
+        let kind = crate::db::StreamingMutationKind::Insert;
+        let (id, mut upload) = self
+            .begin_streaming_upload_for(kind, table, None, values, column)
+            .await?;
+        upload.upload = self
             .db()?
-            .insert_streaming_value(table, cells, column, reader)
+            .feed_streaming_value_from_reader(upload.upload, reader)
             .await
             .map_err(write_error)?;
+        let (id, written) = self.finish_streaming_upload(upload, kind, Some(id)).await?;
+        Ok((id, written.expect("standalone insert commits")))
+    }
+
+    /// Open an upload for a known mutation, reserving a new row ID if needed.
+    /// Prepare a missing space key before touching the source. Finish with the
+    /// returned row ID and the same mutation kind.
+    pub async fn begin_streaming_upload_for(
+        &self,
+        kind: crate::db::StreamingMutationKind,
+        table: &str,
+        object_id: Option<ObjectId>,
+        values: HashMap<String, Value>,
+        column: &str,
+    ) -> Result<(ObjectId, StreamingUpload)> {
+        self.reject_updated_at_override("streaming uploads")?;
+        let db = self.db()?;
+        let row = object_id.map_or_else(|| db.next_row_id(), |id| RowUuid(*id.uuid()));
+        let transaction = self.open_transaction()?;
+        let cells = Cell::new(self.core_cells(table, values)?);
+        let begin = || async {
+            let mut attempt_cells = cells.take();
+            let result = match transaction {
+                Some(id) => {
+                    db.tx_ref(id)
+                        .begin_streaming_value_upload_for(
+                            kind,
+                            table,
+                            row,
+                            &mut attempt_cells,
+                            column,
+                            &WriteTarget::Root,
+                        )
+                        .await
+                }
+                None => {
+                    db.begin_streaming_value_upload_for(
+                        kind,
+                        table,
+                        row,
+                        &mut attempt_cells,
+                        column,
+                        &WriteTarget::Root,
+                    )
+                    .await
+                }
+            };
+            cells.set(attempt_cells);
+            result.map_err(write_error)
+        };
+        let upload = match &self.shared.encryption {
+            Some(runtime) => {
+                runtime
+                    .begin_streaming_upload(&mut || Box::pin(begin()), Box::pin(self.waits_ended()))
+                    .await?
+            }
+            None => begin().await?,
+        };
         Ok((
-            ObjectId::from_uuid(write.row_uuid().0),
-            self.committed(write.mergeable_tx_id()),
+            ObjectId::from_uuid(row.0),
+            StreamingUpload {
+                upload,
+                table: table.to_owned(),
+                column: column.to_owned(),
+                cells: cells.into_inner(),
+                transaction,
+            },
         ))
     }
 
@@ -1800,7 +2206,8 @@ impl JazzClient {
         let db = self.db()?;
         let id = db.request_permission_advice(action, None);
         self.shared.tick_soon();
-        self.shared.settle(db.permission_advice(id)).await
+        self.unless_waits_end(self.shared.settle(db.permission_advice(id)))
+            .await
     }
 
     /// [`JazzClient::update`] with edits of large-capable columns: a text
@@ -1978,18 +2385,37 @@ impl JazzClient {
 
     /// Commit an open transaction by transaction id.
     pub fn commit_transaction(&self, transaction_id: OpenTransactionId) -> Result<TransactionId> {
+        self.commit(transaction_id, false)
+    }
+
+    /// Commit an open transaction, allowing a serializable commit with only reads.
+    #[doc(hidden)]
+    pub fn commit_transaction_validating_reads(
+        &self,
+        transaction_id: OpenTransactionId,
+    ) -> Result<TransactionId> {
+        self.commit(transaction_id, true)
+    }
+
+    fn commit(
+        &self,
+        transaction_id: OpenTransactionId,
+        commit_read_only: bool,
+    ) -> Result<TransactionId> {
         self.ensure_transaction_open(transaction_id)?;
-        if !self.shared.state.borrow().transactions[&transaction_id] {
-            return Err(JazzError::Write(
-                "transaction cannot commit without writes".to_string(),
-            ));
-        }
         let mergeable = self
             .shared
             .state
             .borrow()
             .mergeable_transactions
             .contains(&transaction_id);
+        if (mergeable || !commit_read_only)
+            && !self.shared.state.borrow().transactions[&transaction_id]
+        {
+            return Err(JazzError::Write(
+                "transaction cannot commit without writes".to_string(),
+            ));
+        }
         let db = self.db()?;
         let receipt = if mergeable {
             crate::db::block_on(db.commit_mergeable_handle(transaction_id))
@@ -2041,9 +2467,11 @@ impl JazzClient {
         request: &crate::thin::ThinRequest,
     ) -> Result<crate::thin::ThinBody> {
         let db = self.db()?;
-        self.shared
-            .settle(transactions.serve(db, request.id, &request.op))
-            .await
+        self.unless_waits_end(
+            self.shared
+                .settle(transactions.serve(db, request.id, &request.op)),
+        )
+        .await
     }
 
     /// End the thin session's open transactions and uploads: nothing of
@@ -2072,19 +2500,21 @@ impl JazzClient {
         // This handle's writes only: its session's, or the database's own.
         // A refusal that settled before the call counts (jazz#5728).
         let writer = match self.write_identity()? {
-            WriteIdentity::Session(author) => Some(author),
+            WriteIdentity::Session(author, _) => Some(author),
             _ => None,
         };
-        self.shared
-            .settle_upstream(db.wait_for_sync(CoreDurabilityTier::Global, writer))
-            .await?
-            .map_err(|error| {
-                JazzError::write_rejected(&error).unwrap_or_else(|| {
-                    JazzError::Write(format!(
-                        "a write was rejected before reaching the server: {error}"
-                    ))
-                })
+        self.unless_waits_end(
+            self.shared
+                .settle_upstream(db.wait_for_sync(CoreDurabilityTier::Global, writer)),
+        )
+        .await?
+        .map_err(|error| {
+            JazzError::write_rejected(&error).unwrap_or_else(|| {
+                JazzError::Write(format!(
+                    "a write was rejected before reaching the server: {error}"
+                ))
             })
+        })
     }
 
     /// Wait until a commit of this client reaches `tier`, failing if the
@@ -2094,8 +2524,37 @@ impl JazzClient {
         transaction_id: TransactionId,
         tier: DurabilityTier,
     ) -> Result<()> {
-        let seq = self
-            .shared
+        self.await_transaction(transaction_id, tier, true).await
+    }
+
+    /// [`JazzClient::wait_for_transaction`], but a refusal it sees stays
+    /// unreported: a later [`JazzClient::wait_for_sync`] reports it, unless
+    /// [`JazzClient::mark_transaction_reported`] says its caller heard it.
+    /// Owned by `jazz-app-support`: not public API.
+    #[doc(hidden)]
+    pub async fn observe_transaction(
+        &self,
+        transaction_id: TransactionId,
+        tier: DurabilityTier,
+    ) -> Result<()> {
+        self.await_transaction(transaction_id, tier, false).await
+    }
+
+    /// The refusal of this client's commit was reported to a caller (see
+    /// [`JazzClient::observe_transaction`]): [`JazzClient::wait_for_sync`]
+    /// doesn't report it again. Not public API.
+    #[doc(hidden)]
+    pub fn mark_transaction_reported(&self, transaction_id: TransactionId) {
+        let Ok(seq) = self.committed_seq(transaction_id) else {
+            return;
+        };
+        if let Ok(db) = self.db() {
+            db.mark_rejection_reported(seq);
+        }
+    }
+
+    fn committed_seq(&self, transaction_id: TransactionId) -> Result<u64> {
+        self.shared
             .state
             .borrow()
             .writes
@@ -2105,7 +2564,16 @@ impl JazzClient {
                 JazzError::Write(format!(
                     "transaction {transaction_id} was not committed by this client"
                 ))
-            })?;
+            })
+    }
+
+    async fn await_transaction(
+        &self,
+        transaction_id: TransactionId,
+        tier: DurabilityTier,
+        reports: bool,
+    ) -> Result<()> {
+        let seq = self.committed_seq(transaction_id)?;
         let core_tier = match tier {
             DurabilityTier::Local => CoreDurabilityTier::Local,
             DurabilityTier::GlobalServer => CoreDurabilityTier::Global,
@@ -2116,9 +2584,16 @@ impl JazzClient {
             )));
         }
         let db = self.db()?;
-        let wait = db.wait_for_transaction(seq, core_tier);
+        let wait = async {
+            if reports {
+                db.wait_for_transaction(seq, core_tier).await
+            } else {
+                db.observe_transaction(seq, core_tier).await
+            }
+        };
         let settled = if core_tier > CoreDurabilityTier::Local {
-            self.shared.settle_upstream(wait).await?
+            self.unless_waits_end(self.shared.settle_upstream(wait))
+                .await?
         } else {
             self.shared.settle(wait).await?
         };
@@ -2142,6 +2617,20 @@ impl JazzClient {
     /// Get the current schema.
     pub fn schema(&self) -> Result<Schema> {
         Ok(self.shared.schema.clone())
+    }
+
+    /// The catalogue identity of table `table`: the `uuid` the authority
+    /// mints for it, the same for every client and for the table's whole
+    /// life. A member row names its space table by it (`scopeId`, E2EE
+    /// protocol §1.3). Fails until the client has seen the authority's
+    /// catalogue with this schema version in it (code `NotObserved`), and
+    /// for a table the schema doesn't have.
+    pub async fn table_identity(&self, table: &str) -> Result<ObjectId> {
+        match self.db()?.table_identity(table).await {
+            Ok(Some(identity)) => Ok(ObjectId::from_uuid(identity.0)),
+            Ok(None) => Err(JazzError::Schema(format!("no table {table}"))),
+            Err(error) => Err(JazzError::QueryFailed(error)),
+        }
     }
 
     /// Present a new bearer token upstream. A live link reconnects with it;
@@ -2234,6 +2723,7 @@ impl JazzClient {
         JazzClient {
             write_context: Some(write_context),
             branch: self.branch.clone(),
+            waits_end: self.waits_end.clone(),
             shared: self.shared.clone(),
         }
     }
@@ -2255,6 +2745,7 @@ impl JazzClient {
         JazzClient {
             write_context: self.write_context.clone(),
             branch: Some(BranchScope { head, base }),
+            waits_end: self.waits_end.clone(),
             shared: self.shared.clone(),
         }
     }
@@ -2333,8 +2824,7 @@ impl JazzClient {
     /// dataset with enough history retained.
     pub async fn capture_snapshot(&self) -> Result<SnapshotRef> {
         let db = self.db()?;
-        self.shared
-            .settle(db.capture_snapshot())
+        self.unless_waits_end(self.shared.settle(db.capture_snapshot()))
             .await?
             .map_err(|error| JazzError::Query(error.to_string()))
     }
@@ -2430,6 +2920,9 @@ impl JazzClient {
             task.abort();
         }
         detach(&self.shared);
+        if let Some(encryption) = &self.shared.encryption {
+            encryption.stop();
+        }
         // Wake waiters so they observe the shutdown.
         self.shared
             .progress
@@ -2451,10 +2944,51 @@ impl JazzClient {
         if self.shared.serverless {
             return false;
         }
+        {
+            let mut state = self.shared.state();
+            if state.held {
+                // Never attached; stays off the server once released too.
+                state.disconnected_while_held = true;
+                return false;
+            }
+        }
         self.shared.upstream_paused.send_replace(true);
         let detached = detach(&self.shared);
-        self.shared.db.set_remote_link_hint(RemoteLinkHint::Failed);
+        crate::db::block_on(self.shared.db.set_remote_link_hint(RemoteLinkHint::Failed));
+        // At once: a write right after this call is an offline write.
+        self.shared.tell_encryption_link();
         detached
+    }
+
+    /// Lets a client opened held
+    /// ([`JazzClient::connect_with_native_transport_bearer_held`]) reach its
+    /// server, without waiting for the link: once whoever opened it has
+    /// verified its session. The only way out of the hold:
+    /// [`JazzClient::reconnect`] does not release it. A host that
+    /// disconnected meanwhile stays disconnected until it reconnects.
+    #[doc(hidden)]
+    pub fn release_held(&self) {
+        if self.shared.serverless {
+            return;
+        }
+        let resume = {
+            let mut state = self.shared.state();
+            if !state.held {
+                return;
+            }
+            state.held = false;
+            !std::mem::take(&mut state.disconnected_while_held)
+        };
+        if resume {
+            self.shared.upstream_paused.send_replace(false);
+        }
+    }
+
+    /// Whether the client is held off its server, waiting for
+    /// [`JazzClient::release_held`].
+    #[doc(hidden)]
+    pub fn is_held(&self) -> bool {
+        self.shared.state.borrow().held
     }
 
     /// Resume sync after [`JazzClient::disconnect`], or restart a link
@@ -2465,6 +2999,15 @@ impl JazzClient {
     pub async fn reconnect(&self) -> Result<bool> {
         if self.shared.serverless {
             return Ok(false);
+        }
+        // Held: nothing reaches the server before the session is verified.
+        // The host's wish to be connected is kept for the release.
+        {
+            let mut state = self.shared.state();
+            if state.held {
+                state.disconnected_while_held = false;
+                return Ok(false);
+            }
         }
         // An attempt the keeper started before this call (a retry during an
         // outage) may still fail after it: only attempts started from here
@@ -2495,20 +3038,90 @@ impl JazzClient {
         }
         // The first attempt either attaches or fails; the keeper retries
         // after a failure on its own.
-        self.shared
-            .until(|| {
-                let state = self.shared.state.borrow();
-                if state.upstream.is_some() {
-                    return Some(Ok(true));
+        self.unless_waits_end(self.shared.until(|| {
+            let state = self.shared.state.borrow();
+            if state.upstream.is_some() {
+                return Some(Ok(true));
+            }
+            match &state.connect_failed {
+                Some((attempt, error)) if *attempt > started => {
+                    Some(Err(JazzError::Connection(error.clone())))
                 }
-                match &state.connect_failed {
-                    Some((attempt, error)) if *attempt > started => {
-                        Some(Err(JazzError::Connection(error.clone())))
+                _ => None,
+            }
+        }))
+        .await?
+    }
+
+    /// Ends every wait on the server or network, of this client and all
+    /// its clones, from now on: each fails [`JazzError::ChannelClosed`]
+    /// unless what it waits for is already there. Local work goes on, for
+    /// a shutdown to finish it. Owned by `jazz-app-support`: not public
+    /// API.
+    #[doc(hidden)]
+    pub fn end_waits(&self) {
+        self.shared.waits_ended.send_replace(true);
+    }
+
+    /// This client with its waits on the server also ended once `ends`
+    /// reads true, as [`JazzClient::end_waits`] ends all: for a handle
+    /// that closes while the client lives on, or a call its caller
+    /// cancelled. Adds to the signals it has already. Not public API.
+    #[doc(hidden)]
+    pub fn ending_waits_with(mut self, ends: watch::Receiver<bool>) -> Self {
+        self.waits_end.push(ends);
+        self
+    }
+
+    /// Ready once this client's waits on the server are over, for a
+    /// caller's own network wait beside them. Not public API.
+    #[doc(hidden)]
+    pub async fn waits_ended(&self) {
+        let mut all = self.shared.waits_ended.subscribe();
+        let scoped = async {
+            // A signal whose sender went without ending anything never ends.
+            let ends = self.waits_end.iter().cloned().map(|mut ends| {
+                Box::pin(async move {
+                    if ends.wait_for(|ended| *ended).await.is_err() {
+                        std::future::pending::<()>().await;
                     }
-                    _ => None,
-                }
-            })
-            .await?
+                })
+            });
+            let ends: Vec<_> = ends.collect();
+            if ends.is_empty() {
+                std::future::pending::<()>().await;
+            }
+            futures::future::select_all(ends).await;
+        };
+        tokio::select! {
+            _ = all.wait_for(|ended| *ended) => {}
+            () = scoped => {}
+        }
+    }
+
+    /// Whether this client's waits on the server are over already. Not
+    /// public API.
+    #[doc(hidden)]
+    pub fn waits_are_over(&self) -> bool {
+        *self.shared.waits_ended.borrow() || self.waits_end.iter().any(|ends| *ends.borrow())
+    }
+
+    /// A wait on the server. The answer wins over the end of waiting: it
+    /// is polled first, so what is already there is still returned.
+    fn unless_waits_end<T>(
+        &self,
+        wait: impl std::future::Future<Output = Result<T>>,
+    ) -> impl std::future::Future<Output = Result<T>> {
+        // Keep the SQL future out of the caller's cancellation select, even
+        // before its first poll on a small client or session thread stack.
+        let wait = Box::pin(wait);
+        async move {
+            tokio::select! {
+                biased;
+                answer = wait => answer,
+                () = self.waits_ended() => Err(JazzError::ChannelClosed),
+            }
+        }
     }
 
     /// Keep the writes the server refuses, for
@@ -2534,7 +3147,7 @@ impl JazzClient {
             if rejection.writer != *node.as_bytes() {
                 continue;
             }
-            let _ = self.shared.db.discard_rejected_transaction(rejection.seq);
+            let _ = crate::db::block_on(self.shared.db.discard_rejected_transaction(rejection.seq));
             let (code, reason) =
                 super::rejection_code_and_reason(&rejection.error).unwrap_or_else(|| {
                     // Any other refusal is a plain `write_rejected`, as TS
@@ -2663,7 +3276,7 @@ pub struct MutationError {
     pub message: String,
     /// TS's code (`MutationErrorEvent.code`): `permission_denied`,
     /// `serialization_conflict`, `transaction_conflict`,
-    /// `client_clock_too_far_ahead` or `write_rejected`.
+    /// `client_clock_too_far_ahead`, `outcome_unknown` or `write_rejected`.
     pub code: String,
     /// TS's readable reason (`MutationErrorEvent.reason`).
     pub reason: String,
@@ -2724,6 +3337,17 @@ impl Deref for JazzTransaction {
 /// id, a local transaction conflict) carries TS's code, as TS's
 /// synchronous writes do, with the core's detail as its reason.
 fn write_error(error: CoreError) -> JazzError {
+    #[cfg(feature = "e2ee-client")]
+    if let Some(refusal) = crate::e2ee::E2eeRefusal::of(&error) {
+        return JazzError::KeyRefusal {
+            refusal,
+            original: Box::new(write_failure(error)),
+        };
+    }
+    write_failure(error)
+}
+
+fn write_failure(error: CoreError) -> JazzError {
     let Some((code, _)) = super::rejection_code_and_reason(&error) else {
         return JazzError::Write(error.to_string());
     };
@@ -3089,7 +3713,7 @@ fn core_to_public_value_for_column_type(
 
 /// Decodes engine rows into public results for the caller's query.
 struct Decoder<'a> {
-    schema: &'a Schema,
+    shared: &'a Shared,
     query: &'a Query,
     /// Where a delivered row's provenance is read when the query does not
     /// project it.
@@ -3099,9 +3723,9 @@ struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    fn new(schema: &'a Schema, query: &'a Query, db: Option<&'a Db>) -> Self {
+    fn new(shared: &'a Shared, query: &'a Query, db: Option<&'a Db>) -> Self {
         Self {
-            schema,
+            shared,
             query,
             db,
             fields: std::cell::OnceCell::new(),
@@ -3117,7 +3741,8 @@ impl<'a> Decoder<'a> {
     }
 
     fn table_schema(&self, table: &str) -> Result<&TableSchema> {
-        self.schema
+        self.shared
+            .schema
             .get(&TableName::new(
                 history::history_source_table(table).unwrap_or(table),
             ))
@@ -3166,14 +3791,18 @@ impl<'a> Decoder<'a> {
             let mut fields = Vec::new();
             for (source, table) in sources {
                 let source_schema = self.table_schema(&table)?;
-                for name in projected(&Query::from(table.as_str()), source_schema) {
+                let encryption = self.shared.encryption_entry(&table);
+                for name in projected(&Query::from(table.as_str()), source_schema, encryption) {
                     let ty = column_type(source_schema, &name);
                     fields.push((format!("{source}.{name}"), ty));
                 }
             }
             return Ok(fields);
         }
-        let mut fields: Vec<_> = projected(query, table_schema)
+        let encryption = self
+            .shared
+            .encryption_entry(history::history_source_table(&query.table).unwrap_or(&query.table));
+        let mut fields: Vec<_> = projected(query, table_schema, encryption)
             .into_iter()
             .map(|name| {
                 let ty = column_type(table_schema, &name);
@@ -3263,8 +3892,7 @@ impl<'a> Decoder<'a> {
             return Ok(projected);
         };
         Ok(
-            match db
-                .row_provenance(row.table(), row.row_uuid())
+            match jazz_db::options::block_on(db.row_provenance(row.table(), row.row_uuid()))
                 .map_err(|error| JazzError::Query(error.to_string()))?
             {
                 Some((created_at, created_by, updated_at, updated_by)) => {
@@ -3294,7 +3922,11 @@ impl<'a> Decoder<'a> {
 }
 
 /// The columns a read of `table` projects, in order.
-fn projected(query: &Query, table: &TableSchema) -> Vec<String> {
+fn projected(
+    query: &Query,
+    table: &TableSchema,
+    encryption: Option<&EncryptionEntry>,
+) -> Vec<String> {
     if let Some(columns) = &query.select {
         return columns.clone();
     }
@@ -3302,7 +3934,8 @@ fn projected(query: &Query, table: &TableSchema) -> Vec<String> {
         .columns
         .columns
         .iter()
-        .map(|column| column.name.as_str().to_owned())
+        .filter(|column| !is_equality_token_column(encryption, column.name_str()))
+        .map(|column| column.name_str().to_owned())
         .collect();
     if history::is_history_table(&query.table) {
         columns.extend(
@@ -3385,6 +4018,56 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use tokio::sync::oneshot;
+
+    /// Alice's upload yields while another write holds the database operation
+    /// lock, so that write can finish on the same thread. The client fixture
+    /// uses the core directly to hold the lock across polls.
+    #[cfg(feature = "e2ee-client")]
+    #[test]
+    fn streaming_upload_begin_yields_while_a_write_holds_the_lock() {
+        use crate::db::{ErrorCode, StreamingMutationKind};
+        use crate::time::TxTime;
+
+        let (finished, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let schema = SchemaBuilder::new()
+                    .table(TableSchema::builder("notes").column("title", ColumnType::Text))
+                    .build();
+                let alice = JazzClient::test_client(schema).await;
+                let db = alice.db().unwrap();
+                let (release, released) = oneshot::channel();
+                let key = TxId::new(TxTime(1), NodeUuid(Uuid::new_v4()));
+                let mut write = pin!(db.write_as_origin(key, &AuthorSubject::SYSTEM, async |_| {
+                    released.await.unwrap();
+                    Err(CoreError::new(ErrorCode::WriteRejected, "abandoned write"))
+                }));
+                assert!(futures::poll!(&mut write).is_pending());
+
+                let mut upload = pin!(alice.begin_streaming_upload_for(
+                    StreamingMutationKind::Insert,
+                    "notes",
+                    None,
+                    HashMap::new(),
+                    "title",
+                ));
+                assert!(futures::poll!(&mut upload).is_pending());
+                release.send(()).unwrap();
+                assert!(write.await.is_err());
+                assert!(upload.await.is_ok());
+            });
+            finished.send(()).unwrap();
+        });
+        assert_ne!(
+            result.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "upload begin blocked Alice's thread"
+        );
+        worker.join().unwrap();
+    }
 
     struct NoopTransport;
 
@@ -3514,6 +4197,252 @@ mod tests {
 
     fn note(title: &str) -> HashMap<String, Value> {
         HashMap::from([("title".to_owned(), Value::Text(title.to_owned()))])
+    }
+
+    /// An encryption runtime that only records what it is told of the link.
+    #[cfg(feature = "e2ee-client")]
+    mod link_notices {
+        use super::*;
+        use crate::e2ee::{
+            E2eeDeclarations, E2eeHooks, EncryptionSettings, OpenOutcome, QueryPlan, ReadSite,
+            SealError, StreamSealer, StreamTarget, WriteCells,
+        };
+
+        struct PlainHooks(E2eeDeclarations);
+
+        impl E2eeHooks for PlainHooks {
+            fn declarations(&self) -> &E2eeDeclarations {
+                &self.0
+            }
+            fn seal_write(&self, _: &mut WriteCells<'_>) -> std::result::Result<(), SealError> {
+                Ok(())
+            }
+            fn open_rows(
+                &self,
+                _: &ReadSite<'_>,
+                _: &mut Vec<crate::db::CurrentRow>,
+            ) -> std::result::Result<OpenOutcome, CoreError> {
+                Ok(OpenOutcome::default())
+            }
+            fn plan_query(&self, _: &Query) -> std::result::Result<QueryPlan, CoreError> {
+                Ok(QueryPlan::Plain)
+            }
+            fn seal_stream(
+                &self,
+                _: &StreamTarget<'_>,
+            ) -> std::result::Result<Box<dyn StreamSealer>, SealError> {
+                Err(SealError::Refused(CoreError::new(
+                    crate::db::ErrorCode::Query,
+                    "no streams",
+                )))
+            }
+        }
+
+        struct Heard(Rc<RefCell<Vec<bool>>>);
+
+        impl EncryptionRuntime for Heard {
+            fn after_tick(&self) {}
+            fn begin_streaming_upload<'a>(
+                &self,
+                begin: &'a mut dyn FnMut() -> futures::future::LocalBoxFuture<
+                    'a,
+                    Result<crate::db::StreamingValueUpload>,
+                >,
+                _ended: futures::future::LocalBoxFuture<'a, ()>,
+            ) -> futures::future::LocalBoxFuture<'a, Result<crate::db::StreamingValueUpload>>
+            {
+                begin()
+            }
+            fn link_changed(&self, online: bool) {
+                self.0.borrow_mut().push(online);
+            }
+            fn stop(&self) {}
+        }
+
+        /// A client whose runtime records what it hears, over `connector`.
+        async fn hearing(
+            connector: Arc<ScriptedConnector>,
+        ) -> (JazzClient, Rc<RefCell<Vec<bool>>>) {
+            let heard = Rc::new(RefCell::new(Vec::new()));
+            let context = notes_context();
+            let declarations = E2eeDeclarations {
+                app_id: context.app_id,
+                environment: "test".to_owned(),
+                settings: EncryptionSettings::default(),
+                tables: BTreeMap::new(),
+            };
+            let runtime = Rc::clone(&heard);
+            let encryption = ClientEncryption {
+                hooks: Rc::new(PlainHooks(declarations)),
+                start: Some(Box::new(move |_, _| {
+                    Rc::new(Heard(runtime)) as Rc<dyn EncryptionRuntime>
+                })),
+                add_creator_as_member: false,
+            };
+            let client = JazzClient::connect_with(context, Some(connector), None, Some(encryption))
+                .await
+                .expect("open succeeds");
+            (client, heard)
+        }
+
+        /// The link going live as the keeper reports it: `publish` with the
+        /// status of an admitted attempt.
+        fn publish_live(shared: &Shared) {
+            let mut keeper = LinkKeeper::new(false);
+            let attempt = keeper
+                .actions
+                .iter()
+                .find_map(|action| match action {
+                    LinkAction::Connect { attempt, .. } => Some(*attempt),
+                    _ => None,
+                })
+                .expect("a configured server is connected to");
+            keeper.handle(LinkInput::Admitted(attempt));
+            keeper.publish(shared);
+        }
+
+        /// A link that comes back is told when its status is published, not
+        /// at the next tick: a write between the two is an online write, and
+        /// checks its space again after the reconnect. All synchronous here,
+        /// so no tick runs between the steps.
+        #[tokio::test]
+        async fn a_link_back_live_is_told_when_its_status_is_published() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (_hold, first) = oneshot::channel::<Outcome>();
+                    let (connector, _) = scripted(vec![first]);
+                    let (client, heard) = hearing(connector).await;
+                    // Startup, the first attempt connecting: nothing told.
+                    assert_eq!(*heard.borrow(), Vec::<bool>::new());
+                    publish_live(&client.shared);
+                    // Live for the first time: as the runtime took it already.
+                    assert_eq!(*heard.borrow(), Vec::<bool>::new());
+
+                    client.disconnect();
+                    assert_eq!(*heard.borrow(), [false]);
+                    client.shared.upstream_paused.send_replace(false);
+                    publish_live(&client.shared);
+                    assert_eq!(*heard.borrow(), [false, true]);
+                })
+                .await;
+        }
+
+        /// A client whose first attempt fails starts offline, and its runtime
+        /// is told so: before, it was told nothing until the link was first
+        /// live, and took a device that never reached the server for online.
+        #[tokio::test]
+        async fn a_link_first_seen_down_is_told() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (fail, first) = oneshot::channel::<Outcome>();
+                    let (_hold, retry) = oneshot::channel::<Outcome>();
+                    fail.send(Err(NativeTransportError::Retryable(
+                        "server down".to_owned(),
+                    )))
+                    .unwrap();
+                    let (connector, _) = scripted(vec![first, retry]);
+                    let (client, heard) = hearing(connector).await;
+                    until_status(&client, |status| {
+                        status.phase == crate::link::LinkPhase::Backoff
+                    })
+                    .await;
+                    assert_eq!(*heard.borrow(), [false]);
+                })
+                .await;
+        }
+
+        /// What a runtime hears of the link: `Note` for the first live
+        /// link noted ([`EncryptionRuntime::link_first_live`]), else what
+        /// it is told.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Notice {
+            Note,
+            Told(bool),
+        }
+
+        struct Noting(Rc<RefCell<Vec<Notice>>>);
+
+        impl EncryptionRuntime for Noting {
+            fn after_tick(&self) {}
+            fn begin_streaming_upload<'a>(
+                &self,
+                begin: &'a mut dyn FnMut() -> futures::future::LocalBoxFuture<
+                    'a,
+                    Result<crate::db::StreamingValueUpload>,
+                >,
+                _ended: futures::future::LocalBoxFuture<'a, ()>,
+            ) -> futures::future::LocalBoxFuture<'a, Result<crate::db::StreamingValueUpload>>
+            {
+                begin()
+            }
+            fn link_changed(&self, online: bool) {
+                self.0.borrow_mut().push(Notice::Told(online));
+            }
+            fn link_first_live(&self) {
+                self.0.borrow_mut().push(Notice::Note);
+            }
+            fn stop(&self) {}
+        }
+
+        /// A client whose runtime records every notice, noted ones too,
+        /// over `connector`.
+        async fn noting(
+            connector: Arc<ScriptedConnector>,
+        ) -> (JazzClient, Rc<RefCell<Vec<Notice>>>) {
+            let notices = Rc::new(RefCell::new(Vec::new()));
+            let context = notes_context();
+            let declarations = E2eeDeclarations {
+                app_id: context.app_id,
+                environment: "test".to_owned(),
+                settings: EncryptionSettings::default(),
+                tables: BTreeMap::new(),
+            };
+            let runtime = Rc::clone(&notices);
+            let encryption = ClientEncryption {
+                hooks: Rc::new(PlainHooks(declarations)),
+                start: Some(Box::new(move |_, _| {
+                    Rc::new(Noting(runtime)) as Rc<dyn EncryptionRuntime>
+                })),
+                add_creator_as_member: false,
+            };
+            let client = JazzClient::connect_with(context, Some(connector), None, Some(encryption))
+                .await
+                .expect("open succeeds");
+            (client, notices)
+        }
+
+        /// The first live link is noted to the runtime, once, and not told:
+        /// the runtime took the connection for up, so nothing changes for
+        /// it, but it learns that this client tells it when the link goes
+        /// down, so the first drop is told like every later one (a delivery
+        /// pass's wait for the server relies on that notice to end).
+        #[tokio::test]
+        async fn a_first_live_link_is_noted_not_told() {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let (_hold, first) = oneshot::channel::<Outcome>();
+                    let (connector, _) = scripted(vec![first]);
+                    let (client, notices) = noting(connector).await;
+                    // Startup, the first attempt connecting: nothing heard.
+                    assert_eq!(*notices.borrow(), []);
+                    publish_live(&client.shared);
+                    assert_eq!(*notices.borrow(), [Notice::Note]);
+                    // Published again, still live: nothing more.
+                    publish_live(&client.shared);
+                    assert_eq!(*notices.borrow(), [Notice::Note]);
+
+                    // The first drop is told.
+                    client.disconnect();
+                    assert_eq!(*notices.borrow(), [Notice::Note, Notice::Told(false)]);
+                    client.shared.upstream_paused.send_replace(false);
+                    publish_live(&client.shared);
+                    assert_eq!(
+                        *notices.borrow(),
+                        [Notice::Note, Notice::Told(false), Notice::Told(true)]
+                    );
+                })
+                .await;
+        }
     }
 
     /// Re-read the link's status on each change until `ready` holds.

@@ -5,14 +5,14 @@
  * NEXT_PUBLIC_APP_ORIGIN and real secrets, and never falls back to localhost
  * or the development secrets below.
  */
-export const LOCAL_ORIGIN = "http://localhost:3000";
+const LOCAL_ORIGIN = "http://localhost:3000";
 
 export const LOCAL_SECRETS = {
   BETTER_AUTH_SECRET: "jamazon-warehouse-development-better-auth-secret-7Qm2Xv9Lr4Tz",
 } as const;
 
 /** The Jazz app id a local run uses when none is set. */
-export const LOCAL_APP_ID = "00000000-0000-0000-0000-00000000a4e5";
+const LOCAL_APP_ID = "00000000-0000-0000-0000-00000000a4e5";
 
 export type SecretName = keyof typeof LOCAL_SECRETS;
 
@@ -65,10 +65,10 @@ const config = resolveConfig({
   JAZZ_APP_ID: process.env.JAZZ_APP_ID,
 });
 
-export const { appOrigin, isLocalOrigin, jazzAppId } = config;
+export const { appOrigin, jazzAppId } = config;
 
 /** The origins Better Auth trusts: both loopback spellings in development. */
-export const trustedOrigins = isLocalOrigin
+export const trustedOrigins = config.isLocalOrigin
   ? [appOrigin.replace("127.0.0.1", "localhost"), appOrigin.replace("localhost", "127.0.0.1")]
   : [appOrigin];
 

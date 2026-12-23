@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { rm } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -12,4 +13,12 @@ export async function cleanDist(path = distDir) {
   await rm(path, { recursive: true, force: true });
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) await cleanDist();
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes("--svelte")) {
+    // svelte-package shares dist with the runtime. Only clear its two output trees.
+    await cleanDist(join(distDir, "src"));
+    await cleanDist(join(distDir, "types"));
+  } else {
+    await cleanDist();
+  }
+}

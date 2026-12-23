@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { app } from "@/jazz.generated";
 
 /** Bytes are read back in bounded pages, never as one whole-column read. */
-export const ASSET_PAGE_BYTES = 256 * 1024;
+const ASSET_PAGE_BYTES = 256 * 1024;
 
 type Db = ReturnType<typeof useDb>;
 type AssetMeta = { id: string; byteLength: number; mimeType: string };
@@ -23,10 +23,7 @@ const RELEASE_DELAY_MS = 5_000;
  * (`select({ bytes: { from, to } })`, #2088) and expose them as an object URL.
  * Call the returned `release` once the URL is no longer displayed.
  */
-export function acquireAssetUrl(
-  db: Db,
-  asset: AssetMeta,
-): { url: Promise<string>; release: () => void } {
+function acquireAssetUrl(db: Db, asset: AssetMeta): { url: Promise<string>; release: () => void } {
   let entry = entries.get(asset.id);
   if (!entry) {
     const url = readAssetBlob(db, asset).then((blob) => URL.createObjectURL(blob));

@@ -4,9 +4,9 @@
 //! frontier value so an edge that extends the closure reaches the replica.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 
@@ -235,6 +235,32 @@ fn synced_gather_ships_its_edges_and_follows_new_ones() {
     team(&server, 4, "team-4", None);
     pump(&server, &client);
     assert_eq!(held(&client, "team_edges"), [id(2, 1), id(2, 2)]);
+}
+
+/// A deleted edge leads nowhere: its tombstone ships, but the walk does
+/// not go on from its parent, so edges reached only through it stay on
+/// the server.
+#[test]
+fn a_synced_gather_does_not_walk_past_a_deleted_edge() {
+    let server = open(0);
+    team(&server, 1, "team-1", None);
+    team(&server, 2, "team-2", None);
+    team(&server, 3, "team-3", None);
+    edge(&server, 1, 1, 2);
+    edge(&server, 2, 2, 3);
+    block_on(server.delete("team_edges", id(2, 1), Default::default())).unwrap();
+    let client = connect(&server);
+    let query = edges_from("team-1");
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(names(&client, &query, ReadTier::LocalOnly), ["team-1"]);
+    assert_eq!(names(&client, &query, ReadTier::Remote), ["team-1"]);
+    assert_eq!(
+        held(&client, "team_edges"),
+        [],
+        "the edge from team 2 is reached only through the deleted edge"
+    );
 }
 
 fn held(db: &Db, table: &str) -> Vec<RowUuid> {

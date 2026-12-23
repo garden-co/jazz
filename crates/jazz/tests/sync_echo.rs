@@ -9,6 +9,7 @@
 //! the row whole, a counted round trip.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -93,6 +94,7 @@ fn open_merging(node: u8, author: AuthorSubject) -> Db {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
         },

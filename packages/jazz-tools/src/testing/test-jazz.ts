@@ -5,10 +5,10 @@ import type { AddressInfo, Socket } from "node:net";
 import {
   acceptDeviceAccounts,
   createTestJazz,
-  remote,
   type CreateJazzOptions,
   type Jazz,
 } from "../backend/create-jazz.js";
+import { remote } from "../backend/remote-provider.js";
 import type { Session } from "../runtime/context.js";
 import type { AppPermissionsFile } from "../backend/create-jazz.js";
 import type { SchemaSourceInput } from "../schema-source.js";
@@ -162,18 +162,34 @@ export async function startTestJazz(options: StartTestJazzOptions): Promise<Test
     if (user) return { ...user, expiresAt: user.expiresAt ?? Math.floor(Date.now() / 1000) + 3600 };
     return options.guests === false ? null : acceptDeviceAccounts(request);
   };
-  const servers: Server[] = [];
+  // The app's origins: they listen until `stop()`, so nothing else can take
+  // their ports while the app redeploys.
+  const origins: Server[] = [];
   // Every connection, including upgraded sync sockets, which `server.close`
   // would otherwise wait on: a redeploy or stop drops them, as a real one does.
   const sockets = new Set<Socket>();
-  const boot = (app: SchemaSourceInput, permissions: AppPermissionsFile) =>
-    createTestJazz({
+  // What the origins serve: a server of the running Jazz, which doesn't
+  // listen itself. While there is none, they drop every connection, as an app
+  // that is restarting does.
+  let backend: Server | undefined;
+  const boot = async (app: SchemaSourceInput, permissions: AppPermissionsFile) => {
+    const jazz = await createTestJazz({
       ...options.jazz,
       app: app as CreateJazzOptions["app"],
       permissions,
       store: remote({ url: core.url, appId: core.appId, secret: core.adminSecret }),
       authenticate: userFor,
     }).ready();
+    const server = createServer((req, res) =>
+      jazz.nodeHandler(req, res, () => {
+        res.statusCode = 404;
+        res.end();
+      }),
+    );
+    await jazz.attach(server);
+    backend = server;
+    return jazz;
+  };
   let jazz: Jazz;
   try {
     jazz = await boot(options.app, options.permissions);
@@ -183,30 +199,50 @@ export async function startTestJazz(options: StartTestJazzOptions): Promise<Test
   }
 
   async function serve(port = 0): Promise<string> {
-    const server = createServer((req, res) =>
-      jazz.nodeHandler(req, res, () => {
-        res.statusCode = 404;
-        res.end();
-      }),
+    const origin = createServer((req, res) =>
+      backend ? backend.emit("request", req, res) : req.socket.destroy(),
     );
-    server.on("connection", (socket) => {
+    origin.on("upgrade", (req, socket, head) =>
+      backend ? backend.emit("upgrade", req, socket, head) : socket.destroy(),
+    );
+    origin.on("connection", (socket) => {
+      if (!backend) return socket.destroy();
       sockets.add(socket);
       socket.once("close", () => sockets.delete(socket));
     });
-    await jazz.attach(server);
-    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
-    servers.push(server);
-    return `127.0.0.1:${(server.address() as AddressInfo).port}`;
+    await new Promise<void>((resolve, reject) => {
+      origin.once("error", reject);
+      origin.listen(port, "127.0.0.1", () => {
+        origin.off("error", reject);
+        resolve();
+      });
+    });
+    origins.push(origin);
+    return `127.0.0.1:${(origin.address() as AddressInfo).port}`;
   }
-  async function closeOrigins(): Promise<void> {
+  /** Stops the running Jazz and drops its connections; the origins go on listening. */
+  async function closeBackend(): Promise<void> {
+    const closing = backend;
+    backend = undefined;
     for (const socket of sockets) socket.destroy();
     await jazz.close();
+    closing?.emit("close");
+  }
+  async function stop(): Promise<void> {
+    await closeBackend();
     await Promise.all(
-      servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
+      origins.map((origin) => new Promise<void>((resolve) => origin.close(() => resolve()))),
     );
+    if (ownsCore) await core.stop();
   }
 
-  const guestHost = await serve(options.port);
+  let guestHost: string;
+  try {
+    guestHost = await serve(options.port);
+  } catch (error) {
+    await stop();
+    throw error;
+  }
   let stopped: Promise<void> | undefined;
   const handle: TestJazz = {
     appId: core.appId,
@@ -280,18 +316,12 @@ export async function startTestJazz(options: StartTestJazzOptions): Promise<Test
         app,
         permissions,
       });
-      const ports = servers.map((server) => (server.address() as AddressInfo).port);
-      await closeOrigins();
-      servers.length = 0;
+      await closeBackend();
       jazz = await boot(app, permissions);
-      for (const port of ports) await serve(port);
       return deployed;
     },
     stop() {
-      return (stopped ??= (async () => {
-        await closeOrigins();
-        if (ownsCore) await core.stop();
-      })());
+      return (stopped ??= stop());
     },
   };
   return handle;

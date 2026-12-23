@@ -2,7 +2,7 @@
 //! sync messages each way per phase, and (with `JAZZ_SQL_TRACE` and
 //! `JAZZ_SQL_TRACE_EXPANDED=1` under jazz's `sql-trace` feature) a trace of
 //! the authority's statements, marked by phase, for
-//! `dev/durable-objects/rows-written.mjs` to replay on DO SQLite and count
+//! `packages/jazz-tools/scripts/durable-objects/rows-written.mjs` to replay on DO SQLite and count
 //! rows written.
 //!
 //! A visit: a new device connects and syncs the shelf, opens a long
@@ -99,12 +99,11 @@ fn main() {
     let device = block_on(Db::open(config(0x81))).expect("open device");
     let _upstream =
         block_on(device.connect_upstream(Box::new(WireTransportAdapter::current(client))));
-    let _subscriber = server
-        .accept_subscriber(
-            Box::new(WireTransportAdapter::current(authority)),
-            AuthorSubject::SYSTEM,
-        )
-        .unwrap();
+    let _subscriber = block_on(server.accept_subscriber(
+        Box::new(WireTransportAdapter::current(authority)),
+        AuthorSubject::SYSTEM,
+    ))
+    .unwrap();
     let round = || {
         block_on(device.tick()).expect("device tick");
         block_on(server.tick()).expect("authority tick");

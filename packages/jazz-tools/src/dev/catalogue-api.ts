@@ -1,12 +1,6 @@
 import { fetchFor } from "../runtime/in-process-transport.js";
 import { runtimeSchemaJsonReplacer } from "../drivers/schema-wire.js";
-import type {
-  ColumnType,
-  TablePolicies,
-  Value as WasmValue,
-  WasmSchema,
-} from "../drivers/types.js";
-import type { CompiledPermissionsMap } from "../schema-permissions.js";
+import type { TablePolicies, WasmSchema } from "../drivers/types.js";
 import { appScopedUrl, fetchAdminJson } from "../runtime/url.js";
 
 export interface FetchStoredWasmSchemaOptions {
@@ -142,76 +136,6 @@ export async function fetchPublishedBundles(
   return body.bundles ?? [];
 }
 
-export type PublishedMigrationValue =
-  | { type: "Integer"; value: number }
-  | { type: "BigInt"; value: bigint | string | number }
-  | { type: "Double"; value: number }
-  | { type: "Boolean"; value: boolean }
-  | { type: "Text"; value: string }
-  | { type: "Timestamp"; value: number }
-  | { type: "Uuid"; value: string }
-  | { type: "Bytea"; value: number[] }
-  | { type: "Array"; value: PublishedMigrationValue[] }
-  | { type: "Row"; value: { id?: string; values: PublishedMigrationValue[] } }
-  | { type: "Null" };
-
-export type PublishedMigrationOp =
-  | {
-      type: "introduce";
-      column: string;
-      column_type: ColumnType;
-      value: PublishedMigrationValue;
-    }
-  | {
-      type: "drop";
-      column: string;
-      column_type: ColumnType;
-      value: PublishedMigrationValue;
-    }
-  | {
-      type: "rename";
-      column: string;
-      value: string;
-    };
-
-export interface PublishedTableLens {
-  table: string;
-  added?: boolean;
-  removed?: boolean;
-  renamedFrom?: string;
-  operations: PublishedMigrationOp[];
-}
-
-export function encodePublishedMigrationValue(value: WasmValue): PublishedMigrationValue {
-  switch (value.type) {
-    case "BigInt":
-      return {
-        type: "BigInt",
-        value: value.value.toString(),
-      };
-    case "Bytea":
-      return {
-        type: "Bytea",
-        value: Array.from(value.value),
-      };
-    case "Array":
-      return {
-        type: "Array",
-        value: value.value.map(encodePublishedMigrationValue),
-      };
-    case "Row":
-      return {
-        type: "Row",
-        value: {
-          id: value.value.id,
-          values: value.value.values.map(encodePublishedMigrationValue),
-        },
-      };
-    default:
-      return value;
-  }
-}
-
 export interface DeploymentResponse {
   changed: boolean;
   published: {
@@ -245,6 +169,8 @@ export interface DeploymentBody {
   migrations: Array<{ fromHash: string; toHash: string; forward: unknown[] }>;
   permissions: unknown;
   allowDroppingHistory?: boolean;
+  /** The app's encryption declarations, as Jazz's Rust loader builds them. */
+  encryption?: unknown;
 }
 
 export async function publishDeployment(

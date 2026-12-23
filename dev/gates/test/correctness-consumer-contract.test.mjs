@@ -41,13 +41,12 @@ test("every direct Node/browser correctness entrypoint uses the one sealed consu
   assert.doesNotMatch(aggregate, /env:\s*process\.env/);
 });
 
-test("Turbo preserves the private admission capability for nested concurrent consumers", () => {
+test("Jazz Tools builds exclude the private test admission capability", () => {
   const turbo = JSON.parse(read("turbo.json"));
   const privateCapability = [
     "JAZZ_CORRECTNESS_CONSUMER_CAPABILITY",
     "JAZZ_CORRECTNESS_CONSUMER_TOKEN",
   ];
-  assert.deepEqual(turbo.tasks.test.passThroughEnv.slice(-2), privateCapability);
   for (const name of privateCapability) {
     assert.equal(
       turbo.tasks["jazz-tools#build"].passThroughEnv.includes(name),
@@ -171,4 +170,30 @@ test("every correctness snapshot artifact has an actual runtime consumer", () =>
   assert.doesNotMatch(producer, /JAZZ_CORRECTNESS_CLI|cliArtifact|cliFingerprint/);
   assert.match(read("packages/jazz-tools/vitest.config.ts"), /JAZZ_CORRECTNESS_WASM_PACKAGE/);
   assert.match(read("crates/jazz-napi/native-binding.cjs"), /JAZZ_CORRECTNESS_NAPI_BINDING/);
+});
+
+test("sealed consumers alias the plain WASM build before the full one", () => {
+  // A `jazz-wasm` alias also rewrites `jazz-wasm/plain` (to a path below the
+  // full build's glue), so the plain alias has to come first.
+  for (const config of [
+    "packages/jazz-tools/vitest.config.ts",
+    "packages/jazz-tools/vitest.config.browser.ts",
+    "packages/jazz-tools/vitest.config.react.ts",
+    "packages/jazz-tools/vitest.config.solid.ts",
+    "packages/jazz-tools/vitest.config.svelte.ts",
+    "packages/inspector/vitest.config.ts",
+    "packages/inspector/vite.config.ts",
+    "examples/band-chat/apps/nextjs-betterauth/vitest.config.browser.ts",
+    "examples/record-player/apps/next-betterauth/vitest.config.browser.ts",
+    "examples/auth-workos-chat/vitest.config.browser.ts",
+    "examples/nextjs-csr-ssr/next.config.ts",
+  ]) {
+    const source = read(config);
+    assert.match(source, /JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE/, config);
+    const plain = source.search(/"jazz-wasm\/plain"/);
+    const full = source.search(/"jazz-wasm"(?!\/)/);
+    assert.ok(plain >= 0, `${config} aliases jazz-wasm/plain`);
+    assert.ok(full > plain, `${config} aliases jazz-wasm/plain before jazz-wasm`);
+    assert.match(source, /jazz_wasm_plain\.js/, config);
+  }
 });

@@ -81,10 +81,10 @@ pub fn set_beta0_lacks_for_test(name: Option<&'static str>) {
 
 fn lacks(_name: &str) -> bool {
     #[cfg(any(test, feature = "testing"))]
-    if LACKS.with(std::cell::Cell::get) == Some(_name) {
-        return true;
-    }
-    false
+    let lacked = LACKS.with(std::cell::Cell::get) == Some(_name);
+    #[cfg(not(any(test, feature = "testing")))]
+    let lacked = false;
+    lacked
 }
 
 /// A walk of one version's JSON as beta.0 decodes it.

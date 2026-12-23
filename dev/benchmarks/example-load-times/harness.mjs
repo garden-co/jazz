@@ -6,7 +6,7 @@ import { stripVTControlCharacters } from "node:util";
 import { chromium } from "@playwright/test";
 import { appConfig, generated, here } from "./apps.mjs";
 
-export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const now = () => performance.now();
 export const random = () => Math.random().toString(36).slice(2, 8);
 
@@ -145,7 +145,7 @@ async function startProcess(name, { command, args, cwd, env = {}, ready, timeout
 }
 
 /** The local Jazz sync server: a fresh, empty data dir each start. */
-export function startSync(a) {
+function startSync(a) {
   return startProcess(`${a.id}.sync`, {
     command: process.execPath,
     args: [join(here, "sync.mjs"), a.dir, String(a.syncPort), JSON.stringify(a.sync)],

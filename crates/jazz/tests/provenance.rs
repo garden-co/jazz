@@ -3,6 +3,7 @@
 //! name, kept by history, and never writable by the app.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 
@@ -212,7 +213,7 @@ fn user(n: u8) -> AuthorSubject {
 fn as_user(n: u8, id: RowUuid) -> InsertOptions {
     InsertOptions {
         row_id: Some(id),
-        identity: WriteIdentity::Session(user(n)),
+        identity: WriteIdentity::session(user(n), Default::default()),
         ..Default::default()
     }
 }
@@ -229,7 +230,7 @@ fn authors_are_interned_once_and_read_back_by_identity() {
         block_on(db.update("notes", row(n), body("y"), Default::default())).unwrap();
     }
     assert_eq!(
-        db.interned_authors_for_test(),
+        block_on(db.interned_authors_for_test()),
         3,
         "two writers and the database"
     );
@@ -358,7 +359,7 @@ fn author_provenance_carries_the_account() {
             body("a"),
             InsertOptions {
                 row_id: Some(row(n)),
-                identity: WriteIdentity::Session(who),
+                identity: WriteIdentity::session(who, Default::default()),
                 ..Default::default()
             },
         ))
@@ -416,7 +417,7 @@ fn author_provenance_carries_the_account() {
         ))),
         1
     );
-    assert_eq!(db.interned_authors_for_test(), 2);
+    assert_eq!(block_on(db.interned_authors_for_test()), 2);
 }
 
 /// A live query filtered by a provenance part (`$createdBy...`) sees the
@@ -590,7 +591,7 @@ fn a_first_sync_of_many_rows_keeps_every_body_and_author() {
             body(&format!("note {n}")),
             InsertOptions {
                 row_id: Some(many(n)),
-                identity: WriteIdentity::Session(user(1 + (n % 3) as u8)),
+                identity: WriteIdentity::session(user(1 + (n % 3) as u8), Default::default()),
                 ..Default::default()
             },
         ))
@@ -669,7 +670,7 @@ fn session_user_matches_the_account_and_session_identity_the_exact_login() {
             body("a"),
             InsertOptions {
                 row_id: Some(row(1)),
-                identity: WriteIdentity::Session(a),
+                identity: WriteIdentity::session(a, Default::default()),
                 ..Default::default()
             },
         ))

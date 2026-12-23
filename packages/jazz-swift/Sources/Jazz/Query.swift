@@ -57,6 +57,7 @@ public struct Query<R: Row>: Sendable {
     var orders: [Order<R>] = []
     var limitCount: Int?
     var offsetCount: Int?
+    var cursor: (any Encodable & Sendable)?
     var includes: [any IncludeSpec<R>] = []
     var withDeleted = false
 
@@ -98,6 +99,13 @@ public struct Query<R: Row>: Sendable {
         return query
     }
 
+    /// Continue after the last row returned by this ordered query.
+    public func after(_ lastRow: R) -> Query<R> {
+        var query = self
+        query.cursor = lastRow
+        return query
+    }
+
     public func offset(_ count: Int) -> Query<R> {
         var query = self
         query.offsetCount = count
@@ -106,10 +114,16 @@ public struct Query<R: Row>: Sendable {
 
     /// The query JSON.
     public func json() throws -> String {
-        try Coding.json(JSONValue.object(object(withTable: true)))
+        try json([:])
     }
 
-    func object(withTable: Bool) throws -> [String: JSONValue] {
+    func json(_ userInfo: [CodingUserInfoKey: any Sendable]) throws -> String {
+        try Coding.json(JSONValue.object(object(withTable: true, userInfo: userInfo)))
+    }
+
+    func object(
+        withTable: Bool, userInfo: [CodingUserInfoKey: any Sendable] = [:], selection: [JSONValue]? = nil
+    ) throws -> [String: JSONValue] {
         var object: [String: JSONValue] = [:]
         if withTable { object["table"] = .string(R.table) }
         if !conditions.isEmpty { object["where"] = .array(try conditions.map { try $0.json() }) }
@@ -118,6 +132,17 @@ public struct Query<R: Row>: Sendable {
                 orders.map {
                     .object(["column": .string($0.column), "direction": .string($0.direction.rawValue)])
                 })
+        }
+        if let cursor {
+            guard case .object(var fields) = try Coding.value(cursor, userInfo) else {
+                throw JazzError.decoding("A cursor must be a row")
+            }
+            // Swift row encoders omit optional properties whose value is nil.
+            for order in orders where fields[order.column] == nil && !order.column.hasPrefix("$")
+                && selection?.contains(.string(order.column)) != false {
+                fields[order.column] = .null
+            }
+            object["cursor"] = .object(fields)
         }
         if let limitCount { object["limit"] = .number(Double(limitCount)) }
         if let offsetCount { object["offset"] = .number(Double(offsetCount)) }

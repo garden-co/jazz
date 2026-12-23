@@ -6,8 +6,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use jazz::db::{
-    CatalogueSchema, CatalogueUpdate, Db, SyncCell, DbConfig, DbIdentity, FileOptions, InsertOptions,
-    ReadOpts, SyncMessage, Transport, TransportError, block_on, decode_message, encode_frames,
+    CatalogueSchema, CatalogueUpdate, Db, DbConfig, DbIdentity, FileOptions, InsertOptions,
+    ReadOpts, ReadSpan, ReadTier, SyncCell, SyncMessage, Transport, TransportError, block_on,
+    decode_message, encode_frames,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -129,7 +130,7 @@ fn beta0_lacks_the_type() {
 fn authority() -> Db {
     beta0_lacks_the_type();
     let server = block_on(Db::open(deployed_at_v2(0))).unwrap();
-    server.set_authority();
+    block_on(server.set_authority()).unwrap();
     block_on(server.insert(
         "notes",
         BTreeMap::from([
@@ -177,9 +178,7 @@ fn synced(replica: &Db, upstream: &Db, behind: Option<&Db>, older: bool) -> Cell
         up
     };
     let link = block_on(replica.connect_upstream(up));
-    let session = upstream
-        .accept_subscriber(down, AuthorSubject::SYSTEM)
-        .unwrap();
+    let session = block_on(upstream.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
     let all = replica.prepare_query(&Query::from("notes")).unwrap();
     let sub = block_on(replica.subscribe(&all, ReadOpts::default())).unwrap();
     for _ in 0..16 {
@@ -218,19 +217,20 @@ fn synced_by_an_older_build(path: &Path, server: &Db) {
 /// of one answers is not decided yet (SPEC 8.10), so no public API shows it.
 fn unknown_cells(path: &Path) -> i64 {
     let file = jazz::storage::Storage::open(path).unwrap();
-    let recorded: i64 = file
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name = '_jazz_unknown_cells_1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let recorded: i64 = block_on(file.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE name = '_jazz_unknown_cells_1'",
+        [],
+        |row| row.get(0),
+    ))
+    .unwrap();
     if recorded == 0 {
         return 0;
     }
-    file.query_row("SELECT count(*) FROM _jazz_unknown_cells_1", [], |row| {
-        row.get(0)
-    })
+    block_on(
+        file.query_row("SELECT count(*) FROM _jazz_unknown_cells_1", [], |row| {
+            row.get(0)
+        }),
+    )
     .unwrap()
 }
 
@@ -319,15 +319,67 @@ fn an_upgraded_relay_serves_the_cells_it_skipped() {
     let relay = open_at(&path, config(1, v1()));
     let (up, down) = jazz::db::duplex();
     let _link = block_on(relay.connect_upstream(up));
-    server
-        .accept_subscriber(down, AuthorSubject::SYSTEM)
-        .unwrap();
+    block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
     for _ in 0..16 {
         block_on(relay.tick()).unwrap();
         block_on(server.tick()).unwrap();
     }
     let carol = block_on(Db::open(deployed_at_v2(2))).unwrap();
     assert_eq!(synced(&carol, &relay, Some(&server), false), notes(&server));
+}
+
+/// A relay that has not refetched the note's shape yet is asked for the
+/// notes once. The answer ships once, so nothing would correct a missing
+/// shape later: the relay refuses it, naming the table, and sends no row.
+/// White-box: a peer on the wire, since a client's own one-shot read hides
+/// which store answered it.
+///
+/// ```
+/// server ──row{title, shape}──► relay (older build)  keeps title
+/// relay (upgraded to v2, offline) ◄──one-shot read── carol
+///                                 ──refused──►       no row
+/// ```
+#[test]
+fn an_upgraded_offline_relay_refuses_a_one_shot_answer_missing_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.sqlite");
+    let server = authority();
+    synced_by_an_older_build(&path, &server);
+    let relay = open_at(&path, deployed_at_v2(1));
+
+    let (mut carol, down) = jazz::db::duplex();
+    block_on(relay.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
+    carol
+        .send(SyncMessage::Read {
+            id: 1,
+            query: Box::new(Query::from("notes")),
+            binding: BTreeMap::new(),
+            include_deleted: false,
+            tier: ReadTier::LocalFirst,
+            wait: None,
+            view: Box::new(jazz::protocol::ReadViewSourceSpec::Current),
+            since: None,
+            span: ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
+        })
+        .unwrap();
+    let mut refused = Vec::new();
+    for _ in 0..4 {
+        block_on(relay.tick()).unwrap();
+        while let Some(message) = carol.try_recv() {
+            match message {
+                SyncMessage::Refused { id, message, .. } => refused.push((id, message)),
+                SyncMessage::Rows { images, .. } => assert!(images.is_empty(), "{images:?}"),
+                _ => {}
+            }
+        }
+    }
+    let [(1, message)] = &refused[..] else {
+        panic!("one refusal of the read, got {refused:?}");
+    };
+    assert!(message.contains("rows of \"notes\""), "{message}");
 }
 
 /// Offline after the upgrade, bob does not know the note's shape: whatever
@@ -404,7 +456,7 @@ fn a_skipped_copy_column_is_not_refilled_from_its_source() {
     };
     beta0_lacks_the_type();
     let server = block_on(Db::open(deployed(0))).unwrap();
-    server.set_authority();
+    block_on(server.set_authority()).unwrap();
     block_on(server.insert(
         "notes",
         BTreeMap::from([
@@ -430,7 +482,7 @@ fn a_skipped_copy_column_is_not_refilled_from_its_source() {
 fn authority_at_v1() -> Db {
     beta0_lacks_the_type();
     let server = block_on(Db::open(config(0, v1()))).unwrap();
-    server.set_authority();
+    block_on(server.set_authority()).unwrap();
     block_on(server.insert(
         "notes",
         BTreeMap::from([("title".to_owned(), Value::String("first".into()))]),
@@ -451,9 +503,7 @@ fn followed(replica: &Db, server: &Db, without: u64) {
         inner: up,
         bits: without,
     })));
-    server
-        .accept_subscriber(down, AuthorSubject::SYSTEM)
-        .unwrap();
+    block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
     let all = replica.prepare_query(&Query::from("notes")).unwrap();
     let _sub = block_on(replica.subscribe(&all, ReadOpts::default())).unwrap();
     for _ in 0..16 {
@@ -655,9 +705,7 @@ fn a_fill_writes_only_unknown_cells_of_its_own_version() {
     let bob = open_at(&path, deployed_at_v2(1));
     let (up, down) = jazz::db::duplex();
     let _link = block_on(bob.connect_upstream(Box::new(Tampering { inner: up })));
-    server
-        .accept_subscriber(down, AuthorSubject::SYSTEM)
-        .unwrap();
+    block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
     let all = bob.prepare_query(&Query::from("notes")).unwrap();
     let _sub = block_on(bob.subscribe(&all, ReadOpts::default())).unwrap();
     for _ in 0..16 {

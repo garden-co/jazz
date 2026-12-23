@@ -14,6 +14,7 @@ use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 use jazz::tx::DurabilityTier;
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
@@ -68,7 +69,7 @@ fn closing<T>(result: Result<T, Error>) {
     let Err(error) = result else {
         panic!("mutation was admitted after the shutdown fence");
     };
-    assert_eq!(error.code, ErrorCode::Storage);
+    assert_eq!(error.code, ErrorCode::Closed);
     assert!(error.message.contains("closing or closed"));
 }
 

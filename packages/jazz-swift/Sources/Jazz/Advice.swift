@@ -16,7 +16,7 @@ extension Client {
         try await can(P.Row.table, "update") { ["id": .string(id), "row": try Coding.value(patch, userInfo)] }
     }
 
-    public func canUpdate<R: Row>(_ type: R.Type, id: Jazz.ID) async throws -> Bool? {
+    public func canUpdate<R: Updatable>(_ type: R.Type, id: Jazz.ID) async throws -> Bool? {
         try await can(R.table, "update") { ["id": .string(id)] }
     }
 
@@ -29,7 +29,7 @@ extension Client {
     {
         try await Self.typed {
             let json = try Coding.json(JSONValue.object(try args()))
-            return try await Self.run { try self.handle.can(table: table, op: op, argsJson: json) }
+            return try await self.controlled { handle in try handle.can(table: table, op: op, argsJson: json) }
         }
     }
 }

@@ -37,11 +37,12 @@
 //! If a future zero-copy shim is added, hand the host a Rust-defined finalizer
 //! callback that frees through mimalloc instead.
 
-mod e2ee_crypto;
+mod schema_checks;
 mod serve_core;
 mod text;
 
-#[cfg(feature = "rn-test-bridge")]
+// Node loads these exports from the addon during React Native acceptance tests.
+#[cfg(all(feature = "rn-test-bridge", not(test)))]
 mod rn_test_bridge;
 
 #[global_allocator]
@@ -69,6 +70,7 @@ use jazz_server::{
     AuthConfig, JazzServer as CoreJazzServer, ServerBuilder, ServerDataDir, StorageBackend,
 };
 mod embedded;
+use jazz_e2ee_client::host::runtime as encryption;
 
 use napi::bindgen_prelude::*;
 use napi::sys;
@@ -265,8 +267,8 @@ pub fn schema_hash(engine_schema_json: String) -> js::Result<String> {
 }
 
 /// Whether rows pass unchanged between two schemas in the engine's JSON form
-/// (`{ "tables": … }`), so a deployment connects them without a migration:
-/// the rule `migrations create` follows to decide whether to write one.
+/// (`{ "tables": … }`), so a deployment connects them without a migration.
+/// They may still be two versions: see `schemaNeedsNewVersion`.
 /// Indexes, history retention, merge strategies, column order and defaults
 /// of columns outside `branchBy` don't count; everything else does.
 #[napi(js_name = "schemasAreCompatible")]
@@ -276,6 +278,41 @@ pub fn schemas_are_compatible(left_json: String, right_json: String) -> js::Resu
         right_json.as_bytes(),
     )
     .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
+}
+
+/// Whether an app going between two schemas in the engine's JSON form
+/// (`{ "tables": … }`) needs a new schema version: the rule `generate`
+/// refuses an edit by and `migrations create` writes a migration by. Only
+/// single-column indexes don't count.
+#[napi(js_name = "schemaNeedsNewVersion")]
+pub fn schema_needs_new_version(from_json: String, to_json: String) -> js::Result<bool> {
+    jazz_codegen::bindings::needs_new_version_json(from_json.as_bytes(), to_json.as_bytes())
+        .map_err(codegen_error)
+}
+
+/// The newest version of the policies Jazz derives for its system tables
+/// (`encryption.systemPolicies`): what `migrations create` moves an
+/// encrypted app to.
+#[napi(js_name = "latestSystemPolicies")]
+pub fn latest_system_policies() -> u32 {
+    jazz::tools::deployment::artifact::system_tables::latest_system_policies()
+}
+
+/// The newest system tables version (`systemTablesVersion`): what
+/// `migrations create` moves an encrypted app to.
+#[napi(js_name = "latestSystemTablesVersion")]
+pub fn latest_system_tables_version() -> u32 {
+    jazz::tools::deployment::artifact::system_tables::latest_system_tables_version() as u32
+}
+
+/// The system tables version a schema in the engine's JSON form
+/// (`{ "tables": … }`) has: `null` without system tables. Refuses tables
+/// that match no version this Jazz knows.
+#[napi(js_name = "systemTablesVersion")]
+pub fn system_tables_version(engine_schema_json: String) -> js::Result<Option<u32>> {
+    jazz::tools::deployment::artifact::system_tables_version_json(engine_schema_json.as_bytes())
+        .map(|version| version.map(|version| version as u32))
+        .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
 }
 
 /// What the migration between two schemas in the engine's JSON form
@@ -304,12 +341,14 @@ pub fn version_tables(engine_schema_json: String) -> js::Result<String> {
 pub struct CreatedMigration {
     /// The new `jazz.app.json` text.
     pub app: String,
-    /// Whether a version and migration were added.
+    /// Whether a version and migration were added. Without one, `app` may
+    /// still differ: an encrypted app moved to newer system policies.
     pub changed: bool,
     /// JSON paths of the `"TODO: …"` strings left for the author.
     pub todos: Vec<String>,
     /// Why nothing was written, when it isn't simply that nothing changed
-    /// (an index-only edit).
+    /// (an index-only edit); or that the app moved to newer system tables
+    /// or system policies.
     pub note: Option<String>,
 }
 
@@ -443,7 +482,7 @@ pub fn generate_for_dir(dir: String, options: Option<DirOptions>) -> js::Result<
     let check = options.as_ref().and_then(|o| o.check).unwrap_or(false);
     jazz_codegen::project::generate(dir, &langs, check)
         .map(dir_outcome)
-        .map_err(|error| napi::Error::from_reason(error).into())
+        .map_err(project_error)
 }
 
 /// `jazz-tools migrations create --name <name>` in `dir`, as the
@@ -458,7 +497,19 @@ pub fn migrations_create_for_dir(
     let langs = dir_languages(dir, &options)?;
     jazz_codegen::project::migrations_create(dir, &langs, &name)
         .map(dir_outcome)
-        .map_err(|error| napi::Error::from_reason(error).into())
+        .map_err(project_error)
+}
+
+/// A refusal of `generate` or `migrations create` on a directory, with its
+/// `error.code` when it has one.
+fn project_error(error: jazz_codegen::project::ProjectError) -> BindingError {
+    match error.code() {
+        Some(code) => BindingError(napi::Error::new(
+            JsErrorCode(code.to_owned()),
+            error.to_string(),
+        )),
+        None => napi::Error::from_reason(error.to_string()).into(),
+    }
 }
 
 /// A codegen refusal, coded as [`artifact_error`] codes the loaders'.
@@ -469,6 +520,11 @@ fn codegen_error(error: jazz_codegen::CodegenError) -> BindingError {
             JsErrorCode(artifact::UNSUPPORTED_CODE.to_owned()),
             error.message().to_owned(),
         ))
+    } else if error.is_unsupported_system_policies() {
+        BindingError(napi::Error::new(
+            JsErrorCode(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE.to_owned()),
+            error.message().to_owned(),
+        ))
     } else {
         napi::Error::from_reason(error.message().to_owned()).into()
     }
@@ -477,12 +533,19 @@ fn codegen_error(error: jazz_codegen::CodegenError) -> BindingError {
 /// An app-file refusal: what the files can't express (yet) throws with
 /// `error.code` [`UNSUPPORTED_CODE`](jazz::tools::deployment::artifact::UNSUPPORTED_CODE)
 /// (`"JAZZ_APP_FILES_UNSUPPORTED"`); every other refusal keeps the default
-/// `GenericFailure`.
+/// `GenericFailure`, except system policies newer than this Jazz derives,
+/// which throw with `error.code`
+/// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`](jazz::tools::deployment::artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE).
 fn artifact_error(error: jazz::tools::deployment::artifact::ArtifactError) -> BindingError {
     use jazz::tools::deployment::artifact;
     if error.is_unsupported() {
         BindingError(napi::Error::new(
             JsErrorCode(artifact::UNSUPPORTED_CODE.to_owned()),
+            error.to_string(),
+        ))
+    } else if error.kind() == artifact::ArtifactErrorKind::UnsupportedSystemPolicies {
+        BindingError(napi::Error::new(
+            JsErrorCode(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE.to_owned()),
             error.to_string(),
         ))
     } else {
@@ -549,6 +612,19 @@ pub fn test_wire_frame_corpus_features() -> String {
     jazz::wire::current_wire_features().to_string()
 }
 
+/// The wire features a carrier negotiated with the server, which this
+/// binding must have been compiled with.
+fn negotiated_features(features: u32) -> js::Result<jazz::wire::WireFeatures> {
+    let unsupported = u64::from(features) & !jazz::wire::current_wire_features();
+    if unsupported != 0 {
+        return Err(napi::Error::from_reason(format!(
+            "server negotiated wire features {features:#x}, but this native binding was not compiled with {unsupported:#x}"
+        ))
+        .into());
+    }
+    Ok(u64::from(features))
+}
+
 /// One row of the Inspector's `explain`: whether each read-policy clause holds.
 #[napi(object)]
 pub struct ExplainedReadRow {
@@ -572,6 +648,7 @@ pub struct InsertOptions {
     pub attribution: Option<Uint8Array>,
     pub branch: Option<JsonValue>,
     pub updated_at_ms: Option<f64>,
+    pub add_creator_as_member: Option<bool>,
 }
 
 #[napi(object)]
@@ -651,6 +728,10 @@ fn insert_options(options: Option<InsertOptions>) -> serde_json::Value {
         .bytes("attribution", options.attribution)
         .json("branch", options.branch)
         .number("updatedAtMs", options.updated_at_ms)
+        .json(
+            "addCreatorAsMember",
+            options.add_creator_as_member.map(serde_json::Value::Bool),
+        )
         .done()
 }
 
@@ -684,6 +765,7 @@ fn restore_options(options: Option<RestoreOptions>) -> serde_json::Value {
         attribution: options.attribution,
         branch: options.branch,
         updated_at_ms: options.updated_at_ms,
+        add_creator_as_member: None,
     }))
 }
 
@@ -743,41 +825,24 @@ fn json_or_null(value: Option<JsonValue>) -> serde_json::Value {
 
 // ---- errors --------------------------------------------------------------------------
 
-/// Prefix of the private `cause` that carries a core error code, and after
-/// [`CORE_ERROR_REASON_SEPARATOR`] its reason name, from where the core error
-/// is converted to the exported method that throws it or the promise it
-/// rejects. It never reaches JavaScript: [`BindingError`] strips it.
+/// Carries the core code through napi-rs until the exported method throws it.
 const CORE_ERROR_CODE_CARRIER: &str = "\u{0}jazz-core-error-code:";
-const CORE_ERROR_REASON_SEPARATOR: char = '\u{0}';
 
-/// Convert a core error into a `napi::Error` with its unchanged `Display`
-/// text, recording its stable [`jazz::db::ErrorCode::as_str`] code and
-/// `Reason::as_str` name. They ride inside the `napi::Error` until an
-/// exported method returns it as a [`BindingError`], which throws the code as
-/// the JavaScript `error.code`, or a promise rejects with it, which also sets
-/// `error.reason` (see [`js_error_value`]).
 fn napi_core_error(error: &CoreError) -> napi::Error {
     let mut napi_error = napi::Error::from_reason(error.to_string());
-    let mut carrier = format!("{CORE_ERROR_CODE_CARRIER}{}", error.code.as_str());
-    if let Some(reason) = error.reason {
-        carrier.push(CORE_ERROR_REASON_SEPARATOR);
-        carrier.push_str(reason.as_str());
-    }
-    napi_error.set_cause(napi::Error::from_reason(carrier));
+    napi_error.set_cause(napi::Error::from_reason(format!(
+        "{CORE_ERROR_CODE_CARRIER}{}",
+        error.code.as_str()
+    )));
     napi_error
 }
 
-/// The core code and reason name `error` carries, if it is a core error.
-fn carried_core(error: &napi::Error) -> Option<(&str, Option<&str>)> {
-    let carried = error
+fn carried_code(error: &napi::Error) -> Option<&str> {
+    error
         .cause
         .as_ref()?
         .reason
-        .strip_prefix(CORE_ERROR_CODE_CARRIER)?;
-    Some(match carried.split_once(CORE_ERROR_REASON_SEPARATOR) {
-        Some((code, reason)) => (code, Some(reason)),
-        None => (carried, None),
-    })
+        .strip_prefix(CORE_ERROR_CODE_CARRIER)
 }
 
 /// The error a shared-layer failure throws: an engine error keeps its stable
@@ -787,6 +852,19 @@ fn host_error(error: HostError) -> napi::Error {
         HostError::Engine(error) => napi_core_error(&error),
         HostError::Argument(message) => napi::Error::from_reason(message),
     }
+}
+
+/// napi-rs normally constructs a synchronous exception from just its code and
+/// message. Throw the completed JS object when a write needs its space field.
+fn sync_host_error(env: &Env, error: HostError) -> napi::Error {
+    if matches!(&error, HostError::Engine(core) if core.space.is_some()) {
+        let value = js_error_value(env.raw(), error);
+        if unsafe { sys::napi_throw(env.raw(), value) } == sys::Status::napi_ok {
+            return napi::Error::from_status(napi::Status::PendingException);
+        }
+        return napi::Error::from_reason("could not throw the encryption refusal");
+    }
+    host_error(error)
 }
 
 fn not_supported(what: &str) -> napi::Error {
@@ -814,7 +892,7 @@ impl From<napi::Error> for BindingError {
     fn from(mut error: napi::Error) -> Self {
         // A thrown error carries only the code: napi-rs creates it from a
         // code and a message, with no way to add properties.
-        let carried = carried_core(&error).map(|(code, _)| code.to_owned());
+        let carried = carried_code(&error).map(str::to_owned);
         let (code, cause) = match carried {
             Some(code) => (code, None),
             None => (error.status.as_ref().to_owned(), error.cause.take()),
@@ -852,58 +930,47 @@ mod js {
     pub type Result<T> = std::result::Result<T, super::BindingError>;
 }
 
+/// A call on a closed database: the core's `closed` code, as a wait the
+/// close ended reports it.
 fn closed() -> napi::Error {
-    napi::Error::from_reason("database is closed")
+    host_error(binding_host::HostError::Engine(jazz::db::Error::new(
+        jazz::db::ErrorCode::Closed,
+        "database is closed",
+    )))
 }
 
 // ---- promises --------------------------------------------------------------------------
 
-/// A JavaScript promise waiting on a binding future.
-struct PendingPromise {
-    env: sys::napi_env,
-    deferred: sys::napi_deferred,
-    future: HostFuture<()>,
-}
-
 thread_local! {
-    /// Promises whose futures were pending when last polled. Each database
-    /// is owned by one JavaScript thread, and so are its promises.
-    static PENDING_PROMISES: RefCell<Vec<PendingPromise>> = const { RefCell::new(Vec::new()) };
+    static PENDING_PROMISES: jazz_e2ee_client::host::PromiseQueue = Default::default();
 }
 
-/// A promise settled by `future`: at once when it is ready, otherwise by a
-/// later [`settle_promises`].
-fn host_promise(env: &Env, future: HostFuture<()>) -> napi::Result<PromiseRaw<'static, ()>> {
+fn promise_for<T, R: 'static>(
+    env: &Env,
+    future: impl std::future::Future<Output = R> + 'static,
+    settle: impl FnOnce(sys::napi_env, sys::napi_deferred, R) + 'static,
+    failure: &str,
+) -> napi::Result<PromiseRaw<'static, T>> {
     let env = env.raw();
     let mut deferred = std::ptr::null_mut();
     let mut promise = std::ptr::null_mut();
-    let status = unsafe { sys::napi_create_promise(env, &mut deferred, &mut promise) };
-    if status != sys::Status::napi_ok {
-        return Err(napi::Error::from_reason(
-            "failed to create a write wait promise",
-        ));
+    if unsafe { sys::napi_create_promise(env, &mut deferred, &mut promise) } != sys::Status::napi_ok
+    {
+        return Err(napi::Error::from_reason(failure.to_owned()));
     }
-    let mut pending = PendingPromise {
-        env,
-        deferred,
-        future,
-    };
-    if !pending.poll() {
-        PENDING_PROMISES.with(|promises| promises.borrow_mut().push(pending));
-    }
+    PENDING_PROMISES.with(|queue| {
+        queue.submit(async move {
+            settle(env, deferred, future.await);
+        })
+    });
     Ok(PromiseRaw::new(env, promise))
 }
 
-impl PendingPromise {
-    /// Settle the promise if its future is ready; `false` while pending.
-    fn poll(&mut self) -> bool {
-        let mut context = Context::from_waker(Waker::noop());
-        let result = match self.future.as_mut().poll(&mut context) {
-            Poll::Ready(result) => result,
-            Poll::Pending => return false,
-        };
-        let (env, deferred) = (self.env, self.deferred);
-        match result {
+fn host_promise(env: &Env, future: HostFuture<()>) -> napi::Result<PromiseRaw<'static, ()>> {
+    promise_for(
+        env,
+        future,
+        |env, deferred, result| match result {
             Ok(()) => {
                 let mut undefined = std::ptr::null_mut();
                 if unsafe { sys::napi_get_undefined(env, &mut undefined) } == sys::Status::napi_ok {
@@ -911,19 +978,26 @@ impl PendingPromise {
                 }
             }
             Err(error) => {
-                let rejection = js_error_value(env, &host_error(error));
+                let rejection = js_error_value(env, error);
                 unsafe { sys::napi_reject_deferred(env, deferred, rejection) };
             }
-        }
-        true
-    }
+        },
+        "failed to create a write wait promise",
+    )
 }
 
 /// A JavaScript `Error` with `error`'s message, code and, for a core error
 /// that has one, its reason name as `error.reason` (see [`BindingError`]).
-fn js_error_value(env: sys::napi_env, error: &napi::Error) -> sys::napi_value {
-    let carried = carried_core(error);
-    let code = carried.map_or_else(|| error.status.as_ref(), |(code, _)| code);
+fn js_error_value(env: sys::napi_env, error: HostError) -> sys::napi_value {
+    let (code, reason, space, detail) = match &error {
+        HostError::Engine(core) => (
+            core.code.as_str(),
+            core.reason,
+            core.space.as_ref(),
+            core.to_string(),
+        ),
+        HostError::Argument(message) => ("GenericFailure", None, None, message.clone()),
+    };
     let string = |text: &str| {
         let mut value = std::ptr::null_mut();
         unsafe {
@@ -931,16 +1005,38 @@ fn js_error_value(env: sys::napi_env, error: &napi::Error) -> sys::napi_value {
         };
         value
     };
-    let message = string(&error.reason);
+    let message = string(&detail);
     let mut js_error = std::ptr::null_mut();
     // `napi_create_error` sets the JavaScript `error.code` from its code.
     let status = unsafe { sys::napi_create_error(env, string(code), message, &mut js_error) };
     if status != sys::Status::napi_ok {
         return message;
     }
-    if let Some((_, Some(reason))) = carried {
+    if let Some(reason) = reason {
         // Setting a data property on a fresh error object cannot fail.
-        unsafe { sys::napi_set_named_property(env, js_error, c"reason".as_ptr(), string(reason)) };
+        unsafe {
+            sys::napi_set_named_property(env, js_error, c"reason".as_ptr(), string(reason.as_str()))
+        };
+    }
+    if let Some(space) = space {
+        let mut address = std::ptr::null_mut();
+        unsafe {
+            if sys::napi_create_object(env, &mut address) == sys::Status::napi_ok {
+                sys::napi_set_named_property(
+                    env,
+                    address,
+                    c"scopeId".as_ptr(),
+                    string(&space.scope_id),
+                );
+                sys::napi_set_named_property(
+                    env,
+                    address,
+                    c"identifier".as_ptr(),
+                    string(&space.identifier),
+                );
+                sys::napi_set_named_property(env, js_error, c"space".as_ptr(), address);
+            }
+        }
     }
     js_error
 }
@@ -949,13 +1045,273 @@ fn js_error_value(env: sys::napi_env, error: &napi::Error) -> sys::napi_value {
 /// tick, a local write or a claims change made progress, so every call that
 /// can do so ends here.
 fn settle_promises() {
-    let mut pending = PENDING_PROMISES.with(|promises| std::mem::take(&mut *promises.borrow_mut()));
-    pending.retain_mut(|promise| !promise.poll());
-    PENDING_PROMISES.with(|promises| {
-        let mut promises = promises.borrow_mut();
-        pending.append(&mut promises);
-        *promises = pending;
-    });
+    PENDING_PROMISES.with(|queue| queue.settle());
+}
+
+/// The encryption hooks an open installs: a client's, over its runtime, or a
+/// backend's keyless ones.
+enum Hooks<'a> {
+    Client(&'a EncryptionRuntime),
+    Keyless(Rc<dyn jazz::e2ee::E2eeHooks>),
+}
+
+/// A Jazz self-signed client identity for an encrypted open, as for the
+/// plain one.
+#[napi(object)]
+pub struct EncryptionProof {
+    pub token: String,
+    pub claimed_author: String,
+    /// The audience the token is signed for. A session proof names its app;
+    /// a device open without one uses its runtime's app.
+    pub app_id: Option<String>,
+    /// The namespace the device account was founded in, when it is not the
+    /// audience (a browser founds under its app's id and signs for its
+    /// endpoint).
+    pub founding: Option<String>,
+    /// The account's published composite key, for a composite token.
+    pub published_key: Option<Uint8Array>,
+}
+
+/// The end-to-end encryption runtime of an app, built over the private store
+/// the app supplies, before the database that uses it opens. The store is
+/// JavaScript: its requests are taken with `takeStoreRequests` and answered
+/// with `replyStore` (see `js_store`).
+#[napi]
+pub struct EncryptionRuntime {
+    builder: encryption::RuntimeBuilder,
+    /// The store wake JavaScript set, if any. It is weak, so an idle runtime
+    /// lets Node exit, and holds the event loop only while the runtime waits
+    /// for the store to answer (see [`EncryptionRuntime::hold_loop_for_store`]).
+    store_wake: RefCell<Option<Rc<RefCell<StoreWakeCallback>>>>,
+}
+
+type StoreWakeCallback = ThreadsafeFunction<String, (), String, napi::Status, false, true>;
+
+#[napi]
+impl EncryptionRuntime {
+    /// A runtime for the app whose generated bindings embed the compiled app
+    /// `bindings` (JSON of `{ schema, relations }`, the options they pass to
+    /// `bindApp`): what a deployed app has in place of `jazz.app.json`.
+    #[napi(factory, js_name = "fromBindings")]
+    pub fn from_bindings(
+        bindings: String,
+        app_id: String,
+        environment: String,
+        account_id: String,
+        device_account_secret: Option<String>,
+    ) -> napi::Result<Self> {
+        Ok(Self {
+            builder: encryption::RuntimeBuilder::from_bindings(
+                bindings,
+                app_id,
+                environment,
+                account_id,
+                device_account_secret,
+            )
+            .map_err(napi::Error::from_reason)?,
+            store_wake: RefCell::default(),
+        })
+    }
+
+    #[napi(js_name = "setAddCreatorAsMember")]
+    pub fn set_add_creator_as_member(&self, enabled: bool) {
+        self.builder.add_creator_as_member.set(enabled);
+    }
+
+    /// Builds the runtime: settles when its device is loaded or made, which
+    /// takes the app's store (answer its requests while waiting).
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn ready(&self, env: &Env) -> js::Result<PromiseRaw<'static, String>> {
+        let future = self
+            .builder
+            .start_build()
+            .map_err(napi::Error::from_reason)?;
+        let promise = json_promise(env, future)?;
+        self.hold_loop_for_store(env)?;
+        Ok(promise)
+    }
+
+    /// Subscribe to new store requests and deadlines while serving the store.
+    #[napi(js_name = "setStoreWake")]
+    pub fn set_store_wake(
+        &self,
+        env: &Env,
+        callback: Option<Function<'_, String, ()>>,
+    ) -> napi::Result<()> {
+        let callback = callback
+            .map(|callback| {
+                callback
+                    .build_threadsafe_function::<String>()
+                    .callee_handled::<false>()
+                    .weak::<true>()
+                    .build()
+                    .map(|callback| Rc::new(RefCell::new(callback)))
+            })
+            .transpose()?;
+        // The previous wake, if any, is released here and holds nothing.
+        self.store_wake.replace(callback.clone());
+        self.builder.set_store_wake(callback.map(|callback| {
+            Box::new(move |wake: jazz_e2ee_client::host::bridge::StoreWake| {
+                let _ = callback
+                    .borrow()
+                    .call(wake.urgency(), ThreadsafeFunctionCallMode::NonBlocking);
+            }) as Box<dyn Fn(_)>
+        }));
+        self.hold_loop_for_store(env)
+    }
+
+    /// The store requests queued since the last call, each a JSON text.
+    #[napi(js_name = "takeStoreRequests")]
+    pub fn take_store_requests(&self, env: &Env) -> napi::Result<Vec<String>> {
+        let requests = self.take_requests_driven();
+        self.hold_loop_for_store(env)?;
+        Ok(requests)
+    }
+
+    /// The app's answer to a store request; `false` when no such request is
+    /// outstanding (the answer is dropped).
+    #[napi(js_name = "replyStore")]
+    pub fn reply_store(
+        &self,
+        env: &Env,
+        id: String,
+        ok: bool,
+        payload: String,
+    ) -> napi::Result<bool> {
+        let accepted = self.reply_driven(&id, ok, &payload);
+        self.hold_loop_for_store(env)?;
+        Ok(accepted)
+    }
+
+    /// `takeStoreRequests` with each request's bytes beside its text: the
+    /// text, then the bytes or `null`, for each request. A request that
+    /// carries bytes names their field in `attached` and leaves it out.
+    #[napi(
+        js_name = "takeStoreRequestsWithBytes",
+        ts_return_type = "Array<string | Uint8Array | null>"
+    )]
+    pub fn take_store_requests_with_bytes(
+        &self,
+        env: &Env,
+    ) -> napi::Result<Vec<Either3<String, Uint8Array, Null>>> {
+        let requests = self.builder.take_requests_with_bytes();
+        self.builder.drive(settle_promises);
+        self.hold_loop_for_store(env)?;
+        let mut taken = Vec::with_capacity(requests.len() * 2);
+        for (text, bytes) in requests {
+            taken.push(Either3::A(text));
+            taken.push(match bytes {
+                Some(bytes) => Either3::B(Uint8Array::from(bytes.to_vec())),
+                None => Either3::C(Null),
+            });
+        }
+        Ok(taken)
+    }
+
+    /// `replyStore` with byte arrays beside the payload: a number in the
+    /// payload where bytes belong is an index into `bytes`.
+    #[napi(js_name = "replyStoreWithBytes")]
+    pub fn reply_store_with_bytes(
+        &self,
+        env: &Env,
+        id: String,
+        ok: bool,
+        payload: String,
+        bytes: Vec<Uint8Array>,
+    ) -> napi::Result<bool> {
+        let attached = bytes
+            .iter()
+            .map(|bytes| jazz_e2ee_client::host::Zeroizing::new(bytes.to_vec()))
+            .collect();
+        let accepted = self.builder.reply_with_bytes(&id, ok, &payload, attached);
+        self.builder.drive(settle_promises);
+        self.hold_loop_for_store(env)?;
+        Ok(accepted)
+    }
+}
+
+impl EncryptionRuntime {
+    /// `takeStoreRequests` without the event loop: what Rust tests call.
+    fn take_requests_driven(&self) -> Vec<String> {
+        let requests = self.builder.take_requests();
+        self.builder.drive(settle_promises);
+        requests
+    }
+
+    /// `replyStore` without the event loop: what Rust tests call.
+    fn reply_driven(&self, id: &str, ok: bool, payload: &str) -> bool {
+        let accepted = self.builder.reply(id, ok, payload);
+        self.builder.drive(settle_promises);
+        accepted
+    }
+
+    /// Refs the store wake while the runtime waits for the store's answer,
+    /// and unrefs it otherwise. The runtime asks for its next request through
+    /// the wake, often from inside `replyStore`, and Node delivers that call
+    /// on a later turn: if nothing else held the event loop (a script that
+    /// awaits `createJazzClient` before its database opens), Node would exit
+    /// with the call still queued and the caller's await unsettled. Before a
+    /// database opens, every request is issued or settled while JavaScript
+    /// calls into this runtime (`ready`, `takeStoreRequests`, `replyStore`),
+    /// so each call re-checks; once one opens, its tick scheduler holds the
+    /// loop until it closes. An idle runtime holds nothing, so a script that
+    /// never closes it can still exit.
+    // napi-rs deprecates manual ref counting in favour of clones, but a clone
+    // of a weak function holds no event loop: this needs the N-API ref.
+    #[allow(deprecated)]
+    fn hold_loop_for_store(&self, env: &Env) -> napi::Result<()> {
+        let Some(wake) = self.store_wake.borrow().clone() else {
+            return Ok(());
+        };
+        let mut wake = wake.borrow_mut();
+        if self.builder.awaiting_store() {
+            wake.refer(env)
+        } else {
+            wake.unref(env)
+        }
+    }
+}
+
+fn json_promise(
+    env: &Env,
+    future: encryption::JsonFuture,
+) -> napi::Result<PromiseRaw<'static, String>> {
+    promise_for(
+        env,
+        future,
+        |env, deferred, result| {
+            let string = |text: &str| {
+                let mut value = std::ptr::null_mut();
+                unsafe {
+                    sys::napi_create_string_utf8(
+                        env,
+                        text.as_ptr().cast(),
+                        text.len() as isize,
+                        &mut value,
+                    )
+                };
+                value
+            };
+            match result {
+                Ok(value) => unsafe {
+                    sys::napi_resolve_deferred(env, deferred, string(&value.to_string()));
+                },
+                Err(message) => {
+                    let mut error = std::ptr::null_mut();
+                    unsafe {
+                        sys::napi_create_error(
+                            env,
+                            std::ptr::null_mut(),
+                            string(&message),
+                            &mut error,
+                        )
+                    };
+                    unsafe { sys::napi_reject_deferred(env, deferred, error) };
+                }
+            }
+        },
+        "failed to create a promise",
+    )
 }
 
 // ---- host hooks ------------------------------------------------------------------
@@ -963,9 +1319,16 @@ fn settle_promises() {
 /// Node's half of the hooks: the tick and mutation-error callbacks.
 #[derive(Default)]
 struct Host {
+    /// Shared by the owner and its schema views until the owner closes.
+    encryption: RefCell<Option<Rc<encryption::Encryption>>>,
     tick_scheduler: RefCell<Option<ThreadsafeFunction<String, ()>>>,
     /// A tick is requested and not yet delivered: further requests coalesce.
     tick_requested: Arc<AtomicBool>,
+    /// Every request for an immediate tick so far, coalesced or not. The
+    /// scheduler callback arrives on a later turn; comparing this count
+    /// around a call tells the host which requests that call made, so a
+    /// pending read can tell the tick its own poll asked for from news.
+    tick_requests: Cell<u64>,
     /// Told of a write rejected at apply time that no wait claimed.
     mutation_errors: RefCell<Option<FunctionRef<JsonValue, ()>>>,
     /// The same callback, told of an upload the authority refused that no
@@ -982,6 +1345,7 @@ impl Host {
         let Some(scheduler) = scheduler.as_ref() else {
             return;
         };
+        self.tick_requests.set(self.tick_requests.get() + 1);
         if self.tick_requested.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1034,18 +1398,33 @@ impl Inner {
         let scheduler = Rc::clone(&host);
         *binding.hooks.schedule_tick.borrow_mut() =
             Some(Box::new(move || scheduler.request_tick()));
+        let timer = Rc::clone(&host);
+        *binding.hooks.schedule_tick_after.borrow_mut() = Some(Box::new(move |ms| {
+            if let Some(scheduler) = timer.tick_scheduler.borrow().as_ref() {
+                scheduler.call(
+                    Ok(format!("after:{ms}")),
+                    ThreadsafeFunctionCallMode::NonBlocking,
+                );
+            }
+        }));
         let reporter = Rc::clone(&host);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, _| {
-                let callbacks = reporter.upstream_mutation_errors.borrow();
-                let Some(callback) = callbacks.as_ref() else {
-                    return false;
-                };
-                let event = mutation_error_event(&tx_id.to_string(), error, serializable, true);
-                // A call the queue dropped did not reach JS: keep the
-                // refusal for the next delivery.
-                callback.call(event, ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            let callbacks = reporter.upstream_mutation_errors.borrow();
+            let Some(callback) = callbacks.as_ref() else {
+                return false;
+            };
+            let mut event = mutation_error_event(
+                &report.tx_id.to_string(),
+                report.error,
+                report.serializable,
+                true,
+                report.rows,
+            );
+            event["handled"] = serde_json::Value::Bool(report.handled);
+            // A call the queue dropped did not reach JS: keep the
+            // refusal for the next delivery.
+            callback.call(event, ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok
+        }));
         Self {
             binding,
             host,
@@ -1056,7 +1435,7 @@ impl Inner {
     /// A write's receipt. A rejected write is reported to the
     /// mutation-error callback unless a wait claims it first.
     fn write(&self, env: &Env, write: HostResult<binding_host::Write>) -> napi::Result<Write> {
-        let write = write.map_err(host_error)?;
+        let write = write.map_err(|error| sync_host_error(env, error))?;
         settle_promises();
         let claimed = Rc::new(Cell::new(false));
         if let Some(error) = &write.rejected {
@@ -1081,14 +1460,20 @@ impl Inner {
         claimed: Rc<Cell<bool>>,
     ) -> napi::Result<()> {
         let host = Rc::clone(&self.host);
-        let event =
-            mutation_error_event(&write.tx_id.to_string(), error, write.serializable, false);
+        let event = mutation_error_event(
+            &write.tx_id.to_string(),
+            error,
+            write.serializable,
+            false,
+            &[],
+        );
         let report = env.create_function_from_closure("reportMutationError", move |context| {
-            if claimed.get() {
-                return Ok(());
-            }
+            // A wait made since reported it: it goes only to listeners
+            // that asked for handled refusals.
+            let mut event = event.clone();
+            event["handled"] = serde_json::Value::Bool(claimed.get());
             if let Some(callback) = host.mutation_errors.borrow().as_ref() {
-                callback.borrow_back(context.env)?.call(event.clone())?;
+                callback.borrow_back(context.env)?.call(event)?;
             }
             Ok(())
         })?;
@@ -1112,11 +1497,18 @@ fn mutation_error_event(
     error: &CoreError,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> serde_json::Value {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
-    serde_json::json!({
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({ "table": row.table, "id": row.row.0.to_string() }))
+        .collect();
+    let mut event = serde_json::json!({
         "code": code,
         "reason": reason,
+        "rows": rows,
+        "handled": false,
         "transaction": {
             "transactionId": tx,
             "kind": binding_host::transaction_kind(serializable),
@@ -1128,7 +1520,11 @@ fn mutation_error_event(
                 "reason": reason,
             },
         },
-    })
+    });
+    if let Some(detail) = binding_host::mutation_error_detail(error) {
+        event["detail"] = serde_json::Value::String(detail);
+    }
+    event
 }
 
 // ---- pending operations ------------------------------------------------------------
@@ -1168,21 +1564,43 @@ impl NapiUpstreamLink {
 /// execute on a Send worker pool, whereas a Jazz database is deliberately
 /// `Rc`/thread-affine. The adapter drives this object after its peer
 /// transport makes progress instead of blocking Node.
+///
+/// A one-shot read that left rows out because the encryption runtime could
+/// not open them comes back as one of these even when it is done at once:
+/// [`PendingNativeRead::unreadable`] names those rows.
 #[napi]
 pub struct PendingNativeRead {
     future: RefCell<Option<ReadFuture>>,
+    /// The answer of a read that was done when it was returned.
+    done: RefCell<Option<Vec<u8>>>,
+    /// The rows the read left out, as JSON, once it is done.
+    unreadable: Rc<RefCell<Option<String>>>,
+    /// The position a read of the past was answered at, once it is done.
+    answered: Rc<Cell<Option<u64>>>,
 }
 
 impl PendingNativeRead {
-    fn poll_once(&self) -> napi::Result<Option<Uint8Array>> {
+    fn new(future: ReadFuture) -> Self {
+        Self {
+            future: RefCell::new(Some(future)),
+            done: RefCell::default(),
+            unreadable: Rc::default(),
+            answered: Rc::default(),
+        }
+    }
+
+    fn poll_once(&self) -> HostResult<Option<Uint8Array>> {
+        if let Some(bytes) = self.done.borrow_mut().take() {
+            return Ok(Some(bytes.into()));
+        }
         let Some(mut future) = self.future.borrow_mut().take() else {
-            return Err(napi::Error::from_reason(
-                "native pending read is already complete",
+            return Err(HostError::Argument(
+                "native pending read is already complete".to_owned(),
             ));
         };
         let mut context = Context::from_waker(Waker::noop());
         match future.as_mut().poll(&mut context) {
-            Poll::Ready(result) => result.map(|bytes| Some(bytes.into())).map_err(host_error),
+            Poll::Ready(result) => result.map(|bytes| Some(bytes.into())),
             Poll::Pending => {
                 *self.future.borrow_mut() = Some(future);
                 Ok(None)
@@ -1194,24 +1612,70 @@ impl PendingNativeRead {
 #[napi]
 impl PendingNativeRead {
     #[napi]
-    pub fn poll(&self) -> js::Result<Option<Uint8Array>> {
-        Ok(self.poll_once()?)
+    pub fn poll(&self, env: &Env) -> js::Result<Option<Uint8Array>> {
+        Ok(self.poll_once().map_err(|err| sync_host_error(env, err))?)
     }
 
     #[napi]
     pub fn cancel(&self) {
         self.future.borrow_mut().take();
+        self.done.borrow_mut().take();
+    }
+
+    /// Once the read is done: the rows it left out because they could not
+    /// be opened, as a JSON array of `{ table, id, column, code }`; `null`
+    /// when it left none out.
+    #[napi]
+    pub fn unreadable(&self) -> Option<String> {
+        self.unreadable.borrow().clone()
+    }
+
+    /// Once a read with `as_of_ms` is done: the authority position it was
+    /// answered at (a hybrid-clock timestamp); `null` for other reads.
+    #[napi(js_name = "answeredAt")]
+    pub fn answered_at(&self) -> Option<f64> {
+        self.answered.get().map(|at| at as f64)
     }
 }
 
 fn read_or_pending(future: ReadFuture) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
-    let pending = PendingNativeRead {
-        future: RefCell::new(Some(future)),
-    };
-    Ok(match pending.poll_once()? {
+    let pending = PendingNativeRead::new(future);
+    Ok(match pending.poll_once().map_err(host_error)? {
         Some(bytes) => Either::A(bytes),
         None => Either::B(pending),
     })
+}
+
+/// [`read_or_pending`] for a read that reports the rows it left out: such a
+/// read is answered as a [`PendingNativeRead`] even when done at once, so the
+/// rows reach JS with it.
+fn reporting_read_or_pending(
+    env: &Env,
+    future: HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>, Option<u64>)>,
+) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
+    let unreadable = Rc::<RefCell<Option<String>>>::default();
+    let answered = Rc::<Cell<Option<u64>>>::default();
+    let future = binding_host::reporting_read(future, Rc::clone(&unreadable), Rc::clone(&answered));
+    let pending = PendingNativeRead {
+        unreadable,
+        answered,
+        ..PendingNativeRead::new(future)
+    };
+    match pending
+        .poll_once()
+        .map_err(|err| sync_host_error(env, err))?
+    {
+        Some(bytes)
+            if pending.unreadable.borrow().is_none() && pending.answered.get().is_none() =>
+        {
+            Ok(Either::A(bytes))
+        }
+        Some(bytes) => {
+            *pending.done.borrow_mut() = Some(bytes.to_vec());
+            Ok(Either::B(pending))
+        }
+        None => Ok(Either::B(pending)),
+    }
 }
 
 /// A JavaScript-thread-owned permission preflight waiting for the upstream
@@ -1372,6 +1836,11 @@ pub struct SubscriptionDeltaEvent {
     pub settled: bool,
     #[napi(ts_type = "'None' | 'Local' | 'Global'")]
     pub tier: String,
+    /// The rows the result leaves out because the encryption runtime could
+    /// not open them, as a JSON array of `{ table, id, column, code }`.
+    /// Set on an opening, a reset, and a delta that changed the list, which
+    /// it replaces; absent when the list is unchanged.
+    pub unreadable: Option<String>,
 }
 
 #[napi(object)]
@@ -1428,6 +1897,7 @@ fn subscription_event(event: CoreEvent) -> napi::Result<SubscriptionEvent> {
                 coalesced,
                 settled,
                 tier,
+                unreadable,
             } => Either3::A(SubscriptionDeltaEvent {
                 event_type: "delta".to_owned(),
                 reset,
@@ -1436,6 +1906,7 @@ fn subscription_event(event: CoreEvent) -> napi::Result<SubscriptionEvent> {
                 terminal_operations: Vec::new(),
                 settled,
                 tier,
+                unreadable,
             }),
             EventChunk::Rejected { detail, code } => Either3::B(SubscriptionRejectedEvent {
                 event_type: "rejected".to_owned(),
@@ -1631,8 +2102,8 @@ pub struct SubscriptionBatchError {
 
 impl From<napi::Error> for SubscriptionBatchError {
     fn from(error: napi::Error) -> Self {
-        let code = carried_core(&error)
-            .map(|(code, _)| code.to_owned())
+        let code = carried_code(&error)
+            .map(str::to_owned)
             .unwrap_or_else(|| error.status.as_ref().to_owned());
         Self {
             message: error.reason,
@@ -1792,15 +2263,72 @@ impl Drop for NapiDb {
     fn drop(&mut self) {
         // Release the tick callback so it no longer keeps Node's event loop
         // alive once JavaScript dropped an unclosed database.
-        if self.owns_runtime
-            && let Some(inner) = self.inner.borrow_mut().take()
-        {
-            inner.host.tick_scheduler.borrow_mut().take();
-        }
+        self.take_inner();
     }
 }
 
 impl NapiDb {
+    fn take_inner(&self) -> Option<Inner> {
+        let inner = self.inner.borrow_mut().take()?;
+        if self.owns_runtime {
+            inner.host.tick_scheduler.borrow_mut().take();
+            if let Some(runtime) = inner.host.encryption.borrow_mut().take() {
+                runtime.stop();
+            }
+        }
+        Some(inner)
+    }
+
+    /// The runtime of an encrypted app, or why there is none.
+    fn encryption(&self) -> napi::Result<Rc<encryption::Encryption>> {
+        self.open_inner()?
+            .host
+            .encryption
+            .borrow()
+            .clone()
+            .ok_or_else(|| napi::Error::from_reason("this database has no encryption runtime"))
+    }
+
+    fn keyless_hooks(
+        bindings: &str,
+        app_id: &str,
+        environment: &str,
+    ) -> napi::Result<Rc<dyn jazz::e2ee::E2eeHooks>> {
+        let declarations = encryption::keyless_declarations(bindings, app_id, environment)
+            .map_err(napi::Error::from_reason)?;
+        Ok(jazz_e2ee_client::KeylessHooks::hooks(declarations))
+    }
+
+    fn open_keyless(
+        schema: &[u8],
+        config: &[u8],
+        path: Option<&str>,
+        bindings: &str,
+        app_id: &str,
+        environment: &str,
+        how: OpenAs<'_>,
+    ) -> napi::Result<Self> {
+        let hooks = Self::keyless_hooks(bindings, app_id, environment)?;
+        Self::open_with(schema, config, path, how, Some(Hooks::Keyless(hooks)))
+    }
+
+    fn open_encrypted(
+        schema: &[u8],
+        config: &[u8],
+        path: Option<&str>,
+        runtime: &EncryptionRuntime,
+        proof: Option<&EncryptionProof>,
+    ) -> napi::Result<Self> {
+        let how = proof.map_or(OpenAs::Untrusted, |proof| OpenAs::SelfSigned {
+            token: &proof.token,
+            app_id: proof.app_id.as_deref().unwrap_or(&runtime.builder.app_id),
+            founding: proof.founding.as_deref(),
+            claimed_author: &proof.claimed_author,
+            published_key: proof.published_key.as_deref(),
+        });
+        Self::open_with(schema, config, path, how, Some(Hooks::Client(runtime)))
+    }
+
     fn open_inner(&self) -> napi::Result<Inner> {
         self.inner.borrow().clone().ok_or_else(closed)
     }
@@ -1822,14 +2350,40 @@ impl NapiDb {
         data_path: Option<&str>,
         how: OpenAs<'_>,
     ) -> napi::Result<Self> {
+        Self::open_with(schema, config, data_path, how, None)
+    }
+
+    fn open_with(
+        schema: &[u8],
+        config: &[u8],
+        data_path: Option<&str>,
+        how: OpenAs<'_>,
+        encrypted: Option<Hooks<'_>>,
+    ) -> napi::Result<Self> {
         let (schema, mut config) = binding_host::decode_open(schema, config).map_err(host_error)?;
         let (identity, trusted) =
             binding_host::open_identity(&mut config, how).map_err(host_error)?;
-        let db_config = jazz::tools::deployment::published::with_client_migrations(
+        let mut db_config = jazz::tools::deployment::published::with_client_migrations(
             binding_host::db_config(schema, &config, identity),
             config.migrations.as_deref(),
         )
         .map_err(|error| host_error(binding_host::HostError::Argument(error)))?;
+        // An app that declares encryption opens with the runtime's hooks,
+        // built from its own declarations.
+        let mut runtime = None;
+        if let Some(Hooks::Keyless(hooks)) = &encrypted {
+            db_config = db_config.with_e2ee(Rc::clone(hooks));
+        }
+        if let Some(Hooks::Client(encrypted)) = encrypted {
+            db_config = db_config.with_e2ee(
+                encrypted
+                    .builder
+                    .hooks(identity)
+                    .map_err(napi::Error::from_reason)?,
+            );
+            db_config.add_creator_as_member = encrypted.builder.add_creator_as_member.get();
+            runtime = Some(encrypted);
+        }
         let db = match data_path {
             None => block_on(binding_host::open_memory(db_config)),
             Some(data_path) => block_on(binding_host::open_file(
@@ -1839,7 +2393,27 @@ impl NapiDb {
             )),
         }
         .map_err(|error| napi_core_error(&error))?;
-        Ok(Self::runtime_owner(Binding::new(db, identity, trusted)))
+        let binding = block_on(Binding::new(db, identity, trusted));
+        let owner = Self::runtime_owner(binding);
+        if let Some(runtime) = runtime {
+            let inner = owner.inner.borrow();
+            let inner = inner.as_ref().expect("just opened");
+            let host = Rc::downgrade(&inner.host);
+            let encryption = runtime.builder.attach(
+                Rc::clone(&inner.binding.db),
+                Box::new(move || {
+                    if let Some(host) = host.upgrade() {
+                        host.request_tick();
+                    }
+                }),
+            );
+            // Reads that wait for the server acquire the keys they lack.
+            inner
+                .binding
+                .set_waiting_reader(Some(encryption.waiting_reader()));
+            *inner.host.encryption.borrow_mut() = Some(encryption);
+        }
+        Ok(owner)
     }
 
     fn request_permission_advice(
@@ -1992,6 +2566,9 @@ impl NapiDb {
     }
 
     /// Admit a verified device account for this backend runtime only.
+    // A composite sign-in token needs `published_key`, the account's
+    // published composite key (raw bytes) the backend fetched from the core;
+    // without one only Ed25519 proofs are admitted.
     // The JS name is ABI with jazz-tools; it stays until the TS side renames it.
     #[napi(js_name = "admitLocalFirstSession")]
     pub fn admit_device_account_session(
@@ -1999,10 +2576,18 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
+        published_key: Option<Uint8Array>,
     ) -> js::Result<()> {
         Ok(self
             .binding()?
-            .admit_device_account_session(&token, &app_id, &claimed_author)
+            .admit_founded_device_account_session_with_key(
+                &token,
+                &app_id,
+                founding.as_deref(),
+                &claimed_author,
+                published_key.as_deref(),
+            )
             .map_err(host_error)?)
     }
 
@@ -2024,6 +2609,7 @@ impl NapiDb {
     #[napi(js_name = "insertInTransaction")]
     pub fn insert_in_transaction(
         &self,
+        env: &Env,
         open_transaction_id: String,
         table: String,
         cells: Uint8Array,
@@ -2037,7 +2623,7 @@ impl NapiDb {
                 &cells,
                 &insert_options(options),
             )
-            .map_err(host_error)?;
+            .map_err(|error| sync_host_error(env, error))?;
         Ok(row.to_bytes().to_vec().into())
     }
 
@@ -2060,6 +2646,7 @@ impl NapiDb {
     #[napi(js_name = "updateInTransaction")]
     pub fn update_in_transaction(
         &self,
+        env: &Env,
         open_transaction_id: String,
         table: String,
         row_id: Uint8Array,
@@ -2075,14 +2662,16 @@ impl NapiDb {
                 &patch,
                 &update_options(options),
             )
-            .map_err(host_error)?)
+            .map_err(|error| sync_host_error(env, error))?)
     }
 
     /// Binding-only entrypoint for typed partial-value updates staged inside
     /// an open transaction. The transaction's bound identity authors them.
     #[napi(js_name = "updateLargeValuesInTransaction")]
+    #[allow(clippy::too_many_arguments)] // The JS binding has six arguments plus the NAPI environment.
     pub fn update_large_values_in_transaction(
         &self,
+        env: &Env,
         open_transaction_id: String,
         table: String,
         row_id: Uint8Array,
@@ -2101,7 +2690,7 @@ impl NapiDb {
                 mutations,
                 updated_at_ms,
             )
-            .map_err(host_error)?)
+            .map_err(|error| sync_host_error(env, error))?)
     }
 
     /// Binding-only entrypoint for typed partial-value updates. The public
@@ -2126,6 +2715,58 @@ impl NapiDb {
         Ok(inner.write(&env, write)?)
     }
 
+    /// Typed partial-value updates with `{ head?, base?, updatedAtMs? }`:
+    /// through a branch view, the edits apply to the value the view shows.
+    #[napi(js_name = "updateLargeValuesWithOptions")]
+    pub fn update_large_values_with_options(
+        &self,
+        env: Env,
+        table: String,
+        row_id: Uint8Array,
+        patch: Uint8Array,
+        mutations: JsonValue,
+        options: Option<UpdateOptions>,
+    ) -> js::Result<Write> {
+        let mutations = large_value_updates(mutations)?;
+        let inner = self.open_inner()?;
+        let write = inner.binding.update_large_values_with_options(
+            &table,
+            &row_id,
+            &patch,
+            mutations,
+            &update_options(options),
+        );
+        Ok(inner.write(&env, write)?)
+    }
+
+    /// Typed partial-value updates staged inside an open transaction, with
+    /// `{ head?, base?, updatedAtMs? }`.
+    #[napi(js_name = "updateLargeValuesInTransactionWithOptions")]
+    #[allow(clippy::too_many_arguments)] // The JS binding has six arguments plus the NAPI environment.
+    pub fn update_large_values_in_transaction_with_options(
+        &self,
+        env: &Env,
+        open_transaction_id: String,
+        table: String,
+        row_id: Uint8Array,
+        patch: Uint8Array,
+        mutations: JsonValue,
+        options: Option<UpdateOptions>,
+    ) -> js::Result<()> {
+        let mutations = large_value_updates(mutations)?;
+        Ok(self
+            .binding()?
+            .update_large_values_in_transaction_with_options(
+                &open_transaction_id,
+                &table,
+                &row_id,
+                &patch,
+                mutations,
+                &update_options(options),
+            )
+            .map_err(|error| sync_host_error(env, error))?)
+    }
+
     #[napi(js_name = "upsert")]
     pub fn upsert_with_options(
         &self,
@@ -2144,6 +2785,7 @@ impl NapiDb {
     #[napi(js_name = "upsertInTransaction")]
     pub fn upsert_in_transaction(
         &self,
+        env: &Env,
         open_transaction_id: String,
         table: String,
         row_id: Uint8Array,
@@ -2154,7 +2796,7 @@ impl NapiDb {
         Ok(self
             .binding()?
             .upsert_in_transaction(&open_transaction_id, &table, &row_id, &cells, &options)
-            .map_err(host_error)?)
+            .map_err(|error| sync_host_error(env, error))?)
     }
 
     #[napi(js_name = "delete")]
@@ -2175,6 +2817,7 @@ impl NapiDb {
     #[napi(js_name = "deleteInTransaction")]
     pub fn delete_in_transaction(
         &self,
+        env: &Env,
         open_transaction_id: String,
         table: String,
         row_id: Uint8Array,
@@ -2188,7 +2831,7 @@ impl NapiDb {
                 &row_id,
                 &delete_options(options),
             )
-            .map_err(host_error)?)
+            .map_err(|error| sync_host_error(env, error))?)
     }
 
     #[napi(js_name = "restore")]
@@ -2211,6 +2854,7 @@ impl NapiDb {
     #[napi(js_name = "restoreInTransaction")]
     pub fn restore_in_transaction(
         &self,
+        env: &Env,
         open_transaction_id: String,
         table: String,
         row_id: Uint8Array,
@@ -2226,13 +2870,14 @@ impl NapiDb {
                 cells.as_deref(),
                 &restore_options(options),
             )
-            .map_err(host_error)?)
+            .map_err(|error| sync_host_error(env, error))?)
     }
 
     #[napi(js_name = "beginStreamingMutation")]
     #[allow(clippy::too_many_arguments)]
     pub fn begin_streaming_mutation(
         &self,
+        env: &Env,
         table: String,
         row_id: Uint8Array,
         cells: Uint8Array,
@@ -2244,11 +2889,12 @@ impl NapiDb {
         head: Option<JsonValue>,
         base: Option<JsonValue>,
         transaction: Option<String>,
+        add_creator_as_member: Option<bool>,
     ) -> js::Result<StreamingMutation> {
         let head = structured(head, "head")?;
         let base = structured(base, "base")?;
         let inner = self.open_inner()?;
-        let mutation = inner
+        let mut mutation = inner
             .binding
             .begin_streaming_mutation(
                 table,
@@ -2263,8 +2909,93 @@ impl NapiDb {
                 base,
                 transaction.as_deref(),
             )
-            .map_err(host_error)?;
+            .map_err(|error| sync_host_error(env, error))?;
+        mutation
+            .set_add_creator_as_member(add_creator_as_member)
+            .map_err(|error| sync_host_error(env, error))?;
         Ok(StreamingMutation { inner, mutation })
+    }
+
+    /// Open a backend runtime for an app that declares encryption, with
+    /// hooks that hold no keys: it relays the clients' ciphertext and works
+    /// on plain columns (`bindings` is the generated bindings' compiled app).
+    #[napi(factory, js_name = "openMemoryAsBackendKeyless")]
+    pub fn open_memory_as_backend_keyless(
+        schema: Uint8Array,
+        config: Uint8Array,
+        bindings: String,
+        app_id: String,
+        environment: String,
+    ) -> js::Result<Self> {
+        Ok(Self::open_keyless(
+            &schema,
+            &config,
+            None,
+            &bindings,
+            &app_id,
+            &environment,
+            OpenAs::Backend,
+        )?)
+    }
+
+    /// Open a session's in-memory database for an app that declares
+    /// encryption, with hooks that hold no keys, as the session's own author
+    /// (the configured one, or the one `proof` proves), never SYSTEM: the
+    /// client a backend serves a thin session's transactions with. Encrypted
+    /// writes are refused, encrypted cells unreadable, plain data normal.
+    #[napi(factory, js_name = "openMemoryKeyless")]
+    pub fn open_memory_keyless(
+        schema: Uint8Array,
+        config: Uint8Array,
+        bindings: String,
+        app_id: String,
+        environment: String,
+        proof: Option<EncryptionProof>,
+    ) -> js::Result<Self> {
+        let how = match &proof {
+            Some(proof) => OpenAs::SelfSigned {
+                token: &proof.token,
+                app_id: proof
+                    .app_id
+                    .as_deref()
+                    .ok_or_else(|| napi::Error::from_reason("missing proof appId"))?,
+                founding: proof.founding.as_deref(),
+                claimed_author: &proof.claimed_author,
+                published_key: proof.published_key.as_deref(),
+            },
+            None => OpenAs::Untrusted,
+        };
+        Ok(Self::open_keyless(
+            &schema,
+            &config,
+            None,
+            &bindings,
+            &app_id,
+            &environment,
+            how,
+        )?)
+    }
+
+    /// [`Self::open_memory_as_backend_keyless`] over a durable store in
+    /// directory `data_path`.
+    #[napi(factory, js_name = "openPersistentAsBackendKeyless")]
+    pub fn open_persistent_as_backend_keyless(
+        data_path: String,
+        schema: Uint8Array,
+        config: Uint8Array,
+        bindings: String,
+        app_id: String,
+        environment: String,
+    ) -> js::Result<Self> {
+        Ok(Self::open_keyless(
+            &schema,
+            &config,
+            Some(&data_path),
+            &bindings,
+            &app_id,
+            &environment,
+            OpenAs::Backend,
+        )?)
     }
 
     #[napi(factory, js_name = "openMemory")]
@@ -2290,11 +3021,15 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
+        published_key: Option<Uint8Array>,
     ) -> js::Result<Self> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
+            founding: founding.as_deref(),
             claimed_author: &claimed_author,
+            published_key: published_key.as_deref(),
         };
         Ok(Self::open_as(&schema, &config, None, how)?)
     }
@@ -2331,6 +3066,7 @@ impl NapiDb {
     }
 
     #[napi(factory, js_name = "openPersistentWithSelfSignedProof")]
+    #[allow(clippy::too_many_arguments)] // Its JS binding's arguments.
     pub fn open_persistent_with_self_signed_proof(
         data_path: String,
         schema: Uint8Array,
@@ -2338,13 +3074,109 @@ impl NapiDb {
         token: String,
         app_id: String,
         claimed_author: String,
+        founding: Option<String>,
+        published_key: Option<Uint8Array>,
     ) -> js::Result<Self> {
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
+            founding: founding.as_deref(),
             claimed_author: &claimed_author,
+            published_key: published_key.as_deref(),
         };
         Ok(Self::open_as(&schema, &config, Some(&data_path), how)?)
+    }
+
+    /// Open an encrypted app's in-memory database with its runtime
+    /// installed (see [`EncryptionRuntime`]).
+    #[napi(factory, js_name = "openMemoryEncrypted")]
+    pub fn open_memory_encrypted(
+        schema: Uint8Array,
+        config: Uint8Array,
+        runtime: &EncryptionRuntime,
+        proof: Option<EncryptionProof>,
+    ) -> js::Result<Self> {
+        Ok(Self::open_encrypted(
+            &schema,
+            &config,
+            None,
+            runtime,
+            proof.as_ref(),
+        )?)
+    }
+
+    /// Open an encrypted app's durable database in directory `data_path`
+    /// with its runtime installed. The private store is the app's.
+    #[napi(factory, js_name = "openPersistentEncrypted")]
+    pub fn open_persistent_encrypted(
+        data_path: String,
+        schema: Uint8Array,
+        config: Uint8Array,
+        runtime: &EncryptionRuntime,
+        proof: Option<EncryptionProof>,
+    ) -> js::Result<Self> {
+        Ok(Self::open_encrypted(
+            &schema,
+            &config,
+            Some(&data_path),
+            runtime,
+            proof.as_ref(),
+        )?)
+    }
+
+    /// Run one end-to-end encryption operation: its name and arguments (JSON),
+    /// answered with the JSON text of its result.
+    #[napi(js_name = "encryptionCall", ts_return_type = "Promise<string>")]
+    pub fn encryption_call(
+        &self,
+        env: &Env,
+        op: String,
+        #[napi(ts_arg_type = "Record<string, unknown> | undefined | null")] args: Option<
+            Unknown<'_>,
+        >,
+    ) -> js::Result<PromiseRaw<'static, String>> {
+        let encryption = self.encryption()?;
+        let args = args.map(JsonValue::from_unknown).transpose()?;
+        let future = encryption.call_driven(op, json_or_null(args));
+        let promise = json_promise(env, future)?;
+        encryption.drive();
+        settle_promises();
+        Ok(promise)
+    }
+
+    /// The runtime's reports since the last call, each a JSON text.
+    #[napi(js_name = "takeEncryptionReports")]
+    pub fn take_encryption_reports(&self) -> js::Result<Vec<String>> {
+        Ok(self.encryption()?.take_reports())
+    }
+
+    /// The runtime's account status and last error, as JSON text.
+    #[napi(js_name = "encryptionState")]
+    pub fn encryption_state(&self) -> js::Result<String> {
+        Ok(self.encryption()?.state().to_string())
+    }
+
+    /// An app subscription on an encrypted table opened (`open`) or closed:
+    /// `table` is the space table's name, `id` the space's row.
+    #[napi(js_name = "encryptionUseSpace")]
+    pub fn encryption_use_space(&self, table: String, id: String, open: bool) -> js::Result<()> {
+        self.encryption()?.use_space(open, table, id);
+        Ok(())
+    }
+
+    /// Where each encrypted table keeps its space, as JSON text:
+    /// `{ table: { scope, column } }` (`column` is `id` when a table's rows
+    /// are their own spaces).
+    #[napi(js_name = "encryptionSpaces")]
+    pub fn encryption_spaces(&self) -> js::Result<String> {
+        Ok(self.encryption()?.spaces.to_string())
+    }
+
+    /// The connection to the server went away (`false`) or came back (`true`).
+    #[napi(js_name = "encryptionSetOnline")]
+    pub fn encryption_set_online(&self, online: bool) -> js::Result<()> {
+        self.encryption()?.set_online(online);
+        Ok(())
     }
 
     /// Register and return a typed view backed by this same runtime owner,
@@ -2413,8 +3245,20 @@ impl NapiDb {
             .map_err(host_error)?)
     }
 
-    /// The host's tick callback: called with `"immediate"` whenever there
-    /// is sync work (a local write to upload, frames to apply).
+    /// How many immediate ticks this database has asked its tick callback
+    /// for, coalesced requests included (0 once closed). The callback runs on
+    /// a later turn; a host compares the count around a call to know which
+    /// requests that call made.
+    #[napi(js_name = "tickRequests")]
+    pub fn tick_requests(&self) -> f64 {
+        self.inner
+            .borrow()
+            .as_ref()
+            .map_or(0.0, |inner| inner.host.tick_requests.get() as f64)
+    }
+
+    /// The host's tick callback: `"immediate"` for ready sync work or
+    /// `"after:<milliseconds>"` for pending work with a deadline.
     #[napi(
         js_name = "setTickScheduler",
         ts_args_type = "callback: ((err: Error | null, arg: string) => void)"
@@ -2428,7 +3272,9 @@ impl NapiDb {
             .build_callback(move |context| {
                 // Clear before calling JS so reentrant progress can request
                 // the next turn without losing its wake.
-                requested.store(false, Ordering::Release);
+                if context.value == "immediate" {
+                    requested.store(false, Ordering::Release);
+                }
                 Ok(context.value)
             })?;
         *inner.host.tick_scheduler.borrow_mut() = Some(callback);
@@ -2459,6 +3305,7 @@ impl NapiDb {
     #[napi]
     pub fn all(
         &self,
+        env: &Env,
         query: Uint8Array,
         #[napi(
             ts_arg_type = "{ tier?: string; include_deleted?: boolean; sync?: boolean } | undefined | null"
@@ -2470,15 +3317,15 @@ impl NapiDb {
     ) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
         let read = self
             .binding()?
-            .all(
+            .all_reporting(
                 query.to_vec(),
                 &json_or_null(opts),
                 open_transaction_id.as_deref(),
                 author.as_deref(),
                 claims,
             )
-            .map_err(host_error)?;
-        read_or_pending(read)
+            .map_err(|err| sync_host_error(env, err))?;
+        reporting_read_or_pending(env, read)
     }
 
     /// Bind receipt-correlation claims to this client's own admitted identity.
@@ -2489,9 +3336,7 @@ impl NapiDb {
             JsonValue,
         >,
     ) -> js::Result<()> {
-        self.binding()?
-            .set_session_claims(json_or_null(claims))
-            .map_err(host_error)?;
+        block_on(self.binding()?.set_session_claims(json_or_null(claims))).map_err(host_error)?;
         settle_promises();
         Ok(())
     }
@@ -2505,22 +3350,36 @@ impl NapiDb {
             JsonValue,
         >,
     ) -> js::Result<()> {
-        self.binding()?
-            .set_identity_claims(&author, json_or_null(claims))
-            .map_err(host_error)?;
+        block_on(
+            self.binding()?
+                .set_identity_claims(&author, json_or_null(claims)),
+        )
+        .map_err(host_error)?;
         settle_promises();
         Ok(())
+    }
+
+    /// The catalogue identity of a table, as UUID text: what a member row's
+    /// `scopeId` holds for its space table.
+    #[napi(js_name = "tableIdentity")]
+    pub fn table_identity(&self, table: String) -> js::Result<String> {
+        Ok(self.binding()?.table_identity(&table).map_err(host_error)?)
     }
 
     /// Exact local state for the write-merge bridge: the row as stored,
     /// deleted or not. Write authorization remains at the mutation boundary;
     /// this is not a query.
     #[napi(js_name = "localCurrentRow")]
-    pub fn local_current_row(&self, table: String, row_id: Uint8Array) -> js::Result<Uint8Array> {
+    pub fn local_current_row(
+        &self,
+        env: &Env,
+        table: String,
+        row_id: Uint8Array,
+    ) -> js::Result<Uint8Array> {
         Ok(self
             .binding()?
             .local_current_row(&table, &row_id)
-            .map_err(host_error)?
+            .map_err(|err| sync_host_error(env, err))?
             .into())
     }
 
@@ -2535,10 +3394,11 @@ impl NapiDb {
         author: Uint8Array,
         claims: Option<JsonValue>,
     ) -> js::Result<ExplainedReadClauses> {
-        let (clauses, rows) = self
-            .binding()?
-            .explain_read_clauses(&table, &rows, &author, claims)
-            .map_err(host_error)?;
+        let (clauses, rows) = block_on(
+            self.binding()?
+                .explain_read_clauses(&table, &rows, &author, claims),
+        )
+        .map_err(host_error)?;
         Ok(ExplainedReadClauses {
             clauses: clauses as u32,
             rows: rows
@@ -2576,6 +3436,9 @@ impl NapiDb {
     #[napi]
     pub fn tick(&self) -> js::Result<()> {
         let result = block_on(self.binding()?.tick());
+        if let Some(encryption) = self.open_inner()?.host.encryption.borrow().clone() {
+            encryption.drive();
+        }
         settle_promises();
         Ok(result.map_err(host_error)?)
     }
@@ -2628,7 +3491,7 @@ impl NapiDb {
     /// subscriptions open with the worker's answer.
     #[napi(js_name = "setNonDurableClient")]
     pub fn set_non_durable_client(&self) -> js::Result<()> {
-        self.binding()?.set_non_durable_client();
+        jazz::db::block_on(self.binding()?.set_non_durable_client());
         Ok(())
     }
 
@@ -2638,9 +3501,18 @@ impl NapiDb {
     /// Drives only local-first reads that wait for the server on first load.
     #[napi(js_name = "setRemoteLinkHint")]
     pub fn set_remote_link_hint(&self, state: String) -> js::Result<()> {
-        self.binding()?
-            .set_remote_link_hint(&state)
-            .map_err(host_error)?;
+        block_on(self.binding()?.set_remote_link_hint(&state)).map_err(host_error)?;
+        settle_promises();
+        Ok(())
+    }
+
+    /// Tell the store that this host is connecting its server link, or no
+    /// longer is, for a host that reports no remote link hint (a backend).
+    /// Only local-first reads that wait for the server on first load wait
+    /// for the connection.
+    #[napi(js_name = "setUpstreamConnecting")]
+    pub fn set_upstream_connecting(&self, connecting: bool) -> js::Result<()> {
+        self.binding()?.set_upstream_connecting(connecting);
         settle_promises();
         Ok(())
     }
@@ -2682,10 +3554,20 @@ impl NapiDb {
     }
 
     /// Connect to the server over byte frames the host carries: each frame
-    /// is one postcard `SyncMessage`.
+    /// is one postcard `SyncMessage`. `features` are the optional wire
+    /// features the carrier negotiated in the peers' `Hello`s, when it has
+    /// no session context for [`Self::connect_upstream_with_session`] (a
+    /// server `Hello` that names no authority): they must be compiled in.
+    /// Without them the link takes none, so an app with an encrypted text
+    /// column refuses it (SPEC 8 §8.1.1).
     #[napi(js_name = "connectUpstream")]
-    pub fn connect_upstream(&self) -> js::Result<Transport> {
-        Ok(self.transport(self.binding()?.connect_upstream()))
+    pub fn connect_upstream(&self, features: Option<u32>) -> js::Result<Transport> {
+        let features = features.map(negotiated_features).transpose()?;
+        let link = self.binding()?.connect_upstream();
+        if let Some(features) = features {
+            link.set_features(features);
+        }
+        Ok(self.transport(link))
     }
 
     /// Connect after the carrier accepted the server Hello. Negotiated
@@ -2710,17 +3592,11 @@ impl NapiDb {
         if local_node.len() != 16 {
             return Err(napi::Error::from_reason("local peer identity must be 16 bytes").into());
         }
-        let unsupported = u64::from(features) & !jazz::wire::current_wire_features();
-        if unsupported != 0 {
-            return Err(napi::Error::from_reason(format!(
-                "server negotiated wire features {features:#x}, but this native binding was not compiled with {unsupported:#x}"
-            ))
-            .into());
-        }
+        let features = negotiated_features(features)?;
         // The link sends what the server negotiated it can take (a
         // serializable commit that read through a branch view, say).
         let link = self.binding()?.connect_upstream();
-        link.set_features(u64::from(features));
+        link.set_features(features);
         Ok(self.transport(link))
     }
 
@@ -2886,14 +3762,19 @@ impl NapiDb {
     pub fn close(&self) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
         // A close failure still consumes the binding: retrying a partially
         // failed close would re-enter an indeterminate runtime.
-        let Some(inner) = self.inner.borrow_mut().take() else {
+        let Some(inner) = self.take_inner() else {
             return Ok(Either::A(Vec::new().into()));
         };
         if self.owns_runtime {
-            inner.host.tick_scheduler.borrow_mut().take();
             inner.host.mutation_errors.borrow_mut().take();
             inner.host.upstream_mutation_errors.borrow_mut().take();
-            block_on(inner.binding.close()).map_err(host_error)?;
+            let closed = block_on(inner.binding.close());
+            // Reject the waits the close ended now, dropping their futures
+            // and with them the closed database: left in the queue, they
+            // would keep it until the queue's thread-local is destroyed.
+            drop(inner);
+            settle_promises();
+            closed.map_err(host_error)?;
         }
         Ok(Either::A(Vec::new().into()))
     }
@@ -2917,6 +3798,13 @@ struct JazzServerStartOptions {
     max_connections_per_user: Option<u32>,
     /// Trust this OIDC workload instead of the shared secrets.
     trusted_workload: Option<TrustedWorkloadOptions>,
+    /// The device-account stage a new store starts at, before any sign-in
+    /// (`ServerBuilder::with_classical_keys`); a store that holds one keeps it.
+    classical_keys: Option<jazz_server::portable::device_account_keys::ClassicalKeys>,
+    /// The `encryption.classicalKeys` stage a new store starts at
+    /// (`ServerBuilder::with_encryption_classical_keys`); a store that holds
+    /// one keeps it.
+    encryption_classical_keys: Option<jazz_server::portable::encryption_settings::ClassicalKeys>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3009,7 +3897,7 @@ impl JazzServer {
     #[napi(factory, ts_return_type = "Promise<JazzServer>")]
     pub async fn start(
         #[napi(
-            ts_arg_type = "{ appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string } }"
+            ts_arg_type = "{ appId: string; backendSecret?: string; adminSecret?: string; port?: number; host?: string; dataDir?: string; inMemory?: boolean; telemetryCollectorUrl?: string; schema?: Buffer | Uint8Array | number[]; maxConnectionsPerUser?: number; trustedWorkload?: { issuer: string; audience: string; subject: string }; classicalKeys?: \"accept\" | \"unpublished-only\" | \"refuse\"; encryptionClassicalKeys?: \"accept\" | \"unpublished-only\" | \"refuse\" }"
         )]
         options: JsonValue,
     ) -> napi::Result<Self> {
@@ -3023,8 +3911,7 @@ impl JazzServer {
             .transpose()
             .map_err(host_error)?;
 
-        let app_id =
-            AppId::from_string(&opts.app_id).unwrap_or_else(|_| AppId::from_name(&opts.app_id));
+        let app_id = AppId::from_text(&opts.app_id);
 
         // A trusted workload replaces the shared secrets.
         let trusted_workload = opts.trusted_workload.take().map(|workload| {
@@ -3070,6 +3957,12 @@ impl JazzServer {
         let mut server_builder = ServerBuilder::new(app_id).with_auth_config(auth_config);
         if let Some(max) = opts.max_connections_per_user {
             server_builder = server_builder.with_max_websocket_connections_per_user(max as usize);
+        }
+        if let Some(stage) = opts.classical_keys {
+            server_builder = server_builder.with_classical_keys(stage);
+        }
+        if let Some(stage) = opts.encryption_classical_keys {
+            server_builder = server_builder.with_encryption_classical_keys(stage);
         }
         if let Some(schema) = core_server_shell_schema {
             server_builder = server_builder.with_core_server_shell_schema(schema);
@@ -3338,6 +4231,154 @@ mod native_root_tests {
         ] {
             assert!(names_foreign_store(name), "{name} should be refused");
         }
+    }
+}
+
+#[cfg(all(test, feature = "rn-test-bridge"))]
+mod encryption_tests {
+    use super::*;
+    use jazz::binding_host::{OpenConfig, OpenIdentity};
+    use jazz::ids::{AuthorSubject, NodeUuid};
+
+    /// Alice's malformed device secret is refused at binding construction, before
+    /// her application declarations or private store are read.
+    #[test]
+    fn device_secret_is_checked_before_readiness() {
+        let result = EncryptionRuntime::from_bindings(
+            "invalid app".into(),
+            "test".into(),
+            "test".into(),
+            "alice".into(),
+            Some("jazz-auth-v1:short".into()),
+        );
+        assert!(result.is_err_and(|error| error.reason == "invalid device account secret"));
+    }
+
+    /// A build whose store never answers refuses a second `ready` as still
+    /// running, not as built, and frees the slot once it is abandoned.
+    #[test]
+    fn encryption_startup_refuses_a_second_ready_while_the_store_is_silent() {
+        let app =
+            include_bytes!("../../../packages/jazz-tools/tests/fixtures/encrypted/jazz.app.json");
+        let alice = AuthorSubject::for_test_bytes([1; 16]);
+        let runtime = EncryptionRuntime::from_bindings(
+            jazz_codegen::compile_app(app).unwrap(),
+            "test".into(),
+            "test".into(),
+            alice.account_id().unwrap().0.to_string(),
+            None,
+        )
+        .unwrap();
+        let mut context = Context::from_waker(Waker::noop());
+        let mut silent = runtime.builder.start_build().ok().unwrap();
+        assert!(silent.as_mut().poll(&mut context).is_pending());
+        assert!(!runtime.take_requests_driven().is_empty());
+        assert_eq!(
+            runtime.builder.start_build().err(),
+            Some(encryption::STILL_BUILDING)
+        );
+        drop(silent);
+        assert!(
+            runtime.builder.start_build().is_ok(),
+            "an abandoned build frees the slot"
+        );
+    }
+
+    /// Alice can retry readiness after her private store refuses a request,
+    /// and Bob's refused open leaves the built runtime available to Alice.
+    /// Rust drives the same build future as `ready` because its JS promise
+    /// requires a Node environment.
+    #[test]
+    fn encryption_startup_can_retry_after_store_failure_and_account_mismatch() {
+        let app =
+            include_bytes!("../../../packages/jazz-tools/tests/fixtures/encrypted/jazz.app.json");
+        let definition = jazz::tools::deployment::artifact::load_app(app).unwrap();
+        let schema = serde_json::to_vec(definition.current_schema()).unwrap();
+        let alice = AuthorSubject::for_test_bytes([1; 16]);
+        let bob = AuthorSubject::for_test_bytes([2; 16]);
+        let runtime = EncryptionRuntime::from_bindings(
+            jazz_codegen::compile_app(app).unwrap(),
+            "test".into(),
+            "test".into(),
+            alice.account_id().unwrap().0.to_string(),
+            Some(
+                jazz::identity::DeviceAccountSecret::from_bytes([1; 32])
+                    .format()
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        let mut context = Context::from_waker(Waker::noop());
+        let mut failed = runtime.builder.build_future().unwrap();
+        assert!(failed.as_mut().poll(&mut context).is_pending());
+        assert!(
+            runtime.builder.build_future().is_none(),
+            "build in progress"
+        );
+        let id = |request: &str| {
+            serde_json::from_str::<JsonValue>(request).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let requests = runtime.take_requests_driven();
+        assert_eq!(requests.len(), 1);
+        assert!(runtime.reply_driven(&id(&requests[0]), false, "store unavailable"));
+        let Poll::Ready(Err(failure)) = failed.as_mut().poll(&mut context) else {
+            panic!("readiness should report the failed store request");
+        };
+        assert!(failure.contains("store unavailable"), "{failure}");
+        let store =
+            jazz_e2ee_client::host::bridge::serve(Rc::new(jazz_e2ee_client::MemoryStore::new()));
+        let mut retry = runtime
+            .builder
+            .build_future()
+            .expect("readiness can be retried");
+        loop {
+            if let Poll::Ready(result) = retry.as_mut().poll(&mut context) {
+                result.expect("the recovered store builds the runtime");
+                break;
+            }
+            let requests = runtime.take_requests_driven();
+            assert!(!requests.is_empty());
+            for request in requests {
+                let request_id = id(&request);
+                let (ok, payload) = block_on(store(request));
+                assert!(ok, "{payload}");
+                assert!(runtime.reply_driven(&request_id, ok, &payload));
+            }
+        }
+        assert!(runtime.builder.build_future().is_none(), "build completed");
+
+        let open = |author| {
+            let config = postcard::to_allocvec(&OpenConfig {
+                identity: OpenIdentity {
+                    node: NodeUuid::from_bytes([3; 16]),
+                    author,
+                },
+                row_id_seed: None,
+                history_complete: false,
+                initial_sync_flush_every: None,
+                migrations: None,
+                system_node: None,
+            })
+            .unwrap();
+            NapiDb::open_with(
+                &schema,
+                &config,
+                None,
+                OpenAs::Untrusted,
+                Some(Hooks::Client(&runtime)),
+            )
+        };
+        let failure = open(bob).err().expect("Bob cannot open Alice's runtime");
+        assert!(failure.reason.contains("for another account"), "{failure}");
+        let owner = open(alice).expect("Alice can still open her runtime");
+        assert!(owner.encryption().is_ok());
+        let failure = open(alice)
+            .err()
+            .expect("the runtime is attached only once");
+        assert!(failure.reason.contains("not ready"), "{failure}");
     }
 }
 

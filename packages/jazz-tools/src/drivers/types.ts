@@ -1,11 +1,6 @@
-/**
- * Shared TS value and FFI boundary types used by the Jazz runtimes.
- *
- * `Value` is the logical runtime-facing value shape used throughout the TS client.
- * `FFIValue` names that same shape when values are crossing into a specific runtime
- * adapter or native binding. These are naming aliases only; runtime adapters can
- * translate them at transport boundaries without forcing client-side copies.
- */
+/** Shared value and FFI boundary types used by the Jazz runtimes. */
+
+import type { UnreadableRow } from "../encryption/unreadable.js";
 
 export type Value =
   | { type: "Integer"; value: number }
@@ -24,8 +19,6 @@ export type Value =
   | { type: "Null" };
 
 export type InsertValues = Record<string, Value>;
-export type FFIValue = Value;
-export type FFIRecord = InsertValues;
 
 export interface WasmRow {
   id: string;
@@ -33,15 +26,13 @@ export interface WasmRow {
   valuesByColumn?: Map<string, Value>;
 }
 
-export type FFIRow = WasmRow;
-
 /**
  * Terminal byte strings as a binding hands them over: NAPI and WASM pass one
  * `Uint8Array` each; React Native's JSON carrier yields number arrays.
  */
 export type NativeTerminalBytes = Uint8Array | number[];
-export type NativeTerminalPathSegment = { Collection: string } | { Key: NativeTerminalBytes };
-export type NativeTerminalEdit =
+type NativeTerminalPathSegment = { Collection: string } | { Key: NativeTerminalBytes };
+type NativeTerminalEdit =
   | { Insert: { index: number; key: NativeTerminalBytes; value: NativeTerminalBytes } }
   | { Update: { key: NativeTerminalBytes; value: NativeTerminalBytes } }
   | { Remove: { key: NativeTerminalBytes } }
@@ -109,6 +100,12 @@ export interface RuntimeSubscriptionDelta {
   removed: RuntimeSubscriptionRemovedRow[];
   updated: RuntimeSubscriptionUpdatedRow[];
   terminalOperations?: RuntimeTerminalOperation[];
+  /**
+   * The rows the result leaves out because this device could not decrypt
+   * them, replacing the list a delta last gave: set on a reset, and on a
+   * delta when the list changed. Absent: unchanged (on a reset: none).
+   */
+  unreadable?: readonly UnreadableRow[];
 }
 
 export type ColumnType =
@@ -125,7 +122,7 @@ export type ColumnType =
   | { type: "Array"; element: ColumnType }
   | { type: "Row"; columns: ColumnDescriptor[] };
 
-export type ColumnMergeStrategy = "Counter" | "GSet" | "Text" | "Markdown" | "Html";
+type ColumnMergeStrategy = "Counter" | "GSet" | "Text" | "Markdown" | "Html";
 
 export interface ColumnDescriptor {
   name: string;
@@ -138,14 +135,12 @@ export interface ColumnDescriptor {
   merge_strategy?: ColumnMergeStrategy;
 }
 
-export type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
-export type PolicyCmpOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge";
+type PolicyOperation = "Select" | "Insert" | "Update" | "Delete";
+type PolicyCmpOp = "Eq" | "Ne" | "Lt" | "Le" | "Gt" | "Ge";
 
-export type PolicyValue =
-  | { type: "Literal"; value: Value }
-  | { type: "SessionRef"; path: string[] };
+type PolicyValue = { type: "Literal"; value: Value } | { type: "SessionRef"; path: string[] };
 
-export type PolicyLiteralValue = Value;
+type PolicyLiteralValue = Value;
 
 export type PolicyExpr =
   | { type: "Cmp"; column: string; op: PolicyCmpOp; value: PolicyValue }
@@ -175,7 +170,7 @@ export type PolicyExpr =
   | { type: "True" }
   | { type: "False" };
 
-export interface OperationPolicy {
+interface OperationPolicy {
   using?: PolicyExpr;
   with_check?: PolicyExpr;
 }
@@ -187,6 +182,8 @@ export interface TablePolicies {
   delete?: OperationPolicy;
 }
 
+export type ShardingRule = { kind: "root" } | { kind: "routed"; column: string; root: string };
+
 export interface TableSchema {
   /** Authoring metadata; excluded from storage schema identity. */
   relations?: import("../relationships.js").Relationships;
@@ -196,11 +193,12 @@ export interface TableSchema {
   policies?: TablePolicies;
   /** Ordinary immutable columns that form this table's branch key. */
   branchBy?: string[];
+  sharding?: ShardingRule;
   /** `"latest"` keeps only each row's latest version; absent keeps full history. */
   history?: "latest";
 }
 
-export type Schema = Record<string, TableSchema>;
+type Schema = Record<string, TableSchema>;
 
 export type WasmSchema = Schema;
 

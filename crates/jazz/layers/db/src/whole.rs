@@ -15,10 +15,11 @@
 //! the mark. A table without its triggers or its row is not clean. Only a
 //! replica keeps marks.
 
-use rusqlite::OptionalExtension as _;
+use crate::storage::OptionalExtension as _;
 
 use crate::options::Error;
-use crate::storage::Storage;
+use crate::schema_objects::has_table;
+use crate::storage::{SqlConnection, Storage};
 use crate::values::{quote, storage};
 
 /// What a connection of this build runs when it opens, so its inserts keep
@@ -45,31 +46,25 @@ pub fn set_older_build_for_test(older: bool) {
 /// [`set_older_build_for_test`]).
 pub(crate) fn older_build() -> bool {
     #[cfg(any(test, feature = "testing"))]
-    if OLDER.with(std::cell::Cell::get) {
-        return true;
-    }
-    false
-}
-
-fn exists(conn: &Storage, kind: &str, name: &str) -> Result<bool, Error> {
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = ?1 AND name = ?2",
-            [kind, name],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()
-        .map_err(storage)?
-        .is_some())
+    let older = OLDER.with(std::cell::Cell::get);
+    #[cfg(not(any(test, feature = "testing")))]
+    let older = false;
+    older
 }
 
 fn trigger(on: &str) -> String {
     format!("{on}__jazz_writer_1")
 }
 
-fn triggers(conn: &Storage, table: &str) -> Result<bool, Error> {
-    Ok(exists(conn, "trigger", &trigger(table))?
-        && exists(conn, "trigger", &trigger(&format!("{table}__h")))?)
+/// Whether stored `table` and its history have their triggers. No pragma
+/// lists triggers, so this reads `sqlite_master`: once per question.
+pub(crate) fn marked(triggers: &[crate::schema_objects::Trigger], table: &str) -> bool {
+    [table.to_owned(), format!("{table}__h")].iter().all(|on| {
+        let name = trigger(on);
+        triggers
+            .iter()
+            .any(|trigger| trigger.name == name && trigger.table == *on)
+    })
 }
 
 fn literal(text: &str) -> String {
@@ -77,15 +72,17 @@ fn literal(text: &str) -> String {
 }
 
 /// Whether this store keeps marks.
-pub(crate) fn installed(conn: &Storage) -> Result<bool, Error> {
-    exists(conn, "table", MARKS)
+pub(crate) async fn installed<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
+    has_table(conn, MARKS).await
 }
 
 /// Mark each of stored `tables` this store holds, once. A table that has
 /// rows when it is first marked, or lost a trigger, is not clean: a build
 /// that keeps no mark may have written it.
-pub(crate) fn install<'a>(
-    conn: &Storage,
+pub(crate) async fn install<'a, Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     tables: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), Error> {
     // A connection that does not trust the schema refuses the triggers'
@@ -97,28 +94,31 @@ pub(crate) fn install<'a>(
             [],
             |row| row.get(0),
         )
+        .await
         .map_err(storage)?;
     if older_build() || trusted != 1 {
         return Ok(());
     }
+    let triggers = crate::schema_objects::triggers(conn).await?;
     for table in tables {
         let history = format!("{table}__h");
-        if !exists(conn, "table", table)? || !exists(conn, "table", &history)? {
+        if !has_table(conn, table).await? || !has_table(conn, &history).await? {
             continue;
         }
-        let present = triggers(conn, table)?;
-        let marked: Option<i64> = if exists(conn, "table", MARKS)? {
+        let present = marked(&triggers, table);
+        let mark: Option<i64> = if has_table(conn, MARKS).await? {
             conn.query_row(
                 "SELECT clean FROM _jazz_writer_1 WHERE tbl = ?1",
                 [table],
                 |row| row.get(0),
             )
+            .await
             .optional()
             .map_err(storage)?
         } else {
             None
         };
-        if present && marked.is_some() {
+        if present && mark.is_some() {
             continue;
         }
         let empty: bool = conn
@@ -131,8 +131,9 @@ pub(crate) fn install<'a>(
                 [],
                 |row| row.get(0),
             )
+            .await
             .map_err(storage)?;
-        let clean = empty && marked.is_none_or(|clean| clean == 1) && (present || marked.is_none());
+        let clean = empty && mark.is_none_or(|clean| clean == 1) && (present || mark.is_none());
         let mut ddl = format!(
             "CREATE TABLE IF NOT EXISTS {MARKS} (tbl TEXT PRIMARY KEY, clean INTEGER NOT NULL) \
              WITHOUT ROWID;\n"
@@ -147,19 +148,44 @@ pub(crate) fn install<'a>(
                 literal(table)
             ));
         }
-        conn.execute_batch(&ddl).map_err(storage)?;
+        conn.execute_batch(&ddl).await.map_err(storage)?;
         conn.execute(
             "INSERT OR REPLACE INTO _jazz_writer_1 (tbl, clean) VALUES (?1, ?2)",
-            rusqlite::params![table, i64::from(clean)],
+            crate::storage::params![table, i64::from(clean)],
         )
+        .await
         .map_err(storage)?;
     }
     Ok(())
 }
 
+/// The stored tables marked clean. A mark holds only with its triggers
+/// ([`marked`]).
+pub(crate) async fn clean_tables<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<std::collections::BTreeSet<String>, Error> {
+    if !has_table(conn, MARKS).await? {
+        return Ok(Default::default());
+    }
+    let mut statement = conn
+        .prepare("SELECT tbl FROM _jazz_writer_1 WHERE clean = 1", true)
+        .map_err(storage)?;
+    statement
+        .query_map([], |row| row.get(0))
+        .await
+        .map_err(storage)?
+        .collect::<_>()
+        .await
+        .map_err(storage)
+}
+
 /// Whether no build without the mark has written stored `table` here.
-pub(crate) fn is_clean(conn: &Storage, table: &str) -> Result<bool, Error> {
-    if !exists(conn, "table", MARKS)? || !triggers(conn, table)? {
+pub(crate) async fn is_clean<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    triggers: &[crate::schema_objects::Trigger],
+    table: &str,
+) -> Result<bool, Error> {
+    if !has_table(conn, MARKS).await? || !marked(triggers, table) {
         return Ok(false);
     }
     Ok(conn
@@ -168,18 +194,23 @@ pub(crate) fn is_clean(conn: &Storage, table: &str) -> Result<bool, Error> {
             [table],
             |row| row.get::<_, i64>(0),
         )
+        .await
         .optional()
         .map_err(storage)?
         == Some(1))
 }
 
 /// Stored `table` took rows no one attested were whole.
-pub(crate) fn taint(conn: &Storage, table: &str) -> Result<(), Error> {
-    if exists(conn, "table", MARKS)? {
+pub(crate) async fn taint<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    table: &str,
+) -> Result<(), Error> {
+    if has_table(conn, MARKS).await? {
         conn.execute(
             "UPDATE _jazz_writer_1 SET clean = 0 WHERE tbl = ?1 AND clean = 1",
             [table],
         )
+        .await
         .map_err(storage)?;
     }
     Ok(())
@@ -187,12 +218,17 @@ pub(crate) fn taint(conn: &Storage, table: &str) -> Result<(), Error> {
 
 /// Nothing can have been stripped from stored `table`'s rows (see
 /// `Inner::seal_attested`): it is clean from now on.
-pub(crate) fn seal(conn: &Storage, table: &str) -> Result<(), Error> {
-    if exists(conn, "table", MARKS)? && triggers(conn, table)? {
+pub(crate) async fn seal<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    triggers: &[crate::schema_objects::Trigger],
+    table: &str,
+) -> Result<(), Error> {
+    if has_table(conn, MARKS).await? && marked(triggers, table) {
         conn.execute(
             "UPDATE _jazz_writer_1 SET clean = 1 WHERE tbl = ?1",
             [table],
         )
+        .await
         .map_err(storage)?;
     }
     Ok(())

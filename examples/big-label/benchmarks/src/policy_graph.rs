@@ -74,7 +74,7 @@ pub fn open_update_support(db: &mut Db) -> bool {
             Value::String("Spring release (v2)".into()),
         )]),
         UpdateOptions {
-            identity: WriteIdentity::Session(editor()),
+            identity: WriteIdentity::session(editor(), Default::default()),
             ..Default::default()
         },
     ))

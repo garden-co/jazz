@@ -6,6 +6,7 @@
 //! row and the tree it names still commit together.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -373,9 +374,7 @@ fn a_failed_put_keeps_the_bytes_and_is_retried() {
     let db = open(&path, Some(Arc::new(remote.clone()))).unwrap();
     insert(&db, 1, &value);
     remote.objects().failing = true;
-    let error = block_on(db.tick())
-        .err()
-        .expect("the tick reports the failure");
+    let error = block_on(db.tick()).expect_err("the tick reports the failure");
     assert_eq!(error.code, ErrorCode::Storage);
     assert_eq!(file_node_bytes(&path).1, 0, "nothing moved");
     assert_eq!(body(&db, 1), value);
@@ -526,7 +525,7 @@ fn a_host_batch_that_fails_is_retried_by_the_next() {
     insert(&db, 1, &value);
     remote.objects().failing = true;
     let done = run_elsewhere(db.take_chunk_io().unwrap().unwrap(), store.clone());
-    let error = db.finish_chunk_io(done).err().expect("reported");
+    let error = block_on(db.finish_chunk_io(done)).expect_err("reported");
     assert_eq!(error.code, ErrorCode::Storage);
     assert_eq!(file_node_bytes(&path).1, 0);
     remote.objects().failing = false;
@@ -926,7 +925,7 @@ fn a_host_fetch_that_fails_refuses_what_waits_on_it() {
         let Some(io) = server.take_chunk_io().unwrap() else {
             continue;
         };
-        if let Err(error) = server.finish_chunk_io(run_elsewhere(io, store.clone())) {
+        if let Err(error) = block_on(server.finish_chunk_io(run_elsewhere(io, store.clone()))) {
             assert_eq!(error.code, ErrorCode::Storage);
             failed += 1;
         }
@@ -1065,8 +1064,8 @@ fn fetched_chunks_are_served_even_when_the_puts_beside_them_fail() {
             block_on(sub.alice.tick()).unwrap();
             let gets = remote.objects().gets;
             let ticked = block_on(server.tick());
-            let finished = match server.take_chunk_io() {
-                Ok(Some(io)) => server.finish_chunk_io(run_elsewhere(io, store.clone())),
+            let finished = match block_on(server.take_chunk_io()) {
+                Ok(Some(io)) => block_on(server.finish_chunk_io(run_elsewhere(io, store.clone()))),
                 _ => Ok(()),
             };
             let fetched = remote.objects().gets > gets;
@@ -1233,9 +1232,11 @@ fn a_batch_counts_the_wrong_object_as_a_failed_fetch() {
         block_on(server.tick()).unwrap();
         if let Some(io) = server.take_chunk_io().unwrap() {
             let done = run_elsewhere(io, store.clone());
-            reported = done.fetches_failed();
-            let _ = server.finish_chunk_io(done);
-            if reported.is_some() {
+            let failed = done.fetches_failed();
+            let finished = block_on(server.finish_chunk_io(done));
+            if failed.is_some() {
+                assert!(finished.is_err(), "the failed fetch is reported");
+                reported = failed;
                 break;
             }
         }
@@ -1975,15 +1976,16 @@ fn a_failing_directory_store_is_asked_again_after_waits_that_double_to_a_minute(
                 .all_serialized_query(&bytes, local(), None, None, None)
         );
     assert!(!rounds(&mut read, &sub, &server));
-    let mut asked = faulty.reads();
+    let first = faulty.reads();
     assert_eq!(
-        asked,
+        first,
         before + 1,
         "the pull's first node is read, and fails"
     );
     assert!(!rounds(&mut read, &sub, &server));
-    assert_eq!(faulty.reads(), asked, "not asked again on every tick");
-    for wait in [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000] {
+    assert_eq!(faulty.reads(), first, "not asked again on every tick");
+    let waits = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000];
+    for (asked, wait) in (first..).zip(waits) {
         now += wait - 1;
         server.set_clock_for_test(Some(now));
         assert!(!rounds(&mut read, &sub, &server));
@@ -2000,7 +2002,6 @@ fn a_failing_directory_store_is_asked_again_after_waits_that_double_to_a_minute(
             asked + 1,
             "asked once after its {wait} ms wait"
         );
-        asked += 1;
     }
 
     // It answers again: the pull is served when its wait is over.
@@ -2147,7 +2148,10 @@ fn a_session_read_is_decoded_only_where_its_leaves_may_have_to_be_fetched() {
             wait: None,
             view: Box::new(ReadViewSourceSpec::Current),
             since: None,
-            span: ReadSpan::Once { at: None },
+            span: ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
         });
         let before = jazz::cell_ranges_for_test();
         let mut settled = false;
@@ -2204,7 +2208,10 @@ fn a_session_read_of_a_value_with_a_lost_leaf_is_answered_with_its_row() {
             wait: None,
             view: Box::new(ReadViewSourceSpec::Current),
             since: None,
-            span: ReadSpan::Once { at: None },
+            span: ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
         });
         for _ in 0..8 {
             block_on(server.tick()).unwrap();

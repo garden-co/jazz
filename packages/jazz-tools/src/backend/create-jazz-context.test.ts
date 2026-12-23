@@ -71,6 +71,15 @@ const mocks = vi.hoisted(() => {
       (txId: string) =>
         new Promise<void>((resolve, reject) => this.settlements.set(txId, { resolve, reject })),
     );
+    /** Drains stay pending: only their abort signal ends them. */
+    readonly waitForPendingWrites = vi.fn(
+      (_tier: string, options?: { signal?: AbortSignal }) =>
+        new Promise<void>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(options.signal!.reason), {
+            once: true,
+          });
+        }),
+    );
     constructor(
       Runtime: typeof MockNapiDb,
       schema: WasmSchema,
@@ -657,6 +666,34 @@ describe("backend/create-jazz-context", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(writers.size).toBe(0);
+  });
+
+  it("BC-U13: aborting a graceful shutdown stops the runtime's global drain", async () => {
+    const context = createJazzContext({
+      appId: "server-app",
+      app: { wasmSchema: SCHEMA_A },
+      permissions: {},
+      driver: { type: "persistent", dataPath: "/tmp/jazz.db" },
+    });
+    context.db();
+    const runtime = mocks.runtimeInstances[0] as unknown as InstanceType<
+      typeof mocks.MockNativeRuntimeAdapter
+    >;
+    const source = (
+      context as unknown as {
+        coreSource: { waitForPendingWrites(signal?: AbortSignal): Promise<void> };
+      }
+    ).coreSource;
+    const graceful = new AbortController();
+    const drain = source.waitForPendingWrites(graceful.signal);
+    expect(runtime.waitForPendingWrites).toHaveBeenCalledTimes(1);
+    const [tier, options] = runtime.waitForPendingWrites.mock.calls[0]!;
+    expect(tier).toBe("global");
+    expect(options?.signal).toBe(graceful.signal);
+
+    graceful.abort(new Error("shutdown cancelled"));
+    // The runtime's drain ends with the abort instead of waiting for the server.
+    await expect(drain).rejects.toThrow("shutdown cancelled");
   });
 
   function mutationErrorEvent(transactionId: string) {
