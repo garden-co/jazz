@@ -785,7 +785,7 @@ used: follow them with that release installed, one release at a time, before upg
   schema-history step above, and deploy it all in one release:
   1. Upgrade `better-auth` to 1.7.22 (or a later 1.7.x) and `jazz-tools`.
   2. Regenerate the auth tables:
-     `npx auth@latest generate --config ./auth-generate.ts --output ./schema-better-auth/schema.ts --yes`.
+     `npx auth@1.7 generate --config ./auth-generate.ts --output ./schema-better-auth/schema.ts --yes`.
   3. Write the migration with `npx jazz-tools migrations create --name remove-better-auth-issuer`,
      give the dropped column a backwards default (`issuer: m.drop.string({ backwardsDefault: "" })`),
      and run `npx jazz-tools validate`.
