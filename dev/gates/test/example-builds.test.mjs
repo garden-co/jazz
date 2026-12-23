@@ -32,6 +32,9 @@ test("the fresh installs reach no secrets and no shared caches", () => {
   const { container, ...job } = jobs["example-builds"];
   assert.deepEqual(job.permissions ?? permissions, { contents: "read" });
   assert.equal(job.environment, undefined);
+  assert.equal(job["cache-mode"], "none");
+  // Blacksmith's runners pass tokens for its caches into the job.
+  assert.equal(job["runs-on"], "ubuntu-24.04");
   // The container's registry login is the runner's, not the steps'.
   assert.equal(container.credentials.password, "${{ secrets.GITHUB_TOKEN }}");
   assert.doesNotMatch(JSON.stringify(job), /secrets\.|github\.token/);

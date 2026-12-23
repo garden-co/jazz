@@ -366,12 +366,14 @@ jobs:
         run: crates/jazz-text/conformance/scripts/differential-fuzz.sh 3600 "${GITHUB_RUN_ID}"
 
   # It installs and runs whatever npm serves that night, so it must not reach
-  # anything later builds trust: no secrets, a read-only token, and no caches
-  # restored or saved.
+  # anything later builds trust: no secrets, a read-only token, no access to
+  # GitHub's caches, and not on Blacksmith, whose runners pass tokens for its
+  # own caches into the job.
   example-builds:
     name: Next.js and Expo example builds
-    runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 30
+    runs-on: ubuntu-24.04
+    cache-mode: none
+    timeout-minutes: 60
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
       credentials:

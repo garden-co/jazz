@@ -14,7 +14,7 @@
 // tarballs. All builds run even if one fails.
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { packTarballs, runVariant } from "../examples-e2e/run.mjs";
@@ -22,7 +22,7 @@ import { VARIANTS } from "../examples-e2e/variants.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 /** Next.js builds at once; each keeps several cores busy. */
-const NEXT_BUILDS_AT_ONCE = 5;
+const NEXT_BUILDS_AT_ONCE = Math.max(2, Math.floor(availableParallelism() / 3));
 
 /** The example variants built with Next.js. */
 export function nextVariants() {
