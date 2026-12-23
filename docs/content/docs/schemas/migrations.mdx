@@ -113,6 +113,16 @@ side of the generated files, and run `npx jazz-tools generate` to write them aga
 
 ### Changes that keep every row
 
+<Callout type="warn" title="Before 2.0.0-beta.12: don't add a single-column index to an app that has a migration">
+  `generate` accepts the index (`.indexOnly([...])`), but once you deploy it, backend reads fail with
+  `StoreOpenedWithoutMigrations`, new local-first browsers show no rows, and some writes made in
+  reopened browsers are lost. 2.0.0-beta.12 will fix this.
+
+If you've already deployed one, remove it and redeploy. A browser that first opened the app while
+it was broken also needs `await db.deleteClientStorage()`, which drops its unsynced writes.
+
+</Callout>
+
 Single-column indexes (`.indexOnly([...])`) aren't part of the schema version, so an edit that
 only adds, removes or changes them needs no migration: `generate` writes new bindings. If you run
 `migrations create` anyway, it writes nothing and says "only single-column indexes changed: no

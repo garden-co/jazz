@@ -157,6 +157,14 @@ export const schema = s.defineSchema({
 });
 ```
 
+<Callout
+  type="warn"
+  title="Before 2.0.0-beta.12: don't add a single-column index to an app that has a migration"
+>
+  Once you deploy it, backend reads fail and writes can be lost. See
+  [Migrations](/docs/schemas/migrations#changes-that-keep-every-row) for details and how to recover.
+</Callout>
+
 Adding, removing or changing single-column indexes needs no migration: run `generate`, and the new
 bindings use them. Composite indexes are part of the schema version, so changing one is a schema
 change: `generate` asks for a migration, and `migrations create` writes an empty step for the table
