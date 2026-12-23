@@ -1,5 +1,16 @@
 # jazz-napi
 
+## 2.0.0-beta.12
+
+### Patch Changes
+
+- ffb7004: A live query now keeps all of a session's own rows when another session of the same account is open with different claims. Before, rows the session had just written could be missing from its live query, and from later reads of the same query.
+- 3e1f430: One-shot reads from a session with claims now resume from where the client last settled, as subscriptions already do, instead of the server sending every row again. Every server session carries claims (an empty set when `authenticate` returns none), so before this change no one-shot read resumed, and an app's reopen re-downloaded rows it already held, such as each encrypted space's root row read by the background key pass. A read still resumes only when the session's bundle and claims are the same as when the client last settled; under other claims it opens fresh.
+
+  After upgrading the server, each client re-downloads its data once on its next sync, as a fresh client would. Later syncs resume as before.
+
+- 5fb1d57: Reads in a serializable transaction after its first one now resume from where the client last settled, instead of the server sending every row again. Before this change only a transaction's first read resumed: the reads after it run at the transaction's snapshot, and those always opened fresh, so a reopen re-downloaded rows the client already held, such as the account rows each encrypted space's background key pass reads. A read at a snapshot resumes only from where an earlier read at a snapshot settled, at or before its own snapshot, under the same identity, bundle and claims, and only while nothing its access depends on has changed since; otherwise it opens fresh.
+
 ## 2.0.0-beta.11
 
 ### Minor Changes
