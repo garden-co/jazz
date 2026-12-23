@@ -21,10 +21,8 @@
 //! ordered as the authority accepted them), whatever `updatedAt` the
 //! writer named.
 //!
-//! A table's history rule (`readHistory`, SPEC 7.6) decides which versions
-//! a reader lists, in place of the current row's read policy: none, all,
-//! or a condition over the current row (and, for `past`, the version's
-//! span). Omitted, it is the read policy of the current row.
+//! The history rule (`readHistory`, SPEC 7.6) gates the whole listing.
+//! A version that is still current also requires current read access.
 
 use crate::schema::history::{ACCEPTED_AT_COLUMN, HistoryMetadataColumn, TRANSACTION_ID_COLUMN};
 
@@ -142,9 +140,13 @@ impl Ctx<'_> {
         bound: HistoryBound<'_>,
         include_deleted: bool,
     ) -> Result<(String, Table), Error> {
-        if self.cut.is_some() && !self.settled_only {
-            return Err(history_unsupported("history at a snapshot"));
-        }
+        let settled = match &self.cut {
+            Some(cut) if cut.kind == CutKind::Settled => Some(cut.clone()),
+            Some(_) if !self.settled_only => {
+                return Err(history_unsupported("history at a snapshot"));
+            }
+            _ => None,
+        };
         if self.view.as_ref().is_some_and(|view| view.base.is_some()) {
             return Err(history_unsupported("history with a branch base"));
         }
@@ -177,6 +179,20 @@ impl Ctx<'_> {
                 crate::db::sync::band_start(crate::db::sync::PENDING)
             ),
         ];
+        // Accepted versions past the position this read is settled at wait
+        // for its settle, but for the reader's own.
+        if let Some(cut) = settled {
+            let mut versions = vec![format!(
+                "v._clock <= {}",
+                self.bind(Sql::Integer(cut.seq.t()))
+            )];
+            // Named by position: each is the reader's own, accepted.
+            if !cut.extra.is_empty() {
+                let own = self.bind(super::NamedVersions::of(&cut.extra).accepted);
+                versions.push(format!("v._clock IN (SELECT value FROM json_each({own}))"));
+            }
+            keep.push(super::or(&versions));
+        }
         if let Some(view) = &self.view
             && !table.branch_by.is_empty()
         {
@@ -186,8 +202,20 @@ impl Ctx<'_> {
         if !include_deleted {
             gate.push(format!("(a._state & {STATE_DELETED}) = 0"));
         }
+        // A replica told a row's current version is not its reader's
+        // (`CurrentHidden`) lists none from that version on, held or not.
+        // Markers in a table without positions name no version.
+        if self.withholds(table) && self.withheld_positioned {
+            let tbl = self.bind(Sql::Text(table.stored.clone().into_bytes()));
+            keep.push(format!(
+                "NOT EXISTS (SELECT 1 FROM _jazz_withheld AS w WHERE w.tbl = {tbl} \
+                 AND w.id = v.id AND w._branch = v._branch AND v._clock >= w.at)"
+            ));
+        }
         if let Some(session) = self.policy {
             gate.push(self.history_policy(table, "a", "v", session)?);
+            let read = self.operation_policy(table, Operation::Select, "a", session)?;
+            gate.push(format!("(a._clock > v._clock OR ({read}))"));
         }
         keep.push(format!(
             "EXISTS (SELECT 1 FROM {name} AS a WHERE {})",
@@ -263,6 +291,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         });
     }
     // Every version reads its current row's deletion (see
@@ -279,6 +308,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         });
     }
     versions

@@ -337,7 +337,10 @@ pub(super) async fn found_device_account_for_admin(
         })
         .await
         .map_err(failure)?;
-    Ok(response(request.identity, accounts::assignment_of(result)))
+    let stage = registry.device_account_stage().await.map_err(failure)?;
+    Ok(Json(
+        AccountResponse::new(request.identity, accounts::assignment_of(result)).with_stage(stage),
+    ))
 }
 
 /// The app's backend vouches for both identities: link `to` to the account
@@ -492,6 +495,37 @@ pub(super) async fn admit_stage(
             crate::portable::guest::POST_QUANTUM_REFUSAL_MESSAGE,
             jazz::wire::WireErrorReason::PostQuantumRequired,
         ))
+    }
+}
+
+/// The stage, for a device account's session the backend states, as
+/// [`device_account_keys::stated_admits`] judges it.
+pub(super) async fn admit_stated_device_account(
+    state: &ServerState,
+    principal: &Principal,
+    vouched: bool,
+) -> Result<(), AdmissionError> {
+    let refusal = match admit_stage(state, principal, false).await {
+        Err(
+            refusal @ AdmissionError::Refused {
+                reason: jazz::wire::WireErrorReason::PostQuantumRequired,
+                ..
+            },
+        ) if vouched => refusal,
+        judged => return judged,
+    };
+    let Some(registry) = &state.accounts else {
+        return Err(AdmissionError::Unavailable);
+    };
+    let login = registry.login(principal.clone()).await;
+    let published = async || {
+        let key = published_device_account_key(state, principal.subject.clone());
+        Ok::<_, AdmissionError>(key.await?.is_some())
+    };
+    if device_account_keys::vouchable(login, published).await? {
+        Ok(())
+    } else {
+        Err(refusal)
     }
 }
 
@@ -1753,6 +1787,76 @@ mod tests {
 
         first_e2ee_row(&core).await;
         assert_eq!(stored_settings(&core).await, stored, "locked once");
+        core.shutdown().await;
+    }
+
+    /// The recovery the docs give for a new app whose first user is on an
+    /// older client: lowering the locked `refuse` to `unpublished-only`
+    /// through the admin route (what `setClassicalKeys(..., { allowLowering:
+    /// true })` calls) and raising it back tells the core exactly the
+    /// stages the E2EE recovery test in `jazz-e2ee-client`
+    /// (`a_frozen_classical_first_user_after_lowering_to_unpublished_only`)
+    /// builds with [`EncryptionSettings::switched`]: the earlier `refuse`
+    /// span kept, then `unpublished-only`, then `refuse` again.
+    ///
+    /// [`EncryptionSettings::switched`]: crate::portable::encryption_settings::EncryptionSettings::switched
+    #[tokio::test]
+    async fn lowering_and_raising_through_the_admin_route_tells_the_switched_stages() {
+        use crate::portable::encryption_settings::ClassicalKeys;
+        let dir = tempfile::tempdir().unwrap();
+        let core = start_encrypted(dir.path(), jazz::tools::AppId::random()).await;
+        first_e2ee_row(&core).await;
+        let locked = stored_settings(&core).await;
+        assert_eq!(locked.classical_keys, ClassicalKeys::Refuse);
+        let cut = locked.refuse_from.expect("a refusal cut");
+
+        let told_stages = async |core: &JazzServer| {
+            core.server_state()
+                .runtime()
+                .unwrap()
+                .with_db_for_test(|db| Ok(db.encryption_stages()))
+                .await
+                .unwrap()
+        };
+
+        let lowered_at = accepted_through(&core).await;
+        let unpublished = serde_json::json!({ "classicalKeys": "unpublished-only" });
+        assert_eq!(
+            command(
+                &core,
+                "encryption-settings",
+                ADMIN,
+                serde_json::json!({ "classicalKeys": "unpublished-only", "allowLowering": true }),
+            )
+            .await,
+            (StatusCode::OK, unpublished)
+        );
+        let lowered = locked
+            .clone()
+            .switched(ClassicalKeys::UnpublishedOnly, lowered_at);
+        assert_eq!(stored_settings(&core).await, lowered);
+        assert_eq!(told_stages(&core).await, Some(lowered.stages()));
+        assert_eq!(
+            lowered.stages().earlier.last().map(|earlier| earlier.stage),
+            Some(jazz::protocol::EncryptionStage::Refuse {
+                unpublished_from: cut,
+                from: cut,
+            }),
+            "the locked refuse span is kept"
+        );
+
+        insert_device_key(&core).await;
+        core.server_state().runtime().unwrap().tick_for_test().await;
+        let raised_at = accepted_through(&core).await;
+        let refuse = serde_json::json!({ "classicalKeys": "refuse" });
+        assert_eq!(
+            command(&core, "encryption-settings", ADMIN, refuse.clone()).await,
+            (StatusCode::OK, refuse)
+        );
+        let raised = lowered.switched(ClassicalKeys::Refuse, raised_at);
+        assert_eq!(stored_settings(&core).await, raised);
+        assert_eq!(told_stages(&core).await, Some(raised.stages()));
+        assert!(!admits_older_clients(&core).await);
         core.shutdown().await;
     }
 

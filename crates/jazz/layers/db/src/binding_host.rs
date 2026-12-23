@@ -198,12 +198,24 @@ pub fn claims(author: AuthorSubject, claims: serde_json::Value) -> HostResult<Ce
 /// Resolves author bytes to the subject a write or read runs as.
 type AuthorOf<'a> = &'a dyn Fn(&[u8]) -> HostResult<AuthorSubject>;
 
-fn write_identity<O: HostObject>(options: &O, author: AuthorOf<'_>) -> HostResult<WriteIdentity> {
+/// Resolves author bytes to the session a write runs as, with its claims.
+type SessionOf<'a> = &'a dyn Fn(&[u8]) -> HostResult<WriteIdentity>;
+
+/// A session with no claims of its own: the options alone carry none.
+fn unclaimed_session(bytes: &[u8]) -> HostResult<WriteIdentity> {
+    Ok(WriteIdentity::session(author(bytes)?, BTreeMap::new()))
+}
+
+fn write_identity<O: HostObject>(
+    options: &O,
+    author: AuthorOf<'_>,
+    session: SessionOf<'_>,
+) -> HostResult<WriteIdentity> {
     match (options.get("author")?, options.get("attribution")?) {
         (Some(_), Some(_)) => {
             Err("write identity cannot contain both author and attribution".into())
         }
-        (Some(value), None) => Ok(WriteIdentity::Session(author(&O::bytes(&value)?)?)),
+        (Some(value), None) => session(&O::bytes(&value)?),
         (None, Some(value)) => Ok(WriteIdentity::Attribution(author(&O::bytes(&value)?)?)),
         (None, None) => Ok(WriteIdentity::Database),
     }
@@ -240,19 +252,20 @@ fn branch_view_target<O: HostObject>(options: &O) -> HostResult<crate::db::Write
 
 /// `{ rowId?, author?, attribution?, branch?, updatedAtMs? }`.
 pub fn insert_options<O: HostObject>(options: &O) -> HostResult<InsertOptions> {
-    insert_options_as(options, &author)
+    insert_options_as(options, &author, &unclaimed_session)
 }
 
 fn insert_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<InsertOptions> {
     Ok(InsertOptions {
         row_id: options
             .get("rowId")?
             .map(|row| row_uuid(&O::bytes(&row)?))
             .transpose()?,
-        identity: write_identity(options, author)?,
+        identity: write_identity(options, author, session)?,
         target: exact_target(options)?,
         updated_at_ms: write_timestamp(options)?,
         add_creator_as_member: options
@@ -268,15 +281,16 @@ fn insert_options_as<O: HostObject>(
 
 /// `{ author?, attribution?, head?, base?, updatedAtMs? }`.
 pub fn update_options<O: HostObject>(options: &O) -> HostResult<UpdateOptions> {
-    update_options_as(options, &author)
+    update_options_as(options, &author, &unclaimed_session)
 }
 
 fn update_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<UpdateOptions> {
     Ok(UpdateOptions {
-        identity: write_identity(options, author)?,
+        identity: write_identity(options, author, session)?,
         target: branch_view_target(options)?,
         updated_at_ms: write_timestamp(options)?,
     })
@@ -302,12 +316,13 @@ fn large_value_update_options<O: HostObject>(options: &O) -> HostResult<UpdateOp
 /// As [`update_options`]; the removed `branch` field is rejected even when
 /// `undefined`, so untyped callers cannot write to the root by accident.
 pub fn upsert_options<O: HostObject>(options: &O) -> HostResult<UpsertOptions> {
-    upsert_options_as(options, &author)
+    upsert_options_as(options, &author, &unclaimed_session)
 }
 
 fn upsert_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<UpsertOptions> {
     if options.has("branch")? {
         return Err(
@@ -316,7 +331,7 @@ fn upsert_options_as<O: HostObject>(
         );
     }
     Ok(UpsertOptions {
-        identity: write_identity(options, author)?,
+        identity: write_identity(options, author, session)?,
         target: branch_view_target(options)?,
         updated_at_ms: write_timestamp(options)?,
     })
@@ -324,14 +339,15 @@ fn upsert_options_as<O: HostObject>(
 
 /// As [`update_options`].
 pub fn delete_options<O: HostObject>(options: &O) -> HostResult<DeleteOptions> {
-    delete_options_as(options, &author)
+    delete_options_as(options, &author, &unclaimed_session)
 }
 
 fn delete_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<DeleteOptions> {
-    let options = update_options_as(options, author)?;
+    let options = update_options_as(options, author, session)?;
     Ok(DeleteOptions {
         identity: options.identity,
         target: options.target,
@@ -341,22 +357,25 @@ fn delete_options_as<O: HostObject>(
 
 /// As [`insert_options`] without a row id.
 pub fn restore_options<O: HostObject>(options: &O) -> HostResult<RestoreOptions> {
-    restore_options_as(options, &author)
+    restore_options_as(options, &author, &unclaimed_session)
 }
 
 fn restore_options_as<O: HostObject>(
     options: &O,
     author: AuthorOf<'_>,
+    session: SessionOf<'_>,
 ) -> HostResult<RestoreOptions> {
     Ok(RestoreOptions {
-        identity: write_identity(options, author)?,
+        identity: write_identity(options, author, session)?,
         target: exact_target(options)?,
         updated_at_ms: write_timestamp(options)?,
     })
 }
 
 /// `{ read_view? | readView?, tier?, include_deleted?, first_load_remote_wait_ms?, splices?,
-/// backlog_rows? }`.
+/// backlog_rows?, as_of_ms? }`. A read as of an exact position
+/// ([`crate::db::AsOf::Position`]) is Rust's alone: `as_of_position` is
+/// refused, not read as a present read.
 pub fn read_opts<O: HostObject>(options: &O) -> HostResult<ReadOpts> {
     let mut opts = ReadOpts::default();
     for name in ["read_view", "readView"] {
@@ -395,7 +414,28 @@ pub fn read_opts<O: HostObject>(options: &O) -> HostResult<ReadOpts> {
     if let Some(rows) = options.get("backlog_rows")? {
         opts.backlog_rows = Some(backlog_rows(O::number(&rows))?);
     }
+    if let Some(ms) = options.get("as_of_ms")? {
+        opts.as_of = Some(crate::db::AsOf::Time(whole_number(
+            O::number(&ms),
+            "as_of_ms must be a non-negative whole number of Unix milliseconds",
+        )?));
+    }
+    if options.get("as_of_position")?.is_some() {
+        return Err(HostError::Argument(
+            "as_of_position is not a read option: read as of a time with as_of_ms".into(),
+        ));
+    }
     Ok(opts)
+}
+
+/// A whole, non-negative number a host passes, or `error`.
+fn whole_number(value: Option<f64>, error: &str) -> HostResult<u64> {
+    match value {
+        Some(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= u64::MAX as f64 => {
+            Ok(n as u64)
+        }
+        _ => Err(HostError::Argument(error.to_owned())),
+    }
 }
 
 /// A backlog limit as a host passes it: a whole number of rows, at least 1.
@@ -981,6 +1021,29 @@ pub type HostFuture<T> = Pin<Box<dyn Future<Output = HostResult<T>>>>;
 /// reached the application (a listener was there to take it).
 pub type RejectedHook = Box<dyn Fn(&TransactionId, &Error, bool, Option<Rc<Cell<bool>>>) -> bool>;
 
+/// A refused upload, as [`Hooks::rejection`] is told of it.
+pub struct RejectionReport<'a> {
+    /// The refused transaction.
+    pub tx_id: &'a TransactionId,
+    /// Why the authority refused it.
+    pub error: &'a Error,
+    /// Whether it was a serializable transaction.
+    pub serializable: bool,
+    /// The rows it wrote (the writer's own), once each.
+    pub rows: &'a [crate::db::RejectedRow],
+    /// The write's claim, if it has one: a wait the caller makes before the
+    /// host delivers the report still claims it.
+    pub claim: Option<Rc<Cell<bool>>>,
+    /// Whether a wait already reported the refusal to its caller: the
+    /// host passes it only to listeners that asked for handled refusals.
+    pub handled: bool,
+}
+
+/// See [`Hooks::rejection`]. Returns whether the refusal reached the
+/// application (a listener was there to take it); a handled one already
+/// did, whatever it returns.
+pub type RejectionHook = Box<dyn Fn(&RejectionReport<'_>) -> bool>;
+
 /// Hooks a host gives the database it binds.
 #[derive(Default)]
 pub struct Hooks {
@@ -997,6 +1060,10 @@ pub struct Hooks {
     /// if it has one: a wait the caller makes before the host delivers the
     /// report (the task that wrote it ends) still claims it.
     pub rejected: RefCell<Option<RejectedHook>>,
+    /// Told of every upload the authority refused, with the rows it wrote,
+    /// including ones a wait already reported (`handled`). When set, it is
+    /// told instead of [`Hooks::rejected`].
+    pub rejection: RefCell<Option<RejectionHook>>,
     /// Each uploaded write's claim, by commit seq: a wait sets it, and a
     /// dropped receipt leaves no one to claim it.
     claims: RefCell<BTreeMap<u64, Weak<Cell<bool>>>>,
@@ -1053,7 +1120,19 @@ impl Hooks {
                 .then(|| self.claims.borrow_mut().remove(&seq))
                 .flatten()
                 .and_then(|claim| claim.upgrade());
-            let reached = if claim.as_ref().is_some_and(|claim| claim.get()) {
+            let handled = claim.as_ref().is_some_and(|claim| claim.get());
+            let reached = if let Some(hook) = self.rejection.borrow().as_ref() {
+                let tx_id = TransactionId::from_committed_tx(TxId::new(TxTime(seq), writer));
+                let told = hook(&RejectionReport {
+                    tx_id: &tx_id,
+                    error,
+                    serializable: rejection.serializable,
+                    rows: &rejection.rows,
+                    claim,
+                    handled,
+                });
+                handled || told
+            } else if handled {
                 true
             } else if let Some(rejected) = self.rejected.borrow().as_ref() {
                 let tx_id = TransactionId::from_committed_tx(TxId::new(TxTime(seq), writer));
@@ -1114,8 +1193,29 @@ pub fn mutation_error_parts(error: &Error, upstream: bool) -> (&'static str, Str
             "Write rejected by server authorization".to_owned(),
         ),
         (true, false) => ("permission_denied", error.message.clone()),
+        // The write may be in place: an app must not blindly make it again.
+        (false, _) if error.reason == Some(crate::options::Reason::OutcomeUnknown) => (
+            crate::options::Reason::OutcomeUnknown.as_str(),
+            error.message.clone(),
+        ),
         (false, _) => (error.code.as_str(), error.message.clone()),
     }
+}
+
+/// What a policy refusal tells its writer beyond `reason`: the denial's
+/// own text, without its `authorization_denied: ` lead. The core keeps
+/// that text within what the writer may know (the table its write names,
+/// the operation and the check that refused it; see `db::denied`), so it
+/// may reach the writer whoever decided it. `None` for any other error.
+pub fn mutation_error_detail(error: &Error) -> Option<String> {
+    error.is_authorization_denied().then(|| {
+        let lead = format!("{}: ", crate::db::AUTHORIZATION_DENIED);
+        error
+            .message
+            .strip_prefix(&lead)
+            .unwrap_or(&error.message)
+            .to_owned()
+    })
 }
 
 // ---- writes ---------------------------------------------------------------------------
@@ -1355,6 +1455,12 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
 
     /// The subject `bytes` (canonical author JSON) names: an ordinary
     /// author, or a device account this backend admitted.
+    /// The session `bytes` names, with the claims bound to it now: a
+    /// binding serves one set of claims per account.
+    fn session_of(&self, bytes: &[u8]) -> HostResult<WriteIdentity> {
+        Ok(self.db.session_as_bound(self.author_of(bytes)?))
+    }
+
     fn author_of(&self, bytes: &[u8]) -> HostResult<AuthorSubject> {
         match author(bytes) {
             Ok(author) => Ok(author),
@@ -1392,6 +1498,20 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             view: true,
             ..self.clone()
         })
+    }
+
+    /// Admit another build of the app into this open store beside its
+    /// current schema, when the two differ only in indexes (see
+    /// [`Db::admit_sibling_build`]): a browser worker does this before a
+    /// tab of that build joins it.
+    pub fn admit_sibling_build(
+        &self,
+        schema: &[u8],
+        migrations: crate::db::Migrations,
+    ) -> HostResult<()> {
+        let schema = decode_schema(schema)?;
+        block_on(self.db.admit_sibling_build(schema, migrations))?;
+        Ok(())
     }
 
     fn require_trusted_backend(&self) -> HostResult<()> {
@@ -1467,7 +1587,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         options: &O,
     ) -> HostResult<Write> {
         let cells = decode_cells(cells)?;
-        let mut options = insert_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = insert_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.checked(options.identity)?;
         self.write(block_on(self.db.insert(table, cells, options)))
     }
@@ -1482,7 +1604,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<Write> {
         let row = row_uuid(row)?;
         let patch = decode_cells(patch)?;
-        let mut options = update_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = update_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.checked(options.identity)?;
         self.write(block_on(self.db.update(table, row, patch, options)))
     }
@@ -1539,7 +1663,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<Write> {
         // The removed `branch` option is refused before any payload is read,
         // so a malformed row cannot mask it.
-        let mut options = upsert_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = upsert_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         let row = row_uuid(row)?;
         let cells = decode_cells(cells)?;
         options.identity = self.checked(options.identity)?;
@@ -1549,7 +1675,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     /// Delete `row`.
     pub fn delete<O: HostObject>(&self, table: &str, row: &[u8], options: &O) -> HostResult<Write> {
         let row = row_uuid(row)?;
-        let mut options = delete_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = delete_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.checked(options.identity)?;
         self.write(block_on(self.db.delete(table, row, options)))
     }
@@ -1564,7 +1692,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<Write> {
         let row = row_uuid(row)?;
         let cells = cells.map(decode_cells).transpose()?;
-        let mut options = restore_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = restore_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.checked(options.identity)?;
         self.write(block_on(self.db.restore(table, row, cells, options)))
     }
@@ -1586,7 +1716,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             return Err("transaction identity cannot contain both author and attribution".into());
         }
         let identity = match (author, attribution) {
-            (Some(author), _) => WriteIdentity::Session(self.author_of(author)?),
+            (Some(author), _) => self.db.session_as_bound(self.author_of(author)?),
             (_, Some(attribution)) => {
                 self.checked(WriteIdentity::Attribution(self.author_of(attribution)?))?
             }
@@ -1648,7 +1778,19 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let identity = self.checked(identity)?;
         match self.bound.borrow().get(&id) {
             None => Ok(identity),
-            Some(bound) if identity == WriteIdentity::Database || identity == *bound => Ok(*bound),
+            // A session names its author; the transaction keeps the claims
+            // it was bound with.
+            Some(bound)
+                if identity == WriteIdentity::Database
+                    || identity == *bound
+                    || matches!(
+                        (&identity, bound),
+                        (WriteIdentity::Session(named, _), WriteIdentity::Session(held, _))
+                            if named == held
+                    ) =>
+            {
+                Ok(bound.clone())
+            }
             Some(_) => Err(HostError::Argument(
                 "a staged write's identity must match its open transaction's bound identity".into(),
             )),
@@ -1663,7 +1805,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         author: Option<&[u8]>,
     ) -> HostResult<Option<AuthorSubject>> {
         let bound = match self.bound.borrow().get(&id) {
-            Some(WriteIdentity::Session(bound)) => *bound,
+            Some(WriteIdentity::Session(bound, _)) => *bound,
             _ => return Ok(None),
         };
         match author.map(|bytes| self.author_of(bytes)).transpose()? {
@@ -1703,7 +1845,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<RowUuid> {
         let id = open_transaction(id)?;
         let cells = decode_cells(cells)?;
-        let mut options = insert_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = insert_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.staged_identity(id, options.identity)?;
         let row = *options.row_id.get_or_insert_with(|| self.db.next_row_id());
         let staged = block_on(self.db.tx_ref(id).insert(table, cells, options));
@@ -1723,7 +1867,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let id = open_transaction(id)?;
         let row = row_uuid(row)?;
         let patch = decode_cells(patch)?;
-        let mut options = update_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = update_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.staged_identity(id, options.identity)?;
         let staged = block_on(self.db.tx_ref(id).update(table, row, patch, options));
         self.staged(id, staged)
@@ -1738,7 +1884,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         cells: &[u8],
         options: &O,
     ) -> HostResult<()> {
-        let mut options = upsert_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = upsert_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         let id = open_transaction(id)?;
         options.identity = self.staged_identity(id, options.identity)?;
         let row = row_uuid(row)?;
@@ -1757,7 +1905,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     ) -> HostResult<()> {
         let id = open_transaction(id)?;
         let row = row_uuid(row)?;
-        let mut options = delete_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = delete_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.staged_identity(id, options.identity)?;
         let staged = block_on(self.db.tx_ref(id).delete(table, row, options));
         self.staged(id, staged)
@@ -1832,7 +1982,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         let id = open_transaction(id)?;
         let row = row_uuid(row)?;
         let cells = cells.map(decode_cells).transpose()?;
-        let mut options = restore_options_as(options, &|bytes| self.author_of(bytes))?;
+        let mut options = restore_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
         options.identity = self.staged_identity(id, options.identity)?;
         let staged = block_on(self.db.tx_ref(id).restore(table, row, cells, options));
         self.staged(id, staged)
@@ -1893,7 +2045,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         open_transaction_id: Option<&str>,
         author: Option<&[u8]>,
         claims: Option<serde_json::Value>,
-    ) -> HostResult<HostFuture<(Vec<u8>, Vec<UnreadableRow>)>> {
+    ) -> HostResult<HostFuture<(Vec<u8>, Vec<UnreadableRow>, Option<u64>)>> {
         let opts = read_opts(opts)?;
         let open_tx = open_transaction_id.map(open_transaction).transpose()?;
         // A transaction bound to a session reads as it.
@@ -1937,6 +2089,8 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             .is_none()
             .then(|| self.waiting_reader(&opts))
             .flatten();
+        // The position a read of the past was answered at, by its last run.
+        let answered = Rc::new(Cell::new(None));
         Ok(Box::pin(self.parked(async move {
             let coverage: Option<&dyn Fn() -> bool> = require_coverage.then_some(&expired);
             let coverage_again: Option<&dyn Fn() -> bool> =
@@ -1952,14 +2106,19 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                     let left = deadline.saturating_duration_since(web_time::Instant::now());
                     *timeout_ms = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
                 }
-                let read = db.all_serialized_query_reporting(
+                let read = db.all_serialized_query_answered(
                     &query,
                     opts,
                     open_tx,
                     admission.clone(),
                     if again { coverage_again } else { coverage },
                 );
-                Box::pin(read) as futures::future::LocalBoxFuture<'_, _>
+                let answered = Rc::clone(&answered);
+                Box::pin(async move {
+                    let (result, unreadable, at) = read.await?;
+                    answered.set(at);
+                    Ok((result, unreadable))
+                }) as futures::future::LocalBoxFuture<'_, _>
             };
             let mut read = std::pin::pin!(async {
                 match &waiting {
@@ -1986,7 +2145,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                     crate::binding_codec::encode_relation_snapshot(&snapshot)
                 }
             }?;
-            Ok((bytes, unreadable))
+            Ok((bytes, unreadable, answered.get()))
         })))
     }
 
@@ -2321,6 +2480,15 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         Ok(())
     }
 
+    /// Tell the store that the host is connecting its server link, or no
+    /// longer is ([`Db::set_upstream_connecting`]).
+    pub fn set_upstream_connecting(&self, connecting: bool) {
+        self.db.set_upstream_connecting(connecting);
+        self.hooks.progress.wake_all();
+        // A subscription's held opening is released by a tick.
+        self.hooks.schedule_tick();
+    }
+
     // ---- large values ----
 
     /// Configure upload ingress and unpublished-tree expiry.
@@ -2371,7 +2539,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                     "streaming mutation identity cannot contain both author and attribution".into(),
                 );
             }
-            (Some(bytes), None) => WriteIdentity::Session(self.author_of(bytes)?),
+            (Some(bytes), None) => self.db.session_as_bound(self.author_of(bytes)?),
             (None, Some(bytes)) => {
                 self.require_trusted_backend()?;
                 WriteIdentity::Attribution(self.author_of(bytes)?)
@@ -2611,16 +2779,19 @@ pub fn unreadable_json(rows: &[UnreadableRow]) -> String {
     .to_string()
 }
 
-/// Keep omitted rows with their read until JavaScript asks for them.
+/// Keep omitted rows, and the position a read of the past was answered at,
+/// with their read until JavaScript asks for them.
 pub fn reporting_read(
-    future: HostFuture<(Vec<u8>, Vec<UnreadableRow>)>,
+    future: HostFuture<(Vec<u8>, Vec<UnreadableRow>, Option<u64>)>,
     unreadable: Rc<RefCell<Option<String>>>,
+    answered: Rc<Cell<Option<u64>>>,
 ) -> HostFuture<Vec<u8>> {
     Box::pin(async move {
-        let (bytes, rows) = future.await?;
+        let (bytes, rows, at) = future.await?;
         if !rows.is_empty() {
             *unreadable.borrow_mut() = Some(unreadable_json(&rows));
         }
+        answered.set(at);
         Ok(bytes)
     })
 }
@@ -2928,9 +3099,17 @@ impl<Driver: SqlConnection + Send> Link<Driver> {
     /// Detach the link; `false` when already closed.
     pub fn close(&mut self) -> bool {
         match &mut self.kind {
-            LinkKind::Upstream(upstream) => upstream
-                .take()
-                .is_some_and(|upstream| self.binding.db.detach_connection(&upstream)),
+            LinkKind::Upstream(upstream) => {
+                let detached = upstream
+                    .take()
+                    .is_some_and(|upstream| self.binding.db.detach_connection(&upstream));
+                if detached {
+                    // A subscription's opening held for this link's answer is
+                    // released by a tick.
+                    self.binding.hooks.schedule_tick();
+                }
+                detached
+            }
             LinkKind::Subscriber { id, .. } => match id.take() {
                 Some(id) => {
                     self.binding.db.disconnect_subscriber(id);

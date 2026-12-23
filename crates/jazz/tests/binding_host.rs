@@ -5,7 +5,7 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
@@ -176,6 +176,22 @@ fn options_objects_decode_as_the_typescript_runtime_sends_them() {
         binding_host::read_opts(&none()).unwrap(),
         ReadOpts::default()
     );
+    // A read of the past names a time in Unix ms. An exact position is
+    // Rust's alone: a binding or thin client naming one is refused.
+    assert_eq!(
+        binding_host::read_opts(&json!({ "as_of_ms": 1_793_523_600_000u64 }))
+            .unwrap()
+            .as_of,
+        Some(jazz::db::AsOf::Time(1_793_523_600_000))
+    );
+    assert!(
+        argument(binding_host::read_opts(&json!({ "as_of_position": 300 }))).contains("as_of_ms")
+    );
+    for bad in [json!(-1), json!(1.5), json!("1")] {
+        assert!(
+            argument(binding_host::read_opts(&json!({ "as_of_ms": bad }))).contains("as_of_ms")
+        );
+    }
 }
 
 #[test]
@@ -951,7 +967,8 @@ fn local_first_proof_expiring(seed: u8, app: &str, seconds: u64) -> (String, Str
     (token, author)
 }
 
-/// A backend admits each device account a request names (`forReqUser`), so
+/// A backend admits each device account a request names
+/// (`sessionFor(request, { deviceAccounts: true })`), so
 /// its admissions must not pile up: an admission drops the ones whose proof
 /// has expired. Reads the admission count through a testing-only accessor,
 /// since an expired admission is otherwise indistinguishable from a dropped
@@ -1182,6 +1199,75 @@ fn a_client_detaches_from_an_upstream_whose_frame_does_not_decode() {
     block_on(tab.tick()).unwrap();
     assert!(up.take_outbound().is_empty());
     assert_eq!(titles(&tab), ["offline"]);
+}
+
+/// A tab's one-shot read that asks the server returns every row the server
+/// holds, though its worker hears that the read is settled before it hears
+/// the connection's new position (a slow socket delivers them apart). The
+/// worker used to answer as of its old position, and the tab hid the rows it
+/// had just been sent.
+///
+/// ```text
+/// server ──rows, read settled──► worker ──rows, read settled──► tab reads
+///        ──connection settled──► worker        (only now, too late for it)
+/// ```
+#[test]
+fn a_tabs_one_shot_read_misses_no_row_when_messages_arrive_one_by_one() {
+    for options in [
+        json!({ "tier": "remote" }),
+        json!({ "tier": "local-first", "first_load_remote_wait_ms": 60_000 }),
+    ] {
+        let server = authority();
+        let worker = open(0xc0);
+        worker.set_remote_link_hint("live").unwrap();
+        let up = worker.connect_upstream();
+        let down = server
+            .accept_subscriber(worker.author(), Default::default())
+            .unwrap();
+        let (tab, tab_up, tab_down) = tab_over(&worker, open(0xc1));
+        pump(&[(&up, &down), (&tab_up, &tab_down)]);
+
+        let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+        for held in 1..=3 {
+            server
+                .insert("notes", &title(&format!("note {held}")), &none())
+                .unwrap();
+            let mut read = pin!(tab.all(query.clone(), &options, None, None, None).unwrap());
+            let mut context = Context::from_waker(Waker::noop());
+            // Polled once, the read asks.
+            assert!(read.as_mut().poll(&mut context).is_pending());
+            let mut answer = None;
+            for _ in 0..50 {
+                block_on(tab.tick()).unwrap();
+                tab_down.receive(tab_up.take_outbound());
+                block_on(worker.tick()).unwrap();
+                down.receive(up.take_outbound());
+                block_on(server.tick()).unwrap();
+                // The worker serves the tab after each message, and the tab
+                // reads as soon as it is answered.
+                for frame in down.take_outbound() {
+                    up.receive([frame]);
+                    block_on(worker.tick()).unwrap();
+                    tab_up.receive(tab_down.take_outbound());
+                    block_on(tab.tick()).unwrap();
+                    if answer.is_none()
+                        && let Poll::Ready(rows) = read.as_mut().poll(&mut context)
+                    {
+                        answer = Some(rows.unwrap());
+                    }
+                }
+                if answer.is_some() {
+                    break;
+                }
+            }
+            let rows = jazz::binding_codec::decode_rows(&answer.expect("the read answers"))
+                .unwrap()
+                .iter()
+                .map(|batch| batch.rows.len())
+                .sum::<usize>();
+            assert_eq!(rows, held, "{options}");
+        }
+    }
 }
 
 /// The opening's rows of a fresh subscription on `binding`.
@@ -1689,6 +1775,91 @@ fn a_refusal_nobody_heard_is_kept_until_a_listener_takes_it() {
     pump(&links);
     assert_eq!(*heard.borrow(), [update.tx_id]);
     assert!(client.db.rejected_transactions().unwrap().is_empty());
+}
+
+/// A refused upload's report names the rows the refused commit wrote and
+/// says what the policy check said, both when it arrives and when it is
+/// reported again from the retry store (from the stored payload).
+///
+/// ```text
+/// client ──update notes/row──► server ──✗ no UPDATE policy
+///    └── rejection hook: rows [notes/row], detail "UPDATE policy … in `notes`"
+/// ```
+#[test]
+fn a_refusal_report_names_its_rows_and_its_policy_detail() {
+    // Notes may be inserted and read, never changed.
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        jazz::tools::TablePolicies::new()
+                            .with_select(jazz::tools::PolicyExpr::True)
+                            .with_insert(jazz::tools::PolicyExpr::True),
+                    ),
+            )
+            .build(),
+    );
+    let server = {
+        let identity = DbIdentity {
+            node: NodeUuid::from_bytes([0xee; 16]),
+            author: AuthorSubject::SYSTEM,
+        };
+        let db = block_on(Db::open_history_complete(DbConfig::new(
+            schema.clone(),
+            identity,
+        )))
+        .unwrap();
+        jazz::db::block_on(Binding::new(db, identity, true))
+    };
+    let identity = identity(0xe3);
+    let client = jazz::db::block_on(Binding::new(
+        block_on(Db::open(DbConfig::new(schema, identity))).unwrap(),
+        identity,
+        false,
+    ));
+    type Heard = (Vec<(String, jazz::ids::RowUuid)>, Option<String>, bool);
+    let listening = std::rc::Rc::new(std::cell::Cell::new(false));
+    let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Heard>::new()));
+    let (on, seen) = (std::rc::Rc::clone(&listening), std::rc::Rc::clone(&heard));
+    *client.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+        seen.borrow_mut().push((
+            report
+                .rows
+                .iter()
+                .map(|row| (row.table.clone(), row.row))
+                .collect(),
+            jazz::binding_host::mutation_error_detail(report.error),
+            report.handled,
+        ));
+        on.get()
+    }));
+    client.set_remote_link_hint("live").unwrap();
+    let up = client.connect_upstream();
+    let down = server
+        .accept_subscriber(client.author(), Default::default())
+        .unwrap();
+    let links = [(&up, &down)];
+    let write = client.insert("notes", &title("kept"), &none()).unwrap();
+    drive(&links, client.wait_for(write.seq, "global").unwrap()).unwrap();
+    let row = *write.row_id.0.as_bytes();
+
+    client
+        .update("notes", &row, &title("changed"), &none())
+        .unwrap();
+    pump(&links);
+    listening.set(true);
+    client.redeliver_rejections();
+    pump(&links);
+
+    let expected: Heard = (
+        vec![("notes".to_owned(), write.row_id)],
+        Some("UPDATE policy (USING) denied the target row in `notes`".to_owned()),
+        false,
+    );
+    // Once as it arrived (nobody listened), once again from the retry store.
+    assert_eq!(*heard.borrow(), [expected.clone(), expected]);
 }
 
 #[test]
@@ -2455,4 +2626,142 @@ fn a_link_whose_host_never_reported_its_features_does_not_read_as_older() {
     assert_eq!(client.db.upstream_sends_encryption_stage(), Some(false));
     upstream.set_features(jazz::wire::current_wire_features());
     assert_eq!(client.db.upstream_sends_encryption_stage(), Some(true));
+}
+
+/// A backend connecting its server, with a subscription told to wait for it
+/// and a host that ticks only when asked.
+struct WaitingBackend {
+    backend: Binding,
+    stream: jazz::db::SubscriptionStream,
+    /// Whether it asked for a tick now.
+    asked: Rc<Cell<bool>>,
+    /// The delays (ms) it asked for a later tick after.
+    later: Rc<RefCell<Vec<u64>>>,
+}
+
+fn waiting_backend(node: u8) -> WaitingBackend {
+    waiting(open(node))
+}
+
+fn waiting(backend: Binding) -> WaitingBackend {
+    let asked = Rc::new(Cell::new(false));
+    let later = Rc::new(RefCell::new(Vec::new()));
+    let flag = Rc::clone(&asked);
+    *backend.hooks.schedule_tick.borrow_mut() = Some(Box::new(move || flag.set(true)));
+    let delays = Rc::clone(&later);
+    *backend.hooks.schedule_tick_after.borrow_mut() =
+        Some(Box::new(move |ms| delays.borrow_mut().push(ms)));
+    backend.set_upstream_connecting(true);
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let wait = json!({ "tier": "local-first", "first_load_remote_wait_ms": 600_000 });
+    let mut stream = backend.subscribe(&query, &wait, None, None).unwrap();
+    while asked.replace(false) {
+        block_on(backend.tick()).unwrap();
+    }
+    assert!(stream.try_next_event().is_none(), "the opening is withheld");
+    WaitingBackend {
+        backend,
+        stream,
+        asked,
+        later,
+    }
+}
+
+/// A subscription's held opening is released by a tick, so a host that says
+/// its connection failed is asked for one: no other read is there to ask.
+#[test]
+fn a_failed_server_connection_asks_for_the_tick_that_opens_a_subscription() {
+    let WaitingBackend {
+        backend,
+        mut stream,
+        asked,
+        ..
+    } = waiting_backend(0xb1);
+    backend.set_upstream_connecting(false);
+    assert!(asked.replace(false), "the host is asked for a tick");
+    block_on(backend.tick()).unwrap();
+    assert!(stream.try_next_event().is_some(), "the opening is released");
+}
+
+/// With nothing else to tick it, the host is asked back when the attempt's
+/// window ends, not when the read's own longer wait does.
+#[test]
+fn a_waiting_subscription_asks_for_a_tick_when_the_attempts_window_ends() {
+    let waiting = waiting_backend(0xb2);
+    let later = &waiting.later;
+    let window = jazz::db::REMOTE_LINK_ATTEMPT_WINDOW.as_millis() as u64;
+    let soonest = later.borrow().iter().copied().min();
+    assert!(
+        soonest.is_some_and(|ms| ms <= window),
+        "asked back after {later:?} ms"
+    );
+}
+
+/// A window that ended while a live link holds the wait asks for nothing:
+/// the wait is no longer the attempt's, and asking again on every tick would
+/// spin the host.
+#[test]
+fn an_attempts_ended_window_does_not_spin_the_host_of_a_live_link() {
+    let WaitingBackend {
+        backend,
+        mut stream,
+        asked,
+        ..
+    } = waiting_backend(0xb3);
+    let _upstream = backend.connect_upstream();
+    backend.set_upstream_connecting(true);
+    std::thread::sleep(jazz::db::REMOTE_LINK_ATTEMPT_WINDOW + std::time::Duration::from_millis(50));
+    for _ in 0..8 {
+        asked.set(false);
+        block_on(backend.tick()).unwrap();
+        assert!(stream.try_next_event().is_none(), "the live link holds it");
+    }
+    assert!(!asked.get(), "still asking for ticks: it spins");
+}
+
+/// The same for a subscription made while the last link, about to be
+/// replaced, is still attached: it asks for that tick itself, and doesn't
+/// rely on the one the link's detach asks for.
+#[test]
+fn a_subscription_made_before_the_old_link_detaches_asks_for_that_tick_too() {
+    let backend = open(0xb4);
+    let _old = backend.connect_upstream();
+    let waiting = waiting(backend);
+    let window = jazz::db::REMOTE_LINK_ATTEMPT_WINDOW.as_millis() as u64;
+    let soonest = waiting.later.borrow().iter().copied().min();
+    assert!(
+        soonest.is_some_and(|ms| ms <= window),
+        "asked back after {:?} ms",
+        waiting.later
+    );
+}
+
+/// A subscription told to wait for the server on a live link opens on local
+/// data once that link closes, on a host that ticks only when asked: the
+/// close asks for the tick. While the link stands, the opening stays held.
+#[test]
+fn a_dropped_live_link_asks_for_the_tick_that_opens_a_subscription() {
+    let client = open(0xb5);
+    let mut upstream = client.connect_upstream();
+    let asked = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&asked);
+    *client.hooks.schedule_tick.borrow_mut() = Some(Box::new(move || flag.set(true)));
+    let query = postcard::to_allocvec(&Query::from("notes")).unwrap();
+    let wait = json!({ "tier": "local-first", "first_load_remote_wait_ms": 600_000 });
+    let mut stream = client.subscribe(&query, &wait, None, None).unwrap();
+    for _ in 0..8 {
+        asked.set(false);
+        block_on(client.tick()).unwrap();
+        assert!(stream.try_next_event().is_none(), "the live link holds it");
+    }
+    assert!(!asked.get(), "nothing else asks for a tick");
+
+    assert!(upstream.close());
+    assert!(asked.replace(false), "the host is asked for a tick");
+    block_on(client.tick()).unwrap();
+    assert!(stream.try_next_event().is_some(), "the opening is released");
+    assert!(
+        !upstream.close() && !asked.get(),
+        "a closed link asks no more"
+    );
 }

@@ -142,6 +142,44 @@ impl KeyCounts {
     }
 }
 
+/// The stage and, under `refuse`, whether any account is unpublished when
+/// that can be established with bounded work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageSummary {
+    pub classical_keys: ClassicalKeys,
+    pub unpublished_remain: Option<bool>,
+}
+
+pub async fn stage_summary(
+    storage: &Storage<impl SqlConnection + Send>,
+) -> Result<StageSummary, RegistryError> {
+    let classical_keys = classical_keys(storage).await?;
+    let unpublished_remain = if classical_keys == ClassicalKeys::Refuse {
+        // Skip the summary once proving absence would require walking more
+        // than 128 identities. SQLite evaluates only the selected CASE arm.
+        let mut statement = storage
+            .prepare(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM _jazz_host_account_identities \
+                 WHERE issuer = ?1 LIMIT 1 OFFSET 128) THEN NULL ELSE EXISTS \
+                 (SELECT 1 FROM _jazz_host_account_identities AS i \
+                  WHERE i.issuer = ?1 AND NOT EXISTS \
+                  (SELECT 1 FROM _jazz_host_device_account_keys AS k WHERE k.subject = i.subject)) END",
+                true,
+            )
+            .map_err(unavailable)?;
+        statement
+            .query_row([DEVICE_ACCOUNT_ISSUER], |row| row.get(0))
+            .await
+            .map_err(unavailable)?
+    } else {
+        None
+    };
+    Ok(StageSummary {
+        classical_keys,
+        unpublished_remain,
+    })
+}
+
 /// What a verified publish did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
@@ -487,6 +525,45 @@ pub async fn stage_admits(
     .await
 }
 
+/// Whether a backend's word for a device account counts
+/// (`deviceAccountVouched`), given what the registry's `login` answers for it
+/// and whether it `published` a key: only once the account was founded or has
+/// its key. Before that, `apply_publish` takes its first key on an Ed25519
+/// attestation under every stage, which holds only while nothing is served as
+/// it. (A revoked identity is known too: it is refused as revoked.)
+pub async fn vouchable<E: From<RegistryError>>(
+    login: Result<jazz::account_registry::Assignment, RegistryError>,
+    published: impl AsyncFnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    use jazz::account_registry::AccountError;
+    match login {
+        Ok(_) | Err(RegistryError::Decision(AccountError::NotAuthorized)) => Ok(true),
+        Err(RegistryError::Decision(AccountError::NotAssigned)) => published().await,
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether a session of `principal` that the backend states, and vouches for
+/// or not, is admitted: it carries no proof, so it counts as an Ed25519 one
+/// unless the backend's word does.
+pub async fn stated_admits(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    vouched: bool,
+) -> Result<bool, RegistryError> {
+    if stage_admits(storage, principal, SignInMechanism::Ed25519).await? {
+        return Ok(true);
+    }
+    if !vouched {
+        return Ok(false);
+    }
+    let login = super::accounts::login(storage, principal).await;
+    vouchable(login, async || {
+        Ok(published_key(storage, &principal.subject).await?.is_some())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     //! On both store owners: the native SQLite owner and the emulated
@@ -582,6 +659,222 @@ mod tests {
         check(
             "durable object emulation",
             &fresh(Storage::managed_emulation_in_memory().unwrap()),
+        );
+    }
+
+    /// A socket sign-in on a new app's store, with no stage set by a
+    /// backend: what a client's first and later sign-ins get.
+    fn sign_in_unset(
+        storage: &Storage<impl SqlConnection + Send>,
+        seed: &[u8; 32],
+        composite: bool,
+    ) -> Result<(), GuestRefusal> {
+        let audience = app().to_string();
+        let token = if composite {
+            mint_jazz_composite_token_at(seed, &audience, 3600, NOW).unwrap()
+        } else {
+            mint_jazz_self_signed_token_at(seed, DEVICE_ACCOUNT_ISSUER, &audience, 3600, NOW)
+                .unwrap()
+        };
+        jazz::db::block_on(admit_guest(
+            storage,
+            &token,
+            peer(seed),
+            None,
+            None,
+            app(),
+            NOW,
+            &|| false,
+        ))
+        .map(|_| ())
+    }
+
+    /// A new app (no stage stored or set) whose first user signs in from a
+    /// client that predates post-quantum keys (an Ed25519-only proof, no
+    /// publish): its founding stores [`NEW_APP_STAGE`], `refuse`, in the
+    /// same transaction, so that client's next sign-in is refused
+    /// `post_quantum_required`. An app that must keep older clients sets
+    /// `accept` before its first user.
+    #[test]
+    fn a_new_apps_classical_first_user_is_refused_after_its_founding() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let first = [21u8; 32];
+            sign_in_unset(&storage, &first, false)
+                .unwrap_or_else(|error| panic!("{name}: first sign-in: {error}"));
+            assert_eq!(
+                jazz::db::block_on(classical_keys(&storage)).unwrap(),
+                ClassicalKeys::Refuse,
+                "{name}: the founding decided the new app's stage"
+            );
+            assert!(
+                matches!(
+                    sign_in_unset(&storage, &first, false),
+                    Err(GuestRefusal::PostQuantumRequired)
+                ),
+                "{name}: the first user's next Ed25519 sign-in"
+            );
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
+    /// The same first user, updated: a current client publishes its
+    /// composite key before signing in, but under `refuse` an
+    /// Ed25519-attested first key for an identity that already has an
+    /// account does not count, so the publish is refused (426
+    /// `post_quantum_required`, the client's
+    /// `DeviceAccountUpdateRequiredError`) and its composite sign-in is an
+    /// unknown key. The account needs the backend to lower the stage
+    /// ([`a_locked_out_founder_recovers_once_the_stage_is_lowered`]).
+    #[test]
+    fn a_classical_founders_publish_is_refused_once_updated() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let founder = [24u8; 32];
+            sign_in_unset(&storage, &founder, false)
+                .unwrap_or_else(|error| panic!("{name}: founding: {error}"));
+            let refused = jazz::db::block_on(accounts::publish_device_account_key_route(
+                &storage,
+                publish_body(&founder),
+                *app().uuid(),
+                NOW,
+            ))
+            .unwrap_err();
+            assert_eq!(
+                (refused.status, refused.body_text()),
+                (426, r#"{"error":"post_quantum_required"}"#.to_owned()),
+                "{name}"
+            );
+            assert!(
+                jazz::db::block_on(published_key(&storage, &subject(&founder)))
+                    .unwrap()
+                    .is_none(),
+                "{name}: no key stored"
+            );
+            assert!(sign_in_unset(&storage, &founder, true).is_err(), "{name}");
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
+    /// Recovery for an account locked out that way: the backend lowers the
+    /// stage on purpose to `unpublished-only` (`setClassicalKeys`,
+    /// `allowLowering`); the updated client's publish then succeeds and it
+    /// signs in with its composite key, which raising back to `refuse` keeps
+    /// working.
+    #[test]
+    fn a_locked_out_founder_recovers_once_the_stage_is_lowered() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let founder = [25u8; 32];
+            sign_in_unset(&storage, &founder, false).unwrap();
+            let publish_now = || {
+                jazz::db::block_on(accounts::publish_device_account_key_route(
+                    &storage,
+                    publish_body(&founder),
+                    *app().uuid(),
+                    NOW,
+                ))
+            };
+            assert_eq!(publish_now().unwrap_err().status, 426, "{name}: locked out");
+            jazz::db::block_on(set_classical_keys(
+                &storage,
+                ClassicalKeys::UnpublishedOnly,
+                true,
+            ))
+            .unwrap();
+            publish_now().unwrap_or_else(|failure| panic!("{name}: {failure:?}"));
+            sign_in_unset(&storage, &founder, true)
+                .unwrap_or_else(|error| panic!("{name}: composite: {error}"));
+            jazz::db::block_on(set_classical_keys(&storage, ClassicalKeys::Refuse, false)).unwrap();
+            sign_in_unset(&storage, &founder, true)
+                .unwrap_or_else(|error| panic!("{name}: composite under refuse: {error}"));
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
+    /// An app upgraded from a release before the stage, whose registry holds only external
+    /// logins (no device account) stores no stage when its core opens, so
+    /// its first device-account founding, by an older client too, stores
+    /// [`NEW_APP_STAGE`] as a new app's does: such an app sets `accept`
+    /// before it if it must keep older clients.
+    #[test]
+    fn an_existing_app_without_device_accounts_stores_no_stage_at_open() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            jazz::db::block_on(accounts::login_or_register(
+                &storage,
+                &Principal {
+                    issuer: "https://issuer.example".into(),
+                    subject: "alice".into(),
+                },
+                || AccountId(uuid::Uuid::new_v4()),
+            ))
+            .unwrap();
+            let decided = jazz::db::block_on(
+                storage.scope("test_decide", async |conn| decide(conn, None).await),
+            )
+            .unwrap();
+            assert_eq!(decided, None, "{name}");
+            sign_in_unset(&storage, &[26u8; 32], false).unwrap();
+            assert_eq!(
+                jazz::db::block_on(classical_keys(&storage)).unwrap(),
+                NEW_APP_STAGE,
+                "{name}"
+            );
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
+        );
+    }
+
+    /// A new app whose first user founds with a post-quantum (composite)
+    /// sign-in locks [`NEW_APP_STAGE`], and a later Ed25519-only sign-in of
+    /// a new identity is refused.
+    #[test]
+    fn a_new_apps_post_quantum_first_user_locks_refuse() {
+        fn check<C: SqlConnection + Send>(name: &str, storage: Storage<C>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            let (first, older) = ([22u8; 32], [23u8; 32]);
+            jazz::db::block_on(accounts::publish_device_account_key_route(
+                &storage,
+                publish_body(&first),
+                *app().uuid(),
+                NOW,
+            ))
+            .unwrap_or_else(|failure| panic!("{name}: publish: {failure:?}"));
+            sign_in_unset(&storage, &first, true)
+                .unwrap_or_else(|error| panic!("{name}: first sign-in: {error}"));
+            assert_eq!(
+                jazz::db::block_on(classical_keys(&storage)).unwrap(),
+                NEW_APP_STAGE,
+                "{name}"
+            );
+            assert!(
+                matches!(
+                    sign_in_unset(&storage, &older, false),
+                    Err(GuestRefusal::PostQuantumRequired)
+                ),
+                "{name}: an older client after a post-quantum first user"
+            );
+        }
+        check("native", Storage::open_in_memory().unwrap());
+        check(
+            "durable object emulation",
+            Storage::managed_emulation_in_memory().unwrap(),
         );
     }
 
@@ -754,6 +1047,62 @@ mod tests {
             let refused =
                 publish(&storage, &publish_body(&legacy), ClassicalKeys::Refuse).unwrap_err();
             assert_eq!(refused.status, 426, "{name}");
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    /// Under `refuse`, a backend's word counts for an account the core knows:
+    /// founded, or with a published key. Whoever holds only the Ed25519 key of
+    /// an account it admits this way can't publish a first key for it, or
+    /// another one.
+    ///
+    /// | founded | key published | vouched session | publishing a new key |
+    /// | ------- | ------------- | --------------- | -------------------- |
+    /// | yes     | yes           | admitted        | 409                  |
+    /// | yes     | no            | admitted        | 426                  |
+    /// | no      | yes           | admitted        | 409                  |
+    /// | no      | no            | refused         | 200                  |
+    #[test]
+    fn a_backend_vouches_only_for_an_account_the_core_knows() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            for (seed, founded, published, admitted, answer) in [
+                ([31u8; 32], true, true, true, 409),
+                ([32u8; 32], true, false, true, 426),
+                ([33u8; 32], false, true, true, 409),
+                ([34u8; 32], false, false, false, 200),
+            ] {
+                let case = format!("{name}: founded {founded}, published {published}");
+                if founded {
+                    sign_in(&storage, &seed, false, ClassicalKeys::Accept).unwrap();
+                }
+                if published {
+                    publish(&storage, &publish_body(&seed), ClassicalKeys::Accept).unwrap();
+                }
+                set(&storage, ClassicalKeys::Refuse);
+                let principal = Principal {
+                    issuer: DEVICE_ACCOUNT_ISSUER.to_owned(),
+                    subject: subject(&seed),
+                };
+                let stated = |vouched| {
+                    jazz::db::block_on(stated_admits(&storage, &principal, vouched)).unwrap()
+                };
+                assert_eq!(stated(true), admitted, "{case}");
+                assert!(!stated(false), "{case}: without the backend's word");
+                let another = sign_device_account_key_publish_with_ml_dsa_seed(
+                    &seed,
+                    &[0x99; 32],
+                    &app().to_string(),
+                    NOW,
+                )
+                .unwrap();
+                let status = match publish(&storage, &another, ClassicalKeys::Refuse) {
+                    Ok(_) => 200,
+                    Err(refused) => refused.status,
+                };
+                assert_eq!(status, answer, "{case}");
+            }
         }
         check("native", native());
         check("durable object emulation", emulated());
@@ -1186,12 +1535,12 @@ mod tests {
 
     /// The account commands an app's backend sends about device-account keys,
     /// and the 426 refusal, answer byte for byte as
-    /// `fixtures/device-account-admin-commands-v1.json` pins them, on a native
+    /// `fixtures/device-account-admin-commands-v2.json` pins them, on a native
     /// core and a Durable Object's.
     #[test]
     fn admin_command_bodies_match_the_pinned_file() {
         let pinned: serde_json::Value = serde_json::from_str(include_str!(
-            "../../fixtures/device-account-admin-commands-v1.json"
+            "../../fixtures/device-account-admin-commands-v2.json"
         ))
         .unwrap();
         fn check(

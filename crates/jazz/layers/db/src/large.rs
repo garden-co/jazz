@@ -3290,6 +3290,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = Column {
             name: "body".to_owned(),
@@ -3302,6 +3303,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
         let count = |sql: &str| {
@@ -3355,6 +3357,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = |name: &str| Column {
             name: name.to_owned(),
@@ -3367,6 +3370,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         let (a, b, c) = (column("a"), column("b"), column("c"));
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&a, &b], None))).unwrap();
@@ -3726,6 +3730,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = Column {
             name: "body".to_owned(),
@@ -3738,6 +3743,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
         Offloading {

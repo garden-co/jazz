@@ -11,11 +11,14 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
+use jazz::db::shard::hlc_ms;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, UpdateOptions, WriteIdentity,
-    block_on,
+    AsOf, Db, DbConfig, DbIdentity, DeleteOptions, FileOptions, InsertOptions, ReadOpts,
+    UpdateOptions, WriteIdentity, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
@@ -107,13 +110,29 @@ fn authority() -> Db {
     .unwrap()
 }
 
+/// When [`clocked_authority`]'s clock starts, Unix ms: past the epoch that
+/// positions count from.
+const START_MS: u64 = 1_800_000_000_000;
+
+/// An authority on a clock the test sets, at [`START_MS`].
+fn clocked_authority() -> (Db, Rc<Cell<u64>>) {
+    let clock = Rc::new(Cell::new(START_MS));
+    let read = clock.clone();
+    let db = block_on(Db::open_history_complete(
+        DbConfig::new(schema(), identity(0xee, AuthorSubject::SYSTEM))
+            .with_clock(move || read.get()),
+    ))
+    .unwrap();
+    (db, clock)
+}
+
 fn alice() -> AuthorSubject {
     AuthorSubject::for_test_bytes([0x61; 16])
 }
 
 fn as_alice() -> InsertOptions {
     InsertOptions {
-        identity: WriteIdentity::Session(alice()),
+        identity: WriteIdentity::session(alice(), Default::default()),
         ..Default::default()
     }
 }
@@ -319,7 +338,7 @@ fn a_cycle_is_refused_on_the_overlay() {
         x,
         BTreeMap::from([("parent_id".to_owned(), uuid(y))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(alice()),
+            identity: WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     ))
@@ -346,7 +365,7 @@ fn a_write_must_hold_on_the_unit_s_end_state_on_the_overlay() {
         board,
         BTreeMap::from([("state".to_owned(), Value::String("closed".to_owned()))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(alice()),
+            identity: WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     ))
@@ -458,79 +477,86 @@ fn a_replica_commit_keeps_its_overlay_and_uploads() {
 /// ```
 #[test]
 fn a_commit_between_the_overlay_s_draw_and_its_commit_lands_first() {
-    let clock = std::rc::Rc::new(std::cell::Cell::new(1_000_u64));
-    let db = {
-        let clock = clock.clone();
-        block_on(Db::open_history_complete(
-            DbConfig::new(schema(), identity(0xee, AuthorSubject::SYSTEM))
-                .with_clock(move || clock.get()),
-        ))
-        .unwrap()
-    };
+    let (db, clock) = clocked_authority();
     let mut last = 0;
-    let mut landed = |seq: u64, what: &str| {
+    // Each commit lands after the one before, at the time its position was
+    // drawn: `at` ms into the test.
+    let mut landed = |seq: u64, what: &str, at: u64| {
         assert!(seq > last, "{what} landed at {seq}, not after {last}");
+        assert_eq!(hlc_ms(seq), START_MS + at, "{what}'s position");
         last = seq;
     };
 
     // Another transaction stages and commits in between.
-    clock.set(1_000);
+    clock.set(START_MS + 1_000);
     let alice = begin(&db);
     stage_board(&db, alice, "open");
-    clock.set(2_000);
+    clock.set(START_MS + 2_000);
     let bob = begin(&db);
     stage_board(&db, bob, "open");
-    landed(block_on(db.commit_mergeable_handle(bob)).unwrap().0, "bob");
-    clock.set(3_000);
+    landed(
+        block_on(db.commit_mergeable_handle(bob)).unwrap().0,
+        "bob",
+        2_000,
+    );
+    clock.set(START_MS + 3_000);
     let before = db.commit_replays_for_test();
     landed(
         block_on(db.commit_mergeable_handle(alice)).unwrap().0,
         "alice",
+        3_000,
     );
     assert_eq!(db.commit_replays_for_test(), before + 1, "alice replays");
 
     // The same, with alice staging again after bob's commit.
-    clock.set(4_000);
+    clock.set(START_MS + 4_000);
     let alice = begin(&db);
     stage_board(&db, alice, "open");
-    clock.set(5_000);
+    clock.set(START_MS + 5_000);
     let bob = begin(&db);
     stage_board(&db, bob, "open");
-    landed(block_on(db.commit_mergeable_handle(bob)).unwrap().0, "bob");
-    clock.set(6_000);
+    landed(
+        block_on(db.commit_mergeable_handle(bob)).unwrap().0,
+        "bob",
+        5_000,
+    );
+    clock.set(START_MS + 6_000);
     stage_board(&db, alice, "open");
     landed(
         block_on(db.commit_mergeable_handle(alice)).unwrap().0,
         "alice",
+        6_000,
     );
 
     // A standalone write commits in between.
-    clock.set(7_000);
+    clock.set(START_MS + 7_000);
     let alice = begin(&db);
     stage_board(&db, alice, "open");
-    clock.set(8_000);
+    clock.set(START_MS + 8_000);
     let carol = block_on(db.insert(
         "boards",
         BTreeMap::from([("state".to_owned(), Value::String("open".to_owned()))]),
         InsertOptions::default(),
     ))
     .unwrap();
-    landed(carol.mergeable_tx_id(), "carol");
-    clock.set(9_000);
+    landed(carol.mergeable_tx_id(), "carol", 8_000);
+    clock.set(START_MS + 9_000);
     landed(
         block_on(db.commit_mergeable_handle(alice)).unwrap().0,
         "alice",
+        9_000,
     );
 
     // Nothing in between: alice keeps her overlay, after everything before.
-    clock.set(10_000);
+    clock.set(START_MS + 10_000);
     let alice = begin(&db);
     stage_board(&db, alice, "open");
-    clock.set(11_000);
+    clock.set(START_MS + 11_000);
     let before = db.commit_replays_for_test();
     landed(
         block_on(db.commit_mergeable_handle(alice)).unwrap().0,
         "alice",
+        10_000,
     );
     assert_eq!(
         db.commit_replays_for_test(),
@@ -538,4 +564,119 @@ fn a_commit_between_the_overlay_s_draw_and_its_commit_lands_first() {
         "alice keeps her overlay"
     );
     assert_eq!(count(&db, "boards"), 8);
+}
+
+/// A read of the past answered while alice's write is staged reads the same
+/// after she commits: the read uses the store, so her commit replays at a
+/// position of its own, after the time read, rather than land at her
+/// overlay's, before it.
+///
+/// ```text
+/// alice ──stage────────────────────commit
+/// host  ─────────read as of 2 s ─✓        read as of 2 s ─✓ (the same)
+/// ```
+#[test]
+fn a_read_of_the_past_stays_as_answered_across_a_staged_commit() {
+    let (db, clock) = clocked_authority();
+    let past = || {
+        let prepared = db.prepare_query(&Query::from("boards")).unwrap();
+        let as_of = ReadOpts::default().as_of(AsOf::Time(START_MS + 2_000));
+        block_on(db.all(&prepared, as_of)).unwrap().len()
+    };
+    // The clock passes the time read before anything reads it.
+    let first = begin(&db);
+    stage_board(&db, first, "open");
+    block_on(db.commit_mergeable_handle(first)).unwrap();
+    clock.set(START_MS + 1_000);
+    let alice = begin(&db);
+    stage_board(&db, alice, "open");
+    clock.set(START_MS + 3_000);
+    assert_eq!(past(), 1);
+    let before = db.commit_replays_for_test();
+    let landed = block_on(db.commit_mergeable_handle(alice)).unwrap().0;
+    assert_eq!(db.commit_replays_for_test(), before + 1, "alice replays");
+    assert_eq!(hlc_ms(landed), START_MS + 3_000);
+    assert_eq!(past(), 1, "alice's board is not in the past read");
+    assert_eq!(count(&db, "boards"), 2);
+}
+
+/// A latest-only table keeps no history of a row a commit deletes
+/// (`INV-HIST-26`), whichever way the transaction commits. The version a
+/// transaction both updated and deleted stays, as for any write.
+///
+/// ```text
+/// db ──delete 1──delete 2──update 3──delete 3──(read)──commit
+/// history left: 1: none   2: none   3: one version
+/// ```
+#[test]
+fn a_latest_only_delete_leaves_no_history_on_the_overlay() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("cursors")
+                    .column("at", ColumnType::Text)
+                    .policies(common::allow_all_policies())
+                    .latest_only(),
+            )
+            .build(),
+    );
+    let at = |value: &str| BTreeMap::from([("at".to_owned(), Value::String(value.to_owned()))]);
+    let dir = tempfile::tempdir().unwrap();
+    for replays in [false, true] {
+        let path = dir.path().join(format!("{replays}.sqlite"));
+        let db = block_on(Db::open_at(
+            DbConfig::new(schema.clone(), identity(0xee, AuthorSubject::SYSTEM)),
+            &path,
+            FileOptions::default(),
+        ))
+        .unwrap();
+        block_on(db.set_authority()).unwrap();
+        let rows = ["a", "b", "c"].map(|value| {
+            block_on(db.insert("cursors", at(value), InsertOptions::default()))
+                .unwrap()
+                .row_uuid()
+        });
+        let open = begin(&db);
+        let delete = |row| {
+            block_on(
+                db.tx_ref(open)
+                    .delete("cursors", row, DeleteOptions::default()),
+            )
+            .unwrap();
+        };
+        delete(rows[0]);
+        delete(rows[1]);
+        block_on(
+            db.tx_ref(open)
+                .update("cursors", rows[2], at("d"), UpdateOptions::default()),
+        )
+        .unwrap();
+        delete(rows[2]);
+        if replays {
+            assert_eq!(count(&db, "cursors"), 3, "nothing is committed yet");
+        }
+        let before = db.commit_replays_for_test();
+        block_on(db.commit_mergeable_handle(open)).unwrap();
+        let replayed = db.commit_replays_for_test() - before;
+        assert_eq!(replayed, if replays { 4 } else { 0 });
+        assert_eq!(count(&db, "cursors"), 0);
+        drop(db);
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let history: String = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'cursors*__h'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let kept: Vec<Vec<u8>> = conn
+            .prepare(&format!("SELECT id FROM \"{history}\""))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, [rows[2].as_bytes().to_vec()], "replays: {replays}");
+    }
 }

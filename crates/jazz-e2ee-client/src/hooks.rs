@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use jazz::db::{CurrentRow, Error, ErrorCode, WireOp, WireWrite};
+use jazz::db::{CurrentRow, Error, ErrorCode, Reason, WireOp, WireWrite};
 use jazz::e2ee::{
     E2eeDeclarations, E2eeHooks, E2eeRefusal, EpochSetId, MergeCell, OpenOutcome, QueryPlan,
     ReadSite, Residual, ResidualPred, SealError, StreamSealer, StreamTarget, Unreadable,
@@ -228,9 +228,10 @@ impl Hooks {
         address: &SpaceAddress,
         key: &WriteKey<'_>,
         rows: &mut Vec<(String, RowUuid, BTreeMap<String, Value>)>,
-    ) -> Result<(), SealError> {
+    ) -> Result<Option<String>, SealError> {
         // The key is this device's own creation, not yet accepted: the
-        // write stages its prepared root, once (protocol §3.2, §5.4).
+        // write stages its prepared root, once (protocol §3.2, §5.4). The
+        // root's ID, if it staged it.
         if matches!(key.mark(), KeyMark::Unpublished { .. }) {
             let mut creations = self.shared.creations.borrow_mut();
             if creations
@@ -245,10 +246,11 @@ impl Hooks {
                     SealError::Refused(rejected("a space root's IDs are not UUIDs"))
                 })?;
                 rows.push((SPACE_ROOTS.to_owned(), RowUuid(row), cells));
-                creations.staged.insert(root.id);
+                creations.staged.insert(root.id.clone());
+                return Ok(Some(root.id));
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     fn plan(&self, table: &str) -> Option<&TablePlan> {
@@ -269,33 +271,7 @@ impl Hooks {
         self.shared.notice_member_changes();
         let mut keys = self.shared.keys.borrow_mut();
         let tried = keys.rotation_tried.remove(&(None, address.clone()));
-        let removal = !self.shared.member_removals.borrow().is_empty();
-        // A key of a space whose mark this runtime has not evaluated may be
-        // one a removed device holds (see `KeyState::needs_evaluation`): the
-        // runtime reads the space first. Only a creation this run prepared
-        // or staged is new to everyone; a key held `unpublished` from an
-        // earlier run may be the space's accepted root, settled later.
-        let unevaluated = keys.needs_evaluation(address)
-            && match keys
-                .held
-                .write_key(address, keys.creation_refused.contains(address))
-            {
-                WriteChoice::Key(key) => {
-                    let creations = self.shared.creations.borrow();
-                    let created_here = matches!(key.mark(), KeyMark::Unpublished { .. })
-                        && (creations.staged.contains(key.root_id())
-                            || creations
-                                .prepared
-                                .get(address)
-                                .is_some_and(|root| root.id == key.root_id()));
-                    !created_here
-                }
-                _ => false,
-            };
-        if keys.online
-            && !tried
-            && (keys.rotation_pending.contains_key(address) || removal || unevaluated)
-        {
+        if !tried && waits_for_rotation(&self.shared, &keys, address) {
             return Err(SealError::Pending(E2eeRefusal::NeedsKey {
                 space: db_address(address),
             }));
@@ -304,12 +280,45 @@ impl Hooks {
     }
 }
 
+/// Whether a write to `address` waits for a rotation before it is given the
+/// key this device holds (protocol §3.5): online, with the space marked for
+/// rotation, a removal queued, or a mark this runtime has not evaluated.
+/// Such a write either rotates first or is granted the held key after the
+/// device document is read (§6.4), never sealed under it at once.
+pub(crate) fn waits_for_rotation(shared: &Shared, keys: &KeyState, address: &SpaceAddress) -> bool {
+    let removal = !shared.member_removals.borrow().is_empty();
+    // A key of a space whose mark this runtime has not evaluated may be
+    // one a removed device holds (see `KeyState::needs_evaluation`): the
+    // runtime reads the space first. Only a creation this run prepared
+    // or staged is new to everyone; a key held `unpublished` from an
+    // earlier run may be the space's accepted root, settled later.
+    let unevaluated = keys.needs_evaluation(address)
+        && match keys
+            .held
+            .write_key(address, keys.creation_refused.contains(address))
+        {
+            WriteChoice::Key(key) => {
+                let creations = shared.creations.borrow();
+                let created_here = matches!(key.mark(), KeyMark::Unpublished { .. })
+                    && (creations.staged.contains(key.root_id())
+                        || creations
+                            .prepared
+                            .get(address)
+                            .is_some_and(|root| root.id == key.root_id()));
+                !created_here
+            }
+            _ => false,
+        };
+    keys.online && (keys.rotation_pending.contains_key(address) || removal || unevaluated)
+}
+
 /// The key a write to `address` seals under, or the reason it cannot yet
-/// (protocol §3.2, §5.1). The key of a root whose staging was `dropped` is
-/// not used: the runtime abandons that creation first.
+/// (protocol §3.2, §5.1). The key of a root whose staging was `dropped`, or
+/// whose transaction was `refused`, is not used: the runtime abandons or
+/// settles that creation first.
 pub(crate) fn write_key<'k>(
     keys: &'k KeyState,
-    dropped: &BTreeSet<String>,
+    creations: &crate::state::Creations,
     address: &SpaceAddress,
 ) -> Result<WriteKey<'k>, SealError> {
     let space = || db_address(address);
@@ -319,9 +328,24 @@ pub(crate) fn write_key<'k>(
     {
         WriteChoice::Key(key)
             if matches!(key.mark(), KeyMark::Unpublished { .. })
-                && dropped.contains(key.root_id()) =>
+                && creations.dropped.contains(key.root_id()) =>
         {
             Err(SealError::Pending(E2eeRefusal::NeedsKey { space: space() }))
+        }
+        // The transaction that carried the root was refused, and the
+        // runtime settles the creation before the next attempt. Only a
+        // refusal of the root itself stops automatic creation.
+        WriteChoice::Key(key)
+            if matches!(key.mark(), KeyMark::Unpublished { .. })
+                && let Some(error) = creations.refused.get(key.root_id()) =>
+        {
+            Err(SealError::Pending(
+                if error.reason == Some(Reason::AuthorizationDenied) {
+                    E2eeRefusal::SpacePending { space: space() }
+                } else {
+                    E2eeRefusal::NeedsKey { space: space() }
+                },
+            ))
         }
         WriteChoice::Key(key) => Ok(key),
         WriteChoice::NeedsKey => Err(SealError::Pending(E2eeRefusal::NeedsKey { space: space() })),
@@ -401,19 +425,26 @@ impl E2eeHooks for Hooks {
                 (write.cells.get("scopeId"), write.cells.get("identifier"))
         {
             let bound = self.shared.member_queue_bound();
-            let mut changes = self.shared.member_changes.borrow_mut();
-            push_bounded(
-                &mut changes,
-                (
+            let space = SpaceAddress {
+                scope_id: scope.to_string(),
+                identifier: id.to_string(),
+            };
+            // An added account: whoever waits for the write at the global
+            // tier waits for its key delivery too.
+            if matches!(write.kind, WriteKind::Insert | WriteKind::Upsert)
+                && let Some(Value::Uuid(account)) = write.cells.get("accountId")
+            {
+                self.shared.added_members.borrow_mut().add(
                     write.row,
-                    SpaceAddress {
-                        scope_id: scope.to_string(),
-                        identifier: id.to_string(),
+                    crate::state::AddedMember {
+                        space: space.clone(),
+                        account: account.to_string(),
                     },
-                    self.shared.now(),
-                ),
-                bound,
-            );
+                    bound,
+                );
+            }
+            let mut changes = self.shared.member_changes.borrow_mut();
+            push_bounded(&mut changes, (write.row, space, self.shared.now()), bound);
         }
         // A member row this client deletes, a removal: the space is served
         // before the next encrypted write, so the pass sets the
@@ -508,7 +539,7 @@ impl E2eeHooks for Hooks {
             self.check_rotation(&address)?;
         }
         let keys = self.shared.keys.borrow();
-        let key = write_key(&keys, &self.shared.creations.borrow().dropped, &address)?;
+        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
         let catalogue = keys
             .catalogue
             .as_ref()
@@ -568,11 +599,40 @@ impl E2eeHooks for Hooks {
                 cells.insert(format!("__e2ee_eq_{name}"), Value::Bytes(token));
             }
         }
+        // A write that stages the space's root (this device's own
+        // creation): a wait for it at the global tier also waits for the key
+        // delivery to the space's members. A stream stages it when its
+        // upload publishes; until then the mark names a root not stored yet,
+        // which no wait finds.
+        let mark = |root_id: String| crate::state::RootWrite {
+            space: address.clone(),
+            root_id,
+        };
         if write.streamed_column.is_some() {
+            if matches!(key.mark(), KeyMark::Unpublished { .. })
+                && self
+                    .shared
+                    .creations
+                    .borrow()
+                    .prepared
+                    .get(&address)
+                    .is_some_and(|root| root.id == key.root_id())
+            {
+                self.shared
+                    .added_members
+                    .borrow_mut()
+                    .root_written(write.row, mark(key.root_id().to_owned()));
+            }
             write.stream_root = Some(key.root_id().to_owned());
             return Ok(());
         }
-        self.stage_write_root(&address, &key, write.companion_rows)
+        if let Some(root_id) = self.stage_write_root(&address, &key, write.companion_rows)? {
+            self.shared
+                .added_members
+                .borrow_mut()
+                .root_written(write.row, mark(root_id));
+        }
+        Ok(())
     }
 
     fn claim_stream_companions(
@@ -595,25 +655,35 @@ impl E2eeHooks for Hooks {
             .ok_or_else(|| SealError::Refused(rejected("an encrypted write names its space")))?;
         let address = Self::address(&keys, self.plan(table).expect("sealed table"), &id)
             .map_err(SealError::Refused)?;
-        let key = write_key(&keys, &self.shared.creations.borrow().dropped, &address)?;
+        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
         if key.root_id() != root {
             return Err(SealError::Refused(rejected(
                 "the space root changed during the upload",
             )));
         }
-        self.stage_write_root(&address, &key, rows)
+        self.stage_write_root(&address, &key, rows).map(|_| ())
     }
 
     /// A space root a write staged and the database dropped: its creation
     /// did not happen, and the runtime abandons it before the next write.
     fn companions_dropped(&self, rows: &[(String, RowUuid)]) {
         let mut creations = self.shared.creations.borrow_mut();
+        let mut dropped = BTreeSet::new();
         for (table, row) in rows {
             let id = row.0.to_string();
-            if table == SPACE_ROOTS && creations.staged.remove(&id) {
-                creations.dropped.insert(id);
+            if table == SPACE_ROOTS {
+                dropped.insert(id.clone());
+                if creations.staged.remove(&id) {
+                    creations.dropped.insert(id);
+                }
             }
         }
+        // The writes that staged them stored no root: a wait for them has
+        // no members to wait for.
+        self.shared
+            .added_members
+            .borrow_mut()
+            .roots_dropped(&dropped);
     }
 
     fn transaction_refused(&self, ops: &[WireOp], error: &Error) {
@@ -624,12 +694,19 @@ impl E2eeHooks for Hooks {
                 && table == SPACE_ROOTS
             {
                 let id = uuid::Uuid::from_bytes(*row).to_string();
-                if keys
+                if let Some(space) = keys
                     .held
                     .space(&id)
-                    .is_some_and(crate::spaces::has_unpublished)
+                    .filter(|space| crate::spaces::has_unpublished(space))
                 {
                     creations.refused.insert(id, error.clone());
+                    // Writes already sealed under its key may be accepted:
+                    // the background pass repairs them, or tells the app.
+                    self.shared
+                        .member_watch
+                        .borrow_mut()
+                        .background_requests
+                        .insert(space.address().clone());
                 }
             }
         }
@@ -903,7 +980,8 @@ impl E2eeHooks for Hooks {
                     && lookups.under_refused_key(&address, record.epoch_id)
                 {
                     self.shared
-                        .note_repairable(site.table, row_uuid, &address, name);
+                        .repairable
+                        .note(site.table, row_uuid, &address, name);
                 }
                 if let Some(space) = stale {
                     report(&mut outcome, notice(UnreadableCode::StaleSpace, &space));
@@ -1154,7 +1232,7 @@ impl E2eeHooks for Hooks {
             .map_err(SealError::Refused)?;
         self.check_rotation(&address)?;
         let keys = self.shared.keys.borrow();
-        let key = write_key(&keys, &self.shared.creations.borrow().dropped, &address)?;
+        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
         let catalogue = keys
             .catalogue
             .as_ref()

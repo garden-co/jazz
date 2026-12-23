@@ -18,7 +18,10 @@ import {
   commandEnvironment,
   exactCiEnvironment,
   planFor,
+  runCommand,
   runPlan,
+  SHADOW_TALLY,
+  shadowChecks,
 } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -681,24 +684,37 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
   );
 });
 
-test("the nightly gate-on Clippy covers the lint and e2ee-text-merge gate features", () => {
-  const nightly = parse(
-    fs.readFileSync(path.join(root, ".github/workflows/nightly-tests.yml"), "utf8"),
+test("the workspace Rust tests check read workers against the store thread", () => {
+  const rust = planFor({ partition: "rust-workspace" }).find(
+    ({ label }) => label === "workspace Rust tests",
   );
-  const job = nightly.jobs["e2ee-text-merge-clippy"];
-  assert.ok(job, "nightly-tests.yml runs Clippy with the e2ee-text-merge gate on");
-  assert.ok(
-    nightly.jobs.report.needs.includes("e2ee-text-merge-clippy"),
-    "its failure is reported",
+  assert.ok(rust);
+  // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
+  assert.deepEqual(rust.env, {
+    JAZZ_READ_WORKERS: "auto",
+    JAZZ_READ_WORKERS_SHADOW: "1",
+    JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+  });
+  assert.equal(rust.shadowTally, SHADOW_TALLY);
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  assert.equal(shadowChecks(tally), 0, "no tally yet");
+  fs.writeFileSync(tally, "3\n12\n");
+  assert.equal(shadowChecks(tally), 15);
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
+});
+
+test("a shadow-mode run that checked nothing fails the gate", async () => {
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  const writes = (count) => ({
+    label: "shadow run",
+    executable: "sh",
+    args: ["-c", count === null ? "true" : `echo ${count} >> "$JAZZ_READ_WORKERS_SHADOW_TALLY"`],
+    env: { JAZZ_READ_WORKERS_SHADOW_TALLY: tally },
+    shadowTally: tally,
+  });
+  await runCommand(writes(4), { PATH: process.env.PATH });
+  await assert.rejects(
+    runCommand(writes(null), { PATH: process.env.PATH }),
+    /checked no pooled answers/,
   );
-  const run = job.steps.at(-1).run.trim().split(/\s+/);
-  assert.deepEqual(run.slice(0, 4), ["cargo", "clippy", "--workspace", "--all-targets"]);
-  assert.deepEqual(run.slice(-3), ["--", "-D", "warnings"]);
-  const features = new Set(run[run.indexOf("--features") + 1].split(","));
-  const gate = Object.values(ciPartitions)
-    .flat()
-    .find(({ label }) => label === "encrypted text merges with the e2ee-text-merge gate");
-  const gateFeatures = gate.args[gate.args.indexOf("--features") + 1].split(",");
-  for (const feature of [...RUST_CI_FEATURES.split(","), ...gateFeatures])
-    assert.ok(features.has(feature), `nightly gate-on Clippy omits ${feature}`);
 });

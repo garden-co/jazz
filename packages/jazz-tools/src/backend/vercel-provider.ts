@@ -15,6 +15,7 @@ import {
 import { backendNative } from "./backend-native.js";
 import { sqlite, serverlessHost, type memory } from "./native-provider.js";
 import { remote } from "./remote-provider.js";
+import { checkReadWorkers } from "./read-workers.js";
 import type { JazzCoreOpenContext, JazzProvider } from "./core-provider.js";
 
 /**
@@ -59,9 +60,10 @@ export function vercel(
   checkRegionOption(options ?? {});
   if (!options.blobs) throw new Error("vercel(): blobs is required");
   validateBlobCredentials(options.blobs);
+  const readWorkers = checkReadWorkers("vercel", options.readWorkers);
   const { local, ...rest } = options;
-  if (backendNative().host === "node" && !serverlessHost()) {
-    return local ?? sqlite({ path: ".jazz/local", blobs: files() });
+  if (!serverlessHost()) {
+    return local ?? sqlite({ path: ".jazz/local", blobs: files(), readWorkers });
   }
   return new VercelProvider(rest);
 }

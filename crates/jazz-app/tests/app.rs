@@ -6,7 +6,7 @@ use std::time::Duration;
 use bindings::{NewProject, NewTodo, Todo, TodoUpdate, projects, todos};
 use futures::StreamExt;
 use jazz_app_support::{
-    AppFiles, AppId, Backend, Config, Error, Jazz, Order, ReadTier, Rows, Storage,
+    AppFiles, AppId, Backend, Config, Error, Jazz, Order, Query, ReadTier, Rows, Storage,
 };
 use jazz_server::JazzServer;
 
@@ -811,4 +811,88 @@ async fn shutdown_doesnt_wait_for_a_blocking_task_left_running() {
     let again = bindings::open(config()).await.expect("the store reopens");
     assert_eq!(again.all(todos::query()).await.unwrap().len(), 1);
     again.shutdown().await.unwrap();
+}
+
+/// A subscriber's `Rows` keep the query's order when one transaction moves,
+/// changes, removes and adds several rows at once.
+///
+/// ```text
+/// alice ──one transaction──► store ──one delta──► Rows == a fresh read
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_keep_their_order_when_one_delta_changes_several() {
+    let jazz = Jazz::open(client_files(), Config::new(AppId::random()))
+        .await
+        .unwrap();
+    let mut state = 11_u32;
+    let mut random = move |below: usize| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+        (state >> 8) as usize % below
+    };
+    for n in 0..16 {
+        jazz.insert(new_todo(&format!("{n:03}"))).await.unwrap();
+    }
+    let ordered = || todos::query().order_by(todos::title(), Order::Asc);
+    let page = || todos::query().order_by(todos::title(), Order::Asc).limit(6);
+    let queries: [fn() -> Query<Todo>; 2] = [ordered, page];
+    let mut watched = Vec::new();
+    for query in queries {
+        let mut changes = jazz.subscribe(query()).await.unwrap();
+        let mut rows = Rows::default();
+        rows.apply(next(&mut changes).await);
+        watched.push((query, changes, rows));
+    }
+    for batch in 0..30 {
+        let mut left = jazz.all(ordered()).await.unwrap();
+        // The first batch moves the first two rows to the end.
+        let mut moves: Vec<(Todo, String)> = left
+            .drain(..2)
+            .enumerate()
+            .map(|(n, todo)| (todo, format!("9{batch:02}{n}")))
+            .collect();
+        let mut deletes = Vec::new();
+        if batch > 0 {
+            for n in 0..random(4) {
+                let todo = left.remove(random(left.len()));
+                moves.push((todo, format!("{:03}{batch}{n}", random(999))));
+            }
+            for _ in 0..random(5).min(left.len()) {
+                deletes.push(left.remove(random(left.len())).id);
+            }
+        }
+        let inserts: Vec<String> = (0..deletes.len())
+            .map(|n| format!("{:03}{batch}x{n}", random(999)))
+            .collect();
+        jazz.transaction(move |tx| async move {
+            for (todo, title) in moves {
+                tx.update(
+                    todo.id,
+                    TodoUpdate {
+                        title: Some(title),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            for id in deletes {
+                tx.delete::<Todo>(id)?;
+            }
+            for title in inserts {
+                tx.insert(new_todo(&title))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        for (query, changes, rows) in &mut watched {
+            let fresh = jazz.all(query()).await.unwrap();
+            while rows.as_slice() != fresh.as_slice() {
+                let delta = tokio::time::timeout(Duration::from_secs(5), changes.next()).await;
+                let Ok(delta) = delta else {
+                    assert_eq!(rows.as_slice(), fresh.as_slice(), "batch {batch}");
+                    unreachable!("the rows differ");
+                };
+                rows.apply(delta.unwrap().unwrap());
+            }
+        }
+    }
 }

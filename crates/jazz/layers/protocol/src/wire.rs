@@ -88,8 +88,7 @@ pub const FEATURE_THIN_VIEW_PARTIAL_UPDATES: WireFeatures = 1 << 16;
 /// and `FetchMergeInputs` (tag 22). A client whose app declares an
 /// encrypted text column refuses to open on a link without it, and the
 /// authority refuses a commit that authors such a column from one
-/// (`encrypted-text-merge-unsupported`). Advertised only by builds with the
-/// `e2ee-text-merge` gate, until the feature ships.
+/// (`encrypted-text-merge-unsupported`). Every build advertises it.
 pub const FEATURE_ENCRYPTED_TEXT_MERGE: WireFeatures = 1 << 17;
 
 /// The peer reads the encryption stage message (tag 24,
@@ -108,6 +107,13 @@ pub const FEATURE_ENCRYPTION_STAGE: WireFeatures = 1 << 18;
 /// The peer receives versioned metadata on `Rows` (sync message tag 8).
 pub const FEATURE_ROWS_V1: WireFeatures = 1 << 19;
 
+/// The replica reads `CurrentHidden` (sync message tag 25): a history or
+/// past read lists older versions of a row whose current version the reader
+/// may not read, and the replica keeps them as history: its reads of current rows skip the row. A
+/// replica without it is sent no current version for such a row, and takes
+/// the newest version it lists for the current one.
+pub const FEATURE_HIDDEN_CURRENT: WireFeatures = 1 << 22;
+
 /// The client reads [`WireFrame::Accepted`] and [`WireFrame::Progress`]
 /// before the server's `Hello`: a client advertises this in its `Hello`, and
 /// a server then answers with `Accepted` before it does any store-dependent
@@ -116,6 +122,11 @@ pub const FEATURE_ROWS_V1: WireFeatures = 1 << 19;
 /// never advertises it. A client without it (any older one) gets no early
 /// frame, and a server that predates it never sends one.
 pub const FEATURE_EARLY_ACCEPT: WireFeatures = 1 << 20;
+
+/// Exact snapshot positions v1. Authorities close before answering pinned
+/// sync reads and understand thin CloseSnapshot (postcard tag 19).
+/// Opt in explicitly. Ordinary reads retain their existing clamping rules.
+pub const FEATURE_EXACT_SNAPSHOTS: WireFeatures = 1 << 23;
 
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
@@ -690,17 +701,9 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_REPLACE_HOLDS
         | FEATURE_ENCRYPTION_STAGE
         | FEATURE_ROWS_V1
-        | encrypted_text_merge_feature()
+        | FEATURE_HIDDEN_CURRENT
+        | FEATURE_ENCRYPTED_TEXT_MERGE
         | runtime_transport_compression_features()
-}
-
-/// [`FEATURE_ENCRYPTED_TEXT_MERGE`], in a build with the gate.
-fn encrypted_text_merge_feature() -> WireFeatures {
-    if cfg!(feature = "e2ee-text-merge") {
-        FEATURE_ENCRYPTED_TEXT_MERGE
-    } else {
-        FEATURE_NONE
-    }
 }
 
 fn cfg_lz4_feature() -> WireFeatures {

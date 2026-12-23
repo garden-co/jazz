@@ -61,11 +61,13 @@ export {
   PrivateStoreConflictError,
   PrivateStoreWipedError,
   EncryptionError,
+  KeyDeliveryPendingError,
   EncryptionNotDeclaredError,
   EncryptionStoreRequiredError,
 } from "../encryption/index.js";
 export type {
   DeliveryOutcome,
+  PendingKeyDelivery,
   Encryption,
   EncryptionReport,
   MergeResolutionMetrics,

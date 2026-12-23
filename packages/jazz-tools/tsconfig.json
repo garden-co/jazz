@@ -30,13 +30,13 @@
     "src/**/*.typecheck.tsx",
     "src/__typecheck__/**/*",
     "src/solid/**/*",
+    "src/svelte/**/*",
     "src/dev/test-helpers.ts",
     "src/react-core/test-utils.ts",
     "src/runtime/client-tests/**/*",
     "src/runtime/testing/**/*",
     "src/backend/fixtures/**/*",
     "src/encryption/fixtures/**/*",
-    "src/**/*.svelte.test.ts",
-    "src/svelte/test-helpers.svelte.ts"
+    "src/**/*.svelte.test.ts"
   ]
 }

@@ -4,7 +4,7 @@ import {
   s3,
   vercelBlob,
   type JazzCoreEnv,
-} from "jazz-tools/durable-object";
+} from "jazz-tools/cloudflare";
 
 interface Env extends JazzCoreEnv {
   TEST_BLOBS?: string;

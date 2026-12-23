@@ -17,9 +17,8 @@ use jazz_types::records::{
 };
 
 use crate::ids::SchemaVersionId;
-
-pub use crate::model::public_schema::HistoryRetention;
 use crate::model::public_schema::Schema as PublicSchema;
+pub use crate::model::public_schema::{HistoryRetention, ShardingRule};
 use crate::query::Query;
 #[cfg(test)]
 use crate::query::{claim, col, eq};
@@ -64,7 +63,7 @@ pub fn is_system_table(name: &str) -> bool {
     name.starts_with(SYSTEM_TABLE_PREFIX)
 }
 
-/// The system table of space members: the only one whose rows are ever
+/// The system table of space members, one of the two whose rows are ever
 /// deleted (rows of every system table are never updated).
 pub const MEMBERS_TABLE: &str = "__e2ee_members";
 
@@ -72,12 +71,31 @@ pub const MEMBERS_TABLE: &str = "__e2ee_members";
 /// §1.3, §5.7): Core's marks and the clients' resolutions.
 pub const MERGE_RESOLUTIONS_TABLE: &str = "__e2ee_merge_resolutions";
 
+/// The system table of a space's rotations, which core reads to decide a
+/// delete of a delivery.
+pub const SPACE_SUCCESSORS_TABLE: &str = "__e2ee_space_successors";
+
+/// The system table of space key deliveries. Core refuses deleting its
+/// rows unless the policies Jazz derived for it name a DELETE rule other
+/// than `false`, which only system policies version 2 and later do: a
+/// delivery a newer one of its recipient supersedes (E2EE protocol R1).
+pub const SPACE_DELIVERIES_TABLE: &str = "__e2ee_space_deliveries";
+
+/// The system tables version that added a column or table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemTablesAddition {
+    /// A version Jazz released, numbered as in `jazz.app.json`.
+    Release(usize),
+    /// The test-only version, which always follows the newest release.
+    TestFixture,
+}
+
 /// Optional, null-defaulted columns added by Jazz, by fragment version
 /// and table. Schema construction and runtime lens admission share the
 /// full descriptor so that a different type or default cannot be admitted.
 pub fn system_table_column_additions() -> impl Iterator<
     Item = (
-        usize,
+        SystemTablesAddition,
         &'static str,
         crate::model::public_schema::ColumnDescriptor,
     ),
@@ -85,7 +103,7 @@ pub fn system_table_column_additions() -> impl Iterator<
     [
         #[cfg(any(test, feature = "testing"))]
         (
-            2,
+            SystemTablesAddition::TestFixture,
             MEMBERS_TABLE,
             crate::model::public_schema::ColumnDescriptor::new(
                 "label",
@@ -188,6 +206,25 @@ impl JazzSchema {
     /// `RuntimeSchema::version_id`, computed once per schema.
     pub fn version_id(&self) -> SchemaVersionId {
         *self.ids.version.get_or_init(|| self.runtime.version_id())
+    }
+
+    /// This schema with each table's single-column indexes joined with those
+    /// of `other`'s table of the same name: what a store that admitted two
+    /// builds of one version serves, since it keeps every index either
+    /// declares. Single-column indexes are outside the version id, so the
+    /// result has this schema's version. Only the compiled tables change; the
+    /// retained public schema stays this one's.
+    pub fn with_single_column_indexes_of(&self, other: &JazzSchema) -> JazzSchema {
+        let mut joined = self.clone();
+        joined.ids = SchemaIds::default();
+        for table in &mut joined.runtime.tables {
+            if let Some(theirs) = other.tables().iter().find(|t| t.name == table.name) {
+                table
+                    .indexed_columns
+                    .extend(theirs.indexed_columns.iter().cloned());
+            }
+        }
+        joined
     }
 
     /// `RuntimeSchema::compatibility_id`, computed once per schema.
@@ -324,8 +361,7 @@ impl RuntimeSchema {
                     MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html => {
                         assert!(
                             is_text_column_type(&column.column_type)
-                                || cfg!(feature = "e2ee-text-merge")
-                                    && matches!(column.column_type, StorageColumnType::Bytes),
+                                || matches!(column.column_type, StorageColumnType::Bytes),
                             "text merge strategies require a string column: {}.{}",
                             table.name,
                             column.name
@@ -719,6 +755,8 @@ pub struct TableSchema {
     /// Ordinary columns that form this table's exact branch key.
     #[serde(default)]
     pub branch_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharding: Option<ShardingRule>,
     /// Jazz-level reference metadata by source column name.
     pub references: BTreeMap<String, String>,
     /// Read policy used when serving views.
@@ -758,6 +796,7 @@ impl TableSchema {
             name: name.into(),
             columns: columns.into_iter().map(Into::into).collect(),
             branch_by: Vec::new(),
+            sharding: None,
             references: BTreeMap::new(),
             read_policy: None,
             write_policies: WritePolicies::default(),
@@ -1126,7 +1165,48 @@ const SCHEMA_ID_DOMAIN_LATEST_ONLY: &str = "jazz-schema-latest-only-tables";
 /// `merge_fn_versions_change_hashes_only_when_pinned`.
 const SCHEMA_ID_DOMAIN_MERGE_FNS: &str = "jazz-schema-merge-fn-versions";
 
+/// Both identities prefix the original encoding only for sharded schemas.
+/// Explicit tags and length-prefixed names keep the format independent of serde.
+pub(crate) fn sharding_prefix<'a>(
+    rules: impl Iterator<Item = (&'a str, &'a ShardingRule)>,
+) -> Vec<u8> {
+    let mut rules: Vec<_> = rules.collect();
+    if rules.is_empty() {
+        return Vec::new();
+    }
+    rules.sort_unstable_by_key(|(name, _)| *name);
+    let mut bytes = Vec::new();
+    put_str(&mut bytes, "jazz-sharding-v1");
+    put_u64(&mut bytes, rules.len() as u64);
+    for (name, rule) in rules {
+        put_str(&mut bytes, name);
+        match rule {
+            ShardingRule::Root => bytes.push(0),
+            ShardingRule::Routed { column, root } => {
+                bytes.push(1);
+                put_str(&mut bytes, column);
+                put_str(&mut bytes, root);
+            }
+        }
+    }
+    bytes
+}
+
 fn canonical_schema_bytes(schema: &RuntimeSchema) -> Vec<u8> {
+    let mut bytes = sharding_prefix(
+        schema
+            .tables
+            .iter()
+            .filter_map(|table| Some((table.name.as_str(), table.sharding.as_ref()?))),
+    );
+    if bytes.is_empty() {
+        return unpartitioned_schema_bytes(schema);
+    }
+    bytes.extend(unpartitioned_schema_bytes(schema));
+    bytes
+}
+
+fn unpartitioned_schema_bytes(schema: &RuntimeSchema) -> Vec<u8> {
     let mut merge_fns = schema
         .tables
         .iter()
@@ -1394,6 +1474,28 @@ mod tests {
     use super::*;
     use crate::model::branch::BranchColumnValue;
     use jazz_types::column_schema::ColumnType;
+
+    #[test]
+    fn sharding_prefix_is_stable() {
+        let mut projects =
+            TableSchema::new("projects", [ColumnSchema::new("name", ColumnType::String)]);
+        let mut todos = TableSchema::new("todos", [ColumnSchema::new("project", ColumnType::Uuid)]);
+        let before = JazzSchema::new_with_branch_columns([todos.clone(), projects.clone()]);
+        projects.sharding = Some(ShardingRule::Root);
+        todos.sharding = Some(ShardingRule::Routed {
+            column: "project".into(),
+            root: "projects".into(),
+        });
+        let current = JazzSchema::new_with_branch_columns([todos, projects]);
+        // Freeze the prefix of both identity encodings, independent of the JSON writer.
+        let prefix = b"\0\0\0\0\0\0\0\x10jazz-sharding-v1\0\0\0\0\0\0\0\x02\
+        \0\0\0\0\0\0\0\x08projects\0\0\0\0\0\0\0\0\x05todos\x01\
+        \0\0\0\0\0\0\0\x07project\0\0\0\0\0\0\0\x08projects";
+        assert_eq!(
+            current.canonical_bytes(),
+            [prefix.as_slice(), &before.canonical_bytes()].concat()
+        );
+    }
 
     #[test]
     fn string_branch_columns_are_accepted() {

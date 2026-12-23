@@ -1,6 +1,6 @@
 {
   "name": "jazz-tools",
-  "version": "2.0.0-beta.9",
+  "version": "2.0.0-beta.10",
   "description": "Jazz TypeScript SDK, React/Vue/Svelte bindings, and CLI tools",
   "license": "MIT",
   "repository": {
@@ -24,7 +24,7 @@
     "./dist/nitro-ui/globals.js",
     "./dist/react-native/abort-signal.js",
     "./dist/solid/**",
-    "./dist/svelte/**",
+    "./dist/src/**",
     "./dist/worker/**",
     "**/*.css",
     "./dist/backend/node-native.js",
@@ -56,9 +56,13 @@
         "default": "./dist/backend/index.js"
       }
     },
-    "./durable-object": {
-      "types": "./dist/durable-object/index.d.ts",
-      "workerd": "./dist/durable-object/index.js"
+    "./vercel": {
+      "types": "./dist/vercel/index.d.ts",
+      "default": "./dist/vercel/index.js"
+    },
+    "./rivet": {
+      "types": "./dist/rivet/index.d.ts",
+      "default": "./dist/rivet/index.js"
     },
     "./cloudflare": {
       "types": "./dist/cloudflare/index.d.ts",
@@ -149,9 +153,9 @@
       "default": "./dist/_dev/native-binding-codec.js"
     },
     "./svelte": {
-      "types": "./dist/svelte/index.d.ts",
-      "svelte": "./dist/svelte/index.js",
-      "default": "./dist/svelte/index.js"
+      "types": "./dist/types/index.d.ts",
+      "svelte": "./dist/src/index.js",
+      "default": "./dist/src/index.js"
     },
     "./expo": {
       "types": "./dist/expo/index.d.ts",
@@ -194,14 +198,14 @@
     "tag": "latest"
   },
   "scripts": {
-    "build": "pnpm build:runtime && pnpm build:svelte && pnpm run \"/^(build:test|build:solid|typecheck:react-native)$/\"",
-    "build:react-native": "tsc --project tsconfig.json",
-    "build:runtime": "node scripts/clean-dist.mjs && node scripts/ensure-native-inputs.mjs && tsc && node scripts/bundle-handover-driver.mjs && node scripts/bundle-broker-worker.mjs && node scripts/verify-runtime-sourcemaps.mjs",
-    "build:svelte": "svelte-package -i src/svelte -o dist/svelte --tsconfig tsconfig.svelte.json && node scripts/cleanup-generated-src-types.mjs",
-    "build:solid": "vite build --config vite.config.solid.ts --mode solid-dom && vite build --config vite.config.solid.ts --mode solid-ssr && tsc --project tsconfig.solid.json --emitDeclarationOnly",
-    "check": "tsrs --noEmit && tsrs --project tests/browser/tsconfig.transport-control.json",
+    "build": "pnpm build:runtime && pnpm run \"/^(build:test|build:solid)$/\" && pnpm build:svelte",
+    "build:react-native": "tsrs --project tsconfig.json",
+    "build:runtime": "node scripts/clean-dist.mjs && node scripts/ensure-native-inputs.mjs && tsrs && node scripts/bundle-handover-driver.mjs && node scripts/bundle-broker-worker.mjs && node scripts/verify-runtime-sourcemaps.mjs",
+    "build:svelte": "pnpm typecheck:svelte && node scripts/clean-dist.mjs --svelte && svelte-package -i src/svelte -o dist --preserve-output --tsconfig tsconfig.svelte.json && node scripts/cleanup-svelte-test-output.mjs",
+    "build:solid": "vite build --config vite.config.solid.ts --mode solid-dom && vite build --config vite.config.solid.ts --mode solid-ssr && tsrs --project tsconfig.solid.json --emitDeclarationOnly",
+    "check": "tsrs --noEmit && pnpm typecheck:svelte && tsrs --project tests/browser/tsconfig.transport-control.json",
     "test": "pnpm test:without-node || status=1; pnpm test:node || status=1; exit ${status:-0}",
-    "test:without-node": "pnpm test:classic-api || status=1; pnpm test:vite-prebundle || status=1; pnpm test:vite-build-assets || status=1; pnpm test:next-trace || status=1; pnpm test:stage-inspector-overlay || status=1; pnpm test:browser:contract || status=1; pnpm test:durable-objects || status=1; pnpm test:react || status=1; pnpm test:svelte || status=1; pnpm test:solid || status=1; pnpm typecheck:react-native || status=1; exit ${status:-0}",
+    "test:without-node": "pnpm test:classic-api || status=1; pnpm test:vite-prebundle || status=1; pnpm test:vite-build-assets || status=1; pnpm test:next-trace || status=1; pnpm test:stage-inspector-overlay || status=1; pnpm test:browser:contract || status=1; pnpm test:durable-objects || status=1; pnpm test:react || status=1; pnpm test:svelte || status=1; pnpm test:solid || status=1; exit ${status:-0}",
     "test:stage-inspector-overlay": "node --test scripts/stage-inspector-overlay.test.mjs",
     "test:classic-api": "node --test scripts/classic-api.test.mjs",
     "test:vite-prebundle": "node --test scripts/vite-prebundled-worker.test.mjs",
@@ -214,11 +218,10 @@
     "test:react": "node ../../dev/gates/run-correctness-consumer.mjs -- pnpm exec vitest run --config vitest.config.react.ts",
     "test:solid": "node ../../dev/gates/run-correctness-consumer.mjs -- pnpm exec vitest run --config vitest.config.solid.ts",
     "test:svelte": "node ../../dev/gates/run-correctness-consumer.mjs -- pnpm exec vitest run --config vitest.config.svelte.ts",
-    "build:test": "node scripts/generate-test-apps.mjs --check && tsrs --project tsconfig.tests.json --incremental --tsBuildInfoFile node_modules/.cache/tsrs/tests.tsbuildinfo && pnpm typecheck:public-api && pnpm typecheck:frameworks",
-    "typecheck:frameworks": "tsrs --project tests/typed-app/frameworks/tsconfig.json && tsrs --project tests/typed-app/frameworks/solid/tsconfig.json",
-    "typecheck:browser-tests": "tsrs --project tsconfig.tests-browser.json",
-    "typecheck:public-api": "tsrs --project tsconfig.public-api.json",
-    "typecheck:react-native": "tsrs --project tsconfig.react-native-tests.json",
+    "build:test": "node scripts/generate-test-apps.mjs --check && pnpm typecheck:frameworks",
+    "typecheck:frameworks": "tsrs --project tsconfig.tests.json --incremental --tsBuildInfoFile node_modules/.cache/tsrs/tests.tsbuildinfo && tsrs --project tests/typed-app/frameworks/solid/tsconfig.json",
+    "typecheck:svelte": "tsrs --runExternalCode --noEmit --project tsconfig.svelte.json",
+    "typecheck:browser-tests": "tsrs --runExternalCode --project tsconfig.tests-browser.json",
     "test:browser": "node ../../dev/gates/run-correctness-consumer.mjs -- pnpm exec vitest run --config vitest.config.browser.ts && pnpm test:browser:storage-quota && pnpm test:browser:transport",
     "test:browser:vitest": "node ../../dev/gates/run-correctness-consumer.mjs -- pnpm exec vitest run --config vitest.config.browser.ts",
     "test:browser:storage-quota": "node ../../dev/gates/run-correctness-consumer.mjs -- pnpm exec vitest run --config vitest.config.browser.ts tests/browser/db.storage-quota.test.ts && node ../../dev/gates/run-correctness-consumer.mjs -- pnpm exec vitest run --config vitest.config.browser.ts tests/browser/db.storage-quota-retry.test.ts",
@@ -253,7 +256,8 @@
   },
   "devDependencies": {
     "@rivetkit/engine-cli": "3.1.1",
-    "@sveltejs/package": "^2.0.0",
+    "@sveltejs/package": "4.0.1",
+    "@sveltejs/ts-content-mapper": "catalog:default",
     "@sveltejs/vite-plugin-svelte": "catalog:default",
     "@testing-library/react": "^16.3.2",
     "@types/node": "catalog:default",

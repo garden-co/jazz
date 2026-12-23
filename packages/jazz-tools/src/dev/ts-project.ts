@@ -64,6 +64,7 @@ function findSchemaDir(cwd: string): string {
 interface ReadableAppFile {
   $schema: typeof APP_SCHEMA_URL;
   tables: Record<string, unknown>;
+  systemTablesVersion?: number;
   history?: Record<string, unknown>;
   migrations?: unknown[];
   transforms?: Record<string, unknown>;
@@ -79,6 +80,8 @@ export interface TsApp {
   app: ReadableAppFile;
   permissions: { $schema: typeof PERMISSIONS_SCHEMA_URL; tables: Record<string, unknown> };
   warnings: string[];
+  /** What to say when the schema is an earlier version again. */
+  back?: string;
 }
 
 /** The migrations tooling (`dev/migrations.ts`), loaded only when a command needs it. */
@@ -157,9 +160,17 @@ export async function loadTsApp(
   const app: ReadableAppFile = { $schema: APP_SCHEMA_URL, tables: readable.tables };
   if (readable.encryption !== undefined) app.encryption = readable.encryption;
   const migrationsDir = join(dir, MIGRATIONS_DIR);
+  let back: string | undefined;
   if (existsSync(migrationsDir)) {
     const tooling = await migrationsTooling();
-    const { tables, history, migrations } = await tooling.loadMigrationHistory({
+    const {
+      tables,
+      history,
+      migrations,
+      systemPolicies,
+      systemTablesVersion,
+      back: said,
+    } = await tooling.loadMigrationHistory({
       migrationsDir,
       currentTables: readable.tables as Parameters<
         Awaited<ReturnType<typeof migrationsTooling>>["loadMigrationHistory"]
@@ -167,12 +178,24 @@ export async function loadTsApp(
       loadModule,
     });
     app.tables = tables;
+    back = said;
     if (Object.keys(history).length > 0) app.history = history;
     if (migrations.length > 0) app.migrations = migrations;
+    // Left out at the first release's version, so its files stay byte for byte.
+    if (systemPolicies > 1) app.encryption = { ...app.encryption, systemPolicies };
+    if (systemTablesVersion > 1) app.systemTablesVersion = systemTablesVersion;
   }
   if (readable.transforms && Object.keys(readable.transforms).length > 0)
     app.transforms = readable.transforms;
-  return { dir, schemaFile, permissionsFile, app, permissions, warnings };
+  return {
+    dir,
+    schemaFile,
+    permissionsFile,
+    app,
+    permissions,
+    warnings,
+    ...(back ? { back } : {}),
+  };
 }
 
 /**

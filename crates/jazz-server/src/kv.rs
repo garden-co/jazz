@@ -46,6 +46,9 @@ pub(crate) trait CommittedReader: Send + Sync {
     fn encryption_settings(
         &self,
     ) -> Result<Result<encryption_settings::EncryptionSettings, RegistryError>, Error>;
+    fn device_account_stage(
+        &self,
+    ) -> Result<Result<device_account_keys::StageSummary, RegistryError>, Error>;
     #[cfg(test)]
     fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error>;
     #[cfg(test)]
@@ -101,6 +104,11 @@ impl<C: jazz::storage::SqlConnection + Send> CommittedReader for HostReader<C> {
                 encryption_settings::encryption_settings(s),
             ))
         })
+    }
+    fn device_account_stage(
+        &self,
+    ) -> Result<Result<device_account_keys::StageSummary, RegistryError>, Error> {
+        self.sql(|s| Ok(jazz::db::block_on(device_account_keys::stage_summary(s))))
     }
     #[cfg(test)]
     fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {

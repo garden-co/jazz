@@ -21,6 +21,7 @@ use jazz::ids::RowUuid;
 use jazz::query::{Operand, Predicate, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::OpenTransactionId;
+use jazz::tools::deployment::artifact::system_tables::ROTATE_KEYS_SYSTEM_POLICIES;
 use jazz::tx::DurabilityTier;
 use jazz_e2ee::agility::KeyPair;
 use jazz_e2ee::envelope::Mechanism;
@@ -260,6 +261,18 @@ pub(crate) struct AccountRead {
     skipped: usize,
 }
 
+/// Why a space step whose commit this client made fails: the client went
+/// offline before it saw the authority accept the commit, which reaches
+/// the authority with the next connection. Told as a step that failed
+/// offline is (`NotObserved`), with this message.
+pub(crate) const UNCONFIRMED: &str =
+    "committed, but the authority's acceptance needs the link: this client is offline";
+
+/// The error of [`UNCONFIRMED`].
+pub(crate) fn unconfirmed() -> jazz::db::Error {
+    jazz::db::Error::new(ErrorCode::NotObserved, UNCONFIRMED)
+}
+
 /// Runs `step` in a serializable transaction of `db` and abandons its
 /// handle afterwards; a conflict reads again, `attempts` times in all, and
 /// the last one is the error. Every other outcome is returned as it is.
@@ -268,20 +281,15 @@ pub(crate) async fn serializable<T>(
     attempts: usize,
     mut step: impl AsyncFnMut(OpenTransactionId) -> Result<T, ClientError>,
 ) -> Result<T, ClientError> {
-    /// Abandons the transaction when the step ends or is dropped: a caller
-    /// may stop waiting for it (the runtime puts a background step back
-    /// when a read is due), and no transaction is left open.
-    struct Abandon<'a>(&'a Db, OpenTransactionId);
-    impl Drop for Abandon<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.abandon_transaction_handle(self.1);
-        }
-    }
     let mut last = None;
     for _ in 0..attempts {
         let tx = OpenTransactionId::new();
         db.begin_serializable(tx).await?;
-        let abandon = Abandon(db, tx);
+        // Abandons the transaction when the step ends or is dropped: a
+        // caller may stop waiting for it (the runtime puts a background step
+        // back when a read is due, or stops waiting offline), and no
+        // transaction is left open.
+        let abandon = AbandonOnDrop(db, tx);
         // Boxed: the step's state stays off the stack of the loop that
         // polls it.
         let outcome = Box::pin(step(tx)).await;
@@ -302,8 +310,48 @@ pub(crate) async fn serializable<T>(
     Err(last.expect("an attempt was made"))
 }
 
+/// Abandons a serializable transaction's handle when dropped.
+pub(crate) struct AbandonOnDrop<'a>(pub(crate) &'a Db, pub(crate) OpenTransactionId);
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.abandon_transaction_handle(self.1);
+    }
+}
+
+/// Marks a serializable transaction's ledger reads as ones only the
+/// authority answers (see `Shared::authority_reads`), until dropped.
+pub(crate) struct AuthorityReads<'a>(&'a crate::state::Shared, OpenTransactionId);
+
+impl<'a> AuthorityReads<'a> {
+    /// Marks `tx` once the host has told the link's state; a host that
+    /// never says could not end the wait (see `KeyState::link_reported`).
+    pub(crate) fn new(shared: &'a crate::state::Shared, tx: OpenTransactionId) -> Self {
+        if shared.keys.borrow().link_reported {
+            shared.authority_reads.borrow_mut().insert(tx);
+        }
+        Self(shared, tx)
+    }
+}
+
+impl Drop for AuthorityReads<'_> {
+    fn drop(&mut self) {
+        self.0.authority_reads.borrow_mut().remove(&self.1);
+    }
+}
+
 fn by_account(table: &str, account: &Value) -> Query {
     Query::from(table).filter(eq(col("accountId"), lit(account.clone())))
+}
+
+/// What a transaction's reads left open, kept across them.
+#[derive(Default)]
+pub(crate) struct ReadTally {
+    /// Rows that are not records of their table, left out.
+    pub(crate) rows: Cell<usize>,
+    /// Whether the global authority did not answer one of the reads
+    /// (`LedgerRead::authority`): rows accepted by its cut may be missing.
+    pub(crate) unanswered: Cell<bool>,
 }
 
 impl E2eeClient {
@@ -313,10 +361,16 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         query: Query,
     ) -> Result<(Vec<Accepted<R>>, u64), ClientError> {
-        let read = db.tx_ref(tx).ledger_read_query(&query).await?;
+        let read = if self.shared.authority_reads.borrow().contains(&tx) {
+            db.tx_ref(tx)
+                .ledger_read_query_from_authority(&query)
+                .await?
+        } else {
+            db.tx_ref(tx).ledger_read_query(&query).await?
+        };
         #[cfg(any(test, feature = "testing"))]
         if R::TABLE == rows::SPACE_DELIVERIES {
             let bounded = query.filters.iter().any(|filter| matches!(filter,
@@ -326,12 +380,15 @@ impl E2eeClient {
             watch.delivery_reads.1 += usize::from(!bounded);
             watch.delivery_reads.2 += 1;
         }
+        if !read.authority {
+            skipped.unanswered.set(true);
+        }
         let mut rows = Vec::with_capacity(read.rows.len());
         for (row, at) in &read.rows {
             match R::decode(row) {
                 Some(record) => rows.push(Accepted::new(Position(*at), record)),
                 None => {
-                    skipped.set(skipped.get() + 1);
+                    skipped.rows.set(skipped.rows.get() + 1);
                     self.shared.report(Report::SkippedRecord {
                         document: format!("{}/{}", R::TABLE, row.row_uuid().0),
                         reason: "a row that is not a record of its table".to_owned(),
@@ -349,7 +406,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         account_ids: &[String],
     ) -> Result<Vec<PublicAccountLedger>, ClientError> {
         let mut accounts = self.read_public_rows(db, tx, skipped, account_ids).await?;
@@ -365,7 +422,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         account_ids: &[String],
     ) -> Result<PublicAccounts, ClientError> {
         #[cfg(any(test, feature = "testing"))]
@@ -440,7 +497,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         accounts: &mut PublicAccounts,
     ) -> Result<(), ClientError> {
         let wanted: BTreeSet<_> = accounts.values().flat_map(|(_, devices)| devices).collect();
@@ -474,7 +531,7 @@ impl E2eeClient {
         db: &Db,
         tx: OpenTransactionId,
     ) -> Result<AccountRead, ClientError> {
-        let skipped = Cell::new(0);
+        let skipped = ReadTally::default();
         let account_id = self.shared.account_id.clone();
         // The private tables hold only the account's own rows for its own
         // sessions (R4–R9).
@@ -545,7 +602,7 @@ impl E2eeClient {
                 successors: private_successors,
                 recovery_deliveries,
             },
-            skipped: skipped.get(),
+            skipped: skipped.rows.get(),
         })
     }
 
@@ -612,9 +669,57 @@ impl E2eeClient {
     ) -> Result<(), jazz::db::Error> {
         self.check_stage(db)?;
         let receipt = db.commit_serializable_handle(tx).await?;
+        #[cfg(any(test, feature = "testing"))]
+        self.confirmation_hold().await;
         db.wait_for_transaction(receipt.0, DurabilityTier::Global)
             .await?;
         Ok(())
+    }
+
+    /// Waits while a test holds commits' confirmations (see
+    /// `E2eeClient::hold_confirmations_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    async fn confirmation_hold(&self) {
+        std::future::poll_fn(|_| {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            watch.confirmation_held = watch.hold_confirmations;
+            if watch.confirmation_held {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
+    /// [`Self::publish`] for a space step (a delivery, rotation or repair
+    /// batch) that runs while the client may go offline: the commit goes
+    /// out as in `publish`, and the wait for the authority's acceptance ends
+    /// when the client is told it is offline. `Ok(true)`: accepted;
+    /// `Ok(false)`: committed but not seen accepted. Such a commit is
+    /// queued for upload and reaches the authority with the next
+    /// connection, unless the authority refuses it then; a later step reads
+    /// the authority again, so it is never made twice.
+    pub(crate) async fn publish_unless_offline(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+    ) -> Result<bool, ClientError> {
+        self.check_stage(db)?;
+        let receipt = db.commit_serializable_handle(tx).await?;
+        let accepted = async {
+            #[cfg(any(test, feature = "testing"))]
+            self.confirmation_hold().await;
+            db.wait_for_transaction(receipt.0, DurabilityTier::Global)
+                .await?;
+            Ok(true)
+        };
+        let accepted = std::pin::pin!(accepted);
+        let offline = std::pin::pin!(self.until_offline());
+        match futures::future::select(accepted, offline).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(((), _)) => Ok(false),
+        }
     }
 
     /// Brings this device into its account and verifies the account:
@@ -647,8 +752,11 @@ impl E2eeClient {
             self.observe_stage(db);
             let tx = OpenTransactionId::new();
             db.begin_serializable(tx).await?;
+            // Abandoned however the step ends, also when the runtime stops
+            // waiting for it (see `E2eeClient::while_online`).
+            let abandon = AbandonOnDrop(db, tx);
             let outcome = Box::pin(self.step(db, tx)).await;
-            let _ = db.abandon_transaction_handle(tx);
+            drop(abandon);
             match outcome {
                 Ok(Step::Again) => continue,
                 Ok(Step::Done(status))
@@ -811,41 +919,13 @@ impl E2eeClient {
     /// accepted after it: a record at `cut + 1` on. A lowered stage held
     /// through the newest position accepted when it was lowered.
     pub(crate) fn observe_stage(&self, db: &Db) {
-        use jazz::db::EncryptionStage;
         // Taken first: a stage that arrives while this reads makes the
         // version differ at the write.
         self.shared
             .classical_keys_version
             .set(Some(db.encryption_stage_version()));
-        use jazz_e2ee::protocol::post_quantum::EarlierStage;
-        let after = |cut: u64| Position(cut.saturating_add(1));
-        let keys = |stage: EncryptionStage| match stage {
-            EncryptionStage::Accept => ClassicalKeys::Accept,
-            EncryptionStage::UnpublishedOnly { from } => {
-                ClassicalKeys::UnpublishedOnly { from: after(from) }
-            }
-            EncryptionStage::Refuse {
-                unpublished_from,
-                from,
-            } => ClassicalKeys::Refuse {
-                unpublished_from: after(unpublished_from),
-                from: after(from),
-            },
-        };
-        let stages = db.encryption_stages();
-        let earlier = stages.as_ref().map_or_else(Vec::new, |stages| {
-            stages
-                .earlier
-                .iter()
-                .map(|earlier| EarlierStage {
-                    stage: keys(earlier.stage),
-                    until: after(earlier.through),
-                })
-                .collect()
-        });
-        self.shared
-            .classical_keys
-            .set(stages.map(|stages| keys(stages.current)));
+        let (current, earlier) = core_stage(db);
+        self.shared.classical_keys.set(current);
         *self.shared.earlier_classical_keys.borrow_mut() = earlier;
     }
 
@@ -891,6 +971,22 @@ impl E2eeClient {
         db.encryption_stages().is_none()
             && !db.is_authority()
             && db.upstream_sends_encryption_stage() != Some(false)
+    }
+
+    /// Whether `read`, the stages a chain was checked under, are the ones
+    /// `db`'s core holds now, and the core sent them (or predates the
+    /// stage, or is the authority). Takes nothing: a write's stage check
+    /// still compares against the stage it last took.
+    pub(crate) fn stage_settled(
+        &self,
+        db: &Db,
+        read: &jazz_e2ee::protocol::post_quantum::StageHistory,
+    ) -> bool {
+        if self.stage_awaited(db) {
+            return false;
+        }
+        let (current, earlier) = core_stage(db);
+        current.unwrap_or_default() == read.current && earlier == read.earlier
     }
 
     /// Whether this device ever verified its account on this store (it
@@ -1057,7 +1153,9 @@ impl E2eeClient {
     /// Starts a `rotate-keys` epoch when the account's key should move to
     /// post-quantum keys (§2.13), if the core knows the stage. Returns
     /// whether it published. A rotation some device cannot be sealed to yet
-    /// is left for a later read.
+    /// is left for a later read. Under system policies that don't allow the
+    /// action (version 1) nothing is written: that is reported once per
+    /// run, naming the version the app must move to.
     async fn rotate_to_post_quantum(
         &self,
         db: &Db,
@@ -1073,6 +1171,17 @@ impl E2eeClient {
             || replay.device_keys(&device.id)?.is_frozen(&state.stage)
             || !replay.needs_key_rotation(state)?
         {
+            return Ok(false);
+        }
+        let policies = self.system_policies();
+        if !policies.rotates_keys() {
+            self.shared.event(
+                "post-quantum-rotation-needs-system-policies".to_owned(),
+                Report::PostQuantumRotationNeedsSystemPolicies {
+                    version: policies.number(),
+                    required: ROTATE_KEYS_SYSTEM_POLICIES,
+                },
+            );
             return Ok(false);
         }
         let records = match rotate(
@@ -1226,7 +1335,10 @@ impl E2eeClient {
             let prepared = db.prepare_query(&by_account(table, &account))?;
             streams.push(db.subscribe(&prepared, Default::default()).await?);
         }
-        Ok(AccountWatch { streams })
+        Ok(AccountWatch {
+            streams,
+            taken: false,
+        })
     }
 }
 
@@ -1252,20 +1364,70 @@ enum Step {
 /// Live subscriptions to the rows that change this device's account.
 pub struct AccountWatch {
     streams: Vec<SubscriptionStream>,
+    /// A change [`Self::take_in`] saw and [`Self::changed`] has not
+    /// returned yet.
+    taken: bool,
 }
 
 impl AccountWatch {
     /// Whether any of the account's rows changed since the last call; the
     /// first call reports the rows already there.
     pub fn changed(&mut self) -> bool {
-        let mut changed = false;
+        self.take_in();
+        std::mem::take(&mut self.taken)
+    }
+
+    /// Takes in what the streams have now, for the next [`Self::changed`].
+    /// Whether that will report a change.
+    pub(crate) fn take_in(&mut self) -> bool {
         for stream in &mut self.streams {
             while stream.try_next_event().is_some() {
-                changed = true;
+                self.taken = true;
             }
         }
-        changed
+        self.taken
     }
+}
+
+/// The stage `db`'s core last sent (§2.13), `None` before it has, with the
+/// stricter stages it was lowered from, oldest first. The core's cut is the
+/// newest position it had accepted when the stage began, and the rule
+/// holds for rows accepted after it: a record at `cut + 1` on. A lowered
+/// stage held through the newest position accepted when it was lowered.
+fn core_stage(
+    db: &Db,
+) -> (
+    Option<ClassicalKeys>,
+    Vec<jazz_e2ee::protocol::post_quantum::EarlierStage>,
+) {
+    use jazz::db::EncryptionStage;
+    use jazz_e2ee::protocol::post_quantum::EarlierStage;
+    let after = |cut: u64| Position(cut.saturating_add(1));
+    let keys = |stage: EncryptionStage| match stage {
+        EncryptionStage::Accept => ClassicalKeys::Accept,
+        EncryptionStage::UnpublishedOnly { from } => {
+            ClassicalKeys::UnpublishedOnly { from: after(from) }
+        }
+        EncryptionStage::Refuse {
+            unpublished_from,
+            from,
+        } => ClassicalKeys::Refuse {
+            unpublished_from: after(unpublished_from),
+            from: after(from),
+        },
+    };
+    let stages = db.encryption_stages();
+    let earlier = stages.as_ref().map_or_else(Vec::new, |stages| {
+        stages
+            .earlier
+            .iter()
+            .map(|earlier| EarlierStage {
+                stage: keys(earlier.stage),
+                until: after(earlier.through),
+            })
+            .collect()
+    });
+    (stages.map(|stages| keys(stages.current)), earlier)
 }
 
 #[cfg(test)]

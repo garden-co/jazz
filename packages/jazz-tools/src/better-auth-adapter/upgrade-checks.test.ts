@@ -93,7 +93,7 @@ describe("Better Auth upgrade checks", () => {
       },
       schema: {},
     })({});
-    // As `npx @better-auth/cli generate --output <file>` calls it.
+    // As `npx auth@1.7 generate --output <file>` calls it.
     const generated = await adapter.createSchema!({}, "./does-not-exist/schema.ts");
     expect(generated.path).toBe("./does-not-exist/schema.ts");
     expect(generated.code).toMatch(/better_auth_user: s\.table\(/);

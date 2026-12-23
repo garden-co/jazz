@@ -112,6 +112,7 @@ impl Body {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: allow_all_policies(),
+                sharding: None,
                 branch_by: vec!["branch_id".into()],
                 history: Default::default(),
             },
@@ -688,7 +689,10 @@ impl Net {
                 ("value".to_owned(), some(framed(&seal(merged.as_deref())))),
             ]),
             InsertOptions {
-                identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([0x50; 16])),
+                identity: WriteIdentity::session(
+                    AuthorSubject::for_test_bytes([0x50; 16]),
+                    Default::default(),
+                ),
                 ..Default::default()
             },
         ))

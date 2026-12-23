@@ -136,7 +136,7 @@ fn update_as(
                 id,
                 body(text),
                 UpdateOptions {
-                    identity: WriteIdentity::Session(alice()),
+                    identity: WriteIdentity::session(alice(), Default::default()),
                     ..Default::default()
                 },
             )
@@ -517,7 +517,7 @@ fn an_unmarked_write_prunes_entries_of_a_table_created_after_it_looked() {
                         id,
                         body(text),
                         UpdateOptions {
-                            identity: WriteIdentity::Session(alice()),
+                            identity: WriteIdentity::session(alice(), Default::default()),
                             ..Default::default()
                         },
                     )

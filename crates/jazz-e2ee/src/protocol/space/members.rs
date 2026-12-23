@@ -401,6 +401,15 @@ impl ReplayedSpaceChain {
     ) -> ProtocolResult<Option<Self>> {
         Ok(SpaceChain::replay(ledger, accounts)?.map(Self))
     }
+
+    /// [`SpaceChain::resume`].
+    pub fn resume(
+        prefix: &super::VerifiedPrefix,
+        ledger: &SpaceLedger,
+        accounts: &AccountDirectory<'_>,
+    ) -> ProtocolResult<Option<Self>> {
+        Ok(SpaceChain::resume(prefix, ledger, accounts)?.map(Self))
+    }
 }
 
 impl std::ops::Deref for ReplayedSpaceChain {

@@ -331,9 +331,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Whose read policy a cell-level read or edit runs under: the store's
     /// own author (the system author reads everything).
-    fn reader(&self) -> Option<AuthorSubject> {
+    fn reader(&self) -> Option<Principal> {
         let author = self.identity.author;
-        (author != AuthorSubject::SYSTEM).then_some(author)
+        (author != AuthorSubject::SYSTEM).then(|| Principal::registered(author))
     }
 
     /// The read view a write to `target` sees its row through: `None` at
@@ -365,7 +365,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// and may hold no policies of its own to read with: it reads its own
     /// rows unfiltered, and the authority checks the write, and the
     /// versions its values build on, when the upload lands (SPEC 19.4).
-    fn write_base_reader(&self, identity: Option<AuthorSubject>) -> Option<AuthorSubject> {
+    fn write_base_reader(&self, identity: Option<Principal>) -> Option<Principal> {
         if self.client().is_some() {
             None
         } else {
@@ -378,7 +378,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     async fn physical_cell(
         &self,
         cell: &PreparedCell,
-        identity: Option<AuthorSubject>,
+        identity: Option<Principal>,
     ) -> Result<(crate::values::Column, Sql), Error> {
         whole_only(self, &cell.query.query.table, &cell.column.name)?;
         let read = ReadSpec {
@@ -386,8 +386,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             ..ReadSpec::default()
         };
         let compiled = self.compile(
-            &cell.query,
-            identity,
+            &read_by(&cell.query, identity.as_ref()),
+            identity.map(|principal| principal.author),
             &read,
             self.read_namespace(&cell.query).await?,
         )?;
@@ -441,7 +441,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
         column: &str,
         (from, to): (sync::Rank, sync::Rank),
-        reader: Option<AuthorSubject>,
+        reader: Option<&Principal>,
         policies: &Schema,
     ) -> Result<Vec<LargeValueDeltaSplice>, Error> {
         let table = &t.name;
@@ -458,9 +458,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .ok_or_else(|| not_large(table, column))?;
         let text = crate::large::kind(col) != lv::LargeValueKind::Bytes;
         // Losing read access takes effect at once, for earlier versions too.
-        if let Some(author) = reader
+        if let Some(reader) = reader
             && !self
-                .check_in(policies, governed, row, &[], author, Operation::Select)
+                .check_in(policies, governed, row, &[], reader, Operation::Select)
                 .await?
         {
             return Err(Error::new(
@@ -470,9 +470,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let mut cells = Vec::with_capacity(2);
         for at in [from, to] {
-            if let Some(author) = reader
+            if let Some(reader) = reader
                 && !self
-                    .check_version(policies, governed, row, &[], at, author, Operation::Select)
+                    .check_version(policies, governed, row, &[], at, reader, Operation::Select)
                     .await?
             {
                 return Err(Error::new(
@@ -950,9 +950,23 @@ fn nullable(column: &crate::values::Column, value: Value) -> Value {
 /// The session an edit's read of the current cell is checked as: a
 /// trusted session's, or none for local staging, which (like every local
 /// write) the authority checks on upload.
-fn identity_of(identity: WriteIdentity) -> Option<AuthorSubject> {
+/// `query` as `principal` reads it: with the claims it carries, if any
+/// (else with those bound to its author).
+fn read_by(query: &PreparedQuery, principal: Option<&Principal>) -> PreparedQuery {
+    match principal {
+        Some(Principal {
+            author,
+            claims: Some(claims),
+        }) => query
+            .clone()
+            .with_identity_claims(*author, (**claims).clone()),
+        _ => query.clone(),
+    }
+}
+
+fn identity_of(identity: WriteIdentity) -> Option<Principal> {
     match who(identity) {
-        Who::Session(author) => Some(author),
+        Who::Session(principal) => Some(principal),
         Who::Local | Who::Attributed(_) => None,
     }
 }
@@ -998,7 +1012,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     row,
                     column,
                     ((from, None), (to, None)),
-                    inner.reader(),
+                    inner.reader().as_ref(),
                     schema.policy_schema(),
                 )
                 .await
@@ -1135,7 +1149,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             column,
                             &opts.target,
                         )?,
-                        inner.write_base_reader(identity_of(opts.identity)),
+                        inner.write_base_reader(identity_of(opts.identity.clone())),
                     )
                     .await?;
                 Ok(nullable(&col, inner.edited(table, &col, cell, edit).await?))
@@ -1156,7 +1170,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let result = self
             .write_edited(
                 StagedOp::Update(table.to_owned(), row, cells, opts.clone()),
-                who(opts.identity),
+                who(opts.identity.clone()),
             )
             .await;
         self.inner.without_overlay().clear_derived();
@@ -1203,7 +1217,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let lowered = {
             let inner = self.inner.without_overlay();
             inner.require_mutation_admission()?;
-            let identity = identity_of(opts.identity);
+            let identity = identity_of(opts.identity.clone());
             inner
                 .lower_large_mutations(&mut patch, mutations, identity)
                 .await
@@ -1216,7 +1230,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let result = self
             .write_edited(
                 StagedOp::Update(table.to_owned(), row, patch, opts.clone()),
-                who(opts.identity),
+                who(opts.identity.clone()),
             )
             .await;
         self.inner.without_overlay().clear_derived();
@@ -1286,7 +1300,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         cells: BTreeMap<String, Value>,
         column: &str,
         reader: R,
-        identity: Option<AuthorSubject>,
+        identity: Option<WriteIdentity>,
         now_ms: Option<u64>,
         head: Option<BranchSelector>,
         base: Option<BranchViewBase>,
@@ -1306,7 +1320,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             row,
             cells,
             column,
-            identity.map_or(WriteIdentity::Database, WriteIdentity::Session),
+            identity.unwrap_or_default(),
             now_ms,
             head,
             base,
@@ -1617,7 +1631,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 table,
                 row,
                 cells,
-                identity,
+                identity.clone(),
                 now_ms,
                 head,
                 base,
@@ -1632,7 +1646,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .borrow_mut()
                             .extend(large.iter().cloned());
                         let result = self
-                            .write_sealed(op, who(identity), sealed_for.as_ref())
+                            .write_sealed(op, who(identity.clone()), sealed_for.as_ref())
                             .await;
                         self.inner.without_overlay().clear_derived();
                         result
@@ -1649,7 +1663,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .derived
                     .borrow_mut()
                     .extend(large.iter().cloned());
-                let result = self.write_prepared(op, who(identity)).await;
+                let result = self.write_prepared(op, who(identity.clone())).await;
                 self.inner.without_overlay().clear_derived();
                 result
             })
@@ -2270,17 +2284,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Whether `column` of `table` is an encrypted text column this
-    /// client's hooks open (E2EE §1.5), with the `e2ee-text-merge` gate.
+    /// client's hooks open (E2EE §1.5).
     pub(crate) fn sealed_text_column(&self, table: &str, column: &str) -> bool {
-        cfg!(feature = "e2ee-text-merge")
-            && self.e2ee_hooks().is_some_and(|hooks| {
-                hooks
-                    .declarations()
-                    .tables
-                    .get(table)
-                    .and_then(|entry| entry.columns.get(column))
-                    .is_some_and(|column| column.merge.is_some())
-            })
+        self.e2ee_hooks().is_some_and(|hooks| {
+            hooks
+                .declarations()
+                .tables
+                .get(table)
+                .and_then(|entry| entry.columns.get(column))
+                .is_some_and(|column| column.merge.is_some())
+        })
     }
 
     /// The effective value of an encrypted text cell, as text, read
@@ -2289,7 +2302,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     async fn effective_text(
         &self,
         cell: &PreparedCell,
-        identity: Option<AuthorSubject>,
+        identity: Option<Principal>,
     ) -> Result<Option<String>, Error> {
         let read = ReadSpec {
             view: self.write_view(&cell.target).await?,
@@ -2301,8 +2314,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             crate::query::col("id"),
             crate::query::lit(Value::Uuid(cell.row.0)),
         ));
+        let reader = self.write_base_reader(identity);
+        let query = read_by(&query, reader.as_ref());
         let rows = self
-            .run_for_reader(&query, self.write_base_reader(identity), &read, true)
+            .run_for_reader(
+                &query,
+                reader.map(|principal| principal.author),
+                &read,
+                true,
+            )
             .await?;
         let row = rows
             .first()
@@ -2324,7 +2344,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         patch: &mut BTreeMap<String, Value>,
         mutations: Vec<(PreparedCell, LargeValueUpdate)>,
-        identity: Option<AuthorSubject>,
+        identity: Option<Principal>,
     ) -> Result<(), Error> {
         for (prepared, mutation) in mutations {
             let table = &prepared.query.query.table;
@@ -2337,13 +2357,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             } = &mutation
                 && self.sealed_text_column(table, &column)
             {
-                let current = self.effective_text(&prepared, identity).await?;
+                let current = self.effective_text(&prepared, identity.clone()).await?;
                 let value = self.edit_text(table, &prepared.column, current, edited_from, text)?;
                 patch.insert(column, nullable(&prepared.column, Value::String(value)));
                 continue;
             }
             let (col, mut cell) = self
-                .physical_cell(&prepared, self.write_base_reader(identity))
+                .physical_cell(&prepared, self.write_base_reader(identity.clone()))
                 .await?;
             let value = match mutation {
                 LargeValueUpdate::Splice {
@@ -2535,7 +2555,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         let edits = self
             .db
             .in_overlay(self.id, None, async |inner, _| {
-                let identity = identity_of(opts.identity);
+                let identity = identity_of(opts.identity.clone());
                 let lowered = inner
                     .lower_large_mutations(&mut patch, mutations, identity)
                     .await;

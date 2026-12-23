@@ -50,6 +50,12 @@ pub struct DbConfig {
     pub(crate) e2ee: Option<std::rc::Rc<dyn crate::e2ee::E2eeHooks>>,
     /// Add the signed-in creator to a new encryption space.
     pub add_creator_as_member: bool,
+    /// How long an authority keeps a deleted row of a table whose deleted
+    /// rows it purges, such as superseded space-key deliveries (ms):
+    /// [`crate::db::DEFAULT_PURGE_HORIZON_MS`] unless set. A replica back
+    /// within it resumes its reads of those tables; one away longer reads
+    /// them afresh.
+    pub purge_horizon_ms: u64,
 }
 
 /// Schema versions and the lenses between them (see
@@ -75,6 +81,7 @@ impl DbConfig {
             #[cfg(feature = "e2ee-client")]
             e2ee: None,
             add_creator_as_member: false,
+            purge_horizon_ms: crate::db::DEFAULT_PURGE_HORIZON_MS,
         }
     }
 
@@ -120,6 +127,14 @@ impl DbConfig {
     /// synchronous, so a slow bucket never stalls sync.
     pub fn with_host_chunk_io(mut self) -> Self {
         self.host_chunk_io = true;
+        self
+    }
+
+    /// Keep deleted rows of purged tables for `ms` before the authority
+    /// removes them ([`DbConfig::purge_horizon_ms`]). Zero purges a row in
+    /// the tick after its delete, once that tick fanned it out.
+    pub fn with_purge_horizon_ms(mut self, ms: u64) -> Self {
+        self.purge_horizon_ms = ms;
         self
     }
 
@@ -235,6 +250,38 @@ pub struct ReadOpts {
     /// reset of the current result.
     #[serde(default)]
     pub backlog_rows: Option<std::num::NonZeroUsize>,
+    /// Read the database as it was at a past moment (SPEC 11.1): a one-shot
+    /// read, never live, answered by the authority (a client asks the
+    /// server). `None` reads the current state.
+    #[serde(default)]
+    pub as_of: Option<AsOf>,
+}
+
+/// The moment an [`ReadOpts::as_of`] read reads the database at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
+pub enum AsOf {
+    /// A wall-clock time, in Unix ms: the state just after every commit
+    /// accepted at or before it (`at_time`, `INV-TIME-3`).
+    Time(u64),
+    /// An exact authority position: the state just after the commit at it.
+    /// Internal: for tests and callers that hold a position already.
+    Position(u64),
+}
+
+impl AsOf {
+    /// The last authority position at or before this moment. Positions are
+    /// hybrid-clock timestamps ([`crate::db::shard::hlc`]), so a time
+    /// resolves by arithmetic: the last position of its millisecond, or 0
+    /// before the first one positions can name.
+    pub fn position(self) -> u64 {
+        match self {
+            Self::Position(at) => at,
+            Self::Time(ms) if ms < crate::db::shard::HLC_EPOCH_MS => 0,
+            Self::Time(ms) => {
+                crate::db::shard::hlc(ms) | ((1 << crate::db::shard::HLC_COUNTER_BITS) - 1)
+            }
+        }
+    }
 }
 
 impl Default for ReadOpts {
@@ -245,6 +292,7 @@ impl Default for ReadOpts {
             first_load: FirstLoad::Deliver,
             splices: Vec::new(),
             backlog_rows: None,
+            as_of: None,
         }
     }
 }
@@ -268,6 +316,12 @@ impl ReadOpts {
     /// rows (see [`ReadOpts::backlog_rows`]).
     pub fn with_backlog_rows(mut self, rows: std::num::NonZeroUsize) -> Self {
         self.backlog_rows = Some(rows);
+        self
+    }
+
+    /// Read as of `as_of` (see [`ReadOpts::as_of`]).
+    pub fn as_of(mut self, as_of: AsOf) -> Self {
+        self.as_of = Some(as_of);
         self
     }
 
@@ -331,16 +385,43 @@ impl RemoteLinkHint {
     }
 }
 
+/// The claims a session write is checked with.
+pub type SessionClaims = std::sync::Arc<std::collections::BTreeMap<String, crate::records::Value>>;
+
 /// Identity used to author and authorize a standalone write.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum WriteIdentity {
     /// Use the identity that opened the database.
     #[default]
     Database,
-    /// Author and authorize the write as this trusted session identity.
-    Session(AuthorSubject),
+    /// Author and authorize the write as this trusted session identity,
+    /// with these claims: those of the session the write is made in.
+    ///
+    /// The claims travel with the write; nothing falls back to the claims
+    /// registered for the account (`Db::set_identity_claims`), which are one
+    /// per account. Two sessions of one account with different claims (one
+    /// per organisation, say) so each write under their own.
+    Session(AuthorSubject, SessionClaims),
     /// Attribute provenance while retaining the database identity as policy subject.
     Attribution(AuthorSubject),
+}
+
+impl WriteIdentity {
+    /// A session write by `author`, checked with `claims`.
+    pub fn session(
+        author: AuthorSubject,
+        claims: std::collections::BTreeMap<String, crate::records::Value>,
+    ) -> Self {
+        WriteIdentity::Session(author, std::sync::Arc::new(claims))
+    }
+
+    /// The session author, for a session write.
+    pub fn session_author(&self) -> Option<AuthorSubject> {
+        match self {
+            WriteIdentity::Session(author, _) => Some(*author),
+            _ => None,
+        }
+    }
 }
 
 /// Exact branch selected by an insert or restore.
@@ -369,7 +450,7 @@ pub enum WriteTarget {
 }
 
 /// Options for inserts.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct InsertOptions {
     /// Caller-supplied row id, or a generated UUIDv7 row id when omitted.
     pub row_id: Option<RowUuid>,
@@ -384,7 +465,7 @@ pub struct InsertOptions {
 }
 
 /// Options for updates.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpdateOptions {
     /// Standalone-write identity. Transactions use the identity chosen when opened.
     pub identity: WriteIdentity,
@@ -395,7 +476,7 @@ pub struct UpdateOptions {
 }
 
 /// Options for upserts.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpsertOptions {
     /// Standalone-write identity. Transactions use the identity chosen when opened.
     pub identity: WriteIdentity,
@@ -406,7 +487,7 @@ pub struct UpsertOptions {
 }
 
 /// Options for deletes.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeleteOptions {
     /// Standalone-write identity. Transactions use the identity chosen when opened.
     pub identity: WriteIdentity,
@@ -417,7 +498,7 @@ pub struct DeleteOptions {
 }
 
 /// Options for restores.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RestoreOptions {
     /// Standalone-write identity. Transactions use the identity chosen when opened.
     pub identity: WriteIdentity,
@@ -614,11 +695,16 @@ pub enum Reason {
     /// updated, deleted, restored or re-created (code `WriteRejected`,
     /// SPEC 4 §4.11).
     RowErased,
+    /// This store refused to send a write again, or to pass it on, and does
+    /// not know whether its server applied it before (code `WriteRejected`,
+    /// SPEC 4 §4.3). Unlike after any other rejection, the write may be in
+    /// place: read the row before making it again.
+    OutcomeUnknown,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 24] = [
+    pub const ALL: [Reason; 25] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -643,6 +729,7 @@ impl Reason {
         Reason::Malformed,
         Reason::BaseTruncated,
         Reason::RowErased,
+        Reason::OutcomeUnknown,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -680,6 +767,7 @@ impl Reason {
             Reason::Malformed => "malformed",
             Reason::BaseTruncated => "base_truncated",
             Reason::RowErased => "row_erased",
+            Reason::OutcomeUnknown => "outcome_unknown",
         }
     }
 

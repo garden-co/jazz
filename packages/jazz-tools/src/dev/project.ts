@@ -8,7 +8,7 @@
  * the `jazz-tools` binary. Node only.
  */
 import { existsSync } from "node:fs";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { APP_FILE, PERMISSIONS_FILE, readAppProject } from "./app-files.js";
 import {
@@ -90,6 +90,10 @@ async function coverageWarnings(app: string, permissions: string): Promise<strin
  */
 export async function generateApp(options: GenerateOptions): Promise<GenerateResult> {
   const app = await loadTsApp(options.cwd, { loadModule: options.loadModule });
+  const startsOn = await newAppSystemPolicies(app);
+  if (startsOn !== undefined)
+    app.app.encryption = { ...app.app.encryption, systemPolicies: startsOn };
+  await refuseOlderSystemPolicies(app);
   const files = await writtenFiles(app);
   const warnings = [...app.warnings, ...(await coverageWarnings(files.app, files.permissions))];
   const targets: [string, string][] = [
@@ -144,9 +148,13 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
   // without `migrations create` is refused there), so it is written first;
   // if the bindings refuse, both files go back to what they were.
   let outcome: Awaited<ReturnType<typeof generateForDir>>;
+  let policiesFile: string | undefined;
+  // Said once, when jazz.app.json goes back.
+  if (app.back && stale.some(({ file }) => file === APP_FILE)) warnings.push(app.back);
   try {
     for (const { file, text } of stale) await writeFile(join(app.dir, file), text);
     outcome = await generateForDir(app.dir, { ...bindingsOptions, check: false });
+    if (startsOn !== undefined) policiesFile = await writeSystemPolicies(app, startsOn);
     await ensureFirstSnapshot(app, options.loadModule);
   } catch (error) {
     for (const { file, previous } of stale) {
@@ -154,6 +162,7 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
       if (previous === null) await rm(path, { force: true });
       else await writeFile(path, previous);
     }
+    if (policiesFile) await rm(policiesFile, { force: true });
     throw error;
   }
   return {
@@ -163,6 +172,77 @@ export async function generateApp(options: GenerateOptions): Promise<GenerateRes
     bindings: [...outcome.current, ...outcome.written],
     warnings: [...outcome.warnings, ...warnings],
   };
+}
+
+/**
+ * The system policies version a brand-new encrypted app starts on: the
+ * newest, when it has no `jazz.app.json`, no snapshots and no
+ * `migrations/system-policies.ts` yet. A new app has no rows to keep
+ * compatible with older clients, so it starts where `migrations create`
+ * would move it. An app that already has a `jazz.app.json` is never new,
+ * even with its `migrations/` missing (deleted, or left out of a checkout):
+ * only `migrations create` moves it. Undefined: the app keeps the version it
+ * records.
+ */
+async function newAppSystemPolicies(app: TsApp): Promise<number | undefined> {
+  if (existsSync(join(app.dir, APP_FILE))) return undefined;
+  const tooling = await migrationsTooling();
+  const migrationsDir = join(app.dir, MIGRATIONS_DIR);
+  if (existsSync(join(migrationsDir, tooling.SYSTEM_POLICIES_FILE))) return undefined;
+  if ((await tooling.listSnapshots(migrationsDir)).length > 0) return undefined;
+  if (Object.keys(tooling.encryptionEntries(app.app.tables as never)).length === 0)
+    return undefined;
+  const latest = await tooling.latestSystemPolicies();
+  return latest > 1 ? latest : undefined;
+}
+
+/** Writes `migrations/system-policies.ts` for `version`, returning its path. */
+async function writeSystemPolicies(app: TsApp, version: number): Promise<string> {
+  const tooling = await migrationsTooling();
+  const migrationsDir = join(app.dir, MIGRATIONS_DIR);
+  const path = join(migrationsDir, tooling.SYSTEM_POLICIES_FILE);
+  await mkdir(migrationsDir, { recursive: true });
+  await writeFile(path, tooling.systemPoliciesText(version));
+  return path;
+}
+
+/** The system policies version an app file names: 1, the first release's, when it names none. */
+function systemPoliciesOf(app: { encryption?: Record<string, unknown> } | undefined): number {
+  const version = app?.encryption?.systemPolicies;
+  return typeof version === "number" && Number.isInteger(version) && version >= 1 ? version : 1;
+}
+
+/**
+ * Refuses, even with `--force` or `--check`, to replace a `jazz.app.json` on
+ * a later system policies version than the app's TS gives: an app never
+ * moves back, and the server refuses a deploy that would. This happens when
+ * `migrations/system-policies.ts`, the only record of a `schema.ts` app's
+ * version, was deleted or edited.
+ */
+async function refuseOlderSystemPolicies(app: TsApp): Promise<void> {
+  const path = join(app.dir, APP_FILE);
+  if (!existsSync(path)) return;
+  let existing: { encryption?: Record<string, unknown> } | undefined;
+  try {
+    existing = JSON.parse(await readFile(path, "utf8"));
+  } catch {
+    return;
+  }
+  const before = systemPoliciesOf(existing);
+  const after = systemPoliciesOf(app.app);
+  if (after >= before) return;
+  const { SYSTEM_POLICIES_FILE } = await migrationsTooling();
+  const marker = `migrations/${SYSTEM_POLICIES_FILE}`;
+  const found = existsSync(join(app.dir, MIGRATIONS_DIR, SYSTEM_POLICIES_FILE))
+    ? `${marker} records version ${after}`
+    : `${marker} is missing`;
+  throw Object.assign(
+    new Error(
+      `${shown(app.dir, APP_FILE)} is on Jazz's system policies version ${before}, but ${found}, so this would move the app back to version ${after}. ` +
+        `An app never moves back, and the server refuses it. Restore ${marker} from version control, or run \`jazz-tools migrations create --name <name>\` to write it again.`,
+    ),
+    { code: "JAZZ_SYSTEM_POLICIES_MOVED_BACK" },
+  );
 }
 
 /** Whether two JSON texts hold the same value, keys in the same order (line endings and layout aside). */
@@ -177,7 +257,10 @@ function sameJson(left: string, right: string): boolean {
 /**
  * An app without snapshots gets one of its current schema, as alpha.64's
  * `validate` wrote it: the baseline the first `migrations create` diffs
- * against, so a schema change can always be migrated.
+ * against, so a schema change can always be migrated. It records no system
+ * policies version: `generate` moves no existing app (`migrations create`
+ * does; a brand-new one starts on the newest, {@link newAppSystemPolicies}),
+ * so the app file it just wrote stays current.
  */
 async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise<void> {
   const tooling = await migrationsTooling();
@@ -187,8 +270,11 @@ async function ensureFirstSnapshot(app: TsApp, loadModule?: LoadModule): Promise
     migrationsDir,
     currentTables: app.app.tables as Parameters<typeof tooling.createMigration>[0]["currentTables"],
     loadModule: loadModule ?? (await import("../schema-loader.js")).loadModule,
+    baselineOnly: true,
   });
 }
+
+type Tooling = Awaited<ReturnType<typeof migrationsTooling>>;
 
 export interface CreateMigrationOptions {
   cwd: string;
@@ -200,7 +286,10 @@ export interface CreateMigrationOptions {
 
 export interface CreateMigrationResult {
   dir: string;
-  /** Whether a migration was written (false: the schema is the latest snapshot's). */
+  /**
+   * Whether anything was written (false: the schema is the latest snapshot's
+   * and the app is on the newest system tables and system policies).
+   */
   changed: boolean;
   /** The migration stub written, if any. */
   file?: string;
@@ -208,6 +297,40 @@ export interface CreateMigrationResult {
   snapshot?: string;
   /** What the stub leaves to resolve. */
   todos: string[];
+  /** That the app moved to newer system tables or system policies. */
+  note?: string;
+  /** What to say when the schema is an earlier version again. */
+  back?: string;
+}
+
+/**
+ * The version `jazz.app.json` holds: the last one `generate` took. Undefined
+ * without a file `generate` wrote: one edited by hand says nothing about the
+ * app's history.
+ */
+async function generatedVersion(
+  dir: string,
+): Promise<Parameters<Tooling["createMigration"]>[0]["generated"]> {
+  const path = join(dir, APP_FILE);
+  if (!existsSync(path)) return undefined;
+  const text = await readFile(path, "utf8");
+  try {
+    if ((await verifyGenerated(text)) !== "match") return undefined;
+    const app = JSON.parse(text);
+    // A migration without `to` leads to the current version.
+    const into = ((app.migrations ?? []) as { from: string; to?: string }[]).filter(
+      ({ to }) => !to,
+    );
+    return {
+      tables: app.tables,
+      systemTablesVersion: app.systemTablesVersion ?? 1,
+      history: Object.keys(app.history ?? {}),
+      ...(into.length === 1 ? { follows: into[0]!.from } : {}),
+    };
+  } catch {
+    // Conflict markers, say: `generate` reports a file it can't read.
+    return undefined;
+  }
 }
 
 /**
@@ -232,6 +355,7 @@ export async function createAppMigration(
     currentTables: app.app.tables as Parameters<typeof tooling.createMigration>[0]["currentTables"],
     name: options.name,
     loadModule: options.loadModule ?? loadModule,
+    generated: await generatedVersion(app.dir),
   });
   return {
     dir: app.dir,
@@ -239,6 +363,8 @@ export async function createAppMigration(
     ...(result.file ? { file: join(migrationsDir, result.file) } : {}),
     ...(result.snapshot ? { snapshot: join(migrationsDir, result.snapshot) } : {}),
     todos: result.todos ?? [],
+    ...(result.note ? { note: result.note } : {}),
+    ...(result.back ? { back: result.back } : {}),
   };
 }
 

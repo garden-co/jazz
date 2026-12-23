@@ -232,6 +232,36 @@ describe("thin client", () => {
       .toEqual(["from the replica", "from thin"]);
   }, 60_000);
 
+  it("reads the server as of a past time, thin and local-first alike", async () => {
+    const server = await startServer();
+    const secret = formatAuthSecret(new Uint8Array(32).fill(5));
+    const thin = await thinDb(server, secret);
+    const written = thin.insert(app.notes, { text: "then", done: false });
+    await written.wait({ tier: "global" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const then = new Date();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await thin.update(app.notes, written.value.id, { text: "now" }).wait({ tier: "global" });
+
+    const local = await createLocalFirstDb(
+      await localAccountConfig(server.appId, server.url, secret),
+    );
+    opened.push(local);
+    for (const db of [thin, local]) {
+      const past = await db.allAsOf(app.notes, then);
+      expect(past.rows.map((row) => row.text)).toEqual(["then"]);
+      expect(past.asOf).toEqual(then);
+      const one = await db.oneAsOf(app.notes.where({ id: written.value.id }), then);
+      expect(one.row?.text).toBe("then");
+      expect((await db.all(app.notes, { tier: "remote" })).map((row) => row.text)).toEqual(["now"]);
+      // Before anything was written, and after the server's latest commit.
+      expect((await db.allAsOf(app.notes, 0)).rows).toEqual([]);
+      const later = await db.allAsOf(app.notes, Date.now() + 60_000);
+      expect(later.rows.map((row) => row.text)).toEqual(["now"]);
+      expect(later.asOf.getTime()).toBeLessThanOrEqual(Date.now());
+    }
+  }, 60_000);
+
   // A first visit offline (or an outage): there is nothing to prefetch, and
   // holding the upgrade would keep a guest's writes in memory only.
   it("doesn't hold the upgrade for a server that doesn't answer", async () => {
@@ -516,6 +546,75 @@ describe("thin client", () => {
       branch: "draft",
       title: "Hi world",
     });
+  }, 60_000);
+
+  // A server that answers without FEATURE_TEXT_AFFIX_PREDICATES can't decode
+  // a starts/ends-with read: it is refused here, unsent; other reads go on.
+  it("refuses a starts/ends-with read when the server did not negotiate it", async () => {
+    const server = await startServer();
+    const current = await thinDb(server);
+    await current.insert(app.notes, { text: "Hello world", done: false }).wait({ tier: "global" });
+    expect(
+      (await current.all(app.notes.where({ text: { startsWith: "Hello" } }))).map(
+        (row) => row.text,
+      ),
+    ).toEqual(["Hello world"]);
+
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const older = await thinDb(server);
+    await older.insert(app.notes, { text: "Hi world", done: false }).wait({ tier: "global" });
+    await expect(older.all(app.notes.where({ text: { endsWith: "world" } }))).rejects.toThrow(
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+    expect(
+      (await older.all(app.notes.where({ text: { contains: "world" } }))).map((row) => row.text),
+    ).toEqual(["Hi world"]);
+    // A live query is refused the same way.
+    const errors: unknown[] = [];
+    const unsubscribe = older.subscribe(app.notes.where({ text: { startsWith: "Hi" } }), {
+      onUpdate: () => {},
+      onError: (error) => errors.push(error),
+    });
+    await expect.poll(() => errors.length, { timeout: 10_000 }).toBe(1);
+    expect(String(errors[0])).toContain(
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+    unsubscribe();
+  }, 60_000);
+
+  // An OR group in a hand-built query reaches the
+  // server, which ANDs it with the read policy: an alternative that holds
+  // for every row does not show another user's notes; `{ or: [] }` holds
+  // for none.
+  it("an OR group in a thin read cannot widen the read policy", async () => {
+    const server = await startServer();
+    const alice = await thinDb(server);
+    const bob = await thinDb(server);
+    await alice.insert(app.notes, { text: "alice secret", done: false }).wait({ tier: "global" });
+    await bob.insert(app.notes, { text: "bob note", done: false }).wait({ tier: "global" });
+    const withConditions = (conditions: unknown[]) => {
+      const query = app.notes.where({});
+      const built = JSON.parse(query._build());
+      built.conditions = conditions;
+      return Object.assign(Object.create(Object.getPrototypeOf(query)), query, {
+        _build: () => JSON.stringify(built),
+      }) as typeof query;
+    };
+    const texts = async (conditions: unknown[]) =>
+      (await bob.all(withConditions(conditions))).map((row) => row.text).sort();
+    expect(await texts([{ or: [[]] }])).toEqual(["bob note"]);
+    expect(
+      await texts([
+        {
+          or: [
+            [{ column: "text", op: "startsWith", value: "alice" }],
+            [{ column: "text", op: "endsWith", value: "" }],
+          ],
+        },
+      ]),
+    ).toEqual(["bob note"]);
+    expect(await texts([{ or: [] }])).toEqual([]);
+    expect(await texts([{ or: [[{ column: "text", op: "startsWith", value: "%" }]] }])).toEqual([]);
   }, 60_000);
 
   // As for an encrypted refusal: once a transaction's branch-view edit is

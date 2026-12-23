@@ -8,6 +8,7 @@ import { onVercelHost, vercelWebSocketUpgrade } from "./vercel-host.js";
 import { newTokenSecret } from "./inspect.js";
 import type { CoreSocket, JazzCore, JazzCoreOpenContext, JazzProvider } from "./core-provider.js";
 import { logStoreOpened } from "./store-log.js";
+import { checkReadWorkers, type ReadWorkers } from "./read-workers.js";
 
 class SqliteProvider implements JazzProvider {
   assertSupportedEnvironment() {
@@ -27,6 +28,7 @@ class SqliteProvider implements JazzProvider {
   constructor(
     readonly path: string,
     readonly blobs: BlobStore,
+    readonly readWorkers?: ReadWorkers,
   ) {}
   get key() {
     return `sqlite:${resolve(this.path)}`;
@@ -35,6 +37,11 @@ class SqliteProvider implements JazzProvider {
     if (!isDeepStrictEqual(this.blobs, next.blobs)) {
       throw new Error(
         `createJazz(): ${this.key} is already open in this process with other store settings; restart the process to change the blob store`,
+      );
+    }
+    if (this.readWorkers !== next.readWorkers) {
+      throw new Error(
+        `createJazz(): ${this.key} is already open in this process with other store settings; restart the process to change readWorkers`,
       );
     }
   }
@@ -68,9 +75,19 @@ class MemoryProvider implements JazzProvider {
  * while the core is open); a second one fails with "already open". It
  * refuses to start on serverless hosts with no lasting disk (Vercel, AWS
  * Lambda, Netlify): use `vercel()` or `remote()` there.
+ *
+ * `readWorkers` (experimental) sets how many read workers answer thin
+ * clients' one-shot queries beside the store thread (see {@link ReadWorkers}); it wins over
+ * `JAZZ_READ_WORKERS`. Unset, the variable decides, else there are none.
+ * `"auto"` runs one in this process.
  */
-export function sqlite(options: { path: string; blobs: BlobStore }): SqliteProvider {
+export function sqlite(options: {
+  path: string;
+  blobs: BlobStore;
+  readWorkers?: ReadWorkers;
+}): SqliteProvider {
   refuseStoreAppId("sqlite", options);
+  const readWorkers = checkReadWorkers("sqlite", options.readWorkers);
   const { blobs } = options;
   if (
     blobs !== "sqlite" &&
@@ -83,7 +100,7 @@ export function sqlite(options: { path: string; blobs: BlobStore }): SqliteProvi
     );
   }
   validateBlobCredentials(blobs);
-  return new SqliteProvider(options.path, blobs);
+  return new SqliteProvider(options.path, blobs, readWorkers);
 }
 
 /**
@@ -127,6 +144,9 @@ async function openInProcessCore(
     ...(context.encryptionClassicalKeys === undefined
       ? {}
       : { encryptionClassicalKeys: context.encryptionClassicalKeys }),
+    ...(store.kind === "sqlite" && store.readWorkers !== undefined
+      ? { readWorkers: store.readWorkers }
+      : {}),
     storage:
       store.kind === "sqlite"
         ? {

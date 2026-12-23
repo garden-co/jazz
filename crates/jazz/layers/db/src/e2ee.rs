@@ -106,7 +106,9 @@ pub trait E2eeHooks {
         let _ = rows;
     }
 
-    /// Called before the host releases this client's refused transaction.
+    /// Called when the authority's refusal of this client's transaction is
+    /// applied, before another write is sealed, and again before the host
+    /// releases the refused transaction.
     fn transaction_refused(&self, _ops: &[crate::db::WireOp], _error: &Error) {}
 
     /// Open the rows of one read in place: decrypt each encrypted cell,
@@ -301,8 +303,7 @@ pub struct ReadSite<'a> {
     pub lens_defaults: &'a BTreeMap<String, Value>,
     /// What the store holds toward the effective value of each encrypted
     /// text cell of the rows whose origin has a mark (protocol §5.7, core
-    /// hooks H12). A cell not in it reads as stored. Empty without the
-    /// `e2ee-text-merge` gate.
+    /// hooks H12). A cell not in it reads as stored.
     pub merges: &'a MergeCells,
 }
 

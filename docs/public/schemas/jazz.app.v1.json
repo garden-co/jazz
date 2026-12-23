@@ -101,6 +101,11 @@
         "mechanisms": {
           "description": "The mechanism selection and allow-list. The client runtime requires an object when this setting is present. See configure in crates/jazz-e2ee-client/src/mechanisms.rs."
         },
+        "systemPolicies": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The version of the policies Jazz derives for its system tables. 1, the first release's, when omitted. `migrations create` moves it to the newest version; a released version never changes."
+        },
         "$comment": {
           "type": "string"
         }
@@ -201,6 +206,26 @@
               }
             ]
           }
+        },
+        "sharding": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": { "kind": { "const": "root" } }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "column", "root"],
+              "properties": {
+                "kind": { "const": "routed" },
+                "column": { "type": "string" },
+                "root": { "type": "string" }
+              }
+            }
+          ]
         },
         "branchBy": {
           "type": "array",
@@ -680,7 +705,7 @@
     "migration": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["from"],
+      "anyOf": [{ "required": ["from"] }, { "required": ["to"] }],
       "properties": {
         "name": {
           "type": "string",
@@ -691,7 +716,7 @@
         },
         "from": {
           "type": "string",
-          "description": "A version of `history`."
+          "description": "A version of `history`; absent means the current tables, which the app went back to from `to`."
         },
         "to": {
           "type": "string",

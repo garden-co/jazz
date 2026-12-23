@@ -1915,7 +1915,7 @@ fn a_backends_streamed_upload_for_a_session_reaches_the_server() {
             row(1),
             cells,
             "blob",
-            jazz::db::WriteIdentity::Session(user(5)),
+            jazz::db::WriteIdentity::session(user(5), Default::default()),
             None,
             None,
             None,
@@ -2139,7 +2139,10 @@ fn a_snapshot_read_naming_a_held_commit_waits_for_it() {
         wait: None,
         view: Box::new(ReadViewSourceSpec::Snapshot { snapshot }),
         since: None,
-        span: ReadSpan::Once { at: None },
+        span: ReadSpan::Once {
+            at: None,
+            mode: None,
+        },
     });
     let reply = || {
         down.borrow().iter().find_map(|message| match message {
@@ -3741,7 +3744,10 @@ fn session_read(up: &Wire, id: u64, query: Query) {
         wait: None,
         view: Box::new(ReadViewSourceSpec::Current),
         since: None,
-        span: ReadSpan::Once { at: None },
+        span: ReadSpan::Once {
+            at: None,
+            mode: None,
+        },
     });
 }
 
@@ -4827,7 +4833,10 @@ fn wire_snapshot_read_ships_draft(rule: HistoryPolicy) -> bool {
         wait: None,
         view: Box::new(ReadViewSourceSpec::Snapshot { snapshot }),
         since: None,
-        span: ReadSpan::Once { at: None },
+        span: ReadSpan::Once {
+            at: None,
+            mode: None,
+        },
     });
     for _ in 0..4 {
         block_on(server.tick()).unwrap();

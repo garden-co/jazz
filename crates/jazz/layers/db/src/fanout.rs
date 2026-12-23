@@ -1540,7 +1540,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
-    fn compile_tracked(
+    pub(super) fn compile_tracked(
         &self,
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
@@ -1558,7 +1558,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 namespace,
             )
             .compile_query(&prepared.query, read.include_deleted)?;
-        self.refuse_latest_only_cut(&compiled, read)?;
+        self.refuse_unanswerable_read(&compiled, read)?;
         let used = claims.used.get() || policy.as_ref().is_some_and(|p| p.used.get());
         Ok((compiled, used))
     }
@@ -3365,6 +3365,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return;
         };
         let policies = schema.policy_schema();
+        // Checked with the claims the result is read with.
+        let reader = group.identity.map(|author| Principal {
+            author,
+            claims: group
+                .prepared
+                .fixed_claims_for(author)
+                .cloned()
+                .map(Arc::new),
+        });
         for out in updated {
             let Some(before) = prior.get(&out.row.id) else {
                 continue;
@@ -3421,7 +3430,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         out.row.id,
                         column,
                         (from, to),
-                        group.identity,
+                        reader.as_ref(),
                         policies,
                     )
                     .await
@@ -4533,6 +4542,7 @@ pub(crate) fn view_masks<'t>(
             base_cut: None,
         }),
         cut: view.base_cut.clone(),
+        in_transaction: read.in_transaction,
         splices: Vec::new(),
         local_only: read.local_only,
     };

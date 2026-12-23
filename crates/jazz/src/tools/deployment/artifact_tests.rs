@@ -2199,6 +2199,30 @@ fn a_version_whose_rows_pass_unchanged_needs_no_written_migration() {
 }
 
 #[test]
+fn a_migration_from_the_current_version_leads_to_one_the_app_went_back_from() {
+    let file = r#"{ "format": 1,
+        "tables": { "todos": { "columns": { "title": "string" } } },
+        "history": { "later": { "tables": { "todos": { "columns": { "title": "string", "note": "string?" } } } } },
+        "migrations": [{ "to": "later", "migrate": { "todos": { "note": { "add": "string" } } } }] }"#;
+    let app = load_app(file.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(app.stranded().is_empty(), "{:?}", app.stranded());
+    assert_eq!(load_client(file.as_bytes()).unwrap().schemas.len(), 2);
+    let [migration] = app.migrations() else {
+        panic!("one migration");
+    };
+    assert_eq!(migration.from_hash, app.current_hash().to_string());
+    assert_ne!(migration.to_hash, migration.from_hash);
+
+    // Neither end named says nothing.
+    let neither = file.replace(r#""to": "later", "#, "");
+    let error = load_app(neither.as_bytes()).unwrap_err().to_string();
+    assert!(
+        error.contains("migrations[0]: a migration needs `from`, a version of `history`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn todo_is_only_a_placeholder_where_the_tools_write_one() {
     let file = |extra: &str| {
         format!(
@@ -2435,6 +2459,59 @@ fn keys(list: &[&str]) -> BTreeSet<String> {
         .filter(|k| !matches!(**k, "slices" | "tsOnly" | "format"))
         .map(|k| k.to_string())
         .collect()
+}
+
+/// Alice's routing declarations survive rewriting and reach the deployed schema.
+/// Exercise the JSON boundary directly because the artifact format is the contract.
+#[test]
+fn app_sharding_survives_rewrite() {
+    let written = write(todo_server()).unwrap();
+    let mut app: serde_json::Value = serde_json::from_str(&written.app).unwrap();
+    app["tables"]["todos"]["columns"]["project"] = serde_json::json!("uuid");
+    let without = load(
+        &serde_json::to_vec(&app).unwrap(),
+        written.permissions.as_bytes(),
+    )
+    .unwrap();
+    let sharding = serde_json::json!({
+        "projects": { "kind": "root" },
+        "todos": { "kind": "routed", "column": "project", "root": "projects" }
+    });
+    for name in ["projects", "todos"] {
+        app["tables"][name]["sharding"] = sharding[name].clone();
+    }
+    let rewritten = rewrite(
+        &serde_json::to_vec(&app).unwrap(),
+        written.permissions.as_bytes(),
+        Some("test"),
+    )
+    .unwrap();
+    let after: serde_json::Value = serde_json::from_str(&rewritten.app).unwrap();
+    assert!(after.get("sharding").is_none());
+    for name in ["projects", "todos"] {
+        assert_eq!(after["tables"][name]["sharding"], sharding[name]);
+    }
+    let loaded = load(rewritten.app.as_bytes(), rewritten.permissions.as_bytes()).unwrap();
+    assert_ne!(loaded.current_hash(), without.current_hash());
+    assert_ne!(loaded.bundle(), without.bundle());
+    assert_eq!(loaded.codegen().sharding.len(), 2);
+    let body = loaded.deployment_body(false);
+    assert_eq!(
+        body["schemas"][0]["schema"]["tables"]["todos"]["sharding"],
+        sharding["todos"]
+    );
+    let before = crate::schema::JazzSchema::new(without.current_schema()).unwrap();
+    let current = crate::schema::JazzSchema::new(loaded.current_schema()).unwrap();
+    assert_ne!(current.version_id(), before.version_id());
+    assert_eq!(
+        rewritten,
+        rewrite(
+            rewritten.app.as_bytes(),
+            rewritten.permissions.as_bytes(),
+            Some("test")
+        )
+        .unwrap()
+    );
 }
 
 #[test]
@@ -3683,6 +3760,7 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: Default::default(),
+                sharding: None,
                 branch_by: Vec::new(),
                 history: Default::default(),
             },

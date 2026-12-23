@@ -60,6 +60,12 @@ impl SpaceWatch {
         }
     }
 
+    /// Whether this device's own member rows or deliveries changed since
+    /// the last sync read them.
+    fn take_in(&mut self) -> bool {
+        self.own.iter_mut().any(|(_, rows)| rows.take_in(row_space))
+    }
+
     pub(super) fn covers_delivery(&self, space: &SpaceAddress) -> bool {
         self.interest.contains(space) && !self.unserved.contains(space)
     }
@@ -208,7 +214,7 @@ fn own_deliveries_query(
     }
 }
 
-async fn local_members(
+pub(crate) async fn local_members(
     db: &Db,
     space: &SpaceAddress,
 ) -> Result<Vec<jazz::db::CurrentRow>, ClientError> {
@@ -531,6 +537,13 @@ impl E2eeClient {
                 ready.insert(space);
                 done.push(row);
             } else if self.shared.now().duration_since(staged) >= MEMBER_CHANGE_WAIT {
+                // Never committed: nothing to deliver for it.
+                self.shared.added_members.borrow_mut().settle_row(
+                    row,
+                    crate::state::MemberDelivery::Pending(
+                        "database: the member row was not committed".to_owned(),
+                    ),
+                );
                 done.push(row);
             }
         }
@@ -648,7 +661,10 @@ impl E2eeClient {
 
     /// The rest of each rotation of this device whose retry is due, as the
     /// sync serves it: the space's acquisition, then its batches. A failure
-    /// counts as a failed attempt and is told, as in the sync.
+    /// counts as a failed attempt and is told, as in the sync. A rotation
+    /// with every delivery sent keeps its author's step for the next sync,
+    /// and one whose rest is sent here leaves it to that sync too: no pass
+    /// follows.
     async fn serve_due_rotations(&self, db: &Db) {
         if !self.shared.keys.borrow().online {
             return;
@@ -660,12 +676,17 @@ impl E2eeClient {
             .borrow()
             .pending_deliveries
             .iter()
-            .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at))
+            .filter(|(_, pending)| {
+                !pending.accounts.is_empty() && pending.retry_at.is_none_or(|at| now >= at)
+            })
             .map(|(space, _)| space.clone())
             .collect();
         for space in due {
             let served = match self.acquire_full(db, &space).await {
-                Ok(_) => self.finish_rotation(db, &space).await.map(|_| ()),
+                Ok(_) => self
+                    .finish_rotation(db, &space)
+                    .await
+                    .map(|sent| self.queue_author_step(&space, sent)),
                 Err(error) => {
                     self.rotation_attempt_failed(&space);
                     Err(error)
@@ -675,6 +696,21 @@ impl E2eeClient {
                 self.tell_delivery_failed(&space, &error);
             }
         }
+    }
+
+    /// Whether something the next [`E2eeClient::sync_spaces`] serves arrived
+    /// after the last one looked: a sync waits for the server's answers, and
+    /// what comes in meanwhile (a delivery behind the position it reads at)
+    /// wakes nothing by itself.
+    pub(crate) fn sync_owed(&self, watch: &mut SpaceWatch) -> bool {
+        self.shared.notice_member_changes();
+        let members_changed = !self
+            .shared
+            .member_watch
+            .borrow()
+            .changed
+            .is_disjoint(&watch.interest);
+        watch.take_in() || members_changed
     }
 
     /// Acquires the keys of every space of interest (see
@@ -754,6 +790,12 @@ impl E2eeClient {
         let members_changed = std::mem::take(&mut self.shared.member_watch.borrow_mut().changed);
         let mut served = committed;
         served.extend(member_passes.iter().cloned());
+        // Spaces with added members the app waits for whose targeted pass
+        // is due: rows waited for since the last one. One that settled
+        // none waits for the space's retry.
+        if self.shared.keys.borrow().online {
+            served.extend(self.shared.added_members.borrow().due_spaces());
+        }
         for (table, stream) in &mut watch.own {
             let (changed, _) = stream.changes(row_space);
             if *table == rows::SPACE_DELIVERIES {
@@ -766,21 +808,26 @@ impl E2eeClient {
         watch.interest.clone_from(&interest);
         watch.unserved.retain(|space| interest.contains(space));
         served.extend(members_changed.intersection(&interest).cloned());
-        // Rotations this device made with members left to deliver to,
-        // each due now or after its retry wait (protocol §3.5).
-        let pending_deliveries: BTreeSet<SpaceAddress> = if self.shared.keys.borrow().online {
-            let now = self.shared.now();
-            self.shared
-                .member_watch
-                .borrow()
-                .pending_deliveries
-                .iter()
-                .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at))
-                .map(|(space, _)| space.clone())
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        // Rotations this device made, each due now or after its retry wait
+        // (protocol §3.5): with members left to deliver to, or with all of
+        // them served and only the author's step left.
+        let (pending_deliveries, author_steps): (BTreeSet<SpaceAddress>, BTreeSet<SpaceAddress>) =
+            if self.shared.keys.borrow().online {
+                let now = self.shared.now();
+                let watch = self.shared.member_watch.borrow();
+                let due = watch
+                    .pending_deliveries
+                    .iter()
+                    .filter(|(_, pending)| pending.retry_at.is_none_or(|at| now >= at));
+                let (rest, done): (Vec<_>, Vec<_>) =
+                    due.partition(|(_, pending)| !pending.accounts.is_empty());
+                (
+                    rest.into_iter().map(|(space, _)| space.clone()).collect(),
+                    done.into_iter().map(|(space, _)| space.clone()).collect(),
+                )
+            } else {
+                Default::default()
+            };
         // A space served only because its rotation's retry came due runs
         // that batch alone, which reads only its accounts' histories: the
         // pass would read every member's (protocol §3.5).
@@ -838,19 +885,49 @@ impl E2eeClient {
             // would wait for the next sync trigger and never give up.
             if pending_deliveries.contains(&space) {
                 if state.is_ok() {
-                    if let Err(error) = self.finish_rotation(db, &space).await {
-                        state = Err(error);
+                    // The rest is sent: its author's step is queued, so a
+                    // step that completed before it does not count once the
+                    // rest sent a delivery. A pass that follows may run it;
+                    // one that ran alone leaves it to the next sync.
+                    match self.finish_rotation(db, &space).await {
+                        Err(error) => state = Err(error),
+                        Ok(sent) => self.queue_author_step(&space, sent),
                     }
                 } else {
                     self.rotation_attempt_failed(&space);
                 }
             }
+            // The accounts member rows of this client's writes added get a
+            // targeted pass of their own first, which settles whoever waits
+            // for those rows at the global tier; the full pass follows.
+            // Its failure is the space's pass failing: the full pass waits
+            // for the retry.
+            let mut targeted_failed = None;
+            let mut targeted = BTreeMap::new();
+            if !retry_only.contains(&space)
+                && self.shared.added_members.borrow().has_targets(&space)
+            {
+                (targeted_failed, targeted) =
+                    self.serve_added(db, &space, &state, needs_pass).await;
+            }
             // The pass: members that lack a version this device holds.
             let pass = needs_pass && !retry_only.contains(&space);
             let mut passed = None;
-            if pass {
+            if pass && let Some(error) = targeted_failed {
+                if state.is_ok() {
+                    state = Err(error);
+                }
+            } else if pass {
+                // The rows queued before the pass reads leave the queue
+                // once it served the space.
+                let queued = self.shared.added_members.borrow().queued_rows(&space);
                 match self.deliver_pass_served(db, &space).await {
-                    Ok(outcome) => passed = Some(outcome),
+                    Ok(outcome) => {
+                        if outcome == PassOutcome::Served {
+                            self.shared.added_members.borrow_mut().pass_ran(&queued);
+                        }
+                        passed = Some(outcome);
+                    }
                     Err(error) => {
                         if state.is_ok() {
                             state = Err(error);
@@ -895,6 +972,16 @@ impl E2eeClient {
                     .capped_passes
                     .insert(space.clone(), lacking);
             }
+            // Rows waited for while this space's passes ran wait for a
+            // targeted pass of their own, now.
+            if self
+                .shared
+                .added_members
+                .borrow()
+                .has_targets_beyond(&space, &targeted)
+            {
+                self.owe_member_pass(&space);
+            }
             // An acquisition that failed before a pass this sync owed the
             // space (it was not served only for its rotation's retry) is a
             // failed pass: the pass never ran.
@@ -927,7 +1014,7 @@ impl E2eeClient {
             // Rows written under a refused creation's key, now that the real
             // key may be held (protocol §3.2).
             if state.is_ok()
-                && self.holds_refused_key(&space)
+                && self.may_need_repair(&space)
                 && let Err(error) = self.repair_auto(db, &space).await
             {
                 state = Err(error);
@@ -940,6 +1027,53 @@ impl E2eeClient {
                 }
             }
             results.push((db_address(&space), state));
+        }
+        // Rotations with every delivery sent: the author's step, unless one
+        // completed since it was queued at the rotation's version or a later
+        // one (a pass over the space may just have run it). A pass that
+        // served the space without completing it (it skipped, failed or
+        // stopped at its bound) does not count, nor does a step completed
+        // for an earlier version or on another root or branch. It is not a
+        // delivery, so it is not in the results, and it runs once: a
+        // failure is reported and left to the next pass. The step stays
+        // queued while it runs, so a sync dropped meanwhile leaves it to
+        // the next one.
+        for space in author_steps {
+            let version = {
+                // A rotation since then has a rest of its own to keep.
+                let watch = self.shared.member_watch.borrow();
+                match watch.pending_deliveries.get(&space) {
+                    Some(pending) if pending.accounts.is_empty() => pending.version.clone(),
+                    _ => continue,
+                }
+            };
+            // A completion on another root or branch of the space never
+            // counts, nor one when the rotation's version is not known.
+            let (completed, seen) = {
+                let keys = self.shared.keys.borrow();
+                (
+                    version
+                        .as_ref()
+                        .is_some_and(|version| keys.author_step_covers(&space, version)),
+                    keys.author_step_seen(&space),
+                )
+            };
+            if !completed {
+                self.compact_after_rotation(db, &space, version.as_ref(), seen)
+                    .await;
+            }
+            // Taken off only now, and only while it is the same step: a
+            // newer rotation's entry, or one whose rest committed more
+            // deliveries meanwhile, stays queued.
+            let unchanged = self.shared.keys.borrow().author_step_seen(&space) == seen;
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if unchanged
+                && watch.pending_deliveries.get(&space).is_some_and(|pending| {
+                    pending.accounts.is_empty() && pending.version == version
+                })
+            {
+                watch.pending_deliveries.remove(&space);
+            }
         }
         // What was acquired may have moved a space's current version.
         self.refresh_shared(db, watch, &interest).await?;

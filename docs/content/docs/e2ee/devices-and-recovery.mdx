@@ -138,6 +138,14 @@ export const jazz = createJazz({
   keys and asks to join again as a new device (status `"reenrolled"`), which you approve as usual.
   A recovery key that never published can't approve a device either.
 
+Moving an existing account to a post-quantum key, under `"unpublished-only"` or `"refuse"`, needs
+`encryption.systemPolicies` 2: see
+[moving your app to 2](/docs/e2ee/sharing-and-keys#old-key-deliveries). On 1, an account keeps its
+classical key and its clients report `post-quantum-rotation-needs-system-policies`; accounts
+created under `"refuse"` start with a post-quantum key either way. Under `"refuse"`, members seal
+no new space keys to a classical account key and a frozen device stays in its account, so move
+the app to 2 before you raise the setting.
+
 `createJazz` sends the setting to its core when it starts, and the core keeps it. The option only
 ever raises the core's setting (`"accept"`, then `"unpublished-only"`, then `"refuse"`): a backend
 that starts with a less strict value, such as an old deployment or a preview, leaves the stricter one
@@ -159,6 +167,30 @@ setting's rules. `encryption.classicalKeys` is separate from `deviceAccounts.cla
 decides which device accounts may still sign in with their Ed25519 key alone
 ([Post-quantum sign-in](/docs/setup/auth/device-accounts#post-quantum-sign-in)); they share names and values but
 don't affect each other.
+
+The first encrypted account decides even when a client on an older release wrote it, as does the
+first encrypted row of an existing app whose encryption tables are still empty. That client is then
+refused, and once updated its device is frozen: it was enrolled before the setting and never
+published. If it is the account's only device, no other device moves the account to a new key, so it
+stays frozen. To keep older clients, set `"accept"` from the start (above), for
+`deviceAccounts.classicalKeys` too if they use device accounts. With `remote()`, `vercel()` or
+Durable Objects, deploy the backend before clients can reach the new core.
+
+To recover devices frozen this way, on `encryption.systemPolicies` 2:
+
+1. Lower the setting once, on purpose: `jazz.encryption.setClassicalKeys("unpublished-only")`, and
+   `jazz.deviceAccounts.setClassicalKeys("unpublished-only")` if they use device accounts.
+2. Let those users open the updated app. A device is no longer frozen for what comes after the
+   lowering: it publishes its keys, moves its account to a post-quantum key and can approve devices
+   again.
+3. Optionally raise it back to `"refuse"`, once `await jazz.encryption.keyCounts()` shows
+   `unpublished: 0` (and `jazz.deviceAccounts.keyCounts()` too, if you lowered it). The recovered
+   accounts keep working. Raising freezes again every active device that hasn't published by then,
+   including devices that clients on older releases enrolled while the setting was lowered; one
+   that is its account's only device stays frozen until you lower it again.
+
+On system policies 1, a device publishes but its account keeps its classical key, so move the app to
+2 before you raise the setting again.
 
 `await jazz.encryption.keyCounts()` answers
 `{ total, published, unpublished, unverified, classicalKeys }`: how many active devices have
@@ -192,6 +224,9 @@ These reports, from `onReport`, tell you about the upgrade:
 - `post-quantum-keys-refused`: the core refused this device's post-quantum keys, or the move of the
   account to a post-quantum key, with a `reason`. The device keeps its classical keys and tries again
   on its next run.
+- `post-quantum-rotation-needs-system-policies`: the account should move to a post-quantum key,
+  but the app is on system policies `version` (1), which doesn't allow it. Nothing is written,
+  and the account keeps its classical key until the app is on `required` (2) or later.
 - `post-quantum-key-mismatch`: the post-quantum key that counts for this device or one of the
   account's recovery keys (`subjectKind`, `subjectId`, `mechanism`) isn't the one it derives,
   because something holding this device's or recovery key's classical key wrote another one first.

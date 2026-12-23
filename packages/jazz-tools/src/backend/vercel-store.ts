@@ -10,13 +10,13 @@ import type { BackendLinkDemand, JazzCore } from "./core-provider.js";
 import { posix } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { JazzCoreSocketEvent } from "jazz-napi";
+import type { BlobStore } from "./blobs.js";
 import {
-  type BlobStore,
   resolveVercelBlob,
   resolveVercelS3,
   type VercelBlob,
   type VercelS3,
-} from "./blobs.js";
+} from "../vercel/blobs.js";
 import { routeJazzCoreClient } from "./core-provider.js";
 import type {
   DeferredConnectWebSocket,
@@ -45,6 +45,7 @@ import {
 } from "./vercel-handover-driver.js";
 import { optionalPeerImportError } from "./optional-peer.js";
 import { logStoreOpened } from "./store-log.js";
+import type { ReadWorkers } from "./read-workers.js";
 import { accountAppId } from "../accounts/local-first.js";
 
 const VERCEL_CORE_PORT = 1625;
@@ -113,6 +114,16 @@ export interface VercelStoreOptions {
   blobs: BlobStore;
   /** vCPUs for the core (2 GB of memory each). Defaults to 1. Fixed at creation. */
   vcpus?: number;
+  /**
+   * Experimental.
+   * Read workers beside the core's store thread, so a slow query holds up
+   * neither writes nor other users' reads (see {@link ReadWorkers}).
+   * Unset, `"off"`. `"auto"` runs one per vCPU, at least 2 and at most 4; the
+   * core closes them under memory pressure. Applies from the core's next start (a
+   * running core keeps its workers), and in dev to the default `local`
+   * store.
+   */
+  readWorkers?: ReadWorkers;
   /** Drive size in bytes. Defaults to 10 GiB. Fixed at creation. */
   maxDriveBytes?: number;
   /**
@@ -130,6 +141,14 @@ export interface VercelStoreOptions {
    * the core through its first Sandbox, which forwards to the live one.
    */
   rotateAfterMs?: number;
+  /**
+   * Read the core's store into memory right after it starts, in parallel
+   * and while it already serves, up to 70% of its memory. A Drive reads a
+   * cold store slowly, page by page, so without it queries can be slow, and
+   * time out, for minutes after a start of a large store. Defaults to
+   * `true`; `false` turns it off.
+   */
+  warm?: boolean;
   /**
    * Where the core comes from: an npm tarball of
    * `@garden-co/jazz-napi-linux-x64-gnu`, the Node addon the Sandbox runs
@@ -581,6 +600,7 @@ export function startScript(
   root = "",
   /** The core's Sandbox name, for its memory warning. */
   core?: string,
+  start: CoreStartOptions = {},
 ): string {
   const trustLine = `${trust.issuer} ${trust.audience} ${trust.subject}`;
   return `#!/bin/bash
@@ -674,7 +694,7 @@ date +%s > "$run/jazz.launched"
 exec 9>&-
 # The core admits only the deploying function's own workload.${blobsSetup(blobs)}
 exec node -e ${shellQuote(CORE_LAUNCHER)} "$addon" "$app_id" ${shellQuote(
-    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs, core)),
+    JSON.stringify(coreOptions(`${root}/data/store`, trust, blobs, core, start)),
   )}
 `;
 }
@@ -803,12 +823,21 @@ export function environmentOf(trust: TrustedWorkload): string | undefined {
   return /:environment:([^:]+)$/.exec(trust.subject)?.[1];
 }
 
+/** What `vercel()`'s options set on the core when it starts. */
+export interface CoreStartOptions {
+  /** `vercel({ readWorkers })`. */
+  readWorkers?: ReadWorkers;
+  /** `vercel({ warm })`: `false` starts the core without warming its store. */
+  warm?: boolean;
+}
+
 /** The core's options, but its app id, which the Drive keeps. */
 function coreOptions(
   dataDir: string,
   trust: TrustedWorkload,
   blobs: SandboxBlobs | undefined,
   core: string | undefined,
+  start: CoreStartOptions = {},
 ): Record<string, unknown> {
   // A bucket or Blob store is claimed for the core's environment: one
   // environment's OIDC token reaches the whole store, so preview and
@@ -846,6 +875,10 @@ function coreOptions(
     // store and its live subscriptions hold nears its memory: its cgroup
     // limit, else 2 GiB per vCPU.
     ...(core === undefined ? {} : { memoryWarning: { core } }),
+    // Unset, the core runs none (or JAZZ_READ_WORKERS, if its Sandbox sets it).
+    ...(start.readWorkers === undefined ? {} : { readWorkers: start.readWorkers }),
+    // The core warms its store unless told not to (`vercel({ warm: false })`).
+    ...(start.warm === false ? { warmStore: false } : {}),
   };
 }
 
@@ -962,7 +995,7 @@ async function functionOidcToken(): Promise<string> {
   let failure: unknown;
   try {
     // A literal inside `try`, like `importSandboxSdk`'s.
-    const { getVercelOidcToken } = (await backendNative().importPeer("@vercel/functions/oidc")) as {
+    const { getVercelOidcToken } = (await import("@vercel/functions/oidc")) as {
       getVercelOidcToken(): Promise<string>;
     };
     fetched = await getVercelOidcToken();
@@ -1040,7 +1073,7 @@ function missingNamespaceError(): Error {
   return new Error(
     "vercel(): pass `namespace`, which names this deployment's core (its Sandbox is jazz-<project>-<namespace>). The usual choices:\n" +
       '  vercel({ blobs: "sqlite", namespace: ({ environment }) => environment, region: "iad1" }) // one core per Vercel environment\n' +
-      `  vercel({ blobs: "sqlite", ${PER_BRANCH_RECIPE}, region: "iad1" }) // production's core and one per preview branch, the cores earlier versions created (perBranch is exported by jazz-tools/backend)`,
+      `  vercel({ blobs: "sqlite", ${PER_BRANCH_RECIPE}, region: "iad1" }) // production's core and one per preview branch, the cores earlier versions created (perBranch is exported by jazz-tools/vercel)`,
   );
 }
 
@@ -1188,7 +1221,7 @@ export function refuseVercelName(options: {
   if (!("name" in options)) return;
   const defaults =
     "To keep the cores earlier versions created by default (production's and one per preview branch), pass " +
-    `vercel({ blobs: "sqlite", ${PER_BRANCH_RECIPE}, region: "iad1" }) with perBranch from jazz-tools/backend.`;
+    `vercel({ blobs: "sqlite", ${PER_BRANCH_RECIPE}, region: "iad1" }) with perBranch from jazz-tools/vercel.`;
   const project = options.credentials?.projectId ?? process.env.VERCEL_PROJECT_ID;
   const name = options.name;
   // The Sandbox a namespace names: "jazz-", the project id lowercased with
@@ -1392,7 +1425,7 @@ async function bundledHandoverDriver(): Promise<{
  */
 async function importSandboxSdk(): Promise<SandboxSdk> {
   try {
-    return (await backendNative().importPeer("@vercel/sandbox")) as unknown as SandboxSdk;
+    return (await import("@vercel/sandbox")) as unknown as SandboxSdk;
   } catch (error) {
     throw optionalPeerImportError("vercel()", "@vercel/sandbox", error, {
       requireEsm: SANDBOX_REQUIRE_ESM_HINT,
@@ -1466,7 +1499,12 @@ export async function openVercelCore(params: OpenVercelCoreOptions): Promise<Jaz
         )
       : undefined;
   void storeChecked?.catch(() => {});
-  const script = Buffer.from(startScript(version, tarballUrl, trust, blobs, "", name));
+  const script = Buffer.from(
+    startScript(version, tarballUrl, trust, blobs, "", name, {
+      readWorkers: options.readWorkers,
+      warm: options.warm,
+    }),
+  );
 
   /** This instance's recent starts, by id (its script's file name). */
   const starts: string[] = [];

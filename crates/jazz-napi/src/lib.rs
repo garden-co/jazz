@@ -267,8 +267,8 @@ pub fn schema_hash(engine_schema_json: String) -> js::Result<String> {
 }
 
 /// Whether rows pass unchanged between two schemas in the engine's JSON form
-/// (`{ "tables": … }`), so a deployment connects them without a migration:
-/// the rule `migrations create` follows to decide whether to write one.
+/// (`{ "tables": … }`), so a deployment connects them without a migration.
+/// They may still be two versions: see `schemaNeedsNewVersion`.
 /// Indexes, history retention, merge strategies, column order and defaults
 /// of columns outside `branchBy` don't count; everything else does.
 #[napi(js_name = "schemasAreCompatible")]
@@ -278,6 +278,41 @@ pub fn schemas_are_compatible(left_json: String, right_json: String) -> js::Resu
         right_json.as_bytes(),
     )
     .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
+}
+
+/// Whether an app going between two schemas in the engine's JSON form
+/// (`{ "tables": … }`) needs a new schema version: the rule `generate`
+/// refuses an edit by and `migrations create` writes a migration by. Only
+/// single-column indexes don't count.
+#[napi(js_name = "schemaNeedsNewVersion")]
+pub fn schema_needs_new_version(from_json: String, to_json: String) -> js::Result<bool> {
+    jazz_codegen::bindings::needs_new_version_json(from_json.as_bytes(), to_json.as_bytes())
+        .map_err(codegen_error)
+}
+
+/// The newest version of the policies Jazz derives for its system tables
+/// (`encryption.systemPolicies`): what `migrations create` moves an
+/// encrypted app to.
+#[napi(js_name = "latestSystemPolicies")]
+pub fn latest_system_policies() -> u32 {
+    jazz::tools::deployment::artifact::system_tables::latest_system_policies()
+}
+
+/// The newest system tables version (`systemTablesVersion`): what
+/// `migrations create` moves an encrypted app to.
+#[napi(js_name = "latestSystemTablesVersion")]
+pub fn latest_system_tables_version() -> u32 {
+    jazz::tools::deployment::artifact::system_tables::latest_system_tables_version() as u32
+}
+
+/// The system tables version a schema in the engine's JSON form
+/// (`{ "tables": … }`) has: `null` without system tables. Refuses tables
+/// that match no version this Jazz knows.
+#[napi(js_name = "systemTablesVersion")]
+pub fn system_tables_version(engine_schema_json: String) -> js::Result<Option<u32>> {
+    jazz::tools::deployment::artifact::system_tables_version_json(engine_schema_json.as_bytes())
+        .map(|version| version.map(|version| version as u32))
+        .map_err(|error| napi::Error::from_reason(error.message().to_owned()).into())
 }
 
 /// What the migration between two schemas in the engine's JSON form
@@ -306,12 +341,14 @@ pub fn version_tables(engine_schema_json: String) -> js::Result<String> {
 pub struct CreatedMigration {
     /// The new `jazz.app.json` text.
     pub app: String,
-    /// Whether a version and migration were added.
+    /// Whether a version and migration were added. Without one, `app` may
+    /// still differ: an encrypted app moved to newer system policies.
     pub changed: bool,
     /// JSON paths of the `"TODO: …"` strings left for the author.
     pub todos: Vec<String>,
     /// Why nothing was written, when it isn't simply that nothing changed
-    /// (an index-only edit).
+    /// (an index-only edit); or that the app moved to newer system tables
+    /// or system policies.
     pub note: Option<String>,
 }
 
@@ -445,7 +482,7 @@ pub fn generate_for_dir(dir: String, options: Option<DirOptions>) -> js::Result<
     let check = options.as_ref().and_then(|o| o.check).unwrap_or(false);
     jazz_codegen::project::generate(dir, &langs, check)
         .map(dir_outcome)
-        .map_err(|error| napi::Error::from_reason(error).into())
+        .map_err(project_error)
 }
 
 /// `jazz-tools migrations create --name <name>` in `dir`, as the
@@ -460,7 +497,19 @@ pub fn migrations_create_for_dir(
     let langs = dir_languages(dir, &options)?;
     jazz_codegen::project::migrations_create(dir, &langs, &name)
         .map(dir_outcome)
-        .map_err(|error| napi::Error::from_reason(error).into())
+        .map_err(project_error)
+}
+
+/// A refusal of `generate` or `migrations create` on a directory, with its
+/// `error.code` when it has one.
+fn project_error(error: jazz_codegen::project::ProjectError) -> BindingError {
+    match error.code() {
+        Some(code) => BindingError(napi::Error::new(
+            JsErrorCode(code.to_owned()),
+            error.to_string(),
+        )),
+        None => napi::Error::from_reason(error.to_string()).into(),
+    }
 }
 
 /// A codegen refusal, coded as [`artifact_error`] codes the loaders'.
@@ -471,6 +520,11 @@ fn codegen_error(error: jazz_codegen::CodegenError) -> BindingError {
             JsErrorCode(artifact::UNSUPPORTED_CODE.to_owned()),
             error.message().to_owned(),
         ))
+    } else if error.is_unsupported_system_policies() {
+        BindingError(napi::Error::new(
+            JsErrorCode(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE.to_owned()),
+            error.message().to_owned(),
+        ))
     } else {
         napi::Error::from_reason(error.message().to_owned()).into()
     }
@@ -479,12 +533,19 @@ fn codegen_error(error: jazz_codegen::CodegenError) -> BindingError {
 /// An app-file refusal: what the files can't express (yet) throws with
 /// `error.code` [`UNSUPPORTED_CODE`](jazz::tools::deployment::artifact::UNSUPPORTED_CODE)
 /// (`"JAZZ_APP_FILES_UNSUPPORTED"`); every other refusal keeps the default
-/// `GenericFailure`.
+/// `GenericFailure`, except system policies newer than this Jazz derives,
+/// which throw with `error.code`
+/// [`UNSUPPORTED_SYSTEM_POLICIES_JS_CODE`](jazz::tools::deployment::artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE).
 fn artifact_error(error: jazz::tools::deployment::artifact::ArtifactError) -> BindingError {
     use jazz::tools::deployment::artifact;
     if error.is_unsupported() {
         BindingError(napi::Error::new(
             JsErrorCode(artifact::UNSUPPORTED_CODE.to_owned()),
+            error.to_string(),
+        ))
+    } else if error.kind() == artifact::ArtifactErrorKind::UnsupportedSystemPolicies {
+        BindingError(napi::Error::new(
+            JsErrorCode(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE.to_owned()),
             error.to_string(),
         ))
     } else {
@@ -562,14 +623,6 @@ fn negotiated_features(features: u32) -> js::Result<jazz::wire::WireFeatures> {
         .into());
     }
     Ok(u64::from(features))
-}
-
-/// Test-only: whether this build takes encrypted text columns (the
-/// `e2ee-text-merge` gate), so the TypeScript tests know which of `main`'s
-/// refusal or the accepted column to expect.
-#[napi(js_name = "__testE2eeTextMerge", skip_typescript)]
-pub fn test_e2ee_text_merge() -> bool {
-    cfg!(feature = "e2ee-text-merge")
 }
 
 /// One row of the Inspector's `explain`: whether each read-policy clause holds.
@@ -1355,17 +1408,23 @@ impl Inner {
             }
         }));
         let reporter = Rc::clone(&host);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, _| {
-                let callbacks = reporter.upstream_mutation_errors.borrow();
-                let Some(callback) = callbacks.as_ref() else {
-                    return false;
-                };
-                let event = mutation_error_event(&tx_id.to_string(), error, serializable, true);
-                // A call the queue dropped did not reach JS: keep the
-                // refusal for the next delivery.
-                callback.call(event, ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            let callbacks = reporter.upstream_mutation_errors.borrow();
+            let Some(callback) = callbacks.as_ref() else {
+                return false;
+            };
+            let mut event = mutation_error_event(
+                &report.tx_id.to_string(),
+                report.error,
+                report.serializable,
+                true,
+                report.rows,
+            );
+            event["handled"] = serde_json::Value::Bool(report.handled);
+            // A call the queue dropped did not reach JS: keep the
+            // refusal for the next delivery.
+            callback.call(event, ThreadsafeFunctionCallMode::NonBlocking) == napi::Status::Ok
+        }));
         Self {
             binding,
             host,
@@ -1401,14 +1460,20 @@ impl Inner {
         claimed: Rc<Cell<bool>>,
     ) -> napi::Result<()> {
         let host = Rc::clone(&self.host);
-        let event =
-            mutation_error_event(&write.tx_id.to_string(), error, write.serializable, false);
+        let event = mutation_error_event(
+            &write.tx_id.to_string(),
+            error,
+            write.serializable,
+            false,
+            &[],
+        );
         let report = env.create_function_from_closure("reportMutationError", move |context| {
-            if claimed.get() {
-                return Ok(());
-            }
+            // A wait made since reported it: it goes only to listeners
+            // that asked for handled refusals.
+            let mut event = event.clone();
+            event["handled"] = serde_json::Value::Bool(claimed.get());
             if let Some(callback) = host.mutation_errors.borrow().as_ref() {
-                callback.borrow_back(context.env)?.call(event.clone())?;
+                callback.borrow_back(context.env)?.call(event)?;
             }
             Ok(())
         })?;
@@ -1432,11 +1497,18 @@ fn mutation_error_event(
     error: &CoreError,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> serde_json::Value {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
-    serde_json::json!({
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({ "table": row.table, "id": row.row.0.to_string() }))
+        .collect();
+    let mut event = serde_json::json!({
         "code": code,
         "reason": reason,
+        "rows": rows,
+        "handled": false,
         "transaction": {
             "transactionId": tx,
             "kind": binding_host::transaction_kind(serializable),
@@ -1448,7 +1520,11 @@ fn mutation_error_event(
                 "reason": reason,
             },
         },
-    })
+    });
+    if let Some(detail) = binding_host::mutation_error_detail(error) {
+        event["detail"] = serde_json::Value::String(detail);
+    }
+    event
 }
 
 // ---- pending operations ------------------------------------------------------------
@@ -1499,6 +1575,8 @@ pub struct PendingNativeRead {
     done: RefCell<Option<Vec<u8>>>,
     /// The rows the read left out, as JSON, once it is done.
     unreadable: Rc<RefCell<Option<String>>>,
+    /// The position a read of the past was answered at, once it is done.
+    answered: Rc<Cell<Option<u64>>>,
 }
 
 impl PendingNativeRead {
@@ -1507,6 +1585,7 @@ impl PendingNativeRead {
             future: RefCell::new(Some(future)),
             done: RefCell::default(),
             unreadable: Rc::default(),
+            answered: Rc::default(),
         }
     }
 
@@ -1550,6 +1629,13 @@ impl PendingNativeRead {
     pub fn unreadable(&self) -> Option<String> {
         self.unreadable.borrow().clone()
     }
+
+    /// Once a read with `as_of_ms` is done: the authority position it was
+    /// answered at (a hybrid-clock timestamp); `null` for other reads.
+    #[napi(js_name = "answeredAt")]
+    pub fn answered_at(&self) -> Option<f64> {
+        self.answered.get().map(|at| at as f64)
+    }
 }
 
 fn read_or_pending(future: ReadFuture) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
@@ -1565,19 +1651,25 @@ fn read_or_pending(future: ReadFuture) -> js::Result<Either<Uint8Array, PendingN
 /// rows reach JS with it.
 fn reporting_read_or_pending(
     env: &Env,
-    future: HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>)>,
+    future: HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>, Option<u64>)>,
 ) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
     let unreadable = Rc::<RefCell<Option<String>>>::default();
-    let future = binding_host::reporting_read(future, Rc::clone(&unreadable));
+    let answered = Rc::<Cell<Option<u64>>>::default();
+    let future = binding_host::reporting_read(future, Rc::clone(&unreadable), Rc::clone(&answered));
     let pending = PendingNativeRead {
         unreadable,
+        answered,
         ..PendingNativeRead::new(future)
     };
     match pending
         .poll_once()
         .map_err(|err| sync_host_error(env, err))?
     {
-        Some(bytes) if pending.unreadable.borrow().is_none() => Ok(Either::A(bytes)),
+        Some(bytes)
+            if pending.unreadable.borrow().is_none() && pending.answered.get().is_none() =>
+        {
+            Ok(Either::A(bytes))
+        }
         Some(bytes) => {
             *pending.done.borrow_mut() = Some(bytes.to_vec());
             Ok(Either::B(pending))
@@ -3410,6 +3502,17 @@ impl NapiDb {
     #[napi(js_name = "setRemoteLinkHint")]
     pub fn set_remote_link_hint(&self, state: String) -> js::Result<()> {
         block_on(self.binding()?.set_remote_link_hint(&state)).map_err(host_error)?;
+        settle_promises();
+        Ok(())
+    }
+
+    /// Tell the store that this host is connecting its server link, or no
+    /// longer is, for a host that reports no remote link hint (a backend).
+    /// Only local-first reads that wait for the server on first load wait
+    /// for the connection.
+    #[napi(js_name = "setUpstreamConnecting")]
+    pub fn set_upstream_connecting(&self, connecting: bool) -> js::Result<()> {
+        self.binding()?.set_upstream_connecting(connecting);
         settle_promises();
         Ok(())
     }

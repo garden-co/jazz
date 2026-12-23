@@ -19,7 +19,7 @@ Invariant digest:
 - `INV-HIST-10`: For `MergeStrategy::Counter`, a write MUST travel as its delta from the row image it was made over, and Core MUST add each accepted delta to the current value, so concurrent increments from the same base sum exactly. Core MUST reject a write whose delta would take the counter outside its column type's range rather than wrap, and a write that does not author a merge column MUST NOT replace that column's accepted ops with the writer's snapshot, also across schema versions.
 - `INV-HIST-24`: A text-merging column (`MergeStrategy::Text`, `Markdown` or `Html`) MUST be declared only on a string user column, nullable or not, and MUST store a plain string or NULL; writes to it travel as plain values. A text edit (a write that names the value it was edited from) MUST be merged by the writer's own store before it is sent, as `merge3(edited_from, held, text)`, and is written as is when the store holds `edited_from`; among concurrent writes only Core merges: when a version before the write that its writer never saw (§4.6) authored the column, Core MUST three-way merge the value its writer last saw of the column (the newest commit on its chain that authored the column, as that commit sent it, or else the accepted version the chain was built on), the value it holds and the write's value at token boundaries (a word both sides typed into is cut into whole characters): changes to disjoint parts of the base all apply, a change both sides made applies once, inserts at one point apply in seq order, overlapping pure inserts and deletes union (as do one side's inserts with the other's replacements), and of two overlapping replacements the write sequenced later wins. Each side's diff against the base first keeps in place the heaviest in-order run of word tokens that occur once on both sides; a block of at least three words one side deleted and reinserted elsewhere is a move, and the other side's changes inside it apply to the moved copy. Whitespace inserted at the very end of the value goes after other inserts there, and in an HTML column the merge drops tags it left unmatched, keeping their content. Otherwise, or when the merge would spend more than a fixed budget of diff steps, the write's value stands as sent. On a nullable column a NULL base merges as the empty string, and a write of NULL or a write over a held NULL stands as sent: the later write wins the whole value. For a version whose value a merge changed, Core MUST also keep that version as its writer sent it, flagged as sent in its state bits, and MUST NOT list, sync or read it as a version. Each text-merging column merges with the merge-function version (`MERGE_FN`) pinned for it. As the one exception, a text strategy MAY also be declared on the stored `bytes` column of an encrypted text column (E2EE §1.5): there Core makes the same decision from metadata alone but never merges; where it would, it accepts the write as sent, keeps no as-sent version, and records a pending mark in `__e2ee_merge_resolutions` (E2EE §5.7).
 - `INV-HIST-25`: A table MAY declare latest-only history retention. A retention change MUST be a version of its own that keeps its predecessor's compatibility id, schemas whose tables all keep full history MUST keep their `SchemaVersionId` and `SchemaHash`, and a write MUST prune by the version it was written under (its session's declared version, else its bundle's; a node's own writes by its own schema), so a write under a full-history version prunes nothing. A schema MUST fail to compile when a latest-only table declares `branchBy` or a text-merging column, and a deploy MUST be refused when it makes a table latest-only for the first time (some admitted version keeps it in full, none latest-only) without confirming that it drops history.
-- `INV-HIST-26`: For each row of a latest-only table a node MUST keep its current version, the newest accepted version it superseded, and every version above that (its own or a relay's unsettled ones), and SHOULD drop the older accepted versions when it writes or receives the next one. A value large enough to be chunked MUST be refused there with a typed not-supported error, since its chunks name versions the table drops.
+- `INV-HIST-26`: For each row of a latest-only table a node MUST keep its current version, the newest accepted version it superseded, and every version above that (its own or a relay's unsettled ones), and SHOULD drop the older accepted versions when it writes or receives the next one. Once a row's current version is an accepted tombstone whose commit wrote no content, the node SHOULD keep none of its accepted superseded versions. A value large enough to be chunked MUST be refused there with a typed not-supported error, since its chunks name versions the table drops.
 - `INV-HIST-27`: A read of a table any admitted version declares latest-only that needs a version the table may have dropped MUST fail with a typed not-supported error or ship whole, never answer with another version; a subscription resuming over a latest-only input that changed since it settled MUST open fresh; and a write to a latest-only table is never maybe conflicting.
 - `INV-HIST-28`: On the authority, the dedupe entry of an accepted commit that wrote only tables its version declares latest-only MAY be dropped once the same node's next commit is accepted; each node's newest entry, every rejected commit's entry and every cross-shard part's entry MUST be kept. A resend of a commit whose entry was dropped, at or below the node's newest dropped tx, MUST be answered as accepted without being applied again, a cross-shard part the shard still awaits MUST be applied instead, and a later write built on such a commit MUST be accepted as a blind write.
 - `INV-HIST-29`: A replica's read of a latest-only table under per-query visibility (SPEC 8 §8.4) MUST read the table as the replica holds it rather than at its read's settled position, as a branch view does (a known limit): the table keeps no version to read back to.
@@ -27,6 +27,8 @@ Invariant digest:
 - `INV-HIST-31`: A write that authors a text-merging column, or carries chunked values as edits or trees over a version, to a row whose current version is marked `HISTORY_DROPPED`, whose writer's chain (§4.6) starts at a version the authority no longer holds, MUST be refused with reason `base_truncated`; any other write over such a base MUST apply as a blind write.
 - `INV-HIST-32`: A row erasure (`Db::erase_rows`, authority only) MUST, on every branch of each listed row and of its encrypted text-merge rows (E2EE §5.7), delete every version the authority keeps and leave one tombstone at a fresh position: deleted, without content, every stored cell NULL, marked `PURGED`. It MUST NOT drop a dedupe entry, and MUST be refused for a table with `branchBy`, and while a cross-shard commit holds the row or the row has changes not yet dispatched.
 - `INV-HIST-33`: Core MUST refuse every write of an erased row (an insert, update, delete or restore of its id, from any node, merged or not) with reason `row_erased`, taking its commit with it, and MUST answer a session that may not read the row as for a row it does not hold.
+- `INV-HIST-34`: An authority MAY purge a deleted row of a table whose deleted rows it purges (superseded space-key deliveries only), removing its tombstone and every history image together, and only once its delete position is at or below the position of the store's wall clock less the purge horizon, in a tick's purge pass that runs after that tick's fanout. A replica MUST NOT purge.
+- `INV-HIST-35`: Once an authority purged a row of a table, a read that would need it MUST NOT be answered without it: a read resuming from a `since` below the table's newest purged delete MUST open fresh, a read at a cut below it MUST be refused (a conflict in a serializable transaction, a permanent query error otherwise), and a history read of the table MUST be refused.
 - `INV-HIST-11`: Content and deletion state MUST be separate layers; content writes MUST NOT change the deletion register, and a current `DeletionEvent::Deleted` MUST hide the content-current row until a current `DeletionEvent::Restored` reveals it.
 - `INV-HIST-12`: Accepted globally settled versions that become per-layer winners MUST be reflected in `jazz_{table}_global_current` or `jazz_{table}_register_global_current`.
 - `INV-HIST-13`: Re-ingesting the same commit unit with identical version rows in a different order MUST be idempotent and MUST NOT create a conflict.
@@ -142,6 +144,39 @@ Core sequences them; accepted ops still commute (`INV-HIST-15`). A redelivered
 commit unit is the same transaction
 and is not applied again, so a retried increment counts once (`INV-EDGE-16`).
 
+Nothing in a write tells a counter's delta from a plain number, so an update of
+a number reads by the schema version it was made under. Where every admitted
+version that declares the column agrees on whether it counts, that is the
+reading, for a core that runs under its genesis and after a reopen too. Where
+they disagree, Core reads the update by the version its session writes under,
+and refuses one whose version is not known (a cross-shard part). A commit
+names no version: its link's `Join` does. So a client or a relay refuses, with
+the column and the reason, an update made under a version that reads the column
+otherwise than the one its link declares: a relayed session's, or one made
+offline before the app moved to another version. Its reason is
+`outcome_unknown`: the refusing store cannot tell an update that was never sent
+from one Core applied whose fate was lost, and sending it again to find out
+would have Core misread the first kind. Clients before 2.0.0-beta.13
+do not, and Core reads what they send by their link's version (a known limit).
+Inserts say their number whole in every version. An upsert is read like an
+update, also where it created its row on the client: the row may exist by the
+time it arrives. A set written to a g-set
+column is whole too, so there a version that merges wins, as for text.
+
+Two records keep this across reopens, both additive: an older build ignores
+them, and the storage format is unchanged.
+
+- `pending_versions.v1`, a replica's row of `_jazz_meta`: the versions its
+  pending commits were made under, as 24-byte entries by ascending local tx (a
+  big-endian u64 tx, then the 16-byte version id), each holding up to the next.
+- `counter_totals.v1`, an authority's table `_jazz_counter_totals_v1 (first,
+  last)`: the seq ranges in which it stored updates of numbers that builds
+  before [#6810](https://github.com/garden-co/jazz/issues/6810) could misread.
+  Such an update outside every range may hold a delta where a total belongs.
+  One inside a range was read by the version its link declared, which does not
+  make its total right: it may count on from a damaged value, or come from a
+  client before 2.0.0-beta.13 that wrote it under another version.
+
 Text-merging columns merge concurrent edits to one string. The text
 strategies (`MergeStrategy::Text`, `Markdown`, `Html`; `text`, `markdown`
 and `html` in the DSL) are opt-in and may be declared only on string
@@ -150,6 +185,19 @@ text column (below; `INV-HIST-24`). The column stores a plain string, inline or
 as a large value (ch. 19), and a write to it travels as its plain value.
 Only Core merges concurrent writes; replicas apply a pending text write as
 sent, like any patched cell, until Core's image arrives.
+
+Core merges a text column by every version it admitted, not only its current
+schema (a server core runs under its genesis). Where they disagree, a version
+that merges text wins over one that does not, then `Html` over `Markdown`
+over `Text`, then the newer merge function: a choice that depends neither on
+the order the versions were admitted in nor on whether the store has reopened
+since. It applies to every client's writes, whichever version they were made
+under. So a text strategy a later version adds to an existing column takes
+effect, and one it drops does not stop the column merging.
+In a table any admitted version declares latest-only (§4.9) another
+version's text strategy does not apply: a write there never merges, and the
+table holds no chunked value, which a merging column makes of far shorter
+texts.
 
 An editor can write the column as a text edit (`LargeValueUpdate::TextEdit`;
 `editedFrom` on `update` in TypeScript): its whole new text, and the value
@@ -524,7 +572,8 @@ reached Core already or never will:
     later write of its node accepted before the rebuild is no longer
     refused as late; writes with a base seq keep the exact range check.
   - Markers are never collected. Row deletion leaves a restorable tombstone
-    and keeps the row's history, so a late write to a deleted row must
+    and keeps the row's history (except where an authority purges deleted
+    rows, §4.9), so a late write to a deleted row must
     still be refused, and nothing removes a branch's rows. A marker is
     written only when a write passes over a predecessor Core never saw (a
     transport fault, or a parked predecessor), so their number is bounded by
@@ -922,7 +971,20 @@ older accepted version is dropped as the node writes or receives the
 next (`INV-HIST-26`). A client whose own schema keeps the table in full
 keeps full history locally. Rows are
 still deleted by tombstones, which a replica needs to drop a copy no read
-covers (`INV-SYNC-17`).
+covers (`INV-SYNC-17`). A delete authors no cells, so its tombstone holds
+the row as the version it superseded held it, and once the tombstone is
+accepted the node keeps no superseded version of the row: keyed fanout
+reads the row's keys from the tombstone, a restore writes over the
+tombstone, and no other write is built over a deleted row. Deleting a
+latest-only row therefore stores no more than keeping it. A tombstone
+whose commit also wrote the row (an update and a delete in one
+transaction, or an edit merged over a delete) holds other cells, so the
+version it superseded stays for keyed fanout, as for any write. The
+authority prunes once the commit has passed its checks, which read the
+superseded versions. A replica's own
+delete keeps the settled version under it while it is pending, since a
+refusal brings it back. The tombstone keeps the row's cells: a restore
+without values and `includeDeleted` reads use them.
 
 What reads past versions cannot work on a latest-only table:
 
@@ -969,6 +1031,58 @@ A replica reads each live result as of its read's settled position while
 it holds others' newer versions (ch. 8 §8.4), a cut a latest-only table
 cannot serve: it reads such a table as it holds it, as a branch view does
 (a known limit, `INV-HIST-29`).
+
+### Purged deletions
+
+A deleted row keeps its tombstone and its history images for good, so
+deleting a row stores more than keeping it (in a latest-only table, the
+tombstone alone, §4.9). One table is different:
+superseded space-key deliveries (`__e2ee_space_deliveries`), which E2EE
+compaction deletes as a space rotates (E2EE protocol R1). There the
+authority removes a deleted row whole, its tombstone, every history image
+and their index entries, once the delete is older than a horizon
+(`INV-HIST-34`). Rows of a system table are never updated or restored, so
+a deleted delivery's position is its delete's, and commit positions are
+the authority's hybrid-clock time (SPEC 15 §15.3): the position of the
+store's clock less the horizon bounds what may go. The purge pass runs
+in each tick after the sync tick, which fanned out every delete accepted
+so far, so a session watching a row is sent its deleted image before the
+row goes: that order is the guarantee. A row's `$updatedAt` plays no part: a writer may
+set it.
+
+The horizon is a server setting, `JAZZ_PURGE_HORIZON_MS` (30 days by
+default; `DbConfig::purge_horizon_ms`). The authority purges in bounded
+passes each tick, walking the table's `_clock` index from where it last
+stopped, so a pass costs the rows written to that table since the last
+one. Replicas and relays never purge: a device keeps tombstones only for
+rows it once held.
+
+What was purged is stored per table in `_jazz_purged_v1` (encoding
+version 1: the stored table name, the position walked through, and the
+newest delete position purged), created by the first pass that walks a
+row. A store without it purged nothing. Reads that need a purged row are
+answered another way (`INV-HIST-35`):
+
+- a read resuming from a `since` below the newest purged delete opens
+  fresh (ch. 8 §8.11): no version after `since` records the delete, so a
+  resume would leave the replica's live copy in place;
+- a read at a cut below it fails: in a serializable transaction with a
+  conflict, so a retry reads a newer snapshot, and otherwise (a snapshot
+  reference, an explicit seq) with a query error, never the retryable
+  snapshot-unavailable one, since the purged rows never come back;
+- a history read of the table fails with a typed not-supported error.
+
+A serializable commit needs no rule of its own: the authority validates
+its reads against current state (ch. 3 §3.7), where a purged row was
+already deleted. A delete of a purged row is refused as for a row that
+never existed, and an insert reusing its id is a new row that the
+table's insert policy decides.
+
+Compatibility: an older build that opens a purged store purges no
+further, and may resume a replica's read across a purge, leaving it a
+cold live copy of a delivery the server deleted. That row was really
+delivered, and every E2EE decision reads only the current key version's
+deliveries, which compaction never deletes, so the copy is inert.
 
 ### 4.10 History truncation
 
@@ -1081,14 +1195,18 @@ What reads the erased row:
 
 - **Current reads and subscriptions** lose it, as for a delete: the
   tombstone syncs like any write, and a subscription resuming from before
-  the erasure drops the row (ch. 8 §8.6).
+  the erasure drops the row (ch. 8 §8.6). Unlike a deleted row, it is not
+  among the rows a read with `includeDeleted` lists either.
 - **Reads at a past cut** (`history.<table>`, snapshot references) omit
   it (ch. 11 §11.1).
-- **Serializable transactions** that read the row conflict.
+- **Serializable transactions** that read the row before its erasure
+  conflict. One that lists it at its tombstone does not conflict over it:
+  older replicas list erased rows among the deleted ones.
 
 Replicas that held the row keep the versions they received until they
-learn of the erasure; until the store scrubs freed SQLite pages the
-removal is logical on the authority's disk too; and backups taken before
+learn of the erasure. A device that already synced the row's ordinary
+deletion can keep its copy. Until the store scrubs freed SQLite pages the
+removal is logical on the authority's disk too, and backups taken before
 the erasure still hold the row.
 
 ## Open Questions

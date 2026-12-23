@@ -27,11 +27,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 /**
  * What [start] returns on [dispatcher], for a handle someone must give back:
@@ -54,6 +57,12 @@ public val jazzJson: Json = Json {
     encodeDefaults = false
     explicitNulls = false
 }
+
+/** Matching rows and the time the server answered at, in Unix milliseconds. */
+public data class AsOfRows<Row>(val rows: List<Row>, val asOf: Long)
+
+/** The first matching row, if any, and the time the server answered at, in Unix milliseconds. */
+public data class AsOfRow<Row>(val row: Row?, val asOf: Long)
 
 /**
  * What changed in a subscription's result. The first delta is a [reset]
@@ -192,7 +201,8 @@ public class Jazz internal constructor(
      * reads `SignedOut`.
      */
     public suspend fun deleteClientStorage() {
-        refuseOfSession("deleting the store of a JazzSession's client isn't supported: close the session")
+        // Refused, as jazz-ffi reports it: the app is still open.
+        if (ofSession) throw JazzException.Refused("deleting the store of a JazzSession's client isn't supported: close the session")
         // Another app on this store that was just closed may still be letting go of it.
         store?.let { awaitTeardown(it) }
         deleteNow()
@@ -233,10 +243,12 @@ public class Jazz internal constructor(
 
     /**
      * Signs the end user out, and closes the app: [session] reads
-     * `SignedOut` when this returns or throws.
+     * `SignedOut` when this returns or throws. On a [JazzSession]'s client
+     * it throws [JazzException.NotSupported], and the client stays open: use
+     * [JazzSession.signOut].
      */
     public suspend fun signOut(): Unit = io {
-        refuseOfSession("a JazzSession's client: sign out with JazzSession.signOut")
+        notOfSession("signOut on a JazzSession's client: use JazzSession.signOut")
         try {
             native.signOut()
         } finally {
@@ -253,10 +265,11 @@ public class Jazz internal constructor(
      * This app's later writes still carry the device's login until it is
      * opened again with the bearer; a [JazzSession]'s
      * [JazzSession.linkDeviceAccount] goes on with a client for the linked
-     * login at once.
+     * login at once. On a [JazzSession]'s client this throws
+     * [JazzException.NotSupported].
      */
     public suspend fun link(bearer: String): JazzUser = io {
-        refuseOfSession("a JazzSession's client: link with JazzSession.linkDeviceAccount")
+        notOfSession("link on a JazzSession's client: use JazzSession.linkDeviceAccount")
         (SessionState.parse("""{"status":"signedIn","user":${native.link(bearer)}}""") as SessionState.SignedIn).user
     }
 
@@ -351,6 +364,22 @@ public class Jazz internal constructor(
     public suspend fun <Row : Any> one(query: Query<Row>, tier: ReadTier? = null): Row? = io {
         val json = if (tier == null) native.one(query.toJson()) else native.oneAt(query.toJson(), tier.wire)
         json?.let { decode(query, jazzJson.parseToJsonElement(it) as JsonObject) }
+    }
+
+    /** Reads every matching row on the server as of [milliseconds] since the Unix epoch. */
+    public suspend fun <Row : Any> allAsOf(query: Query<Row>, milliseconds: Long): AsOfRows<Row> = io {
+        if (milliseconds < 0) throw JazzException.Refused("asOf must be a non-negative time in Unix milliseconds")
+        val result = jazzJson.parseToJsonElement(native.allAsOf(query.toJson(), milliseconds)).jsonObject
+        val rows = result.getValue("rows").jsonArray.map { decode(query, it.jsonObject) }
+        AsOfRows(rows, result.getValue("asOf").jsonPrimitive.long)
+    }
+
+    /** Reads the first matching row on the server as of [milliseconds] since the Unix epoch. */
+    public suspend fun <Row : Any> oneAsOf(query: Query<Row>, milliseconds: Long): AsOfRow<Row> = io {
+        if (milliseconds < 0) throw JazzException.Refused("asOf must be a non-negative time in Unix milliseconds")
+        val result = jazzJson.parseToJsonElement(native.oneAsOf(query.toJson(), milliseconds)).jsonObject
+        val row = result.getValue("row").takeUnless { it == JsonNull }?.let { decode(query, it.jsonObject) }
+        AsOfRow(row, result.getValue("asOf").jsonPrimitive.long)
     }
 
     /**
@@ -691,9 +720,9 @@ public class Jazz internal constructor(
         return mine
     }
 
-    /** A session's client leaves signing in and out to its session: refused with [message]. */
-    private fun refuseOfSession(message: String) {
-        if (ofSession) throw JazzException.Refused(message)
+    /** A session's client leaves signing in and out to its session: not supported, as in jazz-ffi, with [message]. */
+    private fun notOfSession(message: String) {
+        if (ofSession) throw JazzException.NotSupported(message)
     }
 
     /** Whether [close] (or a sign-out, or a deletion) ended it. */

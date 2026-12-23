@@ -3,7 +3,7 @@
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -27,6 +27,13 @@ pub(crate) fn query_error(what: impl std::fmt::Display) -> Error {
 
 pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
     let error = error.into();
+    #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+    if let crate::storage::SqlError::Backend {
+        code: Some(code), ..
+    } = &error
+    {
+        crate::db::read_pool::note_refused_write(*code);
+    }
     // Only the large-value collation and functions interrupt a statement,
     // when a chunk it needs is not local (see `crate::large`).
     if matches!(error, crate::storage::SqlError::Backend { code: Some(code), .. } if code & 0xff == crate::storage::SQLITE_INTERRUPT)
@@ -512,11 +519,93 @@ pub struct Column {
     /// with (SPEC 4 `INV-HIST-24`): its schema's pin, else 1. Unused for
     /// other strategies.
     pub(crate) merge_fn: u32,
+    /// How a number written to the column reads, by the versions that
+    /// declare it; `None` where none is known to (a reopened store's column
+    /// before a version is taken into it).
+    pub(crate) counting: Option<Counting>,
+}
+
+/// How a number written to a column reads. A counter write travels as the
+/// change it makes and a plain write as the value itself, and nothing in
+/// the write tells them apart, so it reads as its writer's version declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counting {
+    /// A value.
+    Plain,
+    /// A change (`MergeStrategy::Counter`).
+    Changes,
+    /// Versions disagree: only the writer's tells (see
+    /// [`Schema::written_by`]).
+    Disputed,
 }
 
 impl Column {
     pub(crate) fn nullable(&self) -> bool {
         matches!(self.ty, ValueType::Nullable(_))
+    }
+
+    /// Take `other`'s merge setting into this stored column, where `other` is
+    /// the same column as another version declares it. The versions' order
+    /// never matters, so a reopened store, which starts from the column's
+    /// name alone, ends where the live one was.
+    ///
+    /// For text and sets, a version that merges wins over one that does not,
+    /// then Html over Markdown over Text, then the newer merge function:
+    /// every version sends the whole value. Numbers are not alike (see
+    /// [`Counting`]): the column counts only while every version declaring
+    /// it does.
+    ///
+    /// `merges_text`: whether a text merge of `other`'s is taken.
+    fn join_merge(&mut self, other: &Column, merges_text: bool) {
+        use crate::schema::MergeStrategy::{Counter, GSet, Html, Lww, Markdown, Text};
+        let rank = |column: &Column| {
+            let strategy = match column.merge {
+                Lww | Counter => return None,
+                GSet | Text => 0,
+                Markdown => 1,
+                Html => 2,
+            };
+            Some((strategy, column.merge_fn))
+        };
+        if rank(other) > rank(self) && (merges_text || other.merge.text_format().is_none()) {
+            self.merge = other.merge;
+            self.merge_fn = other.merge_fn;
+        }
+        let counting = match (self.counting, other.counting) {
+            (Some(ours), Some(theirs)) if ours != theirs => Some(Counting::Disputed),
+            (ours, theirs) => ours.or(theirs),
+        };
+        self.count_as(counting);
+    }
+
+    /// Read a number written to the column as `counting` says.
+    fn count_as(&mut self, counting: Option<Counting>) {
+        use crate::schema::MergeStrategy::{Counter, Lww};
+        self.counting = counting;
+        match counting {
+            Some(Counting::Changes) => self.merge = Counter,
+            Some(Counting::Plain | Counting::Disputed) if self.merge == Counter => {
+                self.merge = Lww;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the column holds a whole number.
+    pub(crate) fn is_integer(&self) -> bool {
+        let mut ty = &self.ty;
+        while let ValueType::Nullable(inner) = ty {
+            ty = inner;
+        }
+        matches!(
+            ty,
+            ValueType::U8
+                | ValueType::U16
+                | ValueType::U32
+                | ValueType::U64
+                | ValueType::I32
+                | ValueType::I64
+        )
     }
 
     /// Whether the column holds enum values.
@@ -963,6 +1052,8 @@ pub struct Table {
     /// Whether this schema keeps only each row's latest version (SPEC 4
     /// §4.9). Only the owner's schema decides what a store prunes.
     pub(crate) latest_only: bool,
+    /// Routing column in this view's names. Roots route by immutable row ID.
+    pub(crate) partition_key: Option<String>,
 }
 
 /// Provenance as read. Timestamps are Unix ms (u64, as in Jazz). Authors
@@ -1172,6 +1263,7 @@ fn stored_provenance_columns() -> Vec<Column> {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         })
         .collect()
 }
@@ -1256,6 +1348,7 @@ fn provenance_columns() -> Vec<Column> {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         })
         .collect()
 }
@@ -1306,6 +1399,10 @@ impl Table {
     pub(crate) fn physical(&self) -> Table {
         let mut table = self.clone();
         table.name = table.stored.clone();
+        table.partition_key = self
+            .partition_key
+            .as_deref()
+            .map(|name| self.stored_name(name).to_owned());
         table.indexes = self
             .indexes
             .iter()
@@ -1430,6 +1527,10 @@ impl Schema {
                             .copied()
                             .unwrap_or_default(),
                         merge_fn: table.effective_merge_fn(&column.name).unwrap_or(1),
+                        counting: Some(match table.merge_strategies.get(&column.name) {
+                            Some(crate::schema::MergeStrategy::Counter) => Counting::Changes,
+                            _ => Counting::Plain,
+                        }),
                     }
                 })
                 .collect();
@@ -1464,6 +1565,12 @@ impl Schema {
                     branch_key_names: Vec::new(),
                     provenance: provenance_columns(),
                     stored_provenance: stored_provenance_columns(),
+                    partition_key: match &table.sharding {
+                        Some(jazz_model::schema::ShardingRule::Routed { column, .. }) => {
+                            Some(column.clone())
+                        }
+                        _ => None,
+                    },
                     latest_only: table.history == jazz_model::schema::HistoryRetention::Latest,
                 },
             );
@@ -1552,51 +1659,48 @@ impl Schema {
         self
     }
 
-    /// `self` (a [`Schema::stored_view`]) with each enum column declaring
-    /// the variants `version` declares for the same stored column, or
-    /// `None` when they already agree. The stored view takes its variants
-    /// from the current schema, but a session writes under its own
-    /// version (a deploy admits versions without making them current), so
-    /// its cells are checked against that version's variants: one that
-    /// adds a variant may write it, one that lacks it may not.
-    pub(crate) fn with_enum_variants_of(&self, version: &Schema) -> Option<Self> {
-        let differs = |view: &Self| {
-            version.tables.values().any(|table| {
-                view.tables.get(&table.stored).is_some_and(|stored| {
-                    table.columns.iter().any(|column| {
-                        column.variants.is_some()
-                            && stored
-                                .columns
-                                .iter()
-                                .find(|candidate| candidate.stored == column.stored)
-                                .is_some_and(|candidate| candidate.variants != column.variants)
-                    })
-                })
-            })
+    /// `self` (a [`Schema::stored_view`]) as the writes of a `version`
+    /// session read, or `None` when it already reads them so: each enum
+    /// column declares the variants `version` declares for the same stored
+    /// column, and a number versions disagree on is a change or a value as
+    /// `version` declares it. The stored view takes its variants from the
+    /// current schema, but a session writes under its own version (a deploy
+    /// admits versions without making them current): one that adds a variant
+    /// may write it, one that lacks it may not. A disputed number `version`
+    /// does not declare stays so, and its updates are refused.
+    pub(crate) fn written_by(&self, version: &Schema) -> Option<Self> {
+        let differs = |stored: &Column, column: &Column| {
+            (column.variants.is_some() && stored.variants != column.variants)
+                || (stored.counting == Some(Counting::Disputed) && column.counting.is_some())
         };
-        if !differs(self) {
-            return None;
-        }
-        let mut view = self.clone();
-        for table in version.tables.values() {
-            let Some(stored) = view.tables.get_mut(&table.stored) else {
-                continue;
-            };
-            for column in table
+        let stored_column = |view: &Self, table: &Table, column: &Column| {
+            view.tables
+                .get(&table.stored)?
                 .columns
                 .iter()
-                .filter(|column| column.variants.is_some())
-            {
-                if let Some(candidate) = stored
-                    .columns
-                    .iter_mut()
-                    .find(|candidate| candidate.stored == column.stored)
-                {
-                    candidate.variants = column.variants.clone();
+                .position(|candidate| candidate.stored == column.stored)
+        };
+        let mut view: Option<Self> = None;
+        for table in version.tables.values() {
+            for column in &table.columns {
+                let Some(at) = stored_column(self, table, column) else {
+                    continue;
+                };
+                if !differs(&self.tables[&table.stored].columns[at], column) {
+                    continue;
+                }
+                let view = view.get_or_insert_with(|| self.clone());
+                let table = view.tables.get_mut(&table.stored).expect("the same tables");
+                let stored = &mut table.columns[at];
+                if column.variants.is_some() {
+                    stored.variants = column.variants.clone();
+                }
+                if stored.counting == Some(Counting::Disputed) {
+                    stored.count_as(column.counting);
                 }
             }
         }
-        Some(view)
+        view
     }
 
     /// `current` named by stored names, the names writes travel by: each
@@ -1605,7 +1709,24 @@ impl Schema {
     /// nullable and without a default), so a write made through any
     /// version applies without knowing which. Tables only other versions
     /// hold are kept as stored. Governed by `current`'s policies.
-    pub(crate) fn stored_view(current: &std::rc::Rc<Schema>, physical: &Schema) -> Self {
+    ///
+    /// `latest_only`: the stored tables some admitted version keeps only the
+    /// latest version of. No text merges in them (their writes are blind,
+    /// SPEC 4 §4.9) and they hold no chunked value, which a text-merging
+    /// column makes of far shorter texts, so another version's text merge
+    /// does not reach their columns.
+    pub(crate) fn stored_view(
+        current: &std::rc::Rc<Schema>,
+        physical: &Schema,
+        latest_only: &BTreeSet<String>,
+    ) -> Self {
+        let other_versions_column = |table: &str, column: &Column| {
+            let mut column = other_versions_column(column);
+            if column.merge.text_format().is_some() && latest_only.contains(table) {
+                column.merge = Default::default();
+            }
+            column
+        };
         let mut tables = BTreeMap::new();
         for table in current.tables.values() {
             let mut view = table.physical();
@@ -1622,18 +1743,25 @@ impl Schema {
                 })
                 .collect();
             if let Some(stored) = physical.tables.get(&table.stored) {
-                // A column a lens added keeps the lens's default in the
-                // store (its DDL default), though the schema declares none.
                 for column in &mut view.columns {
+                    let Some(stored) = stored.column(&column.stored) else {
+                        continue;
+                    };
+                    // A merge any admitted version declares applies, and so
+                    // does how numbers read, though the current one, a server
+                    // core's genesis say, was made before it.
+                    column.join_merge(stored, !latest_only.contains(&table.stored));
+                    // A column a lens added keeps the lens's default in the
+                    // store (its DDL default), though the schema declares
+                    // none.
                     if column.default.is_none() {
-                        column.default = stored
-                            .column(&column.stored)
-                            .and_then(|stored| stored.default.clone());
+                        column.default = stored.default.clone();
                     }
                 }
                 for column in &stored.columns {
                     if view.columns.iter().all(|c| c.stored != column.stored) {
-                        view.columns.push(other_versions_column(column));
+                        view.columns
+                            .push(other_versions_column(&table.stored, column));
                     }
                 }
             }
@@ -1643,7 +1771,7 @@ impl Schema {
             if !tables.contains_key(name) {
                 let mut table = table.clone();
                 for column in &mut table.columns {
-                    *column = other_versions_column(column);
+                    *column = other_versions_column(name, column);
                 }
                 tables.insert(name.clone(), table);
             }
@@ -1720,6 +1848,7 @@ impl Schema {
                             stored.json = column.json;
                             stored.variants = column.variants.clone();
                             stored.tags = column.tags.clone();
+                            stored.join_merge(column, true);
                             continue;
                         }
                         // An enum default is its tag (see [`EnumTags`]).
@@ -1928,6 +2057,7 @@ impl Table {
                     tags: None,
                     merge: Default::default(),
                     merge_fn: 1,
+                    counting: None,
                 })
                 .collect(),
             references: BTreeMap::new(),
@@ -1938,6 +2068,7 @@ impl Table {
             provenance: provenance_columns(),
             stored_provenance: stored_provenance_columns(),
             latest_only: false,
+            partition_key: None,
         }
     }
 

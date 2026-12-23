@@ -100,6 +100,7 @@ pub struct StoreFile<
     #[cfg(feature = "sqlite")] C = DefaultConnection,
     #[cfg(not(feature = "sqlite"))] C,
 > {
+    pub(crate) authority_namespace: Option<uuid::Uuid>,
     operation: futures::lock::Mutex<()>,
     pub(crate) conn: Storage<C>,
     pub(crate) open_reader: Option<Box<dyn Fn() -> crate::storage::SqlResult<Storage<C>>>>,
@@ -116,6 +117,14 @@ impl<C: SqlConnection> StoreFile<C> {
 }
 #[cfg(feature = "sqlite")]
 impl StoreFile {
+    /// Provision an authority with the namespace of its logical database.
+    /// Checked inside database initialization, before any initial deployment
+    /// commits. Never reuse a namespace for an unrelated database history.
+    pub fn with_authority_namespace(mut self, namespace: uuid::Uuid) -> Self {
+        self.authority_namespace = Some(namespace);
+        self
+    }
+
     /// Open (creating) the file at `path` with `options`, and admit its
     /// storage format (see [`crate::format`]); a refused file is left as it
     /// was. New stores are stamped transactionally with their first write,
@@ -177,11 +186,49 @@ impl StoreFile {
         .await
         .map_err(storage)?;
         Ok(Self {
+            authority_namespace: None,
             operation: futures::lock::Mutex::new(()),
             conn,
             open_reader: Some(Box::new({
                 let path = path.to_owned();
                 let vfs = options.vfs;
+                move || Storage::open_read_only(&path, vfs)
+            })),
+        })
+    }
+
+    /// Open the file at `path`, which a writer opened already in WAL mode,
+    /// read-only: for a read worker  that runs reads
+    /// beside the writer. SQLite refuses any write on it
+    /// (`SQLITE_READONLY`), so a read that would write fails instead of
+    /// touching the store. `cache_kib` is its own page cache.
+    #[cfg(feature = "sqlite")]
+    pub async fn open_read_only(
+        path: &Path,
+        vfs: Option<&'static str>,
+        cache_kib: u64,
+    ) -> Result<Self, Error> {
+        let conn = Storage::open_read_only(path, vfs).map_err(storage)?;
+        crate::format::check(&conn).await?;
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .await
+            .map_err(storage)?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(Error::new(
+                ErrorCode::Storage,
+                format!("read workers are not supported on a {mode} journal yet"),
+            ));
+        }
+        conn.execute_batch(&format!("PRAGMA cache_size = -{cache_kib};"))
+            .await
+            .map_err(storage)?;
+        Ok(Self {
+            authority_namespace: None,
+            operation: futures::lock::Mutex::new(()),
+            conn,
+            open_reader: Some(Box::new({
+                let path = path.to_owned();
                 move || Storage::open_read_only(&path, vfs)
             })),
         })
@@ -195,6 +242,7 @@ impl StoreFile {
         Ok(Self {
             conn,
             open_reader: None,
+            authority_namespace: None,
             operation: futures::lock::Mutex::new(()),
         })
     }
@@ -210,6 +258,7 @@ impl StoreFile {
         Ok(Self {
             conn,
             open_reader: None,
+            authority_namespace: None,
             operation: futures::lock::Mutex::new(()),
         })
     }
@@ -322,6 +371,7 @@ impl<C: SqlConnection> StoreFile<C> {
         crate::format::check(&storage).await?;
         Ok(Self {
             operation: futures::lock::Mutex::new(()),
+            authority_namespace: None,
             conn: storage,
             open_reader: None,
         })

@@ -19,6 +19,7 @@ import type {
 import type {
   InsertResult,
   MutationErrorEvent,
+  MutationErrorListenerOptions,
   MutationResult,
   OpenTransactionId,
   Runtime,
@@ -46,6 +47,7 @@ import { writeRow } from "../runtime/write-row.js";
 import { bytesToHex, formatUuid } from "../runtime/hex.js";
 import { RuntimeClosedError } from "../runtime/runtime-closed-error.js";
 import { canonicalAuthorSubject } from "../runtime/author-id.js";
+import { withAnsweredAt } from "../runtime/as-of.js";
 import type { Session } from "../runtime/context.js";
 import {
   PostcardReader,
@@ -77,6 +79,7 @@ import {
   WebSocketCarrier,
   peerIdentityForWebSocketAuth,
   classifyWireLinkFailure,
+  FEATURE_TEXT_AFFIX_PREDICATES,
   isReauthenticateWireError,
   wireAuthFailureReason,
   type WebSocketConstructor,
@@ -287,6 +290,20 @@ type Write = {
 /** A row a thin write touched. */
 export type WrittenRow = { table: string; id: string };
 
+/** The lead of a policy refusal's message, as the server words it. */
+const AUTHORIZATION_DENIED_LEAD = "authorization_denied: ";
+
+/**
+ * A policy refusal's detail, as `MutationErrorEvent.detail` carries it: the
+ * server's text without its lead. The server keeps that text within what the
+ * writer may know (table, operation, check). `undefined` for other failures.
+ */
+function thinDenialDetail(message: string): string | undefined {
+  return message.startsWith(AUTHORIZATION_DENIED_LEAD)
+    ? message.slice(AUTHORIZATION_DENIED_LEAD.length)
+    : undefined;
+}
+
 /**
  * How long the connection may keep failing before the link reports an
  * outage, as the core link does: a short blip never shows as offline.
@@ -357,6 +374,8 @@ export class ThinRuntime implements Runtime {
   /** Streaming writes still sending their value; each settles once its write is made. */
   private readonly streamsInFlight = new Set<Promise<void>>();
   private mutationErrorCallback?: (event: MutationErrorEvent) => void;
+  /** Whether {@link ThinRuntime.mutationErrorCallback} takes handled rejections too. */
+  private mutationErrorsIncludeHandled = false;
   private authFailureCallback?: (reason: string) => void;
   private authRestoredCallback?: () => void;
   /** Every request passes it before it is encoded (see `admit`). */
@@ -447,8 +466,12 @@ export class ThinRuntime implements Runtime {
     this.authRestoredCallback = callback;
   }
 
-  onMutationError(callback: (event: MutationErrorEvent) => void): void {
+  onMutationError(
+    callback: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void {
     this.mutationErrorCallback = callback;
+    this.mutationErrorsIncludeHandled = options?.includeHandled === true;
   }
 
   close(): void {
@@ -492,7 +515,10 @@ export class ThinRuntime implements Runtime {
         this.authJson,
         this.author === undefined ? runtimeRandomBytes(16) : new TextEncoder().encode(this.author),
       ),
-      features: FEATURE_THIN_RESULTS | FEATURE_THIN_VIEW_PARTIAL_UPDATES,
+      // Offered so the server's answer says whether it decodes the text
+      // prefix/suffix predicates (`refuseUnservedAffix`).
+      features:
+        FEATURE_THIN_RESULTS | FEATURE_THIN_VIEW_PARTIAL_UPDATES | FEATURE_TEXT_AFFIX_PREDICATES,
       authJson: this.authJson,
       WebSocket: this.WebSocketImpl,
       onFrame: (frame) => this.receive(carrier, frame),
@@ -837,6 +863,20 @@ export class ThinRuntime implements Runtime {
     return refusal;
   }
 
+  /** Refuses, unsent, a read using a text prefix/suffix predicate when this
+   * connection's server answered without `FEATURE_TEXT_AFFIX_PREDICATES`:
+   * it could not decode it. Before the server's answer is known, the read
+   * goes out, and a server that can't decode it refuses that request alone. */
+  private refuseUnservedAffix(queryJson: string): void {
+    const features = this.carrier?.features;
+    if (features === undefined || (features & FEATURE_TEXT_AFFIX_PREDICATES) !== 0) return;
+    if (!queryUsesTextAffix(JSON.parse(queryJson))) return;
+    throw new ThinRemoteError(
+      "Query",
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+  }
+
   /** Whether this connection's server serves branch-view partial-value
    * updates (`FEATURE_THIN_VIEW_PARTIAL_UPDATES`). */
   private servesViewPartialUpdates(): boolean {
@@ -983,6 +1023,7 @@ export class ThinRuntime implements Runtime {
     this.refuseOtherSession(sessionJson, "Query");
     assertSupportedReadOptions(tier, optionsJson);
     assertNoUnsupportedPermissionIntrospection(queryJson);
+    this.refuseUnservedAffix(queryJson);
     const coreQueryJson = addNestedOuterColumns(queryJson);
     const transaction = openTransactionIdFromOptions(optionsJson);
     if (transaction) this.openTransaction(transaction, "Query setup");
@@ -994,11 +1035,21 @@ export class ThinRuntime implements Runtime {
         transaction,
       }),
     );
-    if (body.type !== "rows") throw new Error(`unexpected answer to a query: ${body.type}`);
+    const pastRead = optionsJson != null && JSON.parse(optionsJson).as_of_ms !== undefined;
+    // A server too old to read the past answers with the present: refused.
+    if (body.type !== (pastRead ? "pastRows" : "rows")) {
+      throw new Error(
+        pastRead && body.type === "rows"
+          ? "The server did not answer this read as of a past time: it may be too old to support asOf."
+          : `unexpected answer to a query: ${body.type}`,
+      );
+    }
     const projected = subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns;
-    return queryHasArraySubqueries(coreQueryJson) || body.relation
-      ? rowsFromRelationSnapshot(readRelationSnapshot(body.rows), this.schema, projected)
-      : rowsFromBatches(readRowBatches(body.rows), this.schema, projected);
+    const rows =
+      queryHasArraySubqueries(coreQueryJson) || body.relation
+        ? rowsFromRelationSnapshot(readRelationSnapshot(body.rows), this.schema, projected)
+        : rowsFromBatches(readRowBatches(body.rows), this.schema, projected);
+    return body.type === "pastRows" ? withAnsweredAt(rows, body.answeredAt) : rows;
   }
 
   createSubscription(
@@ -1010,6 +1061,7 @@ export class ThinRuntime implements Runtime {
     this.refuseOtherSession(sessionJson, "Subscription");
     assertSupportedReadOptions(tier, optionsJson);
     assertNoUnsupportedPermissionIntrospection(queryJson);
+    this.refuseUnservedAffix(queryJson);
     const subscribe = this.admit({
       type: "subscribe",
       queryJson,
@@ -1812,11 +1864,11 @@ export class ThinRuntime implements Runtime {
           this.rejected++;
           this.lastRejection = { code: failure.code, message: failure.message, at: Date.now() };
         }
-        // A failure no wait observes is reported once, like a local-first
-        // client's rejected write. Check after write.done's reactions have
+        // A failure is reported once, like a local-first client's rejected
+        // write: as handled if a wait observed it, which only listeners that
+        // asked for handled ones see. Check after write.done's reactions have
         // let the waits that are still alive take the failure.
         const reportUnobserved = () => {
-          if (write.observed) return;
           // Only the server's answer is a rejection. A write whose
           // connection ended unanswered may have committed: its fate is
           // unknown, not rejected.
@@ -1827,9 +1879,14 @@ export class ThinRuntime implements Runtime {
             : failure instanceof ThinRequestNotSentError
               ? "not_sent"
               : "outcome_unknown";
+          if (write.observed && !this.mutationErrorsIncludeHandled) return;
+          const detail = rejected ? thinDenialDetail(failure.message) : undefined;
           this.mutationErrorCallback?.({
             code,
             reason: failure.message,
+            ...(detail === undefined ? {} : { detail }),
+            rows: write.rows.map(({ table, id }) => ({ table, id })),
+            handled: write.observed,
             transaction: {
               transactionId: txId,
               kind: "mergeable",
@@ -1969,6 +2026,19 @@ function uuidv7(): Uint8Array {
 function transactionOf(op: ThinOp): OpenTransactionId | undefined {
   const transaction = (op as { transaction?: unknown }).transaction;
   return typeof transaction === "string" ? (transaction as OpenTransactionId) : undefined;
+}
+
+/** Whether runtime query JSON uses a `StartsWith`/`EndsWith` predicate
+ * anywhere outside a literal value. */
+function queryUsesTextAffix(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(queryUsesTextAffix);
+  if (typeof value !== "object" || value === null) return false;
+  return Object.entries(value).some(
+    ([key, child]) =>
+      key === "StartsWith" ||
+      key === "EndsWith" ||
+      (key !== "Literal" && queryUsesTextAffix(child)),
+  );
 }
 
 /** The local refusal of a request past what one takes. */

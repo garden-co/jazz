@@ -13,9 +13,10 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -55,7 +56,6 @@ export const ciPartitionJobs = Object.freeze({
   "next-trace-decide": "test-next-trace",
   "next-trace": "test-next-trace",
   "react-native": "test-react-native",
-  "e2ee-text-merge-napi": "test-e2ee-text-merge-napi",
   "jazz-ffi-bindings": "test-jazz-ffi-bindings",
   "crates-package": "test-crates-package",
   go: "test-go",
@@ -78,6 +78,18 @@ export const RUSTDOC_PACKAGES = Object.freeze([
   "jazz-core",
   "jazz-server",
 ]);
+
+// Where the workspace Rust tests' read worker pools tally the pooled
+// answers shadow mode checked, one count per line (summed into the log).
+export const SHADOW_TALLY = join(tmpdir(), `jazz-read-workers-shadow-${process.pid}.tally`);
+
+/** The checks a shadow-mode run tallied in `path`: the sum of its lines. */
+export function shadowChecks(path) {
+  if (!existsSync(path)) return 0;
+  return readFileSync(path, "utf8")
+    .split("\n")
+    .reduce((sum, line) => sum + (Number.parseInt(line, 10) || 0), 0);
+}
 
 const command = (label, executable, args, options = {}) =>
   Object.freeze({ label, executable, args: Object.freeze(args), ...options });
@@ -347,55 +359,70 @@ export const ciPartitions = Object.freeze({
     ]),
   ]),
   "rust-workspace": Object.freeze([
-    command("workspace Rust tests", "node", [
-      "dev/gates/run-rust-tests.mjs",
-      "--require-nextest",
-      // These benchmark-derived correctness tests run through the broad
-      // workspace Nextest selection. Keep their exact selected inventory
-      // explicit here: the standalone smoke gate remains available to callers
-      // that do not already run this partition.
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s1_saas_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=micro_correctness_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s2_canvas_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s3_permissions_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s7_migrations_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s8_branch_views_smoke",
-      "--require-nextest-test",
-      "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
-      "--timeout-seconds",
-      "780",
-      "--nextest-profile",
-      "jazz-ci",
-      "--",
-      "--workspace",
-      "--lib",
-      "--bins",
-      "--tests",
-      "--features",
-      RUST_CI_FEATURES,
-    ]),
+    command(
+      "workspace Rust tests",
+      "node",
+      [
+        "dev/gates/run-rust-tests.mjs",
+        "--require-nextest",
+        // These benchmark-derived correctness tests run through the broad
+        // workspace Nextest selection. Keep their exact selected inventory
+        // explicit here: the standalone smoke gate remains available to callers
+        // that do not already run this partition.
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s1_saas_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=micro_correctness_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s2_canvas_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s3_permissions_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s7_migrations_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s8_branch_views_smoke",
+        "--require-nextest-test",
+        "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
+        "--timeout-seconds",
+        "780",
+        "--nextest-profile",
+        "jazz-ci",
+        "--",
+        "--workspace",
+        "--lib",
+        "--bins",
+        "--tests",
+        "--features",
+        RUST_CI_FEATURES,
+      ],
+      // Read workers are opt-in; here every file store runs them, and each
+      // thin query a worker answers is checked against the store thread's
+      // answer.
+      {
+        env: {
+          JAZZ_READ_WORKERS: "auto",
+          JAZZ_READ_WORKERS_SHADOW: "1",
+          JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+        },
+        shadowTally: SHADOW_TALLY,
+      },
+    ),
     command("jazz-napi encryption tests", "bash", [
       "-lc",
       "unset RUSTC_WRAPPER; exec cargo test -p jazz-napi --lib --features rn-test-bridge",
@@ -437,75 +464,6 @@ export const ciPartitions = Object.freeze({
       "--no-default-features",
       "--features",
       "jazz-core/testing",
-    ]),
-    // Encrypted text merges with their gate on, until it goes: the
-    // workspace run keeps the gate off (no workspace crate turns it on), so
-    // its gate-off tests run there and its gate-on ones here. Every target
-    // compiled only with the gate, or whose assertions follow it: jazz-core's
-    // integration tests; the lib unit tests of jazz-core and its layers
-    // (jazz-model, jazz-protocol, jazz-db) and of jazz-e2ee-client; the
-    // client's derivation, resolving and branch tests; jazz-codegen's
-    // encrypted bindings test; the equivalence fuzz against a plaintext
-    // twin; and the editors' check against what each writer typed. A new gated test file must be added here too.
-    command("encrypted text merges with the e2ee-text-merge gate", "node", [
-      "dev/gates/run-rust-tests.mjs",
-      "--require-nextest",
-      "--timeout-seconds",
-      "900",
-      "--nextest-profile",
-      "jazz-ci",
-      "--",
-      "-p",
-      "jazz-core",
-      "-p",
-      "jazz-e2ee-client",
-      "-p",
-      "jazz-sim",
-      "-p",
-      "jazz-model",
-      "-p",
-      "jazz-protocol",
-      "-p",
-      "jazz-db",
-      "-p",
-      "jazz-codegen",
-      "--lib",
-      "--test",
-      "integration",
-      "--test",
-      "text_merges",
-      "--test",
-      "text_merge_resolving",
-      "--test",
-      "text_merge_branches",
-      "--test",
-      "e2ee_text_merge_equivalence",
-      "--test",
-      "e2ee_text_merge_editors",
-      "--test",
-      "encrypted",
-      "--features",
-      "jazz-core/testing,jazz-core/e2ee-client,jazz-core/e2ee-text-merge,jazz-e2ee-client/testing,jazz-e2ee-client/e2ee-text-merge,jazz-sim/e2ee-text-merge,jazz-model/testing,jazz-protocol/testing,jazz-db/testing,jazz-codegen/e2ee-text-merge",
-    ]),
-    // The Rust and FFI bindings (Swift, Kotlin and Go call jazz-ffi) with
-    // the gate on: encrypted text columns end to end through `Jazz::open`
-    // and the JSON surface, their reports and resolving's metrics.
-    command("encrypted text merges through the bindings, gate on", "node", [
-      "dev/gates/run-rust-tests.mjs",
-      "--require-nextest",
-      "--timeout-seconds",
-      "600",
-      "--nextest-profile",
-      "jazz-ci",
-      "--",
-      "-p",
-      "jazz-app-support",
-      "-p",
-      "jazz-ffi",
-      "--test",
-      "encrypted_text_merges",
-      "--features",
-      "jazz-app-support/e2ee-client,jazz-app-support/e2ee-text-merge,jazz-ffi/e2ee-text-merge",
     ]),
     // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
     // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
@@ -573,53 +531,6 @@ export const ciPartitions = Object.freeze({
         "vitest.react-native.config.ts",
       ],
       { env: { JAZZ_RN_TEST_BRIDGE: "1" } },
-    ),
-  ]),
-  // Encrypted text merges with the gate on, until it goes (plan step 10):
-  // a jazz-napi built with `e2ee-text-merge` (its own sealed fingerprint,
-  // dev/artifacts/provenance.mjs), the Jazz Tools build admitted against it,
-  // then the TypeScript suites whose cases follow the gate. With
-  // JAZZ_E2EE_TEXT_MERGE=1 those suites fail rather than skip if the binding
-  // turns out to be gate-off.
-  "e2ee-text-merge-napi": Object.freeze([
-    command(
-      "gate-on jazz-napi correctness-artifact producer",
-      "pnpm",
-      ["build:correctness-artifacts"],
-      { env: { JAZZ_E2EE_TEXT_MERGE: "1" } },
-    ),
-    command(
-      "admitted Jazz Tools build for the gate-on jazz-napi",
-      "node",
-      [
-        "dev/gates/run-correctness-consumer.mjs",
-        "--",
-        "pnpm",
-        "exec",
-        "turbo",
-        "run",
-        "build",
-        "--filter=jazz-tools",
-        "--only",
-      ],
-      { env: { JAZZ_E2EE_TEXT_MERGE: "1" } },
-    ),
-    command(
-      "encrypted text merge TypeScript tests, gate on",
-      "node",
-      [
-        "dev/gates/run-correctness-consumer.mjs",
-        "--",
-        "pnpm",
-        "--dir",
-        "packages/jazz-tools",
-        "exec",
-        "vitest",
-        "run",
-        "src/schema-dsl/encryption.test.ts",
-        "src/encryption/text-merges.test.ts",
-      ],
-      { env: { JAZZ_E2EE_TEXT_MERGE: "1" } },
     ),
   ]),
   // The exact browser corpus receipt runs in the TypeScript partition, which
@@ -879,9 +790,10 @@ export async function runPlan(commands, run = runCommand, baseEnvironment = proc
 }
 
 export async function runCommand(
-  { label, executable, args, env = {} },
+  { label, executable, args, env = {}, shadowTally },
   baseEnvironment = process.env,
 ) {
+  if (shadowTally) rmSync(shadowTally, { force: true });
   const started = performance.now();
   console.log(`local-ci: start ${label}: ${[executable, ...args].join(" ")}`);
   const status = await new Promise((resolvePromise, reject) => {
@@ -899,6 +811,17 @@ export async function runCommand(
       `local-ci: ${label} failed with ${status.signal ?? `exit ${status.code ?? 1}`} after ${elapsedSeconds}s`,
     );
   console.log(`local-ci: done ${label} (${elapsedSeconds}s)`);
+  if (shadowTally) {
+    const checks = shadowChecks(shadowTally);
+    // None checked: shadow mode no longer reaches the tests' pools.
+    if (checks === 0)
+      throw new Error(
+        `local-ci: ${label} passed, but read worker shadow mode checked no pooled answers`,
+      );
+    console.log(
+      `local-ci: read worker shadow mode checked ${checks} pooled answers against the store thread`,
+    );
+  }
 }
 
 function usage() {

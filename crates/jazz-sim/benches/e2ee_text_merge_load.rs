@@ -52,17 +52,10 @@
 //!
 //! One JSON line per world on stdout.
 
-#[cfg(not(feature = "e2ee-text-merge"))]
-fn main() {
-    eprintln!("e2ee_text_merge_load needs --features e2ee-text-merge");
-}
-
-#[cfg(feature = "e2ee-text-merge")]
 fn main() {
     load::main();
 }
 
-#[cfg(feature = "e2ee-text-merge")]
 mod load {
     use std::collections::{BTreeMap, VecDeque};
     use std::rc::Rc;
@@ -141,6 +134,7 @@ mod load {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: all.clone(),
+            sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
         };

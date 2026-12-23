@@ -26,16 +26,18 @@ use crate::tools::Operation;
 use crate::tx::DurabilityTier;
 
 pub use crate::options::{
-    DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
+    AsOf, DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
     Migrations, ReadOpts, ReadTier, Reason, RestoreOptions, RowIdSource, SeededRowIdSource,
-    UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
+    SessionClaims, UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
 };
 
 use crate::compile::{
-    Compiled, Ctx, Cut, InsertedRows, Overlay as CutOverlay, Session, UnitInserts, View,
+    Compiled, Ctx, Cut, CutKind, InsertedRows, Overlay as CutOverlay, Session, UnitInserts, View,
 };
 use crate::tools::{CmpOp, PolicyExpr};
 
+#[path = "counting.rs"]
+mod counting;
 #[path = "cursor.rs"]
 pub(crate) mod cursor;
 #[path = "fanout.rs"]
@@ -58,6 +60,9 @@ pub use large_ops::{
     LargeValueUpdatePage, LargeValueUpdateSplice, NOT_CHAR_BOUNDARY, StreamingMutationKind,
     StreamingValueUpload,
 };
+#[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+#[path = "read_pool.rs"]
+pub mod read_pool;
 #[path = "sync.rs"]
 pub(crate) mod sync;
 #[path = "text_marks.rs"]
@@ -86,6 +91,8 @@ mod e2ee_query;
 mod e2ee_read;
 #[path = "e2ee_write.rs"]
 mod e2ee_write;
+#[path = "purge.rs"]
+mod purge;
 #[path = "waiting_read.rs"]
 mod waiting_read;
 pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
@@ -105,17 +112,20 @@ use crate::values::{
     Schema, Sql, Table, author_key, cell_from_sql, column_from_sql, quote, storage, to_sql,
     unsupported,
 };
+pub use purge::DEFAULT_PURGE_HORIZON_MS;
+#[cfg(any(test, feature = "testing"))]
+pub use purge::purge_rows_walked_for_test;
 use row_history::row_erased;
 pub use row_history::{HistoryTruncation, RowErasure};
 pub use sync::{
     AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
-    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner, Image,
-    MAX_SEQ, MergeAnnotation, Outcome, Pos, ReadSpan, RejectedTransaction, RelationSnapshot,
-    RemoteLinkHint, SerializedReadResult, Since, SubscriberId, SyncMessage, Transport,
-    TransportError, TxName, UnreadableRow, UploadRefusal, UploadStatus, Upstream, WireBase,
-    WireChunk, WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget,
-    WireTransport, WireTransportAdapter, WireWrite, decode_message, duplex, encode_frames,
-    encode_frames_for_peer, validate_frame_batch_for_corpus,
+    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner,
+    HiddenCurrent, Image, MAX_SEQ, MergeAnnotation, Outcome, PinnedRead, Pos, ReadSpan,
+    RejectedTransaction, RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since,
+    SubscriberId, SyncMessage, Transport, TransportError, TxName, UnreadableRow, UploadRefusal,
+    UploadStatus, Upstream, WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind,
+    WireOp, WirePull, WireTarget, WireTransport, WireTransportAdapter, WireWrite, decode_message,
+    duplex, encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
 };
 
 /// Shape identity: equal for bindings of one query against one schema.
@@ -208,6 +218,34 @@ impl PreparedQuery {
             shape: Shape(short(shape)),
             ..self.clone()
         }
+    }
+
+    /// A query built from parts of this one, already planned: prepared as
+    /// this one was (its schema view and binding), without this one's
+    /// encryption residual, which applies to its own rows. The parts taken
+    /// are a gather's seed filters and step table, which are never
+    /// encrypted: such a gather is refused when it is prepared.
+    fn derived(&self, query: Query, tag: &str) -> PreparedQuery {
+        PreparedQuery {
+            planned: None,
+            ..self.with_query(query, tag)
+        }
+    }
+
+    /// The same query with its `clause`th gather seeded from rows `ids`
+    /// instead of its seed filters: what the gather reaches from them.
+    fn reseeded(&self, clause: usize, ids: &[[u8; 16]]) -> PreparedQuery {
+        use crate::query::{Operand, Predicate};
+        let mut query = self.query.clone();
+        if let Some(seed) = query.reachable[clause].seed.as_mut() {
+            seed.filters = vec![Predicate::In(
+                Operand::Column("id".to_owned()),
+                ids.iter()
+                    .map(|id| Operand::Literal(Value::Uuid(uuid::Uuid::from_bytes(*id))))
+                    .collect(),
+            )];
+        }
+        self.with_query(query, "reseeded")
     }
 
     pub fn shape(&self) -> &Shape {
@@ -495,6 +533,9 @@ struct ReadSpec {
     settled_only: bool,
     view: Option<View>,
     cut: Option<Cut>,
+    /// The cut is a serializable transaction's snapshot: a cut that cannot
+    /// be read is a conflict, which a retry at a newer snapshot resolves.
+    in_transaction: bool,
     /// The upstream position the read observes (see
     /// [`Store::visible_read`]).
     position: Position,
@@ -559,11 +600,26 @@ impl ReadSpec {
         if opts.tier == ReadTier::Remote {
             inner.check_not_stranded()?;
         }
+        if let Some(as_of) = opts.as_of {
+            check_as_of_view(opts)?;
+            // Only a store with the whole history answers a read of the past
+            // (INV-TIME-4, INV-TIME-5): a client's is what it was sent. Its
+            // one-shot read asks the server and then reads the answer at
+            // the position it names ([`Db::all_serialized_query`]).
+            if inner.client().is_some() {
+                return Err(as_of_requires_server());
+            }
+            // Never past what this store has settled (INV-TIME-3).
+            cut = Some(Cut::as_of(sync::Pos::at(
+                as_of.position().min(inner.served_through()),
+            )));
+        }
         Ok(Self {
             include_deleted: opts.read_view.include_deleted,
             settled_only: inner.client().is_some() && opts.tier == ReadTier::Remote,
             view,
             cut,
+            in_transaction: false,
             position: if inner.client().is_some() {
                 Position::Known
             } else {
@@ -578,6 +634,47 @@ impl ReadSpec {
     fn frozen(&self) -> bool {
         self.cut.is_some() || self.view.as_ref().is_some_and(|v| v.base_cut.is_some())
     }
+}
+
+/// Why a client's `as_of` read cannot be answered from its own store.
+pub(crate) fn as_of_requires_server() -> Error {
+    Error::new(
+        ErrorCode::HistoricalReadRequiresServer,
+        "A read as of a past time is answered by the server: a client holds only part of the \
+         history. Read it with the Remote tier, not LocalOnly",
+    )
+}
+
+/// The reads an `as_of` read is refused for in this version, by their view:
+/// one through a snapshot or a frozen branch base is already a read of the
+/// past.
+pub(crate) fn check_as_of_view(opts: &ReadOpts) -> Result<(), Error> {
+    if sync::frozen_view(&opts.read_view.source) {
+        return Err(Error::new(
+            ErrorCode::Query,
+            "Reading as of a time through a snapshot or a frozen branch base is not supported \
+             yet",
+        ));
+    }
+    Ok(())
+}
+
+/// The reads an `as_of` read is refused for in this version, by their
+/// query: `history.<table>` already lists the past.
+pub(crate) fn check_as_of_query(query: &Query, opts: &ReadOpts) -> Result<(), Error> {
+    if opts.as_of.is_none() {
+        return Ok(());
+    }
+    if crate::schema::history::history_source_table(&query.table).is_some() {
+        return Err(Error::new(
+            ErrorCode::Query,
+            format!(
+                "Reading `{}` as of a time is not supported yet: it lists every version already",
+                query.table
+            ),
+        ));
+    }
+    check_as_of_view(opts)
 }
 
 /// A live subscription. Dropping it ends the subscription.
@@ -888,13 +985,35 @@ pub struct Db<
     origin: Option<OriginWriteContext>,
 }
 
-#[derive(Clone, Copy)]
+/// A session a write is checked as: its author and the claims it was
+/// admitted with, when its host passed them with the write
+/// ([`WriteIdentity::SessionWithClaims`]). Without, the claims last bound to
+/// the author apply ([`Db::set_identity_claims`]), which one account's
+/// concurrent sessions with different claims share: a host serving such
+/// sessions passes each one's own.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Principal {
+    pub(crate) author: AuthorSubject,
+    pub(crate) claims: Option<Arc<BTreeMap<String, Value>>>,
+}
+
+impl Principal {
+    /// `author`, with the claims bound to it.
+    pub(crate) fn registered(author: AuthorSubject) -> Self {
+        Principal {
+            author,
+            claims: None,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) enum Who {
     /// Client-local optimistic staging: no local policy check (the
     /// authority decides on upload).
     Local,
     /// A trusted session identity: policies apply now.
-    Session(AuthorSubject),
+    Session(Principal),
     /// Unchecked like `Local` (the database identity stays the policy
     /// subject), with this author as the write's provenance.
     Attributed(AuthorSubject),
@@ -914,7 +1033,12 @@ fn first_load_wait(tier: ReadTier, first_load: &FirstLoad) -> Option<u64> {
 
 fn who(identity: WriteIdentity) -> Who {
     match identity {
-        WriteIdentity::Session(author) if author != AuthorSubject::SYSTEM => Who::Session(author),
+        WriteIdentity::Session(author, claims) if author != AuthorSubject::SYSTEM => {
+            Who::Session(Principal {
+                author,
+                claims: Some(claims),
+            })
+        }
         WriteIdentity::Attribution(author) if author != AuthorSubject::SYSTEM => {
             Who::Attributed(author)
         }
@@ -1081,7 +1205,8 @@ pub(crate) struct PlanStamp {
     namespace: Option<[u8; 16]>,
     schema: Rc<Schema>,
     sessions: (Option<Session>, Session),
-    withheld: bool,
+    withheld: Rc<BTreeSet<String>>,
+    withheld_positioned: bool,
     settled_only: bool,
     include_deleted: bool,
     history_origin: Option<[u8; 16]>,
@@ -1095,7 +1220,8 @@ struct PlanInputs<'a> {
     namespace: Option<[u8; 16]>,
     schema: Rc<Schema>,
     sessions: &'a (Option<Session>, Session),
-    withheld: bool,
+    withheld: Rc<BTreeSet<String>>,
+    withheld_positioned: bool,
     settled_only: bool,
     include_deleted: bool,
     history_origin: Option<[u8; 16]>,
@@ -1107,7 +1233,8 @@ impl PlanStamp {
         Rc::ptr_eq(&self.schema, &now.schema)
             && self.namespace == now.namespace
             && same_sessions(&self.sessions, now.sessions)
-            && self.withheld == now.withheld
+            && (Rc::ptr_eq(&self.withheld, &now.withheld) || self.withheld == now.withheld)
+            && self.withheld_positioned == now.withheld_positioned
             && self.settled_only == now.settled_only
             && self.include_deleted == now.include_deleted
             && self.history_origin == now.history_origin
@@ -1125,7 +1252,8 @@ impl PlanStamp {
             namespace: now.namespace,
             schema: now.schema.clone(),
             sessions: now.sessions.clone(),
-            withheld: now.withheld,
+            withheld: now.withheld.clone(),
+            withheld_positioned: now.withheld_positioned,
             settled_only: now.settled_only,
             include_deleted: now.include_deleted,
             history_origin: now.history_origin,
@@ -1337,6 +1465,19 @@ thread_local! {
 #[cfg(any(test, feature = "testing"))]
 pub fn take_vm_steps_for_test() -> u64 {
     VM_STEPS.with(|cell| cell.replace(0))
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static CHECK_VM_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: the SQLite virtual-machine steps this thread's policy check
+/// statements have run since the last call, then zero: the work a write's
+/// checks did, which grows with the rows they visit.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_check_vm_steps_for_test() -> u64 {
+    CHECK_VM_STEPS.with(|cell| cell.replace(0))
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -1581,6 +1722,18 @@ pub trait AccountRegistryView<
 
 /// A write that would change or remove a row of a system table, which no
 /// writer may do (`verb` is "updated" or "deleted").
+/// Whether the policies governing `table` under `policies` name a DELETE
+/// rule other than `false`.
+fn derives_delete(policies: &Schema, table: &Table) -> bool {
+    let governing = match policies.policies_from.as_deref() {
+        Some(current) => current.by_stored(&table.stored),
+        None => Some(table),
+    };
+    governing
+        .and_then(|table| table.policy(Operation::Delete))
+        .is_some_and(|policy| *policy != PolicyExpr::False)
+}
+
 fn system_row_immutable(table: &str, verb: &str) -> Error {
     rejected(format!(
         "rows of `{table}` are never {verb}: it is one of Jazz's system tables"
@@ -1880,6 +2033,19 @@ const HLC_SKEW_MS: u64 = shard::HLC_MAX_OFFSET_MS;
 pub const CLIENT_CLOCK_TOO_FAR_AHEAD: &str = Reason::ClientClockTooFarAhead.as_str();
 
 /// A write a policy rejects.
+///
+/// The message reaches the writer (as a rejection's `detail`), so it stays
+/// within what the writer may know: the table its write names, the
+/// operation (INSERT, UPDATE, UPSERT, DELETE, RESTORE) and the check that
+/// refused it (USING or WITH CHECK). Never a policy's clauses, which of
+/// its branches failed, or anything read from rows the writer can't read.
+/// A refused DELETE, and an update or upsert of a row the session may not
+/// read, read alike whether or not the row exists. The table is named as
+/// the schema the check ran through names it; on the sync path the
+/// authority then renames stored names to its own current schema's
+/// (`by_current_names`), so a writer on an older schema version may see
+/// the table's newer name. That is still the table it wrote, and apps ship
+/// every version and lens, so the name reveals nothing new.
 fn denied(detail: impl std::fmt::Display) -> Error {
     rejected_for(
         Reason::AuthorizationDenied,
@@ -1909,8 +2075,10 @@ fn unreadable_target(verb: &str, table: &str) -> Error {
 
 /// A session's delete its DELETE policy refuses, or of a row that does not
 /// exist: the two read alike, so the answer reveals neither.
-fn delete_denied() -> Error {
-    denied("DELETE policy denied the target row, or it does not exist")
+fn delete_denied(table: &str) -> Error {
+    denied(format_args!(
+        "DELETE policy denied the target row in `{table}`, or it does not exist"
+    ))
 }
 
 impl Error {
@@ -1967,7 +2135,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// no file: chunks live in the store itself.
     pub async fn open_storage(config: DbConfig, storage: Storage<Driver>) -> Result<Self, Error> {
         let chunk_reader = storage.shared_reader();
-        Self::open_on(config, storage, chunk_reader, false).await
+        Self::open_on(config, storage, chunk_reader, false, None).await
     }
 
     /// Open on a file [`crate::host::StoreFile::open`] admitted, whose host
@@ -1977,7 +2145,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         file: crate::host::StoreFile<Driver>,
     ) -> Result<Self, Error> {
         let chunk_reader = file.chunk_reader()?;
-        Self::open_on(config, file.conn, chunk_reader, file.open_reader.is_some()).await
+        Self::open_on(
+            config,
+            file.conn,
+            chunk_reader,
+            file.open_reader.is_some(),
+            file.authority_namespace,
+        )
+        .await
     }
 
     /// Initialize the real store and publish its first catalogue atomically.
@@ -2006,6 +2181,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
             let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
+            db.provision_namespace(file.authority_namespace).await?;
             db.apply_catalogue_checked(change, kept, check).await?;
             Ok(db)
         })
@@ -2023,16 +2199,37 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         f(&conn).await
     }
 
+    async fn provision_namespace(&self, namespace: Option<uuid::Uuid>) -> Result<(), Error> {
+        if let Some(namespace) = namespace {
+            let inner = self.inner.without_overlay();
+            // Before set_authority, namespace() only reads and cannot mint.
+            match inner.namespace().await? {
+                Some(stored) if stored != *namespace.as_bytes() => {
+                    return Err(Error::new(
+                        ErrorCode::AuthorityChanged,
+                        "configured authority namespace differs from the stored namespace",
+                    ));
+                }
+                Some(_) => {}
+                None => inner.persist_namespace(*namespace.as_bytes()).await?,
+            }
+        }
+        Ok(())
+    }
+
     async fn open_on(
         config: DbConfig,
         conn: crate::storage::Storage<Driver>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
+        namespace: Option<uuid::Uuid>,
     ) -> Result<Self, Error> {
         let conn = Rc::new(conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await
+            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
+            db.provision_namespace(namespace).await?;
+            Ok(db)
         })
         .await
     }
@@ -2109,6 +2306,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             );
             inner.client.replace(None);
             inner.load_client().await?;
+            inner.load_purged().await?;
             db.inner
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
@@ -2279,10 +2477,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
         // beta.8 recorded truncated rows in `_jazz_row_history`; nothing
         // reads it since truncations write a version of their own.
-        conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
-            .await
-            .map_err(storage)?;
-        let withheld = i64::from(crate::schema_objects::has_table(&conn, "_jazz_withheld").await?);
+        // A read worker opens after the writer, which dropped it already.
+        if !conn.is_read_only() {
+            conn.execute_batch("DROP TABLE IF EXISTS _jazz_row_history")
+                .await
+                .map_err(storage)?;
+        }
+        let (withheld, withheld_positioned) = sync::open_withheld(&conn).await?;
         // The commit seq resumes after the newest version the store
         // numbered as the authority (a replica's own counter resumes in
         // `load_client`), read from its `_jazz_meta` row: only tables the
@@ -2317,11 +2518,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 mask_queries: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
+                parameter_cap: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                newer_version_checks: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
                 opening_mask_deferrals: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 seq_scans: RefCell::new(recovered.scanned),
                 #[cfg(any(test, feature = "testing"))]
                 abort_in_seq_cover: Cell::default(),
+                #[cfg(any(test, feature = "testing"))]
+                fail_after_withhold: Cell::default(),
                 seq_uncovered: Cell::new(seq_uncovered),
                 creator_missing: RefCell::default(),
                 creator_armed: Cell::new(false),
@@ -2333,6 +2540,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 overlay_replays: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 commit_replays: Default::default(),
+                #[cfg(any(test, feature = "testing"))]
+                own_settle_wakes: Default::default(),
                 #[cfg(any(test, feature = "testing"))]
                 failing_pulls: Default::default(),
                 #[cfg(all(feature = "e2ee-client", any(test, feature = "testing")))]
@@ -2357,6 +2566,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 batches: RefCell::default(),
                 prior_seq: Cell::new(0),
                 prior_served: Cell::default(),
+                purged: RefCell::default(),
+                purge_horizon_ms: config.purge_horizon_ms,
+                purge_failures: Cell::default(),
+                purge_retry_at: Cell::default(),
+                #[cfg(any(test, feature = "testing"))]
+                failing_purges: Cell::default(),
                 prior_hold: Cell::default(),
                 prior_ack_point: Cell::default(),
                 released_reads: RefCell::default(),
@@ -2420,6 +2635,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 origins: RefCell::default(),
                 merge_fetches: RefCell::default(),
                 merge_answers: Cell::new(0),
+                removals: RefCell::default(),
+                removal_seq: Cell::new(0),
+                removal_source: Cell::new(None),
                 #[cfg(feature = "testing")]
                 unnameable_merge_images: Cell::new(false),
                 #[cfg(any(test, feature = "testing"))]
@@ -2443,6 +2661,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 merging: Cell::new(false),
                 me: Cell::new(0),
                 last_stamp: Cell::new((0, 0)),
+                totals_from: Cell::default(),
                 hlc_last: Cell::new(0),
                 as_sent: RefCell::new(BTreeMap::new()),
                 stored_view: RefCell::new(None),
@@ -2460,6 +2679,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 deferred: RefCell::new(None),
                 trusted_rows: RefCell::new(BTreeMap::new()),
                 inherited_heads: RefCell::new(HashMap::new()),
+                unit_deletes: RefCell::new(Vec::new()),
                 column_codes: RefCell::default(),
                 gone: RefCell::new(Vec::new()),
                 #[cfg(any(test, feature = "testing"))]
@@ -2495,7 +2715,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 identity: config.identity,
                 unsupported_versions: Default::default(),
                 upstream_rejections: Default::default(),
-                withheld: std::cell::Cell::new(withheld > 0),
+                withheld: RefCell::new(Rc::new(withheld)),
+                withheld_positioned: Cell::new(withheld_positioned),
             }),
         };
         db.inner.publish_schema();
@@ -2515,6 +2736,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
             inner.load_shard().await?;
+            inner.load_purged().await?;
             // Validate persisted namespace metadata when opening the store.
             inner.stored_namespace().await?;
             // An open does no creator index work, not even reading the
@@ -2594,11 +2816,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .iter()
                 .any(|r| r.writer == writer && r.seq == rejected.seq)
             {
+                let rows = inner.rejected_rows(
+                    rejected
+                        .ops
+                        .iter()
+                        .map(|op| (op.write.table(), RowUuid::from_bytes(op.write.row()))),
+                );
                 queued.push(UpstreamRejection {
                     writer,
                     seq: rejected.seq,
                     error: rejected.error,
                     serializable: rejected.serializable,
+                    rows,
                 });
             }
         }
@@ -2910,7 +3139,28 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Query::from(table)
     }
 
+    /// A session write by `author` with the claims bound to it now
+    /// ([`Self::set_identity_claims`]), taken once: the write keeps them
+    /// whatever is bound later. For a host that binds one set of claims per
+    /// account; one serving an account's sessions with different claims at
+    /// once names each write's own with [`WriteIdentity::session`].
+    pub fn session_as_bound(&self, author: AuthorSubject) -> WriteIdentity {
+        let claims = self.inner.claims.borrow().get(&author).cloned();
+        WriteIdentity::session(author, claims.unwrap_or_default())
+    }
+
     /// Bind `claims` to `identity`; returns whether they changed.
+    ///
+    /// The bound claims are one set per account, not per session: binding
+    /// replaces whatever another session of the same account bound before.
+    /// Reads that name no claims of their own, live subscriptions and
+    /// served links use them. Writes never do: a session write carries its
+    /// own claims ([`WriteIdentity::session`]), and a host that serves one
+    /// set of claims per account takes the bound ones once, when it makes
+    /// the write ([`Self::session_as_bound`]). A host serving one account's
+    /// sessions with different claims at once binds each session's claims
+    /// right before that session's read, and passes them explicitly where
+    /// an API takes them.
     pub async fn set_identity_claims(
         &self,
         identity: AuthorSubject,
@@ -2971,6 +3221,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             self.inner
                 .reclaim_large_values(&conn, RECLAIM_NODES_PER_TICK)
                 .await?;
+            // After `sync_tick`: every delete accepted so far was fanned
+            // out, so a session watching a row is sent its deleted image
+            // before the row is purged. This order is the guarantee. A
+            // failed pass is logged and backs off, and never fails the tick
+            // or holds up the rest of it.
+            self.inner.without_overlay().purge_step().await;
         }
         let pumped = self.pump_chunk_store().await;
         // Last, and never failing the tick: a creator index is an
@@ -3468,6 +3724,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.hlc_last.set(hlc);
     }
 
+    /// Make the next `passes` purge passes fail, as a storage failure
+    /// would: the tick's handling of it is exercised without breaking the
+    /// store.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_next_purges_for_test(&self, passes: usize) {
+        self.inner.failing_purges.set(passes);
+    }
+
     /// Make the next ticks fail with `codes`, in order, before doing any
     /// work: a tick driver's failure handling is exercised without
     /// breaking the store.
@@ -3866,7 +4131,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let stored = active_schema.table(table)?.stored.clone();
         let overlay = CutOverlay::Grounded(Arc::new(BTreeMap::from([(stored, ids)])));
         inner
-            .explain_write_check(&active_schema, table, row, author, overlay)
+            .explain_write_check(
+                &active_schema,
+                table,
+                row,
+                &Principal::registered(author),
+                overlay,
+            )
             .await
     }
 
@@ -3890,7 +4161,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             key: Vec::new(),
         };
         inner
-            .explain_write_check(&active_schema, table, row, author, overlay)
+            .explain_write_check(
+                &active_schema,
+                table,
+                row,
+                &Principal::registered(author),
+                overlay,
+            )
             .await
     }
 
@@ -3966,6 +4243,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             let inner = self.inner.without_overlay();
             inner
@@ -3983,6 +4261,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             let inner = self.inner.without_overlay();
             inner
@@ -4002,6 +4281,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         identity: Option<AuthorSubject>,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         self.fetching(&[], async || {
             // Resolved on every attempt: a chunk wait may outlive a policy
             // revision.
@@ -4052,6 +4332,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         identity: AuthorSubject,
     ) -> Result<Vec<CurrentRow>, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         let _operation = self.write_operation().await;
         let prepared = self.execution_query(prepared);
         let inner = self.inner.without_overlay();
@@ -4070,6 +4351,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         prepared: &PreparedQuery,
         opts: ReadOpts,
     ) -> Result<ResultTree, Error> {
+        check_as_of_query(&prepared.query, &opts)?;
         let _operation = self.write_operation().await;
         let inner = self.inner.without_overlay();
         let read = ReadSpec::of(&opts, inner).await?;
@@ -4135,6 +4417,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         opts: ReadOpts,
         dormant: bool,
     ) -> Result<SubscriptionStream<Driver>, Error> {
+        if opts.as_of.is_some() {
+            return Err(Error::new(
+                ErrorCode::Query,
+                "A read as of a past time is a one-shot read: subscriptions cannot read as of \
+                 a time",
+            ));
+        }
         let _operation = self.write_operation().await;
         let read = ReadSpec::of(&opts, self.inner.without_overlay()).await?;
         let client = self.is_client();
@@ -4171,9 +4460,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         };
         let gate = match (&remote, self.link_hint()) {
             (Some(signal), Some(hint)) => {
-                let deadline =
-                    sync::remote_deadline(&opts, non_durable, sync::may_wait(hint.get()));
-                let live = hint.get().hint == RemoteLinkHint::Live;
+                let deadline = sync::remote_deadline(
+                    &opts,
+                    non_durable,
+                    sync::first_load_may_wait(hint.get()),
+                );
+                let live = sync::is_live(hint.get());
                 if let Some(Some(at)) = deadline {
                     self.inner.wakes.wake_at(at);
                     self.inner.wakes.note_link(hint.get());
@@ -4381,7 +4673,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if opts.row_id.is_none() {
             opts.row_id = Some(self.inner.ids.borrow_mut().next_row_id());
         }
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Insert(table.to_owned(), cells, opts);
         self.write_with_fetch(op, who).await
     }
@@ -4393,7 +4685,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         cells: BTreeMap<String, Value>,
         opts: UpdateOptions,
     ) -> Result<WriteHandle, Error> {
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Update(table.to_owned(), row, cells, opts);
         self.write_with_fetch(op, who).await
     }
@@ -4405,7 +4697,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         cells: BTreeMap<String, Value>,
         opts: UpsertOptions,
     ) -> Result<WriteHandle, Error> {
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Upsert(table.to_owned(), row, cells, BTreeMap::new(), opts);
         self.write_with_fetch(op, who).await
     }
@@ -4416,7 +4708,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         row: RowUuid,
         opts: DeleteOptions,
     ) -> Result<WriteHandle, Error> {
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Delete(table.to_owned(), row, opts);
         self.write_with_fetch(op, who).await
     }
@@ -4428,7 +4720,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         content: Option<BTreeMap<String, Value>>,
         opts: RestoreOptions,
     ) -> Result<WriteHandle, Error> {
-        let who = who(opts.identity);
+        let who = who(opts.identity.clone());
         let op = StagedOp::Restore(table.to_owned(), row, content, opts);
         self.write_with_fetch(op, who).await
     }
@@ -4452,7 +4744,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // which a client thread keeps small.
         if self.inner.e2ee_hooks().is_some() {
             return Box::pin(self.fetching_with(row.as_slice(), op, async |op| {
-                self.write_sealed(op, who, streamed).await
+                self.write_sealed(op, who.clone(), streamed).await
             }))
             .await;
         }
@@ -4463,7 +4755,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Boxed, as a sealed write is: a write's state is large, and every
         // caller's future (and `block_on`) would otherwise carry and move it.
         Box::pin(self.fetching_with(row.as_slice(), op, async |op| {
-            self.write_prepared(op, who).await
+            self.write_prepared(op, who.clone()).await
         }))
         .await
     }
@@ -4570,18 +4862,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 for companion in staged {
                     let mut companion = inner.prepare_write(schema.clone(), companion)?;
                     inner
-                        .apply_authored(&mut companion, who, seq, origin)
+                        .apply_authored(&mut companion, who.clone(), seq, origin)
                         .await?;
                     ops.push(companion);
                 }
                 inner.derived.borrow_mut().extend(given.0);
                 inner.pending_nodes.borrow_mut().extend(given.1);
                 let mut op = inner.prepare_write(schema.clone(), op)?;
-                let handle = inner.apply_authored(&mut op, who, seq, origin).await?;
+                let handle = inner
+                    .apply_authored(&mut op, who.clone(), seq, origin)
+                    .await?;
                 ops.push(op);
                 if let Some(member) = member {
                     let mut member = inner.creator_member_write(schema, member).await?;
-                    inner.apply_authored(&mut member, who, seq, origin).await?;
+                    inner
+                        .apply_authored(&mut member, who.clone(), seq, origin)
+                        .await?;
                     ops.push(member);
                 }
                 Ok(handle)
@@ -4649,7 +4945,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .db_scope("w", async || {
                     // Boxed: applying a write is a large future, and every
                     // scope above would otherwise carry and move its state.
+                    inner.unit_deletes.borrow_mut().clear();
                     let handle = Box::pin(apply(inner, seq, origin, ops)).await?;
+                    inner.prune_unit_deletes().await?;
                     // The authority records the fate of a commit made under a
                     // client's id in the commit itself.
                     {
@@ -4722,6 +5020,87 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ) -> Result<(), Error> {
         let _operation = self.write_operation().await;
         self.admit(schema, lenses).await?;
+        self.inner.without_overlay().publish_schema();
+        Ok(())
+    }
+
+    /// Admit the schema of another build of this app that shares this open
+    /// store (a browser tab of an earlier or later deploy joining the
+    /// worker that holds it), when the two builds differ only in their
+    /// indexes. Afterwards the store's indexes are the union of both
+    /// builds' (an index is never dropped), so a query the joining build
+    /// plans on an index it declares finds it built, and sessions
+    /// declaring either build's version are served.
+    ///
+    /// - The same version (a single-column index differs): the schema is
+    ///   admitted as an index-only deploy admits it, building its indexes.
+    /// - A sibling version (a composite index differs, which the version id
+    ///   covers): admitted through `migrations`' lens from this store's
+    ///   current version, which must be empty. Its rows are stored exactly
+    ///   as the current version's.
+    ///
+    /// Refused (a schema error, nothing admitted) unless the two schemas are provably identical in storage: the same
+    /// tables, columns, types, references, branch keys, merge strategies,
+    /// history and policies, with only `indexed_columns` and
+    /// `composite_indexes` differing. The current version stays the one the
+    /// store opened with: this admits a version beside it, as a server
+    /// keeps an older deployment live beside a newer one.
+    pub async fn admit_sibling_build(
+        &self,
+        schema: JazzSchema,
+        migrations: crate::options::Migrations,
+    ) -> Result<(), Error> {
+        let _operation = self.write_operation().await;
+        let (current, admitted) = {
+            let inner = self.inner.without_overlay();
+            (inner.owner().jazz.clone(), inner.admitted())
+        };
+        if !same_storage(&current, &schema) {
+            return Err(schema_error(
+                "another build shares this store only when its schema differs in indexes alone",
+            ));
+        }
+        let version = schema.version_id();
+        if let Some((_, known)) = admitted.iter().find(|(id, _)| *id == version) {
+            // The store already keeps every index this build declares (the
+            // same build again, or one with fewer): nothing to admit, and no
+            // session is reset.
+            if indexes_cover(known, &schema) {
+                return Ok(());
+            }
+            self.admit(schema.clone(), &[]).await?;
+            // Serve the version with the union of both builds' indexes, so
+            // admitting either again is a no-op and a view of either fits.
+            let joined = known.with_single_column_indexes_of(&schema);
+            let inner = self.inner.without_overlay();
+            if let Some((_, entry)) = Rc::make_mut(&mut *inner.admitted.borrow_mut())
+                .iter_mut()
+                .find(|(id, _)| *id == version)
+            {
+                *entry = joined;
+            }
+        } else {
+            let from = current.version_id();
+            let lens = migrations
+                .lenses
+                .iter()
+                .find(|lens| lens.source == from && lens.target == version)
+                .cloned()
+                .ok_or_else(|| {
+                    schema_error("another build's version has no lens from this store's version")
+                })?;
+            if lens
+                .table_lenses
+                .iter()
+                .any(|table| table.source_table != table.target_table || !table.ops.is_empty())
+            {
+                return Err(schema_error(
+                    "another build shares this store only through an empty lens",
+                ));
+            }
+            self.add_migrations(migrations);
+            self.admit(schema, std::slice::from_ref(&lens)).await?;
+        }
         self.inner.without_overlay().publish_schema();
         Ok(())
     }
@@ -4815,6 +5194,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let inner = self.inner.without_overlay();
             let (physical, names, admitted, owner, owner_version) = saved;
             inner.physical.replace(physical);
+            inner.retention_by_version.borrow_mut().clear();
             inner.names.replace(names);
             inner.admitted.replace(admitted);
             inner.owner.replace(owner);
@@ -5146,6 +5526,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             })
             .await;
         if let Err(error) = mirrored {
+            self.retention_by_version.borrow_mut().clear();
             self.physical.replace(physical);
             self.names.replace(names);
             self.admitted.replace(admitted);
@@ -6050,22 +6431,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The current schema named by stored names: the schema replicated
     /// writes travel and apply by (see [`Schema::stored_view`]).
     fn stored_view(&self) -> Rc<Schema> {
-        let columns = self
-            .physical()
-            .tables
-            .values()
-            .map(|table| table.columns.len() + 1)
-            .sum();
-        let owner = Rc::as_ptr(&self.owner());
+        // The view keeps the physical schema it was built from, so another
+        // admission replaces that one rather than changing it in place: a
+        // version that adds no column can still change how one merges.
+        let (owner, physical, latest) = (self.owner(), self.physical(), self.retention());
         let mut cached = self.stored_view.borrow_mut();
-        if let Some((built, count, view)) = &*cached
-            && *built == owner
-            && *count == columns
+        if let Some((built, from, kept, view)) = &*cached
+            && *built == Rc::as_ptr(&owner)
+            && Rc::ptr_eq(from, &physical)
+            && Rc::ptr_eq(kept, &latest)
         {
             return view.clone();
         }
-        let view = Rc::new(Schema::stored_view(&self.owner(), &self.physical()));
-        *cached = Some((owner, columns, view.clone()));
+        let view = Rc::new(Schema::stored_view(&owner, &physical, &latest));
+        *cached = Some((Rc::as_ptr(&owner), physical, latest, view.clone()));
         view
     }
 
@@ -6304,6 +6683,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )
     }
 
+    /// The session `principal` is checked as: with its own claims, or
+    /// those bound to its author.
+    fn session_of(&self, principal: &Principal) -> Session {
+        match &principal.claims {
+            Some(claims) => Session::for_author(principal.author, (**claims).clone()),
+            None => self.session(principal.author),
+        }
+    }
+
+    /// The claims `principal` is checked with ([`Self::session_of`]).
+    fn claims_of(&self, principal: &Principal) -> Option<BTreeMap<String, Value>> {
+        match &principal.claims {
+            Some(claims) => Some((**claims).clone()),
+            None => self.claims.borrow().get(&principal.author).cloned(),
+        }
+    }
+
     /// Sessions for a read: (policy subject, claim source).
     fn read_sessions(
         &self,
@@ -6344,8 +6740,65 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 namespace,
             )
             .compile_query(&prepared.query, read.include_deleted)?;
-        self.refuse_latest_only_cut(&compiled, read)?;
+        self.refuse_unanswerable_read(&compiled, read)?;
         Ok(compiled)
+    }
+
+    /// Refuses a compiled read this store can't answer as asked, at a past
+    /// cut or over history: of a latest-only table, or of a table whose
+    /// deleted rows it purges. Every read path runs it after compiling, the
+    /// one-shot reads (`compile`) and the subscriptions alike
+    /// (`compile_tracked`), so a subscription is refused exactly as `all`
+    /// is and never misses what the store dropped.
+    pub(crate) fn refuse_unanswerable_read(
+        &self,
+        compiled: &Compiled,
+        read: &ReadSpec,
+    ) -> Result<(), Error> {
+        self.refuse_latest_only_cut(compiled, read)?;
+        self.refuse_purged_cut(compiled, read)
+    }
+
+    /// A read of a table whose deleted rows this authority purges, at a cut
+    /// below its newest purged delete, would show a row deleted after the
+    /// cut as never there; a history read of one would miss every purged
+    /// row. Both are refused rather than answered with another state
+    /// ([`purge`]). In a serializable transaction the cut is its snapshot,
+    /// and a retry reads a newer one. A history read is refused by a store
+    /// marked as the authority, which may purge at any tick, and by any
+    /// store that holds a purge: one an authority purged in, opened again
+    /// unmarked. A read below a purge is refused wherever the store holds
+    /// one, since those rows are gone.
+    fn refuse_purged_cut(&self, compiled: &Compiled, read: &ReadSpec) -> Result<(), Error> {
+        let tables = &compiled.tables;
+        if compiled.versioned
+            && let Some(stored) = tables.iter().find(|table| {
+                self.is_purged_table(table)
+                    && (self.authority.get() || self.purged_through(table).is_some())
+            })
+        {
+            let owner_schema = self.owner();
+            let name = owner_schema
+                .by_stored(stored)
+                .map_or(stored.as_str(), |t| &t.name);
+            return Err(unsupported(format!(
+                "reading the history of `{name}`, whose deleted rows the server purges"
+            )));
+        }
+        let Some(cut) = read.cut.as_ref().filter(|_| !read.settled_only) else {
+            return Ok(());
+        };
+        match self.purged_past(tables, cut.seq) {
+            Some(name) if read.in_transaction => Err(conflict(format!(
+                "the server purged deleted rows of `{name}` after the transaction's snapshot"
+            ))),
+            // Permanent, unlike a snapshot this store has not observed yet:
+            // the purged rows never come back, so a retry cannot succeed.
+            Some(name) => Err(crate::values::query_error(format!(
+                "this snapshot can't be read: the server purged deleted rows of `{name}` after it"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// A read at a past cut (a serializable snapshot, a snapshot reference,
@@ -6390,7 +6843,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ctx::new(schema, policy, claims, &prepared.binding)
             .with_namespace(namespace)
             .with_view(read.view.clone())
-            .with_withheld(self.withheld.get())
+            .with_withheld(
+                self.withheld.borrow().clone(),
+                self.withheld_positioned.get(),
+            )
             .with_cut(read.cut.clone(), read.settled_only)
             .with_history_origin(self.history_origin())
     }
@@ -6815,7 +7271,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             namespace,
             schema: prepared.schema.clone().unwrap_or_else(|| self.owner()),
             sessions,
-            withheld: self.withheld.get(),
+            withheld: self.withheld.borrow().clone(),
+            withheld_positioned: self.withheld_positioned.get(),
             settled_only: read.settled_only,
             include_deleted: read.include_deleted,
             history_origin: self.history_origin(),
@@ -6869,6 +7326,56 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         .into_iter()
         .map(ResultNode::into_nested_row)
         .collect()
+    }
+
+    /// The related rows `prepared`'s relations nest under `roots` as
+    /// `identity` reads them through `read`, by the table each relation
+    /// reads: each as `(row, version)`, the version `read` reaches.
+    pub(crate) async fn related_versions(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        read: &ReadSpec,
+        roots: Vec<CurrentRow>,
+    ) -> Result<BTreeMap<String, Vec<(RowUuid, sync::Pos)>>, Error> {
+        fn walk(
+            arrays: &[crate::query::ArraySubquery],
+            nodes: &[ResultNode],
+            out: &mut BTreeMap<String, Vec<(RowUuid, sync::Pos)>>,
+        ) {
+            for node in nodes {
+                for array in arrays {
+                    if let Some(ResultRelation::Array(children)) =
+                        node.relations.get(&array.column_name)
+                    {
+                        out.entry(array.table.clone())
+                            .or_default()
+                            .extend(children.iter().map(|child| (child.row.id, child.row.seq)));
+                        walk(&array.nested_arrays, children, out);
+                    }
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        if prepared.query.array_subqueries.is_empty() {
+            return Ok(out);
+        }
+        let namespace = self.read_namespace(prepared).await?;
+        let mut run = RelationRun::new(self, prepared, identity, read, namespace);
+        let nodes = self
+            .nest(
+                &mut run,
+                &prepared.query.table,
+                &prepared.query.array_subqueries,
+                roots,
+            )
+            .await?;
+        walk(&prepared.query.array_subqueries, &nodes, &mut out);
+        for versions in out.values_mut() {
+            versions.sort();
+            versions.dedup();
+        }
+        Ok(out)
     }
 
     /// The rows the first `prefix` staged writes of `batch` write, counted
@@ -7648,37 +8155,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         key: &[u8],
         cut: &Cut,
     ) -> Result<Option<(Pos, Vec<u8>)>, Error> {
-        // Positions are integers and writers fixed-width bytes, so the
-        // named versions are inlined.
-        let extra: String = cut
-            .extra
-            .iter()
-            .map(|(at, writer)| match writer.filter(|_| !at.accepted()) {
-                None => format!(" OR _clock = {}", at.t()),
-                Some((node, tx)) => format!(
-                    " OR (_clock = {} AND _writer = X'{}')",
-                    at.t(),
-                    sync::writer_bytes(node, tx)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                ),
-            })
-            .collect();
-        let sql = format!(
-            "SELECT _clock, _writer FROM {} WHERE id = ?1 AND _branch = ?2 AND (_state & {STATE_AS_SENT}) = 0 \
-             AND (_clock <= ?3{extra}) ORDER BY _clock DESC, _writer DESC LIMIT 1",
-            quote(&format!("{table}__h"))
-        );
-        self.conn
-            .cached_row(
-                &sql,
-                crate::storage::params![row.0.as_bytes().to_vec(), key, cut.seq.t()],
-                |r| Ok((Pos::from_t(r.get(0)?), r.get(1)?)),
-            )
-            .await
-            .optional()
-            .map_err(storage)
+        let sql = version_at_sql(table, !cut.extra.is_empty());
+        let row = row.0.as_bytes().to_vec();
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
+        let found = |r: &crate::storage::Row<'_, Driver>| Ok((Pos::from_t(r.get(0)?), r.get(1)?));
+        let version = if cut.extra.is_empty() {
+            statement
+                .query_row(crate::storage::params![row, key, cut.seq.t()], found)
+                .await
+        } else {
+            let named = crate::compile::NamedVersions::of(&cut.extra);
+            let params =
+                crate::storage::params![row, key, cut.seq.t(), named.accepted, named.pending];
+            statement.query_row(params, found).await
+        };
+        version.optional().map_err(storage)
     }
 
     /// Resolve which stored row a patch-style write addresses.
@@ -7779,6 +8270,49 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Evaluate a policy SQL boolean against one stored row.
+    /// Run a policy check statement, as [`crate::values::CachedRow`] does,
+    /// counting its work for tests ([`take_check_vm_steps_for_test`]).
+    async fn check_row<T>(
+        &self,
+        sql: &str,
+        params: &[Sql],
+        f: impl FnOnce(&crate::storage::Row<'_, Driver>) -> crate::storage::SqlResult<T>,
+    ) -> crate::storage::SqlResult<T> {
+        let mut statement = self.conn.prepare(sql, true)?;
+        let value = statement
+            .query_row(params_from_iter(params.iter()), f)
+            .await;
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
+            CHECK_VM_STEPS.with(|cell| cell.set(cell.get() + steps));
+        }
+        value
+    }
+
+    /// [`Store::check_row`] for a statement of any number of rows.
+    async fn check_rows<T>(
+        &self,
+        sql: &str,
+        params: &[Sql],
+        mut f: impl FnMut(&crate::storage::Row<'_, Driver>) -> crate::storage::SqlResult<T>,
+    ) -> crate::storage::SqlResult<Vec<T>> {
+        let mut statement = self.conn.prepare(sql, true)?;
+        let mut out = Vec::new();
+        {
+            let mut rows = statement.query(params_from_iter(params.iter())).await?;
+            while let Some(row) = rows.next().await? {
+                out.push(f(&row)?);
+            }
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let steps = statement.reset_status(crate::storage::StatementStatus::VmStep) as u64;
+            CHECK_VM_STEPS.with(|cell| cell.set(cell.get() + steps));
+        }
+        Ok(out)
+    }
+
     async fn holds(
         &self,
         active_schema: &Rc<Schema>,
@@ -7822,8 +8356,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .policy_check_in(active_schema, table, row, key, cut, policy)
             .await?;
         let value: i64 = self
-            .conn
-            .cached_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&sql, &params, |r| r.get(0))
             .await
             .map_err(storage)?;
         Ok((value != 0, read))
@@ -7881,13 +8414,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         active_schema: &Rc<Schema>,
         table: &str,
         row: RowUuid,
-        author: AuthorSubject,
+        author: &Principal,
         overlay: CutOverlay,
     ) -> Result<String, Error> {
         let table = active_schema.table(table)?;
         let own = self.own_rank(self.seq.get() + 1);
         let cut = Cut {
-            prior_result: false,
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(self.seq.get()),
             own,
@@ -7895,7 +8428,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             overlay: Some(overlay),
             inserted: Arc::default(),
         };
-        let session = self.session(author);
+        let session = self.session_of(author);
         let (sql, params, _) = self
             .policy_check_in(active_schema, table, row, &[], Some(cut), |ctx| {
                 ctx.operation_policy(table, Operation::Insert, "a", &session)
@@ -7987,8 +8520,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             params.len()
         );
         let value: Option<i64> = self
-            .conn
-            .cached_row(&sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&sql, &params, |r| r.get(0))
             .await
             .optional()
             .map_err(storage)?;
@@ -8005,10 +8537,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         row: RowUuid,
         key: &[u8],
         at: sync::Rank,
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
-        let session = self.session(author);
+        let session = self.session_of(author);
         // A pending version by its writer: another writer's can share its
         // position.
         let cut = match at.1.filter(|_| !at.0.accepted()) {
@@ -8031,7 +8563,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
         self.check_in(active_schema, table, row, key, author, operation)
@@ -8050,7 +8582,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
         self.check_in_planned(schema, table, row, key, author, operation, false)
@@ -8068,7 +8600,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
         self.check_in_planned(schema, table, row, key, author, operation, true)
@@ -8082,24 +8614,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
         existing: bool,
     ) -> Result<bool, Error> {
         let namespace = self.identity_namespace(schema.policy_schema()).await?;
-        let plan_key = self
-            .check_plans
-            .borrow()
-            .key(schema, table, operation, author, namespace);
+        let plan_key =
+            self.check_plans
+                .borrow()
+                .key(schema, table, operation, author.author, namespace);
         let plan = {
-            let claims_by_author = self.claims.borrow();
-            let claims = claims_by_author.get(&author);
+            let claims = self.claims_of(author);
+            let claims = claims.as_ref();
             let epoch = crate::values::tag_epoch();
             let kept = self.check_plans.borrow().get(&plan_key, claims, epoch);
             match kept {
                 Some(plan) => plan,
                 None => {
-                    let session = self.session(author);
+                    let session = self.session_of(author);
                     let (condition, params, _) =
                         self.policy_condition_in(schema, namespace, None, |ctx| {
                             ctx.operation_policy(table, operation, "a", &session)
@@ -8128,8 +8660,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         params.push(Sql::Blob(row.0.as_bytes().to_vec()));
         params.push(Sql::Blob(key.to_vec()));
         let value: i64 = self
-            .conn
-            .cached_row(&plan.sql, params_from_iter(params.iter()), |r| r.get(0))
+            .check_row(&plan.sql, &params, |r| r.get(0))
             .await
             .map_err(storage)?;
         Ok(value != 0)
@@ -8174,10 +8705,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         operation: Operation,
     ) -> Result<bool, Error> {
-        let session = self.session(author);
+        let session = self.session_of(author);
         let (sql, params, _) = self
             .policy_check_in(schema, table, row, key, None, |ctx| {
                 ctx.operation_policy(table, operation, "a", &session)
@@ -8202,7 +8733,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         check: WriteCheck,
         seq: u64,
     ) -> Result<(), Error> {
@@ -8211,7 +8742,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             table: table.name.clone(),
             row,
             key: key.to_vec(),
-            author,
+            author: author.clone(),
             check,
             replaces: false,
         };
@@ -8235,6 +8766,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
+        self.unit_deletes.borrow_mut().clear();
     }
 
     /// Note a unit's fresh insert of `row` on branch `key` (see
@@ -8270,13 +8802,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Continue the unit [`Store::defer_checks`] just started with what a
     /// batch's staging steps collected for it (see [`UnitChecks`]), its
-    /// writes already applied: [`Store::finish_checks`] then checks it as
-    /// after applying them.
+    /// writes already applied: [`Store::finish_checks`] then checks it, and
+    /// [`Store::prune_unit_deletes`] prunes it, as after applying them.
     fn resume_unit(&self, unit: &UnitChecks, inserted: &InsertedRows) {
         *self.deferred.borrow_mut() = Some(unit.checks.clone());
         self.unit_shape.set(unit.shape);
         self.trusted_rows.borrow_mut().clone_from(&unit.trusted);
         self.unit_inserts.borrow_mut().clone_from(inserted);
+        self.unit_deletes.borrow_mut().clone_from(&unit.deletes);
     }
 
     /// Drop a unit's pending checks (it rolled back).
@@ -8285,6 +8818,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
+        self.unit_deletes.borrow_mut().clear();
     }
 
     /// End a unit written at `seq`: ground its writes (SPEC 7). The first
@@ -8391,7 +8925,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut evidence = EvidenceBudget::default();
         loop {
             let cut = Cut {
-                prior_result: false,
+                kind: CutKind::Snapshot,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -8450,7 +8984,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         evidence: &mut EvidenceBudget,
     ) -> Result<(bool, BTreeSet<String>), Error> {
         let table = schema.table(&check.table)?;
-        let session = self.session(check.author);
+        let session = self.session_of(&check.author);
         let (holds, read) = self
             .holds_counting(
                 schema,
@@ -8509,7 +9043,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if !identities && logical != ACCOUNT_ROOTS_TABLE {
             return Ok(true);
         }
-        let Some(account) = check.author.account_id() else {
+        let Some(account) = check.author.author.account_id() else {
             return Ok(false);
         };
         let registry = self.account_registry.borrow().clone();
@@ -8522,7 +9056,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(false);
         }
         let device_account_session =
-            check.author.principal_parts().0 == jazz_types::identity::DEVICE_ACCOUNT_ISSUER;
+            check.author.author.principal_parts().0 == jazz_types::identity::DEVICE_ACCOUNT_ISSUER;
         // A store without the account, or without a registry, has no
         // links: the session's own login founded its account.
         let founded_by_device_account = async || -> Result<bool, Error> {
@@ -8575,11 +9109,31 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 },
             ])),
         };
-        let session = self.session(check.author);
+        let session = self.session_of(&check.author);
         self.holds_at(schema, table, check.row, &check.key, Some(cut), |ctx| {
             ctx.policy_clause(Some(&previous), table, "a", &session)
         })
         .await
+    }
+
+    /// The table of `schema` that the admitted versions name `logical`:
+    /// one of Jazz's system tables, which a view of uploaded rows names by
+    /// its stored name.
+    fn system_table<'s>(
+        names: &crate::names::Names,
+        schema: &'s Schema,
+        logical: &str,
+    ) -> Result<&'s Table, Error> {
+        schema
+            .table(logical)
+            .ok()
+            .or_else(|| {
+                schema
+                    .tables
+                    .values()
+                    .find(|table| Self::logical_table_name(names, table) == logical)
+            })
+            .ok_or_else(|| crate::values::query_error(format!("unknown table {logical}")))
     }
 
     /// The name the admitted versions give `table`. A write uploaded from a
@@ -8707,7 +9261,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
             let cut = Cut {
-                prior_result: false,
+                kind: CutKind::Snapshot,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -8789,7 +9343,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<Option<bool>, Error> {
         let before = seq.saturating_sub(1);
         let cut = Cut {
-            prior_result: false,
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(before),
             own: self.own_rank(before),
@@ -8826,6 +9380,25 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         seq: u64,
         policy: impl FnOnce(&mut Ctx<'_>) -> Result<String, Error>,
     ) -> Result<Option<bool>, Error> {
+        let Some((key, cut)) = self.acted_row_cut(table, row, key, seq).await? else {
+            return Ok(None);
+        };
+        self.holds_as_of(active_schema, table, row, &key, Some(cut), policy)
+            .await
+            .map(Some)
+    }
+
+    /// The branch key and cut [`Store::holds_on_acted_row`] checks a write
+    /// of the unit at `seq` on: the row as it was before the unit, which is
+    /// the state the check reads. `None` outside a unit, or when the row
+    /// was not live before it.
+    async fn acted_row_cut(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+    ) -> Result<Option<(Vec<u8>, Cut)>, Error> {
         if self.deferred.borrow().is_none() {
             return Ok(None);
         }
@@ -8842,9 +9415,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => return Ok(None),
             }
         };
-        let key = &acted[..];
         let cut = Cut {
-            prior_result: false,
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),
@@ -8852,9 +9424,171 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             overlay: Some(CutOverlay::Grounded(Arc::default())),
             inserted: Arc::default(),
         };
-        self.holds_as_of(active_schema, table, row, key, Some(cut), policy)
+        Ok(Some((acted, cut)))
+    }
+
+    /// Whether the space key delivery `row` of `deliveries`, on branch
+    /// `key`, is superseded for its recipient (E2EE protocol R1), on the
+    /// rows `cut` shows (current state without one): the recipient holds a
+    /// later version that a run of ordinary rotations reaches from the
+    /// delivery's version, or has no row in `members`.
+    ///
+    /// A rotation is a row of `successors` of the same space. It is
+    /// ordinary when its `predecessor` and `historyEpochId` are both the
+    /// version before, so a rotation whose `history` wraps an older version
+    /// (a recovery rotation) ends the run. The recipient holds the version
+    /// a rotation creates by a live delivery of it, or as its author.
+    ///
+    /// The run is walked one version at a time, nearest first: each step
+    /// seeks the successors' index on `(scopeId, identifier, predecessor)`,
+    /// and each version reached the deliveries' index on `(scopeId,
+    /// identifier, recipientAccountId, keyEpochId)`, so the work grows with
+    /// the versions walked, not with the rows stored. Each version is
+    /// visited once, so the walk ends.
+    #[allow(clippy::too_many_arguments)]
+    async fn delivery_superseded(
+        &self,
+        schema: &Schema,
+        deliveries: &Table,
+        successors: &Table,
+        members: &Table,
+        row: RowUuid,
+        key: &[u8],
+        cut: Option<Cut>,
+    ) -> Result<bool, Error> {
+        // A view of uploaded rows names a column a later migration
+        // introduced by its stored name (`name~hash`).
+        let column = |table: &Table, name: &str| -> Result<String, Error> {
+            if matches!(name, "id" | "_branch") {
+                return Ok(format!("x.{name}"));
+            }
+            table
+                .column(name)
+                .or_else(|| {
+                    table
+                        .stored()
+                        .find(|c| c.stored.split('~').next() == Some(name))
+                })
+                .map(|c| format!("x.{}", quote(&c.stored)))
+                .ok_or_else(|| {
+                    crate::values::query_error(format!("unknown column `{}.{name}`", table.name))
+                })
+        };
+        let namespace = self.identity_namespace(schema.policy_schema()).await?;
+        // `SELECT what` over the rows of `table` the cut shows that match
+        // `conditions`, each a column equal to a value: the statement and
+        // its parameters.
+        let select = |table: &Table,
+                      what: &[&str],
+                      conditions: &[(&str, Sql)]|
+         -> Result<(String, Vec<Sql>), Error> {
+            let binding = BTreeMap::new();
+            let claims = Session::default();
+            let mut ctx = Ctx::new(schema, None, &claims, &binding)
+                .with_cut(cut.clone(), false)
+                .with_namespace(namespace);
+            let source = ctx.source(table)?;
+            let mut params = std::mem::take(&mut ctx.params);
+            let mut wheres = Vec::new();
+            for (name, value) in conditions {
+                params.push(value.clone());
+                wheres.push(format!("{} = ?{}", column(table, name)?, params.len()));
+            }
+            let what = what
+                .iter()
+                .map(|name| column(table, name))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                format!(
+                    "SELECT {} FROM {source} AS x WHERE {}",
+                    what.join(", "),
+                    wheres.join(" AND ")
+                ),
+                params,
+            ))
+        };
+        let live = |sql: String| format!("{sql} AND (x._state & {STATE_DELETED}) = 0");
+        let exists = async |(sql, params): (String, Vec<Sql>)| -> Result<bool, Error> {
+            self.check_row(&format!("SELECT EXISTS ({})", live(sql)), &params, |r| {
+                r.get::<_, i64>(0)
+            })
             .await
-            .map(Some)
+            .map(|found| found != 0)
+            .map_err(storage)
+        };
+        let blob = |value: &[u8]| Sql::Blob(value.to_vec());
+
+        // The delivery as the check reads it.
+        let (sql, params) = select(
+            deliveries,
+            &["scopeId", "identifier", "keyEpochId", "recipientAccountId"],
+            &[("id", blob(row.0.as_bytes())), ("_branch", blob(key))],
+        )?;
+        let cells: Option<[Option<Vec<u8>>; 4]> = self
+            .check_row(&sql, &params, |r| {
+                Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?])
+            })
+            .await
+            .optional()
+            .map_err(storage)?;
+        let Some(
+            [
+                Some(scope),
+                Some(identifier),
+                Some(version),
+                Some(recipient),
+            ],
+        ) = cells
+        else {
+            return Ok(false);
+        };
+        let space = |rest: &[(&'static str, &[u8])]| -> Vec<(&'static str, Sql)> {
+            [("scopeId", &scope[..]), ("identifier", &identifier[..])]
+                .iter()
+                .chain(rest)
+                .map(|(name, value)| (*name, blob(value)))
+                .collect()
+        };
+
+        if !exists(select(
+            members,
+            &["id"],
+            &space(&[("accountId", &recipient)]),
+        )?)
+        .await?
+        {
+            return Ok(true);
+        }
+        let mut seen = BTreeSet::from([version.clone()]);
+        let mut walk = std::collections::VecDeque::from([version]);
+        while let Some(epoch) = walk.pop_front() {
+            let (sql, params) = select(
+                successors,
+                &["epochId", "authorAccountId"],
+                &space(&[("predecessor", &epoch), ("historyEpochId", &epoch)]),
+            )?;
+            let rotations: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = self
+                .check_rows(&live(sql), &params, |r| Ok((r.get(0)?, r.get(1)?)))
+                .await
+                .map_err(storage)?;
+            for (next, author) in rotations {
+                let Some(next) = next else { continue };
+                if author.as_deref() == Some(&recipient[..])
+                    || exists(select(
+                        deliveries,
+                        &["id"],
+                        &space(&[("recipientAccountId", &recipient), ("keyEpochId", &next)]),
+                    )?)
+                    .await?
+                {
+                    return Ok(true);
+                }
+                if seen.insert(next.clone()) {
+                    walk.push_back(next);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `row`'s current version on branch `key` is a tombstone.
@@ -8887,10 +9621,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         table: &Table,
         row: RowUuid,
         key: &[u8],
-        author: AuthorSubject,
+        author: &Principal,
         clause: Option<&crate::tools::PolicyExpr>,
     ) -> Result<bool, Error> {
-        let session = self.session(author);
+        let session = self.session_of(author);
         self.holds(active_schema, table, row, key, |ctx| {
             ctx.policy_clause(clause, table, "a", &session)
         })
@@ -9368,11 +10102,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             StagedOp::Insert(_, c, _) => (None, c, None),
             StagedOp::Update(_, r, c, o) => {
                 let root = matches!(o.target, crate::options::WriteTarget::Root);
-                (root.then_some((*r, o.identity)), c, None)
+                (root.then_some((*r, o.identity.clone())), c, None)
             }
             StagedOp::Upsert(_, r, c, created, o) => {
                 let root = matches!(o.target, crate::options::WriteTarget::Root);
-                (root.then_some((*r, o.identity)), c, Some(created))
+                (root.then_some((*r, o.identity.clone())), c, Some(created))
             }
             StagedOp::Restore(_, _, Some(c), _) => (None, c, None),
             _ => return Ok(edits),
@@ -9417,7 +10151,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         .name,
                 );
                 if let Ok(read) = read
-                    && let Some(edited) = self.whole_write_as_edit(&read, logical, *identity).await
+                    && let Some(edited) = self
+                        .whole_write_as_edit(&read, logical, identity.clone())
+                        .await
                 {
                     // The write carries what the edit made, as any edit's does.
                     edits
@@ -9499,13 +10235,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let Some(value) = cells.get(&column.name) else {
                 continue;
             };
+            // The first write of a row says its number whole in every version.
+            if let Some((_, seq)) = at.filter(|_| held.is_some())
+                && column.is_integer()
+            {
+                self.admit_number(table, column, seq).await?;
+            }
             let merged = match column.merge {
                 MergeStrategy::Lww => continue,
                 // An encrypted text column's stored `bytes` (SPEC 4
                 // `INV-HIST-24`): Core cannot read its values, so it never
-                // merges them. Without the `e2ee-text-merge` gate its writes
-                // stand as sent, as an LWW column's do; with it, Core decides
-                // and records its merges as marks (E2EE §5.7, `text_merged`).
+                // merges them: it decides and records its merges as marks
+                // (E2EE §5.7, `text_merged`).
                 MergeStrategy::Text | MergeStrategy::Markdown | MergeStrategy::Html
                     if matches!(column.ty, ValueType::Bytes)
                         && !text_marks::sealed_text(column) =>
@@ -10060,13 +10801,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// version, or the owner's schema, declares latest-only. Cached, keyed
     /// by what was admitted: a version id names its schema's content.
     fn retention(&self) -> Rc<BTreeSet<String>> {
-        let key = (
-            self.names().len(),
-            self.admitted().len(),
-            self.owner_version.get(),
-        );
+        // By identity: a version admitted after another one's admission failed
+        // leaves as many of them as the failed one did.
+        let (names, admitted, owner) = (self.names(), self.admitted(), self.owner_version.get());
         if let Some((cached, set)) = &*self.retention.borrow()
-            && *cached == key
+            && Rc::ptr_eq(&cached.0, &names)
+            && Rc::ptr_eq(&cached.1, &admitted)
+            && cached.2 == owner
         {
             return set.clone();
         }
@@ -10075,7 +10816,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             latest.extend(self.retention_of(*version).iter().cloned());
         }
         let latest = Rc::new(latest);
-        *self.retention.borrow_mut() = Some((key, latest.clone()));
+        *self.retention.borrow_mut() = Some(((names, admitted, owner), latest.clone()));
         latest
     }
 
@@ -10152,6 +10893,58 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )
         .await
         .map_err(storage)?;
+        Ok(())
+    }
+
+    /// For a latest-only table whose row's current version is an accepted
+    /// tombstone that authored no content ([`STATE_NO_CONTENT`]), drop
+    /// every accepted version in its history too (`INV-HIST-26`). Such a
+    /// tombstone holds the cells of the version it deleted, so keyed fanout
+    /// reads the row's keys from it and the superseded image is a second
+    /// copy of the row; no later write is built over a deleted row (a
+    /// restore supersedes the tombstone). A tombstone whose commit also
+    /// wrote the row (an update and a delete in one transaction, or an edit
+    /// merged over a delete) holds other cells than the version it
+    /// superseded, which keyed fanout still reads to find the subscriptions
+    /// the row leaves: that one stays, as for any write. Pending versions
+    /// stay, and a tombstone that is still pending (a replica's own delete)
+    /// keeps the settled image under it, which a rejection restores.
+    pub(crate) async fn prune_deleted_history(
+        &self,
+        prune: bool,
+        stored: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        if !prune {
+            return Ok(());
+        }
+        let pending = Pos::UNSETTLED.t();
+        self.exec(
+            &format!(
+                "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
+                 AND _clock BETWEEN 0 AND ?3 - 1 AND EXISTS (SELECT 1 FROM {current} \
+                 WHERE id = ?1 AND _branch = ?2 AND _writer = X'' AND _clock BETWEEN 0 AND ?3 - 1 \
+                 AND (_state & {STATE_DELETED}) <> 0 AND (_state & {STATE_NO_CONTENT}) <> 0)",
+                history = quote(&format!("{stored}__h")),
+                current = quote(stored),
+            ),
+            crate::storage::params![row.0.as_bytes().to_vec(), key, pending],
+        )
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    /// Prune the history of the latest-only rows the unit deleted
+    /// ([`Self::prune_deleted_history`]). Run once the unit has passed its
+    /// checks: a serializable upload's stale-base check reads the versions
+    /// a delete superseded to find those its writer missed.
+    pub(crate) async fn prune_unit_deletes(&self) -> Result<(), Error> {
+        let deleted = std::mem::take(&mut *self.unit_deletes.borrow_mut());
+        for (stored, row, key) in deleted {
+            self.prune_deleted_history(true, &stored, row, &key).await?;
+        }
         Ok(())
     }
 
@@ -10343,7 +11136,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // `__e2ee_merge_resolutions` takes Core's rows and sessions'
         // resolutions under R20, never under an application policy.
         let merge = self
-            .admit_merge_insert(write, &cells, stamp, who, seq)
+            .admit_merge_insert(write, &cells, stamp, who.clone(), seq)
             .await?;
         if let Target::Exact(selector) | Target::View { head: selector, .. } = target
             && !table.branch_by.is_empty()
@@ -10501,13 +11294,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if merge == text_resolutions::MergeInsert::Resolution {
             #[cfg(debug_assertions)]
             self.assert_one_resolution(&cells).await?;
-        } else if let Some(author) = self.checked(who) {
+        } else if let Some(author) = self.checked(&who) {
             self.write_check(
                 &write.policies,
                 &write.source,
                 row,
                 &key,
-                author,
+                &author,
                 WriteCheck::Insert,
                 seq,
             )
@@ -10538,9 +11331,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.start_unit_heads();
     }
 
-    fn checked(&self, who: Who) -> Option<AuthorSubject> {
+    fn checked(&self, who: &Who) -> Option<Principal> {
         match who {
-            Who::Session(author) if self.client().is_none() => Some(author),
+            Who::Session(principal) if self.client().is_none() => Some(principal.clone()),
             _ => None,
         }
     }
@@ -10560,14 +11353,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         verb: &str,
     ) -> Result<Error, Error> {
         let Tombstone { key, erased } = tombstone;
-        if let Who::Session(author) = *who
+        if let Who::Session(author) = who
             && (self.client().is_some()
                 || !self
                     .check(active_schema, table, row, key, author, Operation::Select)
                     .await?)
         {
             return Ok(if verb == "DELETE" {
-                delete_denied()
+                delete_denied(&table.name)
             } else {
                 unreadable_target(verb, &table.name)
             });
@@ -10605,18 +11398,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<(), Error> {
         let active_schema = &write.policies;
         let table = &write.source;
-        let Some(author) = self.checked(*who) else {
+        let Some(author) = self.checked(who) else {
             return Ok(());
         };
         let readable = self
             .holds_on_acted_row(active_schema, table, row, key, seq, |ctx| {
-                ctx.operation_policy(table, Operation::Select, "a", &self.session(author))
+                ctx.operation_policy(table, Operation::Select, "a", &self.session_of(&author))
             })
             .await?;
         if !match readable {
             Some(allowed) => allowed,
             None => {
-                self.check(active_schema, table, row, key, author, Operation::Select)
+                self.check(active_schema, table, row, key, &author, Operation::Select)
                     .await?
             }
         } {
@@ -10625,18 +11418,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let using = table.policies.update.using.as_ref();
         let usable = self
             .holds_on_acted_row(active_schema, table, row, key, seq, |ctx| {
-                ctx.policy_clause(using, table, "a", &self.session(author))
+                ctx.policy_clause(using, table, "a", &self.session_of(&author))
             })
             .await?;
         if !match usable {
             Some(allowed) => allowed,
             None => {
-                self.check_clause(active_schema, table, row, key, author, using)
+                self.check_clause(active_schema, table, row, key, &author, using)
                     .await?
             }
         } {
             return Err(denied(format_args!(
-                "{verb} policy (USING) denied the target row"
+                "{verb} policy (USING) denied the target row in `{}`",
+                table.name
             )));
         }
         Ok(())
@@ -10733,7 +11527,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             // A session is told what it is told for a row it may not read,
             // so a write doesn't reveal whether a hidden row exists.
-            Located::Absent { .. } if !upsert && self.checked(who).is_some() => {
+            Located::Absent { .. } if !upsert && self.checked(&who).is_some() => {
                 return Err(unreadable_target(verb, table_name));
             }
             Located::Absent { .. } if !upsert => {
@@ -10872,13 +11666,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // The new row is checked on the evidence SPEC 7 gives a WITH CHECK
         // ([`Store::write_check`]): a same-table EXISTS compares the new row
         // with the old one, not with itself.
-        if let Some(author) = self.checked(who) {
+        if let Some(author) = self.checked(&who) {
             self.write_check(
                 &write.policies,
                 &write.source,
                 row,
                 &key,
-                author,
+                &author,
                 if reinserted {
                     WriteCheck::Insert
                 } else {
@@ -10954,31 +11748,52 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         who: Who,
         seq: u64,
     ) -> Result<WriteHandle, Error> {
+        use jazz_model::schema::{MEMBERS_TABLE, SPACE_DELIVERIES_TABLE, SPACE_SUCCESSORS_TABLE};
         let table = &write.table;
         let table_name = &write.source.name;
         // A system table's rows are never deleted by any writer, except
-        // member rows, which policies govern. The table may be named by its
-        // stored name (a client's upload), so compare the owner's name.
-        if jazz_model::schema::is_system_table(table_name)
-            && Self::logical_table_name(&self.names(), table) != jazz_model::schema::MEMBERS_TABLE
-        {
-            return Err(system_row_immutable(table_name, "deleted"));
+        // member rows, which policies govern, and key deliveries under a
+        // system policies version that derives a DELETE rule for them (the
+        // first release's is `false`). A replica evaluates no policy and
+        // its schema carries none, so it leaves a delivery's delete to the
+        // authority, which decides by the session's bundle. The table may
+        // be named by its stored name (a client's upload), so compare the
+        // owner's name.
+        let names = self.names();
+        let logical = Self::logical_table_name(&names, table);
+        if jazz_model::schema::is_system_table(table_name) {
+            let deletable = logical == MEMBERS_TABLE
+                || (logical == SPACE_DELIVERIES_TABLE
+                    && (self.client().is_some() || derives_delete(&write.policies, &write.source)));
+            if !deletable {
+                return Err(system_row_immutable(table_name, "deleted"));
+            }
         }
+        // Beside a delivery's policy, core checks its recipient: the
+        // delivery is superseded (E2EE protocol R1).
+        let superseded = if logical == SPACE_DELIVERIES_TABLE {
+            Some((
+                Self::system_table(&names, &write.policies, SPACE_SUCCESSORS_TABLE)?,
+                Self::system_table(&names, &write.policies, MEMBERS_TABLE)?,
+            ))
+        } else {
+            None
+        };
         // A delete by row id reads no user data (SPEC 7): its DELETE policy
         // alone decides, so a write-only principal may delete.
         let check = async |inner: &Self, key: &[u8]| -> Result<(), Error> {
-            if let Some(author) = inner.checked(who) {
+            if let Some(author) = inner.checked(&who) {
                 let allowed = inner
                     .holds_on_acted_row(&write.policies, &write.source, row, key, seq, |ctx| {
                         ctx.operation_policy(
                             &write.source,
                             Operation::Delete,
                             "a",
-                            &inner.session(author),
+                            &inner.session_of(&author),
                         )
                     })
                     .await?;
-                if !match allowed {
+                let mut allowed = match allowed {
                     Some(allowed) => allowed,
                     None => {
                         inner
@@ -10987,13 +11802,32 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                                 &write.source,
                                 row,
                                 key,
-                                author,
+                                &author,
                                 Operation::Delete,
                             )
                             .await?
                     }
-                } {
-                    return Err(delete_denied());
+                };
+                if allowed && let Some((successors, members)) = superseded {
+                    let (key, cut) = match inner.acted_row_cut(&write.source, row, key, seq).await?
+                    {
+                        Some((key, cut)) => (key, Some(cut)),
+                        None => (key.to_vec(), None),
+                    };
+                    allowed = inner
+                        .delivery_superseded(
+                            &write.policies,
+                            &write.source,
+                            successors,
+                            members,
+                            row,
+                            &key,
+                            cut,
+                        )
+                        .await?;
+                }
+                if !allowed {
+                    return Err(delete_denied(table_name));
                 }
             }
             Ok(())
@@ -11040,6 +11874,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     false,
                 )
                 .await?;
+                if prune {
+                    self.unit_deletes
+                        .borrow_mut()
+                        .push((table.stored.clone(), row, key.clone()));
+                }
             }
             // Deleting an inherited row is a head register: a head tombstone
             // that masks the base row.
@@ -11098,7 +11937,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             // As for an update: a session can't tell a missing row from one
             // its DELETE policy refuses.
-            _ if self.checked(who).is_some() => return Err(delete_denied()),
+            _ if self.checked(&who).is_some() => return Err(delete_denied(table_name)),
             _ => {
                 return Err(rejected(format!(
                     "DELETE target {} does not exist in `{table_name}`",
@@ -11192,6 +12031,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 };
                 cells.insert(column.name.clone(), value);
             }
+            // A replacement can satisfy the new row's policy even when the
+            // tombstone belongs to another tenant on this same authority.
+            // Branch columns stay in the exact target and are omitted from
+            // the update. Check them too if explicitly supplied.
+            if let Some(name) = &table.partition_key
+                && let Some(proposed) = cells.get(name).or_else(|| content.get(name))
+            {
+                let column = table
+                    .column(name)
+                    .ok_or_else(|| rejected("Unknown partition column"))?;
+                let original = self.stored_cell(table, row, &key, column).await?;
+                if !matches!((original, proposed),
+                    (Some(Sql::Blob(bytes)), Value::Uuid(id)) if bytes == id.as_bytes()
+                ) {
+                    return Err(rejected("RESTORE cannot change the partition key"));
+                }
+            }
         }
         self.set_cells(
             stamp,
@@ -11207,13 +12063,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )
         .await?;
         // A restore writes an existing row back: the UPDATE policy decides.
-        if let Some(author) = self.checked(who) {
+        if let Some(author) = self.checked(&who) {
             self.write_check(
                 &write.policies,
                 &write.source,
                 row,
                 &key,
-                author,
+                &author,
                 WriteCheck::Restore,
                 seq,
             )
@@ -11250,7 +12106,7 @@ struct DeferredCheck {
     table: String,
     row: RowUuid,
     key: Vec<u8>,
-    author: AuthorSubject,
+    author: Principal,
     check: WriteCheck,
     /// Whether the write replaces content its row had before the unit: an
     /// update, or an insert or restore over a row the unit deleted first.
@@ -11307,10 +12163,14 @@ fn write_check_denied(check: &DeferredCheck) -> Error {
             check.table
         )),
         WriteCheck::WithCheck { upsert } => denied(format_args!(
-            "{} policy (WITH CHECK) denied the new row",
-            if upsert { "UPSERT" } else { "UPDATE" }
+            "{} policy (WITH CHECK) denied the new row in `{}`",
+            if upsert { "UPSERT" } else { "UPDATE" },
+            check.table
         )),
-        WriteCheck::Restore => denied("RESTORE policy denied the restored row"),
+        WriteCheck::Restore => denied(format_args!(
+            "RESTORE policy denied the restored row in `{}`",
+            check.table
+        )),
     }
 }
 
@@ -11674,7 +12534,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 table,
                 cells,
                 InsertOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -11693,7 +12553,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 row,
                 cells,
                 UpdateOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -11713,7 +12573,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 row,
                 cells,
                 UpsertOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -11731,7 +12591,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 table,
                 row,
                 DeleteOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -11751,7 +12611,7 @@ impl<Driver: SqlConnection + Send> MergeableTxHandle<'_, Driver> {
                 row,
                 content,
                 RestoreOptions {
-                    identity: in_transaction(opts.identity, self.identity)?,
+                    identity: in_transaction(opts.identity, self.identity.clone())?,
                     ..opts
                 },
             )
@@ -11847,6 +12707,36 @@ fn check_direct_lens(source: &JazzSchema, target: &JazzSchema) -> Result<(), Err
         }
     }
     Ok(())
+}
+
+/// Whether every index `schema` declares is among `admitted`'s, table by
+/// table: a store serving `admitted` already holds what `schema` plans on.
+fn indexes_cover(admitted: &JazzSchema, schema: &JazzSchema) -> bool {
+    schema.tables().iter().all(|table| {
+        admitted
+            .tables()
+            .iter()
+            .find(|known| known.name == table.name)
+            .is_some_and(|known| {
+                table.indexed_columns.is_subset(&known.indexed_columns)
+                    && table.composite_indexes.is_subset(&known.composite_indexes)
+            })
+    })
+}
+
+/// Whether two schemas store rows identically and govern them alike: equal
+/// in every table but their indexes (`indexed_columns`,
+/// `composite_indexes`).
+fn same_storage(left: &JazzSchema, right: &JazzSchema) -> bool {
+    same_tables(left, right, |l, r| {
+        let mut l = l.clone();
+        let mut r = r.clone();
+        for table in [&mut l, &mut r] {
+            table.indexed_columns.clear();
+            table.composite_indexes.clear();
+        }
+        l == r
+    })
 }
 
 fn same_tables(
@@ -11982,17 +12872,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if !same_tables(admitted, &schema, same_policies)
                     && same_tables(admitted, &schema.without_permissions(), same_policies)
                 {
-                    *admitted = schema.clone();
+                    // Keeping the indexes the store serves for the version.
+                    *admitted = schema.with_single_column_indexes_of(admitted);
                 }
                 if !same_tables(admitted, &schema, same_policies) {
                     return Err(schema_error(
                         "schema view policy metadata conflicts with its admitted structural schema",
                     ));
                 }
-                if !same_tables(admitted, &schema, |l, r| {
-                    l.indexed_columns == r.indexed_columns
-                        && l.composite_indexes == r.composite_indexes
-                }) {
+                // A view may declare fewer indexes than the store serves for
+                // its version (another build sharing it added some, see
+                // `admit_sibling_build`), never one the store lacks.
+                if !indexes_cover(admitted, &schema) {
                     return Err(schema_error(
                         "schema view index metadata conflicts with its admitted structural schema",
                     ));
@@ -12077,8 +12968,9 @@ struct Overlay {
 /// What a mergeable batch's staged writes left for its commit's whole-unit
 /// checks (SPEC 7), collected from each write's staging step as the commit's
 /// replay would collect it (see [`Db::commit_ops_now`]): the write checks
-/// with each row's first one kept, the rows its trusted writes left, and the
-/// unit's shape as E2EE R20 counts it.
+/// with each row's first one kept, the rows its trusted writes left, the
+/// unit's shape as E2EE R20 counts it, and the latest-only rows it deleted,
+/// whose history the commit prunes after its checks.
 #[derive(Default)]
 struct UnitChecks {
     /// How many staged writes this covers, in order: all of the batch's,
@@ -12090,15 +12982,19 @@ struct UnitChecks {
     first: HashSet<(String, [u8; 16], Vec<u8>)>,
     trusted: BTreeMap<String, BTreeSet<[u8; 16]>>,
     shape: (u32, bool),
+    /// What [`Store::unit_deletes`] holds after a replay.
+    deletes: Vec<(String, RowUuid, Vec<u8>)>,
 }
 
 impl UnitChecks {
-    /// Add one staging step's checks, trusted rows and shape, in order.
+    /// Add one staging step's checks, trusted rows, shape and deletes, in
+    /// order.
     fn add_step(
         &mut self,
         checks: Vec<DeferredCheck>,
         trusted: BTreeMap<String, BTreeSet<[u8; 16]>>,
         shape: (u32, bool),
+        deletes: Vec<(String, RowUuid, Vec<u8>)>,
     ) {
         for check in checks {
             let key = (
@@ -12117,6 +13013,7 @@ impl UnitChecks {
             self.shape.0.saturating_add(shape.0),
             self.shape.1 || shape.1,
         );
+        self.deletes.extend(deletes);
         self.steps += 1;
     }
 }
@@ -12236,6 +13133,14 @@ struct Store<
     /// How many times merge answers (inputs, merge rows, annotations)
     /// arrived from the upstream: what a waiting read watches for.
     merge_answers: Cell<u64>,
+    /// Removals from each stored table's current rows that wrote no newer
+    /// version (see [`sync::Removals`]), and the count of all of them so
+    /// far: a relay judges an upstream answer by them.
+    removals: RefCell<HashMap<String, sync::Removals>>,
+    removal_seq: Cell<u64>,
+    /// The upstream read whose answer's listing the removals now made
+    /// carry out, if any (see [`sync::Removals`]).
+    removal_source: Cell<Option<u64>>,
     /// Testing: no settled image matches a local unsettled version's cell
     /// ([`Db::unnameable_merge_images_for_test`]).
     #[cfg(feature = "testing")]
@@ -12306,6 +13211,9 @@ struct Store<
     /// share a time, and later commits get strictly later ones, so
     /// `$createdAt` orders this node's writes even within one millisecond.
     last_stamp: Cell<(u64, i64)>,
+    /// Where this open's range of `counter_totals.v1` starts (see
+    /// `counting.rs`), once it has one.
+    totals_from: Cell<Option<u64>>,
     /// The newest commit HLC this store gave or saw (see
     /// [`Store::next_hlc`]). Apart from `last_stamp`: a clock seen from
     /// another writer moves no `$createdAt`/`$updatedAt` this store stamps.
@@ -12317,13 +13225,20 @@ struct Store<
     as_sent: RefCell<AsSent>,
     /// The current schema named by stored names, which replicated writes
     /// apply under ([`Schema::stored_view`]), keyed by the owner it was
-    /// built from and how many stored columns there were.
-    stored_view: RefCell<Option<(*const Schema, usize, Rc<Schema>)>>,
-    /// [`Store::retention`], keyed by how many versions were named and
-    /// admitted and the owner's version.
+    /// built from, with the physical schema and latest-only tables it was
+    /// built from.
+    #[allow(clippy::type_complexity)]
+    stored_view: RefCell<Option<(*const Schema, Rc<Schema>, Rc<BTreeSet<String>>, Rc<Schema>)>>,
+    /// [`Store::retention`], keyed by the names and admitted versions it was
+    /// built from and the owner's version.
+    #[allow(clippy::type_complexity)]
     retention: RefCell<
         Option<(
-            (usize, usize, crate::ids::SchemaVersionId),
+            (
+                Rc<crate::names::Names>,
+                Rc<Vec<(crate::ids::SchemaVersionId, JazzSchema)>>,
+                crate::ids::SchemaVersionId,
+            ),
             Rc<BTreeSet<String>>,
         )>,
     >,
@@ -12388,6 +13303,12 @@ struct Store<
     /// base row (SPEC 7). Cleared at every unit and overlay boundary
     /// ([`Store::start_unit_heads`]), never left to another unit.
     inherited_heads: RefCell<InheritedHeads>,
+    /// Rows of latest-only tables the current unit deleted: (stored table,
+    /// row, branch key). Their history is pruned once the unit has passed
+    /// its checks ([`Store::prune_unit_deletes`]), which read the versions
+    /// the deletes superseded; cleared when a unit or a standalone write
+    /// starts, and when a unit rolls back.
+    unit_deletes: RefCell<Vec<(String, RowUuid, Vec<u8>)>>,
     /// Each stored table's column positions, the codes authored-column
     /// bitmasks use (SPEC 4 §4.6), read on first use.
     column_codes: RefCell<HashMap<String, HashMap<String, u32>>>,
@@ -12443,9 +13364,14 @@ struct Store<
     /// Every session but SYSTEM's must be pinned to a published bundle
     /// (see [`Db::require_session_pins`]).
     pins_required: Cell<bool>,
-    /// Whether `_jazz_withheld` exists (see `sync::WITHHELD_DDL`): branch
-    /// views over a base read it only then.
-    withheld: std::cell::Cell<bool>,
+    /// The stored tables with a `_jazz_withheld` marker (see
+    /// `sync::WITHHELD_DDL`), or that had one since the store opened: only
+    /// their reads skip markers.
+    withheld: RefCell<Rc<BTreeSet<String>>>,
+    /// Whether `_jazz_withheld` has its markers' position column `at`, or
+    /// will have it when created (see `sync::WITHHELD_DDL`). A table from
+    /// before it gains it with its first positioned marker, never on open.
+    withheld_positioned: Cell<bool>,
     /// Query statements that ran slow, until the host takes them
     /// ([`Db::take_slow_queries`]).
     slow: RefCell<crate::slow::SlowLog>,
@@ -12503,6 +13429,14 @@ struct Store<
     /// `Db::mask_queries_for_test`).
     #[cfg(any(test, feature = "testing"))]
     mask_queries: Cell<usize>,
+    /// A cap on the bound-variable limit the newer-version check of
+    /// resumed snapshot reads sizes to (see `Db::cap_parameters_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    parameter_cap: Cell<Option<usize>>,
+    /// Bound-variable counts of the newer-version check's statements (see
+    /// `Db::newer_version_checks_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    newer_version_checks: RefCell<Vec<usize>>,
     /// Head rows a branch view's opening left to judge once their base
     /// rows' chunks arrive (see `Db::opening_mask_deferrals_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -12515,6 +13449,10 @@ struct Store<
     /// and before its scope commits (see `Db::abort_in_seq_cover_for_test`).
     #[cfg(any(test, feature = "testing"))]
     abort_in_seq_cover: Cell<bool>,
+    /// Fail the next withheld marker's write after it wrote, so the scope
+    /// around it rolls back (see `Db::fail_after_next_withhold_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fail_after_withhold: Cell<bool>,
     /// Whether some table may lack the commit seq row's triggers: the open
     /// scanned it, and the next write scope covers it
     /// ([`Store::cover_commit_seq`]).
@@ -12545,6 +13483,11 @@ struct Store<
     /// batch's staging overlay.
     #[cfg(any(test, feature = "testing"))]
     commit_replays: Cell<usize>,
+    /// The deadlines (store-clock ms) a ledger read waiting for its own
+    /// accepted commits asked its host to be woken at (see
+    /// `Db::own_settle_wakes_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) own_settle_wakes: RefCell<Vec<u64>>,
     /// Pulls a replica sends that fail with a storage error before they
     /// read anything (see `Db::fail_next_pulls_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -12560,6 +13503,17 @@ struct Store<
     fanout_stats: Rc<RefCell<fanout::FanoutStats>>,
     coalesced: Rc<Cell<u64>>,
     prior_served: Cell<u64>,
+    /// What this store purged, by stored table ([`purge`]).
+    purged: RefCell<BTreeMap<String, purge::Purged>>,
+    /// How long a deleted row of a purged table is kept (ms).
+    purge_horizon_ms: u64,
+    /// Purge passes that failed in a row, and when the next may run (the
+    /// store's clock, ms): [`Store::purge_step`] backs off after a failure.
+    purge_failures: Cell<u32>,
+    purge_retry_at: Cell<Option<u64>>,
+    /// Purge passes that fail next, for tests of the backoff.
+    #[cfg(any(test, feature = "testing"))]
+    failing_purges: Cell<usize>,
     prior_hold: Cell<Option<u64>>,
     next_advice: Cell<u64>,
     upstream: RefCell<Option<Rc<sync::UpstreamPort>>>,
@@ -12787,6 +13741,9 @@ struct Batch {
     /// (another handle acting for the same user may have registered
     /// others meanwhile).
     claims: Option<BTreeMap<String, Value>>,
+    /// The session its session writes run as: every one names it, with
+    /// `claims` (a batch is one session's, so its upload acts as one).
+    session: Option<AuthorSubject>,
     /// The companion rows its sealed writes staged, told to the encryption
     /// hooks if the batch goes without committing them.
     companions: e2ee_write::StagedCompanions,
@@ -12934,6 +13891,8 @@ enum BatchKind {
         snapshot: Pos,
         reads: Vec<ReadRecord>,
         pinned: bool,
+        /// A supplied cut predates admission and requires history permission checks.
+        supplied: bool,
         /// On a client, its own commits still unsettled at begin: the
         /// snapshot includes them (reads see what this client wrote).
         own: Rc<[u64]>,
@@ -12968,6 +13927,17 @@ pub struct UpstreamRejection {
     pub seq: u64,
     pub error: Error,
     pub serializable: bool,
+    /// The rows the refused commit wrote, once each, by the writer's
+    /// table names: the writer's own, so a report may name them.
+    pub rows: Vec<RejectedRow>,
+}
+
+/// A row a refused commit wrote: its table, by the name the schema gives
+/// it, and its id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedRow {
+    pub table: String,
+    pub row: RowUuid,
 }
 
 fn conflict(message: impl Into<String>) -> Error {
@@ -13107,11 +14077,11 @@ impl WriteTable {
 impl StagedOp {
     fn identity(&self) -> Option<WriteIdentity> {
         match self {
-            StagedOp::Insert(.., o) => Some(o.identity),
-            StagedOp::Update(.., o) => Some(o.identity),
-            StagedOp::Upsert(.., o) => Some(o.identity),
-            StagedOp::Delete(.., o) => Some(o.identity),
-            StagedOp::Restore(.., o) => Some(o.identity),
+            StagedOp::Insert(.., o) => Some(o.identity.clone()),
+            StagedOp::Update(.., o) => Some(o.identity.clone()),
+            StagedOp::Upsert(.., o) => Some(o.identity.clone()),
+            StagedOp::Delete(.., o) => Some(o.identity.clone()),
+            StagedOp::Restore(.., o) => Some(o.identity.clone()),
             StagedOp::Move(..) => None,
         }
     }
@@ -13120,7 +14090,7 @@ impl StagedOp {
     /// trusted session's, or an attribution.
     fn author(&self) -> Option<AuthorSubject> {
         match self.identity()? {
-            WriteIdentity::Session(author) | WriteIdentity::Attribution(author)
+            WriteIdentity::Session(author, _) | WriteIdentity::Attribution(author)
                 if author != AuthorSubject::SYSTEM =>
             {
                 Some(author)
@@ -13144,16 +14114,28 @@ impl StagedOp {
     /// Whether the write is a trusted session's: its policies are checked
     /// as that session at the authority.
     fn is_session(&self) -> bool {
-        matches!(self.identity(), Some(WriteIdentity::Session(author)) if author != AuthorSubject::SYSTEM)
+        matches!(
+            self.identity(),
+            Some(WriteIdentity::Session(author, _))
+                if author != AuthorSubject::SYSTEM
+        )
     }
 
-    /// Attribute the write to `author`: as its session (`session`), whose
-    /// policies apply, or as provenance only.
-    fn attribute(&mut self, author: AuthorSubject, session: bool) {
-        let identity = if session {
-            WriteIdentity::Session(author)
-        } else {
-            WriteIdentity::Attribution(author)
+    /// The claims a session write is checked with.
+    fn session_claims(&self) -> Option<SessionClaims> {
+        match self.identity()? {
+            WriteIdentity::Session(_, claims) => Some(claims),
+            _ => None,
+        }
+    }
+
+    /// Attribute the write to `author`: as its session, with that
+    /// session's claims (`session`), whose policies apply, or as
+    /// provenance only.
+    fn attribute(&mut self, author: AuthorSubject, session: Option<SessionClaims>) {
+        let identity = match session {
+            Some(claims) => WriteIdentity::Session(author, claims),
+            None => WriteIdentity::Attribution(author),
         };
         match self {
             StagedOp::Insert(.., o) => o.identity = identity,
@@ -13350,13 +14332,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let (writes, resolution) = self.unit_shape.get();
             self.unit_shape.set((writes + 1, resolution));
         }
-        let author = match who {
-            Who::Session(author) | Who::Attributed(author) => author,
+        let author = match &who {
+            Who::Session(principal) => principal.author,
+            Who::Attributed(author) => *author,
             Who::Local => self.stamp_author(),
         };
         let now = self.now_ms();
-        if let Some(session) = self.checked(who) {
-            Self::admit_session_write(op, session, now)?;
+        if let Some(session) = self.checked(&who) {
+            Self::admit_session_write(op, session.author, now)?;
         }
         let (last_seq, last_at) = self.last_stamp.get();
         let at = if seq == last_seq {
@@ -13666,6 +14649,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 reads: Vec::new(),
                 pinned: !self.is_client(),
                 own: own.into(),
+                supplied: false,
+            },
+        )
+    }
+
+    /// Begin on an authority at an exact, externally captured position.
+    /// Never substitute the current frontier for an unavailable snapshot.
+    pub async fn begin_serializable_at(&self, id: OpenTransactionId, at: u64) -> Result<(), Error> {
+        let _operation = self.write_operation().await;
+        self.shard().close_snapshot_locked(at).await?;
+        self.begin(
+            id,
+            BatchKind::Serializable {
+                snapshot: Pos::at(at),
+                pinned: true,
+                reads: Vec::new(),
+                own: Rc::default(),
+                supplied: true,
             },
         )
     }
@@ -13689,6 +14690,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 edits: LargeEdits::default(),
                 uploads: Vec::new(),
                 claims: None,
+                session: None,
                 companions: Default::default(),
             },
         );
@@ -13701,6 +14703,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// batch.
     pub fn next_row_id(&self) -> RowUuid {
         self.inner.ids.borrow_mut().next_row_id()
+    }
+
+    /// The deadlines (store-clock ms) a ledger read waiting for its
+    /// transaction's own accepted commits asked its host to be woken at, in
+    /// order. A white-box record: the host's wakes are deduplicated on the
+    /// real clock (`Wakes`), so a test on the store's clock cannot observe
+    /// them through the host.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn own_settle_wakes_for_test(&self) -> Vec<u64> {
+        self.inner.own_settle_wakes.borrow().clone()
     }
 
     /// How many staged writes have been replayed into transaction overlays:
@@ -14127,7 +15140,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // and keeping each row's first check across steps is what the
             // replay's single unit does ([`Store::write_check`]). Trusted rows
             // are the union, R20's shape the sum, the fresh inserts the
-            // batch's ([`Batch::inserted`]).
+            // batch's ([`Batch::inserted`]). The latest-only rows its writes
+            // deleted are each step's in order; staging prunes no history,
+            // so `prune_unit_deletes` finds the versions a replay leaves it.
             inner.cover_commit_seq().await?;
             if overlay.is_none() {
                 inner.start_unit_heads();
@@ -14146,7 +15161,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 let () = inner.apply_with_edits(ops, &batch.edits, 0, seq).await?;
                             }
                         }
-                        inner.finish_checks(seq).await.map_err(refused_at_commit)
+                        inner.finish_checks(seq).await.map_err(refused_at_commit)?;
+                        inner.prune_unit_deletes().await
                     })
                     .await;
                     if applied.is_err() {
@@ -14338,12 +15354,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     first.extend(pending.iter().cloned());
                                     first_key = Some(key.clone());
                                 }
-                                // What the commit's whole-unit checks need of
-                                // this write (see [`UnitChecks`]).
+                                // What the commit's whole-unit checks and
+                                // prune need of this write (see [`UnitChecks`]).
                                 step = Some((
                                     pending.clone(),
                                     inner.trusted_rows.borrow().clone(),
                                     inner.unit_shape.get(),
+                                    inner.unit_deletes.borrow().clone(),
                                 ));
                             }
                             inner
@@ -14388,8 +15405,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             {
                 batch.first_checks.entry(key).or_insert(first);
             }
-            if let Some((checks, trusted, shape)) = step {
-                batch.unit.add_step(checks, trusted, shape);
+            if let Some((checks, trusted, shape, deletes)) = step {
+                batch.unit.add_step(checks, trusted, shape, deletes);
             }
         }
         result
@@ -14476,11 +15493,34 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         result
     }
 
+    /// Refuse a session write into a batch staged as another session, or
+    /// with other claims: the batch commits, and goes up, as one session.
+    fn same_session(&self, id: OpenTransactionId, op: &StagedOp) -> Result<(), Error> {
+        let Some(WriteIdentity::Session(author, claims)) =
+            op.identity().filter(|_| op.is_session())
+        else {
+            return Ok(());
+        };
+        let batches = self.inner.batches.borrow();
+        let Some(batch) = batches.get(&id) else {
+            return Ok(());
+        };
+        match (batch.session, &batch.claims) {
+            (Some(held), Some(held_claims)) if held != author || *held_claims != *claims => {
+                Err(rejected(
+                    "a transaction's session writes run as one session, with one set of claims",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn stage(&self, id: OpenTransactionId, op: StagedOp) -> Result<(), Error> {
         self.stage_with_edits(id, op, LargeEdits::default()).await
     }
 
     async fn stage_op(&self, id: OpenTransactionId, mut op: PreparedWrite) -> Result<(), Error> {
+        self.same_session(id, &op.op)?;
         // Validate against the overlay now, so errors surface at the call;
         // a counter write's change is from what the transaction sees.
         // The write's fresh inserts, for the batch's later writes' checks.
@@ -14493,28 +15533,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             Ok(inserted) => inserted,
             Err(error) => return Err(self.serializable_write_conflict(id, &op, error).await),
         };
-        let inner = self.inner.as_ref();
         let stored = match op.op.row() {
             Some(row) => Some((op.op.table().to_owned(), row)),
             None => None,
         };
         let staged_claims = match op.op.identity() {
-            Some(WriteIdentity::Session(author)) if op.op.is_session() => Some(
-                inner
-                    .claims
-                    .borrow()
-                    .get(&author)
-                    .cloned()
-                    .unwrap_or_default(),
-            ),
+            Some(WriteIdentity::Session(_, claims)) if op.op.is_session() => {
+                Some((*claims).clone())
+            }
             _ => None,
         };
         let mut batches = self.inner.batches.borrow_mut();
         let batch = batches
             .get_mut(&id)
             .ok_or_else(|| rejected("transaction is no longer open"))?;
-        if batch.claims.is_none() {
+        if batch.claims.is_none() && staged_claims.is_some() {
             batch.claims = staged_claims;
+            batch.session = op.op.author();
         }
         if let Some((table, row)) = stored {
             Arc::make_mut(&mut batch.rows)
@@ -14730,6 +15765,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let read = ReadSpec {
             include_deleted,
             cut: Some(inner.serializable_cut(snapshot, &own).await?),
+            in_transaction: true,
             view: through.view.clone(),
             ..ReadSpec::default()
         };
@@ -14961,9 +15997,12 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
     ) -> Result<Vec<CurrentRow>, Error> {
         self.all_prepared_admitted(Ok(prepared), identity, opts, coverage, false)
             .await
-            .map(|(rows, _)| rows)
+            .map(|(rows, ..)| rows)
     }
 
+    /// The rows, the snapshot they were read at (in a serializable
+    /// transaction), and whether the global authority answered the read
+    /// (see [`Self::read_admitted`]).
     async fn all_prepared_admitted(
         &self,
         prepared: Result<&PreparedQuery, Error>,
@@ -14971,8 +16010,15 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         opts: &ReadOpts,
         coverage: Option<&dyn Fn() -> bool>,
         ledger: bool,
-    ) -> Result<(Vec<CurrentRow>, Option<Pos>), Error> {
+    ) -> Result<(Vec<CurrentRow>, Option<Pos>, bool), Error> {
         let source = &opts.read_view.source;
+        if opts.as_of.is_some() {
+            return Err(Error::new(
+                ErrorCode::Query,
+                "Reading as of a past time inside a transaction is not supported: a transaction \
+                 reads its own snapshot",
+            ));
+        }
         if let ReadViewSourceSpec::Snapshot { .. } = source {
             return Err(Error::new(
                 ErrorCode::Query,
@@ -15089,6 +16135,158 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         })
     }
 
+    /// The reads a serializable read of `prepared` through its first
+    /// `prefix` staged writes needs besides itself, one per gather its
+    /// staged rows extend: that gather seeded from the rows its staged step
+    /// rows hop to and from its staged rows that match its seed filters.
+    /// `listed` is what the snapshot's answer listed, if there is one.
+    ///
+    /// The answer, and the read recorded for the commit check, run at the
+    /// snapshot without the overlay. A staged row can link the walk to an
+    /// existing row that nothing led to at the snapshot (a new team under an
+    /// existing one), or make an existing row a seed (renamed to match):
+    /// the answer does not list what the walk reaches from there, so the
+    /// replica drops it or never held it, and the recorded read does not
+    /// cover it, so a concurrent change to it would go unnoticed. Hydrating
+    /// and recording the gather from those rows covers them and what they
+    /// reach.
+    /// It costs what the staged rows touch, and may cover rows the app did
+    /// not see: that can add conflicts, never miss one.
+    async fn staged_continuations(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        prefix: BatchPrefix,
+        snapshot: Pos,
+        base: &ReadSpec,
+        listed: Option<&[[u8; 16]]>,
+    ) -> Result<Vec<PreparedQuery>, Error> {
+        use crate::query::{Operand, Predicate};
+        let query = &prepared.query;
+        if query.reachable.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owner_schema = self.db.inner.owner();
+        let schema = prepared.schema.as_deref().unwrap_or(&owner_schema);
+        // The rows each stored table's staged writes write.
+        let staged: BTreeMap<String, BTreeSet<RowUuid>> = {
+            let batches = self.db.inner.batches.borrow();
+            let Some(batch) = batches.get(&self.id) else {
+                return Ok(Vec::new());
+            };
+            let mut staged: BTreeMap<String, BTreeSet<RowUuid>> = BTreeMap::new();
+            for write in batch.ops.iter().take(prefix.ops) {
+                if let Some(row) = write.op.row() {
+                    staged
+                        .entry(write.op.table().to_owned())
+                        .or_default()
+                        .insert(row);
+                }
+            }
+            staged
+        };
+        let listed: Option<HashSet<[u8; 16]>> =
+            listed.map(|listed| listed.iter().copied().collect());
+        let mut continuations = Vec::new();
+        for (clause, via) in query.reachable.iter().enumerate() {
+            // Only a gather's seed is a set of rows of the gathered table.
+            let Some(seed) = &via.seed else { continue };
+            if seed.user_column.is_some() || seed.team_column != "id" {
+                continue;
+            }
+            let in_rows = |rows: &BTreeSet<RowUuid>| {
+                Predicate::In(
+                    Operand::Column("id".to_owned()),
+                    rows.iter()
+                        .map(|row| Operand::Literal(Value::Uuid(row.0)))
+                        .collect(),
+                )
+            };
+            // Staged rows of the gathered table that match the seed filters
+            // now: their reach at the snapshot is none of the answer's.
+            let mut targets: Vec<[u8; 16]> = Vec::new();
+            if let Some(rows) = staged.get(schema.stored_table(&seed.table)?) {
+                let mut seeds = Query::from(seed.table.as_str()).filter(in_rows(rows));
+                seeds.filters.extend(seed.filters.iter().cloned());
+                let seeds = prepared.derived(seeds, "staged seeds");
+                let seeds = self
+                    .overlay_rows(&seeds, identity, prefix, snapshot, base)
+                    .await?;
+                targets.extend(seeds.iter().map(|row| *row.id.0.as_bytes()));
+            }
+            // Where the staged step rows hop to, as the overlay has them.
+            let steps = match staged.get(schema.stored_table(&via.edge_table)?) {
+                Some(rows) => {
+                    let steps = prepared.derived(
+                        Query::from(via.edge_table.as_str()).filter(in_rows(rows)),
+                        "staged steps",
+                    );
+                    self.overlay_rows(&steps, identity, prefix, snapshot, base)
+                        .await?
+                }
+                None => Vec::new(),
+            };
+            let hop = via.edge_parent_column.as_str();
+            targets.extend(steps.iter().filter_map(|step| {
+                // A step that hops to its own row (a descendants
+                // gather) names it by id, which is not a cell.
+                if hop == "id" {
+                    return Some(*step.id.0.as_bytes());
+                }
+                step.cells().find_map(|(name, value)| match (name, value) {
+                    (name, Some(Value::Uuid(target))) if name == hop => Some(*target.as_bytes()),
+                    (name, Some(Value::Nullable(Some(target)))) if name == hop => {
+                        match target.as_ref() {
+                            Value::Uuid(target) => Some(*target.as_bytes()),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+            }));
+            // A target the answer listed is covered by the read itself.
+            targets.retain(|target| {
+                listed
+                    .as_ref()
+                    .is_none_or(|listed| !listed.contains(target))
+            });
+            targets.sort_unstable();
+            targets.dedup();
+            if !targets.is_empty() {
+                continuations.push(prepared.reseeded(clause, &targets));
+            }
+        }
+        Ok(continuations)
+    }
+
+    /// The rows of `prepared` through the first `prefix` staged writes, at
+    /// the snapshot.
+    async fn overlay_rows(
+        &self,
+        prepared: &PreparedQuery,
+        identity: Option<AuthorSubject>,
+        prefix: BatchPrefix,
+        snapshot: Pos,
+        base: &ReadSpec,
+    ) -> Result<Vec<CurrentRow>, Error> {
+        self.db
+            .in_overlay_prefix(self.id, prefix, async |inner, cut| {
+                let read = ReadSpec {
+                    cut: cut.map(|cut| Cut {
+                        seq: snapshot,
+                        ..cut
+                    }),
+                    ..base.clone()
+                };
+                inner.run_for_reader(prepared, identity, &read, true).await
+            })
+            .await
+    }
+
+    /// Also says whether the global authority answered the read: every
+    /// fetch it made upstream was answered, and answered globally
+    /// (`Db::fetch`). A read that fell back to the replica, or asked
+    /// nothing upstream, was not.
     async fn read_admitted(
         &self,
         prepared: &PreparedQuery,
@@ -15097,22 +16295,25 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
         coverage: Option<&dyn Fn() -> bool>,
         prefix: BatchPrefix,
         admission: &TransactionRead,
-    ) -> Result<(Vec<CurrentRow>, Option<Pos>), Error> {
+    ) -> Result<(Vec<CurrentRow>, Option<Pos>, bool), Error> {
         let tier = opts.tier;
         let include_deleted = opts.read_view.include_deleted;
         let source = &opts.read_view.source;
         // Except for LocalOnly, a client hydrates a serializable read from
         // the authority at the snapshot first. LocalFirst may answer from
         // the replica when the link cannot answer.
-        let snapshot = match self.db.inner.batches.borrow().get(&self.id) {
+        let (snapshot, supplied) = match self.db.inner.batches.borrow().get(&self.id) {
             Some(Batch {
                 kind:
                     BatchKind::Serializable {
-                        snapshot, pinned, ..
+                        snapshot,
+                        pinned,
+                        supplied,
+                        ..
                     },
                 ..
-            }) => Some((*snapshot, *pinned)),
-            _ => None,
+            }) => (Some((*snapshot, *pinned)), *supplied),
+            _ => (None, false),
         };
         if let (Some(_), Some(flat_join)) = (snapshot, &prepared.query.flat_join) {
             // Its read set would need each occurrence's joined rows.
@@ -15155,11 +16356,51 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             Some(_) => Some(self.read_view(source, include_deleted).await?),
             None => None,
         };
+        // A caller-supplied position predates admission. Apply the same
+        // completeness check as a replica hydrating a serializable read.
+        if supplied && let (Some((at, _)), Some(author)) = (snapshot, identity) {
+            let inner = self.db.inner.without_overlay();
+            let owner = inner.owner();
+            let namespace = inner
+                .identity_namespace(prepared.source_schema(&owner))
+                .await?;
+            let read = ReadSpec {
+                include_deleted,
+                view: view.clone().flatten(),
+                cut: Some(Cut::at(at)),
+                ..ReadSpec::default()
+            };
+            inner
+                .require_complete(prepared, author, &read, None, namespace)
+                .await?;
+        }
+        // What this store had removed when the answer arrived.
+        let mut mark = None;
         let mut answer = if let Some((snapshot, pinned)) = snapshot
             && self.db.is_client()
             && tier != ReadTier::LocalOnly
         {
-            let at = pinned.then_some(snapshot);
+            // A ledger read that pins the snapshot lists every row at one
+            // accepted cut, the transaction's own writes included. Own
+            // commits accepted past the position this replica knows (above
+            // a cross-shard hold) have no such cut yet: wait for them to
+            // settle, so the answer pins a cut that covers them. A snapshot
+            // already pinned below them refuses below instead, as does a
+            // commit still pending when the transaction began.
+            if !pinned && admission.ledger {
+                let own = self
+                    .db
+                    .inner
+                    .batches
+                    .borrow()
+                    .get(&self.id)
+                    .and_then(Batch::snapshot)
+                    .map(|(_, own)| own);
+                if let Some(own) = own {
+                    self.db.settle_own_accepted(&own).await;
+                }
+            }
+            let at = pinned.then_some((snapshot, PinnedRead::Complete));
             // Hydrate what the read will record, not just what it returns:
             // a widened window's extra rows are what the overlay promotes.
             let widened = self
@@ -15169,7 +16410,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             let hydrated = widened.as_ref().unwrap_or(prepared);
             self.db.remote_shape(&hydrated.query)?;
             self.db
-                .fetch(
+                .fetch_marked(
                     hydrated,
                     at,
                     include_deleted,
@@ -15184,6 +16425,10 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                     source,
                 )
                 .await?
+                .map(|(answer, answered)| {
+                    mark = Some(answered);
+                    answer
+                })
         } else {
             None
         };
@@ -15194,7 +16439,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             if pinned {
                 snapshot
             } else {
-                answer.as_ref().map_or(snapshot, |(at, _)| *at)
+                answer.as_ref().map_or(snapshot, |(at, ..)| *at)
             }
         });
         let non_durable = self.db.inner.non_durable.get();
@@ -15221,7 +16466,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             self.db.remote_shape(&prepared.query)?;
             answer = self
                 .db
-                .fetch(
+                .fetch_marked(
                     prepared,
                     None,
                     include_deleted,
@@ -15231,8 +16476,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                     tier == ReadTier::Remote,
                     source,
                 )
-                .await?;
+                .await?
+                .map(|(answer, answered)| {
+                    mark = Some(answered);
+                    answer
+                });
         }
+        let mut authority = answer.as_ref().is_some_and(|(.., global)| *global);
         // A frozen base resolves its snapshot only now: a cold foreground
         // learns the state it was captured at from the fetch above.
         let view = match view.take() {
@@ -15243,6 +16493,59 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             view,
             source: source.clone(),
         };
+        // Gathers its staged rows extend past the answer: hydrated at the
+        // answer's position, so the walk below finds and keeps the rows
+        // they reach, and recorded with the read ([`Self::staged_continuations`]).
+        let continuations = match snapshot {
+            Some(snapshot) => {
+                let base = ReadSpec {
+                    include_deleted,
+                    view: through.view.clone(),
+                    local_only: tier == ReadTier::LocalOnly,
+                    ..ReadSpec::default()
+                };
+                self.staged_continuations(
+                    prepared,
+                    identity,
+                    prefix,
+                    snapshot,
+                    &base,
+                    answer.as_ref().map(|(_, listed, _)| listed.as_slice()),
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+        if let Some((at, listed, _)) = &mut answer {
+            for continuation in &continuations {
+                self.db.remote_shape(&continuation.query)?;
+                let more = self
+                    .db
+                    .fetch(
+                        continuation,
+                        Some((*at, PinnedRead::Complete)),
+                        include_deleted,
+                        if tier == ReadTier::Remote {
+                            sync::RemoteReach::REMOTE
+                        } else {
+                            sync::RemoteReach::BEST_EFFORT
+                        },
+                        None,
+                        None,
+                        tier == ReadTier::Remote,
+                        source,
+                    )
+                    .await?;
+                match more {
+                    Some((_, more, global)) => {
+                        listed.extend(more);
+                        authority &= global;
+                    }
+                    // Its rows are the replica's.
+                    None => authority = false,
+                }
+            }
+        }
         // Relations nest inside the overlay, so they see staged rows too.
         // Offloaded leaves are fetched as for any read.
         let (mut rows, prepared) = self
@@ -15265,6 +16568,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                         let read = ReadSpec {
                             include_deleted,
                             cut,
+                            in_transaction: snapshot.is_some(),
                             view: through.view.clone(),
                             // A `LocalOnly` read asks for nothing, not even
                             // missing merge inputs (E2EE §4.6).
@@ -15288,8 +16592,32 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             .await?;
         // Only the rows the answer lists are the server's result
         // (INV-SYNC-48), for a read that admits them by other rows.
-        if let Some((at, listed)) = &answer {
+        if let Some((at, listed, _)) = &answer {
             sync::listed_only(&prepared.query, &mut rows, at.seq, listed);
+        }
+        // Read from this store, the rows are the answer's result only while
+        // the store has removed nothing the read depends on since the answer
+        // arrived (an eviction, a row hidden, versions dropped below a
+        // history floor), other than by the answer's own listing: a row it
+        // lists may be gone. A read at the answer's position (any
+        // serializable read) reads accepted versions as of it, which later
+        // ones leave as they were; one without a snapshot reads the store as
+        // it is now, which a version past the answer may have changed.
+        if authority && let (Some(mark), Some((at, ..))) = (mark, &answer) {
+            let inner = self.db.inner.without_overlay();
+            let spec = ReadSpec {
+                include_deleted,
+                view: through.view.clone(),
+                ..ReadSpec::default()
+            };
+            let tables = inner
+                .answer_dependencies(&prepared, identity, &spec)
+                .await?;
+            if inner.removed_since(&tables, mark)
+                || (snapshot.is_none() && inner.newer_than(&tables, at.seq).await?)
+            {
+                authority = false;
+            }
         }
         if let Some(snapshot) = snapshot {
             if admission.ledger
@@ -15310,6 +16638,17 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 .db
                 .widened_read(self.id, prefix.ops, &prepared, identity)
                 .await?;
+            for continuation in &continuations {
+                self.db
+                    .record_read(
+                        self.id,
+                        continuation,
+                        include_deleted,
+                        snapshot,
+                        through.clone(),
+                    )
+                    .await?;
+            }
             self.db
                 .record_read(
                     self.id,
@@ -15320,7 +16659,7 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 )
                 .await?;
         }
-        Ok((rows, snapshot))
+        Ok((rows, snapshot, authority))
     }
 
     /// A point read is a one-row query, so it validates like any other read.
@@ -15560,7 +16899,12 @@ fn migration_path(
         index.schemas.entry(schema.version_id()).or_insert(schema);
     }
     for lens in &migrations.lenses {
-        index.into.entry(lens.target).or_default().push(lens);
+        // An index-only change has a step of its own, from a version to
+        // itself: single-column indexes are outside the version id. It leads
+        // nowhere new, and deployment skips it too.
+        if lens.source != lens.target {
+            index.into.entry(lens.target).or_default().push(lens);
+        }
     }
     for lenses in index.into.values_mut() {
         lenses.sort_by_key(|lens| lens.source);
@@ -15771,15 +17115,36 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         for key in &keys {
             let kept = if existing {
                 inner
-                    .check_in_existing(&schema, table, row, key, author, operation)
+                    .check_in_existing(
+                        &schema,
+                        table,
+                        row,
+                        key,
+                        &Principal::registered(author),
+                        operation,
+                    )
                     .await?
             } else {
                 inner
-                    .check_in(&schema, table, row, key, author, operation)
+                    .check_in(
+                        &schema,
+                        table,
+                        row,
+                        key,
+                        &Principal::registered(author),
+                        operation,
+                    )
                     .await?
             };
             let fresh = inner
-                .check_in_fresh(&schema, table, row, key, author, operation)
+                .check_in_fresh(
+                    &schema,
+                    table,
+                    row,
+                    key,
+                    &Principal::registered(author),
+                    operation,
+                )
                 .await?;
             checks.push((kept, fresh));
         }
@@ -15813,11 +17178,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         assert!(!inner.row_at(table, row, &key).await?, "{row:?} is stored");
         Ok((
             inner
-                .check_in(&schema, table, row, &key, author, operation)
+                .check_in(
+                    &schema,
+                    table,
+                    row,
+                    &key,
+                    &Principal::registered(author),
+                    operation,
+                )
                 .await
                 .ok(),
             inner
-                .check_in_fresh(&schema, table, row, &key, author, operation)
+                .check_in_fresh(
+                    &schema,
+                    table,
+                    row,
+                    &key,
+                    &Principal::registered(author),
+                    operation,
+                )
                 .await
                 .ok(),
         ))
@@ -15837,6 +17216,147 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Bound the kept checks at `cap` keys.
     pub fn set_check_plan_cap_for_test(&self, cap: usize) {
         self.inner.check_plans.borrow_mut().cap = cap;
+    }
+}
+
+/// [`Store::version_at`]'s statement. A condition on `named` versions keeps
+/// SQLite from searching by position, so a cut that names none leaves it
+/// out: a row's history can be long, and the cut near its start.
+fn version_at_sql(table: &str, named: bool) -> String {
+    let named = match named {
+        false => String::new(),
+        true => format!(
+            " OR {}",
+            crate::compile::NamedVersions::condition("", "?4", "?5")
+        ),
+    };
+    format!(
+        "SELECT _clock, _writer FROM {} WHERE id = ?1 AND _branch = ?2 AND (_state & {STATE_AS_SENT}) = 0 \
+         AND (_clock <= ?3{named}) ORDER BY _clock DESC, _writer DESC LIMIT 1",
+        quote(&format!("{table}__h"))
+    )
+}
+
+#[cfg(test)]
+mod version_at_tests {
+    use super::*;
+    use jazz_model::model::public_schema::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+
+    /// The newest version of a row a cut sees, among accepted and pending
+    /// ones, however many the cut names; two writers' pending versions
+    /// share each position. Reached only through merges and branches at
+    /// chosen positions otherwise, so the versions are stored directly. A
+    /// cut that names none searches by position.
+    #[test]
+    fn a_cut_finds_the_newest_version_it_sees() {
+        block_on(async {
+            let schema = SchemaBuilder::new()
+                .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
+                .build();
+            let db = Db::open(DbConfig::new(
+                JazzSchema::new(&schema).unwrap(),
+                DbIdentity {
+                    node: crate::ids::NodeUuid::from_bytes([2; 16]),
+                    author: AuthorSubject::SYSTEM,
+                },
+            ))
+            .await
+            .unwrap();
+            let title = |text: &str| BTreeMap::from([("title".into(), Value::String(text.into()))]);
+            let row = RowUuid::from_bytes([3; 16]);
+            let at_row = InsertOptions {
+                row_id: Some(row),
+                ..Default::default()
+            };
+            db.insert("notes", title("old"), at_row).await.unwrap();
+            db.update("notes", row, title("new"), Default::default())
+                .await
+                .unwrap();
+            let store = db.inner.as_ref();
+            let table = store.owner().table("notes").unwrap().stored.clone();
+            let history = quote(&format!("{table}__h"));
+
+            // One superseded version is there: store it again at each rank.
+            let writers = [([5; 16], 7), ([6; 16], 9)];
+            let pending = |n: i64| Pos::from_t(sync::band_start(sync::PENDING) + n);
+            let mut stored: Vec<sync::Rank> =
+                (1..=60).map(|n| (Pos::from_t(10 * n), None)).collect();
+            for n in 1..=60 {
+                stored.extend(writers.map(|writer| (pending(n), Some(writer))));
+            }
+            let run = async |sql: String| store.exec(&sql, crate::storage::params![]).await;
+            run(format!("CREATE TEMP TABLE one AS SELECT * FROM {history}"))
+                .await
+                .unwrap();
+            run(format!("DELETE FROM {history}")).await.unwrap();
+            let bytes = |writer: Option<([u8; 16], u64)>| {
+                writer.map_or_else(Vec::new, |(node, tx)| sync::writer_bytes(node, tx))
+            };
+            for (at, writer) in &stored {
+                store
+                    .exec(
+                        "UPDATE one SET _clock = ?1, _writer = ?2",
+                        crate::storage::params![at.t(), bytes(*writer)],
+                    )
+                    .await
+                    .unwrap();
+                run(format!("INSERT INTO {history} SELECT * FROM one"))
+                    .await
+                    .unwrap();
+            }
+
+            let accepted = |n: i64| (Pos::from_t(10 * n), None);
+            let mine = |n: i64| (pending(n), Some(writers[0]));
+            let theirs = |n: i64| (pending(n), Some(writers[1]));
+            let cuts: Vec<Vec<sync::Rank>> = vec![
+                vec![],
+                vec![accepted(40)],
+                (21..=40).map(accepted).collect(),
+                (1..=30).map(mine).collect(),
+                (1..=30).map(theirs).collect(),
+                (21..=40).map(accepted).chain((1..=30).map(mine)).collect(),
+                // Named, but not among this row's versions.
+                (1..=30).map(|n| (Pos::from_t(10 * n + 5), None)).collect(),
+                (1..=30).map(|n| (pending(n), Some(([9; 16], 1)))).collect(),
+            ];
+            for extra in cuts {
+                let cut = Cut {
+                    extra,
+                    ..Cut::at(Pos::from_t(200))
+                };
+                let expected = stored
+                    .iter()
+                    .filter(|version| version.0 <= cut.seq || cut.extra.contains(version))
+                    .map(|(at, writer)| (*at, bytes(*writer)))
+                    .max_by_key(|(at, writer)| (at.t(), writer.clone()));
+                assert!(expected.is_some());
+                let found = store.version_at(&table, row, &[], &cut).await.unwrap();
+                assert_eq!(found, expected, "{:?}", cut.extra);
+            }
+
+            let plan: Vec<String> = store
+                .conn
+                .prepare(
+                    &format!("EXPLAIN QUERY PLAN {}", version_at_sql(&table, false)),
+                    true,
+                )
+                .unwrap()
+                .query_map(
+                    crate::storage::params![row.0.as_bytes().to_vec(), Vec::<u8>::new(), 200i64],
+                    |r| r.get(3),
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                plan,
+                [format!(
+                    "SEARCH {table}__h USING PRIMARY KEY (id=? AND _branch=? AND _clock<?)"
+                )]
+            );
+        });
     }
 }
 
@@ -16177,6 +17697,7 @@ mod independent_state_tests {
                 seq: 1,
                 error: rejected("refused"),
                 serializable: false,
+                rows: Vec::new(),
             });
         assert_eq!(db.take_upstream_rejections().len(), 1);
         assert!(db.take_upstream_rejections().is_empty());

@@ -9,14 +9,18 @@
  */
 import type { WasmSchema } from "../drivers/types.js";
 import {
+  DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS,
   PersistedWriteRejectedError,
   resolveWriteWaitTier,
+  setAfterGlobalWait,
   validateWriteWaitTimeout,
+  WriteWaitTimeoutError,
   type Runtime,
   type WriteResult,
   type WriteWaitOptions,
 } from "../runtime/client.js";
 import { bytesToHex } from "../runtime/hex.js";
+import { KeyDeliveryPendingError, type PendingKeyDelivery } from "./key-delivery-pending.js";
 import type { Db } from "../runtime/db.js";
 import { boundApp, TypedTableQueryBuilder, type TableMeta } from "../typed-app.js";
 import { runtimeRandomBytes } from "../runtime/runtime-entropy.js";
@@ -72,6 +76,12 @@ export class EncryptionError extends Error {
     | "secret-format-mismatch"
     /** A rotation before a write ran past the write's deadline before it was published. */
     | "rotation-timed-out"
+    /**
+     * The server showed a key history of the space that does not start with
+     * the one this device verified (reported as `chain-fork`): that space
+     * only is refused.
+     */
+    | "chain-fork"
     | (string & Record<never, never>);
   declare readonly stage?: "account-reset";
   declare readonly outcome?: "refused" | "unknown";
@@ -148,6 +158,46 @@ export type EncryptionReport =
    */
   | { type: "delivery-failed"; space: ReportSpace; reason: string }
   /**
+   * No other device can read `columns` of row `id`. This device wrote them
+   * under a key it made for `space` that did not become the space's key, for
+   * example because the server refused it. With `repair` `"waiting-for-key"`,
+   * Jazz encrypts the row again once this device gets the space's real key.
+   * With `"refused"`, the app's rules don't let this user update the row, so
+   * Jazz can't. Told once per row and `repair` value, and again after a
+   * restart if it still holds.
+   */
+  | {
+      type: "row-unreadable-to-others";
+      table: string;
+      id: string;
+      columns: string[];
+      space: ReportSpace;
+      repair: "waiting-for-key" | "refused";
+    }
+  /** Compaction retained deliveries for this reason, reported once per space and reason. */
+  | { type: "compaction-skipped"; space: ReportSpace; reason: string }
+  /**
+   * Removing the key deliveries a space no longer needs failed or was
+   * refused after this device rotated it, for `reason`. Keys are unaffected;
+   * the next delivery pass tries again unless the server refused.
+   */
+  | { type: "compaction-failed"; space: ReportSpace; reason: string }
+  /**
+   * The server showed this device a key chain for `space` that does not
+   * start with the one it verified before: at `depth` it verified
+   * `heldEpochId` and was shown `shownEpochId`. The device keeps the chain
+   * it verified and refuses the space's key reads until the server shows
+   * that chain again; only wiping the device's encryption state adopts
+   * another. Told once per space, depth and shown version.
+   */
+  | {
+      type: "chain-fork";
+      space: ReportSpace;
+      depth: number;
+      heldEpochId: string;
+      shownEpochId: string;
+    }
+  /**
    * Two devices edited encrypted text column `column` of row `id` at once,
    * and merging the edits went past the merge budget, so the later write
    * stands as written. The other edit stays in the row's history. A plain
@@ -161,6 +211,13 @@ export type EncryptionReport =
    * with the mismatch check on, as in Jazz's tests. Told once per merge.
    */
   | { type: "merge-mismatch"; table: string; id: string; column: string }
+  /**
+   * The merged value a device saved for encrypted text column `column` of
+   * row `id` doesn't decrypt on this device, so it computes the merge from
+   * the earlier versions instead; the row is `merge-pending` until it holds
+   * them.
+   */
+  | { type: "merge-resolution-unreadable"; table: string; id: string; column: string }
   /**
    * The server refused the merged value this device saved for encrypted
    * text column `column` of row `id`, for `reason`, and Jazz won't try that
@@ -186,6 +243,14 @@ export type EncryptionReport =
    * with classical keys, and this client doesn't try again until it restarts.
    */
   | { type: "post-quantum-keys-refused"; reason: string }
+  /**
+   * The core's `encryption.classicalKeys` setting asks this account to move
+   * its key to a post-quantum key, but the app's system policies `version`
+   * doesn't allow that rotation: the app must move to `required` or later
+   * (`jazz-tools migrations create`). Nothing is written, and the account
+   * keeps its classical key until then.
+   */
+  | { type: "post-quantum-rotation-needs-system-policies"; version: number; required: number }
   /**
    * The post-quantum key of `mechanism` that counts for this device or one of
    * this account's recovery roots is not the one it derives. It publishes no
@@ -362,6 +427,13 @@ export class Encryption {
     this.recovery = new Recovery(call, options, this.assertOpen);
     this.keys = new Keys(call);
     this.members = new Members((space) => call("spaceRow", { ...space }));
+    keyDeliveries.set(this, (rows, timeoutMs, tx) =>
+      call<MembersDelivered>("membersDelivered", {
+        rows,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        ...(tx === undefined ? {} : { tx }),
+      }),
+    );
     this.stopStateChanges = options.stateChanges?.(() => this.stateChanged());
   }
 
@@ -1006,6 +1078,117 @@ interface EncryptionSpaceTable {
 
 export type MemberAddress = { scopeId: string; identifier: string; accountId: string };
 export type MemberRow = MemberAddress & { id: string };
+export { KeyDeliveryPendingError, type PendingKeyDelivery };
+
+/** How the key deliveries to the members of `rows` settled, as the runtime answers. */
+type MembersDelivered =
+  | {
+      /**
+       * Per row: `delivered`; `nothing-to-deliver-yet` when its space has no
+       * key yet; `pending` with why, left to later; `none` when this client
+       * has nothing to wait for on it.
+       */
+      members: Array<{
+        id: string;
+        status: "delivered" | "nothing-to-deliver-yet" | "pending" | "none";
+        reason?: string;
+        /** For a row whose write created its space's key: each member left to later. */
+        pending?: PendingKeyDelivery[];
+      }>;
+    }
+  | { timedOut: true };
+
+type KeyDeliveries = (
+  rows: string[],
+  timeoutMs: number | undefined,
+  tx?: string,
+) => Promise<MembersDelivered>;
+
+/** The runtime call that answers how the key deliveries to added members settled, by handle. */
+const keyDeliveries = new WeakMap<object, KeyDeliveries>();
+
+/**
+ * @internal How `encryption`'s runtime answers for the key deliveries to the
+ * accounts member rows added: none for a handle with no runtime of its own
+ * that delivers (a keyless backend, a thin client, an app without encryption).
+ */
+export function keyDeliveriesOf(encryption: object): KeyDeliveries | undefined {
+  return keyDeliveries.get(encryption);
+}
+
+/**
+ * @internal Waits for the key deliveries to the accounts `rows` added, and,
+ * for each of `written` (rows of encrypted writes, in transaction `tx`)
+ * whose write in `tx` created its space's key, to the space's members;
+ * rejects with {@link KeyDeliveryPendingError} for those left to later. A
+ * written row whose write created no key has nothing to wait for, and nor
+ * does one without `tx`.
+ */
+export async function waitForKeyDeliveries(
+  delivered: KeyDeliveries,
+  rows: MemberRow[],
+  timeoutMs: number | undefined,
+  written: string[] = [],
+  tx?: string,
+): Promise<void> {
+  if (rows.length === 0 && written.length === 0) return;
+  if (timeoutMs !== undefined && timeoutMs <= 0) {
+    // Nothing is left of a wait for added members: it timed out, whatever
+    // the runtime would answer.
+    if (rows.length > 0) throw new WriteWaitTimeoutError("global", timeoutMs);
+    // A written row only waits if its write created its space's key: the
+    // runtime answers at once for one that didn't.
+    timeoutMs = 0;
+  }
+  const ids = [...new Set([...rows.map((row) => row.id), ...written])];
+  let answer: Awaited<ReturnType<KeyDeliveries>>;
+  try {
+    answer = await (tx === undefined || written.length === 0
+      ? delivered(ids, timeoutMs)
+      : delivered(ids, timeoutMs, tx));
+  } catch (error) {
+    // A wait for written rows alone resolved at the global tier before it
+    // asked the runtime: an encryption handle closed since keeps that.
+    if (rows.length === 0 && error instanceof EncryptionError && error.code === "closed") return;
+    throw error;
+  }
+  // The runtime ends the wait at the limit, and stops waiting for its rows.
+  if ("timedOut" in answer) throw new WriteWaitTimeoutError("global", timeoutMs ?? 0);
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  const pending = answer.members
+    .filter((member) => member.status === "pending")
+    .flatMap(
+      (member) =>
+        member.pending ??
+        (byId.has(member.id)
+          ? [{ row: byId.get(member.id)!, reason: member.reason ?? "unknown" }]
+          : []),
+    );
+  if (pending.length > 0) throw new KeyDeliveryPendingError(pending);
+}
+
+/** @internal Whether `table` of `schema` has encrypted columns (its writes may create its space's key). */
+export function encryptedTable(schema: WasmSchema, table: string): boolean {
+  const compiled = boundApp(schema)?.schema;
+  const entries = compiled?.encryption?.versions?.[compiled.current] as
+    | Record<string, unknown>
+    | undefined;
+  return entries !== undefined && Object.hasOwn(entries, table);
+}
+/**
+ * @internal How `members.add` checks for an existing membership, and how
+ * `members.list` reads, whatever the client's default read tier. Online, a
+ * read waits for the server's answer up to a client's default first-load
+ * wait (`DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS`), so a device with a fresh
+ * store sees memberships other devices made. Offline it reads this client's
+ * local data at once: a remote read (Node's default) fails offline, and an
+ * add would be lost before it was written.
+ */
+export const MEMBERS_READ = {
+  tier: "local-first",
+  firstLoadRemoteWaitMs: DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS,
+} as const;
+
 type MemberTable = TableMeta<"__e2ee_members", MemberRow, MemberAddress, Partial<MemberAddress>>;
 type MemberSpace = [space: SpaceRef] | [table: EncryptionSpaceTable, id: string];
 export type AddMemberArgs = [...MemberSpace, accountId: string];
@@ -1072,7 +1255,13 @@ export class MemberWrite implements PromiseLike<MemberRow> {
     added.catch(() => {});
   }
 
-  /** Wait for the member row to be persisted at a given durability tier. */
+  /**
+   * Wait for the member row to be persisted at a given durability tier. At
+   * the global tier this also waits for the key delivery to the added
+   * account, so the client can close right after: it rejects with
+   * {@link KeyDeliveryPendingError} when that delivery is left to later
+   * (the member is added all the same; don't retry the add).
+   */
   async wait(options: WriteWaitOptions): Promise<MemberRow> {
     resolveWriteWaitTier(options.tier);
     validateWriteWaitTimeout(options.timeoutMs);
@@ -1135,25 +1324,52 @@ export class Keys {
     const done = await this.call<{ delivered: number }>("keysRecoverRotation", { ...space });
     return done.delivered;
   }
+
+  /**
+   * Deletes the key deliveries of a space's older versions that nobody
+   * needs any more, oldest version first (any member can). The device that
+   * rotates a space already does this after delivering the new key; call it
+   * for spaces that existed before, or whose rotation's author never
+   * finished. Deliveries of the current version, and of a member that holds
+   * nothing newer, are kept. `skipped` lists recipients whose account histories
+   * could not be evaluated and the protocol reason for each. `complete` is false when the call stopped at
+   * its bound and another call can delete more. Needs
+   * `encryption.systemPolicies` 2 in `jazz.app.json`: on 1 it throws,
+   * touching nothing, and Jazz never compacts.
+   */
+  compact(space: SpaceRef): Promise<{
+    deleted: number;
+    complete: boolean;
+    skipped: { accountId: string; reason: string }[];
+  }> {
+    return this.call("keysCompact", { ...space });
+  }
 }
 
 type SpaceAddress = { scopeId: string; identifier: string };
 
 /** Bind member queries and writes to the database whose handle the caller took. */
 export function encryptionForDb(real: Encryption, db: Db, schema: WasmSchema): Encryption {
-  const members = new Members((space) => real.members.where(space), { db, schema });
-  return new Proxy(real, {
+  const delivered = keyDeliveries.get(real);
+  const members = new Members((space) => real.members.where(space), { db, schema, delivered });
+  const bound = new Proxy(real, {
     get(target, name) {
       return name === "members" ? members : Reflect.get(target, name);
     },
   });
+  if (delivered) keyDeliveries.set(bound, delivered);
+  return bound;
 }
 
 export class Members {
   private readonly spaceTables?: Set<string>;
   constructor(
     private readonly address: (space: SpaceRef) => Promise<SpaceAddress>,
-    private readonly context?: { db: Db; schema: WasmSchema },
+    private readonly context?: {
+      db: Db;
+      schema: WasmSchema;
+      delivered?: KeyDeliveries;
+    },
   ) {
     if (context) {
       this.spaceTables = spaceTables(context.schema);
@@ -1190,13 +1406,19 @@ export class Members {
    */
   add(...args: AddMemberArgs): MemberWrite {
     if (!this.context) throw new Error("Adding members requires a database.");
-    const { db, schema } = this.context;
+    const { db, schema, delivered } = this.context;
     const [table, row] = memberInsert(schema, (schema) => db.runtimeForEncryption(schema), args);
     return new MemberWrite(
       (async () => {
-        const existing = await db.one(table.where(row));
+        const existing = await db.one(table.where(row), MEMBERS_READ);
         if (existing) return { row: existing };
         const write = db.insert<MemberRow, MemberAddress>(table, row);
+        // The global tier also covers the new member's key delivery.
+        if (delivered) {
+          setAfterGlobalWait(write, (timeoutMs) =>
+            waitForKeyDeliveries(delivered, [write.value], timeoutMs),
+          );
+        }
         return { row: write.value, write };
       })(),
     );
@@ -1208,7 +1430,7 @@ export class Members {
     const { db, schema } = this.context;
     const filter = await this.where(memberSpace(args[0], args[1]));
     const table = new TypedTableQueryBuilder<MemberTable>("__e2ee_members", schema);
-    return db.all(table.where(filter));
+    return db.all(table.where(filter), MEMBERS_READ);
   }
 
   /**

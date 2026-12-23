@@ -150,8 +150,16 @@ export function publishPlan(metadata) {
       place(name);
     }
 
+  const position = new Map(order.map((name, index) => [name, index]));
   for (const name of order) {
     const pkg = byName.get(name);
+    // `cargo publish` keeps a versioned dev dependency and resolves it from
+    // crates.io, so it must be published earlier in the order.
+    for (const dep of versionedDevDependencies(byName, pkg))
+      if (position.has(dep.name) && position.get(dep.name) > position.get(name))
+        problems.push(
+          `${name}'s dev dependency on ${dep.name} has a version, but ${dep.name} is published after it; drop the version (path only)`,
+        );
     if (!isPublishable(pkg))
       problems.push(`${name} is needed by ${ROOT_CRATES.join(", ")} but has publish = false`);
     const required =

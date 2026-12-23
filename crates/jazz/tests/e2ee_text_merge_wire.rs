@@ -90,6 +90,7 @@ fn schema_source(sealed: bool, branched: bool) -> Schema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: read_and_allow_all_writes(session_eq("team", &["claims", "team"])),
+            sharding: None,
             branch_by: if branched {
                 vec!["branch_id".into()]
             } else {
@@ -433,7 +434,7 @@ fn a_client_refuses_to_open_an_encrypted_text_app_on_a_link_without_the_feature(
     assert_ne!(
         all & FEATURE_ENCRYPTED_TEXT_MERGE,
         0,
-        "the gate advertises it"
+        "every build advertises it"
     );
     for (sealed, expect_open) in [(true, false), (false, true)] {
         let core = open_core(sealed);
@@ -1291,7 +1292,7 @@ fn insert_resolution(core: &Db, mut cells: BTreeMap<String, Value>) {
         MERGE_RESOLUTIONS,
         cells,
         InsertOptions {
-            identity: jazz::db::WriteIdentity::Session(resolver),
+            identity: core.session_as_bound(resolver),
             ..Default::default()
         },
     ))
@@ -2095,7 +2096,7 @@ fn resolve_on_main(core: &Db, at: u64) {
         MERGE_RESOLUTIONS,
         cells,
         InsertOptions {
-            identity: jazz::db::WriteIdentity::Session(resolver),
+            identity: core.session_as_bound(resolver),
             ..Default::default()
         },
     ))

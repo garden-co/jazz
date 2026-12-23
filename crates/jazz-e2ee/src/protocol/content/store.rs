@@ -748,20 +748,7 @@ impl StoreOwner<'_> {
         if let (Some(space), Some(key)) = (&mut loaded.space, key)
             && loaded.rejected.is_empty()
         {
-            // The consecutive published run from the shallowest held key: a
-            // member who joined after rotations holds nothing below it, and
-            // a key found there later lowers the depth (`keep_entry`).
-            let first = space.held().next().map(|(depth, _)| depth);
-            space.verified_through = first.and_then(|first| {
-                space
-                    .held()
-                    .enumerate()
-                    .take_while(|(offset, (depth, mark))| {
-                        first + *offset == *depth && **mark == KeyMark::Published
-                    })
-                    .last()
-                    .map(|(_, (depth, _))| depth)
-            });
+            space.verified_through = space.published_run();
             if let Some(depth) = space
                 .verified_through
                 .filter(|&depth| Some(depth) > verified)
@@ -1439,6 +1426,55 @@ mod tests {
         let space = reopened.space.unwrap();
         assert_eq!(space.held().count(), 4);
         assert_eq!(space.verified_through, Some(1), "the gap at 2 ends the run");
+    }
+
+    /// A held space is marked checked through its published run only: a
+    /// gap, an unpublished key or a refused key ends it, as on load, so a
+    /// document sealed after it is authenticated through that run and its
+    /// load checks the keys past it and writes nothing back.
+    #[test]
+    fn a_space_is_marked_checked_through_its_published_run_only() {
+        let mut rng = cycling_random();
+        let alice = Alice::new(&mut rng);
+        let owner = alice.owner();
+        let full = alice.space(5, &mut rng);
+        assert_eq!(full.held().count(), 6);
+
+        let mut space = full.clone();
+        space.mark_checked();
+        assert_eq!(space.verified_through, Some(5));
+
+        let mut gap = full.clone();
+        gap.keys.remove(&3);
+        gap.mark_checked();
+        assert_eq!(gap.verified_through, Some(2), "the gap at 3 ends the run");
+
+        let mut unpublished = full.clone();
+        unpublished.keys.get_mut(&2).unwrap().mark = KeyMark::Unpublished {
+            transaction: "pending".into(),
+        };
+        unpublished.mark_checked();
+        assert_eq!(unpublished.verified_through, Some(1));
+
+        let mut refused = full.clone();
+        refused.keys.get_mut(&0).unwrap().mark = KeyMark::Refused;
+        refused.mark_checked();
+        assert_eq!(refused.verified_through, None);
+
+        // Sealed after it, the document is authenticated through the run:
+        // its load checks every key past it and has nothing to write back.
+        for (space, unchecked) in [(&gap, 2), (&unpublished, 4), (&refused, 6)] {
+            let bytes = owner.seal_stored_document(space, &[], 0, &mut rng).unwrap();
+            KEY_RECORDS_VERIFIED.set(0);
+            let reopened = owner.load_stored_document(&bytes).unwrap().unwrap();
+            assert_eq!(KEY_RECORDS_VERIFIED.get(), unchecked);
+            assert!(reopened.rejected.is_empty());
+            assert!(reopened.updated_document.is_none());
+            assert_eq!(
+                reopened.space.unwrap().verified_through,
+                space.verified_through
+            );
+        }
     }
 
     /// Alice reopens her space and keeps the key of one more rotation: the
