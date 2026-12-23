@@ -17,7 +17,8 @@ use jazz::query::{IndexOp, MatchMode, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{
-    ColumnType, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder, VectorMetric,
+    ColumnType, OpenTransactionId, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder,
+    VectorMetric,
 };
 
 use crate::common::{compile_schema, exists, outer_eq, session_eq};
@@ -584,4 +585,135 @@ fn a_search_through_the_readers_own_relay_is_capped_as_a_direct_one() {
             "remote, {at}"
         );
     }
+}
+
+/// A backend's device: its own store, following the server as the system.
+fn backend(server: &Db) -> (Db, Upstream) {
+    let db = block_on(Db::open(config_of(7, AuthorSubject::SYSTEM))).unwrap();
+    block_on(db.become_replica());
+    let (up, down) = duplex();
+    let link = block_on(db.connect_upstream(up));
+    block_on(db.set_remote_link_hint(RemoteLinkHint::Live));
+    server
+        .accept_subscriber(down, AuthorSubject::SYSTEM)
+        .unwrap();
+    (db, link)
+}
+
+/// A one-shot read as `reader`, answered at its first poll: before any
+/// message could have been sent for it.
+fn at_once(
+    db: &Db,
+    query: &Query,
+    opts: ReadOpts,
+    tx: Option<OpenTransactionId>,
+    reader: (AuthorSubject, BTreeMap<String, Value>),
+) -> Result<Vec<RowUuid>, String> {
+    let query = postcard::to_allocvec(query).unwrap();
+    let mut read = Box::pin(db.all_serialized_query(&query, opts, tx, Some(reader), None));
+    match read.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(answer) => answer
+            .map(|rows| match rows {
+                SerializedReadResult::Rows(rows) => sorted(&rows),
+                SerializedReadResult::Relation(_) => unreachable!("a plain search"),
+            })
+            .map_err(|error| error.message),
+        Poll::Pending => panic!("the read waits for the server"),
+    }
+}
+
+/// A server counts a search's caps as the user its link is for, so a client
+/// refuses to ask it for another reader's search: a backend's for one of its
+/// users, or an account's under other claims than the link's. It is refused
+/// before anything is sent, live, one-shot or in a transaction. What the
+/// client holds it still searches, as that reader.
+///
+/// ```text
+/// alice ──search──► backend ──✗ (its link is the system's)── server
+///                      └── a search of the rows it holds, as alice
+/// ```
+#[test]
+fn a_search_for_another_user_is_refused_before_the_server_is_asked() {
+    let server = open();
+    block_on(server.set_authority()).unwrap();
+    for (n, who) in [reader(), reader(), owner()].into_iter().enumerate() {
+        doc(&server, n as u32, who, "home", "garden");
+    }
+    let mine = vec![row(0), row(1)];
+    let garden = text("garden");
+    let none = BTreeMap::new;
+    let waiting = || ReadOpts {
+        first_load: FirstLoad::WaitForRemote { timeout_ms: 60_000 },
+        ..ReadOpts::default()
+    };
+    let remote = || ReadOpts {
+        tier: ReadTier::Remote,
+        ..ReadOpts::default()
+    };
+    let refused = |answer: Result<Vec<RowUuid>, String>, what: &str| {
+        let error = answer.expect_err(what);
+        assert!(
+            error.contains("for a user other than the client's own")
+                && error.contains("`docs.search`"),
+            "{what}: {error}"
+        );
+    };
+
+    let (backend, _link) = backend(&server);
+    let _held = {
+        let prepared = backend.prepare_query(&Query::from("docs")).unwrap();
+        let held = block_on(backend.subscribe(&prepared, ReadOpts::default())).unwrap();
+        for _ in 0..12 {
+            block_on(backend.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        held
+    };
+    let alice = || (reader(), none());
+    refused(
+        at_once(&backend, &garden, waiting(), None, alice()),
+        "waiting",
+    );
+    refused(
+        at_once(&backend, &garden, remote(), None, alice()),
+        "remote",
+    );
+    let mergeable = OpenTransactionId::new();
+    block_on(backend.begin_mergeable(mergeable)).unwrap();
+    let serializable = OpenTransactionId::new();
+    block_on(backend.begin_serializable(serializable)).unwrap();
+    for (tx, what) in [(mergeable, "mergeable"), (serializable, "serializable")] {
+        refused(
+            at_once(&backend, &garden, waiting(), Some(tx), alice()),
+            what,
+        );
+    }
+    let prepared = backend.prepare_query(&garden).unwrap();
+    for opts in [ReadOpts::default(), waiting(), remote()] {
+        let live = block_on(backend.subscribe_for_identity(&prepared, opts, reader()));
+        refused(live.map(|_| vec![]).map_err(|e| e.message), "live");
+    }
+    assert_eq!(
+        at_once(&backend, &garden, ReadOpts::default(), None, alice()),
+        Ok(mine.clone()),
+        "the rows it holds, as alice"
+    );
+    assert!(
+        block_on(backend.subscribe(&prepared, ReadOpts::default())).is_ok(),
+        "the backend's own"
+    );
+
+    // Alice's own device: her search as herself, but not under other claims.
+    let device = device(6);
+    let _up = follow(&device, &server);
+    let admin = BTreeMap::from([("role".to_owned(), Value::String("admin".into()))]);
+    refused(
+        at_once(&device, &garden, waiting(), None, (reader(), admin)),
+        "other claims",
+    );
+    let chain = Chain {
+        dbs: vec![device, server],
+        _links: vec![],
+    };
+    assert_eq!(chain.once(&garden, waiting()), Ok(mine), "as herself");
 }

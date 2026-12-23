@@ -4437,6 +4437,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .flatten();
         if reach.is_some() {
             self.remote_shape(&prepared.query)?;
+            self.refuse_search_for_another(prepared, identity)?;
         }
         // A `Remote` search needs an upstream that offered index search
         // (SPEC 20.4, 20.11).
@@ -16389,6 +16390,18 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 .require_complete(prepared, author, &read, None, namespace)
                 .await?;
         }
+        let non_durable = self.db.inner.non_durable.get();
+        if self.db.is_client()
+            && match snapshot {
+                Some(_) => tier != ReadTier::LocalOnly,
+                None => {
+                    sync::remote_reach(opts, non_durable, false).is_some()
+                        && sync::remote_deadline(opts, non_durable, true).is_some()
+                }
+            }
+        {
+            self.db.refuse_search_for_another(prepared, identity)?;
+        }
         // What this store had removed when the answer arrived.
         let mut mark = None;
         let mut answer = if let Some((snapshot, pinned)) = snapshot
@@ -16457,7 +16470,6 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
                 answer.as_ref().map_or(snapshot, |(at, ..)| *at)
             }
         });
-        let non_durable = self.db.inner.non_durable.get();
         if snapshot.is_none()
             && self.db.is_client()
             && let Some(reach) = sync::remote_reach(opts, non_durable, false)

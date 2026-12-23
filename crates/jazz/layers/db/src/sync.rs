@@ -13603,6 +13603,39 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(())
     }
 
+    /// Refuse a search that would ask the server for `reader`, when this
+    /// client's link is another identity's (SPEC 20.9). The server counts a
+    /// search's caps as the user its link is for, and only rows the search's
+    /// own reader may read may count (`INV-IX-3`). The same account with
+    /// other claims is another reader too: its policies may differ. One
+    /// reading as the system may read every row. Called before anything is
+    /// sent, so it depends on the query and its reader alone.
+    pub(crate) fn refuse_search_for_another(
+        &self,
+        prepared: &PreparedQuery,
+        reader: Option<AuthorSubject>,
+    ) -> Result<(), Error> {
+        let (Some(search), Some(reader)) = (crate::ix::search_of(&prepared.query), reader) else {
+            return Ok(());
+        };
+        let inner = self.inner.without_overlay();
+        let own = reader == inner.identity.author
+            && prepared.fixed_claims_for(reader).is_none_or(|claims| {
+                inner
+                    .claims
+                    .borrow()
+                    .get(&reader)
+                    .map_or(claims.is_empty(), |bound| bound == claims)
+            });
+        if own || reader == AuthorSubject::SYSTEM {
+            return Ok(());
+        }
+        Err(crate::ix::unsupported_for_another(
+            &prepared.query.table,
+            &search.index,
+        ))
+    }
+
     /// Attach a remote query (refcounted per query and binding): its key,
     /// and what its subscribers see of it.
     pub(crate) async fn attach_remote(
@@ -24188,6 +24221,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok((result(rows), Vec::new(), None));
         }
         crate::db::check_as_of_query(&prepared.query, &opts)?;
+        if self.is_client()
+            && (opts.as_of.is_some()
+                || remote_reach(&opts, self.inner.non_durable.get(), false).is_some()
+                    && remote_deadline(&opts, self.inner.non_durable.get(), true).is_some())
+        {
+            self.refuse_search_for_another(&prepared, identity)?;
+        }
         // Refused before the server is asked: its answer could be a cap's
         // refusal, whose advice would not help.
         if self.is_client()
