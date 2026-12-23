@@ -41,7 +41,7 @@ You can erase live rows and rows you have already deleted, including in [latest-
 
 Both operations are unsupported on [branched tables](/docs/recipes/drafts-and-branches). Truncation also excludes tables with encrypted mergeable text columns.
 
-Each call runs as one transaction, and other writes wait until it finishes. To process many rows, split them into calls of about 1,000 IDs.
+Each call removes all its rows in one transaction, and other writes wait while that runs. To process many rows, split them into calls of about 1,000 IDs.
 
 Both methods skip IDs the table doesn't hold. If a row is still busy after retries, the call throws with status `503`. Retry later.
 

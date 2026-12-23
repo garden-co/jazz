@@ -740,6 +740,13 @@ pub(crate) fn note_refused_write(code: i32) {
     }
 }
 
+/// A read found that a value of its snapshot is no longer stored (see
+/// `large::Chunks::descriptor`). On a worker the writer answers the read
+/// instead, as it is now; elsewhere this does nothing.
+pub(crate) fn note_value_gone() {
+    note_refused_write(8);
+}
+
 impl Worker {
     fn run(mut self, shared: &Shared, index: usize) {
         let mut last_read = Instant::now();

@@ -1303,6 +1303,21 @@ mod core_host {
         /// beside it: one of each at a time.
         chunk_io: Option<jazz::chunk_store::ChunkIo>,
         chunk_fetches: Option<jazz::chunk_store::ChunkIo>,
+        /// Truncations and erasures between two of their requests.
+        removals: Vec<KeptRemoval>,
+    }
+
+    /// The most removals kept between requests.
+    const MAX_REMOVALS: usize = 8;
+
+    /// How long (ms) one keeps its place without a request: its caller may
+    /// be gone. It removed nothing, and starts over if asked again.
+    const REMOVAL_IDLE_MS: f64 = 30_000.0;
+
+    struct KeptRemoval {
+        work: jazz::db::RowRemoval,
+        /// When its last request came (Unix ms).
+        at: f64,
     }
 
     /// The chunk store of a core whose host runs its I/O (`blobs`): the
@@ -1514,6 +1529,7 @@ mod core_host {
                 blobs: blobs.unwrap_or(false),
                 chunk_io: None,
                 chunk_fetches: None,
+                removals: Vec::new(),
             };
             this.open_core(schema.as_deref())?;
             Ok(this)
@@ -2816,7 +2832,9 @@ mod core_host {
         /// admin/history/truncate` and `POST admin/rows/erase`.
         fn remove_rows(&mut self, erase: bool, body: &[u8]) -> HttpAnswer {
             use jazz::tools::transport_error::ErrorResponse;
-            use jazz_server::portable::history::{refusal_status, RowsRequest, RowsResponse};
+            use jazz_server::portable::history::{
+                refusal_status, RowsRequest, RowsResponse, Unfinished,
+            };
             let request = match serde_json::from_slice::<RowsRequest>(body) {
                 Ok(request) => request,
                 Err(error) => return refusal(400, ErrorResponse::bad_request(error.to_string())),
@@ -2824,13 +2842,48 @@ mod core_host {
             let Some(core) = self.core.as_mut() else {
                 return refusal(503, ErrorResponse::internal("no admitted schema"));
             };
-            let db = core.db();
-            let result: Result<RowsResponse, jazz::db::Error> = if erase {
-                jazz::db::block_on(db.erase_rows(&request.table, &request.rows())).map(Into::into)
+            // The host reads chunks from its bucket between requests.
+            let db = core.db().deferring_handle();
+            let rows = request.rows();
+            let begun = if erase {
+                db.erasure(&request.table, &rows)
             } else {
-                jazz::db::block_on(db.truncate_history(&request.table, &request.rows()))
-                    .map(Into::into)
+                db.truncation(&request.table, &rows)
             };
+            // Goes on where the last request for the same rows stopped.
+            let now = js_sys::Date::now();
+            let kept = self
+                .removals
+                .iter()
+                .position(|kept| kept.work.same_as(&begun));
+            let mut work = match kept {
+                Some(at) => self.removals.remove(at).work,
+                None => {
+                    self.removals.retain(|kept| now - kept.at < REMOVAL_IDLE_MS);
+                    if self.removals.len() >= MAX_REMOVALS {
+                        return refusal(
+                            503,
+                            ErrorResponse::internal("other truncations and erasures are running"),
+                        );
+                    }
+                    begun
+                }
+            };
+            let result: Result<RowsResponse, jazz::db::Error> =
+                match jazz::db::block_on(db.removal_step(&mut work)) {
+                    Ok(Some(removed)) if erase => Ok(jazz::db::RowErasure::from(removed).into()),
+                    Ok(Some(removed)) => Ok(jazz::db::HistoryTruncation::from(removed).into()),
+                    Ok(None) => {
+                        self.removals.push(KeptRemoval { work, at: now });
+                        return answer(503, Unfinished::default());
+                    }
+                    Err(error) => {
+                        if error.reason == Some(jazz::db::Reason::MissingChunks) {
+                            self.removals.push(KeptRemoval { work, at: now });
+                        }
+                        Err(error)
+                    }
+                };
             match result {
                 Ok(response) => answer(200, response),
                 Err(error) => match refusal_status(&error) {

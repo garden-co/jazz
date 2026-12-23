@@ -2622,3 +2622,104 @@ fn a_session_read_of_a_value_its_authoritys_store_fails_to_read_ends_once_it_rea
     }
     jazz::decode_session_read_cells_for_test(false);
 }
+
+/// A server whose host runs the chunk I/O truncates the history of a doc
+/// whose leaves are all in the bucket. Rewriting the value takes its leaves:
+/// until the host fetched them the step fails with the missing-chunks error,
+/// having removed nothing, and with the bucket unreachable it never says it
+/// is done. Afterwards the doc reads the same and is stored fresh, and the
+/// bucket has only its leaves.
+///
+/// ```
+/// removal_step ──✗ leaves wanted      take_chunk_io ──► gets ──► bucket
+/// removal_step ──► done ◄── finish_chunk_io ◄── outcome ◄──────────┘
+/// ```
+#[test]
+fn a_truncation_goes_on_once_the_host_fetched_its_leaves() {
+    const MARK: &str = "#MARK#";
+    let (_dir, path) = scratch();
+    let remote = Remote::default();
+    let store: Arc<dyn ChunkStore> = Arc::new(remote.clone());
+    let value = text(58, LARGE);
+    let io = |db: &Db| {
+        // A failed get is asked for again at once.
+        for _ in 0..5 {
+            let Some(io) = db.take_chunk_io().unwrap() else {
+                break;
+            };
+            let done = run_elsewhere(io, store.clone());
+            let _ = block_on(db.finish_chunk_io(done));
+        }
+    };
+    let db = open_host_io(&path, store.clone());
+    block_on(db.set_authority()).unwrap();
+    insert(&db, 1, &format!("{}{MARK}{}", &value[..500], &value[500..]));
+    let body_is = |text: &str| BTreeMap::from([("body".to_owned(), Value::String(text.into()))]);
+    let blob_is = |text: &str| {
+        let bytes = text.as_bytes().to_vec();
+        BTreeMap::from([("blob".to_owned(), Value::Bytes(bytes))])
+    };
+    block_on(db.update("docs", row(1), body_is(&value), Default::default())).unwrap();
+    block_on(db.update("docs", row(1), blob_is(&value), Default::default())).unwrap();
+    for _ in 0..3 {
+        block_on(db.tick()).unwrap();
+        io(&db);
+    }
+    let marked_in_bucket = || {
+        let objects = remote.objects();
+        let holds = |bytes: &Vec<u8>| {
+            bytes
+                .windows(MARK.len())
+                .any(|part| part == MARK.as_bytes())
+        };
+        objects.map.values().filter(|bytes| holds(bytes)).count()
+    };
+    assert_eq!(marked_in_bucket(), 2, "one leaf of each column");
+    drop(db);
+
+    let db = open_host_io(&path, store.clone());
+    block_on(db.set_authority()).unwrap();
+    let mut work = db.truncation("docs", &[row(1)]);
+    let mut step = || block_on(db.deferring_handle().removal_step(&mut work));
+    remote.objects().failing_gets = true;
+    for _ in 0..3 {
+        let error = step().expect_err("the leaves are in the bucket");
+        assert_eq!(error.reason, Some(jazz::db::Reason::MissingChunks));
+        io(&db);
+    }
+    remote.objects().failing_gets = false;
+    let mut attempts = 0;
+    let done = loop {
+        match step() {
+            Ok(Some(done)) => break done,
+            Ok(None) => {}
+            Err(error) => {
+                assert_eq!(error.reason, Some(jazz::db::Reason::MissingChunks));
+                assert_eq!(marked_in_bucket(), 2, "nothing is removed yet");
+                io(&db);
+            }
+        }
+        attempts += 1;
+        assert!(attempts < 20, "the leaves were fetched");
+    };
+    assert_eq!(done.versions_deleted, 2);
+    for _ in 0..4 {
+        block_on(db.tick()).unwrap();
+        io(&db);
+    }
+    assert_eq!(marked_in_bucket(), 0);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let in_edits: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM _jazz_lv_epoch WHERE instr(edits, CAST(?1 AS BLOB)) > 0",
+            [MARK],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(in_edits, 0);
+    assert_eq!(body(&db, 1), value);
+    assert_eq!(
+        cell(&db, 1, "blob").unwrap(),
+        Some(Value::Bytes(value.into_bytes()))
+    );
+}

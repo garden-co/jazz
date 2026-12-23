@@ -654,6 +654,23 @@ function streamCredentials(request: Request): string {
   return hash.digest("base64url");
 }
 
+/**
+ * How many parts a truncation or erasure may take. One is about 2 MB of
+ * values or 10,000 rows looked at, so this is more than a Durable Object's
+ * storage holds.
+ */
+const MAX_REMOVAL_PARTS = 10_000;
+
+/** Whether the core did part of a truncation or erasure, and goes on when asked again. */
+function isUnfinished(body: Uint8Array): boolean {
+  try {
+    const answer = JSON.parse(new TextDecoder().decode(body)) as { unfinished?: unknown };
+    return answer.unfinished === true;
+  } catch {
+    return false;
+  }
+}
+
 /** What {@link Jazz.truncateHistory} did. */
 export interface HistoryTruncation {
   /** The core's position of the version each truncated row got. */
@@ -859,6 +876,10 @@ export interface Jazz {
    * row to blank what must go (a soft delete alone keeps the values), then
    * truncate its history.
    *
+   * The row's long texts and other large values are stored fresh. Edits
+   * that clients made offline still apply if the version they were built on
+   * is kept.
+   *
    * Afterwards, reads at a point in the past before the truncation leave
    * the row out, and a client's text edit or large-value edit made over a
    * removed version is refused with reason `base_truncated`. Compatible
@@ -872,8 +893,9 @@ export interface Jazz {
    * for an unknown table, a system table, or one that isn't supported yet:
    * a table with `branchBy` (its drafts read frozen bases from history) or
    * with encrypted text-merge columns. A row that stays busy (written
-   * moments ago, or held by a cross-shard commit) throws with `status` 503
-   * after a few tries: retry later.
+   * moments ago, held by a cross-shard commit, or sharing a long value with
+   * rows that keep changing) throws with `status` 503 after a few tries, and
+   * nothing is removed: retry later.
    */
   truncateHistory(
     table: { readonly _table: string } | string,
@@ -4442,10 +4464,25 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         "admin",
       );
     // A row written moments ago is busy until the core has sent the
-    // change to its sessions (a tick away): try a few times.
+    // change to its sessions (a tick away), and one whose long values are in
+    // a bucket until the core has read them: try a few times. A Durable
+    // Object splits a long request into parts.
     let response = await request();
-    for (let attempt = 1; response.status === 503 && attempt < 5; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+    let parts = 1;
+    for (let attempt = 1; response.status === 503 && attempt < 10;) {
+      if (isUnfinished(response.body)) {
+        if (++parts > MAX_REMOVAL_PARTS) {
+          throw Object.assign(
+            new Error(
+              `${name} failed (503): it isn't finished after ${MAX_REMOVAL_PARTS} requests to the core, and nothing is removed. Pass fewer ids, or try again later.`,
+            ),
+            { status: 503 },
+          );
+        }
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+        attempt++;
+      }
       response = await request();
     }
     const text = new TextDecoder().decode(response.body);

@@ -85,7 +85,7 @@ pub(crate) use merge_read::FetchKey as MergeFetchKey;
 use merge_sync::{MergeExtras, MergeFetch, ViewBase, ViewRows, with_fate_extras, with_merges};
 
 #[path = "large_delta.rs"]
-mod large_delta;
+pub(crate) mod large_delta;
 pub use crate::options::{FirstLoad, RemoteLinkHint};
 
 #[path = "sync_conflicts.rs"]
@@ -21781,15 +21781,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     .resolve_deltas(policy, ops)
                                     .await
                                     .map_err(|error| (error, Vec::new()))?;
-                                roots.extend(
-                                    db.proof_roots(policy, &ops)
-                                        .await
-                                        .map_err(|error| (error, Vec::new()))?,
-                                );
+                                let (proved, rewritten) = db
+                                    .proof_roots(policy, &ops)
+                                    .await
+                                    .map_err(|error| (error, Vec::new()))?;
+                                roots.extend(proved);
                                 let possession = crate::large::Possession {
                                     author: receipt_author(&identity),
                                     checked: policy.is_some(),
                                     roots,
+                                    rewritten,
                                     settle: Default::default(),
                                 };
                                 let vouched = vouched(policy, who.clone(), acting);
@@ -22155,7 +22156,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 )
                 .await?
                 {
-                    return Err(unresolved());
+                    let readable =
+                        readable(inner, &policies, &table.stored, row, &delta.key, identity)
+                            .await?;
+                    let removed = inner
+                        .base_removed(table, (row, &delta.key, seq), readable)
+                        .await?;
+                    return Err(removed.unwrap_or_else(unresolved));
                 }
                 let base = inner
                     .version_image(&table.stored, row, &delta.key, Pos::at(seq))
@@ -22170,7 +22177,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .large_of(&table.stored, &stored, old)
                     .await?
                     .ok_or_else(unresolved)?;
-                let value = large_delta::apply(&old, &delta.delta).ok_or_else(unresolved)?;
+                let value = match large_delta::apply(&old, &delta.delta) {
+                    Some(value) => value,
+                    None => {
+                        let forms = inner
+                            .earlier_forms((&table.stored, row, &delta.key), &stored, &old)
+                            .await?;
+                        large_delta::apply_over(&old, &forms, &delta.delta)
+                            .ok_or_else(unresolved)?
+                    }
+                };
                 roots.insert(value.root.object_hash.0);
                 let cell = cells.get_mut(&delta.column).ok_or_else(unresolved)?;
                 *cell = large_delta::wrap(Value::Large(Box::new(value)), delta.depth);
@@ -22369,11 +22385,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         &self,
         identity: Option<AuthorSubject>,
         ops: &[WireOp],
-    ) -> Result<BTreeSet<[u8; 32]>, Error> {
+    ) -> Result<(BTreeSet<[u8; 32]>, bool), Error> {
         let active_schema = self.operation_schema();
         let policies = self.view_policies();
         let inner = self.inner.without_overlay();
         let mut roots = BTreeSet::new();
+        let mut rewritten = false;
         for op in ops {
             let Some(proof) = &op.access_proof else {
                 continue;
@@ -22400,10 +22417,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .version_image(table, row, &proof.key, Pos::at(proof.seq))
                 .await?
             {
-                roots.extend(inner.large_roots(table, &image).await?);
+                let held = inner.large_roots(table, &image).await?;
+                if !held.is_empty() && !rewritten {
+                    rewritten = inner.has_earlier_forms(table, row, &proof.key).await?;
+                }
+                roots.extend(held);
             }
         }
-        Ok(roots)
+        Ok((roots, rewritten))
     }
 
     /// Checks the cross-shard part `(node, tx)`, writing `ops`, as its
@@ -22448,11 +22469,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.with_claims(claims.map(|claims| (identity, claims)), async || {
             let unwritten = |error| (error, Vec::new());
             let (ops, mut roots) = db.resolve_deltas(policy, ops).await.map_err(unwritten)?;
-            roots.extend(db.proof_roots(policy, &ops).await.map_err(unwritten)?);
+            let (proved, rewritten) = db.proof_roots(policy, &ops).await.map_err(unwritten)?;
+            roots.extend(proved);
             let possession = crate::large::Possession {
                 author: receipt_author(&identity),
                 checked: true,
                 roots,
+                rewritten,
                 settle: Default::default(),
             };
             db.authorize_commit(

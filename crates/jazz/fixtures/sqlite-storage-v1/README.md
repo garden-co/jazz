@@ -150,3 +150,14 @@ cell with its kind and a native SQLite value, `_jazz_pending_deltas`,
 in the same layout), regenerated it the same way and re-pinned the browser
 corpus, whose store an open now gives the `_jazz_pending*` tables (the
 retry store's tables appear with the first refused commit).
+
+A history truncation that rewrites long values added the `_jazz_lv_form`
+table, without a format bump and without regenerating this corpus: the first
+truncation that needs the table creates it, and opening a store doesn't. Its
+rows name, for a rewritten cell (`tbl`, `id`, `key`, `col`) and the tree it
+became (`root`), the forms replicas may still hold: how many edits one has
+(`count`), and where the last of them ended in bytes (`last`) and in UTF-16
+units (`last16`). `truncated_long_values.rs` pins them. An older version
+ignores the table: it reads, writes and truncates the store, but refuses
+replicas' edits over such an earlier form. After it changed a value the rows
+no longer name that value's tree, and this version ignores them.
