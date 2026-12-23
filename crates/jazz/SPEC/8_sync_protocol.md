@@ -490,7 +490,10 @@ its row, not by a limit of its own: a row of 33 or more inline cells near
 64 KiB each is over 2 MiB, and such a store refuses it as a row too. A refused commit moves
 to the retry store, `_jazz_rejected (tx, error, serializable)` with its ops
 in `_jazz_rejected_ops`, `_jazz_rejected_cells` and `_jazz_rejected_deltas`
-(the op tables' layout), until the host discards it. A build
+(the op tables' layout), until the host discards it. The last 256 refused
+repairs are kept in `_jazz_refused_repairs (n, node, tx, beneath)`, `beneath`
+being what each of their rows was built on (ch. 4 §4.6); the first one creates
+the table. A build
 from before this layout cannot open a store written by one after it, nor the
 other way around. That is acceptable only because the SQLite store format
 has not shipped (alpha.60).

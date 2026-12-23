@@ -9,6 +9,11 @@
 //! the repair is refused, the write goes up as built on the version the
 //! repair was itself built on.
 //!
+//! A tab may have made such a write before it was told, however late the
+//! write arrives: a relay remembers what is beneath the repairs that were
+//! refused, by the authority or by the relay itself, also over its own
+//! restart.
+//!
 //! The mark is an entry of the commit's `own` list, 0, which no commit has:
 //! it is stored with the commit, a tab's relay reads it, and an authority
 //! passes over a commit it does not know.
@@ -27,6 +32,12 @@ pub(super) fn is(kind: &Kind) -> bool {
 /// Refused repairs a store remembers: a tab may still send a write it made
 /// before it was told.
 const REFUSED_KEPT: usize = 256;
+
+/// Those repairs, oldest first, each with what is beneath it. Created by the
+/// first one, not on open, so that opening an existing store without writing
+/// leaves the file byte-identical.
+const REFUSED_DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_refused_repairs \
+     (n INTEGER PRIMARY KEY, node BLOB NOT NULL, tx INTEGER NOT NULL, beneath BLOB NOT NULL)";
 
 /// The bases a refused repair's rows had under it: none for a row it did
 /// not name one for.
@@ -90,9 +101,13 @@ impl Reseals {
             let (table, row) = (op.write.table().to_owned(), op.write.row());
             let mut moved = false;
             op.bases.retain_mut(|base| {
-                if let Some((_, beneath)) = named(id, base.on)
-                    .and_then(|on| self.refused.iter().find(|(refused, _)| *refused == on))
-                {
+                // One refused repair may be beneath another.
+                for _ in 0..REFUSED_KEPT {
+                    let Some((_, beneath)) = named(id, base.on)
+                        .and_then(|on| self.refused.iter().find(|(refused, _)| *refused == on))
+                    else {
+                        break;
+                    };
                     moved = true;
                     let at = (table.clone(), RowUuid::from_bytes(row), base.key.clone());
                     match beneath.get(&at) {
@@ -120,7 +135,96 @@ fn named(id: &TxId, on: BuiltOn) -> Option<TxId> {
     Some(tx_id(node, tx))
 }
 
+/// What the rows of `commit` were built on, if it is a repair: the versions
+/// beneath it, each named as anyone may name it.
+pub(super) fn beneath(id: &TxId, kind: &WireKind, ops: &[WireOp]) -> Option<Beneath> {
+    if !matches!(kind, WireKind::Serializable { own, .. } if own.contains(&RESEALS)) {
+        return None;
+    }
+    let mut beneath = Beneath::new();
+    for op in ops {
+        for base in &op.bases {
+            let on = match named(id, base.on) {
+                Some(on) => BuiltOn::Commit {
+                    node: *on.node.as_bytes(),
+                    tx: on.time.0,
+                },
+                None => base.on,
+            };
+            let row = RowUuid::from_bytes(op.write.row());
+            beneath.insert((op.write.table().to_owned(), row, base.key.clone()), on);
+        }
+    }
+    Some(beneath)
+}
+
 impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Remembers that repair `id` was refused, and what is beneath it.
+    pub(super) async fn note_refused_reseal(
+        &self,
+        id: TxId,
+        beneath: Beneath,
+    ) -> Result<(), Error> {
+        self.exec(REFUSED_DDL, []).await.map_err(storage)?;
+        self.exec(
+            "INSERT INTO _jazz_refused_repairs (node, tx, beneath) VALUES (?1, ?2, ?3)",
+            crate::storage::params![
+                id.node.as_bytes().to_vec(),
+                id.time.0 as i64,
+                encode(&beneath.iter().collect::<Vec<_>>())
+            ],
+        )
+        .await
+        .map_err(storage)?;
+        self.exec(
+            "DELETE FROM _jazz_refused_repairs WHERE n <= \
+             (SELECT MAX(n) FROM _jazz_refused_repairs) - ?1",
+            [REFUSED_KEPT as i64],
+        )
+        .await
+        .map_err(storage)?;
+        if let Some(mut client) = self.client_mut() {
+            client.reseals.refused(id, beneath);
+        }
+        Ok(())
+    }
+
+    /// The refused repairs remembered from before a restart.
+    pub(super) async fn load_refused_reseals(&self, reseals: &mut Reseals) -> Result<(), Error> {
+        if !crate::schema_objects::has_table(&self.conn, "_jazz_refused_repairs").await? {
+            return Ok(());
+        }
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT node, tx, beneath FROM _jazz_refused_repairs ORDER BY n",
+                true,
+            )
+            .map_err(storage)?;
+        let stored = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .await
+            .map_err(storage)?
+            .collect::<Vec<_>>()
+            .await
+            .map_err(storage)?;
+        drop(statement);
+        for (node, tx, beneath) in stored {
+            let beneath: Vec<(RowKey, BuiltOn)> = decode_stored(&beneath)?;
+            let node = node
+                .try_into()
+                .map_err(|_| crate::format::unsupported("a refused repair's node"))?;
+            reseals.refused(tx_id(node, tx as u64), beneath.into_iter().collect());
+        }
+        Ok(())
+    }
+
     /// The authority refused commit `id` (local `tx`): if it is a repair,
     /// the unsent writes made over it are built on what it was built on.
     pub(super) async fn step_over_refused_reseal(&self, id: &TxId, tx: u64) -> Result<(), Error> {
@@ -131,26 +235,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(());
         }
         let commit = pending::read(&self.conn, tx).await?;
-        let mut beneath = Beneath::new();
-        if let SyncMessage::Commit { ops, .. } = &commit {
-            for op in ops {
-                for base in &op.bases {
-                    let on = match named(id, base.on) {
-                        Some(on) => BuiltOn::Commit {
-                            node: *on.node.as_bytes(),
-                            tx: on.time.0,
-                        },
-                        None => base.on,
-                    };
-                    let row = RowUuid::from_bytes(op.write.row());
-                    beneath.insert((op.write.table().to_owned(), row, base.key.clone()), on);
-                }
-            }
-        }
+        let SyncMessage::Commit { kind, ops, .. } = &commit else {
+            return Ok(());
+        };
+        let beneath = beneath(id, kind, ops).unwrap_or_default();
+        self.note_refused_reseal(*id, beneath).await?;
         let mut rebased = Vec::new();
         {
             let client = &mut *self.client_mut().expect("client");
-            client.reseals.refused(*id, beneath);
             let queues = client.port.queues.clone();
             for commit in queues.unsent.borrow_mut().iter_mut() {
                 let SyncMessage::Commit { id, ops, .. } = commit else {

@@ -282,6 +282,99 @@ fn a_tabs_writes_over_a_refused_repair_are_kept() {
     }
 }
 
+/// Contract: so are they if the worker refuses the repair itself, since it
+/// was made over the app's own write of a locked row, which the authority had
+/// refused before the tab knew.
+///
+/// ```text
+/// tab ──write of the locked row──► worker ──► authority ✗
+/// tab ──repair (over that write)──► worker ✗
+/// tab 1 or tab 2 ──edits, deletion──► worker ──► authority ✓
+/// ```
+#[test]
+fn a_tabs_writes_over_a_repair_its_worker_refuses_are_kept() {
+    for same in [true, false] {
+        for (before, after) in (0..6).flat_map(|before| (0..3).map(move |after| (before, after))) {
+            let alice = account(0xa1);
+            let (server, rows) = authority();
+            let worker = open(7, alice, None);
+            block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+            let _up = link_as(&worker, &server, alice);
+            let (first, _first) = tab(8, alice, &worker);
+            let (second, _second) = tab(9, alice, &worker);
+            let _open = (follow(&first), follow(&second));
+            let settle = |turns: usize| {
+                for _ in 0..turns {
+                    for db in [&first, &second, &worker, &server] {
+                        block_on(db.tick()).unwrap();
+                    }
+                }
+            };
+            settle(20);
+            block_on(first.update("items", rows[2], body("mine"), Default::default())).unwrap();
+            settle(before);
+            repair(&first, &rows);
+            settle(after);
+            write(if same { &first } else { &second }, &rows);
+            settle(30);
+            assert_kept(&[&first, &second, &worker, &server], &rows);
+        }
+    }
+}
+
+/// Contract: so are they if the worker starts again under its open tabs, at
+/// whatever moment around the refusal, before the tab was told of it.
+///
+/// ```text
+/// tab 1 ──repair──► worker ──► authority ✗
+///                   worker (told) ──✗ closed, started again
+/// tab 1 or tab 2 ──edits, deletion──► worker ──► authority ✓
+/// ```
+#[test]
+fn a_tabs_writes_over_a_refused_repair_survive_a_restart_of_its_worker() {
+    for same in [true, false] {
+        for (sent, answered) in (0..4).flat_map(|sent| (0..4).map(move |answer| (sent, answer))) {
+            let alice = account(0xa1);
+            let (server, rows) = authority();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("worker.db");
+            let start = || {
+                let worker = open(7, alice, Some(&path));
+                block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+                let up = link_as(&worker, &server, alice);
+                (up, worker)
+            };
+            let (up, worker) = start();
+            let (first, one) = tab(8, alice, &worker);
+            let (second, two) = tab(9, alice, &worker);
+            let _open = (follow(&first), follow(&second));
+            let settle = |worker: &Db, turns: usize| {
+                for _ in 0..turns {
+                    for db in [&first, &second, worker, &server] {
+                        block_on(db.tick()).unwrap();
+                    }
+                }
+            };
+            settle(&worker, 20);
+            repair(&first, &rows);
+            settle(&worker, sent);
+            // The tabs do nothing meanwhile.
+            for _ in 0..answered {
+                block_on(worker.tick()).unwrap();
+                block_on(server.tick()).unwrap();
+            }
+            write(if same { &first } else { &second }, &rows);
+            first.detach_connection(&one);
+            second.detach_connection(&two);
+            drop((up, worker));
+            let (_up, worker) = start();
+            let _links = [&first, &second].map(|tab| link_as(tab, &worker, alice));
+            settle(&worker, 40);
+            assert_kept(&[&first, &second, &worker, &server], &rows);
+        }
+    }
+}
+
 /// Contract: the app is told of no refused repair, through its refusals or
 /// its upload status, though it is told of its own write that is refused for
 /// its own sake, with a restart in between or not.

@@ -12079,6 +12079,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         client.known = self.meta("known").await?.unwrap_or(0);
         client.persisted_known = client.known;
         client.pending_versions = self.load_pending_versions().await?;
+        self.load_refused_reseals(&mut client.reseals).await?;
         for tx in pending::txs(&self.conn).await? {
             let commit = pending::read(&self.conn, tx).await?;
             let rows = self.pending_rows(tx).await?;
@@ -21741,6 +21742,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     known => known,
                 };
                 let resent = known.is_some();
+                // A relay may refuse a repair itself, for what is beneath it.
+                let beneath = self
+                    .inner
+                    .without_overlay()
+                    .client()
+                    .and_then(|_| reseal::beneath(&id, &kind, &ops));
                 // A cross-shard part that already landed holds nothing (its
                 // gateway may hold it again for the resend).
                 if resent {
@@ -21885,6 +21892,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     ..error
                                 };
                                 let result = Err(wire_error(&error));
+                                // Before its fate: a store closed in between
+                                // decides it again.
+                                if let Some(beneath) = beneath {
+                                    inner.note_refused_reseal(id, beneath).await?;
+                                }
                                 inner.record_fate(node, tx, &result).await?;
                                 inner.record_settled(node, tx, None).await?;
                                 // A refusal is no history's record: a thin

@@ -508,7 +508,9 @@ retries such a chain is its own (`INV-HIST-21`).
 made over one saw nothing that its refusal takes away. The store that uploads
 to Core keeps such a write, and what was committed after it, until the repair
 is decided. If the repair was refused, the write's base becomes the version
-the repair was built on. A relay does the same for its sessions. A commit is
+the repair was built on. A relay does the same for its sessions, also for a
+repair it refuses itself, and remembers what is beneath the last 256 refused
+repairs over a restart, since a session may write over one before it is told. A commit is
 marked as a repair by the entry 0 in its `own` list, which no commit has as
 its seq; Core passes over it, as over any commit there that it does not know.
 
