@@ -48,6 +48,8 @@ mod column_operators;
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
 mod composite_indexes;
+#[path = "../counters_across_versions.rs"]
+mod counters_across_versions;
 #[path = "../created_by_index.rs"]
 mod created_by_index;
 #[path = "../created_by_seek.rs"]
@@ -183,8 +185,6 @@ mod local_first_server_wait;
 mod managed_storage;
 #[path = "../maybe_conflicting.rs"]
 mod maybe_conflicting;
-#[path = "../counters_across_versions.rs"]
-mod counters_across_versions;
 #[path = "../merge_after_reopen.rs"]
 mod merge_after_reopen;
 #[path = "../mirrored_lens_defaults.rs"]
