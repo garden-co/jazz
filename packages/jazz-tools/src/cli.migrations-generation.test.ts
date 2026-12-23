@@ -549,6 +549,47 @@ export const permissions = definePermissions({
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
     });
 
+    // beta.11 wrote only a snapshot for the index, so no migration leads from
+    // the first version to the encrypted one.
+    it("refuses going back past encryption where a version has only a snapshot", async () => {
+      const { root } = await createWorkspace();
+      const write = (fields: string, indexes = "", encrypts = false) =>
+        writeFile(
+          join(root, "schema.ts"),
+          `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ ${fields} }, {}${encrypts ? ', { space: "id" }' : ""})${indexes},
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: ${encrypts ? '(note) => isMember("notes", note.id)' : "true"} },
+});
+`,
+        );
+      const step = async (name: string) => {
+        const created = await createAppMigration({ cwd: root, name });
+        await generateApp({ cwd: root });
+        return created.file;
+      };
+      const FIRST = "title: s.string()";
+      const SECOND = `${FIRST}, n: s.string().optional()`;
+      const INDEX = '.compositeIndex(["n", "title"])';
+      await write(FIRST);
+      await step("initial");
+      await write(SECOND);
+      await step("add-n");
+      await write(SECOND, INDEX);
+      const index = await step("index");
+      await write(`${SECOND}, secret: s.string().optional().encrypted()`, INDEX, true);
+      await step("add-secret");
+      if (index) await rm(join(root, "migrations", index.split("/").at(-1)!));
+
+      await write(FIRST);
+      const message = await refusal(createAppMigration({ cwd: root, name: "undo" }));
+      expect(message).toContain("An app can't go back to a version from before it had encryption");
+      expect(await refusal(generateApp({ cwd: root }))).toBe(message);
+    });
+
     it("keeps a snapshot from before the undone edit", async () => {
       const root = await baseline({ todos: TODOS });
       // An index added and removed again: a snapshot each, no migration.

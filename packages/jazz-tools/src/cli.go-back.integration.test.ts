@@ -578,4 +578,54 @@ describe("an app that went back", () => {
       { title: "2", n: "kept" },
     ]);
   }, 60_000);
+
+  it("says to restore every deleted file where two deployed versions were deleted", async () => {
+    const N = ", n: s.string().optional()";
+    const NM = todos(`${N}, m: s.string().optional()`);
+    const Q = todos(", q: s.int().optional()");
+    const project = await Project.create(todos());
+    const first = await project.commit();
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(todos(N));
+    await (await project.deploy()).insert("todos", { title: "2", n: "kept" });
+    await project.migrate(NM);
+    await (await project.deploy()).insert("todos", { title: "3", n: "kept", m: "too" });
+    const whole = await project.commit();
+    await project.checkOut(first);
+    await project.migrate(Q);
+    await (await project.deploy()).insert("todos", { title: "4", q: 4 });
+    await project.migrate(NM);
+
+    const refusal = (work: Promise<unknown>) =>
+      work.then(
+        () => "",
+        (refused: Error) => refused.message,
+      );
+    const error = await refusal(project.deploy());
+    expect(error).toContain("every other file deleted from migrations/");
+    const [, restore] = /whose name ends with (\w{12}-\w{12}) was deleted/.exec(error)!;
+    const [, remove] = /remove the one that ends with (\w{12}-\w{12})\./.exec(error)!;
+    const files = Object.entries(whole).filter(([file]) => file.startsWith("migrations/"));
+    for (const file of await project.files())
+      if (file.endsWith(`-${remove}.ts`)) await rm(join(project.root, "migrations", file));
+
+    // Only the one it names: `generate` asks for the other, and to remove none.
+    for (const [file, text] of files)
+      if (file.endsWith(`-${restore}.ts`) || file.endsWith(".json"))
+        await writeFile(join(project.root, file), text);
+    const missing = await refusal(project.generate());
+    expect(missing).toContain("restore it from version control");
+    expect(missing).not.toContain("remove");
+
+    for (const [file, text] of files) await writeFile(join(project.root, file), text);
+    await project.generate();
+    expect(await (await project.deploy()).rows()).toEqual([
+      { title: "1", n: null, m: null },
+      { title: "2", n: "kept", m: null },
+      { title: "3", n: "kept", m: "too" },
+      { title: "4", n: null, m: null },
+    ]);
+    await project.goTo(Q);
+    expect((await (await project.deploy()).rows()).at(-1)).toEqual({ title: "4", q: 4 });
+  }, 60_000);
 });

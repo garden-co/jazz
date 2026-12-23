@@ -1421,10 +1421,13 @@ async function earlierVersion(
     "jazz.permissions.json, jazz.generated.ts) from version control, as they were before the edit in a commit " +
     "that has every version deployed so far. Remove the files added to migrations/ since, then run " +
     `\`npx jazz-tools generate\`. Without version control, ${otherwise}.`;
+  // Not only a version in `later`: up to beta.11, `migrations create` wrote
+  // no migration for an added index, say, so none may lead there from here.
+  const migrated = new Set(migrations.flatMap(({ fromHash, toHash }) => [fromHash, toHash]));
   const encrypts =
     !hasSystemTables(schema) &&
     snapshots.some(
-      (entry) => later.has(shortSchemaHash(entry.hash)) && hasSystemTables(entry.schema),
+      (entry) => migrated.has(shortSchemaHash(entry.hash)) && hasSystemTables(entry.schema),
     );
   if (encrypts)
     throw new Error(
