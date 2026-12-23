@@ -17,10 +17,13 @@ import {
   type MutationErrorEvent,
   type MutationErrorListenerOptions,
   type Runtime,
+  type TransactionAdmission,
+  type TransactionKind,
   type TxId,
 } from "../runtime/client.js";
 import type { AppContext, Session } from "../runtime/context.js";
-import type { TableProxy } from "../runtime/db.js";
+import type { TableProxy, Transaction } from "../runtime/db.js";
+import { NO_UPLOADS, type UploadStatus } from "../runtime/sync-status.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
 import { Db, type DbConfig } from "../runtime/db.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
@@ -162,6 +165,20 @@ export interface PendingBackendUploads {
   users: number;
 }
 
+function addUploads(a: UploadStatus, b: UploadStatus): UploadStatus {
+  const oldest = [a.oldestPendingAt, b.oldestPendingAt].filter((at) => at !== null);
+  return {
+    pending: a.pending + b.pending,
+    oldestPendingAt: oldest.length > 0 ? Math.min(...oldest) : null,
+    rejected: a.rejected + b.rejected,
+    lastRejection:
+      a.lastRejection && (!b.lastRejection || a.lastRejection.at > b.lastRejection.at)
+        ? a.lastRejection
+        : b.lastRejection,
+    pendingRevision: a.pendingRevision + b.pendingRevision,
+  };
+}
+
 /** Refused writes a user's source remembers for waits made after its store closed. */
 const MAX_REMEMBERED_REFUSALS = 1_024;
 
@@ -217,7 +234,13 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
   private refused = false;
   /** The current code still holds a client it just asked for. */
   private handedOut = false;
+  /** How many open `Db`s use this user's store. */
+  private handles = 0;
   private refusals = new Map<TxId, Error>();
+  /** What the server refused in stores that closed since: they have nothing pending. */
+  private settledUploads: UploadStatus = NO_UPLOADS;
+  private readonly statusListeners = new Set<() => void>();
+  private statusWatch?: AbortController;
   /** How many of the server's refusals this source heard of since its store opened. */
   private refusalsHeard = 0;
 
@@ -287,6 +310,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
    */
   close(): Promise<void> {
     this.parent!.forgetUser(this);
+    this.settleStatus();
     const { client, refusals } = this;
     this.client = undefined;
     this.runtime = undefined;
@@ -295,6 +319,18 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.refusalsHeard = 0;
     this.closing = client?.retire(refusals) ?? Promise.resolve();
     return this.closing;
+  }
+
+  /** This user's store closes: keep what the server refused in it. */
+  private settleStatus(): void {
+    this.unwatchStatus();
+    const last = { ...(this.runtime?.uploadStatus?.() ?? NO_UPLOADS) };
+    last.pending = 0;
+    last.oldestPendingAt = null;
+    this.settledUploads = addUploads(this.settledUploads, last);
+    this.parent!.settledUploads = addUploads(this.parent!.settledUploads, last);
+    // Once it is gone.
+    queueMicrotask(() => this.notifyStatus());
   }
 
   private forgetUser(source: BackendRuntimeSource): void {
@@ -463,8 +499,80 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     return this.runtime;
   }
 
+  /** A user's `Db` reports the backend's own link while the user's connection is closed. */
   override sharedClient(): JazzClient | undefined {
-    return this.client;
+    return this.client ?? this.parent?.client;
+  }
+
+  /** The uploads of this store, and of its users'. */
+  override uploadStatus(): UploadStatus {
+    let total = this.settledUploads;
+    for (const source of [this, ...this.users])
+      total = addUploads(total, source.runtime?.uploadStatus?.() ?? NO_UPLOADS);
+    return total;
+  }
+
+  override pendingUploadRows(table: string): readonly string[] | null {
+    const rows = new Set<string>();
+    for (const { runtime } of [this, ...this.users]) {
+      const own = runtime?.pendingUploadRows?.(table);
+      if (runtime && !own) return null;
+      for (const id of own ?? []) rows.add(id);
+    }
+    return [...rows].sort();
+  }
+
+  /** One feed for the backend and its users, whose stores come and go. */
+  override onSyncStatusChange(listener: () => void, signal: AbortSignal): void {
+    if (this.parent) return this.parent.onSyncStatusChange(listener, signal);
+    if (signal.aborted) return;
+    // Each registration its own, also of one listener twice.
+    const call = () => listener();
+    this.statusListeners.add(call);
+    signal.addEventListener(
+      "abort",
+      () => {
+        this.statusListeners.delete(call);
+        if (this.statusListeners.size === 0)
+          for (const source of [this, ...this.users]) source.unwatchStatus();
+      },
+      { once: true },
+    );
+    for (const source of [this, ...this.users]) source.watchStatus();
+  }
+
+  /** Follow this store's status while anyone listens to the backend's or a user's. */
+  private watchStatus(): void {
+    const { statusListeners } = this.parent ?? this;
+    if (this.statusWatch || !this.runtime || statusListeners.size === 0) return;
+    this.statusWatch = new AbortController();
+    this.runtime.onSyncStatusChange?.(() => this.notifyStatus(), this.statusWatch.signal);
+  }
+
+  private unwatchStatus(): void {
+    this.statusWatch?.abort();
+    this.statusWatch = undefined;
+  }
+
+  private notifyStatus(): void {
+    for (const listener of [...(this.parent ?? this).statusListeners]) listener();
+  }
+
+  /** @internal Another `Db` uses this user's store. */
+  hold(): void {
+    this.handles++;
+  }
+
+  /** @internal One of them shut down: with the last, the connection closes once nothing uses it. */
+  letGo(): void {
+    this.handles--;
+    if (this.handles === 0) this.parent!.connections.release(this);
+  }
+
+  /** @internal Wait for this user's writes without stopping the other `Db`s that use the store. */
+  async waitForUploads(signal: AbortSignal): Promise<void> {
+    if (this.runtime instanceof NativeRuntimeAdapter)
+      await this.runtime.waitForPendingWrites("global", { signal });
   }
 
   encryptionFor(db: Db): Encryption | undefined {
@@ -628,6 +736,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.client.observeCommittedWrites((txId, session, attribution) =>
       this.recordWriter(txId, { session, attribution }),
     );
+    this.watchStatus();
     return this.client;
   }
 
@@ -780,6 +889,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.shutdownState = "closing";
     this.rejectReconnectWaiters(this.shutdownError());
     this.connections.stop(this.shutdownError());
+    if (this.parent && this.runtime) this.settleStatus();
     this.parent?.forgetUser(this);
     this.parent?.connections.forget(this);
     const client = this.client;
@@ -963,6 +1073,50 @@ class BackendDb extends Db implements BackendMutationErrorSink {
           }
         : undefined,
     );
+    if (!client) coreSource.hold();
+  }
+
+  /**
+   * A user's `Db` shares its store and connection with every other `Db` of
+   * that user, so shutting it down ends only what it started: its live
+   * queries, and its transactions still open. What it committed uploads.
+   */
+  protected override async closeRuntime(): Promise<void> {
+    if (this.client) return super.closeRuntime();
+    this.endLiveQueries();
+    const open = [...this.transactions].filter((transaction) => this.isOpen(transaction));
+    this.transactions.clear();
+    await Promise.all(open.map((transaction) => transaction.rollback().catch(() => {})));
+    this.coreSource.letGo();
+  }
+
+  protected override drainRuntime(signal: AbortSignal): Promise<void> | undefined {
+    return this.client ? super.drainRuntime(signal) : this.coreSource.waitForUploads(signal);
+  }
+
+  /** The transactions of a user's `Db` that may be open, to roll back at its shutdown. */
+  private readonly transactions = new Set<Transaction<TransactionKind>>();
+
+  private isOpen(transaction: Transaction<TransactionKind>): boolean {
+    try {
+      const id = transaction.openTransactionId();
+      return this.coreSource.sharedClient()?.hasOpenTransaction(id) ?? false;
+    } catch {
+      return false;
+    }
+  }
+
+  override createTransaction<TKind extends TransactionKind>(
+    kind: TKind,
+    prerequisite?: TransactionAdmission,
+  ): Transaction<TKind> {
+    const transaction = super.createTransaction(kind, prerequisite);
+    if (!this.client) {
+      for (const earlier of this.transactions)
+        if (!this.isOpen(earlier)) this.transactions.delete(earlier);
+      this.transactions.add(transaction);
+    }
+    return transaction;
   }
 
   /** The shared backend runtime owns uploads outside Db's connection manager. */

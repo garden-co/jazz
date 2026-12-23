@@ -1442,6 +1442,12 @@ export class JazzClient {
     this.turn = turn;
   }
 
+  /** @internal Whether transaction `id` is open: neither committed nor rolled back. */
+  hasOpenTransaction(id: OpenTransactionId): boolean {
+    const state = this.transactionPreparations.get(id);
+    return state !== undefined && !state.committing;
+  }
+
   /** @internal Whether closing this client now would cut off work on it. */
   busy(): boolean {
     return this.reads > 0 || this.needsServer();

@@ -54,6 +54,24 @@ describe("users' connections", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("closes one no handle uses once its last work ends, unless it is used again", async () => {
+    const log: string[] = [];
+    const users = pool({ idleMs: 30_000 });
+    const [alice, bob] = [connection("alice", log), connection("bob", log)];
+    for (const one of [alice, bob]) {
+      users.touch(one);
+      users.request(one, false);
+      users.release(one);
+    }
+    alice.state.used = true;
+    users.touch(bob);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(log).toEqual(["open alice", "open bob"]);
+    alice.state.used = false;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(log).toEqual(["open alice", "open bob", "close alice"]);
+  });
+
   it("closes the least recently used idle one for the next user, and only then opens it", async () => {
     const log: string[] = [];
     const users = pool({ max: 3 });

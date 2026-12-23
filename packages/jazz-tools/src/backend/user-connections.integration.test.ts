@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "../runtime/db.js";
+import type { SyncStatus } from "../runtime/sync-status.js";
 import { testApp, testPermissions } from "../testing/index.js";
 import {
   acceptDeviceAccounts,
@@ -102,6 +103,9 @@ const closed = (db: Db) =>
   expect.poll(() => storeOf(db), { timeout: 20_000, interval: 5 }).toBeUndefined();
 const connected = (db: Db) =>
   (db as any).coreSource.parent.connections.has((db as any).coreSource) as boolean;
+
+const titles = async (db: Db) =>
+  (await db.all(app.notes, { tier: "remote" })).map((row) => row.title).sort();
 
 /** A live read of `db`'s notes, and the titles it delivered last. */
 function follow(db: Db, onError?: (error: Error) => void) {
@@ -278,6 +282,81 @@ describe("a connection that closed while idle", () => {
     await closed(reads);
     await closed(writes);
     expect((await admin.all(app.notes)).map((row) => row.title).sort()).toEqual(["in it", "news"]);
+  });
+
+  it("stays open for the other handles when one shuts down, and closes with the last", async () => {
+    const { admin, alice, note, as } = await world({ idleMs: LONG });
+    const [one, two] = [await as("alice"), await as("alice")];
+    const [ending, staying] = [follow(one), follow(two)];
+    const open = one.beginTransaction();
+    open.insert(app.notes, note(alice, "never committed"));
+    await two.insert(app.notes, note(alice, "first")).wait(GLOBAL);
+    await expect.poll(() => [ending.last(), staying.last()]).toEqual([["first"], ["first"]]);
+    const store = storeOf(two);
+
+    await one.shutdown();
+    expect(() => one.insert(app.notes, note(alice, "too late"))).toThrow();
+    await two.insert(app.notes, note(alice, "second")).wait(GLOBAL);
+    await expect.poll(() => staying.last()).toEqual(["first", "second"]);
+    expect(ending.last()).toEqual(["first"]);
+    expect(storeOf(two)).toBe(store);
+    expect(await titles(admin)).toEqual(["first", "second"]);
+
+    staying.stop();
+    await two.shutdown();
+    await closed(two);
+    // The next `forUser` opens another.
+    const three = await as("alice");
+    expect(await titles(three)).toEqual(["first", "second"]);
+  });
+
+  it("uploads what a handle wrote before it shut down, then closes", async () => {
+    const { admin, client, alice, note, as } = await world({ idleMs: LONG });
+    const db = await as("alice");
+    await client.db.disconnect();
+    db.insert(app.notes, note(alice, "unsent"));
+    await db.shutdown();
+    expect(client.db.getSyncStatus().pendingUploads).toBe(1);
+    await client.db.reconnect();
+    await closed(db);
+    expect(await titles(admin)).toEqual(["unsent"]);
+    expect(client.db.getSyncStatus().pendingUploads).toBe(0);
+  });
+
+  it("one handle's graceful shutdown leaves the others working meanwhile", async () => {
+    const { client, alice, note, as } = await world({ idleMs: LONG });
+    const [one, two] = [await as("alice"), await as("alice")];
+    await client.db.disconnect();
+    one.insert(app.notes, note(alice, "before"));
+    const ending = one.shutdown({ waitForSync: true });
+    const during = two.insert(app.notes, note(alice, "during"));
+    await client.db.reconnect();
+    await ending;
+    await during.wait(GLOBAL);
+    expect(await titles(two)).toEqual(["before", "during"]);
+  });
+
+  it("the backend's status counts its users' unsent writes, and what the server refused", async () => {
+    const { client, alice, note, as } = await world({ idleMs: 50 });
+    const db = await as("alice");
+    const seen: SyncStatus[] = [];
+    const stop = client.db.onSyncStatusChange((status) => seen.push(status));
+    await client.db.disconnect();
+    client.db.insert(app.projects, { name: "the backend's" });
+    db.insert(app.notes, note(alice, "alice's"));
+    const refused = db.insert(app.notes, note(alice, "wrong room", "b"));
+    refused.wait(GLOBAL).catch(() => {});
+    expect(client.db.getSyncStatus().pendingUploads).toBe(3);
+    expect(db.getSyncStatus().pendingUploads).toBe(2);
+    await expect.poll(() => seen.at(-1)?.pendingUploads).toBe(3);
+    await client.db.reconnect();
+    await closed(db);
+    // Also once the user's store is gone.
+    await expect
+      .poll(() => seen.at(-1))
+      .toMatchObject({ pendingUploads: 0, rejected: 1, synced: true });
+    expect(db.getSyncStatus()).toMatchObject({ pendingUploads: 0, rejected: 1, synced: true });
+    stop();
   });
 
   it("closes with the client, also when an older handle opened it beside a newer one's", async () => {

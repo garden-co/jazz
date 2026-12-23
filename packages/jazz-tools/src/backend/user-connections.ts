@@ -3,7 +3,8 @@ export interface UserConnectionOptions {
   /**
    * How long a user's connection stays open after its last use, in
    * milliseconds (default 30000). One with a live read, an open transaction
-   * or an upload the server hasn't answered is in use, and stays open.
+   * or an upload the server hasn't answered is in use, and stays open. It
+   * closes sooner once every `Db` that `forUser` returned for it shut down.
    */
   idleMs?: number;
   /**
@@ -107,7 +108,7 @@ export interface UserConnection {
   close(): Promise<void>;
 }
 
-/** How often a waiting read checks whether a connection came free. */
+/** How often to check whether a connection came free, while one is awaited. */
 const QUEUE_CHECK_MS = 20;
 
 interface Queued {
@@ -134,7 +135,9 @@ export class UserConnections {
   private readonly stores = new Map<UserConnection, number>();
   /** Those granted a place. */
   private readonly open = new Set<UserConnection>();
-  /** Of those, the ones that hand their place over once their reads end. */
+  /** Stores no handle uses any more: each closes once its last work ends. */
+  private readonly released = new Set<UserConnection>();
+  /** Of the open, the ones that hand their place over once their reads end. */
   private readonly yielding = new Set<UserConnection>();
   /** Closing: a place is free only once the connection is gone. */
   private readonly closing = new Set<UserConnection>();
@@ -157,8 +160,19 @@ export class UserConnections {
   /** `connection`'s store is open and in use now: its idle time starts over. */
   touch(connection: UserConnection): void {
     if (this.stopped) return;
+    this.released.delete(connection);
     this.stores.set(connection, Date.now());
     if (!this.timer) this.arm();
+  }
+
+  /**
+   * No handle uses `connection`'s store any more: it closes as soon as its
+   * last upload is answered, without waiting `idleMs`.
+   */
+  release(connection: UserConnection): void {
+    if (this.stopped || !this.stores.has(connection)) return;
+    this.released.add(connection);
+    this.arm();
   }
 
   /**
@@ -232,6 +246,7 @@ export class UserConnections {
     this.open.delete(connection);
     this.yielding.delete(connection);
     this.stores.delete(connection);
+    this.released.delete(connection);
     this.queue.delete(connection);
     this.serve();
   }
@@ -389,6 +404,7 @@ export class UserConnections {
 
   private async close(connection: UserConnection): Promise<void> {
     this.stores.delete(connection);
+    this.released.delete(connection);
     this.yielding.delete(connection);
     if (this.open.delete(connection)) this.closing.add(connection);
     try {
@@ -401,19 +417,21 @@ export class UserConnections {
     }
   }
 
-  /** Look again while any is open or waiting: often while one waits. */
+  /** Look again while any is open or waiting: often while one waits, or is about to close. */
   private arm(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     if (this.stopped || (this.stores.size === 0 && this.queue.size === 0)) return;
     const { idleMs } = this.options;
     const delay =
-      this.queue.size > 0 ? QUEUE_CHECK_MS : Math.min(1_000, Math.max(1, Math.ceil(idleMs / 10)));
+      this.queue.size > 0 || this.released.size > 0
+        ? QUEUE_CHECK_MS
+        : Math.min(1_000, Math.max(1, Math.ceil(idleMs / 10)));
     this.timer = setTimeout(() => {
       const now = Date.now();
       for (const [connection, used] of [...this.stores])
         if (connection.inUse() || this.queue.has(connection)) this.stores.set(connection, now);
-        else if (now - used >= idleMs) void this.close(connection);
+        else if (this.released.has(connection) || now - used >= idleMs) void this.close(connection);
       this.serve();
     }, delay);
     (this.timer as { unref?: () => void }).unref?.();

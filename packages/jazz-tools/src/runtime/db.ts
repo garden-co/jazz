@@ -2653,8 +2653,8 @@ export class Db {
   private teardown: Promise<void> | null = null;
   /** Set once the session that owned this Db moved on to another one. */
   private replaced: DbReplacedError | null = null;
-  /** Ends each live subscription with a terminal error. */
-  private readonly liveSubscriptionEnders = new Set<(error: Error) => void>();
+  /** Ends each live subscription: with a terminal error, or without one quietly. */
+  private readonly liveSubscriptionEnders = new Set<(error?: Error) => void>();
   /** The Db this one hands its work to after the local-first upgrade. */
   private successor: Db | null = null;
   /** Queries and listeners that move to the successor with the upgrade. */
@@ -5409,8 +5409,9 @@ export class Db {
     // and public Db.subscribe callers are not required to consume it.
     if (ready) void ready.catch(() => undefined);
     const initialSubscription = createSubscriptionGeneration();
-    const endLive = (error: Error) => {
-      if (activeSubscription !== null) terminalizeSubscription(activeSubscription, error);
+    const endLive = (error?: Error) => {
+      if (!error) unsubscribe();
+      else if (activeSubscription !== null) terminalizeSubscription(activeSubscription, error);
     };
     this.liveSubscriptionEnders.add(endLive);
     // The native maintained stream owns both the opening snapshot and later
@@ -5745,7 +5746,7 @@ export class Db {
       (async () => {
         try {
           await Promise.race([
-            this.runtimeSource.waitForPendingWrites?.(syncAbort.signal) ??
+            this.drainRuntime(syncAbort.signal) ??
               this.connection.waitForPendingWrites({
                 inFlightStreams: this.streamsMayFinish?.signal,
               }),
@@ -5836,8 +5837,23 @@ export class Db {
     try {
       await this.connection.shutdown();
     } finally {
-      await this.runtimeSource.shutdown();
+      await this.closeRuntime();
     }
+  }
+
+  /** @internal How a graceful shutdown waits for this Db's writes, where its source says how. */
+  protected drainRuntime(signal: AbortSignal): Promise<void> | undefined {
+    return this.runtimeSource.waitForPendingWrites?.(signal);
+  }
+
+  /** @internal Let go of the runtime; a backend's user shares theirs with other `Db`s. */
+  protected closeRuntime(): Promise<void> {
+    return this.runtimeSource.shutdown();
+  }
+
+  /** @internal End this Db's live queries, as if each were unsubscribed. */
+  protected endLiveQueries(): void {
+    for (const end of Array.from(this.liveSubscriptionEnders)) end();
   }
 
   private notifyActiveQuerySubscriptionTraceListeners(): void {
