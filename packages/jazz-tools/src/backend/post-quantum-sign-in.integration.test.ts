@@ -33,6 +33,7 @@ import {
   type Jazz,
   type ClassicalKeys,
 } from "./index.js";
+import { listenOnLoopback } from "./fixtures/ports.js";
 
 // Post-quantum sign-in for device accounts, end to end through createJazz
 // and its in-process core: an updated client publishes its composite key
@@ -422,7 +423,7 @@ describe("post-quantum sign-in", () => {
         socket.on("close", () => sockets.delete(socket));
       });
       open.set(server, sockets);
-      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      await listenOnLoopback(server, port);
       return server;
     };
     const open = new Map<Server, Set<import("node:net").Socket>>();
