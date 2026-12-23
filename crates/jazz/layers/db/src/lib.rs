@@ -59,6 +59,7 @@ pub(crate) mod schema_objects;
 pub mod slow;
 #[cfg(feature = "sql-trace")]
 mod sql_trace;
+mod stand_in;
 pub mod storage;
 pub mod thin_transactions;
 pub mod values;

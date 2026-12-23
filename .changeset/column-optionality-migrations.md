@@ -17,3 +17,7 @@ Stored rows stay as they are: clients on the older schema go on reading `null`. 
 A deployed default can't change: a deploy that edits it is refused, naming the column and both defaults. Other edits to a deployed migration with an `m.require` step are refused too.
 
 Once such a migration is deployed, don't roll the server back to 2.0.0-beta.11 or earlier: it won't start, and clients stop syncing until you update it again. They keep the writes they made meanwhile.
+
+Clients on 2.0.0-beta.11 keep the values of columns added with or after `m.require`, and have them once they are updated.
+
+In React Native, ship such a migration with a new native build: an app on 2.0.0-beta.11's native build can't open its database with it.

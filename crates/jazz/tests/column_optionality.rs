@@ -1423,6 +1423,444 @@ fn an_older_jazz_is_not_told_of_a_version_it_would_misread() {
     }
 }
 
+/// Connect a persistent client at `path` with a Jazz of `features`, and
+/// follow `t`.
+fn connect_with(client: &Db, server: &Db, features: jazz::wire::WireFeatures) -> Upstream {
+    let (up, down) = (Rc::default(), Rc::default());
+    let pipe = |out: &Rc<_>, inbound: &Rc<_>| Pipe {
+        features,
+        out: Rc::clone(out),
+        inbound: Rc::clone(inbound),
+    };
+    let link = block_on(client.connect_upstream(Box::new(pipe(&up, &down))));
+    block_on(server.accept_subscriber(Box::new(pipe(&down, &up)), AuthorSubject::SYSTEM)).unwrap();
+    link
+}
+
+fn older_features() -> jazz::wire::WireFeatures {
+    jazz::wire::current_wire_features() & !jazz::wire::FEATURE_NULL_DEFAULTS
+}
+
+fn open_file(config: DbConfig, path: &Path) -> Db {
+    block_on(Db::open_at(config, path, FileOptions::default())).unwrap()
+}
+
+/// `t(title, n)` and columns `z...`; `sharded` routes `t` by `n`.
+fn wide(optional: bool, extra: &[&str], sharded: bool) -> JazzSchema {
+    let mut t = TableSchemaBuilder::new("t").column("title", ColumnType::Text);
+    t = if optional {
+        t.nullable_fk_column("n", "users")
+    } else {
+        t.fk_column("n", "users")
+    };
+    for column in extra {
+        t = t.nullable_column(column, ColumnType::Text);
+    }
+    let mut users = TableSchemaBuilder::new("users").column("name", ColumnType::Text);
+    if sharded {
+        t = t.routed_by("n");
+        users = users.root();
+    }
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(t.policies(allow_all_policies()))
+            .table(users.policies(allow_all_policies()))
+            .build(),
+    )
+}
+
+fn wide_lens(from: &JazzSchema, to: &JazzSchema, ops: Vec<LensOp>) -> MigrationLens {
+    let lenses = vec![table_lens("t", ops), table_lens("users", vec![])];
+    MigrationLens::new(from.version_id(), to.version_id(), lenses).unwrap()
+}
+
+fn add(column: &str) -> LensOp {
+    LensOp::AddColumn {
+        column: column.into(),
+        default: NULL,
+    }
+}
+
+/// A client whose Jazz lacks null defaults keeps the values of columns added
+/// with or after a required one, and has them once its Jazz and its app are
+/// updated, before it connects again. Saving a whole row then loses nothing.
+#[test]
+fn an_older_jazz_keeps_the_columns_of_versions_it_is_not_told_of() {
+    let extras: [&[&[&str]]; 4] = [
+        &[&["z"]],
+        &[&[], &["z"]],
+        &[&["y"], &["y", "z"]],
+        &[&["z"], &["y"], &["y", "z"]],
+    ];
+    for (case, sharded) in extras.iter().flat_map(|case| [(case, false), (case, true)]) {
+        let mut schemas = vec![wide(true, &[], false)];
+        let mut lenses = Vec::new();
+        let mut before: &[&str] = &[];
+        for (at, extra) in case.iter().enumerate() {
+            let next = wide(false, extra, sharded);
+            let mut ops: Vec<_> = extra
+                .iter()
+                .filter(|column| !before.contains(column))
+                .map(|column| add(column))
+                .collect();
+            ops.extend(before.iter().filter(|c| !extra.contains(c)).map(|column| {
+                LensOp::DropColumn {
+                    column: (*column).into(),
+                    backwards_default: NULL,
+                }
+            }));
+            if at == 0 {
+                ops.push(require("n", user(ANN)));
+            }
+            lenses.push(wide_lens(schemas.last().unwrap(), &next, ops));
+            schemas.push(next);
+            before = extra;
+        }
+        let (first, last) = (schemas[0].clone(), schemas.last().unwrap().clone());
+        let server = core(&first, 0);
+        for (schema, lens) in schemas[1..].iter().zip(&lenses) {
+            block_on(server.admit_schema_with_lenses(schema.clone(), std::slice::from_ref(lens)))
+                .unwrap();
+        }
+        let updated = |node| {
+            config(&last, node)
+                .with_migrations(schemas[..schemas.len() - 1].to_vec(), lenses.clone())
+        };
+        let writer = open(updated(1));
+        let _writer_link = connect(&writer, &server);
+        let values = [
+            ("title", text("new")),
+            ("n", user(5)),
+            ("z", some(text("real"))),
+        ];
+        insert(&writer, "t", 1, &values);
+        pump(&server, [&writer]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("device.sqlite");
+        let device = open_file(config(&first, 2), &path);
+        let link = connect_with(&device, &server, older_features());
+        let mut live = Live::open(&device, &Query::from("t"));
+        insert(&device, "t", 2, &[("title", text("old")), ("n", NULL)]);
+        pump(&server, [&device, &writer]);
+        assert_eq!(live.rows().len(), 2);
+        assert_eq!(column_of(&device, "n"), [some(user(5)), NULL]);
+        drop((live, link, device));
+
+        let device = open_file(updated(2), &path);
+        let label = format!("{case:?} sharded={sharded}");
+        assert_eq!(
+            column_of(&device, "z"),
+            [some(text("real")), NULL],
+            "{label}"
+        );
+        assert_eq!(column_of(&device, "n"), [user(5), user(ANN)], "{label}");
+        let _link = connect(&device, &server);
+        let mut live = Live::open(&device, &Query::from("t"));
+        pump(&server, [&device, &writer]);
+        assert_eq!(live.rows().len(), 2);
+        assert_eq!(
+            column_of(&device, "z"),
+            [some(text("real")), NULL],
+            "{label}"
+        );
+        let whole = [
+            ("title", text("saved")),
+            ("n", column_of(&device, "n")[0].clone()),
+            ("z", column_of(&device, "z")[0].clone()),
+        ];
+        update(&device, "t", 1, &whole).unwrap();
+        pump(&server, [&device, &writer]);
+        let mut fresh = Live::open(&writer, &Query::from("t"));
+        pump(&server, [&writer]);
+        assert_eq!(fresh.rows().len(), 2);
+        assert_eq!(
+            column_of(&writer, "z"),
+            [NULL, some(text("real"))],
+            "{label}"
+        );
+        assert_eq!(column_of(&writer, "title"), [text("old"), text("saved")]);
+    }
+}
+
+/// A server on the last of `versions`, reached one `ops` at a time.
+struct Deployed {
+    schemas: Vec<JazzSchema>,
+    lenses: Vec<MigrationLens>,
+    server: Db,
+}
+
+impl Deployed {
+    fn new(schemas: Vec<JazzSchema>, ops: Vec<Vec<LensOp>>) -> Self {
+        let lenses: Vec<_> = schemas
+            .windows(2)
+            .zip(ops)
+            .map(|(pair, ops)| wide_lens(&pair[0], &pair[1], ops))
+            .collect();
+        let server = core(&schemas[0], 0);
+        for (schema, lens) in schemas[1..].iter().zip(&lenses) {
+            block_on(server.admit_schema_with_lenses(schema.clone(), std::slice::from_ref(lens)))
+                .unwrap();
+        }
+        Self {
+            schemas,
+            lenses,
+            server,
+        }
+    }
+
+    fn first(&self, node: u8) -> DbConfig {
+        config(&self.schemas[0], node)
+    }
+
+    fn last(&self, node: u8) -> DbConfig {
+        let (last, before) = self.schemas.split_last().unwrap();
+        config(last, node).with_migrations(before.to_vec(), self.lenses.clone())
+    }
+}
+
+/// The same behind a relay whose Jazz is as old, which keeps the values for
+/// its clients, whichever of the two is updated first.
+#[test]
+fn an_older_relay_passes_the_columns_on() {
+    for relay_first in [true, false] {
+        let app = Deployed::new(
+            vec![wide(true, &[], false), wide(false, &["z"], false)],
+            vec![vec![add("z"), require("n", user(ANN))]],
+        );
+        let writer = open(app.last(1));
+        let _writer_link = connect(&writer, &app.server);
+        let mut follows = Live::open(&writer, &Query::from("t"));
+        let values = [
+            ("title", text("a")),
+            ("n", user(5)),
+            ("z", some(text("real"))),
+        ];
+        insert(&writer, "t", 1, &values);
+        pump(&app.server, [&writer]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let relay_path = directory.path().join("relay.sqlite");
+        let path = directory.path().join("device.sqlite");
+        let settle = |relay: &Db, device: &Db| {
+            for _ in 0..4 {
+                pump(relay, [device]);
+                pump(&app.server, [relay, &writer]);
+            }
+            pump(relay, [device]);
+        };
+        // Which of the relay and the device are updated, step by step. A pair
+        // speaks what the older of the two does.
+        let mut count = 1;
+        for (relay_new, device_new) in [(false, false), (relay_first, !relay_first), (true, true)] {
+            let of = |is_new: bool| match is_new {
+                true => jazz::wire::current_wire_features(),
+                false => older_features(),
+            };
+            let config = |is_new: bool, node| match is_new {
+                true => app.last(node),
+                false => app.first(node),
+            };
+            let relay = open_file(config(relay_new, 3), &relay_path);
+            let device = open_file(config(device_new, 2), &path);
+            let label = format!("relay {relay_new}, device {device_new}");
+            let real = some(text("real"));
+            if device_new {
+                assert_eq!(column_of(&device, "z")[0], real, "{label}, offline");
+            }
+            let _links = (
+                connect_with(&relay, &app.server, of(relay_new)),
+                connect_with(&device, &relay, of(relay_new && device_new)),
+            );
+            let mut live = Live::open(&device, &Query::from("t"));
+            settle(&relay, &device);
+            // An older relay takes no writes made through a version it can't
+            // be told of.
+            if relay_new || !device_new {
+                count += 1;
+                let n = if device_new { user(6) } else { NULL };
+                let own = [("title", text(&format!("b{count}"))), ("n", n)];
+                insert(&device, "t", count, &own);
+                update(&device, "t", 1, &[("title", text(&format!("a{count}")))]).unwrap();
+                settle(&relay, &device);
+            }
+            assert_eq!(live.rows().len(), usize::from(count), "{label}");
+            if device_new {
+                assert_eq!(column_of(&device, "z")[0], real, "{label}");
+            }
+            assert_eq!(follows.rows().len(), usize::from(count), "{label}");
+            assert_eq!(column_of(&writer, "z")[0], real, "{label}");
+        }
+    }
+}
+
+/// Renamed, copied and dropped columns of a version an older Jazz isn't told
+/// of are kept as well.
+#[test]
+fn an_older_jazz_keeps_renamed_and_copied_columns() {
+    let table = |optional: bool, names: [&str; 2], extra: &[&str]| {
+        let mut t = TableSchemaBuilder::new("t").column(names[0], ColumnType::Text);
+        t = if optional {
+            t.nullable_column(names[1], ColumnType::Integer)
+        } else {
+            t.column(names[1], ColumnType::Integer)
+        };
+        for column in extra {
+            t = t.nullable_column(column, ColumnType::Text);
+        }
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(t.policies(allow_all_policies()))
+                .build(),
+        )
+    };
+    let from = {
+        let mut schema = table(true, ["title", "n"], &["note"]);
+        schema = schema.without_permissions();
+        schema
+    };
+    let to = table(false, ["name", "size"], &["copy", "z"]);
+    let lens = small_lens(
+        &from,
+        &to,
+        vec![
+            LensOp::RenameColumn {
+                from: "title".into(),
+                to: "name".into(),
+            },
+            LensOp::RenameColumn {
+                from: "n".into(),
+                to: "size".into(),
+            },
+            require("size", Value::I32(3)),
+            LensOp::CopyColumn {
+                from: "note".into(),
+                to: "copy".into(),
+            },
+            LensOp::DropColumn {
+                column: "note".into(),
+                backwards_default: some(text("gone")),
+            },
+            add("z"),
+        ],
+    );
+    let server = core(&table(true, ["title", "n"], &["note"]), 0);
+    block_on(server.admit_schema_with_lenses(to.clone(), std::slice::from_ref(&lens))).unwrap();
+    let updated = |node| config(&to, node).with_migrations(vec![from.clone()], vec![lens.clone()]);
+    let writer = open(updated(1));
+    let _writer_link = connect(&writer, &server);
+    let values = [
+        ("name", text("a new")),
+        ("size", Value::I32(5)),
+        ("copy", some(text("c"))),
+        ("z", some(text("real"))),
+    ];
+    insert(&writer, "t", 1, &values);
+    pump(&server, [&writer]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("device.sqlite");
+    let device = open_file(config(&from, 2), &path);
+    let link = connect_with(&device, &server, older_features());
+    let mut live = Live::open(&device, &Query::from("t"));
+    let old = [
+        ("title", text("b old")),
+        ("n", NULL),
+        ("note", some(text("x"))),
+    ];
+    insert(&device, "t", 2, &old);
+    pump(&server, [&device, &writer]);
+    assert_eq!(live.rows().len(), 2);
+    assert_eq!(
+        column_of(&device, "note"),
+        [some(text("gone")), some(text("x"))]
+    );
+    drop((live, link, device));
+    let device = open_file(updated(2), &path);
+    let mut follows = Live::open(&writer, &Query::from("t"));
+    pump(&server, [&writer]);
+    assert_eq!(follows.rows().len(), 2);
+    let expected = read(&writer, &Query::from("t"));
+    assert!(
+        expected[1].contains("\"x\"") && expected[0].contains("real"),
+        "{expected:?}"
+    );
+    assert_eq!(read(&device, &Query::from("t")), expected);
+    let _link = connect(&device, &server);
+    let mut live = Live::open(&device, &Query::from("t"));
+    pump(&server, [&device]);
+    assert_eq!(live.rows(), expected);
+}
+
+/// The server judges an older client's reads and writes by its own rules,
+/// with a null read as the default, whatever versions it told the client of.
+#[test]
+fn an_older_jazz_is_judged_by_the_rules_of_the_required_column() {
+    let app = |optional: bool, extra: bool, ruled: bool| {
+        let mut t = TableSchemaBuilder::new("t").column("title", ColumnType::Text);
+        t = if optional {
+            t.nullable_column("n", ColumnType::Integer)
+        } else {
+            t.column("n", ColumnType::Integer)
+        };
+        if extra {
+            t = t.nullable_column("z", ColumnType::Text);
+        }
+        let rule = || PolicyExpr::eq_literal("n", jazz::tools::Value::Integer(3));
+        let policies = if ruled {
+            jazz::tools::TablePolicies::new()
+                .with_select(rule())
+                .with_insert(rule())
+                .with_update(Some(rule()), rule())
+                .with_delete(rule())
+        } else {
+            allow_all_policies()
+        };
+        compile_schema(&SchemaBuilder::new().table(t.policies(policies)).build())
+    };
+    for extra in [false, true] {
+        let (from, to) = (app(true, false, false), app(false, extra, true));
+        let mut ops = vec![require("n", Value::I32(3))];
+        ops.extend(extra.then(|| add("z")));
+        let versions = (from.clone(), to.clone(), small_lens(&from, &to, ops));
+        let server = open(version_config(&to, 0, &versions));
+        block_on(server.set_authority()).unwrap();
+        for (n, value) in [(1, 3), (2, 5)] {
+            insert(
+                &server,
+                "t",
+                n,
+                &[("title", text("s")), ("n", Value::I32(value))],
+            );
+        }
+        let bob = AuthorSubject::for_test_bytes([9; 16]);
+        let device = open(config_as(&from, 2, bob));
+        let (up, down) = (Rc::default(), Rc::default());
+        let pipe = |out: &Rc<_>, inbound: &Rc<_>| Pipe {
+            features: older_features(),
+            out: Rc::clone(out),
+            inbound: Rc::clone(inbound),
+        };
+        let _link = block_on(device.connect_upstream(Box::new(pipe(&up, &down))));
+        block_on(server.accept_subscriber(Box::new(pipe(&down, &up)), bob)).unwrap();
+        let mut live = Live::open(&device, &Query::from("t"));
+        pump(&server, [&device]);
+        assert_eq!(live.rows().len(), 1, "only the row with the default");
+        insert(&device, "t", 3, &[("title", text("null")), ("n", NULL)]);
+        insert(
+            &device,
+            "t",
+            4,
+            &[("title", text("five")), ("n", some(Value::I32(5)))],
+        );
+        pump(&server, [&device]);
+        assert_eq!(live.rows().len(), 2, "the server refused the 5");
+        assert_eq!(column_of(&server, "n").len(), 3);
+        assert!(update(&device, "t", 3, &[("n", some(Value::I32(5)))]).is_ok());
+        pump(&server, [&device]);
+        assert_eq!(column_of(&device, "n"), [NULL, some(Value::I32(3))]);
+    }
+}
+
 /// The default is recorded as pinned here, in a table made with the first
 /// one. The store stays in storage format 1, so an earlier Jazz opens it.
 #[test]

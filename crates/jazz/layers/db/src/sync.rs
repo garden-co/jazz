@@ -11530,6 +11530,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         client.known = client.known.max(through);
     }
 
+    /// The stand-in for admitted `version`, made once.
+    fn stand_in(
+        &self,
+        version: &crate::ids::SchemaVersionId,
+        schema: &JazzSchema,
+        names: &crate::values::StoredNames,
+    ) -> Result<Rc<crate::stand_in::StandIn>, Error> {
+        if let Some(made) = self.stand_ins.borrow().get(version) {
+            return Ok(made.clone());
+        }
+        let store = self.names();
+        let made = crate::stand_in::stand_in(version, schema, names, store.null_defaults())?;
+        let made = Rc::new(made);
+        self.stand_ins.borrow_mut().insert(*version, made.clone());
+        Ok(made)
+    }
+
     /// The catalogue session `index` is owed: the admitted versions it
     /// keeps no names for, or other names for. Its first, after a `Join`,
     /// is always owed: it rides in the `Welcome`.
@@ -11559,22 +11576,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut sent = Vec::new();
         let mut sent_schemas = Vec::new();
         let admitted = self.admitted();
+        // The stand-in each version this client can't read is told as, by id.
+        let mut stand_ins = HashMap::new();
+        // Every stored column the client has a version of.
+        let mut stored: HashSet<(String, String)> = HashSet::new();
         for (version, names) in self.names().in_order() {
-            let digest = crate::names::names_digest(names);
-            let bytes = *version.as_bytes();
-            let sessions = self.sessions.borrow();
-            let known_catalogue = sessions[index]
-                .known_catalogue
-                .as_ref()
-                .expect("known catalogue");
-            if known_catalogue.get(&bytes) == Some(&digest) {
-                continue;
-            }
-            // A client that can't read nulls by a default is not told of a
-            // version that does: it keeps to its own.
-            if !reads_nulls && self.names().null_defaults().read_by(&version) {
-                continue;
-            }
             let jazz = if version == self.owner_version.get() {
                 &self.owner().jazz
             } else {
@@ -11585,6 +11591,43 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     None => continue,
                 }
             };
+            // A client that can't read nulls by a default is told of a
+            // stand-in for a version that does, if the version stores
+            // columns it would otherwise skip (see `crate::stand_in`).
+            let stand_in;
+            let (version, jazz, names) = if reads_nulls {
+                (version, jazz, names)
+            } else {
+                let columns = names.tables.values().flat_map(|(table, columns)| {
+                    columns.values().map(|c| (table.clone(), c.clone()))
+                });
+                let known = stored.len();
+                stored.extend(columns);
+                if !self.names().null_defaults().read_by(&version) {
+                    (version, jazz, names)
+                } else if stored.len() == known {
+                    continue;
+                } else {
+                    stand_in = self.stand_in(&version, jazz, names)?;
+                    stand_ins.insert(version, stand_in.id);
+                    // Kept since this store's own Jazz was older: sent as
+                    // the version it is here.
+                    if self.names().get(&stand_in.id).is_some() {
+                        continue;
+                    }
+                    (stand_in.id, &stand_in.schema, &stand_in.names)
+                }
+            };
+            let digest = crate::names::names_digest(names);
+            let bytes = *version.as_bytes();
+            let sessions = self.sessions.borrow();
+            let known_catalogue = sessions[index]
+                .known_catalogue
+                .as_ref()
+                .expect("known catalogue");
+            if known_catalogue.get(&bytes) == Some(&digest) {
+                continue;
+            }
             sent_schemas.push((jazz.clone(), names.clone()));
             versions.push(CatalogueVersion {
                 schema: CatalogueSchema::Known(crate::protocol::SchemaVersion {
@@ -11623,7 +11666,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 CatalogueCell {
                     table: cell.table.clone(),
                     column: cell.column.clone(),
-                    since: *cell.since.as_bytes(),
+                    since: *stand_ins.get(&cell.since).unwrap_or(&cell.since).as_bytes(),
                     source,
                     default,
                 }

@@ -2641,6 +2641,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 physical: RefCell::new(Rc::new(physical)),
                 deferred_ddl: RefCell::new(deferred),
                 admitted_types: RefCell::default(),
+                stand_ins: Default::default(),
                 clock: config
                     .clock
                     .unwrap_or_else(|| Box::new(shard::wall_clock_ms)),
@@ -13203,6 +13204,10 @@ struct Store<
     /// [`Store::admitted_types`] of the admitted versions listed, a prefix
     /// of `admitted`.
     admitted_types: RefCell<AdmittedTypes>,
+    /// The stand-in of each version an older client was told one for (see
+    /// `crate::stand_in`): a version's never changes.
+    pub(crate) stand_ins:
+        RefCell<HashMap<crate::ids::SchemaVersionId, Rc<crate::stand_in::StandIn>>>,
     clock: Box<dyn Fn() -> u64>,
     resumes_after: Cell<Option<u64>>,
     /// Its clock and holds as a shard ([`shard`]); inert unsharded.

@@ -1507,14 +1507,18 @@ impl Names {
     }
 
     /// Whether an admitted version stores a table other than `logical` (any
-    /// table, for a new `lineage`) as `stored`.
+    /// table, for a new `lineage`) as `stored`. A stand-in stores what the
+    /// version it stands for does, so it doesn't count.
     fn claims_table(&self, stored: &str, logical: &str, lineage: bool) -> bool {
-        self.versions.values().any(|(_, names)| {
-            names
-                .tables
-                .iter()
-                .any(|(name, (s, _))| s == stored && (lineage || name != logical))
-        })
+        self.versions
+            .values()
+            .filter(|(_, names)| !crate::stand_in::is_stand_in(names))
+            .any(|(_, names)| {
+                names
+                    .tables
+                    .iter()
+                    .any(|(name, (s, _))| s == stored && (lineage || name != logical))
+            })
     }
 
     /// The stored table the most recently admitted version naming a table
@@ -1545,16 +1549,20 @@ impl Names {
     }
 
     /// Whether an admitted version stores a column other than `logical` (any
-    /// column, for a new `lineage`) as `stored` in stored table `table`.
+    /// column, for a new `lineage`) as `stored` in stored table `table`. A
+    /// stand-in doesn't count, as for a table.
     fn claims_column(&self, table: &str, stored: &str, logical: &str, lineage: bool) -> bool {
-        self.versions.values().any(|(_, names)| {
-            names.tables.values().any(|(s, columns)| {
-                s == table
-                    && columns
-                        .iter()
-                        .any(|(name, c)| c == stored && (lineage || name != logical))
+        self.versions
+            .values()
+            .filter(|(_, names)| !crate::stand_in::is_stand_in(names))
+            .any(|(_, names)| {
+                names.tables.values().any(|(s, columns)| {
+                    s == table
+                        && columns
+                            .iter()
+                            .any(|(name, c)| c == stored && (lineage || name != logical))
+                })
             })
-        })
     }
 }
 

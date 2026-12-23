@@ -1325,7 +1325,17 @@ optional reads null, and one that requires it reads its **null default**.
 - **On the wire** (`catalogue-null-default-v1`). The catalogue carries each
   default as a cell whose `source` is `$null-default`. Only a link with
   `FEATURE_NULL_DEFAULTS` gets these cells, and the versions that read by
-  them; a client without it goes on with its own version.
+  them.
+- **An older client** goes on with its own version. Rows reach it with cells of
+  every version, and it skips those of stored columns it knows no version of.
+  So that it has them once it is updated, it is told of a **stand-in**
+  (`catalogue-stand-in-v1`, `crates/jazz/layers/db/src/stand_in.rs`) for each
+  version reading by a default that stores such columns: the version's tables,
+  columns and stored names, with the columns it reads by a default optional
+  and without sharding rules. An empty marker table,
+  `__jazz_stand_in_<version id>`, gives it an id of its own. To the client it
+  is an ordinary version. It stays in the store, where it doesn't count as
+  another lineage of a stored name.
 - **Not the other way.** A required column can't become optional: versions
   already published would meet nulls in a column they require, under a Jazz
   that hands them to the app.
