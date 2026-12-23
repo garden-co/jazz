@@ -104,7 +104,7 @@ jobs:
       sccache-write: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-group/')) }}
       # Ready PRs get lint and typecheck only; the Review Loop proves them with
       # the full suite on a merge-group/* push. Drafts run nothing.
-      scope: ${{ github.event_name != 'pull_request' && 'full' || github.base_ref == 'release' && 'full' || github.event.pull_request.draft && 'none' || 'fast' }}
+      scope: full # MEASUREMENT ONLY, never merge
     secrets: inherit
 
   # A main push the suite skips still warms main's native build cache
