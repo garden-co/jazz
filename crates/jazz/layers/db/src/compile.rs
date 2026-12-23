@@ -327,6 +327,11 @@ pub(crate) enum CutKind {
     AsOf,
     /// Reconstruct the reader's prior result for resume or comparison only.
     PriorResult,
+    /// A replica's own read as of the position its upstream settled it
+    /// through (`Store::visible_read`). Checked as a `Snapshot`, but the
+    /// app asked for the current result: a history read lists the versions
+    /// in the cut, where it refuses the others.
+    Settled,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -431,7 +436,7 @@ impl Cut {
     fn gates_history(&self) -> bool {
         match self.kind {
             CutKind::AsOf => true,
-            CutKind::Snapshot => self.seq != Pos::SETTLED,
+            CutKind::Snapshot | CutKind::Settled => self.seq != Pos::SETTLED,
             CutKind::PriorResult => false,
         }
     }
