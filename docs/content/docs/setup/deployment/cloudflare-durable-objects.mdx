@@ -108,7 +108,9 @@ does this, with Better Auth on Jazz (`examples/band-chat/apps/react-hono-bettera
 - **R2** has to be enabled on your Cloudflare account once (Dashboard → R2 Object Storage), which
   asks for a payment method even within R2's free tier. To store large values inline, select `{ blobs: "sqlite" }` and omit the R2 binding. The bytes stay in the Durable Object's SQLite, which grows with each of them. Once a core has put
   values in a bucket, keep that binding: it refuses another bucket, and refuses to start without one.
-- **Size:** the Worker is about 20 MB, under Workers' 64 MiB limit on every plan, Free included.
+- **Size:** Jazz takes up about 63 MiB of Workers' 64 MiB limit, which is the same on every plan. Most of
+  it is the [Inspector](/docs/tooling/inspector)'s page. Check your own Worker's size with
+  `npx wrangler deploy --dry-run`: an app with much code of its own may not fit yet.
 
 ## Large values in S3 or Vercel Blob
 

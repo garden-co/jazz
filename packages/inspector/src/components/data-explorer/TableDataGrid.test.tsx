@@ -303,6 +303,33 @@ describe("TableDataGrid", () => {
     expect(screen.queryByText("No rows")).toBeNull();
   });
 
+  it("marks encrypted columns, and offers no edit, sort or filter on them", () => {
+    mockWasmSchema.todos.columns = initialMockTodoColumns.map((column) =>
+      column.name === "title" || column.name === "done" ? { ...column, encrypted: true } : column,
+    );
+    currentRows = currentRows.map((row) => ({
+      ...row,
+      title: "[encrypted]",
+      done: "[encrypted]",
+    }));
+
+    renderGrid();
+
+    // Two columns, a boolean one among them, for each row.
+    const cells = screen.getAllByText("encrypted");
+    expect(cells).toHaveLength(currentRows.length * 2);
+    expect(screen.queryByRole("checkbox", { name: /Toggle done/ })).toBeNull();
+    fireEvent.doubleClick(getContainingCell(cells[0]!)!);
+    expect(within(screen.getByRole("grid")).queryByRole("textbox")).toBeNull();
+
+    const built = getLastTodosQuery()._build();
+    fireEvent.click(screen.getByRole("columnheader", { name: "title" }));
+    expect(getLastTodosQuery()._build()).toBe(built);
+
+    expect(screen.queryByRole("option", { name: "title" })).toBeNull();
+    expect(screen.getByRole("option", { name: "status" })).not.toBeNull();
+  });
+
   it("can hide the creator and updater columns", () => {
     renderGrid();
 

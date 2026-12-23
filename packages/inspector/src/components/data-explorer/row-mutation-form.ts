@@ -2,7 +2,12 @@ import type { ColumnDescriptor, ColumnType } from "jazz-tools";
 import { parseSignedBigInt64 } from "./parse-signed-bigint.js";
 import { stringifyForPresentation } from "../../utility/presentation-serialization.js";
 
-export type MutationFieldReadOnlyReason = "binary" | null;
+export type MutationFieldReadOnlyReason = "binary" | "encrypted" | null;
+
+/** Whether the backend's Inspector API marks `column` as encrypted: it holds no keys to read or write it. */
+export function isEncryptedColumn(column: ColumnDescriptor): boolean {
+  return (column as { encrypted?: boolean }).encrypted === true;
+}
 
 /** Parse `true`/`1` or `false`/`0` (case-insensitive); anything else is `null`. */
 export function parseBoolean(value: string): boolean | null {
@@ -19,6 +24,7 @@ function isBinaryColumnType(columnType: ColumnType): boolean {
 }
 
 export function getFieldReadOnlyReason(column: ColumnDescriptor): MutationFieldReadOnlyReason {
+  if (isEncryptedColumn(column)) return "encrypted";
   if (isBinaryColumnType(column.column_type)) return "binary";
   return null;
 }

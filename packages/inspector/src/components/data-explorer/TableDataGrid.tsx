@@ -47,6 +47,7 @@ import { TableFilterBuilder, type TableFilterClause } from "./TableFilterBuilder
 import {
   formatMutationFieldValue,
   getFieldReadOnlyReason,
+  isEncryptedColumn,
   parseMutationFieldValue,
 } from "./row-mutation-form.js";
 import { buildRelationFilterHref } from "./relation-navigation.js";
@@ -429,7 +430,7 @@ function createAnimatedGridRow(row: DynamicTableRow): AnimatedGridRow {
 }
 
 function isDisplayFriendlyColumn(column: ColumnDescriptor): boolean {
-  if (column.name === "id" || column.references) {
+  if (column.name === "id" || column.references || isEncryptedColumn(column)) {
     return false;
   }
 
@@ -1055,6 +1056,10 @@ export function TableDataGrid() {
     () => new Map(schemaColumns.map((column) => [column.name, column])),
     [schemaColumns],
   );
+  const filterableColumns = useMemo(
+    () => schemaColumns.filter((column) => !isEncryptedColumn(column)),
+    [schemaColumns],
+  );
   const activeSort = sorting[0] ?? { columnKey: "id", direction: "ASC" };
   const sortColumn = activeSort.columnKey;
   const sortDirection = activeSort.direction === "DESC" ? "desc" : "asc";
@@ -1105,7 +1110,7 @@ export function TableDataGrid() {
         id: column.name,
         accessorKey: column.name,
         header: column.name,
-        enableSorting: isColumnSortable(column.column_type),
+        enableSorting: !isEncryptedColumn(column) && isColumnSortable(column.column_type),
       })),
       ...PROVENANCE_GRID_COLUMNS,
     ],
@@ -1386,7 +1391,7 @@ export function TableDataGrid() {
   return (
     <section className={styles.container}>
       <TableFilterBuilder
-        schemaColumns={schemaColumns}
+        schemaColumns={filterableColumns}
         clauses={filters}
         onClausesChange={(nextFilters) => {
           setFilters(nextFilters);
@@ -1954,6 +1959,17 @@ function NullCellMarker() {
   );
 }
 
+function EncryptedCellMarker() {
+  return (
+    <i
+      className={`${styles.cellContent} ${styles.nullCellMarker}`}
+      title="Encrypted — the backend holds no keys, so only the app's own clients can read or write this value"
+    >
+      encrypted
+    </i>
+  );
+}
+
 function UnsetCellMarker() {
   return (
     <i
@@ -2305,6 +2321,10 @@ function PlainTableView({
 
           if (row.isStagedInsert && rawValue === undefined) {
             return <UnsetCellMarker />;
+          }
+
+          if (schemaColumn && isEncryptedColumn(schemaColumn)) {
+            return <EncryptedCellMarker />;
           }
 
           if (rawValue === null) {

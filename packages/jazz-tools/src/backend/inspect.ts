@@ -22,6 +22,8 @@ import { accountAppId } from "../accounts/local-first.js";
 import { endpointScope } from "../runtime/client-scope.js";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { ColumnType, TablePolicies, WasmSchema } from "../drivers/types.js";
+import { declaredEntries, plainSchema } from "../encryption/plain-schema.js";
+import { EQUALITY_PREFIX } from "../encryption/table-names.js";
 import type { Db, QueryBuilder, TableProxy } from "../runtime/db.js";
 import { historySourceTable, historyTableName } from "../runtime/history-relation.js";
 import {
@@ -201,6 +203,8 @@ const DEFAULT_TOKEN_TTL_SECONDS = 3600;
 const DEFAULT_MAX_TOKEN_TTL_SECONDS = 24 * 3600;
 const MAX_REQUEST_BYTES = 1024 * 1024;
 const REDACTED = "[redacted]";
+// What an encrypted column reads as, empty or not: the backend holds no keys.
+const ENCRYPTED = "[encrypted]";
 const PROVENANCE = ["$createdBy", "$createdAt", "$updatedBy", "$updatedAt"];
 
 function defaultAudit(event: InspectEvent): void {
@@ -511,6 +515,29 @@ export function createInspector(deps: InspectorDeps) {
     return settings().redact.get(historySourceTable(table) ?? table);
   }
 
+  /**
+   * `table`'s encrypted columns, with the ones Jazz keeps for matching them
+   * (equality tokens). The backend holds no keys, so the store refuses any
+   * read that selects, filters or sorts by one: reads here leave them out.
+   */
+  function encryptedIn(table: string): Set<string> {
+    const entry = declaredEntries(deps.schema())?.[historySourceTable(table) ?? table];
+    return new Set([
+      ...Object.keys(entry?.columns ?? {}),
+      ...(entry?.equality ?? []).map((column) => `${EQUALITY_PREFIX}${column}`),
+    ]);
+  }
+
+  /** `select` with `*` spelled out and `table`'s encrypted columns left out. */
+  function readableSelect(table: string, select: readonly string[], encrypted: Set<string>) {
+    if (encrypted.size === 0) return [...select];
+    const readable = select
+      .flatMap((column) => (column === "*" ? [...tableOf(table).columns.keys()] : [column]))
+      .filter((column) => !encrypted.has(column));
+    // Only encrypted columns asked for: the row's id says that it is there.
+    return readable.length ? [...new Set(readable)] : ["id"];
+  }
+
   function queryBuilder(table: string, json: string): QueryBuilder<Record<string, unknown>> {
     return {
       _table: table,
@@ -523,7 +550,8 @@ export function createInspector(deps: InspectorDeps) {
   /** Load the rows `ids` of `table` into `backend`'s client, as far as they exist. */
   async function loadRows(backend: Db, table: string, ids: string[]): Promise<void> {
     if (ids.length === 0) return;
-    const json = buildQueryJson({ table, where: { id: { in: ids } } }, ids.length);
+    const select = readableSelect(table, ["*"], encryptedIn(table));
+    const json = buildQueryJson({ table, where: { id: { in: ids } }, select }, ids.length);
     await backend.all(queryBuilder(table, json), { tier: "remote" });
   }
 
@@ -617,12 +645,21 @@ export function createInspector(deps: InspectorDeps) {
         );
       }
     }
+    const encrypted = encryptedIn(query.table);
+    if (encrypted.size) refuseEncrypted(query, encrypted);
     const limit = rowLimit(query.limit);
     const { columns } = tableOf(query.table);
     // One more than the limit, to tell whether more matched.
     let json = buildQueryJson(query, limit + 1, (column, value) =>
       fromJsonForColumn(columns.get(column), value),
     );
+    if (encrypted.size) {
+      const built = JSON.parse(json);
+      json = JSON.stringify({
+        ...built,
+        select: readableSelect(query.table, built.select, encrypted),
+      });
+    }
     // Only `from`–`to` of one bytes or text value: the store reads just the
     // chunks that part covers.
     if (options.part) {
@@ -634,6 +671,11 @@ export function createInspector(deps: InspectorDeps) {
       });
     }
     const summarize = options.summarize ?? true;
+    const asked = query.select ?? ["*"];
+    const shownEncrypted = [...encrypted].filter(
+      (column) =>
+        asked.includes(column) || (asked.includes("*") && !column.startsWith(EQUALITY_PREFIX)),
+    );
     const {
       db,
       as: asUser,
@@ -650,6 +692,7 @@ export function createInspector(deps: InspectorDeps) {
       let bytes = 0;
       for (const row of found.slice(0, limit)) {
         const shown = toJsonValue(row) as Record<string, unknown>;
+        for (const column of shownEncrypted) shown[column] = ENCRYPTED;
         if (hidden) for (const column of hidden) if (column in shown) shown[column] = REDACTED;
         // A large value is summarized, so its row is listed (`get` with
         // `column` answers the value itself).
@@ -689,6 +732,26 @@ export function createInspector(deps: InspectorDeps) {
       };
     } finally {
       await close();
+    }
+  }
+
+  /** Refuse what the store can't do with encrypted columns, saying why. */
+  function refuseEncrypted(query: InspectQuery, encrypted: Set<string>): void {
+    if (historySourceTable(query.table) !== undefined) {
+      throw new InspectError(
+        "not_supported",
+        `${query.table}: reading the history of a table with encrypted columns is not supported yet`,
+      );
+    }
+    const named = [
+      ...Object.keys(query.where ?? {}),
+      ...(Array.isArray(query.orderBy) ? query.orderBy : []).map((entry) => entry?.[0]),
+    ].filter((column) => encrypted.has(column));
+    if (named.length) {
+      throw new InspectError(
+        "not_supported",
+        `can't filter or sort by ${[...new Set(named)].join(", ")}: encrypted, and the backend holds no keys`,
+      );
     }
   }
 
@@ -816,6 +879,12 @@ export function createInspector(deps: InspectorDeps) {
     }
     const type = tableOf(body.table).columns.get(column);
     if (!type) throw new InspectError("not_found", `${body.table} has no column ${column}`);
+    if (encryptedIn(body.table).has(column)) {
+      throw new InspectError(
+        "not_supported",
+        `can't read ${body.table}.${column}: it is encrypted, and the backend holds no keys`,
+      );
+    }
     const ranged = type.type === "Bytea" || type.type === "Text";
     const unit = type.type === "Bytea" ? "bytes" : "UTF-16 code units";
     const partLimit = type.type === "Bytea" ? MAX_PART_BYTES : MAX_PART_TEXT;
@@ -1125,13 +1194,22 @@ export function createInspector(deps: InspectorDeps) {
   }
 
   function schemaAnswer(admitted: Admitted) {
-    const schema = deps.schema();
+    // Encrypted columns with the types the app declares, not as stored.
+    const schema = plainSchema(deps.schema());
     const tables: Record<string, unknown> = {};
     for (const [name, table] of Object.entries(schema)) {
       if (admitted.tables && !admitted.tables.includes(name)) continue;
       const hidden = redactedFor(admitted, name);
+      const encrypted = encryptedIn(name);
       tables[name] = {
         ...table,
+        ...(encrypted.size
+          ? {
+              columns: table.columns.map((column) =>
+                encrypted.has(column.name) ? { ...column, encrypted: true } : column,
+              ),
+            }
+          : {}),
         ...(hidden ? { redacted: [...hidden] } : {}),
       };
     }

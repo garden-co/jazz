@@ -12,7 +12,6 @@ mod delivery;
 mod repair;
 mod watch;
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jazz::db::{Db, Error, ErrorCode};
@@ -30,8 +29,8 @@ use jazz_e2ee::protocol::space::{
 };
 use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 
-use crate::account::has_removed_devices;
 use crate::account::rows::{self, account_id_cell, uuid_cell};
+use crate::account::{ReadTally, has_removed_devices};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
 use crate::hooks::code;
@@ -261,7 +260,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         mut purpose: SpaceReadPurpose<'_, 'registry>,
     ) -> Result<SpaceRead, ClientError> {
-        let skipped = Cell::new(0);
+        let skipped = ReadTally::default();
         let own = self.shared.account_id.clone();
         uuid_cell(&address.scope_id).ok_or(ProtocolError::InvalidRecord(
             "the space's scope is not a UUID",
@@ -278,6 +277,7 @@ impl E2eeClient {
                 space_query(rows::SPACE_ROOTS, address)?,
             )
             .await?;
+        let roots_answered = !skipped.unanswered.get();
         self.server_view(&mut roots, &mut Vec::new());
         let mut members_query = space_query(rows::SPACE_MEMBERS, address)?;
         let rotating = matches!(
@@ -311,12 +311,18 @@ impl E2eeClient {
                 .collect()
         };
         let early_ids: Vec<_> = early.into_iter().collect();
-        let account_skipped = Cell::new(0);
+        let account_skipped = ReadTally::default();
+        // The full read of the successors, which the withheld check judges:
+        // apart from the reads that do not decide it.
+        let versions_skipped = ReadTally::default();
         let (successors, members, early_accounts) = futures::join!(
             async {
                 match &prefix {
                     Some(prefix) => self.read_suffix(db, tx, &skipped, address, prefix).await,
-                    None => Ok(Some(self.read_successors(db, tx, &skipped, address).await?)),
+                    None => Ok(Some(
+                        self.read_successors(db, tx, &versions_skipped, address)
+                            .await?,
+                    )),
                 }
             },
             self.read_rows(db, tx, &skipped, members_query),
@@ -400,7 +406,10 @@ impl E2eeClient {
             None => {
                 ledger.successors = match successors {
                     Some(successors) => successors,
-                    None => self.read_successors(db, tx, &skipped, address).await?,
+                    None => {
+                        self.read_successors(db, tx, &versions_skipped, address)
+                            .await?
+                    }
                 };
                 let mut named = BTreeSet::from([own.clone()]);
                 named.extend(
@@ -469,7 +478,17 @@ impl E2eeClient {
                 };
                 drop(directory);
                 if let Some(prefix) = &prefix {
-                    self.refuse_fork(address, prefix, chain.as_deref())?;
+                    // Refused either way. Reported as a fork only when the
+                    // authority answered the reads that decide the chain:
+                    // without a row they leave out, another root or version
+                    // can seem to come first (§3.3, "Forks").
+                    let versions_answered = !versions_skipped.unanswered.get();
+                    let answered =
+                        roots_answered && versions_answered && !account_skipped.unanswered.get();
+                    self.refuse_fork(address, prefix, chain.as_deref(), answered)?;
+                    if versions_answered {
+                        refuse_withheld(prefix, &ledger, chain.as_deref())?;
+                    }
                 }
                 (ledger, named, accounts, chain)
             }
@@ -624,7 +643,7 @@ impl E2eeClient {
             acquisition,
             ledger,
             accounts,
-            skipped: skipped.get(),
+            skipped: skipped.rows.get() + versions_skipped.rows.get(),
         })
     }
 
@@ -635,7 +654,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         named: &BTreeSet<String>,
         read: &mut BTreeMap<String, PublicAccountLedger>,
     ) -> Result<Vec<PublicAccountLedger>, ClientError> {
@@ -659,7 +678,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         address: &SpaceAddress,
     ) -> Result<Vec<Accepted<SpaceSuccessor>>, ClientError> {
         self.read_successor_rows(
@@ -679,7 +698,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         address: &SpaceAddress,
         prefix: &VerifiedPrefix,
     ) -> Result<Option<Vec<Accepted<SpaceSuccessor>>>, ClientError> {
@@ -727,7 +746,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         query: Query,
     ) -> Result<Vec<Accepted<SpaceSuccessor>>, ClientError> {
         let (mut successors, _) = self.read_rows(db, tx, skipped, query).await?;
@@ -764,12 +783,16 @@ impl E2eeClient {
 
     /// Refuses a chain replayed in full that does not start with `prefix`
     /// (§3.3, "Forks"): another root, or another version at a depth both
-    /// have. A chain that stops sooner shows less, not another chain.
+    /// have. A chain that stops sooner shows less, not another chain. With
+    /// `answered` (the authority answered every read that decides the
+    /// chain) it is reported and fails as [`ClientError::ChainFork`], else
+    /// it fails as [`ClientError::ChainUnconfirmed`], unreported.
     fn refuse_fork(
         &self,
         address: &SpaceAddress,
         prefix: &VerifiedPrefix,
         chain: Option<&SpaceChain>,
+        answered: bool,
     ) -> Result<(), ClientError> {
         let Some(chain) = chain else {
             return Ok(());
@@ -793,6 +816,9 @@ impl E2eeClient {
         let Some((depth, held, shown)) = fork else {
             return Ok(());
         };
+        if !answered {
+            return Err(ClientError::ChainUnconfirmed);
+        }
         self.shared.event(
             format!(
                 "chain-fork:{}:{}:{depth}:{shown}",
@@ -837,7 +863,7 @@ impl E2eeClient {
         address: &SpaceAddress,
         version: &CurrentVersion,
     ) -> Result<bool, ClientError> {
-        let skipped = Cell::new(0);
+        let skipped = ReadTally::default();
         let (roots, _) = self
             .read_rows(
                 db,
@@ -918,7 +944,7 @@ impl E2eeClient {
                     CurrentVersion::from_chain(&chain)?
                 }
             };
-            let skipped = Cell::new(0);
+            let skipped = ReadTally::default();
             let (members, through) = self
                 .read_rows::<jazz_e2ee::protocol::records::space::SpaceMember>(
                     db,
@@ -950,7 +976,7 @@ impl E2eeClient {
             named.insert(version.root().row.creator_account_id.clone());
             let named: Vec<_> = named.into_iter().collect();
             let accounts = self.read_public_many(db, tx, &skipped, &named).await?;
-            if skipped.get() != 0 {
+            if skipped.rows.get() != 0 {
                 return Err(ProtocolError::InconsistentEvidence.into());
             }
             #[cfg(any(test, feature = "testing"))]
@@ -1310,7 +1336,10 @@ impl E2eeClient {
         if let Some(held) = held {
             self.keep(held).await?;
         }
-        self.record_verified(db, &chain).await?;
+        // The record only spares a later read work: one the store does not
+        // take is reported and fails nothing, and the next acquisition
+        // replays in full.
+        self.record_verified_best_effort(db, &chain).await?;
         self.settle_creations(db, space, Some(&chain.root.row.id))
             .await?;
         let state = match chain.current() {
@@ -2063,4 +2092,34 @@ impl Drop for Settling<'_> {
             }
         }
     }
+}
+
+/// Refuses as `stale-state` ([`ClientError::ChainWithheld`], which leaves
+/// the account verified; §3.3, "Forks") a chain replayed in full over
+/// the recorded root whose read lacks a recorded successor accepted at or
+/// before the read's cut: a read at that cut shows every row accepted by
+/// then, so the server withheld it. A successor accepted after the cut is
+/// one an earlier cut does not show yet; one that is shown but no longer
+/// valid (another stage, an unsupported mechanism) shows less, as does a
+/// read with no chain (a reader that is no longer a member reads no root).
+fn refuse_withheld(
+    prefix: &VerifiedPrefix,
+    ledger: &SpaceLedger,
+    chain: Option<&SpaceChain>,
+) -> Result<(), ClientError> {
+    if chain.is_none_or(|chain| chain.root != *prefix.root()) {
+        return Ok(());
+    }
+    let shown: BTreeSet<&str> = ledger
+        .successors
+        .iter()
+        .map(|successor| successor.row.id.as_str())
+        .collect();
+    let withheld = prefix.successors().iter().any(|recorded| {
+        recorded.position <= ledger.through && !shown.contains(recorded.row.id.as_str())
+    });
+    if withheld {
+        return Err(ClientError::ChainWithheld);
+    }
+    Ok(())
 }
