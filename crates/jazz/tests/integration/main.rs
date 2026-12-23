@@ -265,10 +265,14 @@ mod relayed_read_refusal;
 mod remote_read_after_bulk_writes;
 #[path = "../reopened_admitted_versions.rs"]
 mod reopened_admitted_versions;
+#[path = "../repeated_window_reads.rs"]
+mod repeated_window_reads;
 #[path = "../replica_lost_tail.rs"]
 mod replica_lost_tail;
 #[path = "../required_relation_policies.rs"]
 mod required_relation_policies;
+#[path = "../resume_after_row_removal.rs"]
+mod resume_after_row_removal;
 #[path = "../row_erasure.rs"]
 mod row_erasure;
 #[path = "../same_version_bundles.rs"]

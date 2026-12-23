@@ -1,0 +1,5 @@
+---
+"jazz-tools": patch
+---
+
+A repeated read, or a live query that was offline, no longer comes back with too few rows, or none, after rows were erased (`eraseRows`) or had their history truncated (`truncateHistory`). This mostly affected reads with a `limit` or `offset`, and ones that list a row only while no other row exists. The fix is in the server and covers clients that read from it directly. After rows of a table are erased, each client downloads every query that uses that table in full once more, the next time it reads or reconnects. The same happens after truncating the history of rows that changed since the client's last read. If you clean up regularly, do it in one batch rather than a few rows at a time. A list that is already too short isn't repaired by this. If the query has a `limit`, reading it once without the `limit` repairs the list. Clearing the client's local data repairs any list, but only do that once all its changes have synced: it also deletes those that haven't.
