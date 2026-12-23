@@ -3277,6 +3277,16 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::DeliveryFailed { space: at, reason } => {
             json!({ "type": "delivery-failed", "space": space(at), "reason": reason })
         }
+        Report::RowUnreadableToOthers {
+            table,
+            id,
+            columns,
+            space: at,
+            repair,
+        } => json!({
+            "type": "row-unreadable-to-others", "table": table, "id": id.0.to_string(),
+            "columns": columns, "space": space(at), "repair": repair.as_str(),
+        }),
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
         }

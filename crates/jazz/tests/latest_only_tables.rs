@@ -1411,3 +1411,61 @@ fn an_edit_merged_over_an_accepted_delete_keeps_the_superseded_version() {
     assert_eq!(history_rows(&server_path, "presence"), 1);
     assert!(history_rows(&alice_path, "presence") <= 1);
 }
+
+/// A version whose admission failed leaves no trace in what the store
+/// refuses, even once another version is admitted in its place: `notes`
+/// keeps taking values over the inline limit though the failed version
+/// declared it latest-only.
+#[test]
+fn a_failed_admission_does_not_make_a_table_latest_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = authority_at(&dir.path().join("authority.sqlite"));
+    let big = "x".repeat(INLINE_VALUE_MAX_BYTES + 1);
+    let write = async |db: &Db, id: u8| {
+        let options = InsertOptions {
+            row_id: Some(row(id)),
+            ..Default::default()
+        };
+        db.insert("notes", cells("a", &big), options).await
+    };
+    let version = |latest_only: bool, extra: &str| {
+        let notes = TableSchemaBuilder::new("notes")
+            .column("doc", ColumnType::Text)
+            .column("cursor", ColumnType::Text)
+            .policies(allow_all_policies());
+        let notes = if latest_only {
+            notes.latest_only()
+        } else {
+            notes
+        };
+        let presence = TableSchemaBuilder::new("presence")
+            .column("doc", ColumnType::Text)
+            .column("cursor", ColumnType::Text)
+            .policies(allow_all_policies())
+            .latest_only();
+        let extra = TableSchemaBuilder::new(extra)
+            .column("doc", ColumnType::Text)
+            .policies(allow_all_policies());
+        let schema = SchemaBuilder::new()
+            .table(presence)
+            .table(notes)
+            .table(extra);
+        compile_schema(&schema.build())
+    };
+    let change = |schema: JazzSchema| jazz::catalogue::CatalogueChange {
+        admit: vec![(schema, Vec::new())],
+        ..Default::default()
+    };
+    block_on(write(&db, 1)).expect("a full-history table chunks it");
+    let failed =
+        block_on(
+            db.apply_catalogue_checked(change(version(true, "one")), &[], async |db| {
+                let refused = write(db, 2).await.expect_err("latest-only now");
+                assert!(refused.message.contains("latest-only table"), "{refused:?}");
+                Err(refused)
+            }),
+        );
+    failed.expect_err("the check fails the change");
+    block_on(db.apply_catalogue(change(version(false, "two")))).unwrap();
+    block_on(write(&db, 3)).expect("no version makes `notes` latest-only");
+}

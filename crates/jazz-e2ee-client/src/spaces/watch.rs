@@ -1014,7 +1014,7 @@ impl E2eeClient {
             // Rows written under a refused creation's key, now that the real
             // key may be held (protocol §3.2).
             if state.is_ok()
-                && self.holds_refused_key(&space)
+                && self.may_need_repair(&space)
                 && let Err(error) = self.repair_auto(db, &space).await
             {
                 state = Err(error);
