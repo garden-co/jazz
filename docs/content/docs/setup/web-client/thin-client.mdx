@@ -211,7 +211,8 @@ For writes that survive a reload, [upgrade to local-first](#upgrading-to-local-f
 To keep initial loading fast, start with the thin client and upgrade to the local-first client
 when it's needed. Hand the provider a loader to upgrade in the background after the first load, or
 call `upgradeToLocalFirst` when your app needs it (below). The session keeps the same `Db`: live queries and listeners carry on, restarting from the
-local-first client's first result, and the thin client's pending writes finish first:
+local-first client's first result. Writes still pending at the upgrade are sent from memory, not
+stored on the device, so they can be lost if the page closes before the server answers:
 
 ```tsx
 <JazzProvider config={{ serverUrl: "/jazz", client: () => import("jazz-tools/local-first") }}>
