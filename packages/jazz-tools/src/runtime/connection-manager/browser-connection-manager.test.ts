@@ -2015,6 +2015,497 @@ describe("BrowserConnectionManager in the back/forward cache", () => {
   });
 });
 
+describe("BrowserConnectionManager keeps to the app's last disconnect() or reconnect()", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", page);
+  });
+  afterEach(() => {
+    pageCacheForTest.reset();
+    vi.unstubAllGlobals();
+  });
+
+  /** A tab whose worker connections go online when they open, as real ones do. */
+  async function tab() {
+    const fixture = await leasedManagerFixture();
+    const { manager } = fixture;
+    const links: { online: boolean; dead: boolean }[] = [];
+    const workersToCome: "dead"[] = [];
+    const track = (connection: BrowserWorkerConnection) => {
+      const link = { online: true, dead: workersToCome.shift() === "dead" };
+      links.push(link);
+      const set = (online: boolean) => async () => {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        if (link.dead) {
+          const gone = new BrowserWorkerUnresponsiveError();
+          fixture.fail(gone);
+          throw gone;
+        }
+        link.online = online;
+      };
+      connection.disconnect = vi.fn(set(false));
+      connection.reconnect = vi.fn(set(true));
+      connection.leaveForPageCache = () => true;
+      return connection;
+    };
+    track(fixture.createConnection.mock.results[0]!.value as BrowserWorkerConnection);
+    const open = fixture.createConnection.getMockImplementation()!;
+    fixture.createConnection.mockImplementation((context) => track(open(context)));
+    const steps: Record<string, () => void> = {
+      disconnect: () => calls.push(manager.disconnect()),
+      reconnect: () => calls.push(manager.reconnect()),
+      leave: () => fire("pagehide", true),
+      return: () => fire("pageshow", true),
+      tick: () => undefined,
+      crash: () => fixture.fail(new Error("the worker is gone")),
+      die: () => (links.at(-1)!.dead = true),
+    };
+    const calls: Promise<void>[] = [];
+    return {
+      manager,
+      links,
+      workersToCome,
+      /**
+       * Take `path`'s steps in order; `...` lets what they started finish, and
+       * `tick` lets it get one step further.
+       */
+      async take(path: string) {
+        for (const step of path.split(" ")) {
+          if (step === "...") await new Promise((resolve) => setTimeout(resolve, 20));
+          else steps[step]!();
+          if (step === "tick") await Promise.resolve();
+        }
+        await Promise.all(calls);
+        await pageCacheForTest.returned();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return {
+          connections: links.length,
+          online: links.at(-1)!.online,
+          offlineByApp: manager.isExplicitlyOffline(),
+        };
+      },
+      async finish() {
+        fixture.allowFinish();
+        fixture.host.phase = "closing";
+        await manager.shutdown().catch(() => undefined);
+      },
+    };
+  }
+
+  const online = { connections: 2, online: true, offlineByApp: false };
+  const offline = { connections: 2, online: false, offlineByApp: true };
+
+  it.each([
+    // The page comes back while the app reconnects.
+    ["disconnect ... leave reconnect return", online],
+    ["disconnect ... leave return reconnect", online],
+    ["disconnect ... leave return ... reconnect", online],
+    ["leave disconnect reconnect return", online],
+    ["disconnect leave return reconnect", online],
+    // It comes back while the app disconnects.
+    ["leave disconnect return", offline],
+    ["leave return disconnect", offline],
+    ["leave disconnect tick return", offline],
+    ["disconnect ... leave reconnect disconnect return", offline],
+    ["disconnect ... leave reconnect return disconnect", offline],
+    ["disconnect ... leave return ...", offline],
+    // Several quick calls.
+    ["disconnect ... leave reconnect disconnect reconnect return", online],
+    ["disconnect ... leave reconnect return disconnect reconnect", online],
+    ["leave disconnect reconnect return disconnect", offline],
+    // The worker is gone, and reconnecting starts another.
+    ["disconnect ... crash reconnect", online],
+    ["disconnect ... crash reconnect disconnect", offline],
+    ["disconnect ... crash reconnect disconnect reconnect", online],
+    // The worker is gone, and the call is what finds out.
+    ["disconnect ... die reconnect", online],
+    ["die disconnect", offline],
+    ["disconnect ... die reconnect disconnect", offline],
+    ["die disconnect reconnect", online],
+  ])("%s", async (path, end) => {
+    const app = await tab();
+    try {
+      expect(await app.take(path)).toEqual(end);
+    } finally {
+      await app.finish();
+    }
+  });
+
+  it.each([
+    ["disconnect ... die", "reconnect", true],
+    ["die", "disconnect", false],
+  ] as const)(
+    "after %s, %s fails if the next worker is dead too, and holds once one answers",
+    async (path, call, online) => {
+      const app = await tab();
+      try {
+        await app.take(path);
+        app.workersToCome.push("dead");
+        await expect(app.manager[call]()).rejects.toThrow(BrowserWorkerUnresponsiveError);
+        await vi.waitFor(() => expect(app.links).toHaveLength(3), 5_000);
+        await vi.waitFor(() => expect(app.links[2]!.online).toBe(online));
+        expect(app.manager.isExplicitlyOffline()).toBe(!online);
+      } finally {
+        await app.finish();
+      }
+    },
+  );
+});
+
+describe("BrowserConnectionManager in tabs that share a worker", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", page);
+  });
+  afterEach(() => {
+    pageCacheForTest.reset();
+    vi.unstubAllGlobals();
+  });
+
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  type FakeWorker = {
+    alive: boolean;
+    offline: boolean;
+    chosen: boolean;
+    tabs: Set<BrowserWorkerConnectionContext>;
+  };
+
+  /**
+   * A store's worker, as `jazz-broker-worker-core` treats its tabs: all are
+   * offline or none, and a dead worker's successor knows nothing of it.
+   * `older`: one from before a tab could repeat an earlier disconnect.
+   */
+  function sharedStore(older = false) {
+    const start = (): FakeWorker => ({
+      alive: true,
+      offline: false,
+      chosen: false,
+      tabs: new Set(),
+    });
+    const store = { worker: start(), delay: 1 };
+    const attach = (
+      connection: BrowserWorkerConnection,
+      context: BrowserWorkerConnectionContext,
+      cached: boolean,
+    ) => {
+      if (!store.worker.alive) store.worker = start();
+      const worker = store.worker;
+      const answer = async () => {
+        await pause(store.delay);
+        if (worker.alive) return;
+        const gone = new BrowserWorkerUnresponsiveError("the worker is gone");
+        context.onFailure?.(gone);
+        throw gone;
+      };
+      const choose = (offline: boolean) => {
+        worker.offline = offline;
+        worker.chosen = true;
+        // A message to a tab takes a moment, like one from it.
+        for (const tab of worker.tabs)
+          setTimeout(() => tab.onExplicitOfflineChange?.(offline), store.delay);
+      };
+      worker.tabs.add(context);
+      connection.ready = async () => {
+        await pause(1);
+        if (worker.offline || (worker.chosen && !older))
+          context.onExplicitOfflineChange?.(worker.offline);
+      };
+      connection.disconnect = vi.fn(async (options?: { repeat?: true }) => {
+        await answer();
+        if (options?.repeat && worker.chosen && !older)
+          context.onExplicitOfflineChange?.(worker.offline);
+        else choose(true);
+      });
+      connection.reconnect = vi.fn(async () => {
+        await answer();
+        choose(false);
+      });
+      connection.leaveForPageCache = () => {
+        if (cached) worker.tabs.delete(context);
+        return cached;
+      };
+      return connection;
+    };
+    return {
+      store,
+      attach,
+      /** Opens a tab; `cached`: its page is the one that leaves and returns. */
+      async tab(cached = false) {
+        const fixture = await leasedManagerFixture();
+        attach(
+          fixture.createConnection.mock.results[0]!.value as BrowserWorkerConnection,
+          fixture.contexts[0]!,
+          cached,
+        );
+        const open = fixture.createConnection.getMockImplementation()!;
+        fixture.createConnection.mockImplementation((context) =>
+          attach(open(context), context, cached),
+        );
+        return {
+          ...fixture,
+          offline: () => fixture.manager.isExplicitlyOffline(),
+          /** The tab replaces its connection now, as its worker is gone. */
+          rejoin: () => {
+            fixture.contexts.at(-1)!.onFailure?.(new BrowserWorkerUnresponsiveError("gone"));
+            (fixture.manager as unknown as { reopenFailedFollower(): void }).reopenFailedFollower();
+          },
+          noticeDeadWorker: () =>
+            fixture.contexts.at(-1)!.onFailure?.(new BrowserWorkerUnresponsiveError("gone")),
+          async finish() {
+            fixture.allowFinish();
+            fixture.host.phase = "closing";
+            await fixture.manager.shutdown().catch(() => undefined);
+          },
+        };
+      },
+    };
+  }
+
+  it("stay online when one that was offline returns from the page cache after another reconnected", async () => {
+    const { store, tab } = sharedStore();
+    const alice = await tab();
+    const bob = await tab(true);
+    try {
+      await alice.manager.disconnect();
+      await vi.waitFor(() => expect(bob.offline()).toBe(true));
+      fire("pagehide", true);
+      await alice.manager.reconnect();
+      fire("pageshow", true);
+      await pause(40);
+      expect([store.worker.offline, alice.offline(), bob.offline()]).toEqual([false, false, false]);
+    } finally {
+      await alice.finish();
+      await bob.finish();
+    }
+  });
+
+  it("stay online when one notices the dead worker only after another reconnected", async () => {
+    const { store, tab } = sharedStore();
+    const alice = await tab();
+    const bob = await tab();
+    try {
+      await alice.manager.disconnect();
+      await vi.waitFor(() => expect(bob.offline()).toBe(true));
+      store.worker.alive = false;
+      await alice.manager.reconnect();
+      bob.noticeDeadWorker();
+      await vi.waitFor(() => expect(bob.createConnection).toHaveBeenCalledTimes(2));
+      await pause(40);
+      expect([store.worker.offline, alice.offline(), bob.offline()]).toEqual([false, false, false]);
+    } finally {
+      await alice.finish();
+      await bob.finish();
+    }
+  });
+
+  it.each([0, 2, 3, 4, 5, 6, 7, 8, 10])(
+    "stay online when one joins the new worker %d ms after another started to reconnect",
+    async (at) => {
+      const { store, tab } = sharedStore();
+      const alice = await tab();
+      const bob = await tab();
+      try {
+        await alice.manager.disconnect();
+        await vi.waitFor(() => expect(bob.offline()).toBe(true));
+        store.delay = 3;
+        store.worker.alive = false;
+        const back = alice.manager.reconnect();
+        await pause(at);
+        bob.rejoin();
+        await back;
+        await pause(40);
+        expect([store.worker.offline, alice.offline(), bob.offline()]).toEqual([
+          false,
+          false,
+          false,
+        ]);
+      } finally {
+        await alice.finish();
+        await bob.finish();
+      }
+    },
+  );
+
+  it("go offline when the one that returns called disconnect last", async () => {
+    const { store, tab } = sharedStore();
+    const alice = await tab();
+    const bob = await tab(true);
+    try {
+      await alice.manager.disconnect();
+      await vi.waitFor(() => expect(bob.offline()).toBe(true));
+      fire("pagehide", true);
+      await alice.manager.reconnect();
+      const last = bob.manager.disconnect();
+      fire("pageshow", true);
+      await last;
+      await pause(40);
+      expect([store.worker.offline, alice.offline(), bob.offline()]).toEqual([true, true, true]);
+    } finally {
+      await alice.finish();
+      await bob.finish();
+    }
+  });
+
+  it("stay online when one joins whose disconnect failed before another reconnected", async () => {
+    const { store, tab } = sharedStore();
+    const alice = await tab();
+    const bob = await tab();
+    try {
+      store.worker.alive = false;
+      const open = alice.createConnection.getMockImplementation()!;
+      alice.createConnection.mockImplementationOnce((context) => {
+        const connection = open(context);
+        store.worker.alive = false;
+        return connection;
+      });
+      await expect(alice.manager.disconnect()).rejects.toThrow("the worker is gone");
+      await bob.manager.reconnect();
+      await vi.waitFor(() => expect(alice.createConnection).toHaveBeenCalledTimes(3));
+      await pause(40);
+      expect([store.worker.offline, alice.offline(), bob.offline()]).toEqual([false, false, false]);
+    } finally {
+      await alice.finish();
+      await bob.finish();
+    }
+  });
+
+  it("go offline when one that called disconnect before it opened joins", async () => {
+    const { store, attach, tab } = sharedStore();
+    const alice = await tab();
+    try {
+      // So the worker tells who joins that it is online.
+      await alice.manager.reconnect();
+      const bob = new BrowserConnectionManager({
+        config: { serverUrl: "https://example.test" },
+        phase: "open",
+        draining: false,
+        runtimeSource: {
+          createBrowserWorkerConnection: (context: BrowserWorkerConnectionContext) =>
+            attach({ ...alice.connection }, context, false),
+        },
+        markUnauthenticated: vi.fn(),
+        clearAuthError: vi.fn(),
+        clearAuthenticatedInspectorLocalReads: vi.fn(),
+      } as unknown as DbForConnection);
+      const told: boolean[] = [];
+      bob.onExplicitOfflineChange(
+        (offline) => told.push(offline),
+        new AbortController().signal,
+      );
+      await bob.disconnect();
+      (
+        bob as unknown as {
+          onClientCreated(input: { schemaKey: string; schema: object; client: JazzClient }): void;
+        }
+      ).onClientCreated({ schemaKey: "empty", schema: {}, client: {} as JazzClient });
+      await pause(40);
+      expect([store.worker.offline, alice.offline(), bob.isExplicitlyOffline()]).toEqual([
+        true,
+        true,
+        true,
+      ]);
+      expect(told).not.toContain(false);
+    } finally {
+      await alice.finish();
+    }
+  });
+
+  it("stay offline with a new worker when nobody reconnected", async () => {
+    const { store, tab } = sharedStore();
+    const alice = await tab();
+    const bob = await tab();
+    try {
+      await alice.manager.disconnect();
+      await vi.waitFor(() => expect(bob.offline()).toBe(true));
+      store.worker.alive = false;
+      alice.noticeDeadWorker();
+      bob.noticeDeadWorker();
+      await vi.waitFor(() => expect(store.worker.chosen).toBe(true));
+      await pause(40);
+      expect([store.worker.offline, alice.offline(), bob.offline()]).toEqual([true, true, true]);
+    } finally {
+      await alice.finish();
+      await bob.finish();
+    }
+  });
+
+  it("follow one tab's last call with a worker of an older release", async () => {
+    const { store, tab } = sharedStore(true);
+    const alice = await tab(true);
+    try {
+      await alice.manager.disconnect();
+      fire("pagehide", true);
+      const back = alice.manager.reconnect();
+      fire("pageshow", true);
+      await back;
+      await pause(40);
+      expect([store.worker.offline, alice.offline()]).toEqual([false, false]);
+      await alice.manager.disconnect();
+      fire("pagehide", true);
+      fire("pageshow", true);
+      await pause(40);
+      expect([store.worker.offline, alice.offline()]).toEqual([true, true]);
+    } finally {
+      await alice.finish();
+    }
+  });
+
+  it("tells status listeners what holds after a call that found no live worker", async () => {
+    const { store, tab } = sharedStore();
+    const alice = await tab();
+    try {
+      await alice.manager.disconnect();
+      const told: boolean[] = [];
+      alice.manager.onExplicitOfflineChange(
+        (offline) => told.push(offline),
+        new AbortController().signal,
+      );
+      store.worker.alive = false;
+      const open = alice.createConnection.getMockImplementation()!;
+      alice.createConnection.mockImplementationOnce((context) => {
+        const connection = open(context);
+        store.worker.alive = false;
+        return connection;
+      });
+      await expect(alice.manager.reconnect()).rejects.toThrow("the worker is gone");
+      expect(told.at(-1)).toBe(false);
+    } finally {
+      await alice.finish();
+    }
+  });
+
+  it.each(
+    (["disconnect", "reconnect"] as const).flatMap((call) =>
+      (["shutdown", "reset"] as const).flatMap((event) =>
+        [0, 2, 5].map((at) => [call, event, at] as const),
+      ),
+    ),
+  )("a %s that is replacing a dead worker ends on a %s %d ms later", async (call, event, at) => {
+    const { store, tab } = sharedStore();
+    store.delay = 3;
+    const alice = await tab();
+    try {
+      if (call === "reconnect") await alice.manager.disconnect();
+      store.worker.alive = false;
+      const before = alice.createConnection.mock.calls.length;
+      const called = alice.manager[call]().catch(() => undefined);
+      await vi.waitFor(() =>
+        expect(alice.createConnection.mock.calls.length).toBeGreaterThan(before),
+      );
+      await pause(at);
+      alice.allowFinish();
+      let ended: Promise<unknown> = Promise.resolve();
+      if (event === "shutdown") {
+        alice.host.phase = "closing";
+        ended = alice.manager.shutdown().catch(() => undefined);
+      } else alice.contexts.at(-1)!.onStorageReset?.(1);
+      await Promise.all([called, ended]);
+      await pause(20);
+      expect(alice.createConnection.mock.calls.length).toBe(before + 1);
+    } finally {
+      await alice.finish();
+    }
+  });
+});
+
 describe("BrowserConnectionManager and a newer build of the app", () => {
   afterEach(() => setNewerBuildHandler(undefined));
 

@@ -626,7 +626,13 @@ export type BrowserFollowerPortRequest =
     }
   | { type: "update-auth"; authJson: string; sessionClaims: Record<string, unknown> }
   | { type: "wait-server"; id: number }
-  | { type: "disconnect"; id: number }
+  /**
+   * `repeat`: the tab was offline before it joined this worker. Another tab
+   * may have reconnected since, so it counts only while no tab has asked this
+   * worker to disconnect or reconnect; the worker answers with a
+   * `transport-state` either way.
+   */
+  | { type: "disconnect"; id: number; repeat?: true }
   | { type: "flush-local"; id: number }
   | { type: "flush-pending-writes"; id: number }
   | { type: "flush-local-observed" }
