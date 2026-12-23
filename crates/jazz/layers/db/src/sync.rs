@@ -10141,8 +10141,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Seal what this connection's upstream attested whole (SPEC 8.10): over
     /// a link with `FEATURE_ATTESTED_TABLES`, with the upstream's whole
-    /// catalogue here, none of it skipped and all of it a version
-    /// v2.0.0-beta.0 reads. Versions are never removed from a catalogue and
+    /// catalogue here, none of it skipped and all of it versions every older
+    /// build reads ([`crate::unknown::older_reads`]). Versions are never removed from a catalogue and
     /// the namespace is pinned, so no build can have stripped a cell of
     /// these tables' rows, whatever wrote them before.
     pub(crate) async fn seal_attested(&self) -> Result<(), Error> {
@@ -10162,6 +10162,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 return Ok(());
             }
             let (owner, admitted) = (self.owner(), self.admitted());
+            let names = self.names();
             let read = |version: &[u8; 16]| {
                 let version = crate::ids::SchemaVersionId::from_bytes(*version);
                 let schema = if version == owner.version {
@@ -10172,7 +10173,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         .find(|(id, _)| *id == version)
                         .map(|(_, schema)| schema)
                 };
-                schema.is_some_and(crate::beta0::reads)
+                schema.is_some_and(|schema| crate::unknown::older_reads(&names, schema))
             };
             if !client.upstream_confirmed.iter().all(read) {
                 return Ok(());

@@ -56,12 +56,24 @@ async fn filled_with<Driver: SqlConnection + Send>(
     .map_err(storage)
 }
 
+/// Whether every older build was sent `schema`'s version and could read it,
+/// so that none stored its rows without a column it introduces. One that
+/// reads a null as a default (SPEC 10.11) is no version beta.0 lacks the
+/// types for, but an authority keeps it from a peer without null defaults,
+/// whose rows it still sends.
+pub(crate) fn older_reads(
+    names: &crate::names::Names,
+    schema: &jazz_model::schema::JazzSchema,
+) -> bool {
+    !names.null_defaults().read_by(&schema.version_id()) && crate::beta0::reads(schema)
+}
+
 /// `schema`'s version is about to be admitted here, its DDL not yet run.
-/// If beta.0 could not read it, each column it introduces is unknown in
+/// If an older build may have lacked it ([`older_reads`]), each column it introduces is unknown in
 /// every version held that could have been stripped of it: every one, or,
 /// where a later version already added the column, those holding what
 /// adding it filled in. A column it keeps from an earlier version, and a
-/// version beta.0 reads, mark nothing.
+/// version every older build reads, mark nothing.
 pub(crate) async fn learn<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     names: &crate::names::Names,
@@ -69,7 +81,7 @@ pub(crate) async fn learn<Driver: SqlConnection + Send>(
 ) -> Result<(), Error> {
     if crate::whole::older_build()
         || names.get(&schema.version).is_some()
-        || crate::beta0::reads(&schema.jazz)
+        || older_reads(names, &schema.jazz)
         || !is_replica(conn).await?
     {
         return Ok(());
