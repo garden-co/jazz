@@ -229,6 +229,25 @@ impl Query {
         query
     }
 
+    /// Reads `columns` too (magic columns such as `$createdAt`), after
+    /// what it reads already: the selected columns, or every stored column.
+    pub fn select_also<S: Into<String>>(self, columns: impl IntoIterator<Item = S>) -> Self {
+        let mut query = self.refuse_on_union("select(...)");
+        let mut selected = query
+            .query
+            .select
+            .take()
+            .unwrap_or_else(|| query.columns.clone());
+        for column in columns {
+            let column = column.into();
+            if !selected.contains(&column) {
+                selected.push(column);
+            }
+        }
+        query.query.select = Some(selected);
+        query
+    }
+
     /// Includes rows with each row, as `subquery` (named by its
     /// `column_name`) reads them: see [`Query::into_include`].
     pub fn include(self, subquery: Result<ArraySubquery>) -> Self {

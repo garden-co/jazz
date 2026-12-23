@@ -46,6 +46,13 @@ export interface RuntimeSourcesConfig {
   /** @internal Stable identity for an in-memory WASM input sent to a worker. */
   workerWasmAssetIdentity?: string;
 
+  /**
+   * @internal The WASM build a page's broker worker loads: `"plain"` (no
+   * end-to-end encryption) for an app that declares none, unset for the full
+   * build. Part of the worker realm's name, so a realm hosts one build.
+   */
+  wasmVariant?: "plain";
+
   /** @internal Pre-attached worker peer used by the same-origin inspector. */
   browserWorkerPort?: MessagePort;
 
@@ -111,6 +118,8 @@ export interface PublicSession {
 export interface AppContext {
   /** @internal Registry-admitted account supplied by an account handle. */
   accountId?: string;
+  /** @internal The app id a device account was founded under (see `DbConfig.localFirstFounding`). */
+  localFirstFounding?: string;
   /** Application identifier (used for isolation) */
   appId: string;
 

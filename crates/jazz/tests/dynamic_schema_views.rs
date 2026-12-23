@@ -1,4 +1,5 @@
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use jazz::db::{Db, DbConfig, DbIdentity, SeededRowIdSource};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -81,6 +82,7 @@ fn metadata_schema(
                 .map(|columns| columns.into_iter().map(Into::into).collect()),
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
             specialised_indexes: Vec::new(),
@@ -612,7 +614,7 @@ mod executing_policy_context {
         .len()
     }
     fn pinned(db: &Db, bundle: &jazz::catalogue::BundleId) -> Db {
-        db.pinned_view(db.current_schema().version_id(), Some(bundle))
+        block_on(db.pinned_view(db.current_schema().version_id(), Some(bundle)))
             .unwrap()
             .unwrap()
     }
@@ -660,7 +662,10 @@ mod executing_policy_context {
         let governed = db.governed_view(db.current_schema().version_id()).unwrap();
         let pinned = pinned(&db, &bundle);
         let opts = InsertOptions {
-            identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([1; 16])),
+            identity: WriteIdentity::session(
+                AuthorSubject::for_test_bytes([1; 16]),
+                Default::default(),
+            ),
             ..Default::default()
         };
         let cells = [("body".into(), Value::String("new note".into()))].into();

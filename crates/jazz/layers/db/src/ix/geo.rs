@@ -7,15 +7,15 @@
 //! the squared chord distance (also its score, smaller-better), a box by
 //! the stored degrees (score 0, so rows order by id).
 
-use crate::storage::Storage;
+use crate::storage::{SqlConnection, Storage, params};
 use jazz_index::geo::{self, GeoError};
 
 use super::{Candidates, Cell, Kind, shadow};
 use crate::options::{Error, ErrorCode};
 use crate::query::IndexOp;
-use crate::values::{Sql, quote, storage};
+use crate::values::{Sql, quote};
 
-pub(super) struct Geo;
+pub(crate) struct Geo;
 
 fn query_error(error: GeoError) -> Error {
     Error::new(ErrorCode::Query, error.to_string())
@@ -36,17 +36,15 @@ impl Kind for Geo {
         )
     }
 
-    fn write(
+    async fn write<Driver: SqlConnection>(
         &self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         prefix: &str,
         rid: i64,
         cells: Option<&[Cell]>,
     ) -> Result<(), Error> {
         let table = quote(&shadow(prefix, "geo"));
-        conn.prepare_cached(&format!("DELETE FROM {table} WHERE rid = ?1"))
-            .and_then(|mut s| s.execute([rid]))
-            .map_err(storage)?;
+        super::run(conn, &format!("DELETE FROM {table} WHERE rid = ?1"), [rid]).await?;
         let Some([Cell::Bytes(bytes)]) = cells else {
             return Ok(());
         };
@@ -60,11 +58,9 @@ impl Kind for Geo {
             return Ok(());
         };
         let [x, y, z] = point.unit;
-        conn.prepare_cached(&format!(
+        super::run(conn, &format!(
             "INSERT INTO {table} (rid, cell, lat, lng, x, y, z) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
-        ))
-        .and_then(|mut s| s.execute(crate::storage::params![rid, point.cell, lat, lng, x, y, z]))
-        .map_err(storage)?;
+        ), params![rid, point.cell, lat, lng, x, y, z]).await?;
         Ok(())
     }
 

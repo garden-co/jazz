@@ -1,6 +1,7 @@
 //! `vector(n)` columns (SPEC 20.1): `n` binary32 values carried as their
 //! `f32le/1` bytes, read back exactly, refused at admission when the length
 //! is wrong or an element is NaN or infinite.
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 
 use crate::common;

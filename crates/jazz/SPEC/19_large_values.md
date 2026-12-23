@@ -212,7 +212,9 @@ prepared into nodes before the write (streaming for `insert_streaming_value`
 and the binding upload APIs). Those nodes are held by an upload lease
 (`_jazz_lv_upload`) or, when pushed by a client, by a receipt
 (`_jazz_lv_receipt`) until the commit referencing them lands or the staging
-maximum age passes. A streamed value staged in an open transaction keeps its
+maximum age passes. A relay keeps every receipt while it has a commit left to
+upload: one it has not applied (SPEC 8 §8.2) holds its nodes by nothing else.
+A streamed value staged in an open transaction keeps its
 upload lease in the transaction until the transaction commits or is
 abandoned; a commit whose lease expired meanwhile is refused, since its nodes
 may be gone.
@@ -332,6 +334,17 @@ not in the browser: its WASM SQLite is built without FTS5 (#5516). An FTS5
 index therefore can't be the browser's answer; that target needs FTS5 back in
 its build or an index made of ordinary tables.
 
+Sync follows these rules too. A row image carries a chunked cell as its
+descriptor (§19.8), which names no stored value. When the server keys a written
+row's watches, or follows a shipped row's correlations to the rows that support
+it, a chunked cell stands for each cell the store holds its value as: every
+epoch over its tree whose edits begin with its tail. The rows SQL joins to it
+are among them, and the only extra rows woken or followed hold the same value.
+A deleted row's chunked cell may name no cell any more, so local fan-out wakes
+every live query that the row could have changed. No path reads a chunked cell
+as NULL: the conversion from an image cell to a stored value refuses one
+(jazz#6591).
+
 The only Rust-side query work on chunked values is reading them: whole
 projections, partial selections (19.12), splices and deltas. Every query,
 trigger and schema object uses only SQLite built-ins and runs on any SQLite,
@@ -420,7 +433,10 @@ preceded
 by every node of its tree not under that version's trees, pushed under the
 writer's receipt (§19.4). Nodes the authority holds for others are pushed
 anyway: deduplication is silent. A node the client lacks (a value copied
-from a row it holds only partly) is fetched first, and the commit waits.
+from a row it holds only partly) is fetched first, and the commit waits. A
+session's commit never waits at its relay, which may lack the version the
+commit names or hold only part of its trees: the relay pushes the nodes the
+session pushed, and the authority rejects the commit if it lacks another.
 
 **Relays.** A relay resolves its sessions' deltas against its own store and
 re-encodes against what its upstream link knows, per direction, as above. A
@@ -472,7 +488,11 @@ that the receiver holds, named by its seq.
   stays unreadable. A relay judges "current" by its own store, which may
   lag its upstream: a version superseded upstream but not yet at the relay
   is current there, and the upstream judges again when the relay forwards
-  the pull.
+  the pull. This is the omitted history rule; a table that declares
+  `readHistory` (ch. 7.6, `INV-RLS-27`) has its superseded versions' chunks
+  pulled under that rule instead, so a version's chunks are readable exactly
+  when `history.<table>` lists it. The current version is always read under
+  `read` alone.
 - **Concurrent writes over a version read later.** The same rule governs a
   writer's delta bases and access proofs. A writer granted access after the
   row's last write bases its edit on the version it holds; when another
@@ -482,7 +502,10 @@ that the receiver holds, named by its seq.
   The commit's content says nothing about when it was staged: the authority
   trusts only its own history of the base and the grants, so naming a
   version superseded before the grant is refused (`WriteRejected`) as
-  before.
+  before. Naming a base is not reading history: a base is accepted when the
+  table's history rule lets the writer read it, or under the span rule
+  above whatever the history rule says (ch. 7.6). So concurrent edits
+  merge the same way under `readHistory: false`.
 - **No existence oracle.** The server never tells a client it already holds a
   node the client cannot read: an unreadable pull is answered as absent, and
   uploads are never skipped on the server's word. Deduplication is silent.
@@ -544,7 +567,13 @@ read fails as missing chunks, the leaf is fetched, and the read runs again.
 One-shot reads and writes on `Db` await the fetch; subscriptions refresh after
 the tick that fetched; a server holds a session's messages that need such
 leaves and serves them in order once they arrive, never refusing a commit for
-it. A file that moved leaves refuses to open without its chunk store; a file
+it. Fanning a tick out works the same way: whether a written row (or, as a
+branch view opens, a head row) masks a base row in a session's view is
+judged by reading the base row, and when its leaves are not here yet, the
+masking waits for them, for that session and row alone. The tick goes on,
+every other session is served in it, and the masking goes out on the first
+tick after the leaves arrive. A
+file that moved leaves refuses to open without its chunk store; a file
 first opened with one queues every leaf it holds.
 
 `INV-CONTENT-9`: a chunk store holds only leaf bytes. Metadata commits with
@@ -699,18 +728,37 @@ repeated diffs in one transaction compose into one version. The row read counts
 as a transaction point read, so a serializable transaction conflicts if the row
 changes before commit; in a mergeable transaction the diffed column is authored
 like any patched column: last-writer-wins at commit, or merged with concurrent
-edits when the column is text-merging (ch. 4 §4.3, `INV-HIST-24`). Branch views
-reject `applyDiffs` explicitly, as do React Native transactions until its
-foreground codec carries the descriptor.
+edits when the column is text-merging (ch. 4 §4.3, `INV-HIST-24`). React Native
+transactions reject `applyDiffs` explicitly until its foreground codec carries
+the descriptor.
+
+Through a branch view (ch. 11 §11.4), `applyDiffs` and `editedFrom` apply to
+the value the view shows for the row: the head's own value when the head has
+a version of it, else the base's (a live base's current value, a frozen
+base's value at its cut). Editing an inherited value copies the row on write
+into the head, exactly as a whole-value update does: its first version is an
+edit of the base's tree (§19.4, a branch's first divergent edit), whose
+chunked values travel as trees rather than deltas over the base's image, so
+a replica that never held the base reads it. From then on the head masks the
+base: later base edits do not flow into the head. A head deletion hides the
+row, so the edit fails rather than reading the base beneath it. A branched
+table needs a branch view for these edits; outside one a row id names no one
+branch-local row. The thin client carries the view in
+`UpdateLargeValuesWithOptions` (ch. 8 §8.14), only to a server that
+negotiated it, and React Native in an append-only foreground command; a
+server or native build without them refuses the edit explicitly rather than
+writing the root. React Native transactions still refuse partial-value
+updates, as above. Range reads, JSON pointer reads and deltas of branched
+tables remain unsupported.
 
 `update` also takes `editedFrom`, the value each text-merge column was
 edited from, lowered to a `text_edit` descriptor (`kind: "text_edit"`,
 `column`, `text`, `edited_from`) that the store merges over the value it
 holds (ch. 4 §4.3). It needs no coordinates, but travels the same
-partial-value path, with the same limits: branch views refuse it, as do
-React Native transactions and, in the native runtime, a session or
-attributed write outside a transaction, each explicitly as not supported
-yet. TypeScript refuses `editedFrom` on a column with its own transform,
+partial-value path, with the same limits: React Native transactions and,
+in the native runtime, a session or attributed write outside a transaction
+refuse it, each explicitly as not supported yet. Through a branch view it
+merges over the value the view shows, as above. TypeScript refuses `editedFrom` on a column with its own transform,
 and `upsert` and the streaming writes do not take it. A column left
 `undefined` in `editedFrom` is written as a plain value.
 

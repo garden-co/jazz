@@ -3,8 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { WasmSchema } from "../drivers/types.js";
 import {
   isWhereBySingleField,
-  matchesResidual,
-  paginateList,
+  jazzWhereOperator,
   planBetterAuthQuery,
   UnsupportedBetterAuthQueryError,
 } from "./utils.js";
@@ -248,14 +247,7 @@ describe("planBetterAuthQuery", () => {
     ).toBe(true);
   });
 
-  it("rejects OR connectors and unsupported operators", () => {
-    expect(
-      isQuerySupported(tableSchema, [
-        { field: "age", operator: "gte", value: 18, connector: "AND", mode: "sensitive" },
-        { field: "active", operator: "eq", value: true, connector: "OR", mode: "sensitive" },
-      ]),
-    ).toBe(false);
-
+  it("rejects unsupported operators", () => {
     expect(
       isQuerySupported(tableSchema, [
         { field: "id", operator: "contains", value: "row", connector: "AND", mode: "sensitive" },
@@ -267,8 +259,7 @@ describe("planBetterAuthQuery", () => {
     const refusal = (() => {
       try {
         planBetterAuthQuery("better_auth_user", tableSchema, [
-          { field: "age", operator: "gte", value: 18, connector: "AND", mode: "sensitive" },
-          { field: "active", operator: "eq", value: true, connector: "OR", mode: "sensitive" },
+          { field: "id", operator: "contains", value: "row", connector: "AND", mode: "sensitive" },
         ]);
       } catch (error) {
         return error as UnsupportedBetterAuthQueryError;
@@ -276,21 +267,34 @@ describe("planBetterAuthQuery", () => {
     })();
     expect(refusal?.code).toBe("unsupported_better_auth_query");
     expect(refusal?.message).toBe(
-      'Reading "better_auth_user" with an OR connector is not supported by the Jazz Better Auth adapter yet',
+      'Reading "better_auth_user" with "contains" on "id" is not supported by the Jazz Better Auth adapter yet',
     );
   });
 
-  it("ignores the connector on the first condition, which joins nothing", () => {
-    expect(
-      isQuerySupported(tableSchema, [
-        { field: "age", operator: "gte", value: 18, connector: "OR", mode: "sensitive" },
-      ]),
-    ).toBe(true);
-  });
-
-  it("lowers starts_with and ends_with to contains plus an exact residual check", () => {
+  // As Better Auth's SQL adapters (Kysely, Drizzle, Prisma) read a `where`:
+  // every AND clause holds, and at least one OR clause, wherever it stands.
+  it("splits AND clauses from OR clauses, wherever they stand", () => {
     const where: NormalizedWhere[] = [
       { field: "age", operator: "gte", value: 18, connector: "AND", mode: "sensitive" },
+      { field: "active", operator: "eq", value: true, connector: "OR", mode: "sensitive" },
+      { field: "age", operator: "lt", value: 65, connector: "AND", mode: "sensitive" },
+      {
+        field: "email_address",
+        operator: "eq",
+        value: "a@b.c",
+        connector: "OR",
+        mode: "sensitive",
+      },
+    ];
+
+    expect(planBetterAuthQuery("t", tableSchema, where)).toEqual({
+      and: [where[0], where[2]],
+      or: [where[1], where[3]],
+    });
+  });
+
+  it("passes starts_with and ends_with to the engine on text columns", () => {
+    const where: NormalizedWhere[] = [
       {
         field: "email_address",
         operator: "starts_with",
@@ -307,22 +311,12 @@ describe("planBetterAuthQuery", () => {
       },
     ];
 
-    const plan = planBetterAuthQuery("t", tableSchema, where);
-
-    expect(plan.conditions.map(({ field, operator, value }) => [field, operator, value])).toEqual([
-      ["age", "gte", 18],
-      ["email_address", "contains", "ali"],
-      ["email_address", "contains", ".com"],
-    ]);
-    expect(plan.residual).toEqual([where[1], where[2]]);
-    expect(matchesResidual({ email_address: "alice@x.com" }, plan.residual)).toBe(true);
-    // `contains` matches these; the residual must not.
-    expect(matchesResidual({ email_address: "bali@x.com" }, plan.residual)).toBe(false);
-    expect(matchesResidual({ email_address: "alice@x.com.au" }, plan.residual)).toBe(false);
-    expect(matchesResidual({ email_address: null }, plan.residual)).toBe(false);
+    expect(planBetterAuthQuery("t", tableSchema, where)).toEqual({ and: where, or: [] });
+    expect(jazzWhereOperator("starts_with")).toBe("startsWith");
+    expect(jazzWhereOperator("ends_with")).toBe("endsWith");
   });
 
-  it("rejects starts_with and ends_with where contains is unsupported", () => {
+  it("rejects starts_with and ends_with off text columns, or without a string", () => {
     expect(
       isQuerySupported(tableSchema, [
         { field: "id", operator: "starts_with", value: "row", connector: "AND", mode: "sensitive" },
@@ -331,6 +325,17 @@ describe("planBetterAuthQuery", () => {
     expect(
       isQuerySupported(tableSchema, [
         { field: "age", operator: "ends_with", value: "1", connector: "AND", mode: "sensitive" },
+      ]),
+    ).toBe(false);
+    expect(
+      isQuerySupported(tableSchema, [
+        {
+          field: "email_address",
+          operator: "starts_with",
+          value: 1,
+          connector: "AND",
+          mode: "sensitive",
+        },
       ]),
     ).toBe(false);
   });
@@ -360,135 +365,6 @@ describe("planBetterAuthQuery", () => {
         { field: "uuidCol", operator: "eq", value: "row-1", connector: "AND", mode: "sensitive" },
       ]),
     ).toBe(false);
-  });
-});
-
-describe("paginateList", () => {
-  const testData = [
-    { id: 1, name: "Alice" },
-    { id: 2, name: "Bob" },
-    { id: 3, name: "Charlie" },
-    { id: 4, name: "David" },
-    { id: 5, name: "Eve" },
-    { id: 6, name: "Frank" },
-    { id: 7, name: "Grace" },
-    { id: 8, name: "Henry" },
-  ];
-
-  describe("basic functionality", () => {
-    it("should return all data when limit and offset are undefined", () => {
-      const result = paginateList(testData, undefined, undefined);
-      expect(result).toEqual(testData);
-    });
-
-    it("should return all data when limit and offset are undefined (explicit)", () => {
-      const result = paginateList(testData, undefined, undefined);
-      expect(result).toEqual(testData);
-    });
-
-    it("should apply only limit when offset is undefined", () => {
-      const result = paginateList(testData, 3, undefined);
-      expect(result).toEqual([
-        { id: 1, name: "Alice" },
-        { id: 2, name: "Bob" },
-        { id: 3, name: "Charlie" },
-      ]);
-    });
-
-    it("should apply only offset when limit is undefined", () => {
-      const result = paginateList(testData, undefined, 3);
-      expect(result).toEqual([
-        { id: 4, name: "David" },
-        { id: 5, name: "Eve" },
-        { id: 6, name: "Frank" },
-        { id: 7, name: "Grace" },
-        { id: 8, name: "Henry" },
-      ]);
-    });
-
-    it("should apply both limit and offset", () => {
-      const result = paginateList(testData, 3, 2);
-      expect(result).toEqual([
-        { id: 3, name: "Charlie" },
-        { id: 4, name: "David" },
-        { id: 5, name: "Eve" },
-      ]);
-    });
-  });
-
-  describe("edge cases", () => {
-    it("should handle empty array", () => {
-      const result = paginateList([], 5, 0);
-      expect(result).toEqual([]);
-    });
-
-    it("should handle offset beyond array length", () => {
-      const result = paginateList(testData, 5, 10);
-      expect(result).toEqual([]);
-    });
-
-    it("should handle limit larger than remaining items", () => {
-      const result = paginateList(testData, 10, 5);
-      expect(result).toEqual([
-        { id: 6, name: "Frank" },
-        { id: 7, name: "Grace" },
-        { id: 8, name: "Henry" },
-      ]);
-    });
-
-    it("should handle zero limit", () => {
-      const result = paginateList(testData, 0, 2);
-      expect(result).toEqual([]);
-    });
-
-    it("should handle zero offset", () => {
-      const result = paginateList(testData, 3, 0);
-      expect(result).toEqual([
-        { id: 1, name: "Alice" },
-        { id: 2, name: "Bob" },
-        { id: 3, name: "Charlie" },
-      ]);
-    });
-
-    it("should handle negative offset (treats as 0)", () => {
-      const result = paginateList(testData, 3, -1);
-      expect(result).toEqual([
-        { id: 1, name: "Alice" },
-        { id: 2, name: "Bob" },
-        { id: 3, name: "Charlie" },
-      ]);
-    });
-
-    it("should handle exact boundary conditions", () => {
-      const result = paginateList(testData, 4, 4);
-      expect(result).toEqual([
-        { id: 5, name: "Eve" },
-        { id: 6, name: "Frank" },
-        { id: 7, name: "Grace" },
-        { id: 8, name: "Henry" },
-      ]);
-    });
-  });
-
-  describe("boundary testing", () => {
-    it("should handle offset at array boundary", () => {
-      const result = paginateList(testData, 5, 8);
-      expect(result).toEqual([]);
-    });
-
-    it("should handle limit that matches remaining items exactly", () => {
-      const result = paginateList(testData, 3, 5);
-      expect(result).toEqual([
-        { id: 6, name: "Frank" },
-        { id: 7, name: "Grace" },
-        { id: 8, name: "Henry" },
-      ]);
-    });
-
-    it("should handle single item result", () => {
-      const result = paginateList(testData, 1, 4);
-      expect(result).toEqual([{ id: 5, name: "Eve" }]);
-    });
   });
 });
 

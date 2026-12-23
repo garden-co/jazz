@@ -50,7 +50,9 @@ impl ColumnValue for Vec<f32> {
     fn from_value(value: Value) -> Result<Self, Value> {
         match value {
             Value::Bytea(bytes) if bytes.len() % 4 == 0 => Ok(bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect()),
             other => Err(other),

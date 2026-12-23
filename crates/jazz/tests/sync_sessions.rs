@@ -3,6 +3,7 @@
 //! not grow the server. Not ported from Jazz.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -71,10 +72,17 @@ impl Transport for Pipe {
     fn try_recv(&mut self) -> Option<SyncMessage> {
         self.inbound.borrow_mut().pop_front()
     }
+
+    /// A broken pipe stopped for good, as a socket whose pump ended.
+    fn is_closed(&self) -> bool {
+        *self.broken.borrow()
+    }
 }
 
 /// (client side, server side, break the server's sends)
-fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<bool>>) {
+type PipeEnds = (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<bool>>);
+
+fn pipe() -> PipeEnds {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let broken = Rc::new(RefCell::new(false));
@@ -91,6 +99,42 @@ fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>, Rc<RefCell<bool>>) {
         }),
         broken,
     )
+}
+
+/// [`pipe`], with the client's sending side the one that can break.
+fn pipe_breaking_upstream() -> PipeEnds {
+    let (client_side, server_side, _) = pipe();
+    let broken = Rc::new(RefCell::new(false));
+    let client_side = Box::new(BreakingSend {
+        inner: client_side,
+        broken: broken.clone(),
+    });
+    (client_side, server_side, broken)
+}
+
+struct BreakingSend {
+    inner: Box<dyn Transport>,
+    broken: Rc<RefCell<bool>>,
+}
+
+impl Transport for BreakingSend {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        if *self.broken.borrow() {
+            return Err(TransportError::Failed("websocket pump is closed".into()));
+        }
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        if *self.broken.borrow() {
+            return None;
+        }
+        self.inner.try_recv()
+    }
+
+    fn is_closed(&self) -> bool {
+        *self.broken.borrow()
+    }
 }
 
 fn pump(server: &Db, clients: &[&Db]) {
@@ -198,6 +242,52 @@ fn disconnect_releases_the_session_and_reconnect_resumes() {
     assert_eq!(local(&alice), 4, "the resumed subscription catches up");
 }
 
+/// A client whose upstream closed under a send, before its host saw the
+/// link end, loses that link like any other drop: its sync goes on, local
+/// reads and writes keep working, and the write reaches the server over the
+/// next link.
+#[test]
+fn a_link_closed_under_a_client_send_is_lost_and_the_client_goes_on() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let closed = Rc::new(RefCell::new(false));
+    let client_side = Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+        broken: closed.clone(),
+    });
+    let server_side = Box::new(Pipe {
+        out: down,
+        inbound: up,
+        broken: Rc::new(RefCell::new(false)),
+    });
+    let upstream = block_on(alice.connect_upstream(client_side));
+    let session = server.accept_subscriber(server_side, user(1)).unwrap();
+    let prepared = alice.prepare_query(&Query::from("messages")).unwrap();
+    let _stream = block_on(alice.subscribe(&prepared, ReadOpts::default())).unwrap();
+    post(&server, 0);
+    pump(&server, &[&alice]);
+    assert_eq!(local(&alice), 1);
+
+    *closed.borrow_mut() = true;
+    let cells: BTreeMap<String, Value> = [("body".to_owned(), Value::String("a1".into()))].into();
+    block_on(alice.insert("messages", cells, jazz::db::InsertOptions::default())).unwrap();
+    block_on(alice.tick()).expect("a closed link is lost, not a failure of the store");
+    block_on(alice.tick()).expect("the store goes on without a link");
+    assert_eq!(local(&alice), 2);
+
+    // The host sees the link end and connects again.
+    alice.detach_connection(&upstream);
+    server.disconnect_subscriber(session);
+    let (client_side, server_side, _) = pipe();
+    let _upstream = block_on(alice.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    pump(&server, &[&alice]);
+    assert_eq!(local(&server), 2, "the write goes up over the next link");
+}
+
 /// Churn: 300 clients connect, subscribe, sync and leave while one long
 /// lived client stays. The server ends with one session and one slot.
 #[test]
@@ -234,4 +324,36 @@ fn churn_does_not_grow_the_server() {
     pump(&server, &[&stay]);
     assert_eq!(local(&stay), 300);
     assert_eq!(server.open_subscribers(), 1);
+}
+
+/// A client whose upstream socket closed before it detached the link (the
+/// server ended it; the client has not seen that yet) loses the link, not
+/// its store: the tick that fails to send succeeds, and what it meant to
+/// send goes up over the next link.
+#[test]
+fn a_send_on_a_closed_upstream_loses_the_link_and_the_next_link_resumes() {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let alice = open(1, user(1));
+    let (client_side, server_side, closed) = pipe_breaking_upstream();
+    let _upstream = block_on(alice.connect_upstream(client_side));
+    let session = server.accept_subscriber(server_side, user(1)).unwrap();
+    pump(&server, &[&alice]);
+
+    *closed.borrow_mut() = true;
+    let cells: BTreeMap<String, Value> = [(
+        "body".to_owned(),
+        Value::String("sent on a closed socket".to_owned()),
+    )]
+    .into();
+    block_on(alice.insert("messages", cells, Default::default())).unwrap();
+    block_on(alice.tick()).expect("a closed upstream is a lost link, not a failed tick");
+    assert_eq!(local(&alice), 1, "local reads go on");
+    assert_eq!(local(&server), 0);
+
+    server.disconnect_subscriber(session);
+    let (client_side, server_side, _) = pipe();
+    let _upstream = block_on(alice.connect_upstream(client_side));
+    server.accept_subscriber(server_side, user(1)).unwrap();
+    pump(&server, &[&alice]);
+    assert_eq!(local(&server), 1, "the write went up over the next link");
 }

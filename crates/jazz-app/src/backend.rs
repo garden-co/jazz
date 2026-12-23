@@ -13,9 +13,11 @@ use crate::config::Backend;
 use crate::error::{Error, Result};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a device opening its session waits to publish its key.
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn http() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    jazz_native_transport::http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TIMEOUT)
         .build()
@@ -45,7 +47,7 @@ pub(crate) async fn publish(
     backend: &Backend,
     app: &LoadedApp,
 ) -> Result<String> {
-    let body = json!({
+    let mut body = json!({
         "targetSchemaHash": app.current_hash().to_string(),
         "schemas": app
             .schemas()
@@ -56,6 +58,10 @@ pub(crate) async fn publish(
         "permissions": app.permissions(),
         "allowDroppingHistory": backend.allow_dropping_history,
     });
+    if !app.encryption().is_empty() {
+        body["encryption"] = serde_json::to_value(app.encryption())
+            .map_err(|error| Error::Server(format!("encoding the app's encryption: {error}")))?;
+    }
     let response = http()?
         .post(app_url(server, app_id, "admin/bundles"))
         .header("X-Jazz-Admin-Secret", &backend.admin_secret)
@@ -137,6 +143,25 @@ pub(crate) struct SignedInIdentity {
     pub subject: String,
 }
 
+/// What signing a bearer in came to.
+#[derive(Debug)]
+pub(crate) enum SignIn {
+    /// The server signed the user in.
+    SignedIn(SignedIn),
+    /// The server answered that the bearer names no one.
+    NoOne,
+    /// No answer came back: the request could not connect, was cut off
+    /// before a response, or timed out. Any HTTP answer, a `5xx` too, is
+    /// not this: the server was reached.
+    Unreachable(String),
+    /// The server refused the bearer (`403`).
+    Refused(Error),
+    /// Any other answer that signs no one in: a `5xx`, `429`, `404`, a
+    /// redirect, or a body that isn't a sign-in (a captive portal's page).
+    /// The server (or something) was reached; it may answer otherwise later.
+    Failing(Error),
+}
+
 /// Signs the bearer's user in at the app's Jazz endpoint (`createJazz`'s
 /// handler, e.g. `https://app.example/jazz`), as a browser does with its
 /// cookies: the backend's `authenticate` names the user, and the core
@@ -146,35 +171,96 @@ pub(crate) async fn sign_in(
     app_id: AppId,
     bearer: &str,
 ) -> Result<Option<SignedIn>> {
-    let response = http()?
+    match try_sign_in(endpoint, app_id, bearer).await? {
+        SignIn::SignedIn(signed_in) => Ok(Some(signed_in)),
+        SignIn::NoOne => Ok(None),
+        SignIn::Unreachable(error) => Err(Error::Server(format!("signing in: {error}"))),
+        SignIn::Refused(error) | SignIn::Failing(error) => Err(error),
+    }
+}
+
+/// [`sign_in`], telling an unreachable server apart from its answers.
+pub(crate) async fn try_sign_in(endpoint: &str, app_id: AppId, bearer: &str) -> Result<SignIn> {
+    let response = match http()?
         .post(app_url(endpoint, app_id, "accounts/backend-sign-in"))
         .bearer_auth(bearer)
         .send()
         .await
-        .map_err(|error| Error::Server(format!("signing in: {error}")))?;
+    {
+        Ok(response) => response,
+        // `send` fails only before a response arrives (with redirects off):
+        // connecting, the request cut off, or the timeout.
+        Err(error) if error.is_builder() => {
+            return Err(Error::Server(format!("signing in: {error}")));
+        }
+        Err(error) => return Ok(SignIn::Unreachable(error.to_string())),
+    };
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Ok(None);
+        return Ok(SignIn::NoOne);
+    }
+    if response.status() == reqwest::StatusCode::FORBIDDEN {
+        return Ok(SignIn::Refused(refusal("signing in", response).await));
     }
     if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Err(Error::Server(
+        return Ok(SignIn::Failing(Error::Server(
             "the server has no backend sign-in: Config::server must be the app's Jazz \
              endpoint (createJazz's handler, e.g. https://app.example/jazz), not the core"
                 .into(),
-        ));
+        )));
     }
     if !response.status().is_success() {
-        return Err(refusal("signing in", response).await);
+        return Ok(SignIn::Failing(refusal("signing in", response).await));
     }
-    let signed_in: SignedIn = response
-        .json()
-        .await
-        .map_err(|error| Error::Server(format!("signing in: {error}")))?;
+    let signed_in: SignedIn = match response.json().await {
+        Ok(signed_in) => signed_in,
+        Err(error) => {
+            return Ok(SignIn::Failing(Error::Server(format!(
+                "signing in: {error}"
+            ))));
+        }
+    };
     if signed_in.account.is_system() {
         return Err(Error::Server(
             "signing in returned the system account".into(),
         ));
     }
-    Ok(Some(signed_in))
+    Ok(SignIn::SignedIn(signed_in))
+}
+
+/// The refusal of a sign-in the app no longer accepts from this build.
+pub(crate) const UPDATE_REQUIRED: &str = "post_quantum_required: this app accepts only post-quantum sign-in for this account; update the app";
+
+/// `true` once the backend holds the key, `false` to stay on Ed25519 for now
+/// (404, failure or timeout), an error on 426.
+pub(crate) async fn publish_key(
+    endpoint: &str,
+    app_id: AppId,
+    key: &crate::auth::DeviceKey,
+) -> Result<bool> {
+    let publish = key.publish(app_id)?;
+    let Ok(response) = http()?
+        .post(app_url(endpoint, app_id, "accounts/device-account-key"))
+        .json(&publish)
+        .timeout(PUBLISH_TIMEOUT)
+        .send()
+        .await
+    else {
+        return Ok(false);
+    };
+    match response.status().as_u16() {
+        // A 200 counts only with the answer a backend that took the publish
+        // gives (a proxy or an unrelated route can also say 200).
+        200 => Ok(response
+            .json::<serde_json::Value>()
+            .await
+            // `account` is null until a sign-in founds the identity's account.
+            .is_ok_and(|answer| {
+                answer["published"] == true
+                    && (answer["account"].is_string() || answer["account"].is_null())
+            })),
+        426 => Err(Error::Refused(UPDATE_REQUIRED.into())),
+        _ => Ok(false),
+    }
 }
 
 /// Links the device account `key` to the user the app's backend names from
@@ -187,6 +273,7 @@ pub(crate) async fn link(
     app_id: AppId,
     bearer: &str,
     key: &crate::auth::DeviceKey,
+    composite: bool,
 ) -> Result<SignedIn> {
     let response = http()?
         .post(app_url(endpoint, app_id, "accounts/backend-link/challenge"))
@@ -208,7 +295,7 @@ pub(crate) async fn link(
         .json()
         .await
         .map_err(|error| Error::Server(format!("asking for a link challenge: {error}")))?;
-    let proof = key.sign_challenge(&challenge)?;
+    let proof = key.sign_challenge(&challenge, composite)?;
     let response = http()?
         .post(app_url(endpoint, app_id, "accounts/backend-link"))
         .bearer_auth(bearer)
@@ -234,6 +321,9 @@ pub(crate) async fn link(
                 "the backend refused the link: its user already has another account".into(),
             ));
         }
+        reqwest::StatusCode::UPGRADE_REQUIRED => {
+            return Err(Error::Refused(UPDATE_REQUIRED.into()));
+        }
         status if !status.is_success() => {
             return Err(refusal("linking the device account", response).await);
         }
@@ -258,19 +348,27 @@ pub(crate) async fn backend_user(
     endpoint: &str,
     app_id: AppId,
     bearer: &str,
-) -> Result<Option<BackendUser>> {
-    let response = http()?
+) -> std::result::Result<Option<BackendUser>, Unanswered> {
+    let response = match http()?
         .post(app_url(endpoint, app_id, "accounts/backend-user"))
         .bearer_auth(bearer)
         .send()
         .await
-        .map_err(|error| Error::Server(format!("asking who is signed in: {error}")))?;
+    {
+        Ok(response) => response,
+        Err(error) if !error.is_builder() => {
+            return Err(Unanswered::Unreachable(format!(
+                "asking who is signed in: {error}"
+            )));
+        }
+        Err(error) => return Err(Error::Server(format!("asking who is signed in: {error}")).into()),
+    };
     // Older backends answer no one with a 401.
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Ok(None);
     }
     if !response.status().is_success() {
-        return Err(refusal("asking who is signed in", response).await);
+        return Err(refusal("asking who is signed in", response).await.into());
     }
     let body: serde_json::Value = response
         .json()
@@ -281,5 +379,28 @@ pub(crate) async fn backend_user(
     }
     serde_json::from_value(body)
         .map(Some)
-        .map_err(|error| Error::Server(format!("asking who is signed in: {error}")))
+        .map_err(|error| Error::Server(format!("asking who is signed in: {error}")).into())
+}
+
+/// A request that failed: unanswered (as [`SignIn::Unreachable`]), or an
+/// error.
+#[derive(Debug)]
+pub(crate) enum Unanswered {
+    Unreachable(String),
+    Failed(Error),
+}
+
+impl From<Error> for Unanswered {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<Unanswered> for Error {
+    fn from(unanswered: Unanswered) -> Self {
+        match unanswered {
+            Unanswered::Unreachable(error) => Error::Server(error),
+            Unanswered::Failed(error) => error,
+        }
+    }
 }

@@ -4,7 +4,10 @@
 //! way `admitPrelude` does (`packages/jazz-tools/src/backend/create-jazz.ts`).
 //!
 //! It also links a device account to a user (`backend-link`, with its
-//! challenge). Its `authenticate` reads `Authorization: Bearer token-<user>`.
+//! challenge), and forwards a device account's post-quantum key publish to
+//! the core (`device-account-key`), as `createJazz` does: a client signs in
+//! with that key once published. Its `authenticate` reads `Authorization: Bearer token-<user>`,
+//! or a JWT ([`jwt`]) whose `sub` is `<user>`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -29,6 +32,33 @@ struct Backend {
     /// Link challenges issued, with the user each is for.
     challenges: Arc<Mutex<std::collections::HashMap<String, String>>>,
     links: Arc<Mutex<Links>>,
+    events: Events,
+    /// How long, in milliseconds, what a client sends waits before it is
+    /// passed on ([`Relay::delay_uploads`]).
+    upload_delay: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// What the relay saw, with the time since it started: for a test to show
+/// when it fails ([`Relay::event_log`]).
+#[derive(Clone)]
+struct Events(Arc<(std::time::Instant, Mutex<Vec<String>>)>);
+
+impl Events {
+    fn new() -> Self {
+        Self(Arc::new((
+            std::time::Instant::now(),
+            Mutex::new(Vec::new()),
+        )))
+    }
+
+    fn log(&self, what: impl std::fmt::Display) {
+        let at = self.0.0.elapsed();
+        self.0
+            .1
+            .lock()
+            .unwrap()
+            .push(format!("{:>9.3?} {what}", at));
+    }
 }
 
 /// How `backend-link` behaves, beyond the core's own answer.
@@ -43,8 +73,20 @@ pub struct Links {
     pub revoke: bool,
     /// Links attempted so far.
     pub attempts: usize,
+    /// How long a link waits, once counted, before it is answered: a slow
+    /// backend, for what a client does meanwhile.
+    pub answer_delay: std::time::Duration,
     /// Users whose next `backend-sign-in` fails (`503`), once each.
     pub fail_sign_in: std::collections::HashSet<String>,
+    /// Users `backend-sign-in` names no one for (`401`).
+    pub no_one: std::collections::HashSet<String>,
+    /// Users `backend-sign-in` signs in as another user's account.
+    pub sign_in_as: HashMap<String, String>,
+    /// `backend-sign-in` requests answered so far, by user.
+    pub sign_ins: Vec<String>,
+    /// Users `backend-sign-in` answers with this status (and no sign-in),
+    /// every time.
+    pub sign_in_status: HashMap<String, u16>,
 }
 
 pub struct Relay {
@@ -64,23 +106,55 @@ pub struct Relay {
     /// unreachable.
     unreachable: Arc<std::sync::atomic::AtomicBool>,
     task: tokio::task::JoinHandle<()>,
+    events: Events,
+    upload_delay: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Relay {
+    /// What the relay saw, one line each with the time since it started
+    /// (connections accepted, socket preludes passed on or refused, sockets
+    /// admitted and ended, kicks), readable from any thread, at any time:
+    /// for a test to show when it fails.
+    #[allow(dead_code)]
+    pub fn event_log(&self) -> impl Fn() -> Vec<String> + Send + 'static {
+        let events = self.events.clone();
+        move || events.0.1.lock().unwrap().clone()
+    }
+
     /// Drops every open connection, as a backend restart would.
     pub fn kick(&self) {
-        for connection in self.connections.lock().unwrap().drain(..) {
+        // Counted under the same lock as the drain: what was kicked.
+        let mut connections = self.connections.lock().unwrap();
+        self.events
+            .log(format_args!("kick: {} connection(s)", connections.len()));
+        for connection in connections.drain(..) {
             connection.abort();
         }
     }
 
     /// Makes the backend unreachable (`true`: open connections drop, new
-    /// ones are closed at once) or reachable again.
+    /// ones are closed at once) or reachable again. Nothing a client sends
+    /// after this returns reaches the core while it is unreachable.
     pub fn set_unreachable(&self, unreachable: bool) {
         self.unreachable
             .store(unreachable, std::sync::atomic::Ordering::SeqCst);
         if unreachable {
             self.kick();
+        }
+    }
+
+    /// Sets how long what clients send waits before it is passed on (a
+    /// slow uplink), from any thread: a socket that ends before its delay
+    /// passed has sent nothing, as a client that closes before its upload
+    /// went out. `ZERO` passes things on at once again.
+    #[allow(dead_code)]
+    pub fn upload_delay(&self) -> impl Fn(std::time::Duration) + Send + 'static {
+        let delay = self.upload_delay.clone();
+        move |to: std::time::Duration| {
+            delay.store(
+                u64::try_from(to.as_millis()).unwrap(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
         }
     }
 
@@ -115,8 +189,12 @@ pub async fn start(
         bundle: bundle.to_owned(),
         challenges: Arc::default(),
         links: Arc::default(),
+        events: Events::new(),
+        upload_delay: Arc::default(),
     };
+    let events = backend.events.clone();
     let links = backend.links.clone();
+    let upload_delay = backend.upload_delay.clone();
     let admitted = Arc::new(Mutex::new(Vec::new()));
     let refusing = Arc::new(Mutex::new(HashMap::new()));
     let connections = Arc::new(Mutex::new(Vec::new()));
@@ -128,13 +206,22 @@ pub async fn start(
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
+            backend.events.log("accepted a connection");
+            // Checked and registered under `kick`'s lock: a connection is
+            // either there to be dropped, or sees the backend unreachable.
+            let mut open = open.lock().unwrap();
             if down.load(std::sync::atomic::Ordering::SeqCst) {
                 drop(stream);
                 continue;
             }
-            let connection =
-                tokio::spawn(serve(stream, backend.clone(), log.clone(), refused.clone()));
-            open.lock().unwrap().push(connection.abort_handle());
+            let connection = tokio::spawn(serve(
+                stream,
+                backend.clone(),
+                log.clone(),
+                refused.clone(),
+                down.clone(),
+            ));
+            open.push(connection.abort_handle());
         }
     });
     Relay {
@@ -145,6 +232,8 @@ pub async fn start(
         links,
         unreachable,
         task,
+        events,
+        upload_delay,
     }
 }
 
@@ -158,7 +247,9 @@ fn trusted_machine(authorization: Option<&str>) -> bool {
 
 /// `existingAccountOf`: the account the core holds for `user`, if any.
 async fn existing_account_of(backend: &Backend, user: &str) -> Result<Option<String>, u16> {
-    let response = reqwest::Client::new()
+    let response = jazz_native_transport::http_client_builder()
+        .build()
+        .unwrap()
         .post(format!(
             "{}/apps/{}/admin/accounts/resolve",
             backend.core, backend.app
@@ -180,9 +271,72 @@ async fn existing_account_of(backend: &Backend, user: &str) -> Result<Option<Str
 
 /// `authenticate`: the user a bearer names (`token-<user>[.<n>]`).
 fn authenticate(authorization: Option<&str>) -> Option<String> {
-    let token = authorization?.strip_prefix("Bearer token-")?;
+    let bearer = authorization?.strip_prefix("Bearer ")?;
+    if let Some(sub) = jwt_subject(bearer) {
+        return Some(sub);
+    }
+    let token = bearer.strip_prefix("token-")?;
     let user = token.split('.').next()?;
     (!user.is_empty()).then(|| user.to_owned())
+}
+
+const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, byte)| n | (u32::from(*byte) << (16 - 8 * i)));
+        for i in 0..=chunk.len() {
+            out.push(BASE64URL[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+fn unbase64url(text: &str) -> Option<Vec<u8>> {
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::new();
+    for c in text.bytes() {
+        let value = BASE64URL.iter().position(|b| *b == c)? as u32;
+        bits = (bits << 6) | value;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// An (unsigned) JWT from the app's identity provider for `user`, as the
+/// app hands its bearer over: `iss` is the provider, `sub` the user, and
+/// `n` makes another token for the same user.
+#[allow(dead_code)]
+pub fn jwt(user: &str, n: u32) -> String {
+    jwt_from("https://idp.test", user, n)
+}
+
+/// A JWT from `issuer`: this backend authenticates only its own provider's.
+#[allow(dead_code)]
+pub fn jwt_from(issuer: &str, user: &str, n: u32) -> String {
+    let header = base64url(br#"{"alg":"none","typ":"JWT"}"#);
+    let claims = json!({ "iss": issuer, "sub": user, "n": n });
+    format!("{header}.{}.sig", base64url(claims.to_string().as_bytes()))
+}
+
+/// The `sub` of a JWT this provider issued.
+fn jwt_subject(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let (_, claims, _) = (parts.next()?, parts.next()?, parts.next()?);
+    let claims: Value = serde_json::from_slice(&unbase64url(claims)?).ok()?;
+    if claims["iss"] != "https://idp.test" {
+        return None;
+    }
+    claims["sub"].as_str().map(str::to_owned)
 }
 
 async fn serve(
@@ -190,6 +344,7 @@ async fn serve(
     backend: Backend,
     admitted: Arc<Mutex<Vec<String>>>,
     refusing: Arc<Mutex<HashMap<String, String>>>,
+    unreachable: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let mut head = vec![0; 8192];
     let n = loop {
@@ -204,7 +359,7 @@ async fn serve(
     };
     let text = String::from_utf8_lossy(&head[..n]).to_string();
     if text.to_ascii_lowercase().contains("upgrade: websocket") {
-        relay_socket(stream, backend, admitted, refusing).await;
+        relay_socket(stream, backend, admitted, refusing, unreachable).await;
     } else {
         http(stream, &text, backend).await;
     }
@@ -264,6 +419,37 @@ async fn http(mut stream: TcpStream, head: &str, backend: Backend) {
                 Err(_) => ("502 Bad Gateway", String::new()),
             },
         }
+    } else if path.ends_with("/accounts/device-account-key") {
+        // Forwarded to the core, which checks the publish and stores the
+        // key; its answer goes back as it is.
+        let forwarded = jazz_native_transport::http_client_builder()
+            .build()
+            .unwrap()
+            .post(format!(
+                "{}/apps/{}/admin/accounts/publish-device-account-key",
+                backend.core, backend.app
+            ))
+            .header("X-Jazz-Backend-Secret", &backend.backend_secret)
+            .header("content-type", "application/json")
+            .body(body.clone())
+            .send()
+            .await;
+        match forwarded {
+            Ok(answer) => {
+                let status = answer.status().as_u16();
+                let text = answer.text().await.unwrap_or_default();
+                let line = match status {
+                    200 => "200 OK",
+                    400 => "400 Bad Request",
+                    404 => "404 Not Found",
+                    409 => "409 Conflict",
+                    426 => "426 Upgrade Required",
+                    _ => "503 Service Unavailable",
+                };
+                (line, text)
+            }
+            Err(_) => ("503 Service Unavailable", String::new()),
+        }
     } else if path.ends_with("/accounts/backend-link/challenge") {
         match user {
             None => ("401 Unauthorized", "signed_out".to_owned()),
@@ -304,11 +490,35 @@ async fn http(mut stream: TcpStream, head: &str, backend: Backend) {
             },
         }
     } else if path.ends_with("/accounts/backend-sign-in") {
-        let failing = user
-            .as_ref()
-            .is_some_and(|user| backend.links.lock().unwrap().fail_sign_in.remove(user));
+        let (failing, no_one, status, user) = {
+            let mut links = backend.links.lock().unwrap();
+            if let Some(user) = &user {
+                links.sign_ins.push(user.clone());
+            }
+            let status = user
+                .as_ref()
+                .and_then(|user| links.sign_in_status.get(user).copied());
+            let failing = user
+                .as_ref()
+                .is_some_and(|user| links.fail_sign_in.remove(user));
+            let no_one = user
+                .as_ref()
+                .is_some_and(|user| links.no_one.contains(user));
+            let user = user.map(|user| links.sign_in_as.get(&user).cloned().unwrap_or(user));
+            (failing, no_one, status, user)
+        };
+        let status_line = status.map(|status| match status {
+            400 => "400 Bad Request",
+            403 => "403 Forbidden",
+            404 => "404 Not Found",
+            429 => "429 Too Many Requests",
+            503 => "503 Service Unavailable",
+            _ => "500 Internal Server Error",
+        });
         match user {
+            Some(_) if status_line.is_some() => (status_line.unwrap(), "nope".to_owned()),
             None => ("401 Unauthorized", "signed_out".to_owned()),
+            Some(_) if no_one => ("401 Unauthorized", "signed_out".to_owned()),
             Some(_) if failing => (
                 "503 Service Unavailable",
                 "account_request_failed".to_owned(),
@@ -353,25 +563,57 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
     if issued_for != user {
         return None;
     }
-    let subject = jazz_app_support::jazz::tools::identity::verify_device_account_challenge(
+    // An Ed25519 proof, or a composite one by the key the account published.
+    let verified = jazz_app_support::jazz::tools::identity::verify_device_account_challenge_any(
         body["proof"].as_str()?,
         challenge,
     )
-    .ok()?
-    .to_string();
+    .ok()?;
+    let subject = verified.user_id.to_string();
+    if let Some(key) = &verified.composite_public_key {
+        let published: Value = jazz_native_transport::http_client_builder()
+            .build()
+            .unwrap()
+            .post(format!(
+                "{}/apps/{}/admin/accounts/device-account-key",
+                backend.core, backend.app
+            ))
+            .header("X-Jazz-Backend-Secret", &backend.backend_secret)
+            .json(&json!({ "subject": subject }))
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let published = base64::Engine::decode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            published["publicKey"].as_str()?,
+        )
+        .ok()?;
+        if &published != key {
+            return None;
+        }
+    }
+    let mechanism = verified
+        .composite_public_key
+        .as_ref()
+        .map(|_| jazz_app_support::jazz::tools::identity::SignInMechanism::COMPOSITE);
     let guest = json!({
         "issuer": jazz_app_support::jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
         "subject": subject,
     });
-    let (refused, appears, revoke) = {
+    let (refused, appears, revoke, delay) = {
         let mut links = backend.links.lock().unwrap();
         links.attempts += 1;
         (
             links.refused.contains(user),
             links.appear.contains(user),
             links.revoke,
+            links.answer_delay,
         )
     };
+    tokio::time::sleep(delay).await;
     if appears {
         account_of(backend, user).await;
     }
@@ -379,7 +621,9 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
         return None;
     }
     let admin = |operation: &str, body: Value| {
-        reqwest::Client::new()
+        jazz_native_transport::http_client_builder()
+            .build()
+            .unwrap()
             .post(format!(
                 "{}/apps/{}/admin/accounts/{operation}",
                 backend.core, backend.app
@@ -388,20 +632,29 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
             .json(&body)
             .send()
     };
-    let founded = admin("found-local-first", json!({ "identity": guest }))
-        .await
-        .ok()?;
+    let with_mechanism = |mut body: Value| {
+        if let Some(mechanism) = mechanism {
+            body["proofMechanism"] = json!(mechanism);
+        }
+        body
+    };
+    let founded = admin(
+        "found-local-first",
+        with_mechanism(json!({ "identity": guest })),
+    )
+    .await
+    .ok()?;
     if !founded.status().is_success() {
         return None;
     }
     let linked = admin(
         "link",
-        json!({
+        with_mechanism(json!({
             "from": guest,
             "to": { "issuer": BACKEND_ISSUER, "subject": user },
             // The challenge's single-use intent, as createJazz passes it.
             "nonce": challenge.rsplit(':').next(),
-        }),
+        })),
     )
     .await
     .ok()?;
@@ -434,7 +687,9 @@ async fn link(backend: &Backend, user: &str, body: &[u8]) -> Option<Value> {
 
 /// The core resolves (or creates) the user's account.
 async fn account_of(backend: &Backend, user: &str) -> String {
-    let response: Value = reqwest::Client::new()
+    let response: Value = jazz_native_transport::http_client_builder()
+        .build()
+        .unwrap()
         .post(format!(
             "{}/apps/{}/admin/accounts/login-or-register",
             backend.core, backend.app
@@ -450,11 +705,16 @@ async fn account_of(backend: &Backend, user: &str) -> String {
     response["account"].as_str().unwrap().to_owned()
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "tungstenite's handshake callback fixes its error type to an HTTP response"
+)]
 async fn relay_socket(
     stream: TcpStream,
     backend: Backend,
     admitted: Arc<Mutex<Vec<String>>>,
     refusing: Arc<Mutex<HashMap<String, String>>>,
+    unreachable: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let authorization = Arc::new(Mutex::new(None::<String>));
     let seen = authorization.clone();
@@ -481,6 +741,15 @@ async fn relay_socket(
         .as_deref()
         .and_then(|header| header.strip_prefix("Bearer "))
         .and_then(|bearer| refusing.lock().unwrap().get(bearer).cloned());
+    backend.events.log(format_args!(
+        "socket prelude for {:?}: {}",
+        authorization.as_deref().unwrap_or("no authorization"),
+        if refusal.is_some() {
+            "refused"
+        } else {
+            "passed on"
+        }
+    ));
     if let Some(message) = refusal {
         use jazz_app_support::jazz::wire::{
             WireError, WireErrorCode, WireFrame, WireRetry, encode_frame,
@@ -494,9 +763,13 @@ async fn relay_socket(
         return;
     }
     let Some((prelude, who)) = admit(&backend, &prelude, authorization.as_deref()).await else {
+        backend.events.log("socket: not admitted");
         let _ = client.close(None).await;
         return;
     };
+    backend
+        .events
+        .log(format_args!("socket admitted for {who}"));
     admitted.lock().unwrap().push(who);
     let url = format!(
         "{}/apps/{}/ws",
@@ -504,6 +777,9 @@ async fn relay_socket(
         backend.app
     );
     let Ok((mut core, _)) = tokio_tungstenite::connect_async(url).await else {
+        backend
+            .events
+            .log("socket: the core refused the connection");
         return;
     };
     if core.send(Message::Binary(prelude.into())).await.is_err() {
@@ -512,9 +788,41 @@ async fn relay_socket(
     let (mut to_client, mut from_client) = client.split();
     let (mut to_core, mut from_core) = core.split();
     let up = async {
-        while let Some(Ok(message)) = from_client.next().await {
-            if to_core.send(message).await.is_err() {
-                break;
+        'socket: while let Some(Ok(message)) = from_client.next().await {
+            let mut held = vec![message];
+            let delay = backend
+                .upload_delay
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                // What arrives meanwhile waits too; a socket that ends
+                // before the delay passes has sent nothing.
+                let passed = tokio::time::sleep(std::time::Duration::from_millis(delay));
+                tokio::pin!(passed);
+                loop {
+                    tokio::select! {
+                        () = &mut passed => break,
+                        next = from_client.next() => match next {
+                            Some(Ok(message)) if !message.is_close() => held.push(message),
+                            _ => {
+                                backend.events.log(format_args!(
+                                    "socket ended with {} delayed message(s), dropped",
+                                    held.len()
+                                ));
+                                break 'socket;
+                            }
+                        },
+                    }
+                }
+            }
+            for message in held {
+                // An aborted task runs on until it next waits: it passes
+                // nothing on meanwhile.
+                if unreachable.load(std::sync::atomic::Ordering::SeqCst) {
+                    break 'socket;
+                }
+                if to_core.send(message).await.is_err() {
+                    break 'socket;
+                }
             }
         }
         let _ = to_core.close().await;
@@ -528,8 +836,8 @@ async fn relay_socket(
         let _ = to_client.close().await;
     };
     tokio::select! {
-        () = up => {}
-        () = down => {}
+        () = up => backend.events.log("socket ended by the client"),
+        () = down => backend.events.log("socket ended by the core"),
     }
 }
 

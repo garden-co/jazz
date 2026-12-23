@@ -1,0 +1,133 @@
+---
+title: "Why we’re making Jazz “the data layer you own”"
+description: "Why Jazz is a set of data layer primitives instead of a service, why we're going all in on self-hosting, and what that means for pricing"
+author: Anselm Eickhoff
+date: "2026-12-01"
+image: /blog/data-layer-you-own.jpg
+---
+
+In spirit, Jazz’s all-inclusive nature is close to the backend-as-a-service idea, first championed by Firebase, with Supabase and Convex as more recent and very successful examples.
+
+But instead of building another _service_ **we’re making Jazz the easiest data layer to self-host.** Like many innovations, we were inspired by _fear_, and then thinking some new thoughts.
+
+In tech, everyone is facing some _scary questions_ right now. Here are Jazz's:
+
+1. "If agents can one-shot complex backends and bespoke sync engines, why would you use a framework or packaged solution for it?"
+2. "With nightmare CVEs on the regular and even large clouds struggling to patch their firewalls, why would you trust _some startup_ to host your data?"
+
+The good news is that we've been building in the right direction for a while now, and The Situation has only clarified our two new unusual bets, which this post is about.
+
+# 1. You want good ingredients to _build a data layer yourself._
+
+It's over for thin "solutions". We live in the times of solid primitives and really powerful abstractions and nothing in between.
+
+For us, this meant a significant turn away from a _traditionally smooth_ developer experience (hide details, make code and APIs beautiful) to making everything _brutally honest and explicit_ instead: bespoke tradeoffs, fine-tuning details, elaborate permission and error handling.
+
+Jazz v2 is actually kind of annoying to use if you are:
+
+a) using it without an LLM to write code for you
+
+b) impatient when it comes to database and distributed systems details
+
+But if we define our target audience as developers with infinitely patient LLMs that help them define away all the devils in the distributed details, we can make some very powerful design choices. So, what's the perfect data abstraction for a very patient cyborg-expert like you with your LLM?
+
+We believe it needs to give you maximum control and the ability to mix and match tradeoffs not just for each app, but _for each part of each app_:
+
+## Eventual consistency or ACID?
+
+Jazz gives you granular dials for trading off latency, availability and consistency. Differently for each table of your app if you want!
+
+## Live sync & local-first data in the client? Or traditional API routes?
+
+Again, Jazz lets you choose: backend + thin clients or thick clients, if you want _per page route / screen_ in your app. You can even start an individual page on the thin client for fast loads for first-time visitors and then transparently upgrade to the thick client when it’s clear that the user will stick around to benefit from low latency local data and offline support.
+
+## Scale-to-zero serverless? Or a long running DB?
+
+Jazz lets you do both, reducing the pain-points of each by letting you start on serverless VMs for small apps, prototypes or throw-away PR previews. Large apps can switch to a traditional long running VM or bare metal. And in both cases the DB is directly embedded in your backend for minimal latency and ease of deployment.
+
+## Horizontal or vertical scaling?
+
+Guess what! With our (upcoming) shard-early, shard-often take on multi-tenant databases Jazz will let you take advantage of right-sized VMs for every shard partition, making small tenants cheap with pay as you go VMs and making big tenants cheap with large, dedicated capacity, all within one logical database that still lets you query across tenants.
+
+## Declarative permissions? Or backend authorization business logic?
+
+Yes, again, both! With a coherent notion of how both integrate with modern auth providers.
+
+You get the idea. **Instead of prescribing a solution, Jazz allows you to be thoughtful about how you apply it to your problem, with precise, honest abstractions.**
+
+At the same time, Jazz takes some clear opinionated stances that _make choices disappear that we believe are incidental_.
+
+## Everything is real-time now.
+
+Compared to slow-moving form-like web2.0 apps, heavily real-time apps are the strictly harder problem, so we're solving that. **And everything is real-time now anyway**: either you build agent use into your app, or people will just computer-use your thing at the maximum rate limit.
+
+## The transition from “large column” to “blob” should be transparent.
+
+Blobs are a kind of data so we think they belong in Jazz, semantically. In Jazz, any kind of data just looks like a table column, but under the hood, it starts living in cheap blob storage over a size threshold. Whatever the current size, you can query column data whole, or stream in and out of it.
+
+## Durable streams are a mutable-data load pattern your DB should simply be good at.
+
+A lot of LLM traces and durable compute abstractions rely on durable streams. They also sound like data to us! The blob-storage mechanism we described above makes large logs cheap to store. Plus we make it cheap to store and sync lots of small edits to a column, so you get all the low-latency, high-throughput and instant durability properties you'd expect of a durable stream, but without having to deploy an extra system or use an extra vendor.
+
+## Realtime collaboration, branches, rich text, etc. belong in every modern app.
+
+It's not the 70s anymore, so we think these should be bread-and-butter primitives built right into your data model! Everything should be branch-able, and have auditable edit-histories, customizable for each app. Rich-text, complex edit merges and rich annotations are primitives built right into the data model.
+
+Minimal assumptions, maximum utility. All this is what makes Jazz a _data layer._
+
+# 2. You want to _own_ the data layer
+
+Running your own database used to be the norm (with even many small companies hiring dedicated DB admins), but we’ve become so used to SaaS, IaaS, PaaS etc. that we take their “as a service” benefits for granted as the ideal tradeoff of responsibility and cost. So people are surprised when we tell them **we're going all in on letting you self-host Jazz!**
+
+LLMs are turning many assumptions about software upside-down:
+
+- The economics of maintenance, incident response, and data layer development have changed. Your own agents can easily compete with the "service" part previously offered by other companies – you get more control, faster response rates, and one less vendor dependency.
+- Security issues are increasingly common, and you should outsource vulnerability responses to bigger players. Your data is a big enough target itself, you don't want to be one tenant among many.
+
+This is why we redesigned Jazz from the ground up to thrive in this new reality as a self-hosted toolkit and be maximally useful and secure. Jazz’s redesign has two components.
+
+The first part of Jazz’s redesign is technical: We **heavily lean on SQLite as our low-level layer now,** with the obvious performance, correctness and cross-platform compatibility we inherit. And while we provide high-level agent-first tooling you can always directly profile, debug and inspect Jazz’s SQLite DB file.
+
+On the security side, two things stand out:
+
+- **Jazz provides secure-by-construction declarative permissions, integrates deeply with modern auth and offers end-to-end encryption,** leaving you only the specifics of getting security right for your app
+- **Jazz runs directly on your AWS, Cloudflare or Vercel, or other big cloud providers** whose firewalls you already depend on, isolated from every other Jazz adopter
+
+The second big part is our new pricing strategy:
+
+- **Jazz is open-source and free for single-server deployments**
+- **Jazz Pro will be source-available and free for small-scale sharding on MicroVMs** (up to 4GB RAM across VMs) so you can experiment with and benefit from per-tenant scale-to-zero.
+- (The free pricing tiers are typically enough for apps with 1K–10K active users)
+- For high-scale sharding, high-durability and high-availability use-cases and globally distributed deployments you'll be able to **self-serve a Jazz Scale license** ($200/mo, includes 1000 peak active sessions, $50/mo per additional 1,000). See [Pricing](https://jazz.tools/#pricing) for more details.
+- For large enterprises or small startups with custom needs, we can always work out a bespoke contract ([book a call!](https://calendar.app.google/DEW6Esh2ZNFNfiUP8))
+
+While this model used to be quite traditional in databases many years ago, it is now a bit unusual, but _it feels right_ based on our intuition for what really matters now. It means **you get true ownership and control**:
+
+- **You own the infrastructure where the data is stored**
+- **You can make precise cost & performance tradeoffs close to the metal, undisturbed by other adopters of Jazz**
+- **Jazz runs and deploys as a part of your existing backend**
+- Jazz consists of **simple components that you can easily run, upgrade and debug yourself**
+
+And the pricing strategy ideally aligns and incentivizes us to help you get maximal value out of Jazz:
+
+- **We can make it easy and free to run Jazz** for a large number of developers and smaller companies
+- **Where Jazz proves the most valuable, its costs scale as a fraction of your infrastructure bill**
+- **If we make Jazz better, we shrink your infrastructure bill**
+
+The last part is particularly important. Making Jazz the best data layer _to self-host_ lets us focus on making it _the best data layer, period_. We're no longer in the business of re-selling compute (a harsh, low-margin effort) and we don't have to defend a giant target of _every Jazz adopter's data_, we just have to make it as secure as possible for you to run.
+
+# Self-hosted Jazz is here, used in prod and ready for you & your agent
+
+During the beta phase so far, Jazz has proven stable and fast both for adopters and our new secret in-house project. We're using it to dogfood Jazz and it has quickly become our most challenging use-case, pushing the envelope on both features and scalability. More on that soon.
+
+We're staying in beta until we land all of the features we consider table stakes for modern apps, but we're already mostly in the "one more thing" phase.
+
+To make sure we support a wide range of apps well, we also invested significantly into our [Examples & Benches](https://jazz.tools/examples) suite. It acts as a real-world performance and scaling benchmark, feature demo, reference architecture and inspiration for anyone building on Jazz. Our plan is to extend that to an automated and honest perf/cost comparison versus existing tech and competitors.
+
+Finally, we're rebuilding our docs, because we believe that the "ingredients to build your own data layer" idea rests on good documentation as much as on good implementation.
+
+Our crown jewel here is our **heavily refined agent quickstart**, which has proven itself across entirely non-technical users building and launching with Jazz to hardened database experts one-shotting a fine-tuned Jazz setup for their use-case.
+
+Everything we've worked towards, and everything we told you about in this post means that the agent quickstart is _really_ all you need to get started with Jazz. No new account, no credit card, just your existing/preferred cloud and: "Hey, would Jazz be good for this? See [jazz.tools/quickstart.md](https://jazz.tools/quickstart.md)"
+
+Your agent will be positively surprised. Your app will be live in no time, and ready to scale.

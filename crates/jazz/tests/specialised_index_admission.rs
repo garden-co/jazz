@@ -2,6 +2,7 @@
 //! (SPEC 20.7, `INV-IX-3`): its rows, their order, and every refusal, for
 //! each kind, at and either side of each cap, one-shot and live.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::path::Path;
 

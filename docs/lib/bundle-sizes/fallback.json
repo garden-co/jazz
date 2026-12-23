@@ -1,8 +1,11 @@
 {
-  "jazzToolsVersion": "2.0.0-alpha.61",
+  "jazzToolsVersion": "2.0.0-beta.1 (local release build)",
+  "note": "Not a measured release. Wasm sizes: both builds from a local release build of 2.0.0-beta.1 (dev/artifacts/build.mjs, gzip -9). Thin client: measured from npm jazz-tools 2.0.0-alpha.61. Replace with the first measured release that ships both builds.",
   "nextVersion": "16.2.11",
-  "measuredAt": "2026-11-12T23:35:42.173Z",
+  "measuredAt": "2026-11-27T07:31:32.000Z",
   "thinClientAddedGzipBytes": 142582,
-  "wasmGzipBytes": 3118948,
-  "wasmRawBytes": 8812317
+  "wasmGzipBytes": 5544866,
+  "wasmRawBytes": 16150607,
+  "wasmPlainGzipBytes": 4204947,
+  "wasmPlainRawBytes": 12032541
 }

@@ -3,7 +3,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyWasmGlueAbi } from "./wasm-glue-abi.mjs";
+import { verifyWasmGluePairs } from "./wasm-glue-abi.mjs";
 import {
   verifyCorrectnessArtifactConsumerEnvironment,
   verifyCorrectnessArtifactProducer,
@@ -160,12 +160,21 @@ export function verifyCorrectnessTestArtifacts(
       failures.push(
         `WASM ABI drift for WasmTransport.${transportMethod}: consumer=${sourceArity}, d.ts=${typeArity}, glue=${glueArity}`,
       );
-    const workerWasm = resolve(rootDir, "packages/jazz-tools/dist/worker/jazz_wasm_bg.wasm");
-    const workerGlue = resolve(rootDir, "packages/jazz-tools/dist/worker/jazz-broker-worker.js");
-    if (!existsSync(workerWasm) || !existsSync(workerGlue)) {
+    // The worker carries the full build's glue and the plain one's (no
+    // end-to-end encryption), each binary beside it.
+    const workerDir = resolve(rootDir, "packages/jazz-tools/dist/worker");
+    const workerBuilds = [
+      { label: "full", path: resolve(workerDir, "jazz_wasm_bg.wasm") },
+      { label: "plain", path: resolve(workerDir, "jazz_wasm_plain_bg.wasm") },
+    ];
+    const workerGlue = resolve(workerDir, "jazz-broker-worker.js");
+    if (!existsSync(workerGlue) || workerBuilds.some(({ path }) => !existsSync(path))) {
       failures.push("browser worker artifacts are missing");
     } else {
-      const problem = verifyWasmGlueAbi(readFileSync(workerWasm), readFileSync(workerGlue, "utf8"));
+      const problem = verifyWasmGluePairs(
+        workerBuilds.map(({ label, path }) => ({ label, bytes: readFileSync(path) })),
+        readFileSync(workerGlue, "utf8"),
+      );
       if (problem) failures.push(`broker worker ${problem}`);
     }
     const rust = text("crates/jazz/layers/protocol/src/wire.rs", rootDir);

@@ -196,8 +196,10 @@ pub fn decode_f32le(bytes: &[u8], dimensions: usize) -> Result<Vec<f32>, VectorE
         });
     }
     Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
         .collect())
 }
 
@@ -218,8 +220,8 @@ pub fn validate_f32le(bytes: &[u8], dimensions: usize) -> Result<(), VectorError
             actual: bytes.len(),
         });
     }
-    for (index, c) in bytes.chunks_exact(4).enumerate() {
-        if !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_finite() {
+    for (index, c) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        if !f32::from_le_bytes(*c).is_finite() {
             return Err(VectorError::NonFinite { index });
         }
     }

@@ -69,3 +69,20 @@ pub fn resolve_text_range(
     let range: Range = from_js(range)?;
     to_js(&range.resolve(text, version.map(|v| v as u64)))
 }
+
+/// Test-only: one text-merge conformance vector
+/// (`crates/jazz-text/fixtures/text_merge_vectors_v<N>.json`) merged by
+/// this artifact's `jazz-text`: the result, `null` past the budget, or an
+/// error for an unknown version or format. Not a browser API.
+#[wasm_bindgen(js_name = __testTextMergeVector)]
+pub fn test_text_merge_vector(
+    merge_fn: u32,
+    format: &str,
+    base: &str,
+    held: &str,
+    sent: &str,
+    budget: &str,
+) -> Result<Option<String>, JsValue> {
+    jazz_text::merge_for_corpus(merge_fn, format, base, held, sent, budget)
+        .map_err(|error| JsValue::from_str(&error))
+}

@@ -21,10 +21,6 @@ export interface LoadedBackendApp {
   warnings: string[];
 }
 
-/** The two refusals of the bindings check, told apart by `error.code`. */
-export const BINDINGS_STALE = "JAZZ_BINDINGS_STALE";
-export const SCHEMA_CHANGED = "JAZZ_SCHEMA_CHANGED";
-
 interface CodegenNapi {
   generate(lang: string, appJson: string): string;
   schemaSourceHash(appJson: string): string;
@@ -56,6 +52,8 @@ export interface DirOptions {
   lang?: string[];
   /** The language assumed when nothing in the directory names one and no other language's manifest is there. */
   fallback?: string;
+  /** `generateForDir`: write (with `check`, require) jazz.effect.generated.ts beside the TS bindings even before there is one. */
+  effectSchema?: boolean;
 }
 
 /** What `generateForDir` / `migrationsCreateForDir` did. */
@@ -135,20 +133,15 @@ export async function generateTs(appJson: string): Promise<string> {
   return (await codegen()).generate("ts", appJson);
 }
 
-/** `src/jazz_app.rs` (the `jazz-app-support` crate's bindings) for `appJson`. */
-export async function generateRust(appJson: string): Promise<string> {
-  return (await codegen()).generate("rust", appJson);
-}
-
 /** `"sha256:<hex>"` of `appJson`, with CRLF read as LF: what the bindings' `source` holds. */
 export async function schemaSourceHash(appJson: string): Promise<string> {
   return (await codegen()).schemaSourceHash(appJson);
 }
 
 /**
- * Refuse bindings that no longer match `appJson` (code {@link BINDINGS_STALE})
+ * Refuse bindings that no longer match `appJson` (code `JAZZ_BINDINGS_STALE`)
  * and an edited schema without a migration from the bindings' version
- * (code {@link SCHEMA_CHANGED}).
+ * (code `JAZZ_SCHEMA_CHANGED`).
  */
 export async function validateBindings(appJson: string, bindings: string | null): Promise<void> {
   const loaded = await codegen();

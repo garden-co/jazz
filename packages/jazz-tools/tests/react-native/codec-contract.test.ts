@@ -188,6 +188,25 @@ describe("RN Rust/TypeScript foreground codec contract", () => {
         issuer: "fixture-issuer",
         userId: "fixture-user",
       },
+      {
+        type: "rows",
+        rows: Uint8Array.of(9, 8),
+        unreadable: '[{"table":"notes","id":"λ","column":null,"code":"key-pending"}]',
+      },
+      {
+        type: "subscriptionEvents",
+        events: [
+          {
+            type: "delta",
+            reset: true,
+            settled: false,
+            tier: "Local",
+            delta: Uint8Array.of(7),
+            unreadable: '[{"table":"notes","id":"λ","column":"body","code":"key-unavailable"}]',
+          },
+        ],
+      },
+      { type: "rows", rows: Uint8Array.of(9, 8), answeredAt: 1_843_405_235_200_000 },
     ]);
     for (const response of responses) {
       expect(() =>

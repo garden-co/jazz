@@ -7,6 +7,7 @@
 //!
 //! All tests use one in-process `Db` runtime: the contract is local write
 //! lowering, so no server topology is needed.
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 
 use crate::common;
@@ -24,6 +25,8 @@ use jazz::tools::OpenTransactionId;
 use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 
 const LARGE_BYTES: usize = 200 * 1024;
+// The values these tests write must be stored out of line.
+const _: () = assert!(LARGE_BYTES > INLINE_VALUE_MAX_BYTES);
 
 fn schema() -> JazzSchema {
     compile_schema(
@@ -54,7 +57,6 @@ fn open_db() -> Db {
 }
 
 fn big_text(fill: char) -> String {
-    assert!(LARGE_BYTES > INLINE_VALUE_MAX_BYTES);
     std::iter::repeat_n(fill, LARGE_BYTES).collect()
 }
 

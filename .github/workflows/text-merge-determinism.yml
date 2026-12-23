@@ -1,0 +1,72 @@
+name: Text merge differential fuzz
+
+# Two minutes of native-versus-WASM differential fuzz of the jazz-text merge
+# (crates/jazz-text/conformance) on every ready PR that changes it. Advisory:
+# the frozen corpus gates landing through ci-suite.yml's full suite (Linux in
+# test-rust-workspace; macOS and Windows in the test-text-merge-corpus jobs),
+# and nightly-tests.yml fuzzes for an hour.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CACHE_SCOPE_REPOSITORY_ID: ${{ github.repository_id }}
+
+jobs:
+  changes:
+    name: Changes to the merge
+    # Drafts run nothing; marking one ready runs it.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      merge: ${{ steps.diff.outputs.merge }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Whether the merge, its corpus or this workflow changed
+        id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="${BASE:-$(git merge-base HEAD origin/main)}"
+          changed="$(git diff --name-only "$base" HEAD)"
+          if grep -qE '^(crates/jazz-text/|rust-toolchain\.toml$|\.gitattributes$|\.github/actions/setup-build/|\.github/workflows/text-merge-determinism\.yml$)' <<<"$changed"; then
+            echo "merge=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "merge=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  fuzz:
+    name: Differential fuzz, native against WASM
+    needs: changes
+    if: needs.changes.outputs.merge == 'true'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-build
+        with:
+          restore-caches: "false"
+          setup-node: "false"
+          rust-targets: wasm32-wasip1
+      - name: Two minutes of differential fuzz
+        run: crates/jazz-text/conformance/scripts/differential-fuzz.sh 120 "${GITHUB_RUN_ID}"

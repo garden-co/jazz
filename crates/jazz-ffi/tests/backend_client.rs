@@ -229,6 +229,48 @@ async fn backend_clients_open_as_the_main_backend_trusts_them() {
     app.stop().await;
 }
 
+/// A trusted machine acting for a user can't read the past yet: the server
+/// would answer as the machine, and the user's read and history rules as
+/// of the time can't be judged on the client. Both reads are refused with
+/// the tracking issue, before anything is asked of the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_acting_for_a_user_refuses_a_read_of_the_past() {
+    let app = App::start().await;
+    let credential = app.config(json!({ "credential": true }));
+    let alice_config = app.user_config(json!({ "bearer": true }));
+    tokio::task::spawn_blocking(move || {
+        let job = JazzHandle::open_with_tokens(credential, Arc::new(Machine("machine-trusted")))
+            .expect("open as a trusted backend client");
+        let alice =
+            JazzHandle::open_with_tokens(alice_config, Arc::new(Machine("token-alice"))).unwrap();
+        alice.account().unwrap().expect("alice's account");
+        let as_alice = job.for_user("alice".into(), String::new()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for read in [
+            as_alice.all_as_of(shows(), now),
+            as_alice.one_as_of(shows(), now),
+        ] {
+            assert!(
+                matches!(&read, Err(JazzError::Refused { reason })
+                    if reason.contains("for another identity") && reason.contains("issues/6702")),
+                "{read:?}"
+            );
+        }
+        // The machine reads the past as itself.
+        let own = parse(&job.all_as_of(shows(), now).unwrap());
+        assert!(own["rows"].is_array(), "{own}");
+        as_alice.shutdown().unwrap();
+        alice.shutdown().unwrap();
+        job.shutdown_within(10_000).expect("drained");
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
 fn titles_of(rows: &str) -> Vec<Value> {
     parse(rows).as_array().cloned().unwrap_or_default()
 }
@@ -336,6 +378,8 @@ unsafe extern "C" fn machine_cb(
     0
 }
 
+unsafe extern "C" fn ignore_cb(_: *mut c_void, _: *const c_char, _: *const c_char) {}
+
 fn c(text: &str) -> CString {
     CString::new(text).unwrap()
 }
@@ -424,6 +468,33 @@ async fn a_c_host_opens_a_trusted_backend_client_and_acts_for_a_user() {
             json!({ "table": "shows", "row": parse(&show(account.as_str().unwrap())) }),
         )
         .unwrap();
+        // The session is the job's, shared by every user: not a user's
+        // handle's to read, renew, link or end.
+        for (method, args) in [
+            ("signOut", json!({})),
+            ("refresh", json!({})),
+            ("link", json!({ "bearer": "token-alice" })),
+            ("session", json!({})),
+        ] {
+            let refused = call(as_alice, method, args);
+            let state = call(job, "session", json!({})).unwrap();
+            assert_eq!(state["status"], "signedIn", "after {method}: {state}");
+            assert_eq!(
+                refused.expect_err(method)["kind"],
+                "notSupported",
+                "{method}"
+            );
+        }
+        let watch = jazz_ffi::c_abi::jazz_watch(
+            as_alice,
+            c("session").as_ptr(),
+            Some(ignore_cb),
+            ptr::null_mut(),
+            &mut err,
+        );
+        assert!(watch.is_null(), "watching the job's session");
+        assert_eq!(take(err)["kind"], "notSupported");
+        call(job, "refresh", json!({})).expect("the job still renews");
         // A transaction id works only on the handle that began it: a user's
         // handle can't write in the system's transaction, nor the system in
         // the user's.

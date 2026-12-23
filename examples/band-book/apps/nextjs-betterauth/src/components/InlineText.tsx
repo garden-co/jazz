@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type Ref } from "react";
+import { ownEchoes } from "@/src/lib/own-echoes";
 
 export type InlineTextVariant = "title" | "heading" | "body";
 
@@ -12,6 +13,8 @@ export type InlineTextVariant = "title" | "heading" | "body";
  * It keeps a local copy while you type, reports each change together with the
  * value it was based on (so callers can send a minimal splice), and adopts a
  * collaborator's change as soon as the synced value moves away from that base.
+ * A synced value that is only an older echo of its own typing (a thin client
+ * shows a write once the server applied it) is not a change: see own-echoes.
  */
 export function InlineText({
   value,
@@ -38,10 +41,11 @@ export function InlineText({
 }) {
   const [text, setText] = useState(value);
   const base = useRef(value);
+  const [echoes] = useState(ownEchoes);
   const element = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    if (value === base.current) return;
+    if (echoes.isOwnEcho(value) || value === base.current) return;
     base.current = value;
     setText(value);
   }, [value]);
@@ -75,6 +79,7 @@ export function InlineText({
         const next = event.target.value;
         const previous = base.current;
         base.current = next;
+        echoes.wrote(next);
         setText(next);
         onChange?.(next, previous);
       }}

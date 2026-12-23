@@ -79,6 +79,15 @@ const REQUESTS: Record<string, ThinOp> = {
   streamChunk: { type: "streamChunk", stream: 7, chunk: text("chunk") },
   finishStream: { type: "finishStream", stream: 7 },
   abortStream: { type: "abortStream", stream: 7 },
+  updateLargeValuesWithOptions: {
+    type: "updateLargeValuesWithOptions",
+    table: "todos",
+    row: ROW,
+    patch: bytes(9),
+    mutations: [],
+    options: { head: { values: {} } },
+    transaction: "tx-1",
+  },
 };
 
 const RESPONSES: Record<string, ThinBody> = {
@@ -90,6 +99,7 @@ const RESPONSES: Record<string, ThinBody> = {
   snapshot: { type: "snapshot", snapshot: text("snap") },
   written: { type: "written", row: ROW, seq: 300 },
   error: { type: "error", code: "Argument", message: "no" },
+  past_rows: { type: "pastRows", rows: bytes(1, 2), relation: false, answeredAt: 300 },
 };
 
 function leb128(value: number): Uint8Array {

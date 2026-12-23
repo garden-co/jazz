@@ -82,6 +82,7 @@ type Query[R any] struct {
 	order       []Order[R]
 	limit       *int
 	offset      *int
+	cursor      *R
 	include     []Include[R]
 	selected    []string
 	selectItems []any
@@ -96,6 +97,13 @@ type Query[R any] struct {
 
 // NewQuery is a query of every row of table, read as R.
 func NewQuery[R any](table string) *Query[R] { return &Query[R]{table: table} }
+
+// derivedQuery carries execution settings into a query derived from one source.
+// The caller supplies the existing query shape and whether its typed parts
+// address hopped-to rows. The read tier belongs to the whole derived query.
+func derivedQuery[To, From any](source *Query[From], raw *queryJSON, afterHop bool) *Query[To] {
+	return &Query[To]{table: source.table, raw: raw, afterHop: afterHop, tier: source.tier}
+}
 
 func (q *Query[R]) clone() *Query[R] {
 	c := *q
@@ -120,6 +128,13 @@ func (q *Query[R]) OrderBy(orders ...Order[R]) *Query[R] {
 	return c
 }
 
+// After resumes the query just after lastRow in its sort order.
+func (q *Query[R]) After(lastRow R) *Query[R] {
+	c := q.clone()
+	c.cursor = &lastRow
+	return c
+}
+
 // Limit keeps at most n rows.
 func (q *Query[R]) Limit(n int) *Query[R] {
 	c := q.clone()
@@ -136,6 +151,9 @@ func (q *Query[R]) Offset(n int) *Query[R] {
 
 func (q *Query[R]) toJSON() queryJSON {
 	typed := queryJSON{Limit: q.limit, Offset: q.offset, Select: q.selectItems}
+	if q.cursor != nil {
+		typed.Cursor = q.cursor
+	}
 	for _, w := range q.where {
 		c := condJSON{Column: w.column, Op: w.op}
 		if w.hasVal {
@@ -173,7 +191,7 @@ func (q *Query[R]) toJSON() queryJSON {
 
 func (j queryJSON) empty() bool {
 	return len(j.Where) == 0 && len(j.OrderBy) == 0 && j.Limit == nil && j.Offset == nil &&
-		j.Select == nil && len(j.Include) == 0
+		j.Cursor == nil && j.Select == nil && len(j.Include) == 0
 }
 
 // merged is j with typed's parts added: conditions, orders and includes
@@ -183,6 +201,9 @@ func (j queryJSON) merged(typed queryJSON) queryJSON {
 	out.Where = append(out.Where, typed.Where...)
 	out.OrderBy = append(out.OrderBy, typed.OrderBy...)
 	out.Include = append(out.Include, typed.Include...)
+	if typed.Cursor != nil {
+		out.Cursor = typed.Cursor
+	}
 	if typed.Limit != nil {
 		out.Limit = typed.Limit
 	}
@@ -272,6 +293,53 @@ func (q *Query[R]) One(ctx context.Context, db Querier) (*R, error) {
 		return nil, err
 	}
 	return &row, nil
+}
+
+// AllAsOf reads every matching row as of Unix milliseconds, returning the
+// rows and the time the server answered at, in milliseconds.
+func (q *Query[R]) AllAsOf(ctx context.Context, db Querier, milliseconds uint64) ([]R, uint64, error) {
+	if err := checkSelect[R](q.table, q.readable()); err != nil {
+		return nil, 0, err
+	}
+	args := q.args()
+	args["asOf"] = milliseconds
+	var result struct {
+		Rows []json.RawMessage `json:"rows"`
+		AsOf uint64            `json:"asOf"`
+	}
+	if err := db.call(ctx, "allAsOf", args, &result); err != nil {
+		return nil, 0, err
+	}
+	rows, err := decodeRows[R](db.computed(), q.table, result.Rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	return rows, result.AsOf, nil
+}
+
+// OneAsOf reads the first matching row as of Unix milliseconds, returning
+// nil if none matches and the time the server answered at, in milliseconds.
+func (q *Query[R]) OneAsOf(ctx context.Context, db Querier, milliseconds uint64) (*R, uint64, error) {
+	if err := checkSelect[R](q.table, q.readable()); err != nil {
+		return nil, 0, err
+	}
+	args := q.args()
+	args["asOf"] = milliseconds
+	var result struct {
+		Row  *json.RawMessage `json:"row"`
+		AsOf uint64           `json:"asOf"`
+	}
+	if err := db.call(ctx, "oneAsOf", args, &result); err != nil {
+		return nil, 0, err
+	}
+	if result.Row == nil {
+		return nil, result.AsOf, nil
+	}
+	var row R
+	if err := decodeRow(db.computed(), q.table, *result.Row, &row); err != nil {
+		return nil, 0, err
+	}
+	return &row, result.AsOf, nil
 }
 
 // Insert inserts row (an insert struct N) into table and returns the

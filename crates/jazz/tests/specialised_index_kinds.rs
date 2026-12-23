@@ -5,6 +5,7 @@
 //! covers, scores) are tested in `jazz-index`; these tests pin what a
 //! search through a store returns.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 
 use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, block_on};
@@ -328,7 +329,7 @@ fn indexes_persist_across_reopens_and_rebuild_when_declared_anew() {
 #[test]
 fn a_synced_value_the_index_cannot_take_applies_and_does_not_match() {
     let server = block_on(Db::open(config(schema_with(4)))).unwrap();
-    server.set_authority();
+    block_on(server.set_authority()).unwrap();
     seed(&server);
     place(&server, 6, "Nowhere", None, 0.0, 0.0, [0.0, 0.0, 0.0]);
     let bob = block_on(Db::open(DbConfig::new(

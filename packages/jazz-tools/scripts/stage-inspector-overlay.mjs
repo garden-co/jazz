@@ -93,7 +93,7 @@ async function writeUiModule(directory) {
   const partial = `${uiModule}.partial`;
   await writeFile(partial, source);
   await rename(partial, uiModule);
-  // tsc's map is for the empty placeholder this replaces.
+  // tsrs's map is for the empty placeholder this replaces.
   await rm(`${uiModule}.map`, { force: true });
 }
 

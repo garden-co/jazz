@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { checkLockstep } from "./check-lockstep-versions.mjs";
-import { publishPlan } from "./rust-crates.mjs";
+import { closureOf, packagingClosureOf, publishPlan } from "./rust-crates.mjs";
 
 const V = "2.0.0-alpha.7";
 
@@ -35,17 +35,16 @@ function metadata(packages) {
 function workspace(version = V) {
   return [
     pkg("jazz-types", V),
-    pkg("jazz-ruzstd", "0.8.3"),
-    pkg("jazz-core", V, [
-      ["jazz-types", `=${V}`],
-      ["jazz-ruzstd", "=0.8.3"],
-    ]),
+    pkg("jazz-wasm-tracing", "3.0.0-alpha.0"),
+    pkg("jazz-core", V, [["jazz-types", `=${V}`]]),
     pkg("jazz-codegen", V, [["jazz-core", `=${V}`]]),
     pkg("jazz-app-support", V, [
       ["jazz-core", `=${V}`],
       ["jazz-codegen", "*", "dev"],
     ]),
     pkg("jazz-ffi", V, [["jazz-app-support", `=${V}`]]),
+    pkg("jazz-server", V, [["jazz-core", `=${V}`]]),
+    pkg("jazz-rivet", V, [["jazz-server", `=${V}`]]),
     pkg("jazz-tools", version, [
       ["jazz-core", `=${V}`],
       ["jazz-codegen", `=${V}`],
@@ -77,9 +76,9 @@ test("orders the closure so every crate follows its dependencies", () => {
   assert.ok(!plan.order.includes("jazz-sim"));
   for (const [before, after] of [
     ["jazz-types", "jazz-core"],
-    ["jazz-ruzstd", "jazz-core"],
     ["jazz-core", "jazz-app-support"],
     ["jazz-app-support", "jazz-ffi"],
+    ["jazz-server", "jazz-rivet"],
     ["jazz-codegen", "jazz-tools"],
   ])
     assert.ok(plan.order.indexOf(before) < plan.order.indexOf(after), `${before} < ${after}`);
@@ -122,5 +121,56 @@ test("reports crates behind a bumped npm version, and the Go constant", () => {
     problems.includes(`crate jazz-app-support requires jazz-core =${V}, expected =2.0.0-alpha.8`),
   );
   assert.ok(problems.some((p) => p.startsWith("Go packages/jazz-go/version.go")));
-  assert.ok(!problems.some((p) => p.includes("jazz-ruzstd is")));
+  assert.ok(!problems.some((p) => p.includes("jazz-wasm-tracing is")));
+});
+
+test("closureOf is a root and the published crates it ships with, in publish order", () => {
+  const plan = publishPlan(metadata(workspace()));
+  assert.deepEqual(closureOf(plan, "jazz-rivet"), [
+    "jazz-types",
+    "jazz-core",
+    "jazz-server",
+    "jazz-rivet",
+  ]);
+  // A dev dependency doesn't ship: jazz-app-support's on jazz-codegen.
+  assert.deepEqual(closureOf(plan, "jazz-app-support"), [
+    "jazz-types",
+    "jazz-core",
+    "jazz-app-support",
+  ]);
+  assert.throws(() => closureOf(plan, "jazz-sim"), /jazz-sim is not a published crate/);
+});
+
+test("packagingClosureOf adds the versioned dev dependencies cargo package keeps", () => {
+  // jazz-server names jazz-codegen as a dev dependency with a version (as the
+  // real workspace does), which `cargo package` keeps and must resolve: before
+  // a release that version is only in the packages of the same run.
+  const packages = workspace().map((p) =>
+    p.name === "jazz-server"
+      ? pkg("jazz-server", V, [
+          ["jazz-core", `=${V}`],
+          ["jazz-codegen", `=${V}`, "dev"],
+        ])
+      : p,
+  );
+  const plan = publishPlan(metadata(packages));
+  assert.deepEqual(closureOf(plan, "jazz-rivet"), [
+    "jazz-types",
+    "jazz-core",
+    "jazz-server",
+    "jazz-rivet",
+  ]);
+  assert.deepEqual(packagingClosureOf(plan, "jazz-rivet"), [
+    "jazz-types",
+    "jazz-core",
+    "jazz-codegen",
+    "jazz-server",
+    "jazz-rivet",
+  ]);
+  // A dev dependency without a version is stripped, so it isn't packaged.
+  assert.deepEqual(packagingClosureOf(plan, "jazz-app-support"), [
+    "jazz-types",
+    "jazz-core",
+    "jazz-app-support",
+  ]);
 });

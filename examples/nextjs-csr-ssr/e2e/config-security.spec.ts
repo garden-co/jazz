@@ -2,10 +2,14 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createServer } from "node:net";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import dotenv from "dotenv";
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
+
+const api = new API();
+after(() => api.close());
 
 const EXAMPLE_PATH = "examples/nextjs-csr-ssr";
 const PRIVILEGED_KEYS: Record<string, true> = {
@@ -83,13 +87,7 @@ function propertyName(property: ts.PropertyName): string | undefined {
 }
 
 function findNonEmptyPrivilegedLiterals(source: string): string[] {
-  const file = ts.createSourceFile(
-    "next.config.ts",
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
+  const file = api.createSourceFile("next.config.ts", source).sourceFile;
   const violations: string[] = [];
   function visit(node: ts.Node): void {
     if (ts.isPropertyAssignment(node)) {
@@ -104,7 +102,7 @@ function findNonEmptyPrivilegedLiterals(source: string): string[] {
         violations.push(`${name} at ${position.line + 1}:${position.character + 1}`);
       }
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   }
   visit(file);
   return violations;
@@ -140,13 +138,10 @@ test("tracked configuration contains no privileged admission material", () => {
     "next.config.ts must not contain fixed privileged values",
   );
 
-  const serverModule = ts.createSourceFile(
+  const serverModule = api.createSourceFile(
     "lib/jazz-server.ts",
     readFileSync(join(exampleRoot, "lib/jazz-server.ts"), "utf8"),
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
+  ).sourceFile;
   const hasSideEffectServerOnlyImport = serverModule.statements.some(
     (statement) =>
       ts.isImportDeclaration(statement) &&

@@ -88,7 +88,7 @@ function SessionFallback() {
   );
 }
 
-export function App() {
+export default function App() {
   if (!serverUrl)
     throw new Error("Set EXPO_PUBLIC_JAZZ_SERVER_URL to the app's backend (pnpm backend)");
   return (
@@ -107,5 +107,3 @@ export function App() {
     </JazzProvider>
   );
 }
-
-export default App;

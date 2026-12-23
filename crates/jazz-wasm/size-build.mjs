@@ -135,10 +135,19 @@ function wasmOpt(label) {
 
 /**
  * Build `outName` (`${outName}.js`, `${outName}_bg.wasm`) into `outDir` with
- * cargo `features`, size-tuned, at `wasmOptLevel`. `patchGlue(glue)` runs on
- * the generated JS after wasm-opt.
+ * cargo `features` (with the crate's default features unless
+ * `noDefaultFeatures`), size-tuned, at `wasmOptLevel`. `patchGlue(glue)` runs
+ * on the generated JS after wasm-opt.
  */
-export function sizeTunedBuild({ label, features, outDir, outName, wasmOptLevel, patchGlue }) {
+export function sizeTunedBuild({
+  label,
+  features,
+  noDefaultFeatures = false,
+  outDir,
+  outName,
+  wasmOptLevel,
+  patchGlue,
+}) {
   run("wasm-pack", [
     "build",
     ".",
@@ -152,6 +161,7 @@ export function sizeTunedBuild({ label, features, outDir, outName, wasmOptLevel,
     outName,
     "--no-pack",
     "--",
+    ...(noDefaultFeatures ? ["--no-default-features"] : []),
     "--features",
     features,
   ]);

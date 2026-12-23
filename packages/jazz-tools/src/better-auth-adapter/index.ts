@@ -9,10 +9,9 @@ import type { BackendSchemaInput } from "../backend/index.js";
 import { resolveSchemaSource } from "../schema-source.js";
 import { createJazzSchemaSourceFile } from "./schema.js";
 import { readTableIndexes } from "./indexes.js";
-import type { JazzBuiltCondition, JazzRowRecord, JazzSortBy } from "./types.js";
+import type { JazzBuiltCondition, JazzRowRecord, JazzSortBy, JazzWhereEntry } from "./types.js";
 import {
-  matchesResidual,
-  paginateList,
+  jazzWhereOperator,
   planBetterAuthQuery,
   assertNativeJoinsDisabled,
   createQueryBuilder,
@@ -135,7 +134,7 @@ export const jazzAdapter = (config: JazzAdapterConfig) => {
 
         return {
           column,
-          op: condition.operator === "not_in" ? "notIn" : condition.operator,
+          op: jazzWhereOperator(condition.operator),
           value: condition.value,
         };
       };
@@ -161,33 +160,24 @@ export const jazzAdapter = (config: JazzAdapterConfig) => {
             }
           : undefined;
 
-        const { conditions, residual } = planBetterAuthQuery(
-          table,
-          wasmSchema[table]!,
-          options.where,
+        const plan = planBetterAuthQuery(table, wasmSchema[table]!, options.where);
+        const conditions: JazzWhereEntry[] = plan.and.map((condition) =>
+          toQueryCondition(model, condition),
         );
-        const storedResidual = residual.map((condition) => ({
-          ...condition,
-          field: getFieldName({ model, field: condition.field }),
-        }));
-        // Without a residual the engine filters, sorts and pages. With one
-        // (`starts_with`/`ends_with`), the engine still filters by `contains`
-        // and sorts; only the exact prefix/suffix check and paging run here.
-        const pageInEngine = storedResidual.length === 0;
+        if (plan.or.length > 0) {
+          conditions.push({
+            or: plan.or.map((condition) => [toQueryCondition(model, condition)]),
+          });
+        }
+        // The engine filters, sorts and pages.
         const qb = createQueryBuilder(table, wasmSchema, {
-          conditions: conditions.map((condition) => toQueryCondition(model, condition)),
+          conditions,
           orderBy: storedSortBy,
-          limit: pageInEngine ? options.limit : undefined,
-          offset: pageInEngine ? options.offset : undefined,
+          limit: options.limit,
+          offset: options.offset,
         });
 
-        const rows = (await readAll(qb)) as JazzRowRecord[];
-        if (pageInEngine) return rows;
-        return paginateList(
-          rows.filter((row) => matchesResidual(row, storedResidual)),
-          options.limit,
-          options.offset,
-        );
+        return (await readAll(qb)) as JazzRowRecord[];
       };
 
       const findByJazzRowId = async (model: string, jazzRowId: string) => {

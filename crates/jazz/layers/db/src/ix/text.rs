@@ -11,7 +11,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::storage::Storage;
+use crate::storage::{SqlConnection, Storage, params};
 use jazz_index::text::{Analyzer, PrefixTerm, QueryError, QueryTerms};
 
 use super::{Candidates, Cell, Kind, shadow};
@@ -19,7 +19,7 @@ use crate::options::{Error, ErrorCode};
 use crate::query::IndexOp;
 use crate::values::{Sql, quote, storage};
 
-pub(super) struct Text {
+pub(crate) struct Text {
     pub analyzer: Analyzer,
     /// Each field's weight, in column order.
     /// Each field's `(weight, reference length)`, in column order.
@@ -57,9 +57,9 @@ impl Kind for Text {
         )
     }
 
-    fn write(
+    async fn write<Driver: SqlConnection>(
         &self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         prefix: &str,
         rid: i64,
         cells: Option<&[Cell]>,
@@ -80,36 +80,49 @@ impl Kind for Text {
                 jazz_index::text::row_impacts(&self.analyzer, &fields)
             }
         };
-        let old: BTreeMap<String, (i64, i64)> = conn
-            .prepare_cached(&format!(
-                "SELECT t.term, p.tid, p.impact FROM {post} AS p JOIN {terms} AS t ON t.tid = p.tid \
-                 WHERE p.rid = ?1"
-            ))
-            .and_then(|mut s| {
-                s.query_map([rid], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-                    .collect()
-            })
-            .map_err(storage)?;
+        let held = format!(
+            "SELECT t.term, p.tid, p.impact FROM {post} AS p JOIN {terms} AS t ON t.tid = p.tid \
+             WHERE p.rid = ?1"
+        );
+        let old: BTreeMap<String, (i64, i64)> = async {
+            conn.prepare(&held, true)?
+                .query_map([rid], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))
+                .await?
+                .collect()
+                .await
+        }
+        .await
+        .map_err(storage)?;
         for (term, (tid, impact)) in &old {
             match new.get(term) {
                 Some(new_impact) if i64::from(*new_impact) == *impact => {}
                 Some(new_impact) => {
-                    conn.prepare_cached(&format!(
-                        "UPDATE {post} SET impact = ?3 WHERE tid = ?1 AND rid = ?2"
-                    ))
-                    .and_then(|mut s| s.execute(crate::storage::params![tid, rid, new_impact]))
-                    .map_err(storage)?;
+                    super::run(
+                        conn,
+                        &format!("UPDATE {post} SET impact = ?3 WHERE tid = ?1 AND rid = ?2"),
+                        params![tid, rid, new_impact],
+                    )
+                    .await?;
                 }
                 None => {
-                    conn.prepare_cached(&format!("DELETE FROM {post} WHERE tid = ?1 AND rid = ?2"))
-                        .and_then(|mut s| s.execute(crate::storage::params![tid, rid]))
-                        .map_err(storage)?;
-                    conn.prepare_cached(&format!("UPDATE {terms} SET n = n - 1 WHERE tid = ?1"))
-                        .and_then(|mut s| s.execute([tid]))
-                        .map_err(storage)?;
-                    conn.prepare_cached(&format!("DELETE FROM {terms} WHERE tid = ?1 AND n <= 0"))
-                        .and_then(|mut s| s.execute([tid]))
-                        .map_err(storage)?;
+                    super::run(
+                        conn,
+                        &format!("DELETE FROM {post} WHERE tid = ?1 AND rid = ?2"),
+                        params![tid, rid],
+                    )
+                    .await?;
+                    super::run(
+                        conn,
+                        &format!("UPDATE {terms} SET n = n - 1 WHERE tid = ?1"),
+                        [tid],
+                    )
+                    .await?;
+                    super::run(
+                        conn,
+                        &format!("DELETE FROM {terms} WHERE tid = ?1 AND n <= 0"),
+                        [tid],
+                    )
+                    .await?;
                 }
             }
         }
@@ -117,20 +130,23 @@ impl Kind for Text {
             if old.contains_key(term) {
                 continue;
             }
-            conn.prepare_cached(&format!(
+            super::run(conn, &format!(
                 "INSERT INTO {terms} (term, n) VALUES (?1, 1) ON CONFLICT (term) DO UPDATE SET n = n + 1"
-            ))
-            .and_then(|mut s| s.execute([term]))
-            .map_err(storage)?;
+            ), [term]).await?;
             let tid: i64 = conn
-                .prepare_cached(&format!("SELECT tid FROM {terms} WHERE term = ?1"))
-                .and_then(|mut s| s.query_row([term], |r| r.get(0)))
+                .cached_row(
+                    &format!("SELECT tid FROM {terms} WHERE term = ?1"),
+                    [term],
+                    |r| r.get(0),
+                )
+                .await
                 .map_err(storage)?;
-            conn.prepare_cached(&format!(
-                "INSERT INTO {post} (tid, rid, impact) VALUES (?1, ?2, ?3)"
-            ))
-            .and_then(|mut s| s.execute(crate::storage::params![tid, rid, impact]))
-            .map_err(storage)?;
+            super::run(
+                conn,
+                &format!("INSERT INTO {post} (tid, rid, impact) VALUES (?1, ?2, ?3)"),
+                params![tid, rid, impact],
+            )
+            .await?;
         }
         Ok(())
     }
@@ -139,9 +155,9 @@ impl Kind for Text {
         true
     }
 
-    fn admit(
+    async fn admit<Driver: SqlConnection>(
         &self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         prefix: &str,
         op: &IndexOp,
         readable: Option<&super::Readable>,
@@ -169,7 +185,7 @@ impl Kind for Text {
                 "SELECT count(*) FROM (SELECT 1 FROM {terms} AS ix_t WHERE {range}{held} LIMIT {})",
                 PREFIX_TERMS_MAX + 1
             );
-            if counted(conn, &sql, &params)? > PREFIX_TERMS_MAX {
+            if counted(conn, &sql, &params).await? > PREFIX_TERMS_MAX {
                 return Err(super::too_broad(format!(
                     "the prefix `{}` matches more than {PREFIX_TERMS_MAX} indexed terms; type more of it",
                     last.lo
@@ -189,7 +205,7 @@ impl Kind for Text {
              JOIN {post} AS ix_p ON ix_p.tid = ix_q.tid{held} LIMIT {})",
             postings_cap() + 1
         );
-        if counted(conn, &sql, &params)? > postings_cap() {
+        if counted(conn, &sql, &params).await? > postings_cap() {
             return Err(super::too_broad(format!(
                 "the search would read more than {} postings; use rarer words",
                 postings_cap()
@@ -310,15 +326,17 @@ fn prefix_range(column: &str, last: &PrefixTerm, params: &mut Vec<Sql>) -> Strin
 }
 
 /// A capped count: `sql`'s one integer.
-fn counted(conn: &Storage, sql: &str, params: &[Sql]) -> Result<usize, Error> {
-    conn.prepare_cached(sql)
-        .and_then(|mut s| {
-            s.query_row(crate::storage::params_from_iter(params.iter()), |r| {
-                r.get::<_, i64>(0)
-            })
-        })
-        .map(|n| n as usize)
-        .map_err(storage)
+async fn counted<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    sql: &str,
+    params: &[Sql],
+) -> Result<usize, Error> {
+    conn.cached_row(sql, crate::storage::params_from_iter(params.iter()), |r| {
+        r.get::<_, i64>(0)
+    })
+    .await
+    .map(|n| n as usize)
+    .map_err(storage)
 }
 
 /// `(tid, slot)` of every indexed term a query slot matches: its whole

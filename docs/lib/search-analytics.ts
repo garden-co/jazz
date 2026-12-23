@@ -14,7 +14,7 @@ export const SEARCH_NO_RESULTS_EVENT = "Docs search without results";
 const MAX_VALUE_CHARS = 255;
 
 /** Shortest query worth recording; single letters are mostly typing in progress. */
-export const MIN_TRACKED_QUERY_CHARS = 2;
+const MIN_TRACKED_QUERY_CHARS = 2;
 
 export function searchEvent(
   query: string,

@@ -6,16 +6,15 @@
 //! other clauses match (see [`super::Candidates::Scored`]): SQL cannot
 //! compute the distance on every target.
 
-use crate::storage::Storage;
+use crate::storage::{Cell as ValueRef, SqlConnection, Storage, params};
 use jazz_index::vector::{self, Metric};
-use rusqlite::types::ValueRef;
 
 use super::{Candidates, Cell, Kind, Scorer, shadow};
 use crate::options::{Error, ErrorCode};
 use crate::query::IndexOp;
-use crate::values::{Sql, quote, storage};
+use crate::values::{Sql, quote};
 
-pub(super) struct Vector {
+pub(crate) struct Vector {
     pub metric: Metric,
     pub dimensions: Option<usize>,
 }
@@ -48,17 +47,15 @@ impl Kind for Vector {
         )
     }
 
-    fn write(
+    async fn write<Driver: SqlConnection>(
         &self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         prefix: &str,
         rid: i64,
         cells: Option<&[Cell]>,
     ) -> Result<(), Error> {
         let table = quote(&shadow(prefix, "vec"));
-        conn.prepare_cached(&format!("DELETE FROM {table} WHERE rid = ?1"))
-            .and_then(|mut s| s.execute([rid]))
-            .map_err(storage)?;
+        super::run(conn, &format!("DELETE FROM {table} WHERE rid = ?1"), [rid]).await?;
         let Some([Cell::Bytes(bytes)]) = cells else {
             return Ok(());
         };
@@ -72,14 +69,12 @@ impl Kind for Vector {
         let Ok(prepared) = vector::prepare(self.metric, &values) else {
             return Ok(());
         };
-        conn.prepare_cached(&format!("INSERT INTO {table} (rid, v) VALUES (?1, ?2)"))
-            .and_then(|mut s| {
-                s.execute(crate::storage::params![
-                    rid,
-                    vector::encode_f32le(&prepared)
-                ])
-            })
-            .map_err(storage)?;
+        super::run(
+            conn,
+            &format!("INSERT INTO {table} (rid, v) VALUES (?1, ?2)"),
+            params![rid, vector::encode_f32le(&prepared)],
+        )
+        .await?;
         Ok(())
     }
 

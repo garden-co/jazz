@@ -65,6 +65,17 @@ describe("wasmSchemasEqual", () => {
     expect(wasmSchemasEqual(withIndexes("a"), schemaWithColumnType({ type: "Text" }))).toBe(false);
   });
 
+  it("distinguishes routing rules even with identical columns", () => {
+    const original = schemaWithColumnType({ type: "Uuid" });
+    const routed = structuredClone(original);
+    routed.values!.sharding = { kind: "routed", column: "value", root: "teams" };
+    expect(wasmSchemasEqual(original, routed)).toBe(false);
+    const other = structuredClone(routed);
+    other.values!.sharding = { kind: "routed", column: "value", root: "projects" };
+    expect(wasmSchemasEqual(routed, other)).toBe(false);
+    expect(wasmSchemasEqual(routed, structuredClone(routed))).toBe(true);
+  });
+
   it("tells latest-only history apart from full history", () => {
     const latest = schemaWithColumnType({ type: "Text" });
     latest.values!.history = "latest";

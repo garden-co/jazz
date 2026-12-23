@@ -19,7 +19,7 @@ use crate::common;
 
 use std::collections::BTreeMap;
 
-use jazz::db::{Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, WriteIdentity, block_on};
+use jazz::db::{Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
 use jazz::records::Value;
@@ -251,7 +251,7 @@ fn session_with(db: &Db, n: u8, name: &str, claim: &Claim) -> AuthorSubject {
             BTreeMap::from([(jazz::query::provider_claim_key(name), value.clone())])
         }
     };
-    db.set_identity_claims(author, claims);
+    jazz::db::block_on(db.set_identity_claims(author, claims));
     author
 }
 
@@ -267,7 +267,7 @@ fn writes(db: &Db, form: Form, column: Column, who: AuthorSubject) -> bool {
         &table(form, column),
         owner_cells(alice_uuid()),
         InsertOptions {
-            identity: WriteIdentity::Session(who),
+            identity: db.session_as_bound(who),
             ..Default::default()
         },
     )) {
