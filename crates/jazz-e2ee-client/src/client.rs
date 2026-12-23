@@ -1447,7 +1447,8 @@ impl E2eeClient {
         Ok(())
     }
 
-    /// The full acquisitions (`"acquire"`), passes (`"pass"`) and steps of
+    /// The full acquisitions (`"acquire"`), passes (`"pass"`), repair
+    /// transactions (`"repair"`, as each attempt begins) and steps of
     /// the session's background pass (`"background"`, before that step's
     /// own work) run since the last call, in order, each with its space.
     #[doc(hidden)]
@@ -1466,6 +1467,21 @@ impl E2eeClient {
     pub fn hold_background_step_of_for_test(&self, space: Option<&jazz::e2ee::SpaceAddress>) {
         self.shared.member_watch.borrow_mut().hold_background_space =
             space.map(crate::state::unchecked_address);
+    }
+
+    /// Makes a repair of `table` find rows the authority has not accepted
+    /// yet (`None`: no table).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_repair_of_for_test(&self, table: Option<&str>) {
+        self.shared.member_watch.borrow_mut().repair_waits = table.map(str::to_owned);
+    }
+
+    /// Makes the next repair transaction fail as a failing store would.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_next_repair_for_test(&self) {
+        self.shared.member_watch.borrow_mut().fail_repair = true;
     }
 
     /// Queues `rows` rows of `table` in `space` left out for want of

@@ -940,7 +940,7 @@ impl E2eeClient {
         }
         if outcome.is_ok()
             && self.may_need_repair(space)
-            && let Err(error) = self.repair_auto(db, space).await
+            && let Err(error) = self.repair_auto(db, space, resume).await
         {
             outcome = Err(error);
         }
@@ -1033,6 +1033,7 @@ impl E2eeClient {
         step: &BackgroundSpace,
     ) -> Result<bool, ClientError> {
         let space = &step.space;
+        self.shared.keys.borrow_mut().repair_running = None;
         #[cfg(any(test, feature = "testing"))]
         self.shared
             .member_watch
@@ -1062,7 +1063,9 @@ impl E2eeClient {
         let passed = if held {
             self.pass_outside_watch(db, space, true)
                 .await
-                .map(|(_, premature)| !premature)
+                // A refused repair due again that could not be tried (the
+                // key is checked first, a row not accepted yet) stays due.
+                .map(|(_, premature)| !premature && !self.repair_untried(db, space))
         } else {
             Ok(true)
         };

@@ -110,8 +110,11 @@ export function watchEncryptionFailures(db: Db) {
       console.warn("key not rotated", report.space, report.reason);
     if (report.type === "delivery-failed")
       console.warn("key delivery failed", report.space, report.reason);
-    if (report.type === "row-unreadable-to-others")
-      console.warn("only this device can read", report.table, report.id, report.repair);
+    if (report.type === "row-unreadable-to-others") {
+      if (report.repair === "repaired")
+        console.info("others can read this again", report.table, report.id);
+      else console.warn("only this device can read", report.table, report.id, report.repair);
+    }
     if (report.type === "compaction-failed")
       console.warn("old key deliveries not removed", report.space, report.reason);
   });

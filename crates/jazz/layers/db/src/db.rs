@@ -14692,6 +14692,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         &self,
         id: OpenTransactionId,
     ) -> Result<TxReceipt, Error> {
+        self.commit_serializable(id, false).await
+    }
+
+    /// [`Self::commit_serializable_handle`] for a transaction that only
+    /// encrypts rows again, their values unchanged: a write made over it
+    /// before the authority answers does not share its refusal.
+    #[cfg(feature = "e2ee-client")]
+    #[doc(hidden)]
+    pub async fn commit_reseal_handle(&self, id: OpenTransactionId) -> Result<TxReceipt, Error> {
+        self.commit_serializable(id, true).await
+    }
+
+    async fn commit_serializable(
+        &self,
+        id: OpenTransactionId,
+        reseals: bool,
+    ) -> Result<TxReceipt, Error> {
         let (batch, _operation) = self.take_unheld_batch(id).await?;
         let BatchKind::Serializable {
             snapshot,
@@ -14702,6 +14719,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         else {
             return Err(rejected(format!("transaction {id:?} is not serializable")));
         };
+        debug_assert!(!own.contains(&sync::RESEALS), "no commit is commit 0");
         // On a client the authority validates, against its own state; the
         // commit applies optimistically here meanwhile. A row the replica
         // already knows moved past the snapshot is a conflict now (with no
@@ -14815,7 +14833,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let kind = sync::Kind::Serializable {
                 snapshot: snapshot.seq,
                 reads,
-                own: own.to_vec(),
+                own: reseals
+                    .then_some(sync::RESEALS)
+                    .into_iter()
+                    .chain(own.iter().copied())
+                    .collect(),
             };
             return self.commit_ops(batch, kind).await;
         }
