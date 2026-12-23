@@ -49,8 +49,8 @@ fn config(node: u8, author: AuthorSubject) -> DbConfig {
     DbConfig::new(schema(), DbIdentity { node, author })
 }
 
-fn open_worker(path: &Path) -> Db {
-    block_on(Db::open_at(config(3, user()), path, FileOptions::default())).unwrap()
+fn open_worker(path: &Path, user: AuthorSubject) -> Db {
+    block_on(Db::open_at(config(3, user), path, FileOptions::default())).unwrap()
 }
 
 fn open_server(path: &Path) -> Db {
@@ -60,18 +60,18 @@ fn open_server(path: &Path) -> Db {
     server
 }
 
-fn open_tab(node: u8) -> Db {
-    let tab = block_on(Db::open(config(node, user()))).unwrap();
+fn open_tab(node: u8, user: AuthorSubject) -> Db {
+    let tab = block_on(Db::open(config(node, user))).unwrap();
     block_on(tab.set_non_durable_client());
     block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
     tab.track_upstream_rejections();
     tab
 }
 
-fn connect(client: &Db, server: &Db) -> Upstream {
+fn connect(client: &Db, server: &Db, user: AuthorSubject) -> Upstream {
     let (a, b) = duplex();
     let up = block_on(client.connect_upstream(a));
-    block_on(server.accept_subscriber(b, user())).unwrap();
+    block_on(server.accept_subscriber(b, user)).unwrap();
     up
 }
 
@@ -141,6 +141,7 @@ struct Net {
     bob: Db,
     dan: Db,
     row: RowUuid,
+    user: AuthorSubject,
     links: Vec<Upstream>,
     _views: Vec<SubscriptionStream>,
 }
@@ -156,6 +157,10 @@ enum By {
 
 impl Net {
     fn new() -> Self {
+        Self::of(user())
+    }
+
+    fn of(user: AuthorSubject) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let server = open_server(&dir.path().join("server"));
         let start = BTreeMap::from([
@@ -169,8 +174,8 @@ impl Net {
         let row = block_on(server.insert("docs", start, Default::default()))
             .unwrap()
             .row_uuid();
-        let worker = open_worker(&dir.path().join("worker"));
-        let (alice, bob, dan) = (open_tab(11), open_tab(12), open_tab(13));
+        let worker = open_worker(&dir.path().join("worker"), user);
+        let [alice, bob, dan] = [11, 12, 13].map(|node| open_tab(node, user));
         let _views = [&alice, &bob, &dan].map(hold).into();
         let mut net = Net {
             dir,
@@ -180,6 +185,7 @@ impl Net {
             bob,
             dan,
             row,
+            user,
             links: Vec::new(),
             _views,
         };
@@ -189,9 +195,9 @@ impl Net {
     }
 
     fn link(&mut self) {
-        self.links = vec![connect(&self.worker, &self.server)];
+        self.links = vec![connect(&self.worker, &self.server, self.user)];
         for tab in [&self.alice, &self.bob, &self.dan] {
-            self.links.push(connect(tab, &self.worker));
+            self.links.push(connect(tab, &self.worker, self.user));
         }
     }
 
@@ -240,7 +246,7 @@ impl Net {
 
     fn restart_worker(&mut self) {
         block_on(self.worker.close()).unwrap();
-        self.worker = open_worker(&self.dir.path().join("worker"));
+        self.worker = open_worker(&self.dir.path().join("worker"), self.user);
         self.link();
     }
 
@@ -366,7 +372,7 @@ fn an_edit_on_one_the_server_lost_is_refused_and_told() {
     );
 
     net.server = open_server(&backup);
-    let worker = connect(&net.worker, &net.server);
+    let worker = connect(&net.worker, &net.server, net.user);
     net.links[0] = worker;
     net.sync();
     assert_eq!(read(&net.server, net.row), doc("one\ntwo\nthree\n", 0, &[]));
@@ -392,4 +398,39 @@ fn an_edit_on_one_whose_history_is_gone_is_refused_and_told() {
     let told = net.alice.take_upstream_rejections();
     assert_eq!(told.len(), 1);
     assert_eq!(told[0].error.reason, Some(Reason::BaseTruncated));
+}
+
+/// The user signs up while Alice's tab holds an edit on top of Bob's, which
+/// was accepted from the guest they were. The account stays the same, so the
+/// edit lands as the signed-in user's.
+#[test]
+fn typing_on_another_tabs_edit_lands_after_signing_up() {
+    let account = user().account_id().unwrap();
+    let guest = AuthorSubject::reserved(AuthorSubject::DEVICE_ACCOUNT_ISSUER, "key")
+        .unwrap()
+        .with_account(account);
+    let signed_in = AuthorSubject::authenticated("urn:jazz:backend", "user")
+        .unwrap()
+        .with_account(account);
+    let mut net = Net::of(guest);
+    net.write_on_top(
+        &[(By::Bob, "one bob\ntwo\nthree\n")],
+        &["one bob\ntwo\nthree alice\n"],
+    );
+    // Offline from here: her edit reaches the worker alone.
+    net.links[0] = block_on(net.worker.connect_upstream(duplex().0));
+    pump(&[&net.alice, &net.worker]);
+
+    net.user = signed_in;
+    [net.alice, net.bob, net.dan] = [21, 22, 23].map(|node| open_tab(node, signed_in));
+    net._views = [&net.alice, &net.bob, &net.dan].map(hold).into();
+    net.restart_worker();
+    assert_eq!(
+        net.end(),
+        doc(
+            "one bob\ntwo by carol\nthree alice\n",
+            3,
+            &["alice", "bob", "carol"]
+        )
+    );
 }
