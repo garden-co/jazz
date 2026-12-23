@@ -198,7 +198,7 @@ function platformPackagesOf(napiTarball) {
   return Object.keys(JSON.parse(manifest).optionalDependencies ?? {});
 }
 
-async function packTarballs(destDir, verbose) {
+export async function packTarballs(destDir, verbose) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const pkg of PACKAGES_TO_PACK) {
     const pkgDir = ["packages", "crates"]

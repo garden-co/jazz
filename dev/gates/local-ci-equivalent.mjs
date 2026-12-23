@@ -53,6 +53,7 @@ export const ciPartitionJobs = Object.freeze({
   "typescript-browser-2": "test-ts",
   "typescript-packages": "test-ts",
   "typescript-examples": "test-ts",
+  "typescript-example-builds": "test-ts",
   "next-trace-decide": "test-next-trace",
   "next-trace": "test-next-trace",
   "react-native": "test-react-native",
@@ -230,6 +231,14 @@ const typescriptPartitions = Object.freeze({
       "--target",
       "wasm32-unknown-unknown",
     ]),
+  ]),
+  // The production builds only the release checks made before: a dependency
+  // upgrade that breaks `next build` or an Expo bundle fails here, before
+  // merge. A job of its own, so it never lengthens the examples shard.
+  "typescript-example-builds": Object.freeze([
+    ...typescriptPrelude,
+    typescriptConsumers("example-builds"),
+    command("example production builds", "node", ["dev/gates/example-builds.mjs"]),
   ]),
 });
 

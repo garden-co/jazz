@@ -61,7 +61,7 @@ test("every shard is a CI partition, and every TypeScript partition is a test-ts
     typescriptPartitionNames.map((name) => name.slice("typescript-".length)).sort(),
     shardsOf().sort(),
   );
-  assert.deepEqual([...TYPESCRIPT_SHARDS, "examples"].sort(), shardsOf().sort());
+  assert.deepEqual([...TYPESCRIPT_SHARDS, "examples", "example-builds"].sort(), shardsOf().sort());
   for (const name of typescriptPartitionNames) assert.equal(ciPartitionJobs[name], "test-ts");
   assert.deepEqual(workflow.jobs["test-ts"].strategy.matrix.partition, typescriptPartitionNames);
   assert.equal(workflow.jobs["test-ts"].strategy["fail-fast"], false);

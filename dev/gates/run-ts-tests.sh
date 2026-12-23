@@ -15,7 +15,7 @@
 # commands and exits, for that contract.
 set -u
 
-ts_shards="all tools-node-1 tools-node-2 tools-other browser-1 browser-2 packages examples"
+ts_shards="all tools-node-1 tools-node-2 tools-other browser-1 browser-2 packages examples example-builds"
 # Not a merge-group partition: build-jazz-packages.yml and nightly-tests.yml
 # run jazz-tools' Durable Object suite alone, on the -Oz host that ships.
 # Merge groups run the same suite inside tools-other.
@@ -55,7 +55,7 @@ shard_lanes() {
       shard_browser_command=":" ;;
     # The examples partition's own commands (typecheck, bindings, browser
     # corpus) follow this runner; the shard only admits the prepared surface.
-    examples)
+    examples | example-builds)
       shard_node_command=":"
       shard_browser_command=":" ;;
     durable-objects)
