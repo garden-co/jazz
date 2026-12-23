@@ -24,6 +24,12 @@ use crate::storage::SqlConnection;
 /// The entry of a serializable commit's `own` list that marks it.
 pub(crate) const RESEALS: u64 = 0;
 
+/// The most a repair may name as beneath its rows, counted as in
+/// [`is_repair`]. A repair writes 100 rows at most, each once: this leaves 650
+/// bytes for each, and bounds what a commit leaves behind for good once it is
+/// refused.
+const BENEATH_MAX_BYTES: usize = 64 * 1024;
+
 /// The refused repairs, each with what is beneath it. None is ever dropped,
 /// as no refused commit's fate is: a tab may send a write it made before it
 /// was told however late, and nothing says that no such tab is left. Created
@@ -52,12 +58,8 @@ struct Refused(HashMap<TxId, Beneath>);
 impl Reseals {
     /// Notes `commit` if it is a repair.
     pub(super) fn note(&mut self, commit: &SyncMessage) {
-        if let SyncMessage::Commit {
-            id,
-            kind: WireKind::Serializable { own, .. },
-            ..
-        } = commit
-            && own.contains(&RESEALS)
+        if let SyncMessage::Commit { id, kind, ops, .. } = commit
+            && is_repair(kind, ops)
         {
             self.unanswered.insert(*id);
         }
@@ -180,10 +182,27 @@ fn named(id: &TxId, on: BuiltOn) -> Option<TxId> {
     Some(tx_id(node, tx))
 }
 
+/// Whether a commit is a repair: it has the mark, and names no more beneath its
+/// rows than one does, two branch keys for an op (a move writes a row under
+/// two) and [`BENEATH_MAX_BYTES`] in all. Any other is an ordinary commit,
+/// whatever its mark says: what is written over it shares its fate.
+fn is_repair(kind: &WireKind, ops: &[WireOp]) -> bool {
+    let marked = matches!(kind, WireKind::Serializable { own, .. } if own.contains(&RESEALS));
+    // A row's id and version take at most 48 bytes.
+    let beneath = |op: &WireOp| -> usize {
+        let table = op.write.table().len();
+        let bases = op.bases.iter();
+        bases.map(|base| table + base.key.len() + 48).sum()
+    };
+    marked
+        && ops.iter().all(|op| op.bases.len() <= 2)
+        && ops.iter().map(beneath).sum::<usize>() <= BENEATH_MAX_BYTES
+}
+
 /// What the rows of `commit` were built on, if it is a repair: the versions
 /// beneath it, each named as anyone may name it.
 pub(super) fn beneath(id: &TxId, kind: &WireKind, ops: &[WireOp]) -> Option<Beneath> {
-    if !matches!(kind, WireKind::Serializable { own, .. } if own.contains(&RESEALS)) {
+    if !is_repair(kind, ops) {
         return None;
     }
     let mut beneath = Beneath::new();
@@ -372,6 +391,56 @@ mod tests {
             let mut reseals = Reseals::default();
             reseals.note(&commit(own));
             assert_eq!(reseals.is_unanswered(&tx_id([1; 16], 2)), repair);
+        }
+    }
+
+    /// Contract: a commit that names more beneath its rows than a repair does
+    /// is no repair: refused, it leaves nothing behind.
+    #[test]
+    fn a_commit_that_names_too_much_is_no_repair() {
+        let commit = |ops: usize, bases: usize, key: usize| {
+            let op = |row: usize| {
+                let mut op = WireOp::from(WireWrite::Delete {
+                    table: "notes".to_owned(),
+                    row: (row as u128).to_be_bytes(),
+                    target: WireTarget::Root,
+                    at: None,
+                });
+                op.bases = (0..bases)
+                    .map(|n| WireBase {
+                        key: vec![n as u8; key],
+                        on: BuiltOn::Seq(5),
+                    })
+                    .collect();
+                op
+            };
+            SyncMessage::Commit {
+                id: tx_id([1; 16], 2),
+                clock: 3,
+                kind: WireKind::Serializable {
+                    snapshot: 4,
+                    reads: Vec::new(),
+                    own: vec![RESEALS],
+                },
+                ops: (0..ops).map(op).collect(),
+                acting: Acting::Own,
+            }
+        };
+        for (ops, bases, key, repair) in [
+            (100, 1, 0, true),
+            (100, 2, 200, true),
+            (1, 3, 0, false),
+            (1, 1, BENEATH_MAX_BYTES, false),
+            (5_000, 1, 0, false),
+        ] {
+            let commit = commit(ops, bases, key);
+            let mut reseals = Reseals::default();
+            reseals.note(&commit);
+            let SyncMessage::Commit { id, kind, ops, .. } = &commit else {
+                unreachable!()
+            };
+            assert_eq!(reseals.is_unanswered(id), repair);
+            assert_eq!(beneath(id, kind, ops).is_some(), repair);
         }
     }
 
