@@ -40,13 +40,6 @@ async function stubText(dir: string, file: string | undefined): Promise<string> 
   return readFile(file, "utf8");
 }
 
-/** `file` with its one TODO line replaced by `step`. */
-async function fillIn(dir: string, file: string | undefined, step: string): Promise<void> {
-  const stub = await stubText(dir, file);
-  const lines = stub.split("\n").map((line) => (UNFILLED_STUB_TODO.test(line) ? step : line));
-  await writeFile(file!, lines.join("\n"));
-}
-
 /** A project whose current schema is snapshotted (as its first `generate` does). */
 async function baseline(tables: Record<string, string>): Promise<string> {
   const { root } = await createWorkspace();
@@ -124,35 +117,6 @@ describe("migrations create", () => {
       /title/,
     );
     expect(await stubs(root)).toEqual([]);
-  });
-
-  it("makes a column required once the author gives the default", async () => {
-    const root = await baseline({ todos: "s.table({ title: s.string().optional() }, {})" });
-    await writeSchema(root, { todos: "s.table({ title: s.string() }, {})" });
-    const required = await createAppMigration({ cwd: root, name: "required-title" });
-    expect(required.todos).toHaveLength(1);
-    expect(required.todos[0]).toContain("m.require({ default: ... })");
-    await expect(generateApp({ cwd: root })).rejects.toThrow(/"title" becomes required/);
-    await fillIn(root, required.file, 'title: m.require({ default: "none" }),');
-    await generateApp({ cwd: root });
-
-    const app = JSON.parse(await readFile(join(root, "jazz.app.json"), "utf8"));
-    expect(app.migrations[0].migrate).toEqual({
-      todos: { title: { require: "string", default: "none" } },
-    });
-  });
-
-  it("fills in the default a column made required declares", async () => {
-    const root = await baseline({
-      todos: "s.table({ title: s.string(), rank: s.int().optional() }, {})",
-    });
-    await writeSchema(root, {
-      todos: "s.table({ title: s.string(), rank: s.int().default(3) }, {})",
-    });
-    const created = await createAppMigration({ cwd: root, name: "required-rank" });
-    expect(created.todos).toEqual([]);
-    expect(await stubText(root, created.file)).toContain('"rank": m.require({ default: 3 }),');
-    await generateApp({ cwd: root });
   });
 
   // Rows of an enum gaining variants pass unchanged, but a deployment needs

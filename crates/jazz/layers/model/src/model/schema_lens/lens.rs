@@ -61,24 +61,6 @@ pub enum LensOp {
         /// Stored schema (needed for backward transform).
         schema: TableSchema,
     },
-    /// Make an optional column required: rows whose value is null read as
-    /// `default` in the versions that require it (SPEC 10.11).
-    RequireColumn {
-        table: String,
-        /// Its name in the target schema.
-        column: String,
-        column_type: ColumnType,
-        default: Value,
-    },
-    /// What [`Self::RequireColumn`] is backwards: a null reads as null again.
-    /// No migration may ask for it.
-    RelaxColumn {
-        table: String,
-        /// Its name in the target schema.
-        column: String,
-        column_type: ColumnType,
-        default: Value,
-    },
 }
 
 impl LensOp {
@@ -119,28 +101,6 @@ impl LensOp {
                 table: table.clone(),
                 old_name: new_name.clone(),
                 new_name: old_name.clone(),
-            },
-            LensOp::RequireColumn {
-                table,
-                column,
-                column_type,
-                default,
-            } => LensOp::RelaxColumn {
-                table: table.clone(),
-                column: column.clone(),
-                column_type: column_type.clone(),
-                default: default.clone(),
-            },
-            LensOp::RelaxColumn {
-                table,
-                column,
-                column_type,
-                default,
-            } => LensOp::RequireColumn {
-                table: table.clone(),
-                column: column.clone(),
-                column_type: column_type.clone(),
-                default: default.clone(),
             },
             LensOp::AddTable { table, schema } => LensOp::RemoveTable {
                 table: table.clone(),

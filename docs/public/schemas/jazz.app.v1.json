@@ -773,18 +773,6 @@
                 {
                   "type": "object",
                   "additionalProperties": false,
-                  "required": ["require", "default"],
-                  "properties": {
-                    "require": {
-                      "$ref": "#/$defs/columnType"
-                    },
-                    "default": {}
-                  },
-                  "description": "An optional column becomes required; its nulls read as `default`."
-                },
-                {
-                  "type": "object",
-                  "additionalProperties": false,
                   "required": ["renameFrom"],
                   "properties": {
                     "renameFrom": {

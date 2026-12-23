@@ -2114,19 +2114,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     }
                     continue;
                 };
-                for read in self.with_null_defaults(
-                    &image.table,
-                    vec![vec![(column.to_owned(), value.clone())]],
-                ) {
-                    for (column, value) in read {
-                        if let Some(groups) = self.fan.borrow().keys.get(&(
-                            image.table.clone(),
-                            column,
-                            canon(&value),
-                        )) {
-                            wake(groups, &image.table, row, &image.key);
-                        }
-                    }
+                if let Some(groups) = self.fan.borrow().keys.get(&(
+                    image.table.clone(),
+                    column.to_owned(),
+                    canon(&value),
+                )) {
+                    wake(groups, &image.table, row, &image.key);
                 }
             }
         }
@@ -2225,12 +2218,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         for image in &gone {
             if self.fan.borrow().related.contains_key(&image.table) {
-                let images = gone_cells(image)
-                    .map(|cells| self.with_null_defaults(&image.table, vec![cells]));
+                let cells = gone_cells(image);
                 related(
                     &image.table,
                     RowUuid::from_bytes(image.id),
-                    images.as_deref(),
+                    cells.as_ref().map(std::slice::from_ref),
                 );
             }
         }
@@ -2280,9 +2272,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         for image in &gone {
             if self.fan.borrow().evidence.contains_key(&image.table) {
-                let images = gone_cells(image)
-                    .map(|cells| self.with_null_defaults(&image.table, vec![cells]));
-                evident(&image.table, images.as_deref(), true);
+                let cells = gone_cells(image);
+                evident(&image.table, cells.as_ref().map(std::slice::from_ref), true);
             }
         }
         self.fan.borrow().stats.borrow_mut().unevidenced += unread;
@@ -2670,68 +2661,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )
         .await?;
         Some(
-            self.with_null_defaults(
-                table,
-                current
-                    .into_iter()
-                    .chain(old)
-                    .map(|(_, _, image)| image)
-                    .collect(),
-            ),
+            current
+                .into_iter()
+                .chain(old)
+                .map(|(_, _, image)| image)
+                .collect(),
         )
-    }
-
-    /// `images` of a row of stored `table` with, for each that holds a null
-    /// some version reads as a default (SPEC 10.11), the images holding those
-    /// defaults instead: what any version's reads see of the row, so a
-    /// watch on a default meets the null. Images compare as stored; an
-    /// extra one can only wake a query that need not re-run.
-    fn with_null_defaults(
-        &self,
-        table: &str,
-        mut images: Vec<Vec<(String, Sql)>>,
-    ) -> Vec<Vec<(String, Sql)>> {
-        let names = self.names();
-        let defaults = names.null_defaults();
-        if defaults.is_empty() {
-            return images;
-        }
-        let mut read = Vec::new();
-        for image in &images {
-            let nulls: Vec<(usize, Vec<Sql>)> = image
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, cell))| matches!(cell, Sql::Null))
-                .map(|(at, (column, _))| {
-                    let tags = names.tags().column(table, column);
-                    // By tag, as rows store an enum's variant, and by name,
-                    // as the image of a row that is gone carries it.
-                    let cells = defaults
-                        .of_column(table, column)
-                        .into_iter()
-                        .flat_map(|default| {
-                            [
-                                crate::null_defaults::tagged(default, Some(&tags)),
-                                default.clone(),
-                            ]
-                        })
-                        .collect();
-                    (at, cells)
-                })
-                .collect();
-            let most = nulls.iter().map(|(_, cells)| cells.len()).max();
-            for n in 0..most.unwrap_or(0) {
-                let mut image = image.clone();
-                for (at, cells) in &nulls {
-                    if let Some(cell) = cells.get(n) {
-                        image[*at].1 = cell.clone();
-                    }
-                }
-                read.push(image);
-            }
-        }
-        images.extend(read);
-        images
     }
 
     /// The re-check statement for `ids`, from the kept one for their
