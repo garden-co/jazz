@@ -1133,6 +1133,7 @@ export class NativeRuntimeAdapter implements Runtime {
   private readonly scopeIsolatedRelay: boolean;
   private readonly schemaHash: string;
   private readonly trustedBackend: boolean;
+  private readonly reportsConnecting: boolean;
   private readonly transactionOwner: TransactionOwnerState;
   private readonly pendingTxs: Map<string, PendingTx>;
   private readonly completedTxs: Map<string, CompletedTx>;
@@ -1514,6 +1515,11 @@ export class NativeRuntimeAdapter implements Runtime {
       scopeIsolatedRelay?: boolean;
       readAuthorizationHost?: ReadAuthorizationHost;
       backendMode?: boolean;
+      /**
+       * No connection manager reports this runtime's link: it tells its core
+       * Db itself while the link connects (always so for `backendMode`).
+       */
+      reportsConnecting?: boolean;
       /** The node a backend's SYSTEM provenance names, when not `node`. */
       systemNode?: Uint8Array;
       owner?: NativeRuntimeAdapter;
@@ -1555,6 +1561,7 @@ export class NativeRuntimeAdapter implements Runtime {
     this.writes = this.transactionOwner.writes;
     this.schemaBytes = encodeSchema(schema);
     this.trustedBackend = (opts?.owner?.trustedBackend ?? opts?.backendMode) === true;
+    this.reportsConnecting = this.trustedBackend || opts?.reportsConnecting === true;
     this.selfSignedClientProof = opts?.selfSignedClientProof;
     this.scopeIsolatedRelay = opts?.scopeIsolatedRelay === true;
     this.webSocket = opts?.webSocket;
@@ -2111,14 +2118,14 @@ export class NativeRuntimeAdapter implements Runtime {
   }
 
   /**
-   * A backend's runtime has no connection manager to report its link
+   * A backend's runtime, or one of its users', has no connection manager to report its link
    * ({@link setRemoteLinkHint}), and its core Db learns of a link only once
    * it is up. Tell it while the link connects, so a read with
    * `firstLoadRemoteWaitMs` waits for the connection, and stops when the
    * attempt fails. No other read is affected.
    */
   private reportBackendConnecting(): void {
-    if (!this.trustedBackend || this.closed) return;
+    if (!this.reportsConnecting || this.closed) return;
     const connecting = this.readRemoteLinkState() === "connecting";
     if (connecting === this.reportedConnecting) return;
     this.reportedConnecting = connecting;

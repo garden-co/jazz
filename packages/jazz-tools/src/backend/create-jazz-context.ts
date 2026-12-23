@@ -10,13 +10,17 @@ import type { WasmSchema } from "../drivers/types.js";
 import { serializeRuntimeSchema } from "../drivers/schema-wire.js";
 import type { CompiledPermissionsMap as CompiledPermissions } from "../schema-permissions.js";
 import {
+  DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS,
   JazzClient,
+  PersistedWriteRejectedError,
+  type ExplainedRows,
   type MutationErrorEvent,
   type MutationErrorListenerOptions,
   type Runtime,
   type TxId,
 } from "../runtime/client.js";
 import type { AppContext, Session } from "../runtime/context.js";
+import type { TableProxy } from "../runtime/db.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
 import { Db, type DbConfig } from "../runtime/db.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
@@ -34,6 +38,13 @@ import {
   type WasmSchemaSource,
 } from "../schema-source.js";
 import { verifiedLocalFirstRequestProof } from "./request-auth.js";
+import {
+  resolveUserConnectionOptions,
+  UserConnections,
+  type UserConnection,
+  type UserConnectionOptions,
+} from "./user-connections.js";
+import { LOCAL_FIRST_JWT_ISSUER } from "../runtime/client-session.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
 
 export type BackendSchemaSource = WasmSchemaSource;
@@ -62,11 +73,13 @@ type BackendContextSchemaConfig =
       permissions?: undefined;
     };
 
-export type BackendContextConfig = Omit<AppContext, "schema" | "driver"> & {
+export type BackendContextConfig = Omit<AppContext, "schema" | "driver" | "localFirstWaitsMs"> & {
   /** Server runtime driver mode and storage location. */
   driver: BackendDriver;
   /** @internal How the runtime opens its server socket (a backend client's credentialed one). */
   webSocket?: WebSocketConstructor;
+  /** How this backend keeps the connections of the users it acts for. */
+  userConnections?: UserConnectionOptions;
   /**
    * The id of the published permissions bundle this backend's link is
    * pinned to (what `deploy()` returned), as createJazz pins its own. The
@@ -131,7 +144,225 @@ interface BackendMutationErrorSink {
   readonly backendGlobal: boolean;
 }
 
-class BackendRuntimeSource extends RuntimeSource<DbConfig> {
+/** The user a source's store and connection belong to, for good. */
+interface ConnectionUser {
+  readonly session: Session;
+  /** When the caller established who the user is (Unix ms): what `revokeUser` is compared with. */
+  readonly authenticatedAt: number;
+  readonly key: string;
+  /** A device account's own verified proof, which its store opens under. */
+  proof: ReturnType<typeof verifiedLocalFirstRequestProof>;
+}
+
+/** @internal Writes the server hasn't answered. */
+export interface PendingBackendUploads {
+  /** In the client's own store, which a persistent driver keeps. */
+  own: number;
+  /** In the stores of the users it acts for, which are always in memory. */
+  users: number;
+}
+
+/** Refused writes a user's source remembers for waits made after its store closed. */
+const MAX_REMEMBERED_REFUSALS = 1_024;
+
+/**
+ * `session` as its user's own connection states it. The issuer decides
+ * whether it is a device account's, whatever mode the caller gave: the two
+ * can't disagree on a connection.
+ */
+function connectionSession(session: Session): Session {
+  const device = session.issuer === LOCAL_FIRST_JWT_ISSUER;
+  const authMode = device
+    ? "device-account"
+    : session.authMode === "device-account"
+      ? "external"
+      : session.authMode;
+  return authMode === session.authMode ? session : { ...session, authMode };
+}
+
+/** Everything that decides what a user may read: two calls share a connection only when all of it is equal. */
+function userKey(session: Session, bundle: string | undefined): string {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value !== null && typeof value === "object"
+        ? Object.entries(value)
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .map(([name, entry]) => [name, sorted(entry)])
+        : value === undefined
+          ? null
+          : [typeof value, value];
+  return JSON.stringify([
+    session.issuer,
+    session.user_id,
+    session.account_id ?? null,
+    session.authMode ?? null,
+    sorted(session.claims ?? {}),
+    bundle ?? null,
+  ]);
+}
+
+class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnection {
+  /** The users' sources whose stores are open. */
+  private readonly users = new Set<BackendRuntimeSource>();
+  /** The one of them the next `forUser` with the same access shares, by {@link userKey}. */
+  private readonly shared = new Map<string, BackendRuntimeSource>();
+  /** Which of them are connected, and which wait. */
+  private readonly connections: UserConnections;
+  private readonly demandListeners = new Set<() => void>();
+  /** How a user's client opens again after it closed while idle. */
+  private reopen?: RuntimeClientContext<DbConfig>;
+  private closing?: Promise<void>;
+  /** The core refused this user's session (a revocation): only a new sign-in opens another. */
+  private refused = false;
+  /** The current code still holds a client it just asked for. */
+  private handedOut = false;
+  private refusals = new Map<TxId, Error>();
+  /** How many of the server's refusals this source heard of since its store opened. */
+  private refusalsHeard = 0;
+
+  /** The source of `session`'s own store and connection, shared by callers with the same access. */
+  forUser(from: Session, authenticatedAt: number): BackendRuntimeSource {
+    this.assertOpen();
+    const session = connectionSession(from);
+    const proof = verifiedLocalFirstRequestProof(from);
+    if (proof && proof.appId !== this.config.appId)
+      throw new Error("Device account request proof does not match the backend runtime");
+    if (!proof && session.issuer === LOCAL_FIRST_JWT_ISSUER)
+      throw new Error("forUser: a device account's session must come from jazz.sessionFor");
+    const key = userKey(session, this.config.bundle);
+    const open = this.shared.get(key);
+    if (open) {
+      // A device's newer proof opens the store after the older one expires.
+      open.owner!.proof = proof ?? open.owner!.proof;
+      return open;
+    }
+    return new BackendRuntimeSource(
+      { ...this.config, driver: { type: "memory" } },
+      `${this.nodeIdentityScope}:user`,
+      undefined,
+      undefined,
+      { session: structuredClone(session), authenticatedAt, key, proof },
+      this,
+    );
+  }
+
+  /** @internal How many users' connections are open. */
+  get openUserConnections(): number {
+    return this.connections.size;
+  }
+
+  /** @internal See {@link UserConnection}. */
+  get user(): string {
+    const { issuer, user_id } = this.owner!.session;
+    return JSON.stringify([issuer, user_id]);
+  }
+
+  /** @internal See {@link UserConnection}. */
+  inUse(): boolean {
+    // A refusal is counted before its event arrives, which the listeners and
+    // the waits made after it closes still need.
+    const refused = this.runtime?.uploadStatus?.().rejected ?? 0;
+    return this.handedOut || refused > this.refusalsHeard || (this.client?.busy() ?? false);
+  }
+
+  /** @internal See {@link UserConnection}. */
+  connect(): void {
+    if (this.client && !this.isDisconnected) this.connectBackendTransport(this.client);
+  }
+
+  /** @internal See {@link UserConnection}. */
+  carries(): ReturnType<UserConnection["carries"]> {
+    return this.client?.carries() ?? "nothing";
+  }
+
+  /** @internal See {@link UserConnection}. */
+  async disconnect(): Promise<void> {
+    await this.client?.disconnectTransport();
+  }
+
+  /**
+   * @internal See {@link UserConnection}. Drops every row in the store: the
+   * next use opens both afresh.
+   */
+  close(): Promise<void> {
+    this.parent!.forgetUser(this);
+    const { client, refusals } = this;
+    this.client = undefined;
+    this.runtime = undefined;
+    this.initializedSchemaJson = undefined;
+    this.refusals = new Map();
+    this.refusalsHeard = 0;
+    this.closing = client?.retire(refusals) ?? Promise.resolve();
+    return this.closing;
+  }
+
+  private forgetUser(source: BackendRuntimeSource): void {
+    this.users.delete(source);
+    this.stopSharing(source);
+  }
+
+  private stopSharing(source: BackendRuntimeSource): void {
+    const { key } = source.owner!;
+    if (this.shared.get(key) === source) this.shared.delete(key);
+  }
+
+  /** The client of a user's source, opened again if it closed while idle. */
+  userClient(): JazzClient {
+    this.assertOpen();
+    const parent = this.parent!;
+    parent.assertOpen();
+    if (!this.reopen) throw new Error("a user's client was never opened");
+    this.handedOut = true;
+    setTimeout(() => {
+      this.handedOut = false;
+    }, 0);
+    parent.connections.touch(this);
+    if (this.client) return this.client;
+    let client: JazzClient;
+    try {
+      client = this.createClient(this.reopen);
+    } catch (error) {
+      this.initializedSchemaJson = undefined;
+      parent.connections.forget(this);
+      throw error;
+    }
+    parent.users.add(this);
+    const { key } = this.owner!;
+    if (!this.refused && !parent.shared.has(key)) parent.shared.set(key, this);
+    client.onServerDemand(() => {
+      for (const listener of [...parent.demandListeners]) listener();
+    });
+    this.isDisconnected ||= parent.isDisconnected;
+    client.takeTurns({
+      admission: (options) =>
+        this.isDisconnected ? undefined : parent.connections.admission(this, options),
+      request: (keep) => parent.connections.request(this, keep),
+    });
+    return client;
+  }
+
+  /** The client of the backend this user's source belongs to. */
+  backendClient(): JazzClient {
+    const { client } = this.parent!;
+    if (!client) throw new Error("the backend's own client is not open");
+    return client;
+  }
+
+  /** Open this user's store, connecting it if there is a place for it now. */
+  openUser(context: RuntimeClientContext<DbConfig>): void {
+    this.reopen ??= {
+      ...context,
+      onAuthFailure: (reason) => {
+        this.refused = true;
+        this.parent!.stopSharing(this);
+        context.onAuthFailure(reason);
+      },
+    };
+    this.userClient();
+    this.parent!.connections.request(this, false);
+  }
+
   override textAnchors(): TextAnchors {
     return textAnchorsFrom({
       captureTextAnchor: backendNative().captureTextAnchor,
@@ -146,7 +377,10 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
   private client?: JazzClient;
   private backendSyncEnabled = false;
   private isDisconnected = false;
-  private reconnectWaiters = new Set<{ resolve: () => void; reject: (error: Error) => void }>();
+  private reconnectWaiters = new Set<{
+    resolve: () => void;
+    reject: (error: Error) => void;
+  }>();
   private explicitOfflineListeners = new Map<
     (offline: boolean) => void,
     { signal: AbortSignal; onAbort: () => void }
@@ -186,8 +420,11 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     private readonly nodeIdentityScope: string,
     private readonly nodeIdentity?: Uint8Array,
     private readonly nodeClock?: BackendNodeClock,
+    private readonly owner?: ConnectionUser,
+    private readonly parent?: BackendRuntimeSource,
   ) {
     super();
+    this.connections = new UserConnections(resolveUserConnectionOptions(config.userConnections));
     this.nativeConnection = {
       configured: () => !!this.config.serverUrl,
       disconnect: () => this.disconnectTransport(),
@@ -206,13 +443,20 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
 
   /** Whether work on this source's client needs the server now (see `JazzClient.needsServer`). */
   needsServer(): boolean {
-    return this.client?.needsServer() ?? false;
+    if (this.client?.needsServer()) return true;
+    for (const user of this.users) if (user.needsServer()) return true;
+    return false;
   }
 
   /** Call `listener` whenever work starts on this source's client that needs the server. */
   onServerDemand(listener: () => void): () => void {
     if (!this.client) throw new Error("onServerDemand: the context has no client yet");
-    return this.client.onServerDemand(listener);
+    const own = this.client.onServerDemand(listener);
+    this.demandListeners.add(listener);
+    return () => {
+      own();
+      this.demandListeners.delete(listener);
+    };
   }
 
   get currentRuntime(): FlushableRuntime | undefined {
@@ -225,6 +469,13 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     if (app && runtime instanceof NativeRuntimeAdapter && declaresEncryption(app)) {
       return keylessEncryption(db, resolveSchemaSource(app), runtime);
     }
+  }
+
+  /** Uploads the core hasn't answered: from this store, and from its users'. */
+  pendingUploads(): PendingBackendUploads {
+    let users = 0;
+    for (const user of this.users) users += user.pendingUploads().own;
+    return { own: this.runtime?.uploadStatus?.().pending ?? 0, users };
   }
 
   admitSession(session: Session): void {
@@ -274,35 +525,78 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
       this.nodeIdentity ??
       deterministicBytes(`${this.config.appId}:${env}:${this.nodeIdentityScope}:node`);
     const persistent = this.config.driver.type === "persistent";
-    this.runtime = new NativeRuntimeAdapter(
-      backendNative().Db,
-      schema,
-      persistent ? systemNode : (this.nodeClock?.node.slice() ?? randomNodeUuidBytes()),
-      authorBytesForSession({ issuer: "https://jazz.invalid", user_id: "backend-open" }),
-      1,
-      true,
-      {
-        ...(this.config.driver.type === "persistent"
-          ? { persistentPath: this.config.driver.dataPath }
-          : {}),
-        readAuthorizationHost: "trusted-serving",
-        backendMode: true,
-        systemNode,
-        webSocket: this.config.webSocket,
-        slowQueryLog: {
-          appId: this.config.appId,
-          thresholdMs: this.config.slowQueryThresholdMs,
+    const keyless = this.config.app
+      ? keylessBackend(this.config.app, this.config.appId, env)
+      : undefined;
+    if (this.owner) {
+      const { session, proof } = this.owner;
+      const author = authorBytesForSession(session);
+      // An ordinary client's store, opened as the user and never as SYSTEM: it
+      // holds only what the core serves this session.
+      this.runtime = new NativeRuntimeAdapter(
+        backendNative().Db,
+        schema,
+        randomNodeUuidBytes(),
+        author,
+        1,
+        false,
+        {
+          ...(proof
+            ? {
+                selfSignedClientProof: {
+                  token: proof.token,
+                  appId: proof.audience ?? this.config.appId,
+                  claimedAuthor: new TextDecoder().decode(author),
+                  publishedKey: proof.publishedKey,
+                },
+              }
+            : {}),
+          readAuthorizationHost: "client-local",
+          reportsConnecting: true,
+          webSocket: this.config.webSocket,
+          slowQueryLog: {
+            appId: this.config.appId,
+            thresholdMs: this.config.slowQueryThresholdMs,
+          },
+          subscriptionBacklogRows: this.config.subscriptionBacklogRows,
+          migrations,
+          plainEntries: this.config.app
+            ? declaredEntries(resolveSchemaSource(this.config.app))
+            : undefined,
+          keyless,
         },
-        subscriptionBacklogRows: this.config.subscriptionBacklogRows,
-        migrations,
-        plainEntries: this.config.app
-          ? declaredEntries(resolveSchemaSource(this.config.app))
-          : undefined,
-        keyless: this.config.app
-          ? keylessBackend(this.config.app, this.config.appId, env)
-          : undefined,
-      },
-    );
+      );
+    } else
+      this.runtime = new NativeRuntimeAdapter(
+        backendNative().Db,
+        schema,
+        persistent ? systemNode : (this.nodeClock?.node.slice() ?? randomNodeUuidBytes()),
+        authorBytesForSession({
+          issuer: "https://jazz.invalid",
+          user_id: "backend-open",
+        }),
+        1,
+        true,
+        {
+          ...(this.config.driver.type === "persistent"
+            ? { persistentPath: this.config.driver.dataPath }
+            : {}),
+          readAuthorizationHost: "trusted-serving",
+          backendMode: true,
+          systemNode,
+          webSocket: this.config.webSocket,
+          slowQueryLog: {
+            appId: this.config.appId,
+            thresholdMs: this.config.slowQueryThresholdMs,
+          },
+          subscriptionBacklogRows: this.config.subscriptionBacklogRows,
+          migrations,
+          plainEntries: this.config.app
+            ? declaredEntries(resolveSchemaSource(this.config.app))
+            : undefined,
+          keyless,
+        },
+      );
 
     if (this.nodeClock?.initialHighWater !== undefined) {
       if (!(this.runtime instanceof NativeRuntimeAdapter))
@@ -319,7 +613,8 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
         jwtToken: config.jwtToken,
         backendSecret: this.config.backendSecret,
         adminSecret: config.adminSecret,
-        cookieSession: config.cookieSession,
+        cookieSession: this.owner?.session ?? config.cookieSession,
+        localFirstWaitsMs: config.localFirstWaitsMs,
       },
       { onAuthFailure },
     );
@@ -390,7 +685,9 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     // mutation-error event. Global is the authority's verdict; with no
     // server, this runtime is the authority.
     runtime
-      .waitForTransaction(txId, this.config.serverUrl ? "global" : "local", { observeOnly: true })
+      .waitForTransaction(txId, this.config.serverUrl ? "global" : "local", {
+        observeOnly: true,
+      })
       .then(forget, () => {
         // Usually the event follows and ends the entry. A wait that claimed
         // the rejection means no event comes, so do not keep it forever.
@@ -403,6 +700,14 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     const txId = event.transaction.transactionId;
     const writer = this.unsettledWriters.get(txId);
     this.unsettledWriters.delete(txId);
+    if (this.owner) {
+      // A write refused on this side is reported too, and not counted there.
+      const refused = this.runtime?.uploadStatus?.().rejected ?? 0;
+      this.refusalsHeard = Math.min(this.refusalsHeard + 1, refused);
+      this.refusals.set(txId, new PersistedWriteRejectedError(txId, event.code, event.reason));
+      if (this.refusals.size > MAX_REMEMBERED_REFUSALS)
+        this.refusals.delete(this.refusals.keys().next().value!);
+    }
     const listening = this.listeningSinks();
     // A rejection a wait reported goes only to listeners that asked for
     // handled ones (the sinks filter), and is never kept or logged.
@@ -440,15 +745,21 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     // Fence every facade while the shared owner settles its existing writes.
     const attempt = {};
     this.gracefulWait = attempt;
+    const endDrain = this.connections.drain();
     const release = () => {
-      if (this.gracefulWait === attempt) this.gracefulWait = undefined;
+      if (this.gracefulWait !== attempt) return;
+      this.gracefulWait = undefined;
+      endDrain();
     };
     signal?.addEventListener("abort", release, { once: true });
     try {
       if (signal?.aborted) throw new Error("Graceful shutdown cancelled");
-      if (this.runtime instanceof NativeRuntimeAdapter) {
-        await this.runtime.waitForPendingWrites("global", { signal });
-      }
+      await Promise.all([
+        this.runtime instanceof NativeRuntimeAdapter
+          ? this.runtime.waitForPendingWrites("global", { signal })
+          : undefined,
+        ...[...this.users].map((user) => user.waitForPendingWrites(signal)),
+      ]);
       // Success keeps the fence until shutdown; failure restores the live source.
     } catch (error) {
       release();
@@ -464,8 +775,13 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
 
     this.shutdownState = "closing";
     this.rejectReconnectWaiters(this.shutdownError());
+    this.connections.stop(this.shutdownError());
+    this.parent?.forgetUser(this);
+    this.parent?.connections.forget(this);
     const client = this.client;
     const shutdown = this.enqueueTransportTransition(async () => {
+      await Promise.all([...this.users].map((user) => user.shutdown()));
+      await this.closing;
       const highWater =
         this.nodeClock && this.runtime instanceof NativeRuntimeAdapter
           ? await this.runtime.quiesceForegroundTxTimeHighWater()
@@ -513,7 +829,15 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     client.connectTransport(this.config.serverUrl, {
       jwt_token: undefined,
       backend_secret: this.config.backendSecret,
-      backend_session: this.config.cookieSession,
+      backend_session: this.owner
+        ? {
+            ...this.owner.session,
+            authenticatedAt: this.owner.authenticatedAt,
+            // `sessionFor` verified the device's proof, which a stated session
+            // doesn't carry.
+            ...(this.owner.proof ? { deviceAccountVouched: true } : {}),
+          }
+        : this.config.cookieSession,
       ...(this.config.bundle === undefined ? {} : { bundle: this.config.bundle }),
     });
   }
@@ -522,6 +846,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     this.assertOpen();
     await this.enqueueTransportTransition(async () => {
       await this.client?.disconnectTransport();
+      await Promise.all([...this.users].map((user) => user.disconnectTransport()));
       this.isDisconnected = true;
       this.publishExplicitOfflineState();
     });
@@ -530,8 +855,12 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
   private async reconnectTransport(): Promise<void> {
     this.assertOpen(true);
     await this.enqueueTransportTransition(() => {
-      if (this.client && this.backendSyncEnabled) this.connectBackendTransport(this.client);
       this.isDisconnected = false;
+      if (this.owner) {
+        if (this.parent!.connections.has(this)) this.connect();
+        else if (this.client?.needsServer()) this.parent!.connections.request(this, true);
+      } else if (this.client && this.backendSyncEnabled) this.connectBackendTransport(this.client);
+      for (const user of this.users) void user.reconnectTransport().catch(() => {});
       this.publishExplicitOfflineState();
     });
     this.resolveReconnectWaiters();
@@ -609,11 +938,13 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
 
 class BackendDb extends Db implements BackendMutationErrorSink {
   private keylessEncryption?: Encryption;
+  private encryptionRuntime?: Runtime;
 
   constructor(
     config: DbConfig,
     private readonly coreSource: BackendRuntimeSource,
-    private readonly client: JazzClient,
+    /** Absent on a user's own source, whose client closes while idle. */
+    private readonly client: JazzClient | undefined,
     private readonly runtimeSchema: WasmSchema,
     private readonly accessContext: DbAccessContext | null,
     scopedAuthState?: AuthState,
@@ -631,12 +962,19 @@ class BackendDb extends Db implements BackendMutationErrorSink {
   }
 
   /** The shared backend runtime owns uploads outside Db's connection manager. */
-  pendingBackendUploads(): number {
-    return this.coreSource.currentRuntime?.uploadStatus?.().pending ?? 0;
+  pendingBackendUploads(): PendingBackendUploads {
+    return this.coreSource.pendingUploads();
   }
 
   override get encryption(): Encryption {
-    return (this.keylessEncryption ??= this.coreSource.encryptionFor(this)) ?? super.encryption;
+    // A user's store that closed while idle opened again as another runtime.
+    if (!this.client) this.coreSource.userClient();
+    const runtime = this.coreSource.currentRuntime;
+    if (this.encryptionRuntime !== runtime) {
+      this.encryptionRuntime = runtime;
+      this.keylessEncryption = this.coreSource.encryptionFor(this);
+    }
+    return this.keylessEncryption ?? super.encryption;
   }
 
   protected override getAccessContext(): DbAccessContext | null {
@@ -659,13 +997,20 @@ class BackendDb extends Db implements BackendMutationErrorSink {
   protected override getClient(_schema: WasmSchema): JazzClient {
     this.coreSource.assertOpen();
     this.assertOpen();
-    return this.client;
+    return this.client ?? this.coreSource.userClient();
   }
 
   protected override getCurrentClient(): JazzClient {
     this.coreSource.assertOpen();
     this.assertOpen();
-    return this.client;
+    return this.client ?? this.coreSource.userClient();
+  }
+
+  /** The Inspector's `explain` runs on the backend's own store, for a user too. */
+  override explainReadClauses<T, Init>(table: TableProxy<T, Init>, ids: string[]): ExplainedRows {
+    const session = this.accessContext?.readSession;
+    if (this.client || !session) return super.explainReadClauses(table, ids);
+    return this.coreSource.backendClient().explainReadClauses(table._table, ids, session);
   }
 
   /**
@@ -676,7 +1021,10 @@ class BackendDb extends Db implements BackendMutationErrorSink {
    */
   protected override async waitForUpstreamSync(signal: AbortSignal): Promise<void> {
     if (!this.getConfig().serverUrl) return;
-    await this.client.waitForSyncAs(this.accessContext?.writeSession ?? undefined, signal);
+    await this.getCurrentClient().waitForSyncAs(
+      this.accessContext?.writeSession ?? undefined,
+      signal,
+    );
   }
 
   /** Each listener, and whether it asked for handled rejections too. */
@@ -754,8 +1102,10 @@ class BackendDb extends Db implements BackendMutationErrorSink {
 }
 
 /** @internal Count writes at risk when closing a backend client. */
-export function pendingBackendUploads(db: Db): number {
-  return db instanceof BackendDb ? db.pendingBackendUploads() : db.getSyncStatus().pendingUploads;
+export function pendingBackendUploads(db: Db): PendingBackendUploads {
+  return db instanceof BackendDb
+    ? db.pendingBackendUploads()
+    : { own: db.getSyncStatus().pendingUploads, users: 0 };
 }
 
 function assertValidBackendConfig(config: BackendContextConfig): void {
@@ -953,7 +1303,35 @@ export class JazzContext {
    * Build a session-scoped `Db` for explicitly trusted server-side impersonation.
    * This bypasses public account admission; the backend owns every supplied claim.
    */
-  forSession(session: Session, source?: BackendSchemaInput): Db {
+  forSession(session: Session, source?: BackendSchemaInput, authenticatedAt = Date.now()): Db {
+    // With a server, the core decides what the user reads and writes, over a
+    // connection of theirs into a store of theirs. Without one, this runtime
+    // is the authority and holds everything.
+    if (this.config.serverUrl) {
+      if (!this.config.backendSecret) {
+        throw new Error(
+          "backendSecret required for request/session-scoped sync when serverUrl is configured.",
+        );
+      }
+      const { client, schema } = this.getClientAndSchema(source);
+      this.enableBackendSyncIfConfigured(client);
+      const own = this.coreSource.forUser(session, authenticatedAt);
+      const config = {
+        ...this.buildDbConfig(),
+        localFirstWaitsMs: DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS,
+      };
+      own.openUser({
+        config,
+        schema,
+        migrations: this.shippedMigrations(source),
+        onAuthFailure: () => {},
+      });
+      const stated = connectionSession(session);
+      return new BackendDb(config, own, undefined, schema, DbAccessContext.forSession(stated), {
+        authMode: stated.authMode ?? "external",
+        session: withCanonicalUser(stated),
+      });
+    }
     const { client, schema } = this.getClientAndSchema(source);
     this.enableBackendSyncIfConfigured(client);
     return this.wrapDb(client, schema, DbAccessContext.forSession(session), true);
@@ -966,6 +1344,11 @@ export class JazzContext {
    */
   needsServer(): boolean {
     return this.coreSource.needsServer();
+  }
+
+  /** @internal How many users' connections are open now. */
+  openUserConnections(): number {
+    return this.coreSource.openUserConnections;
   }
 
   /**

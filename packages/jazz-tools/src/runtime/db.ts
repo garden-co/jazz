@@ -264,6 +264,8 @@ export type DbConfig = {
    * can set its own with `backlogRows`.
    */
   subscriptionBacklogRows?: number;
+  /** @internal See {@link AppContext.localFirstWaitsMs}. */
+  localFirstWaitsMs?: number;
 } & (
   | {
       /** Local-first auth via a local seed. */

@@ -175,4 +175,11 @@ export interface AppContext {
    * `reason: "backlog"` (default 10000; at least 1, it cannot be turned off).
    */
   subscriptionBacklogRows?: number;
+
+  /**
+   * @internal How long a local-first read's first load waits for the server
+   * when the read doesn't say (`firstLoadRemoteWaitMs`), on the `Db`s a
+   * backend opens for its users. Unset: it doesn't wait.
+   */
+  localFirstWaitsMs?: number;
 }
