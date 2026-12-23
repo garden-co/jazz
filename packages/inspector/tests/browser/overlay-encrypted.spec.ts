@@ -64,7 +64,8 @@ test("an app with encrypted columns: the overlay says why it shows no rows, the 
   inspector.on("request", (request) => requested.push(request.url()));
   await inspector.goto(`${server}/inspect/`);
   await inspector.getByRole("link", { name: "View notes data" }).click();
-  await expect(inspector.getByText("Plain note")).toBeVisible({ timeout: 10_000 });
+  // Each run adds its note to the same backend, so a repeated test finds several.
+  await expect(inspector.getByText("Plain note").first()).toBeVisible({ timeout: 10_000 });
   // It reads through the backend's API: no WASM, no worker.
   expect(requested.filter((url) => /wasm|worker/.test(url))).toEqual([]);
 });
