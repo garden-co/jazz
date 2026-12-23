@@ -293,6 +293,8 @@ mod serializable_windows;
 mod server_store_reset;
 #[path = "../session_policy_values.rs"]
 mod session_policy_values;
+#[path = "../session_read_claims.rs"]
+mod session_read_claims;
 #[path = "../session_write_checks.rs"]
 mod session_write_checks;
 #[path = "../session_write_claims.rs"]

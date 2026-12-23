@@ -301,6 +301,10 @@ pub struct Since {
 
 /// The digest of who a session's reads are evaluated for and under: its
 /// identity, its bundle and its claims (see [`Store::read_context`]).
+///
+/// v3: a live read's result settled under an earlier version may lack rows
+/// its session wrote while another session of its login had other claims.
+/// A new version opens each read fresh once.
 fn read_context_of(
     identity: AuthorSubject,
     bundle: Option<crate::catalogue::BundleId>,
@@ -308,7 +312,7 @@ fn read_context_of(
 ) -> [u8; 32] {
     let bytes = postcard::to_allocvec(&(identity, bundle.map(|bundle| bundle.0), claims))
         .expect("a session's identity, bundle and claims encode");
-    jazz_types::sha256::derive_key("jazz session read context v2", &bytes)
+    jazz_types::sha256::derive_key("jazz session read context v3", &bytes)
 }
 
 /// `_clock` of the first version of kind `n`: `_clock < band_start(PENDING)` is
@@ -18322,6 +18326,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if !inner.sessions.borrow()[index].open {
                 continue;
             }
+            // The session's policies read its own claims, as when it is
+            // served: those bound to its login are of the session opened
+            // last. Copied only where they differ: the tick holds the write
+            // operation, so nothing binds others meanwhile.
+            let vouched = {
+                let session = &inner.sessions.borrow()[index];
+                let identity = session.identity;
+                session
+                    .claims
+                    .as_ref()
+                    .filter(|claims| {
+                        identity != AuthorSubject::SYSTEM
+                            && inner.claims.borrow().get(&identity) != Some(*claims)
+                    })
+                    .map(|claims| (identity, claims.clone()))
+            };
+            let _claims = vouched.map(|(author, claims)| self.bind_claims(author, claims));
             // What fails while fanning out to one session (a storage
             // failure, a value it cannot judge) ends that session alone,
             // as serving what it sent does: the others are still served
@@ -20479,30 +20500,23 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         vouched: Option<(AuthorSubject, BTreeMap<String, Value>)>,
         f: impl AsyncFnOnce() -> R,
     ) -> R {
-        let Some((author, claims)) = vouched else {
-            return f().await;
-        };
-        struct Restore<'a, Driver: SqlConnection + Send> {
-            db: &'a Db<Driver>,
-            author: AuthorSubject,
-            previous: Option<BTreeMap<String, Value>>,
-        }
-        impl<Driver: SqlConnection + Send> Drop for Restore<'_, Driver> {
-            fn drop(&mut self) {
-                let mut claims = self.db.inner.claims.borrow_mut();
-                match self.previous.take() {
-                    Some(previous) => claims.insert(self.author, previous),
-                    None => claims.remove(&self.author),
-                };
-            }
-        }
+        let _claims = vouched.map(|(author, claims)| self.bind_claims(author, claims));
+        f().await
+    }
+
+    /// Binds `claims` to `author` until the returned guard drops, which
+    /// restores those bound before.
+    fn bind_claims(
+        &self,
+        author: AuthorSubject,
+        claims: BTreeMap<String, Value>,
+    ) -> BoundClaims<'_, Driver> {
         let previous = self.inner.claims.borrow_mut().insert(author, claims);
-        let _restore = Restore {
+        BoundClaims {
             db: self,
             author,
             previous,
-        };
-        f().await
+        }
     }
 
     async fn serve_as(
@@ -23469,6 +23483,23 @@ impl<'a> Reader<'a> {
             .filter(|row| seen.insert((row.table.clone(), row.id, row.key.clone())))
             .map(SyncMessage::CurrentHidden)
             .collect()
+    }
+}
+
+/// An author's claims bound for one session's work ([`Db::bind_claims`]).
+struct BoundClaims<'a, Driver: SqlConnection + Send> {
+    db: &'a Db<Driver>,
+    author: AuthorSubject,
+    previous: Option<BTreeMap<String, Value>>,
+}
+
+impl<Driver: SqlConnection + Send> Drop for BoundClaims<'_, Driver> {
+    fn drop(&mut self) {
+        let mut claims = self.db.inner.claims.borrow_mut();
+        match self.previous.take() {
+            Some(previous) => claims.insert(self.author, previous),
+            None => claims.remove(&self.author),
+        };
     }
 }
 
