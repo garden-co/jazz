@@ -3230,6 +3230,21 @@ pub(crate) struct Relayed {
     /// The session's commit clock (see [`Order`]).
     clock: u64,
     bases: Vec<(usize, WireBase)>,
+    /// Set when this relay lacks what the commit was built on, so it is
+    /// stored and uploaded without being applied here (see [`Unapplied`]).
+    unapplied: Option<Unapplied>,
+}
+
+/// A session's commit its relay cannot apply yet, as it lacks a row the
+/// writer held (its store came back without its newest changes, or the
+/// session reached another relay). Only the authority decides it
+/// (`INV-TX-23`); it replays here once the rows arrive.
+struct Unapplied {
+    /// The rows it writes, which no version stored here names.
+    rows: Vec<RowKey>,
+    /// Each op's chunked cells sent as edits, and its access proof, as the
+    /// session sent them: this relay lacks the version they name.
+    carried: Vec<(Vec<CellDelta>, Option<AccessProof>)>,
 }
 
 /// A session's commit a relay uploads: (session, the commit's id, the rows
@@ -9354,19 +9369,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     )));
                 };
                 let entry = match &pending.expected {
-                    Some(expected) => {
-                        let Some(entry) = expected
-                            .iter()
-                            .find(|e| e.op == written.op && e.key == written.key)
-                        else {
-                            return Err(unsupported(format!(
-                                "fate of commit {tx} holds a row of op {} it did not expect",
-                                written.op
-                            )));
-                        };
-                        let same = echo_digest(&entry.image) == written.digest;
-                        same.then_some(entry)
-                    }
+                    // No entry: this store held no version of the row the
+                    // write builds on, so it never made the image.
+                    Some(expected) => expected
+                        .iter()
+                        .find(|e| e.op == written.op && e.key == written.key)
+                        .filter(|entry| echo_digest(&entry.image) == written.digest),
                     None => None,
                 };
                 let needs_created = entry.is_some_and(|entry| entry.created == Created::Beneath);
@@ -9984,6 +9992,72 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         Ok(roots)
+    }
+
+    /// Whether this store lacks a version `ops` need to apply: any of a row
+    /// their writer built on, or the one their chunked edits or access proof
+    /// name.
+    async fn lacks_bases(
+        &self,
+        schema: &crate::values::Schema,
+        ops: &[WireOp],
+    ) -> Result<bool, Error> {
+        for op in ops {
+            let Some(row) = wire_row(op) else { continue };
+            let table = schema.stored_table(op.table())?;
+            if !op.bases.is_empty() {
+                let held = self.current_versions(table, row).await?;
+                if (op.bases.iter()).any(|base| !held.iter().any(|(key, _)| *key == base.key)) {
+                    return Ok(true);
+                }
+            }
+            let named = (op.deltas.iter().map(|d| (&d.key, d.delta.seq)))
+                .chain(op.access_proof.iter().map(|proof| (&proof.key, proof.seq)));
+            for (key, seq) in named {
+                if (self.version_image(table, row, key, Pos::at(seq)).await?).is_none() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The rows `ops` write, from the commit alone: by the bases they name,
+    /// and by their target where the writer held no version.
+    fn named_rows(&self, ops: &[WireOp]) -> Result<Vec<RowKey>, Error> {
+        let owner = self.owner();
+        let mut rows = BTreeSet::new();
+        for op in ops {
+            let (Some(row), Some(source)) = (wire_row(op), owner.by_stored(op.table())) else {
+                continue;
+            };
+            let mut table = source.physical();
+            if table.branch_key_names.is_empty() {
+                table.branch_key_names = source.branch_by.clone();
+            }
+            let mut add = |key| rows.insert((table.stored.clone(), row, key));
+            match &op.write {
+                WireWrite::Move { from, to, .. } => {
+                    add(table.selector_key(from)?);
+                    add(table.selector_key(to)?);
+                }
+                WireWrite::Insert { target, .. }
+                | WireWrite::Update { target, .. }
+                | WireWrite::Upsert { target, .. }
+                | WireWrite::Delete { target, .. }
+                | WireWrite::Restore { target, .. } => {
+                    add(match target {
+                        WireTarget::Root => Vec::new(),
+                        WireTarget::Exact(branch)
+                        | WireTarget::View { head: branch, .. }
+                        | WireTarget::FrozenView { head: branch, .. } => {
+                            table.selector_key(branch)?
+                        }
+                    });
+                }
+            }
+        }
+        Ok(rows.into_iter().collect())
     }
 
     async fn persist_pending(
@@ -13053,7 +13127,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 author: author.canonical().to_owned(),
             },
         };
-        let rows = inner.written_rows(&ops, seq).await?;
+        let unapplied = relayed.as_ref().and_then(|r| r.unapplied.as_ref());
+        let rows = match unapplied {
+            Some(unapplied) => unapplied.rows.clone(),
+            None => inner.written_rows(&ops, seq).await?,
+        };
         let mut baselines = Vec::new();
         // What this replica built each row it wrote on (SPEC 4 §4.6): its
         // newest pending commit to the row, else the settled image under
@@ -13214,12 +13292,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let unreported = (relayed.is_none() && !resolution_commit(&ops)).then(|| writer(&ops));
         // A session's commit goes up under its own id, at its own clock;
         // this store's at the stamp its writes took.
+        let mut unapplied = None;
         let (bases, id, clock) = match relayed {
-            Some(relayed) => (
-                relayed.bases,
-                tx_id(relayed.origin.0, relayed.origin.1),
-                relayed.clock,
-            ),
+            Some(relayed) => {
+                unapplied = relayed.unapplied;
+                (
+                    relayed.bases,
+                    tx_id(relayed.origin.0, relayed.origin.1),
+                    relayed.clock,
+                )
+            }
             // A commit made as another writer's (a thin client's write,
             // see `Db::write_as_origin`) goes up under that writer's id.
             None => {
@@ -13245,7 +13327,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 })?;
                 op.bases.push(base);
             }
-            inner.commit_deltas(wire, &rows, &settled_images).await?;
+            match unapplied {
+                Some(unapplied) => {
+                    for (op, (deltas, proof)) in wire.iter_mut().zip(unapplied.carried) {
+                        op.deltas = deltas;
+                        op.access_proof = proof;
+                    }
+                }
+                None => inner.commit_deltas(wire, &rows, &settled_images).await?,
+            }
         }
         // Each written row as this replica now holds it: the authority
         // does not echo a row it infers is exactly this, and names it
@@ -21777,15 +21867,30 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     .check_acts_pinned(index, policy, who.clone())
                                     .await
                                     .map_err(|error| (error, Vec::new()))?;
-                                let (ops, mut roots) = db
-                                    .resolve_deltas(policy, ops)
-                                    .await
-                                    .map_err(|error| (error, Vec::new()))?;
-                                roots.extend(
-                                    db.proof_roots(policy, &ops)
+                                // Only a session of this relay's own identity,
+                                // whose upload the authority checks as that
+                                // same identity. For any other, a row it lacks
+                                // refuses the commit here.
+                                let applied = !self.is_client()
+                                    || identity != self.inner.identity.author
+                                    || !(self.inner.without_overlay())
+                                        .lacks_bases(&db.operation_schema(), &ops)
                                         .await
-                                        .map_err(|error| (error, Vec::new()))?,
-                                );
+                                        .map_err(|error| (error, Vec::new()))?;
+                                let (ops, roots) = if applied {
+                                    let (ops, mut roots) = db
+                                        .resolve_deltas(policy, ops)
+                                        .await
+                                        .map_err(|error| (error, Vec::new()))?;
+                                    roots.extend(
+                                        db.proof_roots(policy, &ops)
+                                            .await
+                                            .map_err(|error| (error, Vec::new()))?,
+                                    );
+                                    (ops, roots)
+                                } else {
+                                    (ops, BTreeSet::new())
+                                };
                                 let possession = crate::large::Possession {
                                     author: receipt_author(&identity),
                                     checked: policy.is_some(),
@@ -21804,6 +21909,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         possession,
                                         &retention,
                                         false,
+                                        applied,
                                     )
                                     .await
                                 })
@@ -21921,13 +22027,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     });
                 if let Some(local) = upload {
                     let client = &mut *inner.client_mut().expect("client");
-                    client
-                        .pending
-                        .borrow_mut()
+                    let mut pending = client.pending.borrow_mut();
+                    // The rows it writes, as the upload names them: one this
+                    // relay has not applied left no version here to name.
+                    let rows = pending.get(local).map_or(rows, |p| p.rows.clone());
+                    pending
                         .relayed_fates
                         .entry(local)
                         .or_default()
                         .push((index, id, rows));
+                    drop(pending);
                     inner.push_durability_ack(index, SyncMessage::Stored { id });
                 } else {
                     // A replica's own last word (it has no server) orders
@@ -22465,6 +22574,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 possession,
                 &retention,
                 true,
+                true,
             )
             .await
         })
@@ -22474,7 +22584,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     /// Applies an uploaded commit, or with `trial` only checks it: it
-    /// applies and every check runs, then nothing of it is kept.
+    /// applies and every check runs, then nothing of it is kept. A relay
+    /// that lacks what the commit was built on stores and uploads it without
+    /// applying it (`applied` false, see [`Unapplied`]).
     #[allow(clippy::too_many_arguments)]
     async fn authorize_commit(
         &self,
@@ -22487,6 +22599,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         possession: crate::large::Possession,
         retention: &BTreeSet<String>,
         trial: bool,
+        applied: bool,
     ) -> Result<(Vec<RowKey>, Vec<Echoable>), (Error, Vec<RowKey>)> {
         let active_schema = self.operation_schema();
         // A clock past what this store counts (its own plus the offset
@@ -22501,6 +22614,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .flat_map(|(index, op)| op.bases.iter().map(move |base| (index, base.clone())))
             .collect();
         let probes = crate::db::row_history::BaseProbe::of(&ops);
+        let unapplied = if applied {
+            None
+        } else {
+            let rows =
+                (self.inner.without_overlay().named_rows(&ops)).map_err(|e| (e, Vec::new()))?;
+            let carried = ops
+                .iter()
+                .map(|op| (op.deltas.clone(), op.access_proof.clone()))
+                .collect();
+            Some(Unapplied { rows, carried })
+        };
         let ops: Vec<StagedOp> = match ops.into_iter().map(from_wire).collect::<Result<_, _>>() {
             Ok(ops) => ops,
             Err(error) => return Err((error, Vec::new())),
@@ -22858,8 +22982,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
-                    for op in &prepared {
-                        let applied = inner
+                    for op in prepared.iter().filter(|_| applied) {
+                        let written = inner
                             .apply_as(op, who.clone(), seq, None, Some(retention))
                             .await;
                         // What the write's text merges derived (a spliced
@@ -22868,7 +22992,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // over the same tree would store those nodes again,
                         // and every later bind would scan them.
                         inner.clear_derived();
-                        applied?;
+                        written?;
                     }
                     // Encrypted text cells whose merge decision said
                     // "merge" get their marks with the writes (E2EE §5.7).
@@ -22949,6 +23073,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 origin: id,
                                 clock,
                                 bases,
+                                unapplied,
                             }),
                             None,
                             Some(retention),
