@@ -8148,32 +8148,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         key: &[u8],
         cut: &Cut,
     ) -> Result<Option<(Pos, Vec<u8>)>, Error> {
-        // Positions are integers and writers fixed-width bytes, so the
-        // named versions are inlined.
-        let extra: String = cut
-            .extra
-            .iter()
-            .map(|(at, writer)| match writer.filter(|_| !at.accepted()) {
-                None => format!(" OR _clock = {}", at.t()),
-                Some((node, tx)) => format!(
-                    " OR (_clock = {} AND _writer = X'{}')",
-                    at.t(),
-                    sync::writer_bytes(node, tx)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                ),
-            })
-            .collect();
+        let named = crate::compile::NamedVersions::of(&cut.extra);
         let sql = format!(
             "SELECT _clock, _writer FROM {} WHERE id = ?1 AND _branch = ?2 AND (_state & {STATE_AS_SENT}) = 0 \
-             AND (_clock <= ?3{extra}) ORDER BY _clock DESC, _writer DESC LIMIT 1",
-            quote(&format!("{table}__h"))
+             AND (_clock <= ?3 OR {}) ORDER BY _clock DESC, _writer DESC LIMIT 1",
+            quote(&format!("{table}__h")),
+            crate::compile::NamedVersions::condition("", "?4", "?5")
         );
         self.conn
             .cached_row(
                 &sql,
-                crate::storage::params![row.0.as_bytes().to_vec(), key, cut.seq.t()],
+                crate::storage::params![
+                    row.0.as_bytes().to_vec(),
+                    key,
+                    cut.seq.t(),
+                    named.accepted,
+                    named.pending
+                ],
                 |r| Ok((Pos::from_t(r.get(0)?), r.get(1)?)),
             )
             .await

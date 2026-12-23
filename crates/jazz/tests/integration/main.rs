@@ -181,6 +181,8 @@ mod local_first_first_load_gate;
 mod local_first_server_wait;
 #[path = "../managed_storage.rs"]
 mod managed_storage;
+#[path = "../many_own_writes.rs"]
+mod many_own_writes;
 #[path = "../maybe_conflicting.rs"]
 mod maybe_conflicting;
 #[path = "../merge_after_reopen.rs"]
