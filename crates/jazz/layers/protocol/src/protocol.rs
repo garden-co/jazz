@@ -613,6 +613,7 @@ impl<'a> ProtocolCodecCursor<'a> {
             6 => LensOp::RejectSourceDelta {
                 reason: self.string()?,
             },
+            // 7 is reserved: it was `RequireColumn` (#6845), reverted before any release.
             _ => return Err("invalid migration lens op"),
         })
     }

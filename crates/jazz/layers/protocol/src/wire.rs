@@ -128,6 +128,8 @@ pub const FEATURE_EARLY_ACCEPT: WireFeatures = 1 << 20;
 /// Opt in explicitly. Ordinary reads retain their existing clamping rules.
 pub const FEATURE_EXACT_SNAPSHOTS: WireFeatures = 1 << 23;
 
+// `1 << 24` is reserved: it was `FEATURE_NULL_DEFAULTS` (#6845), reverted before any release.
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
