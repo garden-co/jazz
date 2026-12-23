@@ -687,6 +687,30 @@ impl E2eeClient {
         Ok(None)
     }
 
+    /// [`Self::record_verified`], storing the record best effort: one the
+    /// store does not take (a failed save, or saves that keep meeting
+    /// another writer's) is reported as a skipped `chain-<root>` record and
+    /// fails nothing, as the record only spares later reads work. Every
+    /// other failure is the caller's, and a wipe it notices closes the
+    /// runtime.
+    pub(crate) async fn record_verified_best_effort(
+        &self,
+        db: &jazz::db::Db,
+        chain: &SpaceChain,
+    ) -> Result<(), ClientError> {
+        match self.record_verified(db, chain).await {
+            Err(ClientError::Store(error)) if error != StoreError::Wiped => {
+                self.skipped(
+                    &format!("{CHAIN_PREFIX}{}", chain.root.row.id),
+                    format!("the held-chain record was not stored: {error}"),
+                );
+                Ok(())
+            }
+            Err(ClientError::Store(StoreError::Wiped)) => Err(self.close()),
+            outcome => outcome,
+        }
+    }
+
     /// Records how far this device verified `chain`: as deep as the held
     /// lineage of its root that the chain shows (§6.2). Written only when
     /// deeper than the record kept, or as deep when that record names other
@@ -746,6 +770,10 @@ impl E2eeClient {
             };
             if deeper {
                 return Ok(());
+            }
+            #[cfg(any(test, feature = "testing"))]
+            if self.shared.member_watch.borrow().fail_record_seals {
+                return Err(ProtocolError::InvalidRecord("a record the test does not seal").into());
             }
             let record = {
                 let device = self.shared.device()?;
@@ -1603,6 +1631,14 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn hide_pass_writes_for_test(&self, hide: bool) {
         self.shared.member_watch.borrow_mut().hide_pass_writes = hide;
+    }
+
+    /// Makes every held-chain record fail before it is sealed, as a failed
+    /// signature would, while `fail` is set.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_record_seals_for_test(&self, fail: bool) {
+        self.shared.member_watch.borrow_mut().fail_record_seals = fail;
     }
 
     /// Makes the next `count` full acquisitions of a space fail, as a
@@ -2470,15 +2506,26 @@ impl E2eeClient {
     /// Fails closed, as a save into a wiped store does, when the store no
     /// longer holds this runtime's device: another runtime wiped it, and
     /// perhaps opened a new device since. One read of the small device
-    /// document, which never creates a scope; a device document this
-    /// runtime cannot read is left to the next save.
+    /// document. A device document this runtime cannot read (a newer
+    /// runtime's format) is this device's only while the scope is still
+    /// the incarnation this runtime opened: a wipe and a new enrolment
+    /// by a newer runtime make a new one. That costs a second store call,
+    /// `open_scope` (a host's `openScope`), each time such a document is
+    /// read. The two calls are not atomic: a wipe between them makes
+    /// `open_scope` create an empty scope with a new incarnation, which
+    /// holds no keys and differs from this runtime's, so the runtime
+    /// closes.
     pub(crate) async fn ensure_not_wiped(&self) -> Result<(), ClientError> {
         let stored = self.store.load(&self.scope, DEVICE_DOCUMENT).await?;
         self.ensure_open()?;
         let ours = match stored.map(|stored| decode_device_document(&stored.bytes)) {
             None | Some(Ok(None)) => false,
             Some(Ok(Some(device))) => device.id == self.shared.device()?.id,
-            Some(Err(_)) => true,
+            Some(Err(_)) => {
+                let incarnation = self.store.open_scope(&self.scope).await?;
+                self.ensure_open()?;
+                incarnation == self.incarnation.get()
+            }
         };
         if ours { Ok(()) } else { Err(self.close()) }
     }

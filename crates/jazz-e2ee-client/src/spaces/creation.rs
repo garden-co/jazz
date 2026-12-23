@@ -23,6 +23,7 @@ use jazz_e2ee::protocol::space::AccountDirectory;
 use jazz_e2ee::protocol::space::build::{Author, space_root};
 
 use super::{by_id, has_live_key, has_unpublished};
+use crate::account::ReadTally;
 use crate::account::rows::{self, uuid_cell};
 use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
@@ -166,7 +167,7 @@ impl E2eeClient {
             return Ok(CreationFate::Undecided);
         }
         let query = by_id(rows::SPACE_ROOTS, root_id)?;
-        let skipped = std::cell::Cell::new(0);
+        let skipped = ReadTally::default();
         let tx = OpenTransactionId::new();
         // Going offline ends the read's wait for the authority: undecided,
         // as when it starts offline.
@@ -189,7 +190,7 @@ impl E2eeClient {
             {
                 Ok(CreationFate::Accepted)
             }
-            Ok(_) if skipped.get() > 0 => Ok(CreationFate::Undecided),
+            Ok(_) if skipped.rows.get() > 0 => Ok(CreationFate::Undecided),
             Ok(_) => Ok(CreationFate::NotAccepted),
             Err(ClientError::Database(error)) if error.code == ErrorCode::NotObserved => {
                 Ok(CreationFate::Undecided)

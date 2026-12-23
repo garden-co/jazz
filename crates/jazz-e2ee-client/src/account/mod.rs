@@ -344,6 +344,16 @@ fn by_account(table: &str, account: &Value) -> Query {
     Query::from(table).filter(eq(col("accountId"), lit(account.clone())))
 }
 
+/// What a transaction's reads left open, kept across them.
+#[derive(Default)]
+pub(crate) struct ReadTally {
+    /// Rows that are not records of their table, left out.
+    pub(crate) rows: Cell<usize>,
+    /// Whether the global authority did not answer one of the reads
+    /// (`LedgerRead::authority`): rows accepted by its cut may be missing.
+    pub(crate) unanswered: Cell<bool>,
+}
+
 impl E2eeClient {
     /// Reads `query` in transaction `tx`, as records with their positions;
     /// rows that are not records of their table are left out and reported.
@@ -351,7 +361,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         query: Query,
     ) -> Result<(Vec<Accepted<R>>, u64), ClientError> {
         let read = if self.shared.authority_reads.borrow().contains(&tx) {
@@ -370,12 +380,15 @@ impl E2eeClient {
             watch.delivery_reads.1 += usize::from(!bounded);
             watch.delivery_reads.2 += 1;
         }
+        if !read.authority {
+            skipped.unanswered.set(true);
+        }
         let mut rows = Vec::with_capacity(read.rows.len());
         for (row, at) in &read.rows {
             match R::decode(row) {
                 Some(record) => rows.push(Accepted::new(Position(*at), record)),
                 None => {
-                    skipped.set(skipped.get() + 1);
+                    skipped.rows.set(skipped.rows.get() + 1);
                     self.shared.report(Report::SkippedRecord {
                         document: format!("{}/{}", R::TABLE, row.row_uuid().0),
                         reason: "a row that is not a record of its table".to_owned(),
@@ -393,7 +406,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         account_ids: &[String],
     ) -> Result<Vec<PublicAccountLedger>, ClientError> {
         let mut accounts = self.read_public_rows(db, tx, skipped, account_ids).await?;
@@ -409,7 +422,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         account_ids: &[String],
     ) -> Result<PublicAccounts, ClientError> {
         #[cfg(any(test, feature = "testing"))]
@@ -484,7 +497,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         accounts: &mut PublicAccounts,
     ) -> Result<(), ClientError> {
         let wanted: BTreeSet<_> = accounts.values().flat_map(|(_, devices)| devices).collect();
@@ -518,7 +531,7 @@ impl E2eeClient {
         db: &Db,
         tx: OpenTransactionId,
     ) -> Result<AccountRead, ClientError> {
-        let skipped = Cell::new(0);
+        let skipped = ReadTally::default();
         let account_id = self.shared.account_id.clone();
         // The private tables hold only the account's own rows for its own
         // sessions (R4–R9).
@@ -589,7 +602,7 @@ impl E2eeClient {
                 successors: private_successors,
                 recovery_deliveries,
             },
-            skipped: skipped.get(),
+            skipped: skipped.rows.get(),
         })
     }
 
