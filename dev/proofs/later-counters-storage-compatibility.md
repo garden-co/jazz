@@ -22,9 +22,13 @@ and an open writes neither.
 `_jazz_counter_totals_v1 (first INTEGER PRIMARY KEY, last INTEGER NOT NULL)`:
 inclusive ranges of the store's commit seqs.
 
-- An update of a number that older builds may misread, stored by a build that
-  reads it right, lies in a range. One outside every range may hold a change
-  where a total belongs.
+- An update of a number that older builds may misread lies in a range when a
+  build that knows better stored it, reading it by the version its link
+  declared. One outside every range may hold a change where a total belongs.
+- **A range does not prove that a value is right.** The update may have counted
+  on from a value that was already damaged, or come from an older client that
+  made it under another version than its link's. A repair has to follow each
+  row's history from before the range.
 - The table is created with the first such update. Each open adds a range of
   its own at its first such update and moves that range's `last` along. It
   never extends an earlier range, since an older build may have written in
@@ -54,8 +58,9 @@ out of order fails the open as an unsupported store.
   wrong stay as they are, and a counter counts on from them.
 - **Client:** a pending commit without an entry was made by an older build,
   under a version nobody recorded. It is sent, unless it updates a number that
-  the versions the client knows disagree on. Then it is refused as a rejected
-  write that names the column and the reason.
+  the versions the client knows disagree on. Then it is refused, also when only
+  Jazz was upgraded and the app's version stayed the same. The rejection has the
+  reason `outcome_unknown`, since the server may have applied the update before.
 
 ## Downgrade and mixed builds
 
@@ -83,6 +88,10 @@ writes counters as it did before.
 - `counters_across_versions::the_core_records_where_later_counters_hold_totals`:
   one range per open, none written by an open or an insert, and none for a
   counter of the first schema.
+- `counters_across_versions::a_pending_update_of_an_older_build_to_a_disputed_number_is_refused`:
+  a pending commit without an entry, after only Jazz was upgraded.
+- `counters_across_versions::versions_of_settled_commits_are_dropped`: entries
+  no pending commit needs leave the row.
 - By hand, with published 2.0.0-beta.11 clients: one server store went from
   beta.11 to this change, to a build with jazz#6811, to beta.11 and back to
   this change. Every build opened it and took writes. The older builds left

@@ -13,9 +13,11 @@
 //! counters wrongly: the change it carried as the counter's value, or a
 //! value added to it. History does not tell those versions from right ones,
 //! and a store may go back to such a build and forward again. So a build
-//! that reads them right says so: an update it stored of a number those
-//! builds may misread lies in a range; one outside every range may have been
-//! stored by an older build. A build adds a range of its own at its first such
+//! that reads updates by their link's version says so: such an update it stored
+//! of a number those builds may misread lies in a range; one outside every range
+//! may have been stored by an older build. A range does not prove a value right:
+//! it may have counted on from a damaged one, or come from an older client that
+//! wrote it under another version. A build adds a range of its own at its first such
 //! update after an open and never extends an earlier one, since an older
 //! build may have written in between. Other commits inside a range carry no
 //! such update of an older build: one store has one writer.
