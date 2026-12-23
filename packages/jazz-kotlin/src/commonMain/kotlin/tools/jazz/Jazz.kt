@@ -201,7 +201,8 @@ public class Jazz internal constructor(
      * reads `SignedOut`.
      */
     public suspend fun deleteClientStorage() {
-        refuseOfSession("deleting the store of a JazzSession's client isn't supported: close the session")
+        // Refused, as jazz-ffi reports it: the app is still open.
+        if (ofSession) throw JazzException.Refused("deleting the store of a JazzSession's client isn't supported: close the session")
         // Another app on this store that was just closed may still be letting go of it.
         store?.let { awaitTeardown(it) }
         deleteNow()
@@ -242,10 +243,12 @@ public class Jazz internal constructor(
 
     /**
      * Signs the end user out, and closes the app: [session] reads
-     * `SignedOut` when this returns or throws.
+     * `SignedOut` when this returns or throws. On a [JazzSession]'s client
+     * it throws [JazzException.NotSupported], and the client stays open: use
+     * [JazzSession.signOut].
      */
     public suspend fun signOut(): Unit = io {
-        refuseOfSession("a JazzSession's client: sign out with JazzSession.signOut")
+        notOfSession("signOut on a JazzSession's client: use JazzSession.signOut")
         try {
             native.signOut()
         } finally {
@@ -262,10 +265,11 @@ public class Jazz internal constructor(
      * This app's later writes still carry the device's login until it is
      * opened again with the bearer; a [JazzSession]'s
      * [JazzSession.linkDeviceAccount] goes on with a client for the linked
-     * login at once.
+     * login at once. On a [JazzSession]'s client this throws
+     * [JazzException.NotSupported].
      */
     public suspend fun link(bearer: String): JazzUser = io {
-        refuseOfSession("a JazzSession's client: link with JazzSession.linkDeviceAccount")
+        notOfSession("link on a JazzSession's client: use JazzSession.linkDeviceAccount")
         (SessionState.parse("""{"status":"signedIn","user":${native.link(bearer)}}""") as SessionState.SignedIn).user
     }
 
@@ -716,9 +720,9 @@ public class Jazz internal constructor(
         return mine
     }
 
-    /** A session's client leaves signing in and out to its session: refused with [message]. */
-    private fun refuseOfSession(message: String) {
-        if (ofSession) throw JazzException.Refused(message)
+    /** A session's client leaves signing in and out to its session: not supported, as in jazz-ffi, with [message]. */
+    private fun notOfSession(message: String) {
+        if (ofSession) throw JazzException.NotSupported(message)
     }
 
     /** Whether [close] (or a sign-out, or a deletion) ended it. */
