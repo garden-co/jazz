@@ -20,8 +20,8 @@ use crate::records::{Value, ValueType};
 use crate::tools::{CmpOp, HistoryPolicy, Operation, PolicyExpr, PolicyValue};
 
 use crate::values::{
-    STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, claim_as, claims_as,
-    query_error, quote, to_sql, unsupported, unwrap_nullable_type,
+    STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, STATE_PURGED, Schema, Sql, Table, claim_as,
+    claims_as, query_error, quote, to_sql, unsupported, unwrap_nullable_type,
 };
 
 mod cursor;
@@ -327,6 +327,11 @@ pub(crate) enum CutKind {
     AsOf,
     /// Reconstruct the reader's prior result for resume or comparison only.
     PriorResult,
+    /// A replica's own read as of the position its upstream settled it
+    /// through (`Store::visible_read`). Checked as a `Snapshot`, but the
+    /// app asked for the current result: a history read lists the versions
+    /// in the cut, where it refuses the others.
+    Settled,
 }
 
 /// A frozen snapshot: every version at or before position `seq`, plus the
@@ -431,7 +436,7 @@ impl Cut {
     fn gates_history(&self) -> bool {
         match self.kind {
             CutKind::AsOf => true,
-            CutKind::Snapshot => self.seq != Pos::SETTLED,
+            CutKind::Snapshot | CutKind::Settled => self.seq != Pos::SETTLED,
             CutKind::PriorResult => false,
         }
     }
@@ -657,12 +662,23 @@ impl<'a> Ctx<'a> {
         let mut extra_here = Vec::new();
         let mut extra_c = Vec::new();
         let mut extra_h = Vec::new();
-        for version in &cut.extra {
-            let (here, h) = named(version, "");
-            let (c, _) = named(version, "c.");
-            extra_here.push(here);
-            extra_c.push(c);
-            extra_h.push(h);
+        // A client's snapshot names each of its unsettled commits, as many
+        // as it has writes to send.
+        if cut.extra.len() > BOUND_LIST_MAX {
+            let listed = NamedVersions::of(&cut.extra);
+            let accepted = self.bind(listed.accepted);
+            let pending = self.bind(listed.pending);
+            extra_here.push(NamedVersions::condition("", &accepted, &pending));
+            extra_c.push(NamedVersions::condition("c.", &accepted, &pending));
+            extra_h.push(NamedVersions::condition("h2.", &accepted, &pending));
+        } else {
+            for version in &cut.extra {
+                let (here, h) = named(version, "");
+                let (c, _) = named(version, "c.");
+                extra_here.push(here);
+                extra_c.push(c);
+                extra_h.push(h);
+            }
         }
         // The versions at `own` that are overlaid: all of them, or for a
         // write check the unit's grounded live rows.
@@ -720,28 +736,26 @@ impl<'a> Ctx<'a> {
                 format!("({c_own} AND (c._state & {STATE_DELETED}) = 0)"),
             ),
         };
-        let mut visible = format!("_clock <= {seq} OR {overlaid_here}");
-        let mut h_visible = format!("h2._clock <= {seq}");
-        let mut newer = format!("c._clock > {seq} AND NOT {overlaid_c}");
+        let mut visible = vec![format!("_clock <= {seq}"), overlaid_here];
+        let mut h_visible = vec![format!("h2._clock <= {seq}")];
+        let mut newer = vec![format!("c._clock > {seq}"), format!("NOT {overlaid_c}")];
         // The open unit's own version superseded at its position by another
         // writer's is read from history, when every own version is overlaid.
         if cut.overlay.is_none() && cut.own.1.is_some() {
-            h_visible.push_str(&format!(" OR {h_own}"));
+            h_visible.push(h_own);
         }
-        for ((here, c), h) in extra_here.iter().zip(&extra_c).zip(&extra_h) {
-            visible.push_str(&format!(" OR {here}"));
-            h_visible.push_str(&format!(" OR {h}"));
-            newer.push_str(&format!(" AND NOT {c}"));
-        }
-        let h_visible = format!("({h_visible})");
+        visible.extend(extra_here);
+        h_visible.extend(extra_h);
+        newer.extend(extra_c.iter().map(|c| format!("NOT {c}")));
         // An unsettled current version is newer than every accepted one:
         // it shows as it is, and only accepted rows past the cut fall back
         // to their history.
         if cut.unsettled {
             let unsettled = crate::db::sync::band_start(crate::db::sync::PENDING);
-            visible.push_str(&format!(" OR _clock >= {unsettled}"));
-            newer.push_str(&format!(" AND c._clock < {unsettled}"));
+            visible.push(format!("_clock >= {unsettled}"));
+            newer.push(format!("c._clock < {unsettled}"));
         }
+        let (visible, h_visible, newer) = (or(&visible), or(&h_visible), and(&newer));
         // Both arms must let SQLite search by a correlated predicate (a
         // policy EXISTS's `m.band = a.band`), or every read through a cut
         // scans the whole table (#4298). History rows have no `rid`, and its
@@ -1294,9 +1308,14 @@ impl<'a> Ctx<'a> {
         let projection = projection(table, query.select.as_deref())?;
         let alias = "t";
         let mut wheres = Vec::new();
-        if !include_deleted {
-            wheres.push(format!("({alias}._state & {STATE_DELETED}) = 0"));
-        }
+        // An erased row (SPEC 4 §4.11) is in no read: its tombstone has no
+        // content to list, not even among deleted rows.
+        let left_out = if include_deleted {
+            STATE_PURGED
+        } else {
+            STATE_DELETED
+        };
+        wheres.push(format!("({alias}._state & {left_out}) = 0"));
         for filter in &query.filters {
             self.capture_pins = matches!(filter, Predicate::Eq(..));
             let sql = self.predicate(filter, table, alias);
@@ -4583,6 +4602,48 @@ pub(crate) fn json_ids<'a>(ids: impl IntoIterator<Item = &'a [u8]>) -> Sql {
         .map(|id| serde_json::Value::String(hex(id)))
         .collect();
     Sql::Text(serde_json::Value::Array(items).to_string().into_bytes())
+}
+
+/// The versions a cut names one by one ([`Cut::extra`]), as two JSON arrays
+/// `json_each` reads: however many there are, a statement binds two
+/// parameters and its text stays the same.
+pub(crate) struct NamedVersions {
+    /// The positions of those known by position alone.
+    pub(crate) accepted: Sql,
+    /// The position and writer (hex) of each pending one.
+    pub(crate) pending: Sql,
+}
+
+impl NamedVersions {
+    pub(crate) fn of(versions: &[Rank]) -> Self {
+        let (mut accepted, mut pending) = (Vec::new(), Vec::new());
+        for (at, writer) in versions {
+            match writer.filter(|_| !at.accepted()) {
+                None => accepted.push(serde_json::json!(at.t())),
+                Some((node, tx)) => pending.push(serde_json::json!([
+                    at.t(),
+                    hex(&crate::db::sync::writer_bytes(node, tx))
+                ])),
+            }
+        }
+        let list = |items: Vec<serde_json::Value>| {
+            Sql::Text(serde_json::Value::Array(items).to_string().into_bytes())
+        };
+        Self {
+            accepted: list(accepted),
+            pending: list(pending),
+        }
+    }
+
+    /// Whether the version at `alias` (its prefix, `c.` or empty) is one of
+    /// those bound at `accepted` and `pending`.
+    pub(crate) fn condition(alias: &str, accepted: &str, pending: &str) -> String {
+        format!(
+            "({alias}_clock IN (SELECT value FROM json_each({accepted})) \
+             OR ({alias}_clock, {alias}_writer) IN (SELECT json_extract(value, '$[0]'), \
+             unhex(json_extract(value, '$[1]')) FROM json_each({pending})))"
+        )
+    }
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {

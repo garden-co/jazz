@@ -171,7 +171,8 @@ pub enum JazzError {
     /// [`JazzClient::wait_for_sync`]'s. `code` and `reason` are TS's
     /// (`PersistedWriteRejectedError`): `code` is `permission_denied`,
     /// `serialization_conflict`, `transaction_conflict`,
-    /// `client_clock_too_far_ahead` or `write_rejected`.
+    /// `client_clock_too_far_ahead`, `outcome_unknown` (the server may have
+    /// applied it already: read before writing it again) or `write_rejected`.
     #[error("Write rejected ({code}): {reason}")]
     #[non_exhaustive]
     WriteRejected { code: String, reason: String },
@@ -262,6 +263,7 @@ pub(crate) fn rejection_code_and_reason(error: &crate::db::Error) -> Option<(Str
                     "client_clock_too_far_ahead",
                     Some("Client clock is too far ahead"),
                 ),
+                Some(Reason::OutcomeUnknown) => ("outcome_unknown", None),
                 _ => ("write_rejected", None),
             };
             let reason = match readable {
@@ -442,6 +444,10 @@ mod rejection_code_tests {
         assert_eq!(
             pair(&rejected(Some(Reason::RowAlreadyExists), "row exists")),
             owned("write_rejected", "row exists")
+        );
+        assert_eq!(
+            pair(&rejected(Some(Reason::OutcomeUnknown), "may be applied")),
+            owned("outcome_unknown", "may be applied")
         );
         assert_eq!(
             pair(&rejected(None, "")),

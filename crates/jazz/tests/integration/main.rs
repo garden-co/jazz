@@ -48,6 +48,8 @@ mod column_operators;
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
 mod composite_indexes;
+#[path = "../counters_across_versions.rs"]
+mod counters_across_versions;
 #[path = "../created_by_index.rs"]
 mod created_by_index;
 #[path = "../created_by_seek.rs"]
@@ -153,6 +155,8 @@ mod large_value_tx_update;
 mod large_values;
 #[path = "../late_enum_tags.rs"]
 mod late_enum_tags;
+#[path = "../latest_only_erasure.rs"]
+mod latest_only_erasure;
 #[path = "../latest_only_tables.rs"]
 mod latest_only_tables;
 #[cfg(feature = "e2ee-client")]
@@ -181,6 +185,8 @@ mod local_first_first_load_gate;
 mod local_first_server_wait;
 #[path = "../managed_storage.rs"]
 mod managed_storage;
+#[path = "../many_own_writes.rs"]
+mod many_own_writes;
 #[path = "../maybe_conflicting.rs"]
 mod maybe_conflicting;
 #[path = "../merge_after_reopen.rs"]

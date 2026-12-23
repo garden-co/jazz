@@ -939,7 +939,7 @@ impl E2eeClient {
             });
         }
         if outcome.is_ok()
-            && self.holds_refused_key(space)
+            && self.may_need_repair(space)
             && let Err(error) = self.repair_auto(db, space).await
         {
             outcome = Err(error);
