@@ -188,11 +188,16 @@ dropped column back adds a new, empty column instead of the old one with its val
 Going back is refused in two cases, and `generate` says so:
 
 - **To a version from before the app had encryption.** That version can't serve encrypted data.
-- **While the undone change's migration still has TODOs.** Resolve them, or delete the migration if
-  you never deployed it.
+- **While the undone change's migration still has TODOs.** Resolve them first.
 
-If you never deployed the change, you can delete its migration and snapshot instead. `generate` lists
-the files. After a deploy, don't delete them: the server and its clients rely on that history.
+Keep the files of every version you deployed: the server and its clients rely on that history. If a
+change was never deployed anywhere, also not by a teammate or to a test server, you can remove it
+completely instead. Restore `migrations/` and the generated files from version control, as they were
+before the change in a commit that has every version deployed so far, and remove the files added to
+`migrations/` since. Without version control, keep the files: that is always fine.
+
+If a deployed version's files are gone, a later deploy can fail with "already published with different
+predecessors". The error names the migration to restore from version control.
 
 Going back is a new build, so open tabs of the later version reload, as after any
 [deploy](/docs/writing/writing-data#a-new-deploy-and-tabs-of-the-previous-build). If you then deploy

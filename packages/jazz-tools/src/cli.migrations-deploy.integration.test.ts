@@ -153,6 +153,24 @@ export const permissions = schema.definePermissions({ todos: {} });
     for (const [index, file] of GENERATED.entries())
       await writeFile(join(this.root, file), texts[index]!);
   }
+
+  /** `migrations/` and the generated files, as version control keeps them. */
+  async commit(): Promise<Record<string, string>> {
+    const migrations = (await this.files())
+      .filter((file) => /\.\w+$/.test(file))
+      .map((file) => `migrations/${file}`);
+    const texts: Record<string, string> = {};
+    for (const file of [...GENERATED, ...migrations])
+      texts[file] = await readFile(join(this.root, file), "utf8");
+    return texts;
+  }
+
+  /** Restores a commit's files, without those added since. */
+  async checkOut(commit: Record<string, string>): Promise<void> {
+    for (const file of Object.keys(await this.commit()))
+      if (!(file in commit)) await rm(join(this.root, file));
+    await this.write(commit);
+  }
 }
 
 /** An app with the column `n`: added by a migration, or there from the start. */
@@ -293,7 +311,7 @@ describe("removing an index again", () => {
     const base = N;
     const project = await start(true);
     await project.deploy({ title: "1" });
-    const before = await project.generated();
+    const before = await project.commit();
     const first = await project.files();
     await project.take(base, COMPOSITE);
     if (recorded) await project.create("index");
@@ -328,15 +346,16 @@ describe("removing an index again", () => {
   });
 });
 
-/** Follows the steps printed for an edit that was never deployed. */
-async function follow(project: Project, message: string, before: string[]): Promise<void> {
-  const steps = message.slice(0, message.indexOf("If it was deployed"));
-  expect(steps).toContain("Only if this edit was never deployed");
-  for (const [, file] of steps.matchAll(/^ {2}(migrations\/snapshots\/\S+)$/gm))
-    await rm(join(project.root, file!), { force: true });
-  for (const [, file] of steps.matchAll(/^ {2}(migrations\/[^/\s]+)$/gm))
-    await rm(join(project.root, file!), { force: true });
-  await project.restore(before);
+/** Undoes an edit that was never deployed as the message says: restores what was committed. */
+async function follow(
+  project: Project,
+  message: string,
+  before: Record<string, string>,
+): Promise<void> {
+  expect(message).toContain("Only if this edit was never deployed");
+  expect(message).toContain("restore migrations/ and the generated files");
+  expect(message).not.toContain("1. Delete");
+  await project.checkOut(before);
   await project.generate();
 }
 
@@ -350,7 +369,7 @@ describe("undoing edits around an index", () => {
     "takes undoing %s, and the steps for one never deployed work",
     async (_, index, columns, next) => {
       const project = await start(false);
-      const before = await project.generated();
+      const before = await project.commit();
       await project.deploy({ title: "1" });
       await project.take("", index);
       await project.migrate(columns, next);

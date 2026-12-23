@@ -1128,17 +1128,16 @@ export async function loadMigrationHistory(options: {
   try {
     files = await loadMigrationFiles(options.migrationsDir, options.loadModule);
   } catch (error) {
-    // The undone edit's migration may still have TODOs: don't ask for them.
+    // The undone edit's migration may still have TODOs.
     await earlierVersion(
-      options.migrationsDir,
       current,
       await namedMigrations(options.migrationsDir),
       snapshots,
-      true,
+      (error as Error).message,
     );
     throw error;
   }
-  const back = await earlierVersion(options.migrationsDir, current, files, snapshots);
+  const back = await earlierVersion(current, files, snapshots);
   // The current version's snapshot must declare what schema.ts declares:
   // the hash doesn't cover a plaintext type.
   const currentSnapshot = snapshots.filter((snapshot) => snapshot.hash === current.hash).at(-1);
@@ -1387,127 +1386,61 @@ async function namedMigrations(migrationsDir: string): Promise<MigrationEdge[]> 
   });
 }
 
-/** What to do about an undone edit that was deployed. */
-const DEPLOYED = {
-  kept:
-    "keep its migration. `generate` ships it, so clients on the later versions keep working, and what " +
-    "they wrote is kept: it shows again when schema.ts is at that version again.",
-  encryption:
-    "keep its migration, and put the edit back in schema.ts. An app can't go back to a version from before " +
-    "it had encryption: the server refuses it, as that version can't serve encrypted data.",
-  unfinished:
-    "keep its migration, and resolve its TODOs: `generate` ships it, so that clients on the later " +
-    "versions keep working.",
-};
-
 /**
  * What to say when the schema is an earlier version again: one a migration
  * leads away from, as a version is named by its content (#6776). Refuses it
  * where that can't work: before the version that added encryption, or while
- * the undone edit's migration is `unfinished`. Says how to undo an edit that
- * was never deployed; nothing here can tell whether it was, so the condition
- * comes first.
+ * the undone edit's migrations don't load (`unloaded` says why).
+ *
+ * It names no files to delete: nothing here can tell which versions were
+ * deployed, and without one's files the app loses its place in the history.
  */
 async function earlierVersion(
-  migrationsDir: string,
   { hash, schema }: { hash: string; schema: WasmSchema },
   migrations: readonly MigrationEdge[],
   snapshots: readonly SnapshotEntry[],
-  unfinished = false,
+  unloaded?: string,
 ): Promise<string | undefined> {
   const current = shortSchemaHash(hash);
-  if (!migrations.some((migration) => migration.fromHash === current)) return undefined;
-  // A version `migrations create` wrote only a snapshot for follows the one
-  // before it whose rows it keeps.
-  const steps = migrations.map(({ fromHash, toHash }) => ({ fromHash, toHash }));
-  const reached = new Set(migrations.map(({ toHash }) => toHash));
-  const timestamped = snapshots
-    .filter((snapshot) => snapshot.timestamp)
-    .sort((a, b) => (a.file < b.file ? -1 : 1));
-  const last = timestamped.map((entry) => shortSchemaHash(entry.hash)).lastIndexOf(current);
-  for (const [index, snapshot] of timestamped.entries()) {
-    const hash = shortSchemaHash(snapshot.hash);
-    if (hash === current || reached.has(hash)) continue;
-    for (const before of timestamped.slice(0, index).reverse()) {
-      if (!(await rowsPassUnchanged(before.schema, snapshot.schema))) continue;
-      const fromHash = shortSchemaHash(before.hash);
-      // One older than the current version's last snapshot came before the
-      // undone edit, and may have been deployed.
-      if (fromHash !== current || index > last) steps.push({ fromHash, toHash: hash });
-      break;
-    }
-  }
-  // The versions made from the current one.
+  // The versions migrations made from the current one.
   const later = new Set<string>();
   for (let size = -1; size !== later.size;) {
     size = later.size;
-    for (const { fromHash, toHash } of steps)
+    for (const { fromHash, toHash } of migrations)
       if (toHash !== current && (fromHash === current || later.has(fromHash))) later.add(toHash);
   }
+  if (later.size === 0) return undefined;
+  const files = migrations
+    .filter(({ fromHash, toHash }) => later.has(fromHash) || later.has(toHash))
+    .map(({ file }) => `  migrations/${file}\n`)
+    .join("");
+  const undone = `schema.ts is back at an earlier version of the schema (${current}), which these migrations lead away from:\n${files}\n`;
+  const restore = (otherwise: string) =>
+    "\n\nOnly if this edit was never deployed anywhere, also not by a teammate or to a test server, you can " +
+    "remove it completely instead: restore migrations/ and the generated files (jazz.app.json, " +
+    "jazz.permissions.json, jazz.generated.ts) from version control, as they were before the edit in a commit " +
+    "that has every version deployed so far. Remove the files added to migrations/ since, then run " +
+    `\`npx jazz-tools generate\`. Without version control, ${otherwise}.`;
   const encrypts =
     !hasSystemTables(schema) &&
     snapshots.some(
       (entry) => later.has(shortSchemaHash(entry.hash)) && hasSystemTables(entry.schema),
     );
-  const deployed = DEPLOYED[encrypts ? "encryption" : unfinished ? "unfinished" : "kept"];
-  const said = (text: string) => {
-    if (encrypts || unfinished) throw new Error(text);
-    return text;
-  };
-  // The app may have gone back from other edits before, which were deployed
-  // more likely than not: only the newest one's files are ever offered for
-  // deletion. For a refusal over encryption, the newest that has it.
-  const newest = timestamped
-    .filter(
-      (entry) =>
-        later.has(shortSchemaHash(entry.hash)) && (!encrypts || hasSystemTables(entry.schema)),
-    )
-    .at(-1);
-  const edit = new Set(newest ? [shortSchemaHash(newest.hash)] : later);
-  for (const hash of edit)
-    for (const { fromHash, toHash } of steps)
-      if (fromHash === hash && later.has(toHash)) edit.add(toHash);
-      else if (toHash === hash && later.has(fromHash)) edit.add(fromHash);
-  const led = migrations.filter(({ fromHash, toHash }) => later.has(fromHash) || later.has(toHash));
-  const removed = led.filter(({ fromHash, toHash }) => edit.has(fromHash) || edit.has(toHash));
-  const others = led.filter((migration) => !removed.includes(migration));
-  const undone = `schema.ts is back at an earlier version of the schema (${current}), which these migrations lead away from:`;
-  const list = (files: readonly string[]) => files.map((file) => `  migrations/${file}`).join("\n");
-  // Another branch's versions lead into them too: deleting would strand those.
-  const merged = removed.some(({ fromHash }) => fromHash !== current && !later.has(fromHash));
-  if (merged)
-    return said(
-      `${undone}\n${list(led.map(({ file }) => file))}\n` +
-        `Other versions lead to the same ones, so they can't simply be deleted. If the edit was deployed: ${deployed}`,
+  if (encrypts)
+    throw new Error(
+      `${undone}An app can't go back to a version from before it had encryption: the server refuses it, as that ` +
+        "version can't serve encrypted data. Put the edit back in schema.ts, and keep every file in migrations/." +
+        restore("put the edit back"),
     );
-  const kept = new Set(await listDir(join(migrationsDir, "snapshots")));
-  const files = [
-    ...removed.map(({ file }) => file),
-    ...snapshots
-      .filter((snapshot) => edit.has(shortSchemaHash(snapshot.hash)))
-      .flatMap(({ file }) => [file, entriesFile(file)].filter((name) => kept.has(name)))
-      .map((file) => `snapshots/${file}`),
-    // A plain app has none: an undone edit that added encryption wrote it.
-    ...(hasSystemTables(schema)
-      ? []
-      : (await listDir(migrationsDir)).filter((file) => file === SYSTEM_POLICIES_FILE)),
-  ];
-  return said(
-    `${undone}\n${list(led.map(({ file }) => file))}\n\n` +
-      (others.length > 0
-        ? "The app went back from more than one edit. The steps below are for the newest one alone. " +
-          `Keep the files of the others:\n${list(others.map(({ file }) => file))}\n\n`
-        : "") +
-      "Only if this edit was never deployed, " +
-      (edit.size > 1 ? `nor any of its versions (${[...edit].join(", ")}), ` : "") +
-      (encrypts || unfinished ? "undo it by hand" : "you can remove it by hand") +
-      " (after a deploy, deleting these files breaks the history the server and clients rely on):\n" +
-      "1. Delete these files:\n" +
-      `${list(files)}\n` +
-      "2. Restore the generated files (jazz.app.json, jazz.permissions.json, jazz.generated.ts) as they were " +
-      "before the edit, from version control.\n" +
-      "3. Run `npx jazz-tools generate`.\n\n" +
-      `If it was deployed: ${deployed}`,
+  if (unloaded !== undefined)
+    throw new Error(
+      `${undone}Keep every file in migrations/: \`generate\` ships them, so that clients on the later versions keep ` +
+        `working. First finish the one that can't be shipped yet:\n  ${unloaded}${restore("finish the migration")}`,
+    );
+  return (
+    `${undone}Keep every file in migrations/, and deploy: nothing else is needed. \`generate\` ships them, so ` +
+    "clients on the later versions keep working, and what they wrote is kept: it shows again when schema.ts is at " +
+    `that version again.${restore("keep the files: that is always fine")}`
   );
 }
 
@@ -1903,12 +1836,7 @@ export async function createMigration(options: {
     options.currentTables,
     baseline ? await systemTablesVersionOf(baseline.schema) : 1,
   );
-  const earlier = await earlierVersion(
-    migrationsDir,
-    current,
-    await namedMigrations(migrationsDir),
-    snapshots,
-  );
+  const earlier = await earlierVersion(current, await namedMigrations(migrationsDir), snapshots);
   let knownVersions: Promise<ReadonlySet<string>> | undefined;
   const known = () => (knownVersions ??= versionsWithMigrations(migrationsDir, options.loadModule));
   let loadedMigrations: Promise<LoadedMigrationFile[]> | undefined;

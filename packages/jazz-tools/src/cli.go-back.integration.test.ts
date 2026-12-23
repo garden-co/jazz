@@ -81,14 +81,23 @@ export const schema = s.defineSchema({ ${tables} });
     return (await readdir(join(this.root, "migrations"), { recursive: true })).sort();
   }
 
-  /** The generated files, as version control keeps them. */
-  generated(): Promise<string[]> {
-    return Promise.all(GENERATED.map((file) => readFile(join(this.root, file), "utf8")));
+  /** `schema.ts`, `migrations/` and the generated files, as version control keeps them. */
+  async commit(): Promise<Record<string, string>> {
+    const migrations = (await this.files())
+      .filter((file) => /\.\w+$/.test(file))
+      .map((file) => `migrations/${file}`);
+    const texts: Record<string, string> = {};
+    for (const file of ["schema.ts", ...GENERATED, ...migrations])
+      texts[file] = await readFile(join(this.root, file), "utf8");
+    return texts;
   }
 
-  async restore(files: string[]): Promise<void> {
-    for (const [index, file] of GENERATED.entries())
-      await writeFile(join(this.root, file), files[index]!);
+  /** Restores a commit's files, without those added since. */
+  async checkOut(commit: Record<string, string>): Promise<void> {
+    for (const file of Object.keys(await this.commit()))
+      if (!(file in commit)) await rm(join(this.root, file));
+    for (const [file, text] of Object.entries(commit)) await writeFile(join(this.root, file), text);
+    await this.generate();
   }
 
   /**
@@ -488,46 +497,82 @@ describe("an app that went back", () => {
     60_000,
   );
 
-  it("says so once, and that only an edit never deployed may be deleted", async () => {
+  it("says so once: to keep the files, and names none to delete", async () => {
     const project = await Project.create(todos());
     await project.migrate(todos(", n: s.int().optional()"));
     const said = (warnings: string[]) =>
       warnings.filter((warning) => warning.includes("back at an earlier version"));
     const [note] = said(await project.goTo(todos()));
-    expect(note).toContain("Only if this edit was never deployed, you can remove it by hand");
-    expect(note).toContain("deleting these files breaks the history");
-    expect(note).toContain("If it was deployed: keep its migration.");
+    expect(note).toContain("Keep every file in migrations/, and deploy: nothing else is needed.");
+    expect(note).toContain("Without version control, keep the files: that is always fine.");
+    expect(note!.indexOf("Only if this edit was never deployed anywhere")).toBeGreaterThan(
+      note!.indexOf("Keep every file"),
+    );
+    expect(note).not.toMatch(/delete/i);
     expect(said(await project.generate())).toEqual([]);
   });
 
-  it("never lists the files of an edit it went back from before", async () => {
+  it("ships every deployed version after going to an edit again", async () => {
     const N = todos(", n: s.string().optional()");
+    const Z = todos(", z: s.int().optional()");
     const project = await Project.create(todos());
     await (await project.deploy()).insert("todos", { title: "1" });
+    // One edit, never deployed.
     await project.migrate(N);
-    const undone = await project.deploy();
-    await undone.insert("todos", { title: "2", n: "kept" });
-    const deployed = await project.files();
+    await project.goTo(todos());
+    const before = await project.commit();
+    // Another, deployed, and gone back from.
+    await project.migrate(Z);
+    await (await project.deploy()).insert("todos", { title: "2", z: 7 });
     await project.goTo(todos());
     await project.deploy();
-    const before = await project.generated();
-
-    // Two more versions, never deployed.
-    await project.migrate(todos(", z: s.int().optional()"));
-    await project.migrate(todos(", z: s.int().optional(), y: s.int().optional()"));
-    const [note] = (await project.goTo(todos())).filter((said) => said.includes("back at"));
-    expect(note).toContain("Keep the files of the others");
-    expect(note).toMatch(/never deployed, nor any of its versions \(\w{12}, \w{12}\)/);
-    const steps = note!.slice(note!.indexOf("1. Delete"), note!.indexOf("2. Restore"));
-    for (const [, file] of steps.matchAll(/^ {2}(migrations\/\S+)$/gm))
-      await rm(join(project.root, file!));
-    expect(await project.files()).toEqual(deployed);
-    await project.restore(before);
-    await project.generate();
-    expect(await project.generated()).toEqual(before);
-
-    // The first edit can still be made again.
+    const deployed = await project.commit();
+    // The first edit again, which writes no files, and its undo.
     await project.goTo(N);
+    const notes = (await project.goTo(todos())).filter((said) => said.includes("back at"));
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).not.toMatch(/delete/i);
+
+    // Restored as it says: a commit that has every deployed version.
+    expect(deployed).not.toEqual(before);
+    await project.checkOut(deployed);
+    await project.goTo(Z);
+    expect(await (await project.deploy()).rows()).toEqual([
+      { title: "1", z: null },
+      { title: "2", z: 7 },
+    ]);
+  }, 60_000);
+
+  // Before, the message listed files to delete. Somebody may have deleted
+  // those of a deployed version, and make the same edit again later.
+  it("says which migration to restore where a deployed one was deleted", async () => {
+    const N = todos(", n: s.string().optional()");
+    const project = await Project.create(todos());
+    const first = await project.commit();
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(N);
+    await (await project.deploy()).insert("todos", { title: "2", n: "kept" });
+    await project.goTo(todos());
+    await project.deploy();
+    const whole = await project.commit();
+    await project.checkOut(first);
+    await project.migrate(todos(", q: s.int().optional()"));
+    await project.deploy();
+    await project.migrate(N);
+
+    const error = await project.deploy().then(
+      () => "",
+      (refused: Error) => refused.message,
+    );
+    const [, restore] = /whose name ends with (\w{12}-\w{12}) was deleted, restore it/.exec(error)!;
+    const [, remove] = /remove the one that ends with (\w{12}-\w{12})\./.exec(error)!;
+    const version = restore!.split("-")[1]!;
+    for (const [file, text] of Object.entries(whole))
+      if (file.endsWith(`-${restore}.ts`) || file.endsWith(`-${version}.json`))
+        await writeFile(join(project.root, file), text);
+    for (const file of await project.files())
+      if (file.endsWith(`-${remove}.ts`)) await rm(join(project.root, "migrations", file));
+    await project.generate();
     expect(await (await project.deploy()).rows()).toEqual([
       { title: "1", n: null },
       { title: "2", n: "kept" },
