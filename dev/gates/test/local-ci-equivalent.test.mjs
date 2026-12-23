@@ -18,7 +18,10 @@ import {
   commandEnvironment,
   exactCiEnvironment,
   planFor,
+  runCommand,
   runPlan,
+  SHADOW_TALLY,
+  shadowChecks,
 } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -390,6 +393,32 @@ test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
   }
 });
 
+test("Rust partition runs jazz-e2ee's X-Wing and composite signature vectors on wasm32", () => {
+  const rust = planFor({ partition: "rust-workspace" });
+  for (const [label, target] of [
+    ["jazz-e2ee X-Wing vectors on wasm32", "xwing"],
+    ["jazz-e2ee composite signature vectors on wasm32", "composite_signature"],
+  ]) {
+    const vectors = rust.find((item) => item.label === label);
+    assert.ok(vectors, `the partition must run ${label}`);
+    assert.equal(vectors.executable, "bash");
+    assert.match(
+      vectors.args.join(" "),
+      new RegExp(`unset RUSTC_WRAPPER;.*dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test ${target}$`),
+    );
+    // The runner only runs #[wasm_bindgen_test] functions.
+    const source = fs.readFileSync(path.join(root, `crates/jazz-e2ee/tests/${target}.rs`), "utf8");
+    const tests = source.match(/#\[cfg_attr\(not\(target_arch = "wasm32"\), test\)\]/g) ?? [];
+    const wasm =
+      source.match(
+        /#\[cfg_attr\(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test\)\]/g,
+      ) ?? [];
+    assert.ok(tests.length > 0, `${target} has vectors`);
+    assert.equal(wasm.length, tests.length, `every test in ${target} runs on wasm32`);
+    assert.doesNotMatch(source, /^\s*#\[test\]/m, `${target} has no native-only test`);
+  }
+});
+
 test("the shared TypeScript runner rejects inherited suite overrides under the CI guard", () => {
   const result = spawnSync("bash", ["dev/gates/run-ts-tests.sh"], {
     cwd: root,
@@ -655,24 +684,37 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
   );
 });
 
-test("the nightly gate-on Clippy covers the lint and e2ee-text-merge gate features", () => {
-  const nightly = parse(
-    fs.readFileSync(path.join(root, ".github/workflows/nightly-tests.yml"), "utf8"),
+test("the workspace Rust tests check read workers against the store thread", () => {
+  const rust = planFor({ partition: "rust-workspace" }).find(
+    ({ label }) => label === "workspace Rust tests",
   );
-  const job = nightly.jobs["e2ee-text-merge-clippy"];
-  assert.ok(job, "nightly-tests.yml runs Clippy with the e2ee-text-merge gate on");
-  assert.ok(
-    nightly.jobs.report.needs.includes("e2ee-text-merge-clippy"),
-    "its failure is reported",
+  assert.ok(rust);
+  // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
+  assert.deepEqual(rust.env, {
+    JAZZ_READ_WORKERS: "auto",
+    JAZZ_READ_WORKERS_SHADOW: "1",
+    JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+  });
+  assert.equal(rust.shadowTally, SHADOW_TALLY);
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  assert.equal(shadowChecks(tally), 0, "no tally yet");
+  fs.writeFileSync(tally, "3\n12\n");
+  assert.equal(shadowChecks(tally), 15);
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
+});
+
+test("a shadow-mode run that checked nothing fails the gate", async () => {
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  const writes = (count) => ({
+    label: "shadow run",
+    executable: "sh",
+    args: ["-c", count === null ? "true" : `echo ${count} >> "$JAZZ_READ_WORKERS_SHADOW_TALLY"`],
+    env: { JAZZ_READ_WORKERS_SHADOW_TALLY: tally },
+    shadowTally: tally,
+  });
+  await runCommand(writes(4), { PATH: process.env.PATH });
+  await assert.rejects(
+    runCommand(writes(null), { PATH: process.env.PATH }),
+    /checked no pooled answers/,
   );
-  const run = job.steps.at(-1).run.trim().split(/\s+/);
-  assert.deepEqual(run.slice(0, 4), ["cargo", "clippy", "--workspace", "--all-targets"]);
-  assert.deepEqual(run.slice(-3), ["--", "-D", "warnings"]);
-  const features = new Set(run[run.indexOf("--features") + 1].split(","));
-  const gate = Object.values(ciPartitions)
-    .flat()
-    .find(({ label }) => label === "encrypted text merges with the e2ee-text-merge gate");
-  const gateFeatures = gate.args[gate.args.indexOf("--features") + 1].split(",");
-  for (const feature of [...RUST_CI_FEATURES.split(","), ...gateFeatures])
-    assert.ok(features.has(feature), `nightly gate-on Clippy omits ${feature}`);
 });

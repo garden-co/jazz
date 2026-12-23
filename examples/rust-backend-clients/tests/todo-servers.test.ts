@@ -101,7 +101,7 @@ describe.each([
 
     // The main backend has it.
     const row = await until("the todo on the main backend", async () => {
-      const [found] = await backend.jazz.db.all(backend.app.todos.where({ id: todo.id }));
+      const [found] = await backend.db.all(backend.app.todos.where({ id: todo.id }));
       return found;
     });
     expect(row).toMatchObject({ title: "Written in Rust", done: false });
@@ -112,7 +112,7 @@ describe.each([
     cleanups.push(() => backend.close());
     const url = await runServer(bin, backend);
     // A todo the main backend writes reaches the Rust server's API.
-    const write = backend.jazz.db.insert(backend.app.todos, {
+    const write = backend.db.insert(backend.app.todos, {
       title: "Written in TypeScript",
       done: false,
     });

@@ -205,7 +205,7 @@ export type AccountManagerFactory<Account> = (config: {
  * {@link jazzAppUser} with the caller's own `createTestAccountManager`, so an
  * example's account handles come from (and stay in) its own copy of Jazz.
  */
-export async function signInWithJazzApp<Account>(
+async function signInWithJazzApp<Account>(
   createManager: AccountManagerFactory<Account>,
   app: JazzServerInfo,
   userId: string,

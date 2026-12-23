@@ -4,7 +4,7 @@ import { expect } from "vitest";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 import { app } from "../jazz.generated";
 
-export const ISSUER = "https://jamazon.test";
+const ISSUER = "https://jamazon.test";
 
 /** A test app plus the backend-authority Db the store's server code runs with. */
 export async function startStore(): Promise<{ testApp: PolicyTestApp; backend: Db }> {

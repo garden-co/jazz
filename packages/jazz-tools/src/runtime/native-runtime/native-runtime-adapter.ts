@@ -10,6 +10,7 @@ import { pendingSpace, retryAfterKey } from "../../encryption/key-retry.js";
 import { plainSchema, type PlainEntries } from "../../encryption/plain-schema.js";
 import { SpaceUse, type SubscriptionSpaceUse } from "../../encryption/space-use.js";
 import { withUnreadable, type UnreadableRow } from "../../encryption/unreadable.js";
+import { withAnsweredAt } from "../as-of.js";
 import { streamingChunks } from "../streaming-source.js";
 import { isHistoryTable, resolveQueryTable } from "../history-relation.js";
 import { AuxiliaryReceiveDeadline } from "./auxiliary-receive-deadline.js";
@@ -60,6 +61,7 @@ import type {
   TxId,
   InsertResult,
   MutationErrorEvent,
+  MutationErrorListenerOptions,
   MutationResult,
   OpenTransactionId,
   ExplainedRows,
@@ -305,8 +307,12 @@ type PendingNativeRead = {
   cancel(): void;
   /** A one-shot read's rows left out as undecryptable, as JSON (see {@link UnreadableRow}). */
   unreadable?(): string | null;
+  /** The position a read of the past was answered at; null for a read of the present. */
+  answeredAt?(): number | null;
 };
 type NativeReadResult = Uint8Array | PendingNativeRead;
+/** Told what a finished read left out, and where a read of the past was answered. */
+type ReadOutcome = (unreadable: UnreadableRow[] | null, answeredAt: number | null) => void;
 type PendingNativeSubscriptionBatch = { retryAfterMs?(): number | null };
 type PendingNativePermissionAdvice = {
   poll(): string | null;
@@ -383,6 +389,8 @@ type NativeDb = {
   reconnectNativeUpstream?(): void;
   /** Tell the core Db what the host knows about its path to the server. */
   setRemoteLinkHint?(state: string): void;
+  /** Tell the core Db whether this runtime is connecting its server link now. */
+  setUpstreamConnecting?(connecting: boolean): void;
   /** A fresh upstream link machine for this runtime's server WebSocket. */
   createUpstreamLink?(seed: number): NativeUpstreamLink;
   /** How many local commits still wait for the server's verdict. */
@@ -403,6 +411,8 @@ type NativeDb = {
     authRejected?: string | null;
   };
   registerSchema(schema: Uint8Array, migrations?: Uint8Array): NativeDb;
+  /** Browser WASM only: see `NativeRuntimeAdapter.admitSiblingBuild`. */
+  admitSiblingBuild?(schema: Uint8Array, migrations?: Uint8Array): void;
   beginTransaction(
     openTransactionId: string,
     kind: TransactionKind,
@@ -751,6 +761,8 @@ type ServerConnectionAttempt = {
   transport: Transport | null;
   retirement: Promise<void> | null;
   admission: Promise<Transport> | null;
+  /** The attempt ended because its socket dropped, not on anything the server said. */
+  socketDropped: boolean;
 };
 
 /**
@@ -1064,7 +1076,7 @@ export type SlowQueryLogOptions = {
 };
 
 /** @internal Split a slow-query report line into its summary and its plan and SQL. */
-export function slowQuerySummary(line: string): string {
+function slowQuerySummary(line: string): string {
   // `SlowQuery::line` ends every line with ". Plan: <plan>. SQL: <sql>".
   const plan = line.indexOf(". Plan: ");
   return plan === -1 ? line : line.slice(0, plan);
@@ -1155,6 +1167,8 @@ export class NativeRuntimeAdapter implements Runtime {
   private authFailureCallback: ((reason: string, message?: string) => void) | null = null;
   private authRestoredCallback: (() => void) | null = null;
   private mutationErrorCallback: ((event: MutationErrorEvent) => void) | null = null;
+  /** Whether {@link mutationErrorCallback} takes handled rejections too. */
+  private mutationErrorsIncludeHandled = false;
   private serverTransportErrorCallback:
     | ((error: Error, state: { retrying: boolean }) => void)
     | null = null;
@@ -1211,6 +1225,11 @@ export class NativeRuntimeAdapter implements Runtime {
   private nativeLinkPoll: ReturnType<typeof setInterval> | null = null;
   private firstLoadWaitSeen = false;
   private readonly remoteLink = new RemoteLinkStatePublisher(() => this.readRemoteLinkState());
+  /**
+   * What the core Db was last told by {@link reportBackendConnecting}; `null`
+   * once that no longer holds, so the next report tells it again.
+   */
+  private reportedConnecting: boolean | null = false;
   private readonly linkStatusPublisher = new DerivedStatePublisher<LinkStatus>(
     () => this.upstreamLinkStatus(),
     sameLinkStatus,
@@ -1445,6 +1464,24 @@ export class NativeRuntimeAdapter implements Runtime {
 
   /** The migrations this runtime's app ships (see {@link ClientMigrations}). */
   readonly migrations: ClientMigrations | undefined;
+
+  /**
+   * Admit another build of the app (`schema`, shipping `migrations`) into
+   * this open store beside its current schema, when the two differ only in
+   * indexes: the store builds that build's indexes, and sessions of its
+   * version are served. Throws, admitting nothing, when the store refuses
+   * it (they differ in more, the lens to its version isn't empty, or this
+   * runtime can't).
+   */
+  admitSiblingBuild(schema: WasmSchema, migrations?: ClientMigrations): void {
+    if (!this.db.admitSiblingBuild) {
+      throw new Error("This Jazz runtime can't admit another build into an open store");
+    }
+    this.db.admitSiblingBuild(
+      encodeSchema(schema),
+      migrations ? clientMigrationsBytes(migrations) : undefined,
+    );
+  }
 
   /** A view of `schema`, whose app ships `migrations` (see {@link ClientMigrations}). */
   registerSchemaView(schema: WasmSchema, migrations?: ClientMigrations): NativeRuntimeAdapter {
@@ -2073,10 +2110,26 @@ export class NativeRuntimeAdapter implements Runtime {
     );
   }
 
+  /**
+   * A backend's runtime has no connection manager to report its link
+   * ({@link setRemoteLinkHint}), and its core Db learns of a link only once
+   * it is up. Tell it while the link connects, so a read with
+   * `firstLoadRemoteWaitMs` waits for the connection, and stops when the
+   * attempt fails. No other read is affected.
+   */
+  private reportBackendConnecting(): void {
+    if (!this.trustedBackend || this.closed) return;
+    const connecting = this.readRemoteLinkState() === "connecting";
+    if (connecting === this.reportedConnecting) return;
+    this.reportedConnecting = connecting;
+    this.db.setUpstreamConnecting?.(connecting);
+  }
+
   private linkChanged(): void {
     if (this === this.ownerRuntime) {
       this.noteNativeAuthRestored();
       this.noteLinkFailure();
+      this.reportBackendConnecting();
     }
     this.signalEncryptionOnline();
     this.remoteLink.changed();
@@ -3352,8 +3405,11 @@ export class NativeRuntimeAdapter implements Runtime {
     // Rows the read left out because they could not be decrypted: kept
     // with the result it returns (see `unreadableRows`).
     let unreadable: UnreadableRow[] | undefined;
-    const leftOut = (rows: UnreadableRow[]) => {
-      unreadable = rows;
+    // A read of the past also says the position it was answered at.
+    let answered: number | null | undefined;
+    const leftOut = (rows: UnreadableRow[] | null, at: number | null) => {
+      if (rows) unreadable = rows;
+      answered = at;
     };
     if (queryHasArraySubqueries(coreQueryJson)) {
       const payload = await this.readRowsForContextAsync(
@@ -3364,21 +3420,27 @@ export class NativeRuntimeAdapter implements Runtime {
         leftOut,
       );
       this.emitQueryCoverageTrace("covered");
-      return withUnreadable(
-        rowsFromRelationSnapshot(
-          readRelationSnapshot(payload),
-          this.schema,
-          subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns,
+      return withAnsweredAt(
+        withUnreadable(
+          rowsFromRelationSnapshot(
+            readRelationSnapshot(payload),
+            this.schema,
+            subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns,
+          ),
+          unreadable,
         ),
-        unreadable,
+        answered,
       );
     }
     const projectedColumns = subscriptionOutputColumns(coreQueryJson, this.schema).rootColumns;
     const rows = await this.readPlainRows(query, opts, session ?? undefined, pendingTx, leftOut);
     this.emitQueryCoverageTrace("covered");
-    return withUnreadable(
-      rowsFromBatches(readRowBatches(rows), this.schema, projectedColumns),
-      unreadable,
+    return withAnsweredAt(
+      withUnreadable(
+        rowsFromBatches(readRowBatches(rows), this.schema, projectedColumns),
+        unreadable,
+      ),
+      answered,
     );
   }
 
@@ -3497,6 +3559,8 @@ export class NativeRuntimeAdapter implements Runtime {
     this.serverEndpointUrl = url;
     this.serverAuthJson = normalizedAuthJson;
     this.linkCloseReason = "server transport replaced";
+    // A new attempt, with a wait window of its own.
+    this.reportedConnecting = null;
     // An explicit connect replaces any current attempt and tries at once,
     // even after a refused credential or a fatal failure.
     this.stepLink(
@@ -3742,6 +3806,7 @@ export class NativeRuntimeAdapter implements Runtime {
         this.serverTransportError && !this.linkStatus?.outagePublished
           ? { kind: "fatal" as const, message: error.message }
           : upstreamLinkFailure(error, attempt.carrier.hasNegotiated);
+      if (!attempt.finished) attempt.socketDropped = isSocketDropWireError(error);
       this.endLinkAttempt(attempt, new Error(error.message), failure);
     };
     const carrier = new WebSocketCarrier({
@@ -3775,7 +3840,8 @@ export class NativeRuntimeAdapter implements Runtime {
           isReconnectLaterWireError(error) ||
           error.code === "websocket_closed" ||
           error.code === "websocket_error" ||
-          error.code === "websocket_silent"
+          error.code === "websocket_silent" ||
+          error.code === "core_busy"
         ) {
           return;
         }
@@ -3794,6 +3860,7 @@ export class NativeRuntimeAdapter implements Runtime {
       transport: null,
       retirement: null,
       admission: null,
+      socketDropped: false,
     };
     this.serverConnectionAttempt = attempt;
     this.serverCarrier = carrier;
@@ -3953,6 +4020,7 @@ export class NativeRuntimeAdapter implements Runtime {
     this.serverAuthJson = normalizedAuthJson;
     // A live link is replaced so the server sees the new credential; a link
     // waiting for one connects with it.
+    this.reportedConnecting = null;
     this.stepLink({ type: "credentialUpdated" });
   }
 
@@ -4033,9 +4101,13 @@ export class NativeRuntimeAdapter implements Runtime {
     this.authRestoredCallback = callback;
   }
 
-  onMutationError(callback: (event: MutationErrorEvent) => void): void {
-    if (this !== this.ownerRuntime) return this.ownerRuntime.onMutationError(callback);
+  onMutationError(
+    callback: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.onMutationError(callback, options);
     this.mutationErrorCallback = callback;
+    this.mutationErrorsIncludeHandled = options?.includeHandled === true;
     this.db.onMutationError((event) => this.deliverMutationError(event));
   }
 
@@ -4226,6 +4298,8 @@ export class NativeRuntimeAdapter implements Runtime {
     const transactionId = event.transaction.transactionId;
     if (this.deliveredMutationErrors.has(transactionId)) return;
     this.deliveredMutationErrors.add(transactionId);
+    // A rejection a wait handled goes only to a callback that asked for it.
+    if (event.handled && !this.mutationErrorsIncludeHandled) return;
     this.mutationErrorCallback?.(event);
   }
 
@@ -4296,7 +4370,7 @@ export class NativeRuntimeAdapter implements Runtime {
     opts: unknown,
     session: RuntimeSession | undefined,
     pendingTx: PendingTx | undefined,
-    leftOut?: (rows: UnreadableRow[]) => void,
+    leftOut?: ReadOutcome,
   ): Promise<Uint8Array> {
     const context = this.nativeReadContext(session, pendingTx);
     return this.readRowsForContextAsync(query, opts, context, pendingTx?.id, leftOut);
@@ -4328,19 +4402,25 @@ export class NativeRuntimeAdapter implements Runtime {
     return result as Uint8Array;
   }
 
-  /** `leftOut` is told the rows the read left out as undecryptable, if any. */
+  /** `outcome` is told the rows the read left out as undecryptable, and the
+   * position a read of the past was answered at. */
   private async readRowsForContextAsync(
     query: NativeQueryInput,
     opts: unknown,
     context: NativeReadContext,
     openTransactionId?: OpenTransactionId,
-    leftOut?: (rows: UnreadableRow[]) => void,
+    outcome?: ReadOutcome,
   ): Promise<Uint8Array> {
     const started = this.startRowsForContext(query, opts, context, openTransactionId);
     const bytes = await this.awaitNativeRead(started, (opts as { tier?: string }).tier);
     const read = await started;
-    const unreadable = isPendingNativeRead(read) ? read.unreadable?.() : null;
-    if (leftOut && unreadable) leftOut(JSON.parse(unreadable) as UnreadableRow[]);
+    if (outcome && isPendingNativeRead(read)) {
+      const unreadable = read.unreadable?.();
+      outcome(
+        unreadable ? (JSON.parse(unreadable) as UnreadableRow[]) : null,
+        read.answeredAt?.() ?? null,
+      );
+    }
     return bytes;
   }
 
@@ -4648,8 +4728,16 @@ export class NativeRuntimeAdapter implements Runtime {
           continue;
         }
         // A first attempt the server is not ready for yet is retried; the
-        // read follows it like any other first attempt.
-        if (this.linkStatus?.phase === "connecting" && this.serverCarrierPromise !== null) {
+        // read follows it like any other first attempt. So does one whose
+        // socket dropped before the server said anything, as a process frozen
+        // while connecting sees at its thaw: the link retries it at once. A
+        // published outage rejects the read at the top of the loop; a stop
+        // or a refused credential settles the pending connection.
+        const phase = this.linkStatus?.phase;
+        if (
+          this.serverCarrierPromise !== null &&
+          (phase === "connecting" || (phase === "backoff" && attempt?.socketDropped))
+        ) {
           continue;
         }
         throw terminal;
@@ -5584,10 +5672,16 @@ export class NativeRuntimeAdapter implements Runtime {
     if (attempt.admission) {
       const admission = attempt.admission;
       attempt.admission = null;
-      attempt.retirement = admission.then(
-        (transport) => this.retirePeerTransport(transport),
-        () => undefined,
-      );
+      // Admitting this link told the core Db that connecting is over, but the
+      // attempt that replaces this one still connects.
+      const reportAgain = () => {
+        this.reportedConnecting = null;
+        this.reportBackendConnecting();
+      };
+      attempt.retirement = admission.then((transport) => {
+        reportAgain();
+        return this.retirePeerTransport(transport);
+      }, reportAgain);
       attempt.retirement.catch((retirementError) => {
         if (!this.closed) this.handleServerTransportError(retirementError);
       });
@@ -5850,7 +5944,7 @@ export function txIdFromContext(writeContext?: string | null): OpenTransactionId
 export type EncodedBranchView = { head: unknown; base?: unknown };
 
 /** Options of a view-aware partial-value update (`updateLargeValuesWithOptions`). */
-export type LargeValueUpdateOptions = {
+type LargeValueUpdateOptions = {
   head?: unknown;
   base?: unknown;
   updatedAtMs?: number;
@@ -6135,6 +6229,7 @@ export function readOptions(
   if (Array.isArray(options.splices) && options.splices.length > 0) {
     readOptions.splices = options.splices;
   }
+  if (typeof options.as_of_ms === "number") readOptions.as_of_ms = options.as_of_ms;
   return readOptions;
 }
 
@@ -6399,7 +6494,9 @@ function predicateIrContainsPermissionIntrospection(value: unknown): boolean {
     readMagicPredicateColumn(record.In) ??
     readMagicPredicateColumn(record.IsNull) ??
     readMagicPredicateColumn(record.IsNotNull) ??
-    readMagicPredicateColumn(record.Contains);
+    readMagicPredicateColumn(record.Contains) ??
+    readMagicPredicateColumn(record.StartsWith) ??
+    readMagicPredicateColumn(record.EndsWith);
   if (canonicalColumn && isPermissionIntrospectionColumn(unqualifiedColumn(canonicalColumn))) {
     return true;
   }
@@ -6823,6 +6920,11 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   // A text-merge or chunked write over a version a history truncation
   // removed: refused by the authority, a write's fate.
   base_truncated: "write_rejected",
+  // A write to a row `jazz.eraseRows` erased: refused by the authority.
+  row_erased: "write_rejected",
+  // The write may be in place, as when a thin client's connection ends
+  // before the answer: an app must not blindly make it again.
+  outcome_unknown: "outcome_unknown",
 };
 
 /** A rejected wait's code, from the core reason every binding carries on it. */
@@ -7053,6 +7155,10 @@ function coerceQueryPredicate(
     };
   }
   if (filter.op === "IsNull" || filter.op === "IsNotNull") return filter;
+  // The engine refuses a non-text column when it prepares the query.
+  if (filter.op === "StartsWith" || filter.op === "EndsWith") {
+    return { ...filter, value: coerceQueryLiteral(table, filter.column, filter.value, schema) };
+  }
   if (isQueryPredicateCmp(filter)) {
     return {
       ...filter,
@@ -7550,6 +7656,15 @@ function predicateToFilters(predicate: unknown): QueryPredicate[] | null {
     const column = readColumnRef(containsRecord.left);
     const value = readLiteral(containsRecord.right);
     return column && value ? [{ column, op: "Contains", value }] : null;
+  }
+  for (const op of ["StartsWith", "EndsWith"] as const) {
+    const affix = record[op];
+    if (affix && typeof affix === "object") {
+      const affixRecord = affix as { left?: unknown; right?: unknown };
+      const column = readColumnRef(affixRecord.left);
+      const value = readLiteral(affixRecord.right);
+      return column && value ? [{ column, op, value }] : null;
+    }
   }
   const inPredicate = record.In;
   if (inPredicate && typeof inPredicate === "object") {

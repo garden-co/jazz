@@ -34,8 +34,8 @@ with the same bundle ID. The new variants are additive extensions of it.
   column's value. It is left out of the JSON when unset, so every node
   without it, and every bundle holding only such nodes, encodes byte for
   byte as before, with the same bundle ID; a reader that predates the field
-  ignores it (serde's default), which only a build with the
-  `e2ee-text-merge` gate ever derives.
+  ignores it (serde's default), which only a build with encrypted text
+  merges ever derives.
 - `{"type":"InsertedByThisTransaction"}`: no fields.
 - `{"type":"TableIdentity","table":…}` as a `PolicyValue`, written
   `table_id('T')` in `jazz.permissions.json`.

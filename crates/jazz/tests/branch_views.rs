@@ -1454,7 +1454,7 @@ fn branch_column_reference_policy_controls_effective_reads() {
         BTreeMap::from([("title".to_owned(), Value::String("allowed".to_owned()))]),
         jazz::db::InsertOptions {
             row_id: Some(todo),
-            identity: jazz::db::WriteIdentity::Session(owner),
+            identity: jazz::db::WriteIdentity::session(owner, Default::default()),
             target: jazz::db::ExactWriteTarget::Branch(selector.clone()),
             ..Default::default()
         },
@@ -1570,7 +1570,7 @@ fn frozen_base_applies_one_cut_to_policy_dependencies() {
             BTreeMap::from([("title".to_owned(), Value::String("frozen".to_owned()))]),
             jazz::db::InsertOptions {
                 row_id: Some(row),
-                identity: jazz::db::WriteIdentity::Session(before),
+                identity: jazz::db::WriteIdentity::session(before, Default::default()),
                 target: jazz::db::ExactWriteTarget::Branch(base.clone()),
                 ..Default::default()
             },
@@ -1664,7 +1664,7 @@ fn branch_view_subscription_tracks_reference_policy_revoke_and_grant() {
         BTreeMap::from([("title".to_owned(), Value::String("visible".to_owned()))]),
         jazz::db::InsertOptions {
             row_id: Some(row),
-            identity: jazz::db::WriteIdentity::Session(owner),
+            identity: jazz::db::WriteIdentity::session(owner, Default::default()),
             target: jazz::db::ExactWriteTarget::Branch(selector.clone()),
             ..Default::default()
         },

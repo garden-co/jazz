@@ -97,25 +97,26 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 pub use macros::{FieldKind, RecordField, U48, assert_record_field_layout};
-pub use transcode::RecordTranscoder;
 pub(crate) use transcode::logical_record_descriptor;
-pub use values::collect_by_ordered_scalar;
 pub(crate) use values::ensure_value_type;
+pub(crate) use values::variant_registry_id_for_path;
 pub use values::{
-    EnumCase, EnumSchema, EnumValue, ScalarEnumSchema, SystemVariantRegistry, U48_MAX, Value,
-    ValueType, VariantRegistry, decode_persisted_record_descriptor, decode_record_descriptor,
-    encode_persisted_record_descriptor, encode_record_descriptor, variant_registry_id_for_path,
+    EnumCase, EnumSchema, EnumValue, ScalarEnumSchema, SystemVariantRegistry, Value, ValueType,
+    VariantRegistry, decode_persisted_record_descriptor, encode_persisted_record_descriptor,
+    encode_record_descriptor,
 };
+#[cfg(test)]
+use values::{U48_MAX, decode_record_descriptor};
 
 /// Maximum bytes in the canonical table-local variant-tag prefix.
 ///
 /// Tags are deliberately bounded to `u32`: a table with billions of retained
 /// row cases has a registry problem long before it has a tag-space problem.
-pub const MAX_VARIANT_TAG_LEN: usize = 5;
+const MAX_VARIANT_TAG_LEN: usize = 5;
 
 use values::{
     checked_add, decode_value, encode_fixed_value, encode_value, usize_to_u32,
-    validate_schema_value_type, write_u32,
+    validate_schema_value_type,
 };
 
 pub(crate) fn encode_single_field_value(
@@ -174,12 +175,6 @@ impl RecordDescriptor {
             .position(|field| field.logical_name() == Some(field_name))
     }
 
-    pub fn field_index_by_identity(&self, identity: &FieldIdentity) -> Option<usize> {
-        self.fields
-            .iter()
-            .position(|field| field.identity.as_ref() == Some(identity))
-    }
-
     pub fn create(&self, values: &[Value]) -> Result<Vec<u8>, Error> {
         #[cfg(test)]
         RECORD_ENCODE_COUNT.with(|count| count.set(count.get() + 1));
@@ -196,7 +191,8 @@ impl RecordDescriptor {
         })
     }
 
-    pub fn project(
+    #[cfg(test)]
+    fn project(
         source_descriptors: &[RecordDescriptor],
         source_records: &[&[u8]],
         mapping: &[(usize, usize)],
@@ -208,25 +204,11 @@ impl RecordDescriptor {
         Ok((descriptor, record))
     }
 
-    pub fn project_record(
-        &self,
-        source_descriptors: &[RecordDescriptor],
-        source_records: &[&[u8]],
-        mapping: &[(usize, usize)],
-    ) -> Result<Vec<u8>, Error> {
-        let (_, values) = project_fields_and_values(source_descriptors, source_records, mapping)?;
-        self.create(&values)
-    }
-
     pub fn bind<'a>(&'a self, raw: &'a [u8]) -> BorrowedRecord<'a> {
         BorrowedRecord::new(raw, self)
     }
 
-    pub fn bind_owned<'a>(&'a self, raw: Vec<u8>) -> Record<'a> {
-        Record::new(raw, self)
-    }
-
-    pub fn get(&self, record: &[u8], field_name: &str) -> Result<Value, Error> {
+    fn get(&self, record: &[u8], field_name: &str) -> Result<Value, Error> {
         let field_idx = self
             .field_index(field_name)
             .ok_or_else(|| Error::FieldNotFound(field_name.to_owned()))?;
@@ -257,7 +239,7 @@ impl RecordDescriptor {
 
     /// Assemble a record in one output allocation. The callback must append the
     /// exact field encoding for this descriptor; offsets are owned by this method.
-    pub fn create_with_encoded_fields<E: From<Error>>(
+    fn create_with_encoded_fields<E: From<Error>>(
         &self,
         capacity: usize,
         mut append: impl FnMut(usize, &mut Vec<u8>) -> Result<(), E>,
@@ -289,7 +271,7 @@ impl RecordDescriptor {
     }
 
     /// Append a generated field alongside fields copied from encoded records.
-    pub fn encode_field_into(
+    fn encode_field_into(
         &self,
         index: usize,
         value: &Value,
@@ -316,7 +298,8 @@ impl RecordDescriptor {
         }
     }
 
-    pub fn patch_field(
+    #[cfg(test)]
+    fn patch_field(
         &self,
         record: &[u8],
         field_idx: usize,
@@ -479,157 +462,9 @@ pub struct BorrowedRecord<'a> {
     descriptor: RecordDescriptor,
 }
 
-/// Descriptor-validated encoded record projection.
-///
-/// Projection intentionally copies encoded field spans and rebuilds only the
-/// target record framing; it never calls `get_idx` or materializes [`Value`]s.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordProjector {
-    source: RecordDescriptor,
-    target: RecordDescriptor,
-    target_to_source: Vec<usize>,
-}
-
-impl RecordProjector {
-    /// Build a projector from source field indices to target field indices.
-    pub fn new(
-        source: RecordDescriptor,
-        target: RecordDescriptor,
-        mapping: impl IntoIterator<Item = (usize, usize)>,
-    ) -> Result<Self, Error> {
-        Self::new_inner(source, target, mapping, false)
-    }
-
-    /// Construct a byte-copy projector across descriptors that have identical
-    /// encoded layouts but were rebound to different enum registry IDs.
-    ///
-    /// This is intentionally narrower than general enum compatibility: every
-    /// case and nested payload layout must match exactly, so no tag can be
-    /// silently reinterpreted. Callers that cross evolved enum schemas must
-    /// use an explicit enum remap instead.
-    #[doc(hidden)]
-    pub fn new_registry_rebound(
-        source: RecordDescriptor,
-        target: RecordDescriptor,
-        mapping: impl IntoIterator<Item = (usize, usize)>,
-    ) -> Result<Self, Error> {
-        Self::new_inner(source, target, mapping, true)
-    }
-
-    fn new_inner(
-        source: RecordDescriptor,
-        target: RecordDescriptor,
-        mapping: impl IntoIterator<Item = (usize, usize)>,
-        allow_registry_rebinding: bool,
-    ) -> Result<Self, Error> {
-        let mut target_to_source = vec![None; target.fields.len()];
-        for (source_idx, target_idx) in mapping {
-            let source_field =
-                source
-                    .fields
-                    .get(source_idx)
-                    .ok_or_else(|| Error::FieldIndexOutOfBounds {
-                        index: source_idx,
-                        len: source.fields.len(),
-                    })?;
-            let target_field =
-                target
-                    .fields
-                    .get(target_idx)
-                    .ok_or_else(|| Error::FieldIndexOutOfBounds {
-                        index: target_idx,
-                        len: target.fields.len(),
-                    })?;
-            if target_to_source[target_idx].is_some() {
-                return Err(Error::ProjectDuplicateTarget { target_idx });
-            }
-            if source_field.value_type != target_field.value_type
-                && !(allow_registry_rebinding
-                    && source_field
-                        .value_type
-                        .registry_rebound_layout_compatible_with(&target_field.value_type))
-            {
-                return Err(Error::ProjectTypeMismatch {
-                    source_idx,
-                    target_idx,
-                    source_type: Box::new(source_field.value_type.clone()),
-                    target_type: Box::new(target_field.value_type.clone()),
-                });
-            }
-            target_to_source[target_idx] = Some(source_idx);
-        }
-
-        let target_to_source = target_to_source
-            .into_iter()
-            .enumerate()
-            .map(|(target_idx, source_idx)| {
-                source_idx.ok_or_else(|| Error::ProjectMissingTarget { target_idx })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(Self {
-            source,
-            target,
-            target_to_source,
-        })
-    }
-
-    /// Project one source record into the target descriptor.
-    pub fn project(&self, record: BorrowedRecord<'_>) -> Result<OwnedRecord, Error> {
-        if record.descriptor != self.source {
-            return Err(Error::ProjectSourceDescriptorMismatch);
-        }
-
-        let fixed_size = self.target.fixed_size();
-        let variable_count = self.target.variable_count();
-        let offset_table_size = variable_count.saturating_sub(1) * 4;
-        let mut raw = Vec::with_capacity(checked_add(fixed_size, offset_table_size)?);
-
-        for target_idx in &self.target.layout.logical_by_physical {
-            let layout = self.target.layout.fields[*target_idx];
-            let source_idx = self.target_to_source[*target_idx];
-            let span = self.source.field_span(record.raw, source_idx)?;
-            match layout {
-                FieldLayout::Static { .. } => raw.extend_from_slice(&record.raw[span]),
-                FieldLayout::Variable { .. } => {}
-            }
-        }
-
-        let variable_start = fixed_size + offset_table_size;
-        let mut next_offset = variable_start;
-        if variable_count > 1 {
-            for target_idx in &self.target.layout.logical_by_physical {
-                let layout = self.target.layout.fields[*target_idx];
-                let FieldLayout::Variable { variable_idx } = layout else {
-                    continue;
-                };
-                if variable_idx + 1 == variable_count {
-                    break;
-                }
-                let source_idx = self.target_to_source[*target_idx];
-                let span = self.source.field_span(record.raw, source_idx)?;
-                next_offset = checked_add(next_offset, span.end - span.start)?;
-                write_u32(&mut raw, usize_to_u32(next_offset)?);
-            }
-        }
-        for target_idx in &self.target.layout.logical_by_physical {
-            let layout = self.target.layout.fields[*target_idx];
-            if matches!(layout, FieldLayout::Variable { .. }) {
-                let source_idx = self.target_to_source[*target_idx];
-                let span = self.source.field_span(record.raw, source_idx)?;
-                raw.extend_from_slice(&record.raw[span]);
-            }
-        }
-
-        Ok(OwnedRecord::new(raw, self.target))
-    }
-}
-
-impl RecordDescriptor {}
-
 impl<'a> BorrowedRecord<'a> {
     #[cfg(test)]
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    fn validate(&self) -> Result<(), Error> {
         self.validate_inner(false)
     }
 
@@ -640,19 +475,15 @@ impl<'a> BorrowedRecord<'a> {
         }
     }
 
-    pub fn bytes(&self) -> &'a [u8] {
+    pub(crate) fn raw(&self) -> &'a [u8] {
         self.raw
     }
 
-    pub fn raw(&self) -> &'a [u8] {
-        self.raw
-    }
-
-    pub fn descriptor(&self) -> RecordDescriptor {
+    pub(crate) fn descriptor(&self) -> RecordDescriptor {
         self.descriptor
     }
 
-    pub fn get(&self, field_name: &str) -> Result<Value, Error> {
+    fn get(&self, field_name: &str) -> Result<Value, Error> {
         self.descriptor.get(self.raw, field_name)
     }
 
@@ -690,7 +521,7 @@ impl<'a> BorrowedRecord<'a> {
             .collect()
     }
 
-    pub(crate) fn validate_canonical(&self) -> Result<(), Error> {
+    fn validate_canonical(&self) -> Result<(), Error> {
         self.validate_inner(true)
     }
 
@@ -718,17 +549,17 @@ impl<'a> BorrowedRecord<'a> {
         read_exact_array::<8>(bytes).map(u64::from_le_bytes)
     }
 
-    pub fn get_i64(&self, field_idx: usize) -> Result<i64, Error> {
+    fn get_i64(&self, field_idx: usize) -> Result<i64, Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::I64)?;
         read_exact_array::<8>(bytes).map(i64::from_le_bytes)
     }
 
-    pub fn get_i32(&self, field_idx: usize) -> Result<i32, Error> {
+    fn get_i32(&self, field_idx: usize) -> Result<i32, Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::I32)?;
         read_exact_array::<4>(bytes).map(i32::from_le_bytes)
     }
 
-    pub fn get_f64(&self, field_idx: usize) -> Result<f64, Error> {
+    fn get_f64(&self, field_idx: usize) -> Result<f64, Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::F64)?;
         let value = read_exact_array::<8>(bytes).map(f64::from_le_bytes)?;
         if value.is_nan() {
@@ -737,40 +568,29 @@ impl<'a> BorrowedRecord<'a> {
         Ok(value)
     }
 
-    pub fn get_u48(&self, field_idx: usize) -> Result<u64, Error> {
+    fn get_u48(&self, field_idx: usize) -> Result<u64, Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::U48)?;
         read_exact_array::<6>(bytes).map(values::u48_from_le_bytes)
     }
 
-    pub fn get_nullable_u48(&self, field_idx: usize) -> Result<Option<u64>, Error> {
+    #[cfg(test)]
+    fn get_nullable_u48(&self, field_idx: usize) -> Result<Option<u64>, Error> {
         self.nullable_field(field_idx, &ValueType::U48, |payload| {
             read_exact_array::<6>(payload).map(values::u48_from_le_bytes)
         })
     }
 
-    pub fn get_u32(&self, field_idx: usize) -> Result<u32, Error> {
+    fn get_u32(&self, field_idx: usize) -> Result<u32, Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::U32)?;
         read_exact_array::<4>(bytes).map(u32::from_le_bytes)
     }
 
-    /// The dictionary code an interned field holds.
-    pub fn get_dictionary_code(&self, field_idx: usize) -> Result<u32, Error> {
-        let field = self.field(field_idx)?;
-        if field.value_type.as_interned().is_none() {
-            return Err(Error::TypeMismatch {
-                expected: field.value_type.clone(),
-            });
-        }
-        let span = self.descriptor.field_span(self.raw, field_idx)?;
-        read_exact_array::<4>(&self.raw[span]).map(u32::from_le_bytes)
-    }
-
-    pub fn get_u8(&self, field_idx: usize) -> Result<u8, Error> {
+    fn get_u8(&self, field_idx: usize) -> Result<u8, Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::U8)?;
         bytes.first().copied().ok_or_else(|| Error::UnexpectedEof)
     }
 
-    pub fn get_bool(&self, field_idx: usize) -> Result<bool, Error> {
+    fn get_bool(&self, field_idx: usize) -> Result<bool, Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::Bool)?;
         match bytes.first().copied().ok_or_else(|| Error::UnexpectedEof)? {
             0 => Ok(false),
@@ -797,7 +617,8 @@ impl<'a> BorrowedRecord<'a> {
         read_exact_array::<1>(&self.raw[span]).map(|bytes| bytes[0])
     }
 
-    pub fn get_enum_name(&self, field_idx: usize) -> Result<&str, Error> {
+    #[cfg(test)]
+    fn get_enum_name(&self, field_idx: usize) -> Result<&str, Error> {
         let field =
             self.descriptor
                 .fields
@@ -814,7 +635,7 @@ impl<'a> BorrowedRecord<'a> {
         schema.variant(self.get_enum(field_idx)?)
     }
 
-    pub fn get_bytes(&self, field_idx: usize) -> Result<&'a [u8], Error> {
+    fn get_bytes(&self, field_idx: usize) -> Result<&'a [u8], Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::Bytes)?;
         Ok(crate::large_values::inline_scalar_bytes(
             crate::large_values::LargeValueKind::Bytes,
@@ -827,7 +648,7 @@ impl<'a> BorrowedRecord<'a> {
         read_exact_array::<16>(bytes).map(uuid::Uuid::from_bytes)
     }
 
-    pub fn get_str(&self, field_idx: usize) -> Result<&'a str, Error> {
+    pub(crate) fn get_str(&self, field_idx: usize) -> Result<&'a str, Error> {
         let bytes = self.field_bytes(field_idx, &ValueType::String)?;
         str::from_utf8(crate::large_values::inline_scalar_bytes(
             crate::large_values::LargeValueKind::String,
@@ -836,25 +657,15 @@ impl<'a> BorrowedRecord<'a> {
         .map_err(|_| Error::InvalidUtf8)
     }
 
-    pub fn get_nullable_u64(&self, field_idx: usize) -> Result<Option<u64>, Error> {
+    #[cfg(test)]
+    fn get_nullable_u64(&self, field_idx: usize) -> Result<Option<u64>, Error> {
         self.nullable_field(field_idx, &ValueType::U64, |payload| {
             read_exact_array::<8>(payload).map(u64::from_le_bytes)
         })
     }
 
-    pub fn get_nullable_i64(&self, field_idx: usize) -> Result<Option<i64>, Error> {
-        self.nullable_field(field_idx, &ValueType::I64, |payload| {
-            read_exact_array::<8>(payload).map(i64::from_le_bytes)
-        })
-    }
-
-    pub fn get_nullable_i32(&self, field_idx: usize) -> Result<Option<i32>, Error> {
-        self.nullable_field(field_idx, &ValueType::I32, |payload| {
-            read_exact_array::<4>(payload).map(i32::from_le_bytes)
-        })
-    }
-
-    pub fn get_nullable_f64(&self, field_idx: usize) -> Result<Option<f64>, Error> {
+    #[cfg(test)]
+    fn get_nullable_f64(&self, field_idx: usize) -> Result<Option<f64>, Error> {
         self.nullable_field(field_idx, &ValueType::F64, |payload| {
             let value = read_exact_array::<8>(payload).map(f64::from_le_bytes)?;
             if value.is_nan() {
@@ -864,7 +675,8 @@ impl<'a> BorrowedRecord<'a> {
         })
     }
 
-    pub fn get_nullable_enum(&self, field_idx: usize) -> Result<Option<u8>, Error> {
+    #[cfg(test)]
+    fn get_nullable_enum(&self, field_idx: usize) -> Result<Option<u8>, Error> {
         let field =
             self.descriptor
                 .fields
@@ -898,7 +710,8 @@ impl<'a> BorrowedRecord<'a> {
         }
     }
 
-    pub fn get_nullable_string(&self, field_idx: usize) -> Result<Option<&'a str>, Error> {
+    #[cfg(test)]
+    fn get_nullable_string(&self, field_idx: usize) -> Result<Option<&'a str>, Error> {
         self.nullable_field(field_idx, &ValueType::String, |payload| {
             str::from_utf8(crate::large_values::inline_scalar_bytes(
                 crate::large_values::LargeValueKind::String,
@@ -908,22 +721,14 @@ impl<'a> BorrowedRecord<'a> {
         })
     }
 
-    pub fn get_nullable_bytes(&self, field_idx: usize) -> Result<Option<&'a [u8]>, Error> {
-        self.nullable_field(field_idx, &ValueType::Bytes, |payload| {
-            Ok(crate::large_values::inline_scalar_bytes(
-                crate::large_values::LargeValueKind::Bytes,
-                payload,
-            )?)
-        })
-    }
-
-    pub fn get_nullable_uuid(&self, field_idx: usize) -> Result<Option<uuid::Uuid>, Error> {
+    pub(crate) fn get_nullable_uuid(&self, field_idx: usize) -> Result<Option<uuid::Uuid>, Error> {
         self.nullable_field(field_idx, &ValueType::Uuid, |payload| {
             read_exact_array::<16>(payload).map(uuid::Uuid::from_bytes)
         })
     }
 
-    pub fn get_array_element(&self, field_idx: usize, element_idx: usize) -> Result<Value, Error> {
+    #[cfg(test)]
+    fn get_array_element(&self, field_idx: usize, element_idx: usize) -> Result<Value, Error> {
         let field =
             self.descriptor
                 .fields
@@ -962,7 +767,7 @@ impl<'a> BorrowedRecord<'a> {
         decode_value(element, element_type)
     }
 
-    pub(crate) fn field(&self, field_idx: usize) -> Result<&DescriptorField, Error> {
+    fn field(&self, field_idx: usize) -> Result<&DescriptorField, Error> {
         self.descriptor
             .fields
             .get(field_idx)
@@ -972,7 +777,7 @@ impl<'a> BorrowedRecord<'a> {
             })
     }
 
-    pub(crate) fn field_bytes_unchecked(&self, field_idx: usize) -> Result<&'a [u8], Error> {
+    fn field_bytes_unchecked(&self, field_idx: usize) -> Result<&'a [u8], Error> {
         let _ = self.field(field_idx)?;
         let span = self.descriptor.field_span(self.raw, field_idx)?;
         Ok(&self.raw[span])
@@ -1045,6 +850,7 @@ impl<'a> BorrowedRecord<'a> {
     }
 }
 
+#[cfg(test)]
 fn project_fields_and_values(
     source_descriptors: &[RecordDescriptor],
     source_records: &[&[u8]],
@@ -1234,7 +1040,7 @@ impl DescriptorField {
         self
     }
 
-    pub fn logical_name(&self) -> Option<&str> {
+    fn logical_name(&self) -> Option<&str> {
         match self.identity.as_ref() {
             Some(FieldIdentity::Name(name)) => Some(name.as_str()),
             Some(FieldIdentity::NamedSlot { name, .. }) => Some(name.as_str()),
@@ -1250,13 +1056,6 @@ impl DescriptorField {
     }
 }
 
-/// Owned encoded record tied to the descriptor that decodes it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Record<'a> {
-    raw: Vec<u8>,
-    descriptor: &'a RecordDescriptor,
-}
-
 /// Owned encoded record tied to an owned descriptor.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OwnedRecord {
@@ -1264,129 +1063,7 @@ pub struct OwnedRecord {
     descriptor: RecordDescriptor,
 }
 
-/// An encoded row bound to the table-local variant case that describes it.
-///
-/// The tag travels with the row through batching and is written as a canonical
-/// bounded varint prefix. Its meaning belongs to the table registry. The
-/// encoding does not distinguish user-declared enum cases from storage-layout cases;
-/// a lowering layer may allocate one tag for every `(layout, user_case)` pair.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VariantRecord {
-    variant_tag: u32,
-    record: OwnedRecord,
-}
-
-/// An encoded variant record whose bytes were produced by its descriptor.
-///
-/// This proof lets commit paths retain the descriptor-compatibility check
-/// while avoiding a second structural validation pass over freshly encoded
-/// bytes. Arbitrary stored or caller-supplied bytes remain [`VariantRecord`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ValidatedVariantRecord(VariantRecord);
-
-impl VariantRecord {
-    pub fn new(variant_tag: u32, record: OwnedRecord) -> Self {
-        Self {
-            variant_tag,
-            record,
-        }
-    }
-
-    pub fn variant_tag(&self) -> u32 {
-        self.variant_tag
-    }
-
-    pub fn create(
-        variant_tag: u32,
-        descriptor: RecordDescriptor,
-        values: &[Value],
-    ) -> Result<Self, Error> {
-        let raw = descriptor.create(values)?;
-        Ok(Self::new(variant_tag, OwnedRecord::new(raw, descriptor)))
-    }
-
-    pub fn record(&self) -> &OwnedRecord {
-        &self.record
-    }
-
-    pub fn descriptor(&self) -> &RecordDescriptor {
-        self.record.descriptor()
-    }
-
-    pub fn raw(&self) -> &[u8] {
-        self.record.raw()
-    }
-
-    pub fn borrowed(&self) -> BorrowedRecord<'_> {
-        self.record.borrowed()
-    }
-
-    pub fn get(&self, field_name: &str) -> Result<Value, Error> {
-        self.record.get(field_name)
-    }
-
-    pub fn get_idx(&self, field_idx: usize) -> Result<Value, Error> {
-        self.record.get_idx(field_idx)
-    }
-
-    pub fn to_values(&self) -> Result<Vec<Value>, Error> {
-        self.record.to_values()
-    }
-
-    pub fn into_record(self) -> OwnedRecord {
-        self.record
-    }
-
-    pub fn into_stored_bytes(self) -> Vec<u8> {
-        encode_variant_record(self.variant_tag, self.record.raw())
-    }
-}
-
-impl ValidatedVariantRecord {
-    /// Assemble a variant with a trusted field encoder. As with
-    /// [`RecordDescriptor::create_with_encoded_fields`], the callback must emit
-    /// exactly the target field encoding. The descriptor owns offset assembly;
-    /// commit need not decode the newly produced bytes to validate them again.
-    /// This is an encoder API, not admission of arbitrary network bytes.
-    pub fn create_with_encoded_fields<E: From<Error>>(
-        variant_tag: u32,
-        descriptor: RecordDescriptor,
-        capacity: usize,
-        append: impl FnMut(usize, &mut Vec<u8>) -> Result<(), E>,
-    ) -> Result<Self, E> {
-        let raw = descriptor.create_with_encoded_fields(capacity, append)?;
-        Ok(Self(VariantRecord::new(
-            variant_tag,
-            OwnedRecord::new(raw, descriptor),
-        )))
-    }
-
-    pub fn create(
-        variant_tag: u32,
-        descriptor: RecordDescriptor,
-        values: &[Value],
-    ) -> Result<Self, Error> {
-        let raw = descriptor.create(values)?;
-        Ok(Self(VariantRecord::new(
-            variant_tag,
-            OwnedRecord::new(raw, descriptor),
-        )))
-    }
-
-    pub fn variant_tag(&self) -> u32 {
-        self.0.variant_tag()
-    }
-
-    pub fn descriptor(&self) -> &RecordDescriptor {
-        self.0.descriptor()
-    }
-
-    pub fn record(&self) -> &OwnedRecord {
-        self.0.record()
-    }
-}
-
-pub fn encode_variant_record(variant_tag: u32, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_variant_record(variant_tag: u32, payload: &[u8]) -> Vec<u8> {
     let mut stored = Vec::with_capacity(MAX_VARIANT_TAG_LEN + payload.len());
     append_variant_record(&mut stored, variant_tag, payload);
     stored
@@ -1397,7 +1074,7 @@ pub(crate) fn append_variant_record(stored: &mut Vec<u8>, variant_tag: u32, payl
     stored.extend_from_slice(payload);
 }
 
-pub fn split_variant_record(stored: &[u8]) -> Result<(u32, &[u8]), Error> {
+pub(crate) fn split_variant_record(stored: &[u8]) -> Result<(u32, &[u8]), Error> {
     let (tag, header_len) = read_canonical_u32_varint(stored)?;
     Ok((tag, &stored[header_len..]))
 }
@@ -1442,10 +1119,6 @@ impl OwnedRecord {
 
     pub fn raw(&self) -> &[u8] {
         &self.raw
-    }
-
-    pub fn into_raw(self) -> Vec<u8> {
-        self.raw
     }
 
     pub fn borrowed(&self) -> BorrowedRecord<'_> {
@@ -1498,54 +1171,6 @@ struct OwnedRecordSerde<'a> {
 struct OwnedRecordSerdeOwned {
     descriptor: RecordDescriptor,
     raw: Vec<u8>,
-}
-
-impl<'a> Record<'a> {
-    pub fn new(raw: Vec<u8>, descriptor: &'a RecordDescriptor) -> Self {
-        Self { raw, descriptor }
-    }
-
-    pub fn descriptor(&self) -> &'a RecordDescriptor {
-        self.descriptor
-    }
-
-    pub fn raw(&self) -> &[u8] {
-        &self.raw
-    }
-
-    pub fn into_raw(self) -> Vec<u8> {
-        self.raw
-    }
-
-    pub fn borrowed(&self) -> BorrowedRecord<'_> {
-        BorrowedRecord::new(&self.raw, self.descriptor)
-    }
-
-    pub fn get(&self, field_name: &str) -> Result<Value, Error> {
-        self.descriptor.get(&self.raw, field_name)
-    }
-
-    pub fn get_idx(&self, field_idx: usize) -> Result<Value, Error> {
-        self.descriptor.get_idx(&self.raw, field_idx)
-    }
-
-    pub fn to_values(&self) -> Result<Vec<Value>, Error> {
-        self.borrowed().to_values()
-    }
-}
-
-impl AsRef<[u8]> for Record<'_> {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
-impl Deref for Record<'_> {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        &self.raw
-    }
 }
 
 impl AsRef<[u8]> for BorrowedRecord<'_> {
@@ -1623,31 +1248,12 @@ pub enum Error {
     LengthOverflow,
     #[error("value does not match type {expected:?}")]
     TypeMismatch { expected: ValueType },
-    #[error("projection target field {target_idx} was mapped more than once")]
-    ProjectDuplicateTarget { target_idx: usize },
-    #[error("projection target field {target_idx} has no source field")]
-    ProjectMissingTarget { target_idx: usize },
-    #[error(
-        "projection source field {source_idx} type {source_type:?} does not match target field {target_idx} type {target_type:?}"
-    )]
-    ProjectTypeMismatch {
-        source_idx: usize,
-        target_idx: usize,
-        source_type: Box<ValueType>,
-        target_type: Box<ValueType>,
-    },
-    #[error("projection source record descriptor does not match projector source descriptor")]
-    ProjectSourceDescriptorMismatch,
     #[error("unexpected end of record")]
     UnexpectedEof,
     #[error(
         "a descriptor with a column interned into dictionary {dictionary} cannot leave the node: dictionary codes are node-local, resolve the record first"
     )]
     InternedTypeNotEncodable { dictionary: String },
-    #[error(
-        "field {field} nests an interned type; interning is supported only for a top-level column, optionally nullable"
-    )]
-    UnsupportedInternedPlacement { field: String },
     #[error("a dictionary value cannot hold an indirect large value")]
     IndirectDictionaryValue,
 }

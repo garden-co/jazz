@@ -1038,12 +1038,17 @@ describe("startLocalJazzServer with an app that ships a migration", () => {
     });
     try {
       await jazz.ready();
-      const note = await jazz.db
-        .insert(app.notes, { title: "first", body: "hello" })
-        .wait({ tier: "global" });
-      await expect(jazz.db.all(app.notes, { tier: "remote" })).resolves.toEqual([
-        expect.objectContaining({ id: note.id, title: "first", body: "hello" }),
-      ]);
+      const client = await jazz.createClient();
+      try {
+        const note = await client.db
+          .insert(app.notes, { title: "first", body: "hello" })
+          .wait({ tier: "global" });
+        await expect(client.db.all(app.notes, { tier: "remote" })).resolves.toEqual([
+          expect.objectContaining({ id: note.id, title: "first", body: "hello" }),
+        ]);
+      } finally {
+        await client.close();
+      }
     } finally {
       await jazz.close();
       await server.stop();

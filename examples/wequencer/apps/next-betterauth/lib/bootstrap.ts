@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { app } from "@/jazz.generated";
-import { jazz } from "@/lib/jazz.server";
+import { jazzClient } from "@/lib/jazz.server";
 
 /** Provision the signed-in profile outside the application's read path. */
 export async function ensureProfile(accountId: string, displayName: string) {
   const author = accountId;
-  const db = (await jazz()).db;
+  const db = (await jazzClient()).db;
   const existing = await db.one(app.profiles.where({ author }));
   if (existing) {
     if (existing.displayName !== displayName)

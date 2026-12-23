@@ -146,6 +146,10 @@ pub unsafe extern "C" fn jazz_open(
 /// JSON: rows, a row or `null`, the inserted row, `null`, `null`, the
 /// account id or `null`, `{tx}`, `null`, `null`.
 ///
+/// `allAsOf` and `oneAsOf` take `{query, asOf}`, with a Unix time in
+/// milliseconds. They return `{rows, asOf}` or `{row, asOf}` with the
+/// answered time in milliseconds.
+///
 /// # Safety
 /// `handle` is not freed (it may be closed); the strings are
 /// NUL-terminated; `err` is NULL or writable.
@@ -209,12 +213,28 @@ pub unsafe extern "C" fn jazz_call(
                 .map(str::to_owned)
                 .ok_or_else(|| refused(format!("args_json.{name} must be a string")))
         };
+        if matches!(method, "all" | "one") && args.get("asOf").is_some() {
+            return Err(refused(
+                "asOf is not a query option: use allAsOf or oneAsOf to read the past",
+            ));
+        }
         let opts = |read: bool| Opts::parse(args.get("tx"), args.get("tier"), read);
         let result = match method {
             "all" => core.all(&field("query")?.to_string(), &opts(true)?)?,
             "one" => core
                 .one(&field("query")?.to_string(), &opts(true)?)?
                 .unwrap_or_else(|| "null".into()),
+            "allAsOf" | "oneAsOf" => {
+                let ms = field("asOf")?.as_u64().ok_or_else(|| {
+                    refused("\"asOf\" must be a non-negative integer in Unix milliseconds")
+                })?;
+                core.read_as_of(
+                    &field("query")?.to_string(),
+                    ms,
+                    &opts(true)?,
+                    method == "oneAsOf",
+                )?
+            }
             "insert" => {
                 core.insert(&string("table")?, &field("row")?.to_string(), &opts(false)?)?
             }
@@ -470,6 +490,12 @@ pub unsafe extern "C" fn jazz_subscribe(
         let version = core.contract;
         // `{ "query": Q, "tier"? }`, or the query itself.
         let parsed = crate::convert::parse(query, "query_json")?;
+        if parsed.get("asOf").is_some() || parsed.get("query").and_then(|q| q.get("asOf")).is_some()
+        {
+            return Err(refused(
+                "Reading as of a past time in a subscription is not supported",
+            ));
+        }
         let (query, opts) = match parsed.get("query") {
             Some(inner) if parsed.get("table").is_none() => (
                 inner.to_string(),

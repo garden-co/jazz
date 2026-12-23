@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { testApp } from "../testing/index.js";
 import { boundApp } from "../typed-app.js";
 import { startLocalJazzServer, type LocalJazzServerHandle } from "./dev-server.js";
-import { deployApp } from "./catalogue.js";
+import { deploy as deployApp } from "./catalogue.js";
 
 // A store whose history doesn't match the app's migrations is refused at
 // deploy. The refusal names both histories by the short hashes jazz-tools

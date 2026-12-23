@@ -5,6 +5,16 @@
 [target.'cfg(target_os = "linux")']
 rustflags = ["-C", "force-frame-pointers=yes"]
 
+# poly1305 0.9 picks its AVX2 backend at run time, but its AVX2 helpers cannot
+# inline their intrinsics, so on x86_64 it is about twice as slow as its
+# portable backend for the short messages encrypted cells are (1.3 µs against
+# 0.6 µs to open one cell). This only selects the portable backend: results
+# are identical. Cargo joins the flags of every matching table, so Linux
+# builds keep frame pointers too; a RUSTFLAGS environment variable replaces
+# both. Remove this once poly1305 inlines its AVX2 path.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["--cfg", 'poly1305_backend="soft"']
+
 # sqlite-wasm-rs compiles SQLite for wasm32-unknown-unknown against its own
 # bundled libc headers. Some clang builds (e.g. Ubuntu 22.04's) also search the
 # host's /usr/include for that target, and the host glibc headers then fail to

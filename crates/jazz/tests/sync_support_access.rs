@@ -781,7 +781,7 @@ fn a_backend_updates_for_its_user_through_an_inherited_parent_after_reading_the_
         id(3, 1),
         cells(&[("body", Value::String("edited".into()))]),
         jazz::db::UpdateOptions {
-            identity: jazz::db::WriteIdentity::Session(alice()),
+            identity: jazz::db::WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     );

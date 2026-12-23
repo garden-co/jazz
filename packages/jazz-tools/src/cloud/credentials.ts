@@ -15,7 +15,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
-export const CREDENTIALS_FILE_VERSION = 1;
+const CREDENTIALS_FILE_VERSION = 1;
 
 export interface WorkosClientConfig {
   clientId: string;
@@ -50,7 +50,7 @@ export function credentialsPath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** Profiles are keyed by origin so trailing slashes or paths cannot split them. */
-export function profileKey(cloudUrl: string): string {
+function profileKey(cloudUrl: string): string {
   return new URL(cloudUrl).origin;
 }
 
@@ -113,7 +113,7 @@ async function writeCredentialsFile(path: string, file: CredentialsFile): Promis
  * it. Holders keep well under it: the only network call made under the lock
  * (token refresh) has a shorter timeout.
  */
-export const STALE_LOCK_MS = 60_000;
+const STALE_LOCK_MS = 60_000;
 const LOCK_RETRY_MS = 25;
 
 export interface CredentialsLockOptions {
@@ -264,11 +264,4 @@ export async function saveProfile(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   await withCredentialsLock((credentials) => credentials.save(profile), env);
-}
-
-export async function deleteProfile(
-  cloudUrl: string,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<boolean> {
-  return withCredentialsLock((credentials) => credentials.delete(cloudUrl), env);
 }

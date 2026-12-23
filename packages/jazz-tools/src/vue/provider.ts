@@ -135,5 +135,3 @@ export function injectOptionalJazzClient(): ShallowRef<JazzClientContextValue | 
 export function useDb(): Db {
   return useJazzClient().db;
 }
-
-export { JazzProvider, type JazzProviderProps } from "./session.js";

@@ -21,8 +21,8 @@ default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 # Test helpers shared with the crates above this one.
 testing = ["sqlite", "jazz-types/testing", "jazz-model/testing", "jazz-protocol/testing"]
-# See jazz-model's `e2ee-text-merge`.
-e2ee-text-merge = ["jazz-model/e2ee-text-merge", "jazz-protocol/e2ee-text-merge"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 # Log every statement to the file named by JAZZ_SQL_TRACE, for checking the
 # SQL against restricted SQLite hosts (Durable Objects).
 sql-trace = ["sqlite"]
@@ -38,6 +38,9 @@ managed-storage-emulation = ["testing"]
 # Expose the end-to-end encryption hooks (`crate::e2ee`) and allow a client
 # to install them through `DbConfig::with_e2ee`. A server never enables it.
 e2ee-client = []
+# Read workers: reads served beside the store's writer on read-only
+# connections of their own (`db::read_pool`). Native file stores only.
+read-pool = ["sqlite"]
 
 [dependencies]
 thiserror = "2"

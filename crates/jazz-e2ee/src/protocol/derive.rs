@@ -10,6 +10,7 @@ use crate::primitives::hash;
 use super::domain::AccountDomain;
 use super::error::ProtocolResult;
 use super::ids;
+use super::post_quantum::PostQuantumKeys;
 
 // Every keyed derivation hashes `UTF8(label) ‖ 0x00 ‖ input` (the input may
 // be empty), the same style as the mechanisms' key labels.
@@ -32,6 +33,8 @@ pub struct RecoveryKeys {
     pub root_id: String,
     pub sealing: KeyPair,
     pub signing: KeyPair,
+    /// The root's post-quantum keys (§2.13), from the same seed.
+    pub post_quantum: PostQuantumKeys,
 }
 
 fn recovery_seed(
@@ -93,6 +96,7 @@ impl RecoveryKeys {
             root_id: ids::uuid_v8(root),
             sealing: key_seal::Builtin.derive_key_pair(&kem_ikm[..])?,
             signing: signature::Builtin.derive_key_pair(&sign_seed[..])?,
+            post_quantum: PostQuantumKeys::for_recovery(&seed)?,
         })
     }
 }

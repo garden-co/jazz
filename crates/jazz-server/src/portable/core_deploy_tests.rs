@@ -393,7 +393,7 @@ fn an_account_root_of_the_wrong_kind_is_refused() {
                     cells,
                     InsertOptions {
                         row_id: Some(row),
-                        identity: WriteIdentity::Session(session),
+                        identity: WriteIdentity::session(session, Default::default()),
                         ..Default::default()
                     },
                 ));

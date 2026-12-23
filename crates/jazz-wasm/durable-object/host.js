@@ -308,7 +308,9 @@ function hasTable(sql, name) {
 function close(ws, code, reason) {
   try {
     ws.close(code, String(reason).slice(0, 120));
-  } catch {}
+  } catch {
+    // Already closed or closing: nothing waits on it.
+  }
 }
 
 // Bumped whenever the instance is replaced: a core made on an older one
@@ -360,7 +362,8 @@ export function jazzCoreClass(wasm, blobs) {
           const socket = this.guard(() => core.restoreSocket(saved));
           this.sockets.set(socket, ws);
           this.bindSocket(ws, core, true, socket);
-        } catch {
+        } catch (error) {
+          console.warn(`Jazz core: a hibernated socket must reconnect: ${reason(error)}`);
           close(ws, 1012, "Jazz session must reconnect");
         }
       }
@@ -553,7 +556,10 @@ export function jazzCoreClass(wasm, blobs) {
     drop() {
       try {
         this.core?.__destroy_into_raw();
-      } catch {}
+      } catch {
+        // The instance trapped: the core's memory goes with it, and
+        // nothing below depends on it.
+      }
       this.core = null;
       for (const ws of this.sockets.values()) close(ws, 1011, "the core restarted");
       this.sockets.clear();
@@ -669,11 +675,15 @@ export function jazzCoreClass(wasm, blobs) {
             for (const batch of this.guard(() => core.output(socket)).batches) {
               server.send(batch);
             }
-          } catch {}
+          } catch (error) {
+            console.warn(`Jazz core: a closing socket's last output failed: ${reason(error)}`);
+          }
           this.sockets.delete(socket);
           try {
             if (this.current() === core) core.close(socket);
-          } catch {}
+          } catch (error) {
+            console.warn(`Jazz core: closing a session failed: ${reason(error)}`);
+          }
           // What the session held (its writes' large values) may settle
           // now: tick, so it moves to the bucket.
           if (this.bucket !== null) this.flush();
@@ -761,12 +771,15 @@ export function jazzCoreClass(wasm, blobs) {
       if (core === null) return;
       try {
         this.guard(() => core.tick());
-      } catch {
+      } catch (error) {
         clearTimeout(this.flushTimer);
+        console.error(
+          `Jazz core: tick failed with ${this.sockets.size} socket(s) open: ${reason(error)}`,
+        );
         if (this.current() === core) {
-          // Use the core's back-off, or an idle interval if it is still due now.
-          const dueIn = this.guard(() => core.nextTickMs());
-          this.scheduleAlarm(dueIn || wasm.DurableObjectCore.idleTickMs());
+          // Use the core's back-off, or an idle interval if it is still due
+          // now or cannot say: a core is never left without a wake.
+          this.scheduleAlarm(this.dueIn(core) || wasm.DurableObjectCore.idleTickMs());
         }
         return;
       }
@@ -790,23 +803,49 @@ export function jazzCoreClass(wasm, blobs) {
           } else if (!this.handlers.has(ws)) {
             needsIdleTick = true;
           }
-        } catch {
+        } catch (error) {
           // A partially sent batch must never be resumed.
+          console.warn(`Jazz core: closing a socket whose output failed: ${reason(error)}`);
           close(ws, 1011, "socket send failed");
           this.sockets.delete(socket);
           try {
             if (this.current() === core) core.close(socket);
-          } catch {}
+          } catch (error) {
+            console.warn(`Jazz core: closing a session failed: ${reason(error)}`);
+          }
         }
       }
       clearTimeout(this.flushTimer);
       if (this.current() === core) {
-        const dueIn = this.guard(() => core.nextTickMs());
-        const delay = dueIn === 0 || core.wantsTick() ? 0 : core.nextChunkPullTickMs();
+        const dueIn = this.dueIn(core);
+        // A trap in `nextTickMs` dropped the core: never call it again, and
+        // leave the bucket lanes to the core that replaces it.
+        if (this.current() !== core) return;
+        let delay;
+        try {
+          delay = dueIn === 0 || core.wantsTick() ? 0 : core.nextChunkPullTickMs();
+        } catch (error) {
+          console.error(`Jazz core: could not tell when to tick next: ${reason(error)}`);
+        }
         if (delay !== undefined) this.flushTimer = setTimeout(() => this.flush(), delay);
         // The flush timer covers work due now.
         this.scheduleAlarm(dueIn === 0 ? undefined : dueIn, needsIdleTick);
         this.pumpBucket(core);
+      }
+    }
+
+    /**
+     * When `core` next has work due (`nextTickMs`), or the idle interval if
+     * it throws: logged, never rethrown, so a flush always leaves a wake
+     * armed. A core that stops answering here would otherwise sleep until
+     * the next request, which may never come (the beta.6 outage).
+     */
+    dueIn(core) {
+      try {
+        return this.guard(() => core.nextTickMs());
+      } catch (error) {
+        console.error(`Jazz core: could not tell when work is due: ${reason(error)}`);
+        return wasm.DurableObjectCore.idleTickMs();
       }
     }
 
@@ -830,7 +869,8 @@ export function jazzCoreClass(wasm, blobs) {
       this.alarmAt = undefined;
       const core = this.current();
       if (core === null) return;
-      const dueIn = this.guard(() => core.nextTickMs());
+      const dueIn = this.dueIn(core);
+      if (this.current() !== core) return;
       if (this.sockets.size > 0 || dueIn === 0 || this.guard(() => core.wantsTick())) this.flush();
       else this.scheduleAlarm(dueIn);
     }

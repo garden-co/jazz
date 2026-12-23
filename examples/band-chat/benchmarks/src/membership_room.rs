@@ -376,7 +376,7 @@ impl SendFixture {
                 message_cells(OPEN_CHAT, 0, index),
                 InsertOptions {
                     row_id: Some(message_row(index)),
-                    identity: WriteIdentity::Session(reader()),
+                    identity: WriteIdentity::session(reader(), Default::default()),
                     // Newer than all seeded history, so it tops the open page.
                     updated_at_ms: Some(1 + index as u64),
                     ..Default::default()
@@ -400,7 +400,7 @@ impl SendFixture {
             "messages",
             message_cells(OPEN_CHAT, outsider, usize::MAX),
             InsertOptions {
-                identity: WriteIdentity::Session(user(outsider)),
+                identity: WriteIdentity::session(user(outsider), Default::default()),
                 ..Default::default()
             },
         ))

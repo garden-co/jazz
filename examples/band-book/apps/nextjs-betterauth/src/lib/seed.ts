@@ -13,7 +13,7 @@ export type SeedBlock = {
   children?: SeedBlock[];
 };
 
-export type SeedIssue = {
+type SeedIssue = {
   status: IssueStatus;
   priority: IssuePriority;
   labels: string[];
@@ -23,7 +23,7 @@ export type SeedIssue = {
  * A comment on a song sheet, written the way a person (or an LLM) would quote
  * it: the words commented on and a little text around them, no positions.
  */
-export type SeedComment = {
+type SeedComment = {
   before?: string;
   matched: string;
   after?: string;

@@ -50,6 +50,31 @@ mod tests {
         ])
     }
 
+    /// Alice inspects sources before execution. This model-level test uses the
+    /// internal inheritance builder because only policy queries can add it.
+    #[test]
+    fn referenced_tables_resolves_paths_and_inherited_reads() {
+        let schema = doctest_support::schema();
+        let query = Query::from("issues")
+            .join_via("issue_tags", "issue", [eq(col("tag"), param("tag"))])
+            .include("project.org")
+            .inherits("assignee");
+        let tables = query.referenced_tables(&schema).unwrap();
+        assert_eq!(
+            tables,
+            ["issue_tags", "issues", "orgs", "projects", "users"].map(String::from).into()
+        );
+
+        let history = Query::from("history.issues").filter(eq(col("id"), param("id")));
+        assert_eq!(history.referenced_tables(&schema).unwrap(), ["issues".to_owned()].into());
+
+        let invalid = Query::from("issues").include("project.missing");
+        assert_eq!(
+            invalid.referenced_tables(&schema).unwrap_err(),
+            invalid.validate(&schema).unwrap_err()
+        );
+    }
+
     #[test]
     fn builder_validate_and_canonicalize_round_trip() {
         let query = Query::from("issues")
@@ -1636,7 +1661,7 @@ mod tests {
                 ]),
             ),
         ]);
-        let bytes = canonical_binding_bytes_for_values(&values).unwrap();
+        let bytes = canonical_binding_bytes(&values).unwrap();
         assert_eq!(binding_values_from_canonical_bytes(&bytes).unwrap(), values);
 
         let mut trailing = bytes.clone();
@@ -1651,7 +1676,7 @@ mod tests {
             descriptor,
         ));
         let record_bytes =
-            canonical_binding_bytes_for_values(&BTreeMap::from([("r".to_owned(), record)]))
+            canonical_binding_bytes(&BTreeMap::from([("r".to_owned(), record)]))
                 .unwrap();
         assert!(binding_values_from_canonical_bytes(&record_bytes).is_err());
     }

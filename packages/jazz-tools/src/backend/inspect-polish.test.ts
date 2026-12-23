@@ -136,7 +136,7 @@ describe("the MCP server's schemas (#5183, #5168)", () => {
   it("documents the query's where operators, select, orderBy and limit", () => {
     const query = schema("query").properties.query;
     expect(query.properties.where.description).toMatch(
-      /eq, ne, gt, gte, lt, lte, contains, in, notIn, isNull/,
+      /eq, ne, gt, gte, lt, lte, contains, startsWith, endsWith, in, notIn, isNull/,
     );
     expect(query.properties.select.description).toMatch(/\$createdBy/);
     expect(query.properties.orderBy.items.prefixItems[1].enum).toEqual(["asc", "desc"]);

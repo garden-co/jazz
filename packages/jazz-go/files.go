@@ -16,6 +16,7 @@ const StreamChunk = 256 << 10
 // from r, a chunk at a time, so a large file is never held in memory
 // whole. The row appears whole once the upload finishes; if reading r
 // fails, or ctx ends before r is read to its end, nothing is written.
+// If ctx ends during finish, the write may still apply.
 func InsertStreaming[N, R any](ctx context.Context, q Querier, table string, row N, column string, r io.Reader, opts ...WriteOption) (R, error) {
 	var out R
 	encoded, err := encode(q, row)
@@ -63,7 +64,7 @@ func upload(ctx context.Context, q Querier, begin map[string]any, r io.Reader, o
 			_ = q.call(context.Background(), "uploadAbort", map[string]any{"upload": late.Upload}, nil)
 		}
 	}
-	if err := callOr(ctx, q, "uploadBegin", begin, &begun, abortLate); err != nil {
+	if err, _ := callOr(ctx, q, "uploadBegin", begin, &begun, abortLate); err != nil {
 		return nil, err
 	}
 	abort := func() {
@@ -93,7 +94,17 @@ func upload(ctx context.Context, q Querier, begin map[string]any, r io.Reader, o
 		return nil, err
 	}
 	var raw json.RawMessage
-	err := q.call(ctx, "uploadFinish", withOptions(map[string]any{"upload": begun.Upload}, opts), &raw)
+	// Finish may fail before it takes ownership of the upload. If ctx
+	// ends while finish is running, its eventual answer owns cleanup:
+	// aborting before that answer could race a commit that may still apply.
+	err, handedOff := callOr(ctx, q, "uploadFinish", withOptions(map[string]any{"upload": begun.Upload}, opts), &raw, func(_ string, err error) {
+		if err != nil {
+			abort()
+		}
+	})
+	if err != nil && !handedOff {
+		abort()
+	}
 	return raw, err
 }
 
@@ -216,10 +227,10 @@ func (r *pageReader) Read(p []byte) (int, error) {
 func (r *pageReader) Close() error { return nil }
 
 // callOr is q's call, handing a result ctx's end returned from to
-// abandoned (see DB.callOr).
-func callOr(ctx context.Context, q Querier, method string, args map[string]any, out any, abandoned func(string, error)) error {
+// abandoned and reporting whether it did so (see DB.callOrHandedOff).
+func callOr(ctx context.Context, q Querier, method string, args map[string]any, out any, abandoned func(string, error)) (error, bool) {
 	if db, ok := q.(*DB); ok {
-		return db.callOr(ctx, method, args, out, abandoned)
+		return db.callOrHandedOff(ctx, method, args, out, abandoned)
 	}
-	return q.call(ctx, method, args, out)
+	return q.call(ctx, method, args, out), false
 }

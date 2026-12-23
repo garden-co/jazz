@@ -10,10 +10,6 @@
 //!                                                "hello brave world!"
 //! ```
 
-// Behind the `e2ee-text-merge` gate (this crate's feature): CI runs it in its
-// own gate-on step, so the workspace build keeps testing the gate off.
-#![cfg(feature = "e2ee-text-merge")]
-
 mod common;
 
 use std::cell::RefCell;
@@ -53,6 +49,7 @@ fn schema(strategy: ColumnMergeStrategy) -> JazzSchema {
         indexed_columns: None,
         composite_indexes: Vec::new(),
         policies: allow_all(),
+        sharding: None,
         branch_by: Vec::new(),
         history: Default::default(),
     };
@@ -612,8 +609,9 @@ impl Net {
             MERGE_RESOLUTIONS,
             cells,
             jazz::db::InsertOptions {
-                identity: jazz::db::WriteIdentity::Session(
+                identity: jazz::db::WriteIdentity::session(
                     jazz::ids::AuthorSubject::for_test_bytes([0x5e; 16]),
+                    Default::default(),
                 ),
                 ..Default::default()
             },
@@ -1469,7 +1467,7 @@ impl Net {
 /// What a read through the binding answered for `row`'s body: `Err` with
 /// the code when it left the row out, `Ok(None)` when it has no such row.
 fn body_of(
-    (bytes, unreadable): (Vec<u8>, Vec<jazz::db::UnreadableRow>),
+    (bytes, unreadable, _): (Vec<u8>, Vec<jazz::db::UnreadableRow>, Option<u64>),
     row: RowUuid,
 ) -> Result<Option<Value>, &'static str> {
     if let Some(left) = unreadable.iter().find(|u| u.id == row) {

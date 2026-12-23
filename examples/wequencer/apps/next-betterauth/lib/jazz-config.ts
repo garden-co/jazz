@@ -1,5 +1,5 @@
 /** The Jazz app id a local run uses when none is set. */
-export const LOCAL_APP_ID = "00000000-0000-0000-0000-0000000e5e9c";
+const LOCAL_APP_ID = "00000000-0000-0000-0000-0000000e5e9c";
 
 /**
  * Wequencer's Jazz configuration. Development uses a local app id and keeps

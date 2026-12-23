@@ -911,7 +911,6 @@ async fn untyped_queries_lower_the_same_way() {
     jazz.shutdown().await.unwrap();
 }
 
-#[allow(dead_code)]
 #[path = "bindings/tasks.rs"]
 mod task_bindings;
 

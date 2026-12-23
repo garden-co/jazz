@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { compareBuildLineage, compareRuntimeAdmission } from "./runtime-admission.js";
 import type { WasmSchema } from "../drivers/types.js";
+import { getWorkerAdmissionSchemaKey } from "../drivers/schema-wire.js";
 
 const tasks = {
   tasks: { columns: [{ name: "title", column_type: { type: "Text" }, nullable: false }] },
@@ -38,6 +39,16 @@ describe("compareRuntimeAdmission", () => {
     expect(compareRuntimeAdmission(fingerprint(), fingerprint({ ...other, ...user }), tasks)).toBe(
       "held-by-another-build",
     );
+  });
+
+  it("admits a tab of a build that differs only in indexes, single-column or composite", () => {
+    const open = fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(tasks) });
+    for (const extra of [{ indexed_columns: ["title"] }, { composite_indexes: [["title"]] }]) {
+      const indexed = { tasks: { ...tasks.tasks!, ...extra } } as unknown as WasmSchema;
+      const requested = fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(indexed) });
+      expect(compareRuntimeAdmission(open, requested, indexed)).toBe("admit");
+      expect(compareRuntimeAdmission(requested, open, tasks)).toBe("admit");
+    }
   });
 
   it("refuses another configuration besides the schema and sign-in", () => {

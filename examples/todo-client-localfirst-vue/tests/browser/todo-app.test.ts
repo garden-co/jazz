@@ -48,6 +48,9 @@ describe("Vue Todo App E2E", () => {
     const { default: App } = await import("../../src/App.vue");
     const resolvedConfig: AppConfig = {
       appId: config.appId ?? "test-app",
+      // On this device only, unless a test gives a server: no server link to
+      // wait for on first loads.
+      serverUrl: null,
       driver: { type: "persistent", dbName: crypto.randomUUID() },
       store: memoryAccountStore(),
       client: loadLocalFirst,

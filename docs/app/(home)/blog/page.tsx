@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Heading } from "@astryxdesign/core/Heading";
 import { Link } from "@astryxdesign/core/Link";
 import { Text } from "@astryxdesign/core/Text";
+import { BlogAuthor } from "@/components/blog-author";
 import { blogSource } from "@/lib/source";
 
 export const metadata: Metadata = {
@@ -50,7 +51,9 @@ export default function BlogIndexPage() {
                 <time dateTime={new Date(post.data.date).toISOString().slice(0, 10)}>
                   {dateFormatter.format(new Date(post.data.date))}
                 </time>
-                <span className="block">{post.data.author}</span>
+                <span className="block">
+                  <BlogAuthor name={post.data.author} />
+                </span>
               </Text>
               <div className="blog-list-body">
                 <Heading level={2}>

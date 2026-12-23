@@ -273,6 +273,22 @@ pub async fn run(
     .await
 }
 
+/// The server's connection caps and read workers, from its resource
+/// limits. Its memory governor sheds read workers under a memory limit,
+/// so Auto runs as many as suit the machine; with no limit known nothing
+/// sheds them, as nothing caps the process's memory either (the docs say
+/// so, and how to cap them).
+fn with_limits(builder: ServerBuilder, limits: &resources::ServerResourceLimits) -> ServerBuilder {
+    let builder = builder
+        .with_memory_governor()
+        .with_max_websocket_connections(limits.max_websocket_connections)
+        .with_max_websocket_connections_per_user(limits.max_websocket_connections_per_user);
+    match limits.read_workers {
+        Some(workers) => builder.with_read_workers(workers),
+        None => builder,
+    }
+}
+
 /// [`run`], stopping on `signal`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_until(
@@ -373,11 +389,24 @@ pub async fn run_until(
             })?,
         )
     };
+    // Warms the store beside the listener: it never delays serving, and
+    // stops when this function returns. Its files are opened before the
+    // store opens and never closed: closing a handle would drop SQLite's
+    // locks on the file (see `store_warmup`).
+    let warm_files = if in_memory {
+        None
+    } else if limits.warm_store {
+        Some(crate::store_warmup::StoreFiles::open(std::path::Path::new(
+            data_dir,
+        )))
+    } else {
+        info!("Store warm-up: off");
+        None
+    };
     let mut builder = ServerBuilder::new(app_id)
         .with_auth_config(auth_config)
-        .with_shutdown_timeout(shutdown_timeout)
-        .with_max_websocket_connections(limits.max_websocket_connections)
-        .with_max_websocket_connections_per_user(limits.max_websocket_connections_per_user);
+        .with_shutdown_timeout(shutdown_timeout);
+    builder = with_limits(builder, &limits);
     if let Some(dump) = diagnostics.heap_profiler {
         builder = builder.with_heap_profiler(dump);
     }
@@ -393,6 +422,19 @@ pub async fn run_until(
             .await
     }
     .map_err(|error| format!("failed to build server: {error}"))?;
+    let _store_warmup = match warm_files {
+        Some(files) => crate::store_warmup::spawn(
+            &files,
+            crate::store_warmup::memory_budget(
+                limits.memory_limit_bytes,
+                memory_warning
+                    .as_ref()
+                    .map(|options| options.per_vcpu_bytes),
+            ),
+            built.state.warmup.clone(),
+        ),
+        None => None,
+    };
     // Serves until this function returns; its warning stops with it.
     let _memory_warning = match (memory_warning, built.state.store.clone()) {
         (Some(options), Some(store)) => {
@@ -610,11 +652,37 @@ async fn govern_cache_budget(mut governor: resources::CacheBudgetGovernor) {
     let mib = |bytes: usize| bytes / (1024 * 1024);
     let mut interval = tokio::time::interval(CACHE_BUDGET_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let allowance = storage_cache::read_worker_allowance();
+    let mut shedder = resources::ReadWorkerShedder::default();
     loop {
         interval.tick().await;
         let Some(rss) = resources::process_rss_bytes() else {
             return;
         };
+        // Read workers go first: their schema and caches are memory the
+        // cache budget cannot release.
+        let allowed = shedder.allowance();
+        let hold = shedder.step(
+            rss,
+            governor.target_rss_bytes(),
+            crate::runtime::most_open_read_workers(),
+            governor.budget_bytes() == ceiling,
+        );
+        if shedder.allowance() != allowed {
+            allowance.store(shedder.allowance(), std::sync::atomic::Ordering::Relaxed);
+            let rss_mib = rss / (1024 * 1024);
+            match shedder.allowance() {
+                0 => tracing::warn!(
+                    rss_mib,
+                    "memory pressure: read workers closed, reads run on the store thread"
+                ),
+                1 => tracing::info!(rss_mib, "read workers: one per store while memory is tight"),
+                _ => tracing::info!(rss_mib, "read workers: all back"),
+            }
+        }
+        if hold {
+            continue;
+        }
         let current = governor.budget_bytes();
         let next = governor.step(rss, storage_cache::resident_bytes());
         if next == current {
@@ -674,6 +742,36 @@ mod tests {
     use std::cell::RefCell;
 
     use super::{BlobOptions, build_inspector_link, install_signal_before_readiness};
+
+    /// `--read-workers` (the limits' `read_workers`) reaches the server.
+    #[test]
+    fn read_workers_from_the_limits_reach_the_server() {
+        use crate::runtime::ReadWorkers;
+        let builder = |read_workers| {
+            super::with_limits(
+                crate::server::ServerBuilder::new(jazz::tools::AppId::from_name("limits")),
+                &crate::resources::ServerResourceLimits {
+                    read_workers,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(builder(None).read_workers_setting(), None);
+        // `run_until`'s governor can shed them: Auto runs in full.
+        assert!(builder(None).is_governed());
+        assert!(
+            !crate::server::ServerBuilder::new(jazz::tools::AppId::from_name("plain"))
+                .is_governed()
+        );
+        assert_eq!(
+            builder(Some(ReadWorkers::Off)).read_workers_setting(),
+            Some(ReadWorkers::Off)
+        );
+        assert_eq!(
+            builder(Some(ReadWorkers::Count(3))).read_workers_setting(),
+            Some(ReadWorkers::Count(3))
+        );
+    }
 
     #[test]
     fn refuses_a_blob_store_it_does_not_know() {

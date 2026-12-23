@@ -338,12 +338,19 @@ func (db *DB) call(ctx context.Context, method string, args map[string]any, out 
 // callOr is call, with abandoned, if any, given the result of a call
 // that ctx's end returned from: to undo or finish what it began.
 func (db *DB) callOr(ctx context.Context, method string, args map[string]any, out any, abandoned func(text string, err error)) error {
+	err, _ := db.callOrHandedOff(ctx, method, args, out, abandoned)
+	return err
+}
+
+// callOrHandedOff also reports whether abandoned owns the eventual answer.
+// Cancellation before starting the call's worker leaves cleanup to the caller.
+func (db *DB) callOrHandedOff(ctx context.Context, method string, args map[string]any, out any, abandoned func(text string, err error)) (error, bool) {
 	argsJSON, err := json.Marshal(args)
 	if err != nil {
-		return err
+		return err, false
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return err, false
 	}
 	type result struct {
 		text string
@@ -367,20 +374,21 @@ func (db *DB) callOr(ctx context.Context, method string, args map[string]any, ou
 	select {
 	case r := <-done:
 		if r.err != nil {
-			return r.err
+			return r.err, false
 		}
 		if out == nil || r.text == "" {
-			return nil
+			return nil, false
 		}
-		return json.Unmarshal([]byte(r.text), out)
+		return json.Unmarshal([]byte(r.text), out), false
 	case <-ctx.Done():
 		if abandoned != nil {
 			go func() {
 				r := <-done
 				abandoned(r.text, r.err)
 			}()
+			return ctx.Err(), true
 		}
-		return ctx.Err()
+		return ctx.Err(), false
 	}
 }
 

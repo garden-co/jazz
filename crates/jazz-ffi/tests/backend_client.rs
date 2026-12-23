@@ -229,6 +229,48 @@ async fn backend_clients_open_as_the_main_backend_trusts_them() {
     app.stop().await;
 }
 
+/// A trusted machine acting for a user can't read the past yet: the server
+/// would answer as the machine, and the user's read and history rules as
+/// of the time can't be judged on the client. Both reads are refused with
+/// the tracking issue, before anything is asked of the server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_acting_for_a_user_refuses_a_read_of_the_past() {
+    let app = App::start().await;
+    let credential = app.config(json!({ "credential": true }));
+    let alice_config = app.user_config(json!({ "bearer": true }));
+    tokio::task::spawn_blocking(move || {
+        let job = JazzHandle::open_with_tokens(credential, Arc::new(Machine("machine-trusted")))
+            .expect("open as a trusted backend client");
+        let alice =
+            JazzHandle::open_with_tokens(alice_config, Arc::new(Machine("token-alice"))).unwrap();
+        alice.account().unwrap().expect("alice's account");
+        let as_alice = job.for_user("alice".into(), String::new()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        for read in [
+            as_alice.all_as_of(shows(), now),
+            as_alice.one_as_of(shows(), now),
+        ] {
+            assert!(
+                matches!(&read, Err(JazzError::Refused { reason })
+                    if reason.contains("for another identity") && reason.contains("issues/6702")),
+                "{read:?}"
+            );
+        }
+        // The machine reads the past as itself.
+        let own = parse(&job.all_as_of(shows(), now).unwrap());
+        assert!(own["rows"].is_array(), "{own}");
+        as_alice.shutdown().unwrap();
+        alice.shutdown().unwrap();
+        job.shutdown_within(10_000).expect("drained");
+    })
+    .await
+    .unwrap();
+    app.stop().await;
+}
+
 fn titles_of(rows: &str) -> Vec<Value> {
     parse(rows).as_array().cloned().unwrap_or_default()
 }

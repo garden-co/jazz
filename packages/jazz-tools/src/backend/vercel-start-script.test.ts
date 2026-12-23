@@ -70,6 +70,19 @@ describe("vercel() core options", () => {
   });
 });
 
+describe("vercel() store warm-up", () => {
+  it("leaves warming on by default and passes warm: false to the core", () => {
+    const trust = { issuer: "https://oidc.example", audience: "aud", subject: "sub" };
+    const options = (script: string) =>
+      JSON.parse(/"\$app_id" '(.*)'$/m.exec(script)![1]!) as Record<string, unknown>;
+    const script = (warm?: boolean) =>
+      startScript("2.0.0", "https://example.invalid/core.tgz", trust, undefined, "", "c", { warm });
+    expect(options(script()).warmStore).toBeUndefined();
+    expect(options(script(true)).warmStore).toBeUndefined();
+    expect(options(script(false)).warmStore).toBe(false);
+  });
+});
+
 // The downloader the start script runs, in this machine's Node: a 4xx is
 // permanent, a 5xx or a network error transient.
 describe("vercel() core download", () => {

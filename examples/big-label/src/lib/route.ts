@@ -40,7 +40,7 @@ const collections = {
   teams: "team",
 } as const;
 
-export function parseRoute(hash: string): Route {
+function parseRoute(hash: string): Route {
   const [section, id] = hash.replace(/^#\/?/, "").split("/");
   if (section === "people" || section === "settings") return { page: section };
   if (section && section in collections) {

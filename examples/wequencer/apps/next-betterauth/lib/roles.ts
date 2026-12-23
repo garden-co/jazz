@@ -1,6 +1,6 @@
 import type { SessionMemberRole as MemberRole } from "@/jazz.generated";
 
-export const ROLE_RANK: Record<MemberRole, number> = { viewer: 0, editor: 1, owner: 2 };
+const ROLE_RANK: Record<MemberRole, number> = { viewer: 0, editor: 1, owner: 2 };
 
 export const ROLE_LABELS: Record<MemberRole, string> = {
   owner: "Owner",

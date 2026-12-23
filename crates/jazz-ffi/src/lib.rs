@@ -274,6 +274,28 @@ impl JazzHandle {
         )
     }
 
+    /// Reads the query on the server as of Unix milliseconds. Returns JSON with
+    /// `rows` and the answered time in `asOf`.
+    pub fn all_as_of(&self, query_json: String, as_of_ms: u64) -> Result<String> {
+        self.core().surface(self.core().read_as_of(
+            &query_json,
+            as_of_ms,
+            &Default::default(),
+            false,
+        ))
+    }
+
+    /// Reads the first matching row on the server as of Unix milliseconds.
+    /// Returns JSON with `row` (null when absent) and the answered time in `asOf`.
+    pub fn one_as_of(&self, query_json: String, as_of_ms: u64) -> Result<String> {
+        self.core().surface(self.core().read_as_of(
+            &query_json,
+            as_of_ms,
+            &Default::default(),
+            true,
+        ))
+    }
+
     /// The first row the query matches.
     pub fn one(&self, query_json: String) -> Result<Option<String>> {
         self.core()

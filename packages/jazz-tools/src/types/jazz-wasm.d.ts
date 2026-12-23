@@ -58,6 +58,8 @@ declare module "jazz-wasm" {
     setStoreWake(callback: ((wake: string) => void) | null): void;
     takeStoreRequests(): string[];
     replyStore(id: string, ok: boolean, payload: string): boolean;
+    takeStoreRequestsWithBytes(): (string | Uint8Array | null)[];
+    replyStoreWithBytes(id: string, ok: boolean, payload: string, bytes: Uint8Array[]): boolean;
   }
 
   export class PendingNativeRead {
@@ -216,6 +218,8 @@ declare module "jazz-wasm" {
     flush(): Promise<void>;
 
     registerSchema(schema: Uint8Array, migrations?: Uint8Array): WasmDb;
+    /** Admit another build of the app that differs only in indexes into this open store. */
+    admitSiblingBuild(schema: Uint8Array, migrations?: Uint8Array | null): void;
     captureSnapshot(): Uint8Array | PendingNativeRead;
     beginTransaction(
       openTransactionId: string,

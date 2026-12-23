@@ -1,4 +1,11 @@
 {
+  "contentMappers": [
+    {
+      "package": "@vue/content-mapper",
+      "extensions": [".vue"],
+      "options": { "fallthroughAttributes": true, "dataAttributes": ["data-*"] }
+    }
+  ],
   "compilerOptions": {
     "target": "ES2020",
     "module": "ESNext",

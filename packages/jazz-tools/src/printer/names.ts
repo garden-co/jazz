@@ -54,7 +54,7 @@ const RESERVED = new Set([
   "eval",
 ]);
 
-export function isIdentifier(name: string): boolean {
+function isIdentifier(name: string): boolean {
   return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
 }
 

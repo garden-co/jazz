@@ -62,7 +62,6 @@ test("the key changes with every input that changes compiler output", () => {
     ["a Cargo profile override", { env: { CARGO_PROFILE_RELEASE_LTO: "true" } }],
     ["the C compiler", { env: { CC: "clang" } }],
     ["the RN test bridge", { env: { JAZZ_RN_TEST_BRIDGE: "1" } }],
-    ["the encrypted text merge gate", { env: { JAZZ_E2EE_TEXT_MERGE: "1" } }],
   ])
     assert.notEqual(keyFor(overrides), base, `${label} must change the key`);
   for (const env of [

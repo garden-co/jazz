@@ -78,6 +78,7 @@ pub const TABLE_KEYS: &[&str] = &[
     "relations",
     "indexes",
     "branchBy",
+    "sharding",
     "history",
     "computed",
     "tsOnly",
@@ -107,7 +108,7 @@ pub const MIGRATION_KEYS: &[&str] = &[
 pub const TRANSFORM_KEYS: &[&str] = &["stored", "view"];
 pub const COMPUTED_KEYS: &[&str] = &["type", "from"];
 pub const VERSION_KEYS: &[&str] = &["tables", "systemTablesVersion"];
-pub const SETTINGS_KEYS: &[&str] = &["allowAccountReset", "mechanisms"];
+pub const SETTINGS_KEYS: &[&str] = &["allowAccountReset", "mechanisms", "systemPolicies"];
 pub const ENCRYPTION_KEYS: &[&str] = &["space", "scope", "columns", "equality"];
 pub const ENCRYPTED_COLUMN_KEYS: &[&str] = &["type", "sealedType", "default"];
 
@@ -227,6 +228,10 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         .map(|value| read_settings(value, "encryption"))
         .transpose()?;
     refuse_current_enum_cases(&current)?;
+    codegen.sharding = current
+        .iter()
+        .filter_map(|(name, table)| Some((name.as_str().to_owned(), table.sharding.clone()?)))
+        .collect();
     if let Some(transforms) = root.get("transforms") {
         for (name, spec) in object(transforms, "transforms")? {
             let path = format!("transforms.{name}");
@@ -738,6 +743,13 @@ fn read_tables(
                     .map(|index| index.iter().map(|c| c.as_str().into()).collect())
                     .collect(),
                 policies: TablePolicies::default(),
+                sharding: table
+                    .get("sharding")
+                    .map(|value| {
+                        serde_json::from_str(&super::json::print(value))
+                            .map_err(|error| refuse(format!("{path}.sharding"), error.to_string()))
+                    })
+                    .transpose()?,
                 branch_by: branch_by.iter().map(|c| c.as_str().into()).collect(),
                 history,
             },
@@ -765,6 +777,8 @@ fn read_tables(
             descriptor.references = Some(TableName::from(target.as_str()));
         }
     }
+    crate::tools::public_schema_convert::validate_sharding(&schema, path)
+        .map_err(|error| refuse(path, error.to_string()))?;
     super::encryption::copy_text_merges(&schema, &mut entries);
     for (table, entry) in &entries {
         super::encryption::check_version_entry(table, entry, &schema, codegen.is_some())
@@ -803,12 +817,27 @@ fn read_settings(value: &Json, path: &str) -> Result<EncryptionSettings, Refusal
             ));
         }
     };
+    let system_policies = match value.get("systemPolicies") {
+        None => EncryptionSettings::default().system_policies,
+        Some(value) => {
+            let path = format!("{path}.systemPolicies");
+            let version = match value {
+                Json::Number(number) => number.parse::<u32>().ok().filter(|n| *n > 0),
+                _ => None,
+            }
+            .ok_or_else(|| refuse(&path, "expected a positive integer"))?;
+            // A version newer than this loader's is refused as unsupported
+            // once the file is read (`read_app`), not as a malformed file.
+            version
+        }
+    };
     Ok(EncryptionSettings {
         allow_account_reset,
         mechanisms: value
             .get("mechanisms")
             .map(|value| to_serde(value, &format!("{path}.mechanisms")))
             .transpose()?,
+        system_policies,
     })
 }
 
@@ -1446,6 +1475,12 @@ pub fn write(
         if let Some(mechanisms) = &settings.mechanisms {
             fields.push(("mechanisms".to_string(), from_serde(mechanisms)));
         }
+        if settings.system_policies != EncryptionSettings::default().system_policies {
+            fields.push((
+                "systemPolicies".to_string(),
+                Json::Number(settings.system_policies.to_string()),
+            ));
+        }
         top.push(("encryption".into(), Json::Object(fields)));
     }
     if let Some(version) = codegen.default_merge_fn.filter(|version| *version != 1) {
@@ -1574,6 +1609,13 @@ pub(super) fn write_tables(
         }
         if !indexes.is_empty() {
             fields.push(("indexes".into(), Json::Array(indexes)));
+        }
+        if let Some(rule) = &table.sharding {
+            let bytes = serde_json::to_vec(rule).map_err(|error| error.to_string())?;
+            fields.push((
+                "sharding".into(),
+                super::json::parse(&bytes).map_err(|error| error.to_string())?,
+            ));
         }
         if !table.branch_by.is_empty() {
             fields.push((

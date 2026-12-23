@@ -1,5 +1,22 @@
 # jazz-tools
 
+## 2.0.0-beta.10
+
+### Patch Changes
+
+- b2d7d4a: A backend on serverless functions (Vercel, Lambda) no longer gives up a connection to its core because the function was frozen between requests. The 10 s handshake timeout and the heartbeat silence check now ignore time the process spent suspended: a timer that fires late waits for one more second awake, so the server's hello or heartbeat that arrived meanwhile is read first. A link that died while the function was frozen (a proxy or NAT dropped it without a close) is now replaced within about a second of the next request, instead of after 120 s of silence, during which queries failed with "Timed out waiting for query coverage" after 15 s. A timed-out connection now says which step it was stuck in (whether the socket ever opened) and for how long the process was suspended.
+  - jazz-wasm@2.0.0-beta.10
+  - jazz-rn@2.0.0-beta.10
+
+## 2.0.0-beta.9
+
+### Patch Changes
+
+- a6a2775: Fix writes from one browser tab being rejected with "a write's base names another node's commit this store cannot resolve" when they update a row another tab of the same browser wrote shortly before. If the shared worker had already synced the other tab's write but this tab hadn't heard yet, the worker refused the new write, and every later write from that tab built on it failed too. Such writes now commit. Tables with `history: "latest"` (presence rows written by every tab) hit this most often.
+- 2d0dcd2: `vercel()`: a function instance's first request now starts a due handover right away. A cold instance reaches the running core through a wake, which didn't trigger the handover, so it waited for a later check or the 30-second keepalive.
+  - jazz-wasm@2.0.0-beta.9
+  - jazz-rn@2.0.0-beta.9
+
 ## 2.0.0-beta.8
 
 ### Minor Changes

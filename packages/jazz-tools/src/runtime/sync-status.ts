@@ -182,7 +182,7 @@ export function linkFailureOf(link: LinkStatus, message: string | undefined): Li
   return { kind: link.reason, message: message || said, at: Date.now() };
 }
 
-export function sameSyncError(a: SyncError | null, b: SyncError | null): boolean {
+function sameSyncError(a: SyncError | null, b: SyncError | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return (

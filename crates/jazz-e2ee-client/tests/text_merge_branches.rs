@@ -21,9 +21,6 @@
 //! row's branch. The test holds each runtime's clock still and runs the
 //! resolve pass ([`E2eeClient::resolve_merges`]) where a runtime would.
 
-// Behind the `e2ee-text-merge` gate (this crate's feature).
-#![cfg(feature = "e2ee-text-merge")]
-
 mod common;
 
 use std::cell::RefCell;
@@ -81,6 +78,7 @@ fn schema() -> JazzSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies,
+            sharding: None,
             branch_by: branch_by.into_iter().map(Into::into).collect(),
             history: Default::default(),
         }

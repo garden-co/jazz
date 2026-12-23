@@ -11,7 +11,7 @@ import { JazzServer } from "jazz-napi";
 import { encodeSchema } from "../runtime/native-runtime/schema-codec.js";
 import { resolveSchemaSource, type SchemaSourceInput } from "../schema-source.js";
 import { shippedMigrations } from "../runtime/client-migrations.js";
-import { deployApp } from "./catalogue.js";
+import { deploy as deployApp } from "./catalogue.js";
 import { enginePermissions, isPermissionsFile, type PermissionsFile } from "./codegen-napi.js";
 
 export { deploy, type DeployOptions } from "./catalogue.js";
@@ -52,6 +52,16 @@ interface LocalJazzServerOptions {
    * stage before.
    */
   classicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
+  /**
+   * The end-to-end encryption stage a new store starts at
+   * (`encryption.classicalKeys`). Like {@link classicalKeys}, this local
+   * server starts at `"accept"` unless you name another, so clients from
+   * before post-quantum keys keep working against it; a store that holds a
+   * stage keeps it. `null` stores none, as an app's own core: a new
+   * encrypting app then serves as `"accept"` until its first E2EE row, which
+   * locks `"refuse"`.
+   */
+  encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse" | null;
   enableLogs?: boolean;
 }
 
@@ -176,6 +186,10 @@ export async function startLocalJazzServer(
       trustedWorkload: options.trustedWorkload,
       classicalKeys:
         options.classicalKeys === null ? undefined : (options.classicalKeys ?? "accept"),
+      encryptionClassicalKeys:
+        options.encryptionClassicalKeys === null
+          ? undefined
+          : (options.encryptionClassicalKeys ?? "accept"),
     });
   } catch (error) {
     if (ownsDataDir && dataDir) {

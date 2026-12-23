@@ -3,31 +3,34 @@
 use super::*;
 use crate::tools::schema_lens::LensTransform;
 
-/// Whether rows can pass unchanged between these definitions. Branch defaults
-/// are retained because they determine row identity, unlike ordinary defaults.
+/// Whether rows can pass unchanged between these definitions: they have the
+/// same [`compatible_form`].
 pub fn schemas_are_compatible(left: &Schema, right: &Schema) -> bool {
-    let normalize = |schema: &Schema| {
-        let mut schema = structural(schema.clone());
-        for table in schema.values_mut() {
-            // Indexes change how nodes find rows, not the rows.
-            table.indexed_columns = None;
-            table.composite_indexes = Vec::new();
-            // Retention changes what nodes keep, not the rows.
-            table.history = Default::default();
-            table
-                .columns
-                .columns
-                .sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
-            for column in &mut table.columns.columns {
-                if !table.branch_by.contains(&column.name) {
-                    column.default = None;
-                }
-                column.merge_strategy = None;
+    compatible_form(left) == compatible_form(right)
+}
+
+/// `schema` without what may change while rows pass unchanged. Branch defaults
+/// are retained because they determine row identity, unlike ordinary defaults.
+pub fn compatible_form(schema: &Schema) -> Schema {
+    let mut schema = structural(schema.clone());
+    for table in schema.values_mut() {
+        // Indexes change how nodes find rows, not the rows.
+        table.indexed_columns = None;
+        table.composite_indexes = Vec::new();
+        // Retention changes what nodes keep, not the rows.
+        table.history = Default::default();
+        table
+            .columns
+            .columns
+            .sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+        for column in &mut table.columns.columns {
+            if !table.branch_by.contains(&column.name) {
+                column.default = None;
             }
+            column.merge_strategy = None;
         }
-        schema
-    };
-    normalize(left) == normalize(right)
+    }
+    schema
 }
 
 pub(super) fn connect_compatible_schemas(

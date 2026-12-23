@@ -107,6 +107,21 @@ const examples = [
   ],
 ] as const;
 
+/**
+ * Examples whose schema changed after the issuer drop: their current version,
+ * one migration without steps past `toHash`, and the composite indexes it adds.
+ */
+const laterIndexes: Record<
+  string,
+  { current: string; table: string; compositeIndexes: string[][] } | undefined
+> = {
+  "examples/band-chat/apps/react-hono-betterauth": {
+    current: "c2080309137b270dd6929d835c560295d927491d194717b3283c1307bdff5a7b",
+    table: "messages",
+    compositeIndexes: [["roomId", "$createdAt"]],
+  },
+};
+
 type Compiled = { current: string } & ClientMigrations;
 
 function compiled(appFile: string | object): Compiled {
@@ -141,13 +156,19 @@ describe("shipped Better Auth issuer-removal histories", () => {
     "keeps the exact connected upgrade for %s",
     (directory, fromHash, toHash, historyDigest) => {
       const bundle = compiled(readFileSync(join(root, directory, "jazz.app.json"), "utf8"));
-      expect(bundle.current).toBe(toHash);
-      expect(bundle.schemas.map((v) => v.hash).sort()).toEqual([fromHash, toHash].sort());
+      const later = laterIndexes[directory];
+      expect(bundle.current).toBe(later?.current ?? toHash);
+      expect(bundle.schemas.map((v) => v.hash).sort()).toEqual(
+        [fromHash, toHash, ...(later ? [later.current] : [])].sort(),
+      );
       const fromVersion = bundle.schemas.find((v) => v.hash === fromHash)!;
       expect(createHash("sha256").update(JSON.stringify(fromVersion.schema)).digest("hex")).toBe(
         historyDigest,
       );
-      expect(bundle.migrations).toEqual([{ fromHash, toHash, forward: issuerDrop }]);
+      expect(bundle.migrations).toEqual([
+        { fromHash, toHash, forward: issuerDrop },
+        ...(later ? [{ fromHash: toHash, toHash: later.current, forward: [] }] : []),
+      ]);
       const from = versionOf(bundle, fromHash);
       const to = versionOf(bundle, toHash);
       const { better_auth_account: account, ...unchanged } = from;
@@ -165,6 +186,13 @@ describe("shipped Better Auth issuer-removal histories", () => {
           },
         }),
       );
+      if (later) {
+        const { [later.table]: table, ...rest } = strip(to);
+        expect(strip(versionOf(bundle, later.current))).toEqual({
+          ...rest,
+          [later.table]: { ...table, composite_indexes: later.compositeIndexes },
+        });
+      }
       // Password/provider/account/user coordinates remain in the migrated view.
       for (const name of ["password", "providerId", "accountId", "userId"]) {
         expect(to.better_auth_account!.columns.find((column) => column.name === name)).toEqual(
@@ -276,7 +304,8 @@ describe("Better Auth issuer-era histories carried over from before the files", 
       expect(sha256(sortedKeys({ tables: withoutRelations(snapshot) }))).toBe(historyDigest);
 
       // The shipped app is the snapshot minus the dropped issuer column, with
-      // every relation the snapshot recorded.
+      // every relation the snapshot recorded (and any index added since).
+      const later = laterIndexes[directory];
       const { better_auth_account: account, ...unchanged } = snapshot;
       expect(testApp(appFile).wasmSchema).toEqual(
         withoutEmptyRelations({
@@ -285,9 +314,15 @@ describe("Better Auth issuer-era histories carried over from before the files", 
             ...account!,
             columns: account!.columns.filter((column) => column.name !== "issuer"),
           },
+          ...(later && {
+            [later.table]: {
+              ...unchanged[later.table]!,
+              composite_indexes: later.compositeIndexes,
+            },
+          }),
         }),
       );
-      expect(bundle.current).toBe(toHash);
+      expect(bundle.current).toBe(later?.current ?? toHash);
     },
   );
 });

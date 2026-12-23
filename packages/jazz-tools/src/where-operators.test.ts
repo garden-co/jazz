@@ -15,6 +15,8 @@ describe("where operator discovery", () => {
       "eq",
       "ne",
       "contains",
+      "startsWith",
+      "endsWith",
       "in",
       "notIn",
       "isNull",

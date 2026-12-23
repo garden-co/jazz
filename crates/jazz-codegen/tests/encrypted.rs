@@ -167,7 +167,6 @@ fn a_client_from_bindings_reads_the_same_declarations() {
 /// `mergeFn` in the schema (so the same hash and merge table) and the entry's
 /// `merge`, which the client builds the sealed type from, and the code
 /// reads and writes the column as a string.
-#[cfg(feature = "e2ee-text-merge")]
 #[test]
 fn an_encrypted_text_column_round_trips_through_the_bindings() {
     use jazz::tools::public_schema::{ColumnMergeStrategy, TextMerge};

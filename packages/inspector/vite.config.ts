@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { defineConfig, type UserConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { embeddedInspectorFiles } from "./embedded-build";
 
 const sealedWasmPackage = process.env.JAZZ_CORRECTNESS_WASM_PACKAGE;
 if (process.env.JAZZ_CORRECTNESS_ARTIFACT_RUN === "1" && !sealedWasmPackage)
@@ -25,7 +26,7 @@ export default defineConfig(({ mode }): UserConfig => {
         "cannot rebuild the embedded inspector while test consumers share its assets",
       );
     return {
-      plugins: [react()],
+      plugins: [react(), embeddedInspectorFiles()],
       resolve: { alias: sealedWasmAlias },
       base: "./",
       worker: { format: "es" },

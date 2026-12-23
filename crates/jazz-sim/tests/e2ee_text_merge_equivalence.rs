@@ -72,10 +72,6 @@
 //! `JAZZ_E2EE_MERGE_FUZZ_SEED=<n>` replays one seed (a failure prints it,
 //! with its configuration and every step).
 
-// Behind the `e2ee-text-merge` gate (this crate's feature): CI runs it in its
-// own gate-on step, so the workspace build keeps testing the gate off.
-#![cfg(feature = "e2ee-text-merge")]
-
 use std::cell::{Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
@@ -164,6 +160,7 @@ fn schema(encrypted: bool, config: Config) -> JazzSchema {
         indexed_columns: None,
         composite_indexes: Vec::new(),
         policies: policies.with_select(read),
+        sharding: None,
         branch_by: branch_by.into_iter().map(Into::into).collect(),
         history: Default::default(),
     };

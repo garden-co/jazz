@@ -21,11 +21,11 @@ pub const MAX_POLICY_EXPRESSION_NODES: usize = 16_384;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyExpressionLimitError {
     /// Stable protocol-limit name.
-    pub limit: &'static str,
+    limit: &'static str,
     /// Configured inclusive boundary.
-    pub max: usize,
+    max: usize,
     /// First observed value outside the boundary.
-    pub actual: usize,
+    actual: usize,
 }
 
 impl std::fmt::Display for PolicyExpressionLimitError {
@@ -51,7 +51,7 @@ pub struct PolicyExpressionBudget {
 
 impl PolicyExpressionBudget {
     /// Counts one node at `depth` (the root is depth 1).
-    pub fn enter(&mut self, depth: usize) -> Result<(), PolicyExpressionLimitError> {
+    pub(crate) fn enter(&mut self, depth: usize) -> Result<(), PolicyExpressionLimitError> {
         if depth > MAX_POLICY_EXPRESSION_DEPTH {
             return Err(PolicyExpressionLimitError {
                 limit: "MAX_POLICY_EXPRESSION_DEPTH",
@@ -72,7 +72,7 @@ impl PolicyExpressionBudget {
 
     /// Refuses a declared child count the remaining node budget cannot hold,
     /// before any child is read or allocated.
-    pub fn reserve(&self, children: usize) -> Result<(), PolicyExpressionLimitError> {
+    pub(crate) fn reserve(&self, children: usize) -> Result<(), PolicyExpressionLimitError> {
         if children > MAX_POLICY_EXPRESSION_NODES - self.nodes {
             return Err(PolicyExpressionLimitError {
                 limit: "MAX_POLICY_EXPRESSION_NODES",

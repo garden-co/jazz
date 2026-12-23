@@ -2,17 +2,22 @@
 // Shrink the browser WASM's name section without losing function names.
 //
 // Release builds keep the name section (`wasm-opt -g`) so stack traces and
-// profiles show Rust function names. wasm-bindgen writes those names with the
-// legacy mangling hash still attached, e.g.
-// `jazz_db::db::Db::insert::h1f0c…`. The hash is
-// random hex that names nothing a reader can use, and since gzip and Brotli
-// cannot compress it, it costs about 2% of the shipped bundle. This drops only
-// that suffix; every name stays readable. Names may then repeat (one per
-// monomorphization), which the name section allows.
+// profiles show Rust function names. Those names carry hashes that name
+// nothing a reader can use: the legacy mangling's suffix
+// (`jazz_db::db::Db::insert::h1f0c…`), or, with v0 mangling, a disambiguator
+// after every crate name (`jazz_db[405d24ad9e1d6810]::db::Db>::insert`).
+// Gzip and Brotli compress them poorly. This drops only those hashes; every
+// name stays readable. Names may then repeat (one per monomorphization, or
+// one per version of a crate), which the name section allows.
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const LEGACY_HASH_SUFFIX = /::h[0-9a-f]{16}$/;
+// A v0 crate disambiguator: a non-zero 64-bit value printed as lowercase hex
+// without leading zeros (1 to 16 digits), after a crate name and before its
+// path (rustc-demangle's `print_path`, crate root). A repeat marker such as
+// `[1]` at the end of a name is not followed by `::` and is kept.
+const CRATE_DISAMBIGUATOR = /(?<=[A-Za-z0-9_])\[[1-9a-f][0-9a-f]{0,15}\](?=::)/g;
 const CUSTOM_SECTION = 0;
 const FUNCTION_NAMES = 1;
 
@@ -62,7 +67,9 @@ function stripFunctionNames(subsection) {
     if (offset + length > subsection.length) throw new Error("truncated function name");
     const name = decoder.decode(subsection.subarray(offset, offset + length));
     offset += length;
-    const stripped = encoder.encode(name.replace(LEGACY_HASH_SUFFIX, ""));
+    const stripped = encoder.encode(
+      name.replace(LEGACY_HASH_SUFFIX, "").replace(CRATE_DISAMBIGUATOR, ""),
+    );
     parts.push(writeU32(index), writeU32(stripped.length), stripped);
   }
   if (offset !== subsection.length) throw new Error("malformed function-name subsection");
@@ -84,7 +91,7 @@ function stripNameSection(payload, nameEnd) {
   return concat(parts);
 }
 
-/** Return `module` with legacy Rust symbol hashes removed from function names. */
+/** Return `module` with Rust symbol hashes removed from function names. */
 export function stripSymbolHashes(module) {
   const bytes = module instanceof Uint8Array ? module : new Uint8Array(module);
   const parts = [bytes.subarray(0, 8)];

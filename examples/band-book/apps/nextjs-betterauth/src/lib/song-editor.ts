@@ -16,7 +16,7 @@ import type { Command, EditorState, Plugin } from "prosemirror-state";
  * The song sheet editor's document model: CommonMark, as `prosemirror-markdown`
  * defines it, so what people edit is exactly what the Markdown column can hold.
  */
-export const sheetSchema = schema;
+const sheetSchema = schema;
 
 // #region rich-text-parse
 /** Reads a song sheet's stored Markdown into an editor document. */
@@ -100,7 +100,7 @@ function blockActive(type: NodeType, attrs?: Record<string, unknown>) {
 /** Wraps the selection in a link, or removes the link it is in. */
 /** Whether `href` is safe to link to: web and mail links, and links within
  * the app. Anything else (`javascript:`, `data:`) runs code or hides it. */
-export function isSafeHref(href: string): boolean {
+function isSafeHref(href: string): boolean {
   const trimmed = href.trim();
   if (/^(\/|#|\?)/.test(trimmed)) return true;
   try {

@@ -155,7 +155,7 @@ mod unique_items {
         }
     }
 
-    pub(super) fn unique(items: &[Value]) -> bool {
+    fn unique(items: &[Value]) -> bool {
         let mut buckets: HashMap<u64, Vec<&Value>> = HashMap::with_capacity(items.len());
         for item in items {
             let bucket = buckets.entry(value_hash(item)).or_default();

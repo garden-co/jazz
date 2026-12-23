@@ -36,25 +36,38 @@ fn page(bencher: divan::Bencher, rows: usize, policy: Policy, page: Page) {
 
 /// A workspace's newest 50 pages with an explicit allow-all policy: the
 /// baseline the permissioned list is compared against.
-#[divan::bench(args = [100_000], sample_count = 3, sample_size = 1)]
+///
+/// Sampling (the same for every page benchmark here): the table is seeded
+/// once; each sample reopens it in a fresh runtime and prepares the page as
+/// an untimed input, then times that runtime's first read (`sample_size =
+/// 1`), so every sample is a cold read. One such read takes a few hundred
+/// microseconds and varies from run to run, so it takes 50 samples, each in
+/// its own runtime, for the result to hold still.
+#[divan::bench(args = [100_000], sample_count = 50, sample_size = 1)]
 fn band_book_workspace_pages_unrestricted(bencher: divan::Bencher, rows: usize) {
     page(bencher, rows, Policy::Unrestricted, Page::Org(0));
 }
 
 /// The same workspace page list under "own pages OR admitted workspace".
-#[divan::bench(args = [100_000], sample_count = 3, sample_size = 1)]
+/// Sampled as `band_book_workspace_pages_unrestricted`: 50 cold reads, each
+/// in its own freshly reopened runtime.
+#[divan::bench(args = [100_000], sample_count = 50, sample_size = 1)]
 fn band_book_workspace_pages(bencher: divan::Bencher, rows: usize) {
     page(bencher, rows, Policy::OwnerOrOrg, Page::Org(0));
 }
 
-/// "My pages" under the owner-only policy.
-#[divan::bench(args = [100_000], sample_count = 3, sample_size = 1)]
+/// "My pages" under the owner-only policy. Sampled as
+/// `band_book_workspace_pages_unrestricted`: 50 cold reads, each in its own
+/// freshly reopened runtime.
+#[divan::bench(args = [100_000], sample_count = 50, sample_size = 1)]
 fn band_book_my_pages(bencher: divan::Bencher, rows: usize) {
     page(bencher, rows, Policy::Owner, Page::Owner(QUERY_OWNER));
 }
 
 /// Open the permissioned workspace page list live, through its first result.
-#[divan::bench(args = [100_000], sample_count = 3, sample_size = 1)]
+/// Sampled as `band_book_workspace_pages_unrestricted`: 50 cold
+/// subscriptions, each in its own freshly reopened runtime.
+#[divan::bench(args = [100_000], sample_count = 50, sample_size = 1)]
 fn band_book_workspace_pages_live(bencher: divan::Bencher, rows: usize) {
     let fixture = Fixture::new(rows, Policy::OwnerOrOrg);
     bencher
@@ -64,7 +77,13 @@ fn band_book_workspace_pages_live(bencher: divan::Bencher, rows: usize) {
 
 /// A device reconnects with an edit to a song sheet nobody else touched: the
 /// authority applies the write as is (the text merge fast path).
-#[divan::bench(sample_count = 10, sample_size = 1)]
+///
+/// Sampling (the same for both text merge benchmarks): each sample builds a
+/// fresh band as an untimed input and times its one reconnect (`sample_size
+/// = 1`). One reconnect takes a millisecond or two and varies from run to
+/// run, so it takes 50 samples, each on its own band, for the result to
+/// hold still.
+#[divan::bench(sample_count = 50, sample_size = 1)]
 fn band_book_text_fast_path(bencher: divan::Bencher) {
     bencher
         .with_inputs(text_merge::fast_path)
@@ -72,8 +91,9 @@ fn band_book_text_fast_path(bencher: divan::Bencher) {
 }
 
 /// Two devices edited the same paragraph offline; the second to reconnect
-/// has its write merged with the first.
-#[divan::bench(sample_count = 10, sample_size = 1)]
+/// has its write merged with the first. Sampled as
+/// `band_book_text_fast_path`: 50 reconnects, each on a fresh band.
+#[divan::bench(sample_count = 50, sample_size = 1)]
 fn band_book_text_concurrent_paragraph(bencher: divan::Bencher) {
     bencher
         .with_inputs(text_merge::concurrent_paragraph)

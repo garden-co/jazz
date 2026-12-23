@@ -40,12 +40,12 @@ describe("finite concurrent local write convergence", () => {
           backendSecret: randomUUID(),
         };
         let server = await startLocalJazzServer({ ...settings, schema: app, permissions });
-        // Each editor is an app's own Jazz (createJazz) in front of the core.
+        // Each editor is a client of an app's own Jazz (createJazz) in front of the core.
         const sessions: TestJazz[] = [];
         async function open() {
           const session = await startTestJazz({ app, permissions: permissionsFile, core: server });
           sessions.push(session);
-          return session.jazz.db;
+          return (await session.jazz.createClient()).db;
         }
         try {
           await deploy({ ...settings, app, permissions: permissionsFile, serverUrl: server.url });

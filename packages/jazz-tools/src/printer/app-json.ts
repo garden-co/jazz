@@ -10,12 +10,14 @@ export interface ColumnObject {
   optional?: boolean;
   default?: unknown;
   merge?: string;
+  /** A text column's merge-function version pin (SPEC 4 §4.3); 1 is the default. */
+  mergeFn?: unknown;
   references?: string;
   transform?: string;
   $comment?: string;
 }
 
-export type RelationJson =
+type RelationJson =
   | { rel: string; column: string; $comment?: string }
   | { reverse: string; relation: string; $comment?: string };
 
@@ -30,6 +32,7 @@ export interface TableJson {
   };
   indexes?: (string | string[])[];
   branchBy?: string[];
+  sharding?: import("../drivers/types.js").ShardingRule;
   history?: "latest";
   computed?: Record<string, { type: string; from: string[] }>;
   $comment?: string;
@@ -54,9 +57,16 @@ export type MigrateOpJson =
 export interface AppJson {
   format: 1;
   tables: Record<string, TableJson>;
-  history?: Record<string, { tables: Record<string, TableJson>; $comment?: string }>;
+  history?: Record<
+    string,
+    { tables: Record<string, TableJson>; systemTablesVersion?: number; $comment?: string }
+  >;
   migrations?: MigrationJson[];
+  /** The current version's system tables version; left out at the first. */
+  systemTablesVersion?: number;
   transforms?: Record<string, { stored: ColumnJson; view: ColumnJson }>;
+  /** The merge-function version new text columns take; 1 is the default. */
+  defaultMergeFn?: unknown;
   /** App-wide encryption settings from the app file. */
   encryption?: Record<string, unknown>;
 }
@@ -70,6 +80,8 @@ export type PolicyJson =
 
 export interface TablePoliciesJson {
   read?: PolicyJson;
+  /** Who may read past versions (SPEC 7.6): `"true"`, `"false"` or a rule. */
+  readHistory?: PolicyJson;
   insert?: PolicyJson;
   update?: PolicyJson | { old: PolicyJson; new: PolicyJson };
   delete?: PolicyJson;

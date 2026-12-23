@@ -16,7 +16,7 @@ interface DevtoolsContextValue {
   runtime: InspectorRuntime;
 }
 
-export const DevtoolsContext = createContext<DevtoolsContextValue | null>(null);
+const DevtoolsContext = createContext<DevtoolsContextValue | null>(null);
 
 export function DevtoolsProvider({
   children,

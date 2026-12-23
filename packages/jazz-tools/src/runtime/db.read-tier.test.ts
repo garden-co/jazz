@@ -12,6 +12,8 @@ import { RuntimeSource, type RuntimeClientContext } from "./runtime-source.js";
 import type { RuntimeSubscriptionDelta, WasmSchema } from "../drivers/types.js";
 import type { DbSubscriptionCallbacks as PublicDbSubscriptionCallbacks } from "../index.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
+import { positionMs, withAnsweredAt } from "./as-of.js";
+import { unreadableRows, withUnreadable } from "../encryption/unreadable.js";
 
 const schema: WasmSchema = {
   todos: {
@@ -673,5 +675,124 @@ describe("Db reads count toward their client's server demand", () => {
 
     await db.all(query(), { tier: ReadTier.LocalFirst, firstLoadRemoteWaitMs: 50 });
     expect(calls).toEqual(["start", "end"]);
+  });
+});
+
+describe("Db reads as of a past time", () => {
+  // A commit position: 2026-11-01T09:00:00.000Z, counter 7.
+  const position = (1_793_523_600_000 - 1_735_689_600_000) * 1024 + 7;
+  const answeredMs = positionMs(position);
+
+  async function dbWith(client: ReturnType<typeof makeClient>) {
+    const db = await createDbWithRuntimeSource(
+      { appId: "as-of", serverUrl: "https://example.test", adminSecret: "test-admin-secret" },
+      new TestRuntimeSource(client),
+    );
+    dbs.push(db);
+    return db;
+  }
+
+  function answering(client: ReturnType<typeof makeClient>, at: number | undefined) {
+    const rows = [
+      { id: "22222222-2222-2222-2222-222222222222", values: [{ type: "Text", value: "then" }] },
+    ];
+    client.query.mockResolvedValueOnce(at === undefined ? rows : withAnsweredAt(rows, at));
+  }
+
+  it("reads the server once as of the time, and says the time it was read as of", async () => {
+    const client = makeClient();
+    const db = await dbWith(client);
+    answering(client, position);
+
+    const { rows, asOf } = await db.allAsOf(query(), new Date(answeredMs - 1_000));
+
+    expect(publicationTitles(rows)).toEqual(["then"]);
+    expect(asOf).toEqual(new Date(answeredMs - 1_000));
+    expect(client.query.mock.calls[0]?.[1]).toMatchObject({
+      tier: "remote",
+      asOfMs: answeredMs - 1_000,
+    });
+  });
+
+  it("reports the server's settled time for a later request", async () => {
+    const client = makeClient();
+    const db = await dbWith(client);
+    answering(client, position);
+
+    const result = await db.allAsOf(query(), answeredMs + 60_000);
+
+    expect(result.asOf).toEqual(new Date(answeredMs));
+    expect((result as unknown as { position: number }).position).toBe(position);
+    expect(Object.keys(result)).toEqual(["rows", "asOf"]);
+  });
+
+  it("answers oneAsOf with a row and its time", async () => {
+    const client = makeClient();
+    const db = await dbWith(client);
+    answering(client, position);
+
+    const { row, asOf } = await db.oneAsOf(query(), answeredMs);
+
+    expect(row?.title).toBe("then");
+    expect(asOf).toEqual(new Date(answeredMs));
+  });
+
+  it("names the rows it left out as undecryptable, as any read does", async () => {
+    const client = makeClient();
+    const db = await dbWith(client);
+    const left = {
+      table: "todos",
+      id: "33333333-3333-3333-3333-333333333333",
+      column: "title",
+      code: "key-unavailable",
+    } as const;
+    client.query.mockResolvedValueOnce(withAnsweredAt(withUnreadable([], [left]), position));
+
+    const { rows } = await db.allAsOf(query(), answeredMs);
+
+    expect(rows).toEqual([]);
+    expect(unreadableRows(rows)).toEqual([left]);
+  });
+
+  it("refuses an answer that names no time: the server read the present", async () => {
+    const client = makeClient();
+    const db = await dbWith(client);
+    answering(client, undefined);
+
+    await expect(db.allAsOf(query(), answeredMs)).rejects.toThrow(/too old to support asOf/);
+  });
+
+  it("refuses a time that names no moment", async () => {
+    const client = makeClient();
+    const db = await dbWith(client);
+    for (const asOf of [-1, Number.NaN, new Date("not a date"), "2026-11-01"]) {
+      await expect(db.allAsOf(query(), asOf as never)).rejects.toThrow(
+        /asOf must be a Date or a non-negative number/,
+      );
+    }
+    expect(client.query).not.toHaveBeenCalled();
+  });
+
+  it("refuses at once on a Db with no server, rather than wait for one", async () => {
+    const client = makeClient();
+    const db = await createDbWithRuntimeSource(
+      { appId: "as-of", adminSecret: "test-admin-secret" },
+      new TestRuntimeSource(client),
+    );
+    dbs.push(db);
+
+    await expect(db.allAsOf(query(), answeredMs)).rejects.toThrow(/needs a server/);
+    await expect(db.oneAsOf(query(), answeredMs)).rejects.toThrow(/needs a server/);
+    expect(client.query).not.toHaveBeenCalled();
+  });
+
+  it("refuses asOf as an option of a read of the present or a subscription", async () => {
+    const client = makeClient();
+    const db = await dbWith(client);
+    const options = { asOf: answeredMs } as never;
+    await expect(db.all(query(), options)).rejects.toThrow(/db\.allAsOf/);
+    expect(() => db.subscribe(query(), () => undefined, options)).toThrow(/db\.allAsOf/);
+    expect(client.query).not.toHaveBeenCalled();
+    expect(client.subscribe).not.toHaveBeenCalled();
   });
 });

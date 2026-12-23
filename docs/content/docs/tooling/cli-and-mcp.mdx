@@ -127,10 +127,13 @@ the end is refused too: the row's `$large.size` says where the end is.
 | `limit`   | Rows to answer with: 100 by default, at most 1000. The answer says `truncated` when more matched                     |
 | `offset`  | Rows to skip, for paging                                                                                             |
 
-The operators are `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `contains`, `in` and `notIn` (with an
+The operators are `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `contains`, `startsWith`, `endsWith`, `in` and `notIn` (with an
 array), and `isNull` (with a boolean); which ones apply depends on the column's type. Values are
 JSON: timestamps as ISO strings, 64-bit integers as strings, and bytes as `{ "$bytes": "<base64>" }`.
 Any other key is refused. A token can't filter or sort by a column that is redacted for agents.
+
+A column your app encrypts end to end reads as `"[encrypted]"`, since the backend holds no keys. You can't
+filter, sort or write by it, and its table's `history` isn't supported yet. `schema` marks it `"encrypted": true`.
 
 Add `--as <user>` (your backend's user ID) to `query`, `get`, `insert`, `update`, `delete`,
 `explain` and `link` to run under that user's permissions, seeing and writing what they could.

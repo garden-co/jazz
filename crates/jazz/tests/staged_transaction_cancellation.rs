@@ -355,7 +355,7 @@ fn a_write_as_another_identity_commits_independently() {
         "notes",
         body("carol's"),
         InsertOptions {
-            identity: WriteIdentity::Session(carol),
+            identity: WriteIdentity::session(carol, Default::default()),
             ..Default::default()
         },
     ))

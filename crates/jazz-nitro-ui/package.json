@@ -40,7 +40,7 @@
     "specs": "pnpm dlx nitrogen@1.0.0-alpha.nightly.137.gd4793c40b8b8 . --out nitrogen/generated",
     "stage": "node scripts/stage.mjs",
     "test": "node --experimental-strip-types --test test/*.test.*",
-    "typecheck": "pnpm specs >/dev/null && tsc --noEmit"
+    "typecheck": "pnpm specs >/dev/null && tsrs --noEmit"
   },
   "dependencies": {
     "jazz-rn": "workspace:*"

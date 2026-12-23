@@ -14,6 +14,7 @@ use jazz_e2ee::protocol::account::{
 use jazz_e2ee::protocol::derive::{RecoveryKeys, RecoverySecret};
 use jazz_e2ee::protocol::device_account::DeviceAccountIdentity;
 use jazz_e2ee::protocol::domain::{AccountDomain, AppDomain};
+use jazz_e2ee::protocol::post_quantum::ClassicalKeys;
 use jazz_e2ee::protocol::records::account::{AccountSealingKey, RecoveryRoot};
 use jazz_e2ee::protocol::{Accepted, Position, ProtocolResult, ids};
 use jazz_e2ee::registry::Registry;
@@ -127,6 +128,8 @@ pub fn sealing_key_record(
 pub struct Ledger {
     pub public: PublicAccountLedger,
     pub private: PrivateAccountLedger,
+    /// The stage replays and writes go by (§2.13): `accept` by default.
+    pub stage: ClassicalKeys,
     next: u64,
 }
 
@@ -135,6 +138,7 @@ impl Ledger {
         Self {
             public: PublicAccountLedger::new(account, Position(0)),
             private: PrivateAccountLedger::new(Position(0)),
+            stage: ClassicalKeys::Accept,
             next: 1,
         }
     }
@@ -207,7 +211,9 @@ impl Ledger {
     }
 
     pub fn replay<'a>(&'a self, env: &'a Env) -> AccountReplay<'a> {
-        AccountReplay::new(&self.public, &env.domain, &env.registry).unwrap()
+        AccountReplay::new(&self.public, &env.domain, &env.registry)
+            .unwrap()
+            .with_stage(self.stage)
     }
 
     pub fn state(&self, env: &Env) -> AccountState {
@@ -221,14 +227,14 @@ impl Ledger {
         (state, evidence)
     }
 
-    /// The account key `device` obtains at the cut.
+    /// The account key `device` obtains at the cut, with every sealing key
+    /// it holds.
     pub fn acquire(&self, env: &Env, device: &LocalDevice) -> ProtocolResult<AccountKey> {
         let replay = self.replay(env);
         let state = replay.current()?.expect("a root");
         let private = verify_private(&replay, &state, &self.private)?;
-        AccountKeyEvidence::new(&replay, &state, &private)
-            .unwrap()
-            .acquire(&device.id, std::slice::from_ref(&device.sealing))
+        AccountKeyEvidence::new(&replay, &state, &private)?
+            .acquire(&device.id, &device.sealing_pairs())
     }
 
     /// The challenge, proof and approval of `requester` by `approver`, each
@@ -241,16 +247,26 @@ impl Ledger {
         requester: &mut LocalDevice,
         rng: &mut TestRandom,
     ) -> (Position, ApprovalRecords) {
-        let key = self.acquire(env, approver).unwrap();
+        self.try_approve(env, approver, requester, rng).unwrap()
+    }
+
+    /// [`Self::approve`], or the first step's error.
+    pub fn try_approve(
+        &mut self,
+        env: &Env,
+        approver: &LocalDevice,
+        requester: &mut LocalDevice,
+        rng: &mut TestRandom,
+    ) -> ProtocolResult<(Position, ApprovalRecords)> {
+        let key = self.acquire(env, approver)?;
         let writer = env.writer();
         let state = self.state(env);
-        let challenge =
-            build::challenge(&writer, &state, approver, &requester.request(), rng).unwrap();
+        let challenge = build::challenge(&writer, &state, approver, &requester.request(), rng)?;
         let at = self.next();
         self.private
             .challenges
             .push(Accepted::new(at, challenge.challenge.clone()));
-        let proof = build::respond(&writer, &state, requester, &challenge.challenge, rng).unwrap();
+        let proof = build::respond(&writer, &state, requester, &challenge.challenge, rng)?;
         let at = self.next();
         self.private.proofs.push(Accepted::new(at, proof.clone()));
         let records = build::approve(
@@ -262,11 +278,10 @@ impl Ledger {
             &requester.request(),
             &key,
             rng,
-        )
-        .unwrap();
+        )?;
         let at = self.next();
         self.accept_approval(at, &records);
-        (at, records)
+        Ok((at, records))
     }
 
     pub fn accept_approval(&mut self, at: Position, records: &ApprovalRecords) {
@@ -290,12 +305,23 @@ impl Ledger {
         target: RotationTarget,
         rng: &mut TestRandom,
     ) -> (Position, RotationRecords) {
-        let key = self.acquire(env, author).unwrap();
+        self.try_rotate(env, author, target, rng).unwrap()
+    }
+
+    /// [`Self::rotate`], or its error.
+    pub fn try_rotate(
+        &mut self,
+        env: &Env,
+        author: &LocalDevice,
+        target: RotationTarget,
+        rng: &mut TestRandom,
+    ) -> ProtocolResult<(Position, RotationRecords)> {
+        let key = self.acquire(env, author)?;
         let state = self.state(env);
-        let records = build::rotate(&env.writer(), &state, author, &key, &target, rng).unwrap();
+        let records = build::rotate(&env.writer(), &state, author, &key, &target, rng)?;
         let at = self.next();
         self.accept_rotation(at, &records);
-        (at, records)
+        Ok((at, records))
     }
 
     pub fn accept_rotation(&mut self, at: Position, records: &RotationRecords) {
@@ -313,6 +339,11 @@ impl Ledger {
         self.public
             .account_keys
             .push(Accepted::new(at, records.account_key.clone()));
+        if let Some(classical) = &records.classical_account_key {
+            self.public
+                .account_keys
+                .push(Accepted::new(at, classical.clone()));
+        }
     }
 
     /// Registers `recovery` by `signer` and delivers `key` to it, in two

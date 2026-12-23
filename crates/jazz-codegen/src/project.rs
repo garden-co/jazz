@@ -10,6 +10,77 @@ use crate::bindings::{self, Staleness};
 use crate::{App, Lang};
 use jazz::tools::deployment::artifact::{self, APP_FILE, PERMISSIONS_FILE};
 
+/// Why a command refused: its message, and for a refusal callers must tell
+/// apart without reading it, a JavaScript `error.code` for the bindings.
+/// Reads as the message (`&str`), so callers that only print it don't
+/// change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectError {
+    message: String,
+    code: Option<&'static str>,
+}
+
+impl ProjectError {
+    /// The bindings' `error.code`, when the refusal has one: system
+    /// policies newer than this Jazz derives.
+    pub fn code(&self) -> Option<&'static str> {
+        self.code
+    }
+
+    fn from_artifact(error: artifact::ArtifactError) -> Self {
+        Self {
+            code: (error.kind() == artifact::ArtifactErrorKind::UnsupportedSystemPolicies)
+                .then_some(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE),
+            message: error.to_string(),
+        }
+    }
+
+    fn from_codegen(error: crate::CodegenError) -> Self {
+        Self {
+            code: error
+                .is_unsupported_system_policies()
+                .then_some(artifact::system_tables::UNSUPPORTED_SYSTEM_POLICIES_JS_CODE),
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<String> for ProjectError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: None,
+        }
+    }
+}
+
+impl std::ops::Deref for ProjectError {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for ProjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProjectError {}
+
+impl From<ProjectError> for String {
+    fn from(error: ProjectError) -> Self {
+        error.message
+    }
+}
+
+impl PartialEq<String> for ProjectError {
+    fn eq(&self, other: &String) -> bool {
+        self.message == *other
+    }
+}
+
 /// What a command did, for the caller to print.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -150,13 +221,13 @@ pub fn languages_or(
 /// bindings; otherwise regenerate them, unless `tables` changed without a
 /// migration (the bindings hold the only copy of the version to migrate
 /// from), which is refused before any file is written.
-pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, String> {
+pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, ProjectError> {
     let mut outcome = Outcome::default();
     let app_json = read(&dir.join(APP_FILE))?;
-    let app = App::load(&app_json).map_err(|error| error.to_string())?;
+    let app = App::load(&app_json).map_err(ProjectError::from_artifact)?;
     outcome.warnings.extend(app.warnings.iter().cloned());
     if let Some(permissions) = read_optional(&dir.join(PERMISSIONS_FILE))? {
-        artifact::load(&app_json, permissions.as_bytes()).map_err(|error| error.to_string())?;
+        artifact::load(&app_json, permissions.as_bytes()).map_err(ProjectError::from_artifact)?;
     }
     let mut stale = Vec::new();
     // Current by their source and format; plain `generate` still rewrites
@@ -185,7 +256,8 @@ pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, 
                     "{}: {}",
                     shown(&path),
                     Staleness::SchemaChanged.message(lang)
-                ));
+                )
+                .into());
             }
             Some(Staleness::Unreadable(why)) if !check => {
                 outcome.warnings.push(format!(
@@ -207,14 +279,15 @@ pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, 
                 skipped.push(format!("{}: {error}", shown(&path)));
                 continue;
             }
-            Err(error) => return Err(format!("{}: {error}", shown(&path))),
+            Err(error) => return Err(format!("{}: {error}", shown(&path)).into()),
         };
         if check {
             return Err(match staleness {
                 // "no <file>: …" names the file already.
                 Staleness::Missing => Staleness::Missing.message(selected.lang),
                 other => format!("{}: {}", shown(&path), other.message(selected.lang)),
-            });
+            }
+            .into());
         }
         generated.push((selected.lang, path, text));
     }
@@ -237,7 +310,7 @@ pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, 
     if !skipped.is_empty() {
         // Some other language must be the app's.
         if current == 0 && generated.is_empty() {
-            return Err(skipped.join("\n"));
+            return Err(skipped.join("\n").into());
         }
         outcome.warnings.extend(
             skipped
@@ -260,7 +333,11 @@ pub fn generate(dir: &Path, langs: &[Selected], check: bool) -> Result<Outcome, 
 /// Write the migration from the version `dir`'s committed bindings were
 /// generated from to its edited `tables`, named `name`, and regenerate the
 /// bindings in each of `langs` once the migration has no TODOs left.
-pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<Outcome, String> {
+pub fn migrations_create(
+    dir: &Path,
+    langs: &[Selected],
+    name: &str,
+) -> Result<Outcome, ProjectError> {
     let mut outcome = Outcome::default();
     let app_path = dir.join(APP_FILE);
     let app_json = read(&app_path)?;
@@ -274,6 +351,18 @@ pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<O
         }
     }
     let Some((lang, text)) = committed else {
+        // No version to migrate from, but the app still moves to the newest
+        // system policies, as every `migrations create` moves it.
+        if let Some(&Selected { lang, .. }) = langs.first() {
+            let created = crate::migrations::create(lang, &app_json, None, name)
+                .map_err(ProjectError::from_codegen)?;
+            if created.app.as_bytes() != app_json.as_slice() {
+                std::fs::write(&app_path, &created.app)
+                    .map_err(|error| format!("{}: {error}", shown(&app_path)))?;
+                outcome.changed = true;
+            }
+            outcome.notes.extend(created.note);
+        }
         outcome.notes.push(
             "no committed bindings, so no earlier version to migrate from: run `npx jazz-tools generate`"
                 .into(),
@@ -281,8 +370,10 @@ pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<O
         return Ok(outcome);
     };
     let created = crate::migrations::create(lang, &app_json, Some(&text), name)
-        .map_err(|error| error.to_string())?;
-    if !created.changed {
+        .map_err(ProjectError::from_codegen)?;
+    // Unchanged `tables` may still move an encrypted app to the newest
+    // system policies, which changes the file but adds no version.
+    if !created.changed && created.app.as_bytes() == app_json.as_slice() {
         outcome.notes.push(
             created
                 .note
@@ -294,9 +385,17 @@ pub fn migrations_create(dir: &Path, langs: &[Selected], name: &str) -> Result<O
         .map_err(|error| format!("{}: {error}", shown(&app_path)))?;
     outcome.changed = true;
     outcome.todos = created.todos.clone();
-    outcome
-        .notes
-        .push(format!("wrote migration `{name}` in {}", shown(&app_path)));
+    if created.changed {
+        outcome
+            .notes
+            .push(format!("wrote migration `{name}` in {}", shown(&app_path)));
+    } else {
+        outcome.notes.push(format!(
+            "no schema change to migrate; updated {}",
+            shown(&app_path)
+        ));
+    }
+    outcome.notes.extend(created.note.clone());
     if created.todos.is_empty() {
         let generated = generate(dir, langs, false)?;
         outcome.notes.extend(generated.notes);
@@ -430,6 +529,196 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    const ENCRYPTED: &str = r#"{
+  "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+  "tables": {
+    "notes": {
+      "columns": { "detail": "bytes" },
+      "encryption": { "space": "id", "scope": "notes", "columns": { "detail": "string" } }
+    }
+  }
+}
+"#;
+
+    /// Alice's encrypted app is on the first system tables and system
+    /// policies, and her schema hasn't changed. `migrations create` moves it
+    /// to the newest of both, saying so in one line: the newer tables are a
+    /// new version, reached by a migration with no steps of her own. Run
+    /// again, it has nothing to do.
+    #[test]
+    fn migrations_create_moves_an_unchanged_app_to_newer_system_tables() {
+        let fixture =
+            jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
+        let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+        let dir = dir();
+        let langs = [Lang::TypeScript.into()];
+        let app_path = dir.join(APP_FILE);
+        std::fs::write(&app_path, ENCRYPTED).unwrap();
+        generate(&dir, &langs, false).unwrap();
+
+        let outcome = migrations_create(&dir, &langs, "move").unwrap();
+        assert!(outcome.changed && outcome.todos.is_empty(), "{outcome:?}");
+        let moved = format!(
+            "moved the app to Jazz's system tables version {fixture} and system policies version {policies}"
+        );
+        assert!(outcome.notes.contains(&moved), "{:?}", outcome.notes);
+        let text = std::fs::read_to_string(&app_path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["systemTablesVersion"], fixture);
+        assert_eq!(file["encryption"]["systemPolicies"], policies);
+        assert_eq!(file["migrations"].as_array().unwrap().len(), 1);
+        let app = App::load(text.as_bytes()).unwrap();
+        assert_eq!(app.compiled.schemas.len(), 2);
+
+        let again = migrations_create(&dir, &langs, "again").unwrap();
+        assert!(!again.changed, "{again:?}");
+        assert_eq!(again.notes, ["no schema change to migrate"]);
+        assert_eq!(std::fs::read_to_string(&app_path).unwrap(), text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Alice's encrypted app is on the newest system tables but the first
+    /// system policies, and her schema hasn't changed. `migrations create`
+    /// moves it to the newest policies, saying so, without a new version:
+    /// only `encryption.systemPolicies` changes, and the bindings are
+    /// regenerated. Run again, it has nothing to do.
+    #[test]
+    fn migrations_create_moves_an_unchanged_app_to_newer_system_policies() {
+        let fixture =
+            jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
+        let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+        assert!(policies > 1);
+        let dir = dir();
+        let langs = [Lang::TypeScript.into()];
+        let app_path = dir.join(APP_FILE);
+        let first = ENCRYPTED.replacen(
+            r#""tables""#,
+            &format!(r#""systemTablesVersion": {fixture}, "tables""#),
+            1,
+        );
+        std::fs::write(&app_path, &first).unwrap();
+        generate(&dir, &langs, false).unwrap();
+        let before = App::load(first.as_bytes()).unwrap();
+
+        let outcome = migrations_create(&dir, &langs, "move").unwrap();
+        assert!(outcome.changed && outcome.todos.is_empty(), "{outcome:?}");
+        let moved = format!(
+            "moved the app to Jazz's system tables version {fixture} and system policies version {policies}"
+        );
+        assert!(outcome.notes.contains(&moved), "{:?}", outcome.notes);
+        assert_eq!(outcome.written, [Lang::TypeScript.file()]);
+        let text = std::fs::read_to_string(&app_path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["encryption"]["systemPolicies"], policies);
+        assert!(file.get("migrations").is_none() && file.get("history").is_none());
+        let app = App::load(text.as_bytes()).unwrap();
+        assert_eq!(app.compiled.current, before.compiled.current);
+        let settings = |app: &App| app.compiled.encryption.as_ref().unwrap().settings.clone();
+        assert_eq!(settings(&before).system_policies, 1);
+        assert_eq!(settings(&app).system_policies, policies);
+
+        let again = migrations_create(&dir, &langs, "again").unwrap();
+        assert!(!again.changed, "{again:?}");
+        assert_eq!(again.notes, ["no schema change to migrate"]);
+        assert_eq!(std::fs::read_to_string(&app_path).unwrap(), text);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Alice's encrypted JSON app has no bindings yet, so `migrations create`
+    /// has no version to migrate from. It still moves the app to the newest
+    /// system policies, saying so, and points her at `generate`, which
+    /// never moves it.
+    #[test]
+    fn migrations_create_moves_an_app_without_bindings_to_newer_system_policies() {
+        let fixture =
+            jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
+        let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+        let dir = dir();
+        let langs = [Lang::TypeScript.into()];
+        let app_path = dir.join(APP_FILE);
+        let first = ENCRYPTED.replacen(
+            r#""tables""#,
+            &format!(r#""systemTablesVersion": {fixture}, "tables""#),
+            1,
+        );
+        std::fs::write(&app_path, &first).unwrap();
+
+        let outcome = migrations_create(&dir, &langs, "move").unwrap();
+        assert!(outcome.changed, "{outcome:?}");
+        let moved = format!(
+            "moved the app to Jazz's system tables version {fixture} and system policies version {policies}"
+        );
+        assert_eq!(outcome.notes[0], moved, "{:?}", outcome.notes);
+        assert!(outcome.notes[1].contains("run `npx jazz-tools generate`"));
+        let text = std::fs::read_to_string(&app_path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["encryption"]["systemPolicies"], policies);
+        assert!(file.get("migrations").is_none() && file.get("history").is_none());
+
+        let again = migrations_create(&dir, &langs, "again").unwrap();
+        assert!(!again.changed && again.notes.len() == 1, "{again:?}");
+        assert_eq!(std::fs::read_to_string(&app_path).unwrap(), text);
+
+        // An app without encrypted tables has no system policies to move.
+        let plain = r#"{
+  "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+  "tables": { "notes": { "columns": { "title": "string" } } }
+}
+"#;
+        std::fs::write(&app_path, plain).unwrap();
+        let untouched = migrations_create(&dir, &langs, "plain").unwrap();
+        assert!(!untouched.changed, "{untouched:?}");
+        assert_eq!(std::fs::read_to_string(&app_path).unwrap(), plain);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Alice's encrypted app on the first system policies only gains a
+    /// single-column index: no migration is needed, and `migrations create`
+    /// still moves the app to the newest system policies, saying so.
+    #[test]
+    fn migrations_create_moves_an_index_only_change_to_newer_system_policies() {
+        let fixture =
+            jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
+        let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+        let dir = dir();
+        let langs = [Lang::TypeScript.into()];
+        let app_path = dir.join(APP_FILE);
+        let first = ENCRYPTED
+            .replacen(
+                r#""tables""#,
+                &format!(r#""systemTablesVersion": {fixture}, "tables""#),
+                1,
+            )
+            .replacen(
+                r#""columns": { "detail": "bytes" },"#,
+                r#""columns": { "detail": "bytes", "rank": "int?" },"#,
+                1,
+            );
+        std::fs::write(&app_path, &first).unwrap();
+        generate(&dir, &langs, false).unwrap();
+        let index_only = first.replacen(
+            r#""columns": { "detail": "bytes", "rank": "int?" },"#,
+            r#""columns": { "detail": "bytes", "rank": "int?" }, "indexes": ["rank"],"#,
+            1,
+        );
+        assert_ne!(index_only, first);
+        std::fs::write(&app_path, &index_only).unwrap();
+
+        let outcome = migrations_create(&dir, &langs, "index").unwrap();
+        let moved = format!(
+            "moved the app to Jazz's system tables version {fixture} and system policies version {policies}"
+        );
+        assert!(
+            outcome.notes.iter().any(|note| note.contains(&moved)),
+            "{:?}",
+            outcome.notes
+        );
+        let text = std::fs::read_to_string(&app_path).unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(file["encryption"]["systemPolicies"], policies);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Alice regenerates TypeScript bindings with a dropped column in their history.
     #[test]
     fn typescript_bindings_protect_recorded_history() {
@@ -489,12 +778,34 @@ mod tests {
     }
 
     /// Both commands accept the app file as it is and regenerate the bindings.
+    /// `migrations create` writes no version or migration: at most it moves
+    /// the app to the newest system policies, as every run does, and then
+    /// has already regenerated them.
     fn assert_accepted(dir: &Path, langs: &[Selected]) {
-        assert!(!migrations_create(dir, langs, "edit").unwrap().changed);
-        assert_eq!(
-            generate(dir, langs, false).unwrap().written,
-            [Lang::Rust.file()]
-        );
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(dir.join(APP_FILE)).unwrap()).unwrap()
+        };
+        let without_policies = |mut app: serde_json::Value| {
+            if let Some(settings) = app
+                .get_mut("encryption")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                settings.remove("systemPolicies");
+                if settings.is_empty() {
+                    app.as_object_mut().unwrap().remove("encryption");
+                }
+            }
+            app
+        };
+        let before = read();
+        let created = migrations_create(dir, langs, "edit").unwrap();
+        assert_eq!(without_policies(read()), without_policies(before));
+        let generated = generate(dir, langs, false).unwrap();
+        if created.changed {
+            assert_eq!(generated.current, [Lang::Rust.file()]);
+        } else {
+            assert_eq!(generated.written, [Lang::Rust.file()]);
+        }
         generate(dir, langs, true).unwrap();
     }
 

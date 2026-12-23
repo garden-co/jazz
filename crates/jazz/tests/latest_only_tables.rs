@@ -1,7 +1,8 @@
 //! Latest-only tables (SPEC 4 §4.9, `INV-HIST-26`): a node keeps each row's
 //! newest accepted version and the one it just superseded, and drops older
 //! ones as it writes or receives the next, while a full-history table keeps
-//! them all. Reads, subscriptions and rebases behave as they do on a full
+//! them all; a deleted row keeps only its tombstone once the delete is
+//! accepted. Reads, subscriptions and rebases behave as they do on a full
 //! table. Chunked values, which name versions a latest-only table drops,
 //! are refused.
 //!
@@ -978,4 +979,493 @@ fn latest_only_pruning_preserves_a_cross_shard_decision() {
         server.shard().resolution(part).unwrap(),
         Some(Resolution::Committed(held))
     );
+}
+
+fn delete(db: &Db, table: &str, id: RowUuid) {
+    block_on(db.delete(table, id, Default::default())).unwrap();
+}
+
+/// Reads that keep deleted rows, as a device must hold a row to restore it.
+fn with_deleted() -> ReadOpts {
+    let mut opts = ReadOpts::default();
+    opts.read_view.include_deleted = true;
+    opts
+}
+
+/// Stored bytes of the SQLite file at `path`, compacted (`VACUUM INTO`), so
+/// free pages a delete left behind don't count.
+fn compacted_bytes(path: &Path) -> u64 {
+    let copy = path.with_extension("compacted");
+    let _ = std::fs::remove_file(&copy);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
+    let bytes = std::fs::metadata(&copy).unwrap().len();
+    std::fs::remove_file(&copy).unwrap();
+    bytes
+}
+
+/// A presence payload of `bytes` bytes, under the inline threshold.
+fn payload(n: usize, bytes: usize) -> String {
+    format!("{n:04}{}", "x".repeat(bytes - 4))
+}
+
+/// 64 rows of 48 KiB each (3 MiB) in the latest-only `presence` table,
+/// then every one deleted on the authority. A delete authors no cells, so
+/// its tombstone holds the row as it was: the version it superseded is a
+/// second copy no reader needs, and the table's history ends empty. The
+/// store does not grow past what it held before the deletes. The
+/// full-history `notes` table keeps each deleted row's last version.
+#[test]
+fn deleting_latest_only_rows_keeps_no_history_copy() {
+    const ROWS: u8 = 64;
+    const BYTES: usize = 48 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("authority.sqlite");
+    let db = authority_at(&path);
+    for n in 1..=ROWS {
+        insert(&db, "presence", row(n), &payload(n.into(), BYTES), "0");
+        insert(&db, "notes", row(n), "a", "0");
+    }
+    drop(db);
+    let before = compacted_bytes(&path);
+
+    let db = authority_at(&path);
+    for n in 1..=ROWS {
+        delete(&db, "presence", row(n));
+        delete(&db, "notes", row(n));
+    }
+    assert_eq!(read(&db, "presence", None), []);
+    drop(db);
+    let after = compacted_bytes(&path);
+
+    eprintln!("presence: {before} bytes before the deletes, {after} after");
+    assert_eq!(history_rows(&path, "presence"), 0);
+    assert_eq!(history_rows(&path, "notes"), i64::from(ROWS));
+    // The tombstones keep the payload (a restore without values brings it
+    // back), so the store stays about the size it was, never doubles.
+    assert!(
+        after < before + before / 20,
+        "{after} bytes after deleting, {before} before"
+    );
+}
+
+/// Alice deletes her presence row on her device, Bob watches it. While
+/// her delete is pending her device keeps the settled version under it;
+/// once the authority accepts it, no node keeps a superseded version of
+/// the deleted row.
+///
+/// ```
+/// alice ──delete──► server ──► bob
+/// history of row 1 after sync: 0 on each
+/// ```
+#[test]
+fn an_accepted_latest_only_delete_leaves_no_history_on_any_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["server", "alice", "bob"].map(|name| dir.path().join(format!("{name}.sqlite")));
+    let server = authority_at(&paths[0]);
+    let alice = open_at(1, &paths[1]);
+    let bob = open_at(2, &paths[2]);
+    let _alice_link = link(&alice, &server);
+    let _bob_link = link(&bob, &server);
+    let all = Query::from("presence");
+    let _subs = [&alice, &bob].map(|db| {
+        block_on(db.subscribe(&db.prepare_query(&all).unwrap(), ReadOpts::default())).unwrap()
+    });
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    pump(&server, &[&alice, &bob]);
+    assert_eq!(read(&bob, "presence", None), [("a".into(), "1".into())]);
+
+    delete(&alice, "presence", row(1));
+    assert_eq!(read(&alice, "presence", None), []);
+    pump(&server, &[&alice, &bob]);
+
+    for db in [&server, &alice, &bob] {
+        assert_eq!(read(db, "presence", None), []);
+    }
+    drop((_subs, _alice_link, _bob_link, server, alice, bob));
+    for path in &paths {
+        assert_eq!(history_rows(path, "presence"), 0, "{path:?}");
+    }
+}
+
+/// A deleted presence row comes back with what it held when restored
+/// without values, and with the given ones when restored with them, on
+/// the authority and on a device that syncs it; deleting it again keeps
+/// no history either.
+#[test]
+fn a_deleted_latest_only_row_restores_without_its_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_path = dir.path().join("server.sqlite");
+    let alice_path = dir.path().join("alice.sqlite");
+    let server = authority_at(&server_path);
+    let alice = open_at(1, &alice_path);
+    let _link = link(&alice, &server);
+    let all = Query::from("presence");
+    let _sub =
+        block_on(alice.subscribe(&alice.prepare_query(&all).unwrap(), with_deleted())).unwrap();
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    delete(&server, "presence", row(1));
+    pump(&server, &[&alice]);
+    assert_eq!(read(&alice, "presence", None), []);
+
+    block_on(alice.restore("presence", row(1), None, Default::default())).unwrap();
+    pump(&server, &[&alice]);
+    for db in [&server, &alice] {
+        assert_eq!(read(db, "presence", None), [("a".into(), "1".into())]);
+    }
+
+    delete(&alice, "presence", row(1));
+    pump(&server, &[&alice]);
+    block_on(server.restore(
+        "presence",
+        row(1),
+        Some(cells("b", "2")),
+        Default::default(),
+    ))
+    .unwrap();
+    pump(&server, &[&alice]);
+    for db in [&server, &alice] {
+        assert_eq!(read(db, "presence", None), [("b".into(), "2".into())]);
+    }
+    delete(&server, "presence", row(1));
+    pump(&server, &[&alice]);
+    drop((_sub, _link, server, alice));
+    assert_eq!(history_rows(&server_path, "presence"), 0);
+    assert_eq!(history_rows(&alice_path, "presence"), 0);
+}
+
+/// A deleted presence row erases like any other: the erasure leaves its
+/// erased tombstone and nothing else, on the authority and on a device
+/// that held the row, and the authority refuses a restore.
+#[test]
+fn a_deleted_latest_only_row_erases() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_path = dir.path().join("server.sqlite");
+    let alice_path = dir.path().join("alice.sqlite");
+    let server = authority_at(&server_path);
+    let alice = open_at(1, &alice_path);
+    let _link = link(&alice, &server);
+    let all = Query::from("presence");
+    let _sub =
+        block_on(alice.subscribe(&alice.prepare_query(&all).unwrap(), with_deleted())).unwrap();
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    pump(&server, &[&alice]);
+    delete(&alice, "presence", row(1));
+    pump(&server, &[&alice]);
+
+    block_on(server.erase_rows("presence", &[row(1)])).unwrap();
+    pump(&server, &[&alice]);
+    let error = block_on(server.restore("presence", row(1), None, Default::default()))
+        .expect_err("an erased row is never restored");
+    assert!(error.message.contains("erased"), "{}", error.message);
+    drop((_sub, _link, server, alice));
+    assert_eq!(history_rows(&server_path, "presence"), 0);
+    assert_eq!(history_rows(&alice_path, "presence"), 0);
+}
+
+/// [`schema`] where only the authority's own backend may delete
+/// `presence` rows.
+fn undeletable_schema() -> JazzSchema {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("presence")
+                    .column("doc", ColumnType::Text)
+                    .column("cursor", ColumnType::Text)
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(PolicyExpr::True)
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_delete(PolicyExpr::False),
+                    )
+                    .latest_only(),
+            )
+            .build(),
+    )
+}
+
+/// Alice may not delete presence rows, but her device lets her try: until
+/// the authority refuses it, the settled version stays under her pending
+/// delete, and the refusal brings the row back as it was.
+#[test]
+fn a_refused_latest_only_delete_brings_the_row_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = open_with(0, &dir.path().join("server.sqlite"), undeletable_schema());
+    jazz::db::block_on(server.set_authority()).unwrap();
+    let alice_path = dir.path().join("alice.sqlite");
+    let alice = open_with(1, &alice_path, undeletable_schema());
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let _link = block_on(alice.connect_upstream(Box::new(Pipe {
+        out: up.clone(),
+        inbound: down.clone(),
+    })));
+    server
+        .accept_subscriber(
+            Box::new(Pipe {
+                out: down,
+                inbound: up,
+            }),
+            AuthorSubject::for_test_bytes([0xa1; 16]),
+        )
+        .unwrap();
+    let all = Query::from("presence");
+    let _sub = block_on(alice.subscribe(&alice.prepare_query(&all).unwrap(), ReadOpts::default()))
+        .unwrap();
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    pump(&server, &[&alice]);
+    assert_eq!(read(&alice, "presence", None), [("a".into(), "1".into())]);
+
+    delete(&alice, "presence", row(1));
+    assert_eq!(read(&alice, "presence", None), []);
+    pump(&server, &[&alice]);
+
+    assert_eq!(read(&server, "presence", None), [("a".into(), "1".into())]);
+    assert_eq!(read(&alice, "presence", None), [("a".into(), "1".into())]);
+}
+
+/// Events of `stream` after a tick of `db`, folded into the row ids it
+/// holds.
+fn drain_ids(db: &Db, stream: &mut jazz::db::SubscriptionStream, ids: &mut BTreeSet<RowUuid>) {
+    block_on(db.tick()).unwrap();
+    while let Some(event) = stream.try_next_event() {
+        if let SubscriptionEvent::Delta {
+            reset,
+            added,
+            removed,
+            ..
+        } = event
+        {
+            if reset {
+                ids.clear();
+            }
+            ids.extend(added.iter().map(|r| r.row.row_uuid()));
+            for gone in removed {
+                ids.remove(&gone.row_uuid);
+            }
+        }
+    }
+}
+
+/// How the row leaves doc `a` before the subscription hears of it: moved
+/// to `b` and deleted in one transaction, or in two writes.
+#[derive(Clone, Copy, Debug)]
+enum MoveThenDelete {
+    OneTransaction,
+    TwoWrites,
+}
+
+/// On `db`, move row 1 of `table` to doc `b` and delete it, as `how` says.
+fn move_then_delete(db: &Db, table: &str, how: MoveThenDelete) {
+    match how {
+        MoveThenDelete::OneTransaction => {
+            let open = OpenTransactionId::new();
+            block_on(db.begin_mergeable(open)).unwrap();
+            block_on(
+                db.tx_ref(open)
+                    .update(table, row(1), cells("b", "2"), Default::default()),
+            )
+            .unwrap();
+            block_on(db.tx_ref(open).delete(table, row(1), Default::default())).unwrap();
+            block_on(db.commit_mergeable_handle(open)).unwrap();
+        }
+        MoveThenDelete::TwoWrites => {
+            update(db, table, row(1), "b", "2");
+            delete(db, table, row(1));
+        }
+    }
+}
+
+/// A backend on the authority watches the rows in doc `a`. Alice's row
+/// moves to `b` and is deleted before the subscription hears of either,
+/// in one transaction or in two writes: the row leaves the result, on the
+/// latest-only `presence` table as on the full-history `notes` table. A
+/// tombstone whose transaction also wrote the row holds other cells than
+/// the version it superseded, which keyed fanout reads to find the
+/// subscriptions the row leaves, so that version stays.
+///
+/// ```
+/// alice@server ──(a→b, delete)──► server ──► backend (doc = a): []
+/// ```
+#[test]
+fn a_row_moved_and_deleted_leaves_a_keyed_subscription_on_the_authority() {
+    for how in [MoveThenDelete::OneTransaction, MoveThenDelete::TwoWrites] {
+        for table in ["presence", "notes"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = authority_at(&dir.path().join("authority.sqlite"));
+            insert(&db, table, row(1), "a", "0");
+            update(&db, table, row(1), "a", "1");
+            let in_a = Query::from(table).filter(eq(col("doc"), lit(Value::String("a".into()))));
+            let mut stream =
+                block_on(db.subscribe(&db.prepare_query(&in_a).unwrap(), ReadOpts::default()))
+                    .unwrap();
+            let mut ids = BTreeSet::new();
+            drain_ids(&db, &mut stream, &mut ids);
+            assert_eq!(ids, BTreeSet::from([row(1)]));
+
+            move_then_delete(&db, table, how);
+            drain_ids(&db, &mut stream, &mut ids);
+
+            assert_eq!(read(&db, table, Some("a")), [], "{table}, {how:?}");
+            assert_eq!(
+                ids,
+                BTreeSet::new(),
+                "{table}, {how:?}: the row stays watched"
+            );
+        }
+    }
+}
+
+/// [`a_row_moved_and_deleted_leaves_a_keyed_subscription_on_the_authority`],
+/// with Bob watching doc `a` through the authority. Bob's store keeps the
+/// latest-only row's history as the authority does: the version under a
+/// tombstone that also wrote the row, none under a plain delete.
+///
+/// ```
+/// alice@server ──(a→b, delete)──► server ──► bob (doc = a): []
+/// ```
+#[test]
+fn a_row_moved_and_deleted_leaves_a_keyed_subscription_on_a_replica() {
+    for how in [MoveThenDelete::OneTransaction, MoveThenDelete::TwoWrites] {
+        for table in ["presence", "notes"] {
+            let dir = tempfile::tempdir().unwrap();
+            let server_path = dir.path().join("server.sqlite");
+            let bob_path = dir.path().join("bob.sqlite");
+            let server = authority_at(&server_path);
+            let bob = open_at(2, &bob_path);
+            let _link = link(&bob, &server);
+            insert(&server, table, row(1), "a", "0");
+            update(&server, table, row(1), "a", "1");
+            let in_a = Query::from(table).filter(eq(col("doc"), lit(Value::String("a".into()))));
+            let mut stream =
+                block_on(bob.subscribe(&bob.prepare_query(&in_a).unwrap(), ReadOpts::default()))
+                    .unwrap();
+            let mut ids = BTreeSet::new();
+            pump(&server, &[&bob]);
+            drain_ids(&bob, &mut stream, &mut ids);
+            assert_eq!(ids, BTreeSet::from([row(1)]));
+
+            move_then_delete(&server, table, how);
+            pump(&server, &[&bob]);
+            drain_ids(&bob, &mut stream, &mut ids);
+
+            assert_eq!(read(&bob, table, Some("a")), [], "{table}, {how:?}");
+            assert_eq!(ids, BTreeSet::new(), "{table}, {how:?}: bob keeps the row");
+            drop((stream, _link, server, bob));
+            if table == "presence" {
+                let kept = match how {
+                    MoveThenDelete::OneTransaction => 1,
+                    MoveThenDelete::TwoWrites => 0,
+                };
+                assert_eq!(history_rows(&server_path, table), kept, "server, {how:?}");
+                assert_eq!(history_rows(&bob_path, table), kept, "bob, {how:?}");
+            }
+        }
+    }
+}
+
+/// Alice edits her presence row offline while the authority deletes it.
+/// Her edit lands after the delete as a merged edit (`INV-HIST-8`) and
+/// leaves the row deleted with her cells. That write is an edit, not a
+/// delete, so it keeps the version it superseded, as any write does
+/// (`INV-HIST-26`), and the prune that follows a plain delete never runs
+/// for it; both nodes read the row as deleted. A guard: nothing that
+/// prunes under a delete may reach an edit.
+///
+/// ```
+/// alice (offline) ──a:2──┐
+/// server ──delete──► server ◄┘ merged: deleted, a:2
+/// ```
+#[test]
+fn an_edit_merged_over_an_accepted_delete_keeps_the_superseded_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_path = dir.path().join("server.sqlite");
+    let alice_path = dir.path().join("alice.sqlite");
+    let server = authority_at(&server_path);
+    let alice = open_at(1, &alice_path);
+    let _link = link(&alice, &server);
+    let all = Query::from("presence");
+    let _sub =
+        block_on(alice.subscribe(&alice.prepare_query(&all).unwrap(), with_deleted())).unwrap();
+    insert(&server, "presence", row(1), "a", "0");
+    update(&server, "presence", row(1), "a", "1");
+    pump(&server, &[&alice]);
+    // Alice's upload waits in the link until the server ticks.
+    update(&alice, "presence", row(1), "a", "2");
+    block_on(alice.tick()).unwrap();
+    delete(&server, "presence", row(1));
+    pump(&server, &[&alice]);
+
+    for db in [&server, &alice] {
+        assert_eq!(read(db, "presence", None), []);
+    }
+    drop((_sub, _link, server, alice));
+    assert_eq!(history_rows(&server_path, "presence"), 1);
+    assert!(history_rows(&alice_path, "presence") <= 1);
+}
+
+/// A version whose admission failed leaves no trace in what the store
+/// refuses, even once another version is admitted in its place: `notes`
+/// keeps taking values over the inline limit though the failed version
+/// declared it latest-only.
+#[test]
+fn a_failed_admission_does_not_make_a_table_latest_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = authority_at(&dir.path().join("authority.sqlite"));
+    let big = "x".repeat(INLINE_VALUE_MAX_BYTES + 1);
+    let write = async |db: &Db, id: u8| {
+        let options = InsertOptions {
+            row_id: Some(row(id)),
+            ..Default::default()
+        };
+        db.insert("notes", cells("a", &big), options).await
+    };
+    let version = |latest_only: bool, extra: &str| {
+        let notes = TableSchemaBuilder::new("notes")
+            .column("doc", ColumnType::Text)
+            .column("cursor", ColumnType::Text)
+            .policies(allow_all_policies());
+        let notes = if latest_only {
+            notes.latest_only()
+        } else {
+            notes
+        };
+        let presence = TableSchemaBuilder::new("presence")
+            .column("doc", ColumnType::Text)
+            .column("cursor", ColumnType::Text)
+            .policies(allow_all_policies())
+            .latest_only();
+        let extra = TableSchemaBuilder::new(extra)
+            .column("doc", ColumnType::Text)
+            .policies(allow_all_policies());
+        let schema = SchemaBuilder::new()
+            .table(presence)
+            .table(notes)
+            .table(extra);
+        compile_schema(&schema.build())
+    };
+    let change = |schema: JazzSchema| jazz::catalogue::CatalogueChange {
+        admit: vec![(schema, Vec::new())],
+        ..Default::default()
+    };
+    block_on(write(&db, 1)).expect("a full-history table chunks it");
+    let failed =
+        block_on(
+            db.apply_catalogue_checked(change(version(true, "one")), &[], async |db| {
+                let refused = write(db, 2).await.expect_err("latest-only now");
+                assert!(refused.message.contains("latest-only table"), "{refused:?}");
+                Err(refused)
+            }),
+        );
+    failed.expect_err("the check fails the change");
+    block_on(db.apply_catalogue(change(version(false, "two")))).unwrap();
+    block_on(write(&db, 3)).expect("no version makes `notes` latest-only");
 }

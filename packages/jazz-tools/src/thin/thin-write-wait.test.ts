@@ -108,3 +108,40 @@ describe("thin write outcome observation", () => {
     expect(report).not.toHaveBeenCalled();
   });
 });
+
+describe("thin rejection reports", () => {
+  it("reports a failure a wait took only to a callback that asked for handled ones", async () => {
+    const runtime = new ThinRuntime({
+      todos: { columns: [{ name: "title", column_type: { type: "Text" }, nullable: false }] },
+    });
+    const result = runtime.insert("todos", { title: { type: "Text", value: "one" } });
+    if (result.kind !== "committed") throw new Error("expected a standalone write");
+    const tracing = vi.fn();
+    runtime.onMutationError(tracing, { includeHandled: true });
+    const wait = runtime.waitForTransaction(result.txId, "global");
+
+    runtime.close();
+    await expect(wait).rejects.toMatchObject({ name: "ThinRequestNotSentError" });
+    await runtime.waitForPendingWrites();
+
+    expect(tracing).toHaveBeenCalledOnce();
+    expect(tracing).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: "not_sent",
+        handled: true,
+        rows: [{ table: "todos", id: result.id }],
+      }),
+    );
+  });
+
+  it("names the rows of a failure no wait took, as not handled", async () => {
+    const { runtime, txId, report } = queuedWrite();
+    runtime.close();
+    await runtime.waitForPendingWrites();
+    expect(report).toHaveBeenCalledOnce();
+    const [event] = report.mock.calls[0]!;
+    expect(event).toMatchObject({ transaction: { transactionId: txId }, handled: false });
+    expect(event.rows).toEqual([{ table: "todos", id: expect.any(String) }]);
+    expect(event.detail).toBeUndefined();
+  });
+});

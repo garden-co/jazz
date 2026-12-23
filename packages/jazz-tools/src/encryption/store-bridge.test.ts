@@ -62,6 +62,57 @@ describe("the private store bridge", () => {
     }
   }, 60_000);
 
+  it("passes bytes beside the texts, and a reopen over base64 reads what it saved", async () => {
+    const store = memoryPrivateStore();
+    const saved: { scope: string; doc: string; bytes: Uint8Array }[] = [];
+    const save = store.save.bind(store);
+    store.save = (scope, incarnation, doc, bytes, expected) => {
+      saved.push({ scope, doc, bytes: bytes.slice() });
+      return save(scope, incarnation, doc, bytes, expected);
+    };
+    const first = runtime();
+    let beside = 0;
+    const serving = servePrivateStore(
+      {
+        setStoreWake: (callback) => first.setStoreWake(callback),
+        takeStoreRequests: () => first.takeStoreRequests(),
+        replyStore: (id, ok, payload) => first.replyStore(id, ok, payload),
+        takeStoreRequestsWithBytes: () => {
+          const taken = first.takeStoreRequestsWithBytes();
+          beside += taken.filter((item) => item instanceof Uint8Array).length;
+          return taken;
+        },
+        replyStoreWithBytes: (id, ok, payload, bytes) =>
+          first.replyStoreWithBytes(id, ok, payload, bytes),
+      },
+      store,
+    );
+    try {
+      await first.ready();
+    } finally {
+      serving.stop();
+    }
+    expect(beside).toBeGreaterThan(0);
+    const device = saved.find(({ doc }) => doc === "device")!;
+    // The same device opens again, its store answered in base64 only.
+    const second = runtime();
+    const reopened = servePrivateStore(
+      {
+        takeStoreRequests: () => second.takeStoreRequests(),
+        replyStore: (id, ok, payload) => second.replyStore(id, ok, payload),
+      },
+      store,
+    );
+    try {
+      await second.ready();
+    } finally {
+      reopened.stop();
+    }
+    const stored = await store.load(device.scope, "device");
+    expect(stored?.bytes).toEqual(device.bytes);
+    expect(stored?.revision).toBe(1n);
+  }, 30_000);
+
   it("builds when answers are given in the reverse of the order requested", async () => {
     const built = runtime();
     const serving = servePrivateStore(

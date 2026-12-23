@@ -362,7 +362,10 @@ impl World {
         // its own user.
         let who = rng.next(USERS);
         let (db, identity) = if rng.next(2) == 0 {
-            (&self.server, WriteIdentity::Session(user(who)))
+            (
+                &self.server,
+                WriteIdentity::session(user(who), Default::default()),
+            )
         } else {
             (&self.clients[who], WriteIdentity::Database)
         };
@@ -478,7 +481,7 @@ impl World {
                 ]),
                 InsertOptions {
                     row_id: Some(row(3, self.messages)),
-                    identity: WriteIdentity::Session(user(n % USERS)),
+                    identity: WriteIdentity::session(user(n % USERS), Default::default()),
                     ..Default::default()
                 },
             ))

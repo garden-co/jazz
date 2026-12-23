@@ -757,6 +757,12 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
     func all(queryJson: String) throws  -> String
     
     /**
+     * Reads the query on the server as of Unix milliseconds. Returns JSON with
+     * `rows` and the answered time in `asOf`.
+     */
+    func allAsOf(queryJson: String, asOfMs: UInt64) throws  -> String
+    
+    /**
      * [`Self::all`] read at `tier`: `"local"`, `"localFirst"` (the
      * default) or `"remote"`.
      */
@@ -907,6 +913,12 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
      * The first row the query matches.
      */
     func one(queryJson: String) throws  -> String?
+    
+    /**
+     * Reads the first matching row on the server as of Unix milliseconds.
+     * Returns JSON with `row` (null when absent) and the answered time in `asOf`.
+     */
+    func oneAsOf(queryJson: String, asOfMs: UInt64) throws  -> String
     
     /**
      * [`Self::one`] read at `tier`.
@@ -1162,6 +1174,21 @@ open func all(queryJson: String)throws  -> String  {
     uniffi_jazz_ffi_fn_method_jazzhandle_all(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(queryJson),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Reads the query on the server as of Unix milliseconds. Returns JSON with
+     * `rows` and the answered time in `asOf`.
+     */
+open func allAsOf(queryJson: String, asOfMs: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_all_as_of(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(queryJson),
+        FfiConverterUInt64.lower(asOfMs),uniffiCallStatus
     )
 })
 }
@@ -1514,6 +1541,21 @@ open func one(queryJson: String)throws  -> String?  {
     uniffi_jazz_ffi_fn_method_jazzhandle_one(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(queryJson),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Reads the first matching row on the server as of Unix milliseconds.
+     * Returns JSON with `row` (null when absent) and the answered time in `asOf`.
+     */
+open func oneAsOf(queryJson: String, asOfMs: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_one_as_of(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(queryJson),
+        FfiConverterUInt64.lower(asOfMs),uniffiCallStatus
     )
 })
 }
@@ -4759,6 +4801,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_all() != 27871) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_all_as_of() != 16846) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_all_at() != 33191) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4826,6 +4871,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_one() != 37106) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_one_as_of() != 53710) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_one_at() != 24686) {

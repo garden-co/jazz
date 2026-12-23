@@ -65,7 +65,7 @@ function rememberCanvas(author: string, canvasId: string) {
 /** The shell only reads canvas metadata and owns selection state. Child
  * surfaces keep independent Jazz subscriptions, so a cursor or asset update
  * cannot invalidate the shape renderer. */
-export function PosterStudio({
+function PosterStudio({
   initialCanvasId,
   preparing = false,
   notice,

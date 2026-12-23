@@ -12,9 +12,8 @@ rn-test-bridge = ["dep:jazz-native-relay", "dep:postcard"]
 # includes the same native zstd codec used by the shipped jazz-tools server.
 default = ["transport-compression-zstd"]
 transport-compression-zstd = ["jazz/transport-compression-zstd"]
-# Encrypted text merges, until they ship (see jazz-core's `e2ee-text-merge`):
-# `generate` and the deploy accept a text strategy on an encrypted string column.
-e2ee-text-merge = ["jazz/e2ee-text-merge"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 
 [lib]
 crate-type = ["cdylib"]

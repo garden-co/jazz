@@ -378,7 +378,10 @@ it.each([true, false])(
     try {
       let status: string | null = null;
       const call = vi.fn(async (op: string) => {
-        if (op === "recoveryRestore") return JSON.stringify("active");
+        if (op === "recoveryAtStart") {
+          while (status === null) await new Promise((resolve) => setTimeout(resolve, 1));
+          return JSON.stringify({ status, restored: "active" });
+        }
         throw new Error(`unexpected ${op}`);
       });
       const encryption = new Encryption(
@@ -404,7 +407,7 @@ it.each([true, false])(
       status = "awaiting-approval";
       await vi.advanceTimersByTimeAsync(100);
       await expect(long).resolves.toBe("active");
-      expect(call.mock.calls).toEqual([["recoveryRestore", expect.anything()]]);
+      expect(call.mock.calls).toEqual([["recoveryAtStart", expect.anything()]]);
       encryption.stop();
     } finally {
       vi.useRealTimers();

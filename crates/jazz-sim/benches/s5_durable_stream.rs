@@ -48,7 +48,6 @@ fn main() {
     run(&config, true);
 }
 
-#[allow(dead_code)]
 pub fn smoke() {
     let config = Config {
         seed: 0x5500_0001,

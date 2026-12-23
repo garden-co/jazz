@@ -104,3 +104,48 @@ it("clears the host's store wake when serving stops", () => {
   serving.stop();
   expect(setWake.mock.calls).toEqual([[expect.any(Function)], [null]]);
 });
+
+it("fails at once the requests of a taken batch whose texts and bytes are not paired", async () => {
+  const request = (id: string) => JSON.stringify({ id, op: "openScope", scope: "alice" });
+  let taken: unknown[] = [];
+  const runtime = {
+    ...target(),
+    takeStoreRequestsWithBytes: vi.fn(() => taken.splice(0) as (string | Uint8Array | null)[]),
+    replyStoreWithBytes: vi.fn(() => true),
+  };
+  const openScope = vi.fn(memoryPrivateStore().openScope);
+  const serving = servePrivateStore(runtime, { ...memoryPrivateStore(), openScope });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    // Taken on the host's wake, as the runtime asks: nothing throws, and
+    // each request found is failed with the reason, not left to time out.
+    for (const [id, batch, reason] of [
+      ["1", [request("1")], /returned 1 items; expected a request text/],
+      ["2", [request("2"), "not bytes"], /returned string where bytes or null belong, at 1/],
+      ["3", [new Uint8Array(1), request("3")], /returned a non-text request at 0/],
+    ] as const) {
+      taken = [...batch];
+      runtime.signal("immediate");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runtime.replyStore).toHaveBeenLastCalledWith(id, false, expect.stringMatching(reason));
+    }
+    expect(runtime.replyStore).toHaveBeenCalledTimes(3);
+    expect(openScope).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(runtime.replyStore).toHaveBeenCalledTimes(3);
+
+    taken = [request("4"), null];
+    runtime.signal("immediate");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(openScope).toHaveBeenCalledOnce();
+    expect(runtime.replyStoreWithBytes).toHaveBeenCalledExactlyOnceWith(
+      "4",
+      true,
+      expect.any(String),
+      [],
+    );
+  } finally {
+    serving.stop();
+  }
+});

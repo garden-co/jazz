@@ -31,6 +31,8 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use crate::NATIVE_RELAY_ABI_V1;
 use jazz::binding_host::{self, Binding, EventChunk, HostError, Link};
 use jazz::db::{
     Db, DbConfig, DbIdentity, FileOptions, LargeValueUpdate, Migrations, RemoteLinkHint,
@@ -52,7 +54,6 @@ use jazz::tools::transaction::TransactionId;
 use jazz::tools::websocket_prelude_auth::AuthConfig;
 use jazz::tx::DurabilityTier;
 use jazz::wire::{TransportError, WireTransport};
-use jazz_native_transport::NativeWebSocketConnector;
 use thiserror::Error;
 
 use crate::node_lease::ForegroundNodeLease;
@@ -60,8 +61,7 @@ use crate::{
     FOREGROUND_WAKE_ENCRYPTION_STATE, FOREGROUND_WAKE_IMMEDIATE, ForegroundDbCommandRequest,
     ForegroundDbCommandResponse, ForegroundMutationKind, ForegroundPermissionAdvice,
     ForegroundPermissionAdviceAction, ForegroundSubscriptionEvent, ForegroundTransactionKind,
-    ForegroundWakeState, NATIVE_RELAY_ABI_V1, NativeRelayAbiRange,
-    ensure_native_relay_abi_compatible,
+    ForegroundWakeState, NativeRelayAbiRange, ensure_native_relay_abi_compatible,
 };
 
 /// Frames one host-carried queue holds before a producer sees backpressure.
@@ -104,7 +104,7 @@ pub struct RelayScope {
 }
 
 impl RelayScope {
-    pub fn validate(&self) -> Result<(), RelayError> {
+    pub(super) fn validate(&self) -> Result<(), RelayError> {
         for (field, value) in [
             ("app namespace", self.app_namespace.as_str()),
             ("storage namespace", self.storage_namespace.as_str()),
@@ -148,16 +148,16 @@ pub struct RelayOpenConfig {
     /// Inclusive ABI range implemented by the calling platform wrapper. This
     /// is mandatory: opening a scope must reject an OTA/native mismatch before
     /// allocating an owner thread or touching SQLite.
-    pub supported_abi: NativeRelayAbiRange,
-    pub scope: RelayScope,
+    pub(super) supported_abi: NativeRelayAbiRange,
+    pub(super) scope: RelayScope,
     /// Exact owned path chosen by the platform wrapper. The native relay never
     /// interpolates auth tokens or untrusted strings into a filesystem path.
-    pub sqlite_path: PathBuf,
-    pub schema: JazzSchema,
+    pub(super) sqlite_path: PathBuf,
+    pub(super) schema: JazzSchema,
     /// The app's earlier schema versions and the lenses between them, as it
     /// ships them: the store keeps each column where the authority does.
-    pub migrations: Migrations,
-    pub identity: DbIdentity,
+    pub(super) migrations: Migrations,
+    pub(super) identity: DbIdentity,
     pub(crate) declarations: Option<Declarations>,
 }
 
@@ -274,7 +274,7 @@ impl NativeRelayWire {
     }
 
     /// Queued (inbound, outbound) frames.
-    pub fn queue_depths(&self) -> (usize, usize) {
+    fn queue_depths(&self) -> (usize, usize) {
         (
             Self::lock(&self.inbound).frames.len(),
             Self::lock(&self.outbound).frames.len(),
@@ -317,7 +317,7 @@ impl NativeRelayWire {
     }
 
     /// Why the relay refused this connection, once it has.
-    pub fn refusal(&self) -> Option<String> {
+    fn refusal(&self) -> Option<String> {
         self.refusal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -398,10 +398,6 @@ impl Drop for OwnerAlive {
 impl NativeRelay {
     /// Open the scope's SQLite store on a new owner thread.
     pub fn spawn(config: RelayOpenConfig) -> Result<Self, RelayError> {
-        Self::spawn_with(config)
-    }
-
-    fn spawn_with(config: RelayOpenConfig) -> Result<Self, RelayError> {
         // Before the thread exists and before SQLite is touched.
         config.validate()?;
         let sqlite_path = config.sqlite_path.clone();
@@ -446,16 +442,6 @@ impl NativeRelay {
                 declarations,
             }),
         })
-    }
-
-    pub fn abi_version(&self) -> u16 {
-        NATIVE_RELAY_ABI_V1
-    }
-
-    /// Verify that a host wrapper understands this embedded native relay
-    /// before opening a scope.
-    pub fn ensure_abi_compatible(wrapper_range: NativeRelayAbiRange) -> Result<u16, RelayError> {
-        ensure_native_relay_abi_compatible(wrapper_range)
     }
 
     fn is_alive(&self) -> bool {
@@ -546,6 +532,20 @@ impl NativeRelay {
         })
     }
 
+    /// Whether the relay's database knows its upstream sends the
+    /// encryption stage, and whether it holds one.
+    #[cfg(test)]
+    pub(crate) fn encryption_stage_heard(&self) -> (Option<bool>, bool) {
+        self.run(|worker| {
+            let db = &worker.persistent.db;
+            Ok((
+                db.upstream_sends_encryption_stage(),
+                db.encryption_stage().is_some(),
+            ))
+        })
+        .unwrap()
+    }
+
     /// Frames between the relay and its host-carried upstream. Connecting it
     /// is the host's choice: a relay with a socket worker never uses it.
     pub fn wire(&self) -> Result<NativeRelayWire, RelayError> {
@@ -611,7 +611,40 @@ impl NativeRelay {
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<(u64, NativeRelayWire), RelayError> {
-        self.run(move |worker| Ok(worker.begin_socket_upstream(features)))
+        self.run(move |worker| Ok(worker.begin_socket_upstream(Some(features))))
+    }
+
+    /// The features the host negotiated with the server on the upstream it
+    /// carries ([`Self::wire`]). Until it reports them they are unknown, and
+    /// the relay tells its clients no encryption stage it has not heard.
+    /// Refused unless the current upstream is one the host carries: the
+    /// socket worker reports its own, and between connections there is
+    /// nothing to report on.
+    pub(super) fn set_upstream_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), RelayError> {
+        self.run(move |worker| match &worker.upstream {
+            // Reporting schedules the relay database's tick.
+            Some(upstream) if upstream.host_carried => {
+                upstream.link.set_features(features);
+                Ok(())
+            }
+            _ => Err(RelayError::NoHostCarriedUpstream),
+        })
+    }
+
+    /// The encryption stage each attached foreground holds.
+    #[cfg(test)]
+    pub(crate) fn foreground_stages(&self) -> Vec<Option<jazz::db::EncryptionStage>> {
+        self.run(|worker| {
+            Ok(worker
+                .clients
+                .values()
+                .map(|client| client.binding.db.encryption_stage())
+                .collect())
+        })
+        .unwrap()
     }
 
     fn retire_socket_upstream(&self, generation: u64) -> Result<(), RelayError> {
@@ -775,10 +808,6 @@ pub struct NativeRelayClient {
 }
 
 impl NativeRelayClient {
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
     pub(crate) fn enqueue_foreground_ready(
         &self,
         ready: ForegroundReady,
@@ -915,6 +944,9 @@ struct UpstreamConnection {
     generation: u64,
     link: Link,
     wire: NativeRelayWire,
+    /// Carried by the host through [`NativeRelay::wire`], not the socket
+    /// worker: the host reports its features.
+    host_carried: bool,
 }
 
 type PendingFuture = Pin<Box<dyn Future<Output = Result<ForegroundDbCommandResponse, HostError>>>>;
@@ -942,7 +974,8 @@ struct TrackedWrite {
     claimed: Rc<Cell<bool>>,
 }
 
-/// A rejected write no wait has claimed (yet).
+/// A rejected write; a wait may have claimed it (it is then reported as
+/// handled).
 struct MutationErrorReport {
     claimed: Option<Rc<Cell<bool>>>,
     event: serde_json::Value,
@@ -998,6 +1031,7 @@ impl Foreground {
                     error,
                     write.serializable,
                     false,
+                    &[],
                 ),
             });
             self.notify = true;
@@ -1478,14 +1512,21 @@ impl RelayWorker {
         });
         let mutation_errors = Rc::new(RefCell::new(Vec::new()));
         let reports = Rc::clone(&mutation_errors);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, claimed| {
-                reports.borrow_mut().push(MutationErrorReport {
-                    claimed,
-                    event: mutation_error_event(&tx_id.to_string(), error, serializable, true),
-                });
-                true
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            let mut event = mutation_error_event(
+                &report.tx_id.to_string(),
+                report.error,
+                report.serializable,
+                true,
+                report.rows,
+            );
+            event["handled"] = serde_json::Value::Bool(report.handled);
+            reports.borrow_mut().push(MutationErrorReport {
+                claimed: report.claim.clone(),
+                event,
+            });
+            true
+        }));
         block_on(
             self.persistent
                 .db
@@ -1566,9 +1607,12 @@ impl RelayWorker {
 
     /// Connect the relay's upstream through a fresh host-carried wire,
     /// replacing any earlier connection.
+    /// `features` are what the server negotiated over the socket, or `None`
+    /// for a connection the host carries, whose features are unknown until
+    /// the host reports them.
     fn begin_socket_upstream(
         &mut self,
-        features: jazz::wire::WireFeatures,
+        features: Option<jazz::wire::WireFeatures>,
     ) -> (u64, NativeRelayWire) {
         self.refusal = None;
         if let Some(mut previous) = self.upstream.take() {
@@ -1578,12 +1622,15 @@ impl RelayWorker {
         self.generation += 1;
         let link = self.persistent.connect_upstream();
         // What the server negotiated it can take (jazz#5806).
-        link.set_features(features);
+        if let Some(features) = features {
+            link.set_features(features);
+        }
         let wire = NativeRelayWire::default();
         self.upstream = Some(UpstreamConnection {
             generation: self.generation,
             link,
             wire: wire.clone(),
+            host_carried: features.is_none(),
         });
         self.persistent_dirty.set(true);
         (self.generation, wire)
@@ -1609,10 +1656,11 @@ impl RelayWorker {
     fn host_upstream(&mut self) -> NativeRelayWire {
         match &self.upstream {
             Some(upstream) => upstream.wire.clone(),
-            // The host negotiates this wire's features itself and does not
-            // report them yet: none, so branch-read serializable commits are
-            // refused here rather than validated as root reads.
-            None => self.begin_socket_upstream(jazz::wire::FEATURE_NONE).1,
+            // The host negotiates this wire's features itself: unknown until
+            // it reports them ([`NativeRelay::set_upstream_features`]), so
+            // branch-read serializable commits are refused here rather than
+            // validated as root reads, and no encryption stage is told.
+            None => self.begin_socket_upstream(None).1,
         }
     }
 
@@ -2006,11 +2054,18 @@ fn mutation_error_event(
     error: &jazz::db::Error,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> serde_json::Value {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
-    serde_json::json!({
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({ "table": row.table, "id": row.row.0.to_string() }))
+        .collect();
+    let mut event = serde_json::json!({
         "code": code,
         "reason": reason,
+        "rows": rows,
+        "handled": false,
         "transaction": {
             "transactionId": tx,
             "kind": binding_host::transaction_kind(serializable),
@@ -2022,7 +2077,11 @@ fn mutation_error_event(
                 "reason": reason,
             },
         },
-    })
+    });
+    if let Some(detail) = binding_host::mutation_error_detail(error) {
+        event["detail"] = serde_json::Value::String(detail);
+    }
+    event
 }
 
 fn json(options: &str) -> Result<serde_json::Value, HostError> {
@@ -2169,8 +2228,8 @@ fn foreground_command(
             )?;
             client.pending_or_ready(
                 Box::pin(async move {
-                    let (rows, unreadable) = read.await?;
-                    Ok(rows_response(rows, &unreadable))
+                    let (rows, unreadable, answered) = read.await?;
+                    Ok(rows_response(rows, &unreadable, answered))
                 }),
                 None,
             )?
@@ -2433,8 +2492,13 @@ fn foreground_command(
             let reports = std::mem::take(&mut *client.mutation_errors.borrow_mut());
             let events = reports
                 .into_iter()
-                .filter(|report| report.claimed.as_ref().is_none_or(|claimed| !claimed.get()))
-                .map(|report| report.event)
+                .map(|report| {
+                    let mut event = report.event;
+                    if report.claimed.as_ref().is_some_and(|claimed| claimed.get()) {
+                        event["handled"] = serde_json::Value::Bool(true);
+                    }
+                    event
+                })
                 .collect::<Vec<_>>();
             Response::MutationErrors {
                 events_json: serde_json::Value::Array(events).to_string(),
@@ -2776,7 +2840,7 @@ impl NativeRelayRegistry {
         {
             return Err(RelayError::StorageAlreadyOwned);
         }
-        let relay = NativeRelay::spawn_with(config.clone())?;
+        let relay = NativeRelay::spawn(config.clone())?;
         relays.insert(config.scope, relay.clone());
         Ok(relay)
     }
@@ -2832,9 +2896,10 @@ impl Default for NetworkPath {
 }
 
 pub const NETWORK_INTERFACE_WIFI: u32 = 1 << 0;
-pub const NETWORK_INTERFACE_CELLULAR: u32 = 1 << 1;
-pub const NETWORK_INTERFACE_WIRED: u32 = 1 << 2;
-pub const NETWORK_INTERFACE_OTHER: u32 = 1 << 3;
+#[cfg(test)]
+pub(super) const NETWORK_INTERFACE_CELLULAR: u32 = 1 << 1;
+const NETWORK_INTERFACE_WIRED: u32 = 1 << 2;
+const NETWORK_INTERFACE_OTHER: u32 = 1 << 3;
 
 /// Interfaces the device only stops routing through when they go away: Wi-Fi,
 /// wired, and other (a VPN's tunnel, whose sockets die with it). The path
@@ -2982,24 +3047,6 @@ impl std::fmt::Debug for NativeRelaySocketConfig {
 }
 
 impl NativeRelaySocketWorker {
-    /// Start the production native WebSocket worker.
-    pub fn start(relay: NativeRelay, config: NativeRelaySocketConfig) -> Result<Self, RelayError> {
-        Self::start_with_connector(relay, config, Arc::new(NativeWebSocketConnector))
-    }
-
-    /// Composition seam for deterministic tests. Production uses
-    /// [`NativeWebSocketConnector`]; the connector owns TLS, WebSocket
-    /// framing and Core's authenticated handshake.
-    pub fn start_with_connector(
-        relay: NativeRelay,
-        config: NativeRelaySocketConfig,
-        connector: Arc<dyn NativeTransportConnector>,
-    ) -> Result<Self, RelayError> {
-        let worker = Self::prepare_with_connector(relay, config, connector)?;
-        worker.activate();
-        Ok(worker)
-    }
-
     pub(crate) fn activate(&self) {
         if let Some(start) = self
             .activation
@@ -3518,15 +3565,25 @@ pub enum RelayError {
     Drive(String),
     #[error("native relay socket: {0}")]
     Socket(String),
+    #[error("native relay has no upstream its host carries to report features for")]
+    NoHostCarriedUpstream,
 }
 
-/// A one-shot read's answer: `ReportedRows` when it left rows out because
-/// the encryption runtime could not open them, else `Rows`.
+/// A one-shot read's answer: `PastRows` for a read as of a past time,
+/// `ReportedRows` when it left rows out because the encryption runtime
+/// could not open them, else `Rows`.
 pub(crate) fn rows_response(
     rows: Vec<u8>,
     unreadable: &[jazz::db::UnreadableRow],
+    answered: Option<u64>,
 ) -> ForegroundDbCommandResponse {
-    if unreadable.is_empty() {
+    if let Some(answered_at) = answered {
+        ForegroundDbCommandResponse::PastRows {
+            answered_at,
+            rows,
+            unreadable_json: binding_host::unreadable_json(unreadable),
+        }
+    } else if unreadable.is_empty() {
         ForegroundDbCommandResponse::Rows { rows }
     } else {
         ForegroundDbCommandResponse::ReportedRows {
@@ -3596,6 +3653,68 @@ mod relay_config_tests {
         let config = relay_db_config(schema, identity, &Migrations::default());
         assert!(config.chunk_store.is_none());
         assert!(!config.host_chunk_io);
+    }
+
+    /// A features report is for an upstream the host carries. With no
+    /// upstream, or one the socket worker carries, it is refused and starts
+    /// no host-carried upstream: the socket worker reports its own.
+    ///
+    /// ```text
+    /// no upstream ──SetRelayFeatures──► refused, still none
+    /// socket upstream ──SetRelayFeatures──► refused, still the socket's
+    /// ```
+    #[test]
+    fn a_features_report_needs_a_host_carried_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let relay = NativeRelay::spawn(RelayOpenConfig::new(
+            NativeRelayAbiRange {
+                minimum: NATIVE_RELAY_ABI_V1,
+                maximum: NATIVE_RELAY_ABI_V1,
+            },
+            RelayScope {
+                app_namespace: "app".to_owned(),
+                storage_namespace: "default".to_owned(),
+                auth_scope: Some("alice".to_owned()),
+            },
+            directory.path().join("relay.sqlite"),
+            JazzSchema::new(&jazz::tools::SchemaBuilder::new().build()).unwrap(),
+            Migrations::default(),
+            DbIdentity {
+                node: jazz::ids::NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::for_test_bytes([2; 16]),
+            },
+        ))
+        .unwrap();
+        let upstream = || {
+            relay
+                .run(|worker| {
+                    Ok(worker
+                        .upstream
+                        .as_ref()
+                        .map(|upstream| (upstream.generation, upstream.host_carried)))
+                })
+                .unwrap()
+        };
+        let report = || relay.set_upstream_features(jazz::wire::current_wire_features());
+
+        assert!(matches!(report(), Err(RelayError::NoHostCarriedUpstream)));
+        assert_eq!(upstream(), None, "no host-carried upstream was started");
+
+        let (generation, _) = relay
+            .begin_socket_upstream(jazz::wire::current_wire_features())
+            .unwrap();
+        assert!(matches!(report(), Err(RelayError::NoHostCarriedUpstream)));
+        assert_eq!(upstream(), Some((generation, false)), "still the socket's");
+
+        relay.retire_socket_upstream(generation).unwrap();
+        assert!(matches!(report(), Err(RelayError::NoHostCarriedUpstream)));
+        assert_eq!(upstream(), None, "between connections, still none");
+
+        relay.wire().unwrap();
+        assert!(
+            report().is_ok(),
+            "the host reports on the upstream it carries"
+        );
     }
 
     /// Alice's local-first read settles on the relay when the authority

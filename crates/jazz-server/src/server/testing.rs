@@ -32,6 +32,7 @@ pub struct JazzServerBuilder {
     auth_clock: Option<crate::middleware::auth::AuthClock>,
     trusted_workload: Option<crate::middleware::workload::TrustedWorkload>,
     classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
+    encryption_classical_keys: Option<crate::portable::encryption_settings::ClassicalKeys>,
 }
 
 impl std::fmt::Debug for JazzServerBuilder {
@@ -123,6 +124,17 @@ impl JazzServerBuilder {
         self
     }
 
+    /// The `encryption.classicalKeys` a backend configured for a core it
+    /// opens itself ([`ServerBuilder::with_encryption_classical_keys`]):
+    /// a new store starts at it instead of the stage the core decides.
+    pub fn with_encryption_classical_keys(
+        mut self,
+        stage: crate::portable::encryption_settings::ClassicalKeys,
+    ) -> Self {
+        self.encryption_classical_keys = Some(stage);
+        self
+    }
+
     pub async fn start(self) -> Result<JazzServer, String> {
         JazzServer::from_builder(self).await
     }
@@ -172,6 +184,7 @@ impl JazzServer {
             auth_clock,
             trusted_workload,
             classical_keys,
+            encryption_classical_keys,
         } = builder;
 
         let data_dir = if persistent_storage {
@@ -207,6 +220,10 @@ impl JazzServer {
                 classical_keys
                     .unwrap_or(crate::portable::device_account_keys::ClassicalKeys::Accept),
             );
+        let server_builder = match encryption_classical_keys {
+            Some(stage) => server_builder.with_encryption_classical_keys(stage),
+            None => server_builder,
+        };
         let mut server_builder =
             apply_storage_mode(server_builder, storage_data_dir, persistent_storage);
 

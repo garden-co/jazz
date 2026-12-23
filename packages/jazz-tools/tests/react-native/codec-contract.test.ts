@@ -206,6 +206,7 @@ describe("RN Rust/TypeScript foreground codec contract", () => {
           },
         ],
       },
+      { type: "rows", rows: Uint8Array.of(9, 8), answeredAt: 1_843_405_235_200_000 },
     ]);
     for (const response of responses) {
       expect(() =>

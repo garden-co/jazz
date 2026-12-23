@@ -18,7 +18,7 @@ export interface SchemaMarshallingBenchOptions {
   measuredIterations?: number;
 }
 
-export interface BenchTimingSummary {
+interface BenchTimingSummary {
   calls: number;
   totalMs: number;
   avgMs: number;

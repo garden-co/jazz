@@ -59,9 +59,9 @@ test("a .crate file name splits into crate and version, prerelease included", ()
     name: "jazz-rivet",
     version: "2.0.0-beta.7",
   });
-  assert.deepEqual(parseCrateFile("jazz-ruzstd-0.8.3.crate"), {
-    name: "jazz-ruzstd",
-    version: "0.8.3",
+  assert.deepEqual(parseCrateFile("jazz-tools-2.0.0.crate"), {
+    name: "jazz-tools",
+    version: "2.0.0",
   });
   assert.throws(() => parseCrateFile("jazz-rivet.crate"), /not <name>-<version>\.crate/);
 });

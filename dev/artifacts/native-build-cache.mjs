@@ -67,7 +67,7 @@ export function compilerEnvironment(env = process.env) {
     Object.entries(env)
       .filter(
         ([name]) =>
-          /^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTC|RUSTC_BOOTSTRAP|CARGO_PROFILE_.+|CARGO_BUILD_.+|CARGO_TARGET_.+|CC|CXX|AR|LD|CFLAGS|CXXFLAGS|LDFLAGS|CPPFLAGS|(CC|CXX|AR|CFLAGS|CXXFLAGS)_.+|WASM_.+|JAZZ_NAPI_RELEASE|JAZZ_RN_TEST_BRIDGE|JAZZ_E2EE_TEXT_MERGE|JAZZ_NAPI_BUILD_.+)$/.test(
+          /^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTC|RUSTC_BOOTSTRAP|CARGO_PROFILE_.+|CARGO_BUILD_.+|CARGO_TARGET_.+|CC|CXX|AR|LD|CFLAGS|CXXFLAGS|LDFLAGS|CPPFLAGS|(CC|CXX|AR|CFLAGS|CXXFLAGS)_.+|WASM_.+|JAZZ_NAPI_RELEASE|JAZZ_RN_TEST_BRIDGE|JAZZ_NAPI_BUILD_.+)$/.test(
             name,
           ) &&
           // These change where output goes or how many jobs build it, not
@@ -78,7 +78,7 @@ export function compilerEnvironment(env = process.env) {
   );
 }
 
-export function isCleanCheckout(root, run = spawnSync) {
+function isCleanCheckout(root, run = spawnSync) {
   const status = run(
     "git",
     ["status", "--porcelain=v1", "--untracked-files=all", "--", ".", ...generatedPathspecs],
@@ -182,7 +182,7 @@ export function captureNativeBuild(cacheRoot, key, source) {
 }
 
 /** Move `staging` (raw compiler output) into the cache as `key`, keeping the newest entries. */
-export function storeNativeBuild(cacheRoot, key, staging) {
+function storeNativeBuild(cacheRoot, key, staging) {
   try {
     const files = receipt(staging);
     rmSync(join(cacheRoot, key), { recursive: true, force: true });

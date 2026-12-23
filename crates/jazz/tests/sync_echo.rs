@@ -94,6 +94,7 @@ fn open_merging(node: u8, author: AuthorSubject) -> Db {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
         },

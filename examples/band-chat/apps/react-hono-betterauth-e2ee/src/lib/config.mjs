@@ -4,7 +4,7 @@
 
 export const LOCAL_ORIGIN = "http://127.0.0.1:3000";
 /** The Jazz app id a local run uses when none is set. */
-export const LOCAL_APP_ID = "00000000-0000-0000-0000-0000000b0c4a";
+const LOCAL_APP_ID = "00000000-0000-0000-0000-0000000b0c4a";
 
 /** @param {Record<string, string | undefined>} env */
 export function readConfig(env = process.env) {
@@ -37,7 +37,7 @@ export function readConfig(env = process.env) {
  * origin, is a deployment and must be configured explicitly.
  * @param {ReturnType<typeof readConfig>} config
  */
-export function usesLocalDefaults(config = readConfig()) {
+function usesLocalDefaults(config = readConfig()) {
   if (config.nodeEnv === "production") return false;
   const { hostname } = new URL(config.origin);
   return hostname === "127.0.0.1" || hostname === "localhost";

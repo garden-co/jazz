@@ -25,11 +25,9 @@ use crate::envelope::Mechanism;
 use crate::error::Error;
 use crate::registry::Registry;
 
-use super::super::derive;
 use super::super::error::{ProtocolError, ProtocolResult, UnsupportedCapability};
 use super::super::position::{Accepted, Position, by_position_then_id};
 use super::super::records::account::AccountSealingKey;
-use super::super::signing;
 use super::key::AccountEpochKeys;
 use super::replay::{AccountReplay, AccountState, collect_keys};
 
@@ -183,7 +181,7 @@ impl SealingKeys {
                 Err(Error::UnknownMechanism) => continue,
                 Err(error) => return Err(error.into()),
             };
-            let derived = derive::account_sealing_key_pair(sealer, key)?;
+            let derived = keys.sealing_key_pair(sealer, key)?;
             if derived.public.bytes != record.row.public_key {
                 let selected = self
                     .first(&record.row.epoch_id, mechanism)
@@ -332,9 +330,10 @@ impl AccountReplay<'_> {
         let Some(signer) = keys.get(&row.signer_id) else {
             return Ok(Validity::Invalid);
         };
-        match signing::verify(
-            self.registry(),
+        match self.verify_device_signature(
+            &row.signer_id,
             &signer.signing_key(),
+            record.position,
             &bytes,
             &row.signature,
         ) {

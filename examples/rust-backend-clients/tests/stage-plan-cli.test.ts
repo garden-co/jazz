@@ -70,7 +70,7 @@ afterAll(async () => {
 
 /** A show of USER_A's, written by the main backend itself. */
 async function showOfA(): Promise<string> {
-  const written = backend.jazz.db.insert(backend.app.shows, {
+  const written = backend.db.insert(backend.app.shows, {
     name: "A's private show",
     venue: "Somewhere",
     date: "2026-06-01",
@@ -112,16 +112,12 @@ describe("stage-plan gate, scoped", () => {
     expect(foreignWrite).toMatchObject({ show: foreign, refused: true });
 
     // The main backend has the rows, with the CLI's user as the show's chief.
-    const [show] = await backend.jazz.db.all(
-      backend.app.shows.where({ id: write!.show as string }),
-    );
+    const [show] = await backend.db.all(backend.app.shows.where({ id: write!.show as string }));
     expect(show?.chiefAccount).toBe(open!.account);
-    const tasks = await backend.jazz.db.all(
-      backend.app.tasks.where({ showId: write!.show as string }),
-    );
+    const tasks = await backend.db.all(backend.app.tasks.where({ showId: write!.show as string }));
     expect(tasks.map((t) => t.id)).toEqual([write!.task]);
     // And nothing landed in A's show.
-    expect(await backend.jazz.db.all(backend.app.tasks.where({ showId: foreign }))).toEqual([]);
+    expect(await backend.db.all(backend.app.tasks.where({ showId: foreign }))).toEqual([]);
   });
 
   it("is refused with a token the main backend doesn't trust, and exits non-zero", async () => {
@@ -157,8 +153,8 @@ describe("stage-plan gate, trusted", () => {
     const aShowId = steps.find((s) => s.step === "for_user_write")?.show as string | undefined;
     const onMain = aShowId
       ? {
-          shows: await backend.jazz.db.all(backend.app.shows.where({ id: aShowId })),
-          tasks: await backend.jazz.db.all(backend.app.tasks.where({ showId: aShowId })),
+          shows: await backend.db.all(backend.app.shows.where({ id: aShowId })),
+          tasks: await backend.db.all(backend.app.tasks.where({ showId: aShowId })),
           accounts: backend.accounts,
         }
       : undefined;
@@ -185,11 +181,9 @@ describe("stage-plan gate, trusted", () => {
     expect(bWrite).toMatchObject({ show: aWrite!.show, refused: true });
 
     // The main backend sees A's show with A as chief, holding only A's task.
-    const [aShow] = await backend.jazz.db.all(
-      backend.app.shows.where({ id: aWrite!.show as string }),
-    );
+    const [aShow] = await backend.db.all(backend.app.shows.where({ id: aWrite!.show as string }));
     expect(aShow?.chiefAccount).toBe(backend.accounts.a);
-    const aTasks = await backend.jazz.db.all(
+    const aTasks = await backend.db.all(
       backend.app.tasks.where({ showId: aWrite!.show as string }),
     );
     expect(aTasks.map((t) => t.id)).toEqual([aWrite!.task]);

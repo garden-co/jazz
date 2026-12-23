@@ -19,6 +19,16 @@ A backend client is one of two kinds:
 - **Scoped.** It acts as one user, with that user's permissions, exactly as if `authenticate` had
   named the user. Use it for an agent or service that should only touch one account's data.
 
+In TypeScript, `await jazz.createClient()` opens a trusted client in the main backend.
+It reuses the app and permissions from `createJazz` and defaults to an in-memory driver.
+A remote client opens with `createJazzClient({ app, permissions, serverUrl, driver, credential })`.
+Both return a `BackendClientSession`.
+
+Reuse one client per process on a long-lived server. `await jazz.close()` closes all clients
+opened with `jazz.createClient()`. You can still close a client earlier. Close remote clients
+opened with `createJazzClient()` yourself. On Cloudflare Workers, open a client
+in the request that needs it and call `await client.close()` before returning.
+
 ## Trust the machine in your main backend
 
 Most platforms give their workloads an OIDC token: GitHub Actions, Vercel, Google Cloud, Azure and
@@ -200,20 +210,20 @@ in TypeScript, `jazz.all_with(query, ReadTier::LocalFirst)` in Rust.
 
 The session opens as whatever your main backend trusts the token as: with backend authority for a
 trusted machine, or signed in as its user for a scoped one. Your main backend's API routes see the
-same identity, so `jazz.forReqUser(request)` and `jazz.accountFor(request)` work for requests that
+same identity, so `jazz.sessionFor(request)` works for requests that
 carry the token as `Authorization: Bearer …`.
 
 A scoped client's user gets an account when the client first signs in, like any client sign-in.
-Before that, `accountFor` and `forReqUser` in your API routes find no account for that user; call
+Before that, `sessionFor` returns `null`. Call
 `jazz.createAccountFor(userId)` in your main backend if a route needs it earlier. A trusted client
 uses the system identity and needs no user account.
 
 ## Act for a user
 
-A trusted client can work as one of your users with `client.forUser(userId)`. It returns the
-database as that user, just like `jazz.forReqUser(request)` in your main backend: writes carry the
-user's identity and are checked against that user's permissions. `userId` is the id your main
-backend's `authenticate` names the user by.
+Use `await client.forUser({ userId })` on a trusted client to apply a user's permissions
+and record their identity on writes. Pass the same `userId` your main backend's
+`authenticate` returns. If you already have a verified request session, pass it directly
+to `await client.forUser(session)` to preserve the login and claims.
 
 <Tabs groupId="jazz-environment" items={["TypeScript", "Rust", "Go"]} persist updateAnchor>
   <Tab value="TypeScript">
@@ -222,7 +232,7 @@ backend's `authenticate` names the user by.
 
     const { client } = session.getSnapshot();
     try {
-      const db = await client!.forUser("user_123", { claims: { org: "acme" } });
+      const db = await client!.forUser({ userId: "user_123", claims: { org: "acme" } });
       await db.insert(app.notifications, { text: "Your weekly digest" }).wait({ tier: "global" });
     } catch (error) {
       if (!isNoJazzAccountError(error)) throw error;
@@ -272,7 +282,29 @@ backend's `authenticate` names the user by.
   the client with the current `jazz.generated.ts` and `jazz.permissions.json`. The client's own
   system reads and writes are unaffected.
 - Only a trusted client has `forUser`. On a scoped client it throws, because that client already
-  acts as its user. In your main backend itself, use `jazz.forReqUser`.
+  acts as its user. In your main backend itself, pass `forUser` the session `jazz.sessionFor(request)` names.
+  For a user your code already verified, use `client.forUser({ userId, claims })`.
+
+### Recording authorship with backend authority
+
+A trusted TypeScript client can write on someone's behalf even when that person's permissions
+would deny the write. **Check authorization in your own code first.** Choose the identity to
+record based on what you verified. Both methods take a single `UserContext` and return
+`Promise<Db>`. For an external user, you can include `claims` alongside `userId`. Claims
+default to `{}` and affect permission checks only with `forUser`.
+
+| Verified input   | Database with user permissions     | Database with backend authority            |
+| ---------------- | ---------------------------------- | ------------------------------------------ |
+| External user ID | `await client.forUser({ userId })` | `await client.withAttribution({ userId })` |
+| Request session  | `await client.forUser(session)`    | `await client.withAttribution(session)`    |
+
+For a device account, use `await jazz.sessionFor(request, { deviceAccounts: true })` and handle
+`null` before passing the session to either method. The original `PublicSession` preserves the
+account (`user`), exact login (`identity`), `claims` and `authMode`.
+
+Local and remote clients can use that session within the same app and process. A separate service
+must verify its own grant and supply the external `userId` your `authenticate` would return.
+Neither a JSON copy of the session nor a Jazz account ID is enough.
 
 ## Machines without an OIDC token
 

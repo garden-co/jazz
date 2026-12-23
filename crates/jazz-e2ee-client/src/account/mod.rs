@@ -14,30 +14,37 @@ pub(crate) mod rows;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use jazz::db::{Db, ErrorCode, InsertOptions, SubscriptionStream};
 use jazz::ids::RowUuid;
 use jazz::query::{Operand, Predicate, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::OpenTransactionId;
+use jazz::tools::deployment::artifact::system_tables::ROTATE_KEYS_SYSTEM_POLICIES;
 use jazz::tx::DurabilityTier;
+use jazz_e2ee::agility::KeyPair;
+use jazz_e2ee::envelope::Mechanism;
 use jazz_e2ee::protocol::account::build::{
-    ResetPolicy, RootAuthority, RootRecords, RotationRecords, account_root, check_bootstrap,
-    check_reset,
+    ResetPolicy, RootAuthority, RootRecords, RotationRecords, RotationTarget, account_root,
+    check_bootstrap_under, check_reset, missing_post_quantum_keys, post_quantum_key_rows, rotate,
 };
+use jazz_e2ee::protocol::account::published::SubjectKeys;
 use jazz_e2ee::protocol::account::{
     AccountEpochKeys, AccountKey, AccountKeyEvidence, AccountReplay, AccountState,
     PrivateAccountLedger, PublicAccountLedger, verify_private,
 };
+use jazz_e2ee::protocol::post_quantum::{self, ClassicalKeys, PostQuantumKeys};
 use jazz_e2ee::protocol::records::account::{
     AccountRoot, AccountSealingKey, DeviceRemovalRequest, DeviceRequest, PublicAccountSuccessor,
     PublicDeviceApproval, RecoveryRoot,
 };
+use jazz_e2ee::protocol::records::roster::{Commitment, SubjectKind};
 use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 
 pub use devices::{ApprovedBy, DeviceInfo, DeviceStatus, PendingApproval};
 
-use crate::client::E2eeClient;
+use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
 use crate::state::Report;
 use rows::{Row, account_id_cell, uuid_cell};
@@ -46,14 +53,85 @@ use rows::{Row, account_id_cell, uuid_cell};
 /// after this many attempts.
 const ATTEMPTS: usize = 5;
 
-const PUBLIC_ACCOUNT_TABLES: [&str; 6] = [
+const PUBLIC_ACCOUNT_TABLES: [&str; 7] = [
     AccountRoot::TABLE,
     PublicDeviceApproval::TABLE,
     PublicAccountSuccessor::TABLE,
     RecoveryRoot::TABLE,
     AccountSealingKey::TABLE,
     DeviceRemovalRequest::TABLE,
+    Commitment::TABLE,
 ];
+
+/// A subject publishing post-quantum keys: its kind, ID and classical
+/// signing pair.
+pub(crate) type Subject<'a> = (SubjectKind, &'a str, &'a KeyPair);
+
+/// The keys `subject` still has to publish under `stage` (§2.13), less
+/// those it already wrote a row carrying its own derived key of. A row
+/// carrying another key, counting or not, does not stop it writing its
+/// own: only a subject's own key is known before it publishes it, and the
+/// first valid row still counts.
+pub(crate) fn unwritten_keys(
+    public: &PublicAccountLedger,
+    (kind, id, _): Subject<'_>,
+    own: &PostQuantumKeys,
+    published: &SubjectKeys,
+    stage: &ClassicalKeys,
+) -> Vec<Mechanism<'static>> {
+    let mut missing = missing_post_quantum_keys(published, stage);
+    missing.retain(|mechanism| {
+        let Some(key) = own_key(own, *mechanism) else {
+            return true;
+        };
+        !public.commitments.iter().any(|row| {
+            row.row.subject_kind == kind
+                && row.row.subject_id == id
+                && row.row.mechanism == mechanism.id
+                && row.row.version == mechanism.version
+                && row.row.commitment == key.bytes
+        })
+    });
+    missing
+}
+
+/// `own`'s public key of `mechanism`.
+fn own_key<'k>(
+    own: &'k PostQuantumKeys,
+    mechanism: Mechanism<'_>,
+) -> Option<&'k jazz_e2ee::agility::PublicKey> {
+    own.pairs()
+        .into_iter()
+        .map(|pair| &pair.public)
+        .find(|key| key.mechanism.as_mechanism() == mechanism)
+}
+
+/// The mechanisms whose counting key for a subject is not the one it
+/// derives (§2.13): it cannot replace them, and signs classically while
+/// its composite key does not count.
+pub(crate) fn mismatched_keys(
+    own: &PostQuantumKeys,
+    published: &SubjectKeys,
+) -> Vec<Mechanism<'static>> {
+    [
+        (post_quantum::SEALING, published.sealing.as_ref()),
+        (post_quantum::SIGNING, published.signing.as_ref()),
+    ]
+    .into_iter()
+    .filter(|(mechanism, counted)| {
+        counted.is_some_and(|counted| Some(&counted.key) != own_key(own, *mechanism))
+    })
+    .map(|(mechanism, _)| mechanism)
+    .collect()
+}
+
+/// Whether `error`, from publishing post-quantum keys or the rotation to
+/// them, is the core rejecting the write (§2.13): a core that refuses
+/// them stops the upgrade for this run. A conflict, or a storage, network
+/// or other failure, is not.
+pub(crate) fn refuses_post_quantum(error: &jazz::db::Error) -> bool {
+    error.code == ErrorCode::WriteRejected && !error.is_conflict()
+}
 
 trait PublicAccountRow: Sized {
     fn account_id(&self) -> &str;
@@ -110,6 +188,13 @@ public_account_row!(
     account_id,
     |_: &AccountSealingKey| Vec::new()
 );
+public_account_row!(Commitment, commitments, account_id, |row: &Commitment| {
+    if row.subject_kind == SubjectKind::Device {
+        vec![row.subject_id.clone()]
+    } else {
+        Vec::new()
+    }
+});
 public_account_row!(
     DeviceRemovalRequest,
     removal_requests,
@@ -168,12 +253,24 @@ pub(crate) fn has_removed_devices(state: &AccountState) -> bool {
 }
 
 /// The account's rows of one read.
-struct AccountRead {
+pub(crate) struct AccountRead {
     public: PublicAccountLedger,
     private: PrivateAccountLedger,
     /// Rows of the account that are not records of their tables: evidence
     /// all the same, so an account with any is not empty.
     skipped: usize,
+}
+
+/// Why a space step whose commit this client made fails: the client went
+/// offline before it saw the authority accept the commit, which reaches
+/// the authority with the next connection. Told as a step that failed
+/// offline is (`NotObserved`), with this message.
+pub(crate) const UNCONFIRMED: &str =
+    "committed, but the authority's acceptance needs the link: this client is offline";
+
+/// The error of [`UNCONFIRMED`].
+pub(crate) fn unconfirmed() -> jazz::db::Error {
+    jazz::db::Error::new(ErrorCode::NotObserved, UNCONFIRMED)
 }
 
 /// Runs `step` in a serializable transaction of `db` and abandons its
@@ -184,20 +281,15 @@ pub(crate) async fn serializable<T>(
     attempts: usize,
     mut step: impl AsyncFnMut(OpenTransactionId) -> Result<T, ClientError>,
 ) -> Result<T, ClientError> {
-    /// Abandons the transaction when the step ends or is dropped: a caller
-    /// may stop waiting for it (the runtime puts a background step back
-    /// when a read is due), and no transaction is left open.
-    struct Abandon<'a>(&'a Db, OpenTransactionId);
-    impl Drop for Abandon<'_> {
-        fn drop(&mut self) {
-            let _ = self.0.abandon_transaction_handle(self.1);
-        }
-    }
     let mut last = None;
     for _ in 0..attempts {
         let tx = OpenTransactionId::new();
         db.begin_serializable(tx).await?;
-        let abandon = Abandon(db, tx);
+        // Abandons the transaction when the step ends or is dropped: a
+        // caller may stop waiting for it (the runtime puts a background step
+        // back when a read is due, or stops waiting offline), and no
+        // transaction is left open.
+        let abandon = AbandonOnDrop(db, tx);
         // Boxed: the step's state stays off the stack of the loop that
         // polls it.
         let outcome = Box::pin(step(tx)).await;
@@ -218,8 +310,48 @@ pub(crate) async fn serializable<T>(
     Err(last.expect("an attempt was made"))
 }
 
+/// Abandons a serializable transaction's handle when dropped.
+pub(crate) struct AbandonOnDrop<'a>(pub(crate) &'a Db, pub(crate) OpenTransactionId);
+
+impl Drop for AbandonOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.abandon_transaction_handle(self.1);
+    }
+}
+
+/// Marks a serializable transaction's ledger reads as ones only the
+/// authority answers (see `Shared::authority_reads`), until dropped.
+pub(crate) struct AuthorityReads<'a>(&'a crate::state::Shared, OpenTransactionId);
+
+impl<'a> AuthorityReads<'a> {
+    /// Marks `tx` once the host has told the link's state; a host that
+    /// never says could not end the wait (see `KeyState::link_reported`).
+    pub(crate) fn new(shared: &'a crate::state::Shared, tx: OpenTransactionId) -> Self {
+        if shared.keys.borrow().link_reported {
+            shared.authority_reads.borrow_mut().insert(tx);
+        }
+        Self(shared, tx)
+    }
+}
+
+impl Drop for AuthorityReads<'_> {
+    fn drop(&mut self) {
+        self.0.authority_reads.borrow_mut().remove(&self.1);
+    }
+}
+
 fn by_account(table: &str, account: &Value) -> Query {
     Query::from(table).filter(eq(col("accountId"), lit(account.clone())))
+}
+
+/// What a transaction's reads left open, kept across them.
+#[derive(Default)]
+pub(crate) struct ReadTally {
+    /// Rows that are not records of their table, left out.
+    pub(crate) rows: Cell<usize>,
+    /// Whether the global authority did not answer one of the reads
+    /// (`LedgerRead::authority`): rows accepted by its cut may be missing.
+    pub(crate) unanswered: Cell<bool>,
 }
 
 impl E2eeClient {
@@ -229,10 +361,16 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         query: Query,
     ) -> Result<(Vec<Accepted<R>>, u64), ClientError> {
-        let read = db.tx_ref(tx).ledger_read_query(&query).await?;
+        let read = if self.shared.authority_reads.borrow().contains(&tx) {
+            db.tx_ref(tx)
+                .ledger_read_query_from_authority(&query)
+                .await?
+        } else {
+            db.tx_ref(tx).ledger_read_query(&query).await?
+        };
         #[cfg(any(test, feature = "testing"))]
         if R::TABLE == rows::SPACE_DELIVERIES {
             let bounded = query.filters.iter().any(|filter| matches!(filter,
@@ -242,12 +380,15 @@ impl E2eeClient {
             watch.delivery_reads.1 += usize::from(!bounded);
             watch.delivery_reads.2 += 1;
         }
+        if !read.authority {
+            skipped.unanswered.set(true);
+        }
         let mut rows = Vec::with_capacity(read.rows.len());
         for (row, at) in &read.rows {
             match R::decode(row) {
                 Some(record) => rows.push(Accepted::new(Position(*at), record)),
                 None => {
-                    skipped.set(skipped.get() + 1);
+                    skipped.rows.set(skipped.rows.get() + 1);
                     self.shared.report(Report::SkippedRecord {
                         document: format!("{}/{}", R::TABLE, row.row_uuid().0),
                         reason: "a row that is not a record of its table".to_owned(),
@@ -265,7 +406,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         account_ids: &[String],
     ) -> Result<Vec<PublicAccountLedger>, ClientError> {
         let mut accounts = self.read_public_rows(db, tx, skipped, account_ids).await?;
@@ -281,7 +422,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         account_ids: &[String],
     ) -> Result<PublicAccounts, ClientError> {
         #[cfg(any(test, feature = "testing"))]
@@ -305,6 +446,7 @@ impl E2eeClient {
             (recovery_roots, _),
             (account_keys, _),
             (removal_requests, _),
+            (commitments, _),
         ) = futures::try_join!(
             self.read_rows::<AccountRoot>(db, tx, skipped, of(AccountRoot::TABLE)),
             self.read_rows::<PublicDeviceApproval>(
@@ -327,6 +469,7 @@ impl E2eeClient {
                 skipped,
                 of(DeviceRemovalRequest::TABLE)
             ),
+            self.read_rows::<Commitment>(db, tx, skipped, of(Commitment::TABLE)),
         )?;
         let mut accounts: PublicAccounts = account_ids
             .iter()
@@ -346,6 +489,7 @@ impl E2eeClient {
         group_public_rows(recovery_roots, &mut accounts);
         group_public_rows(account_keys, &mut accounts);
         group_public_rows(removal_requests, &mut accounts);
+        group_public_rows(commitments, &mut accounts);
         Ok(accounts)
     }
 
@@ -353,7 +497,7 @@ impl E2eeClient {
         &self,
         db: &Db,
         tx: OpenTransactionId,
-        skipped: &Cell<usize>,
+        skipped: &ReadTally,
         accounts: &mut PublicAccounts,
     ) -> Result<(), ClientError> {
         let wanted: BTreeSet<_> = accounts.values().flat_map(|(_, devices)| devices).collect();
@@ -387,7 +531,7 @@ impl E2eeClient {
         db: &Db,
         tx: OpenTransactionId,
     ) -> Result<AccountRead, ClientError> {
-        let skipped = Cell::new(0);
+        let skipped = ReadTally::default();
         let account_id = self.shared.account_id.clone();
         // The private tables hold only the account's own rows for its own
         // sessions (R4–R9).
@@ -458,7 +602,7 @@ impl E2eeClient {
                 successors: private_successors,
                 recovery_deliveries,
             },
-            skipped: skipped.get(),
+            skipped: skipped.rows.get(),
         })
     }
 
@@ -509,19 +653,73 @@ impl E2eeClient {
         for delivery in &records.recovery_deliveries {
             self.stage(db, tx, delivery).await?;
         }
+        if let Some(classical) = &records.classical_account_key {
+            self.stage(db, tx, classical).await?;
+        }
         self.stage(db, tx, &records.account_key).await
     }
 
-    /// Commits `tx` and waits until the authority accepts it.
+    /// Commits `tx` and waits until the authority accepts it, if `tx` was
+    /// read and staged under the stage the core holds now
+    /// ([`Self::check_stage`]).
     pub(crate) async fn publish(
         &self,
         db: &Db,
         tx: OpenTransactionId,
     ) -> Result<(), jazz::db::Error> {
+        self.check_stage(db)?;
         let receipt = db.commit_serializable_handle(tx).await?;
+        #[cfg(any(test, feature = "testing"))]
+        self.confirmation_hold().await;
         db.wait_for_transaction(receipt.0, DurabilityTier::Global)
             .await?;
         Ok(())
+    }
+
+    /// Waits while a test holds commits' confirmations (see
+    /// `E2eeClient::hold_confirmations_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    async fn confirmation_hold(&self) {
+        std::future::poll_fn(|_| {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            watch.confirmation_held = watch.hold_confirmations;
+            if watch.confirmation_held {
+                std::task::Poll::Pending
+            } else {
+                std::task::Poll::Ready(())
+            }
+        })
+        .await;
+    }
+
+    /// [`Self::publish`] for a space step (a delivery, rotation or repair
+    /// batch) that runs while the client may go offline: the commit goes
+    /// out as in `publish`, and the wait for the authority's acceptance ends
+    /// when the client is told it is offline. `Ok(true)`: accepted;
+    /// `Ok(false)`: committed but not seen accepted. Such a commit is
+    /// queued for upload and reaches the authority with the next
+    /// connection, unless the authority refuses it then; a later step reads
+    /// the authority again, so it is never made twice.
+    pub(crate) async fn publish_unless_offline(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+    ) -> Result<bool, ClientError> {
+        self.check_stage(db)?;
+        let receipt = db.commit_serializable_handle(tx).await?;
+        let accepted = async {
+            #[cfg(any(test, feature = "testing"))]
+            self.confirmation_hold().await;
+            db.wait_for_transaction(receipt.0, DurabilityTier::Global)
+                .await?;
+            Ok(true)
+        };
+        let accepted = std::pin::pin!(accepted);
+        let offline = std::pin::pin!(self.until_offline());
+        match futures::future::select(accepted, offline).await {
+            futures::future::Either::Left((outcome, _)) => outcome,
+            futures::future::Either::Right(((), _)) => Ok(false),
+        }
     }
 
     /// Brings this device into its account and verifies the account:
@@ -547,13 +745,18 @@ impl E2eeClient {
     ///
     /// Needs the authority: every read is a ledger read.
     pub async fn ensure_account(&self, db: &Db) -> Result<AccountStatus, ClientError> {
+        self.awaiting_read.borrow_mut().take();
         let mut reenrolled = false;
         for _ in 0..ATTEMPTS {
             self.ensure_open()?;
+            self.observe_stage(db);
             let tx = OpenTransactionId::new();
             db.begin_serializable(tx).await?;
+            // Abandoned however the step ends, also when the runtime stops
+            // waiting for it (see `E2eeClient::while_online`).
+            let abandon = AbandonOnDrop(db, tx);
             let outcome = Box::pin(self.step(db, tx)).await;
-            let _ = db.abandon_transaction_handle(tx);
+            drop(abandon);
             match outcome {
                 Ok(Step::Again) => continue,
                 Ok(Step::Done(status))
@@ -597,11 +800,28 @@ impl E2eeClient {
             self.stage(db, tx, &device.request()).await?;
             let keys = device.keys_row(&mut **self.shared.random.borrow_mut())?;
             self.stage(db, tx, &keys).await?;
+            // Its post-quantum keys go with its request (§2.13).
+            if let Some(post_quantum) = device.post_quantum.as_ref() {
+                let replay = self.account_replay(&read.public)?;
+                let subject = (SubjectKind::Device, device.id.as_str(), &device.signing);
+                let both = [post_quantum::SEALING, post_quantum::SIGNING];
+                self.stage_key_rows(db, tx, &replay, subject, post_quantum, &both)
+                    .await?;
+            }
             self.publish(db, tx).await?;
             return Ok(Step::Again);
         }
+        if self.publish_device_keys(db, tx, &read, &device).await? {
+            return Ok(Step::Again);
+        }
         if read.public.is_empty() && !read.private.has_history() && read.skipped == 0 {
-            let permit = check_bootstrap(&writer, &device, &read.public, &read.private)?;
+            let permit = check_bootstrap_under(
+                &writer,
+                self.classical_keys(),
+                &device,
+                &read.public,
+                &read.private,
+            )?;
             let records = account_root(
                 &writer,
                 &device,
@@ -617,7 +837,7 @@ impl E2eeClient {
             return Ok(Step::Again);
         }
 
-        let replay = AccountReplay::new(&read.public, &self.shared.domain, &self.shared.registry)?;
+        let replay = self.account_replay(&read.public)?;
         let Some(state) = replay.current()? else {
             // Evidence without a counting root: nothing this device can
             // verify or bootstrap over.
@@ -630,13 +850,21 @@ impl E2eeClient {
         let floor = state.floor(through, Some(&device.id));
         if !state.is_active(&device.id) {
             self.advance_floor(&self.shared.account_id, &floor).await?;
+            drop(replay);
+            *self.awaiting_read.borrow_mut() = Some(Rc::new(read));
             return Ok(Step::Done(AccountStatus::AwaitingApproval));
         }
         let evidence = verify_private(&replay, &state, &read.private)?;
         let keys = AccountKeyEvidence::new(&replay, &state, &evidence)?;
         let (key, epoch_keys) =
-            keys.acquire_with_epoch_keys(&device.id, std::slice::from_ref(&device.sealing))?;
+            keys.acquire_with_epoch_keys(&device.id, &device.sealing_pairs())?;
         self.advance_floor(&self.shared.account_id, &floor).await?;
+        if self
+            .rotate_to_post_quantum(db, tx, &replay, &state, &device, &key)
+            .await?
+        {
+            return Ok(Step::Again);
+        }
         {
             // A new account epoch (a device removed, wherever that was
             // done) may supersede the epoch a space's current version was
@@ -662,6 +890,7 @@ impl E2eeClient {
             epoch_keys,
             public: read.public.clone(),
         });
+        *self.verified_read.borrow_mut() = Some(Rc::new(read));
         for conflict in &conflicts {
             self.shared.conflicting_account_key(conflict);
         }
@@ -676,6 +905,299 @@ impl E2eeClient {
             );
         }
         Ok(Step::Done(AccountStatus::Active))
+    }
+
+    /// The `encryption.classicalKeys` stage this client replays and writes
+    /// under (§2.13): as the core last sent it, `accept` until it has.
+    pub(crate) fn classical_keys(&self) -> ClassicalKeys {
+        self.shared.classical_keys.get().unwrap_or_default()
+    }
+
+    /// Takes the stage `db`'s core last sent (§2.13), with the stricter
+    /// stages it was lowered from. The core's cut is the newest position
+    /// it had accepted when the stage began, and the rule holds for rows
+    /// accepted after it: a record at `cut + 1` on. A lowered stage held
+    /// through the newest position accepted when it was lowered.
+    pub(crate) fn observe_stage(&self, db: &Db) {
+        // Taken first: a stage that arrives while this reads makes the
+        // version differ at the write.
+        self.shared
+            .classical_keys_version
+            .set(Some(db.encryption_stage_version()));
+        let (current, earlier) = core_stage(db);
+        self.shared.classical_keys.set(current);
+        *self.shared.earlier_classical_keys.borrow_mut() = earlier;
+    }
+
+    /// Whether this client may write under the stage it last took
+    /// ([`Self::observe_stage`]). A replica whose upstream sends the stage
+    /// (or whose link has not said yet) and that holds none does not know
+    /// it: nothing is written until it arrives (`not-observed`). A replica
+    /// whose core predates the stage writes under `accept`, and an
+    /// authority under the stage its host set. A stage that changed since
+    /// it was taken is taken again, and the write is a conflict, so the
+    /// caller reads and stages again under it.
+    ///
+    /// A link whose transport reports its features says whether it sends
+    /// the stage once its `Welcome` arrives, and every core and relay that
+    /// negotiated it then sends one (a relay whose own upstream did not
+    /// negotiate it sends `accept`). A link whose transport never reports
+    /// its features, such as a plain `connectUpstream` link in wasm or napi,
+    /// stays unknown for good: a client on it writes nothing unless a stage
+    /// arrives over it. Until a link has said, and with no upstream or while
+    /// disconnected, nothing is written, as an account write waits for the
+    /// authority in any case.
+    pub(crate) fn check_stage(&self, db: &Db) -> Result<(), jazz::db::Error> {
+        if self.stage_awaited(db) {
+            return Err(jazz::db::Error::new(
+                ErrorCode::NotObserved,
+                "the core's encryption stage has not arrived yet",
+            ));
+        }
+        if self.shared.classical_keys_version.get() != Some(db.encryption_stage_version()) {
+            self.observe_stage(db);
+            return Err(jazz::db::Error::new(
+                ErrorCode::TransactionConflict,
+                "the core's encryption stage changed while this client read",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a write would be refused now for want of the core's
+    /// encryption stage, which the link may still send: the `not-observed`
+    /// case of [`Self::check_stage`].
+    pub(crate) fn stage_awaited(&self, db: &Db) -> bool {
+        db.encryption_stages().is_none()
+            && !db.is_authority()
+            && db.upstream_sends_encryption_stage() != Some(false)
+    }
+
+    /// Whether `read`, the stages a chain was checked under, are the ones
+    /// `db`'s core holds now, and the core sent them (or predates the
+    /// stage, or is the authority). Takes nothing: a write's stage check
+    /// still compares against the stage it last took.
+    pub(crate) fn stage_settled(
+        &self,
+        db: &Db,
+        read: &jazz_e2ee::protocol::post_quantum::StageHistory,
+    ) -> bool {
+        if self.stage_awaited(db) {
+            return false;
+        }
+        let (current, earlier) = core_stage(db);
+        current.unwrap_or_default() == read.current && earlier == read.earlier
+    }
+
+    /// Whether this device ever verified its account on this store (it
+    /// stores a floor when it does): one that never did writes its request
+    /// in its first verification. A floor record that was skipped (damaged,
+    /// failing its checks, or of a format this runtime does not read) still
+    /// shows a verification ran, so it counts.
+    pub(crate) async fn verified_before(&self) -> bool {
+        self.has_floor_record(&self.shared.account_id).await
+    }
+
+    /// The stricter stages the core lowered [`Self::classical_keys`] from.
+    pub(crate) fn earlier_classical_keys(
+        &self,
+    ) -> Vec<jazz_e2ee::protocol::post_quantum::EarlierStage> {
+        self.shared.earlier_classical_keys.borrow().clone()
+    }
+
+    /// Whether the core sent the stage: a core that predates it refuses
+    /// the `rotate-keys` successor, so none is written.
+    fn core_knows_classical_keys(&self) -> bool {
+        self.shared.classical_keys.get().is_some()
+    }
+
+    /// The replay of `public` under the client's stage.
+    pub(crate) fn account_replay<'a>(
+        &'a self,
+        public: &'a PublicAccountLedger,
+    ) -> Result<AccountReplay<'a>, ClientError> {
+        Ok(
+            AccountReplay::new(public, &self.shared.domain, &self.shared.registry)?
+                .with_stage_history(self.classical_keys(), &self.earlier_classical_keys()),
+        )
+    }
+
+    /// Publishes this device's missing post-quantum keys (§2.13) in a
+    /// transaction of their own, once its key row is accepted. Returns
+    /// whether it published or was refused.
+    async fn publish_device_keys(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        read: &AccountRead,
+        device: &jazz_e2ee::protocol::account::build::LocalDevice,
+    ) -> Result<bool, ClientError> {
+        let Some(keys) = device.post_quantum.as_ref() else {
+            return Ok(false);
+        };
+        if self.post_quantum_refused.get() {
+            return Ok(false);
+        }
+        let replay = self.account_replay(&read.public)?;
+        let published = replay.device_keys(&device.id)?;
+        if published.classical_position.is_none() {
+            return Ok(false);
+        }
+        let stage = self.classical_keys();
+        if published.is_frozen(&stage) {
+            self.shared.event(
+                format!("device-frozen:{}", device.id),
+                Report::DeviceFrozen {
+                    device_id: device.id.clone(),
+                },
+            );
+            return Ok(false);
+        }
+        let subject = (SubjectKind::Device, device.id.as_str(), &device.signing);
+        self.report_key_mismatches(subject, keys, &published);
+        let missing = unwritten_keys(&read.public, subject, keys, &published, &stage);
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        self.stage_key_rows(db, tx, &replay, subject, keys, &missing)
+            .await?;
+        self.publish_post_quantum(db, tx).await
+    }
+
+    /// Stages the rows that publish `subject`'s post-quantum keys of
+    /// `mechanisms` (§2.13), signed by its classical key over the
+    /// account's generation as of the rows.
+    pub(crate) async fn stage_key_rows(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        replay: &AccountReplay<'_>,
+        (kind, id, classical): Subject<'_>,
+        keys: &PostQuantumKeys,
+        mechanisms: &[Mechanism<'_>],
+    ) -> Result<(), ClientError> {
+        let through = replay.ledger().through;
+        let generation = replay.generation_before(Position(through.0.saturating_add(1)))?;
+        let rows = post_quantum_key_rows(
+            &self.writer()?,
+            generation,
+            kind,
+            id,
+            classical,
+            keys,
+            mechanisms,
+            &mut SharedRandom(&self.shared.random),
+        )?;
+        for row in &rows {
+            self.stage(db, tx, row).await?;
+        }
+        Ok(())
+    }
+
+    /// Publishes post-quantum key rows or the rotation to them. The core
+    /// rejecting the write ([`refuses_post_quantum`]) is reported once and
+    /// stops this client trying again in this run; the account carries on
+    /// with classical keys. Any other error, a conflict included, is
+    /// returned, and a later read tries again. Returns whether anything was
+    /// published or refused.
+    async fn publish_post_quantum(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+    ) -> Result<bool, ClientError> {
+        match self.publish(db, tx).await {
+            Ok(()) => Ok(true),
+            Err(error) if refuses_post_quantum(&error) => {
+                self.post_quantum_refused_by(&error);
+                Ok(true)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Reports, once per run, each mechanism whose counting key for
+    /// `subject` is not the one it derives (§2.13).
+    pub(crate) fn report_key_mismatches(
+        &self,
+        (kind, id, _): Subject<'_>,
+        own: &PostQuantumKeys,
+        published: &SubjectKeys,
+    ) {
+        for mechanism in mismatched_keys(own, published) {
+            self.shared.event(
+                format!(
+                    "post-quantum-key-mismatch:{}:{id}:{}",
+                    kind.as_str(),
+                    mechanism.id
+                ),
+                Report::PostQuantumKeyMismatch {
+                    subject_kind: kind,
+                    subject_id: id.to_owned(),
+                    mechanism: mechanism.id.to_owned(),
+                },
+            );
+        }
+    }
+
+    /// Notes that the core refused post-quantum keys, and reports it.
+    pub(crate) fn post_quantum_refused_by(&self, error: &dyn std::fmt::Display) {
+        self.post_quantum_refused.set(true);
+        self.shared.event(
+            "post-quantum-keys-refused".to_owned(),
+            Report::PostQuantumKeysRefused {
+                reason: error.to_string(),
+            },
+        );
+    }
+
+    /// Starts a `rotate-keys` epoch when the account's key should move to
+    /// post-quantum keys (§2.13), if the core knows the stage. Returns
+    /// whether it published. A rotation some device cannot be sealed to yet
+    /// is left for a later read. Under system policies that don't allow the
+    /// action (version 1) nothing is written: that is reported once per
+    /// run, naming the version the app must move to.
+    async fn rotate_to_post_quantum(
+        &self,
+        db: &Db,
+        tx: OpenTransactionId,
+        replay: &AccountReplay<'_>,
+        state: &AccountState,
+        device: &jazz_e2ee::protocol::account::build::LocalDevice,
+        key: &AccountKey,
+    ) -> Result<bool, ClientError> {
+        // A frozen device's signature on the rotation would never count.
+        if !self.core_knows_classical_keys()
+            || self.post_quantum_refused.get()
+            || replay.device_keys(&device.id)?.is_frozen(&state.stage)
+            || !replay.needs_key_rotation(state)?
+        {
+            return Ok(false);
+        }
+        let policies = self.system_policies();
+        if !policies.rotates_keys() {
+            self.shared.event(
+                "post-quantum-rotation-needs-system-policies".to_owned(),
+                Report::PostQuantumRotationNeedsSystemPolicies {
+                    version: policies.number(),
+                    required: ROTATE_KEYS_SYSTEM_POLICIES,
+                },
+            );
+            return Ok(false);
+        }
+        let records = match rotate(
+            &self.writer()?,
+            state,
+            device,
+            key,
+            &RotationTarget::RotateKeys,
+            &mut **self.shared.random.borrow_mut(),
+        ) {
+            Ok(records) => records,
+            Err(ProtocolError::Refused(_)) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        self.stage_rotation(db, tx, &records).await?;
+        self.publish_post_quantum(db, tx).await
     }
 
     /// Resets the account on this device (§2.11): a new generation whose
@@ -748,7 +1270,7 @@ impl E2eeClient {
         let Some(floor) = self.floor(&self.shared.account_id).await else {
             return Ok(FloorCheck::NoFloor);
         };
-        let replay = AccountReplay::new(&read.public, &self.shared.domain, &self.shared.registry)?;
+        let replay = self.account_replay(&read.public)?;
         let Some(state) = replay.current()? else {
             return Err(ProtocolError::StaleState.into());
         };
@@ -788,6 +1310,8 @@ impl E2eeClient {
             )
         ) {
             *self.account.borrow_mut() = None;
+            *self.verified_read.borrow_mut() = None;
+            *self.awaiting_read.borrow_mut() = None;
         }
         error
     }
@@ -811,7 +1335,10 @@ impl E2eeClient {
             let prepared = db.prepare_query(&by_account(table, &account))?;
             streams.push(db.subscribe(&prepared, Default::default()).await?);
         }
-        Ok(AccountWatch { streams })
+        Ok(AccountWatch {
+            streams,
+            taken: false,
+        })
     }
 }
 
@@ -837,18 +1364,97 @@ enum Step {
 /// Live subscriptions to the rows that change this device's account.
 pub struct AccountWatch {
     streams: Vec<SubscriptionStream>,
+    /// A change [`Self::take_in`] saw and [`Self::changed`] has not
+    /// returned yet.
+    taken: bool,
 }
 
 impl AccountWatch {
     /// Whether any of the account's rows changed since the last call; the
     /// first call reports the rows already there.
     pub fn changed(&mut self) -> bool {
-        let mut changed = false;
+        self.take_in();
+        std::mem::take(&mut self.taken)
+    }
+
+    /// Takes in what the streams have now, for the next [`Self::changed`].
+    /// Whether that will report a change.
+    pub(crate) fn take_in(&mut self) -> bool {
         for stream in &mut self.streams {
             while stream.try_next_event().is_some() {
-                changed = true;
+                self.taken = true;
             }
         }
-        changed
+        self.taken
+    }
+}
+
+/// The stage `db`'s core last sent (§2.13), `None` before it has, with the
+/// stricter stages it was lowered from, oldest first. The core's cut is the
+/// newest position it had accepted when the stage began, and the rule
+/// holds for rows accepted after it: a record at `cut + 1` on. A lowered
+/// stage held through the newest position accepted when it was lowered.
+fn core_stage(
+    db: &Db,
+) -> (
+    Option<ClassicalKeys>,
+    Vec<jazz_e2ee::protocol::post_quantum::EarlierStage>,
+) {
+    use jazz::db::EncryptionStage;
+    use jazz_e2ee::protocol::post_quantum::EarlierStage;
+    let after = |cut: u64| Position(cut.saturating_add(1));
+    let keys = |stage: EncryptionStage| match stage {
+        EncryptionStage::Accept => ClassicalKeys::Accept,
+        EncryptionStage::UnpublishedOnly { from } => {
+            ClassicalKeys::UnpublishedOnly { from: after(from) }
+        }
+        EncryptionStage::Refuse {
+            unpublished_from,
+            from,
+        } => ClassicalKeys::Refuse {
+            unpublished_from: after(unpublished_from),
+            from: after(from),
+        },
+    };
+    let stages = db.encryption_stages();
+    let earlier = stages.as_ref().map_or_else(Vec::new, |stages| {
+        stages
+            .earlier
+            .iter()
+            .map(|earlier| EarlierStage {
+                stage: keys(earlier.stage),
+                until: after(earlier.through),
+            })
+            .collect()
+    });
+    (stages.map(|stages| keys(stages.current)), earlier)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit test of which publication errors stop the post-quantum upgrade
+    //! for a run: the integration harness cannot make a commit fail with a
+    //! storage or network error between the read and the publication.
+    use super::*;
+
+    /// Contract: only the core rejecting the write stops the upgrade; a
+    /// conflict or a storage, network or protocol failure is retried by a
+    /// later read.
+    #[test]
+    fn only_a_rejected_write_refuses_post_quantum_keys() {
+        let error = |code| jazz::db::Error::new(code, "test");
+        assert!(refuses_post_quantum(&error(ErrorCode::WriteRejected)));
+        for code in [
+            ErrorCode::TransactionConflict,
+            ErrorCode::Storage,
+            ErrorCode::Protocol,
+            ErrorCode::Backpressure,
+            ErrorCode::NotObserved,
+        ] {
+            assert!(!refuses_post_quantum(&error(code)), "{code:?}");
+        }
+        let mut conflict = error(ErrorCode::WriteRejected);
+        conflict.reason = Some(jazz::db::Reason::SerializationConflict);
+        assert!(!refuses_post_quantum(&conflict));
     }
 }

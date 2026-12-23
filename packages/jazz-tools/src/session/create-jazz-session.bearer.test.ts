@@ -94,7 +94,10 @@ describe("a host without cookies signing in with the app's bearer", () => {
     const owner = thin.session!.user!;
 
     const row = await thin.db.insert(app.todos, { title: "thin", owner }).wait({ tier: "global" });
-    const [written] = await jazz.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+    // The backend's own database: a client of its Jazz, closed before it.
+    const backend = await jazz.createClient();
+    cleanups.push(() => backend.close({ timeoutMs: 0 }));
+    const [written] = await backend.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
     expect(written?.$createdBy).toMatchObject({ account: owner });
     expect((await thin.db.all(app.todos)).map((todo) => todo.title)).toEqual(["thin"]);
 

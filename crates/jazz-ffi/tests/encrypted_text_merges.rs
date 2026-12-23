@@ -1,10 +1,8 @@
 //! jazz-ffi, the surface Swift, Kotlin and Go call: encrypted text columns
-//! with the `e2ee-text-merge` gate on (E2EE protocol §5.7). Two devices edit
-//! the same encrypted `"merge": "text"` cell at once, one offline, through
-//! the JSON handle; both read the plaintext merge, `edit_text` (`editedFrom`)
-//! edits the merged value, and `mergeResolutionMetrics` shows the writer
-//! saved it.
-#![cfg(feature = "e2ee-text-merge")]
+//! (E2EE protocol §5.7). Two devices edit the same encrypted
+//! `"merge": "text"` cell at once, one offline, through the JSON handle;
+//! both read the plaintext merge, `edit_text` (`editedFrom`) edits the
+//! merged value, and `mergeResolutionMetrics` shows the writer saved it.
 
 mod common;
 #[path = "../../jazz-app/tests/relay/encrypted_app.rs"]
@@ -160,7 +158,7 @@ fn config(app: &App, file: &str) -> String {
 /// it is active.
 fn open(config: String) -> Arc<JazzHandle> {
     let handle = JazzHandle::open_with_store(config, Arc::new(HostStore::default()), None)
-        .expect("a gated build opens an app with an encrypted text column");
+        .expect("a build opens an app with an encrypted text column");
     let ready = handle
         .encryption_call(
             "waitUntilReady".into(),
@@ -284,16 +282,6 @@ async fn host_apps_read_concurrent_encrypted_text_edits_as_the_plaintext_merge()
             .encryption_call("keysDeliver".into(), "{}".into())
             .unwrap();
         body_becomes(&bob, &task, BASE);
-        // Bob writes the space once while online, as a device that has been
-        // editing has: a device checks a space's key before its first write
-        // to it, which it can't do offline.
-        bob.insert_at(
-            "tasks".into(),
-            json!({ "projectId": project, "title": "bob's note", "body": "" }).to_string(),
-            "global".into(),
-        )
-        .unwrap();
-
         bob.disconnect().unwrap();
         edit_text(&alice, &task, BASE, ALICE);
         body_becomes(&alice, &task, ALICE);

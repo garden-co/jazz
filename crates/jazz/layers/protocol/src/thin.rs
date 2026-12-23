@@ -27,7 +27,7 @@ pub struct ThinRequest {
 ///
 /// Options travel as the JSON objects the native bindings take (byte arrays
 /// as arrays of numbers): read options `{ tier?, include_deleted?,
-/// read_view?, first_load_remote_wait_ms?, splices? }` and write options
+/// read_view?, first_load_remote_wait_ms?, splices?, as_of_ms? }` and write options
 /// `{ rowId?, branch?, head?, base?, updatedAtMs? }`. They never name an
 /// identity: every write runs as the session, and every read reads as it.
 /// `transaction` is an open transaction this session began, as its id text.
@@ -250,6 +250,15 @@ pub enum ThinOp {
         /// Open transaction id.
         transaction: Option<String>,
     },
+    /// Exact snapshots v1, tag 19. Only on FEATURE_EXACT_SNAPSHOTS links.
+    /// Close through a position and optionally open a serializable
+    /// transaction there. Answered with Ok or an explicit error.
+    CloseSnapshot {
+        /// Authority HLC position.
+        at: u64,
+        /// Session transaction to begin, if any.
+        transaction: Option<String>,
+    },
 }
 
 /// The server's answer to request `id`.
@@ -316,6 +325,20 @@ pub enum ThinBody {
         /// Human-readable detail.
         message: String,
     },
+    /// [`ThinBody::Rows`] for a query read as of a past time (read option
+    /// `as_of_ms`), with the authority position it was answered at (a
+    /// hybrid-clock timestamp). Sent only in answer to such a query, which
+    /// a server that predates it answers with `Rows` of the present: the
+    /// client refuses that answer.
+    PastRows {
+        /// Binding-codec bytes.
+        #[serde(with = "serde_bytes")]
+        rows: Vec<u8>,
+        /// Whether `rows` is a relation snapshot.
+        relation: bool,
+        /// The position the read was answered at.
+        answered_at: u64,
+    },
 }
 
 #[cfg(test)]
@@ -357,7 +380,27 @@ mod tests {
         json.as_bytes().to_vec()
     }
 
-    /// Every op, in declaration order, as the TypeScript test builds them.
+    /// The optional authority extension is separate from the browser corpus.
+    #[test]
+    fn exact_snapshot_v1_bytes() {
+        for (transaction, tail) in [
+            (None, &[0][..]),
+            (Some("tx".to_owned()), &[1, 2, b't', b'x'][..]),
+        ] {
+            let frame = WireFrame::ThinRequest(ThinRequest {
+                id: 1,
+                op: ThinOp::CloseSnapshot {
+                    at: 128,
+                    transaction,
+                },
+            });
+            let bytes = [&[4, 1, 19, 128, 1][..], tail].concat();
+            assert_eq!(encode_frame(&frame).unwrap(), bytes);
+            assert_eq!(decode_frame(&bytes).unwrap(), frame);
+        }
+    }
+
+    /// Browser ops, in declaration order, as the TypeScript test builds them.
     fn requests() -> Vec<(&'static str, ThinRequest)> {
         let tx = || Some("tx-1".to_owned());
         let ops = vec![
@@ -545,6 +588,14 @@ mod tests {
                     message: "no".to_owned(),
                 },
             ),
+            (
+                "past_rows",
+                ThinBody::PastRows {
+                    rows: vec![1, 2],
+                    relation: false,
+                    answered_at: 300,
+                },
+            ),
         ];
         bodies
             .into_iter()
@@ -637,7 +688,7 @@ pub const MAX_THIN_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// The most bytes of a thin frame sent whole: a wire frame, less room for
 /// the carrier batch's count and length prefixes.
-pub const MAX_WHOLE_THIN_FRAME_BYTES: usize = crate::protocol_limits::MAX_WIRE_FRAME_BYTES - 16;
+const MAX_WHOLE_THIN_FRAME_BYTES: usize = crate::protocol_limits::MAX_WIRE_FRAME_BYTES - 16;
 
 /// Bytes of the split frame each [`ThinPart`] carries, leaving room for
 /// the part's own tag, flag and length.
@@ -653,10 +704,10 @@ const THIN_PART_BYTES: usize = MAX_WHOLE_THIN_FRAME_BYTES - 16;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThinPart {
     /// The length of the whole frame the parts carry.
-    pub total: u64,
+    total: u64,
     /// The next bytes of the frame.
     #[serde(with = "serde_bytes")]
-    pub bytes: Vec<u8>,
+    bytes: Vec<u8>,
 }
 
 impl ThinPart {

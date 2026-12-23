@@ -33,65 +33,38 @@ pub use crate::records::ValueType as ColumnType;
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct TableSchema {
-    pub name: String,
+    name: String,
     /// Durable identity of the hidden whole-row variant registry.
     #[serde(default)]
-    pub variant_registry_id: u64,
+    variant_registry_id: u64,
     /// Independently persisted registries referenced by nested column and
     /// payload descriptors. Keys are durable physical occurrence identities.
     #[serde(default)]
-    pub value_variant_registries: std::collections::BTreeMap<u64, VariantRegistry>,
+    value_variant_registries: std::collections::BTreeMap<u64, VariantRegistry>,
     /// Stable table-wide field catalogue. Schema versions select ordered row
     /// layouts from these fields without redefining their types.
     pub columns: Vec<ColumnSchema>,
-    pub primary_key: Option<PrimaryKey>,
+    primary_key: Option<PrimaryKey>,
     /// Explicit secondary indices.
     pub indices: Vec<IndexSchema>,
-    pub foreign_keys: Vec<ForeignKey>,
+    foreign_keys: Vec<ForeignKey>,
     /// Top-level enum cases selected by the leading canonical varint stored in
     /// each row. A case owns one immutable dense payload descriptor.
     /// An empty registry denotes one homogeneous layout in catalogue order.
     /// Value-based writes use the reserved discriminator `0`; callers may bind
     /// the same layout to another discriminator when it is useful metadata.
     #[serde(default)]
-    pub variants: Vec<TableVariant>,
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static VARIANT_DESCRIPTOR_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    variants: Vec<TableVariant>,
 }
 
 impl TableSchema {
     pub fn new(name: impl Into<String>, columns: impl IntoIterator<Item = ColumnSchema>) -> Self {
-        Self::new_inner(name, columns, false)
-    }
-
-    /// Construct a physical table whose column types were already rebound to
-    /// durable registry identities by an owning catalogue.
-    #[doc(hidden)]
-    pub fn new_with_bound_registries(
-        name: impl Into<String>,
-        columns: impl IntoIterator<Item = ColumnSchema>,
-    ) -> Self {
-        Self::new_inner(name, columns, true)
-    }
-
-    fn new_inner(
-        name: impl Into<String>,
-        columns: impl IntoIterator<Item = ColumnSchema>,
-        preserve_bound_registries: bool,
-    ) -> Self {
         let name = name.into();
         let columns: Vec<ColumnSchema> = columns
             .into_iter()
             .map(|mut column| {
                 let path = format!("table/{name}/column/{}", column.name);
-                column.column_type = if preserve_bound_registries {
-                    column.column_type.stamp_variant_registries(&path)
-                } else {
-                    column.column_type.rebind_variant_registries(&path)
-                };
+                column.column_type.rebind_variant_registries(&path);
                 column
             })
             .collect();
@@ -136,118 +109,10 @@ impl TableSchema {
         self
     }
 
-    pub fn with_foreign_key(mut self, foreign_key: ForeignKey) -> Self {
+    #[cfg(test)]
+    fn with_foreign_key(mut self, foreign_key: ForeignKey) -> Self {
         self.foreign_keys.push(foreign_key);
         self
-    }
-
-    /// Register one generic top-level enum case.
-    ///
-    /// The case tag is table-local and has no schema-version meaning to
-    /// storage. Jazz allocates cases for physical schema layouts.
-    pub fn with_variant(
-        mut self,
-        tag: u32,
-        fields: impl IntoIterator<Item = impl Into<String>>,
-    ) -> Self {
-        self.variants.push(TableVariant::new(tag, fields));
-        self
-    }
-
-    /// Register a case with a case-local payload descriptor. Fields only
-    /// participate in table-wide keys/indices when they explicitly name a
-    /// shared column identity.
-    pub fn with_variant_payload(
-        mut self,
-        tag: u32,
-        fields: impl IntoIterator<Item = TableVariantField>,
-    ) -> Self {
-        let fields = fields.into_iter().map(|mut field| {
-            let path = format!(
-                "{}/case/{tag}/field/{}",
-                self.variant_registry_id, field.name
-            );
-            field.value_type = if field.shared_column.is_some() {
-                field.value_type.stamp_variant_registries(&path)
-            } else {
-                field.value_type.rebind_variant_registries(&path)
-            };
-            field
-        });
-        let fields = fields.collect::<Vec<_>>();
-        for field in &fields {
-            let mut registries = std::collections::BTreeMap::new();
-            field.value_type.collect_variant_registries(&mut registries);
-            assert_eq!(
-                registries.len(),
-                field.value_type.variant_registry_occurrence_count(),
-                "variant registry identity collision within payload field {}",
-                field.name
-            );
-            for (id, registry) in registries {
-                if let Some(existing) = self.value_variant_registries.get(&id) {
-                    assert_eq!(existing, &registry, "variant registry definition collision");
-                } else {
-                    self.value_variant_registries.insert(id, registry);
-                }
-            }
-        }
-        self.variants.push(TableVariant::with_payload(tag, fields));
-        self
-    }
-
-    pub fn has_variants(&self) -> bool {
-        !self.variants.is_empty()
-    }
-
-    pub fn variant(&self, tag: u32) -> Option<&TableVariant> {
-        self.variants.iter().find(|variant| variant.tag == tag)
-    }
-
-    /// Whether any column or variant payload field of this table is interned.
-    pub fn has_interned_columns(&self) -> bool {
-        self.columns
-            .iter()
-            .any(|column| column.column_type.contains_interned())
-            || self.variants.iter().any(|variant| {
-                variant
-                    .payload_fields
-                    .iter()
-                    .any(|field| field.value_type.contains_interned())
-            })
-    }
-
-    /// The descriptor of one whole-row enum case. It is both the stored
-    /// layout and what reads and writes see: an interned field keeps its
-    /// [`ValueType::interned`] type and holds its dictionary code, which is
-    /// resolved to its value only on demand.
-    pub fn record_schema_for_variant(&self, tag: u32) -> Option<RecordDescriptor> {
-        #[cfg(test)]
-        VARIANT_DESCRIPTOR_BUILDS.with(|count| count.set(count.get() + 1));
-        if self.variants.is_empty() {
-            return Some(self.record_schema());
-        }
-        let variant = self.variant(tag)?;
-        let fields = if variant.payload_fields.is_empty() {
-            variant
-                .fields
-                .iter()
-                .map(|field_name| {
-                    let column = self
-                        .columns
-                        .iter()
-                        .find(|column| column.name == *field_name)?;
-                    Some((column.name.clone(), column.column_type.clone()))
-                })
-                .collect::<Option<Vec<_>>>()?
-        } else {
-            variant
-                .payload_fields
-                .iter()
-                .map(|field| (field.name.clone(), field.value_type.clone()))
-                .collect()
-        };
-        Some(RecordDescriptor::new(fields))
     }
 
     /// The descriptor of this table's full column catalogue, stored and seen
@@ -264,72 +129,18 @@ impl TableSchema {
 /// One top-level table enum case and its ordered dense payload layout.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct TableVariant {
-    pub tag: u32,
-    pub fields: Vec<String>,
+    tag: u32,
+    fields: Vec<String>,
     #[serde(default)]
-    pub payload_fields: Vec<TableVariantField>,
-}
-
-impl TableVariant {
-    pub fn new(tag: u32, fields: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        Self {
-            tag,
-            fields: fields.into_iter().map(Into::into).collect(),
-            payload_fields: Vec::new(),
-        }
-    }
-
-    pub fn with_payload(tag: u32, fields: impl IntoIterator<Item = TableVariantField>) -> Self {
-        Self {
-            tag,
-            fields: Vec::new(),
-            payload_fields: fields.into_iter().collect(),
-        }
-    }
-
-    pub fn payload_name_for_shared(&self, shared: &str) -> Option<&str> {
-        if self.payload_fields.is_empty() {
-            return self
-                .fields
-                .iter()
-                .find(|field| field.as_str() == shared)
-                .map(String::as_str);
-        }
-        self.payload_fields
-            .iter()
-            .find(|field| field.shared_column.as_deref() == Some(shared))
-            .map(|field| field.name.as_str())
-    }
+    payload_fields: Vec<TableVariantField>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct TableVariantField {
-    pub name: String,
-    pub value_type: ValueType,
+    name: String,
+    value_type: ValueType,
     /// Optional table-wide physical identity used for keys and indices.
-    pub shared_column: Option<String>,
-}
-
-impl TableVariantField {
-    pub fn local(name: impl Into<String>, value_type: ValueType) -> Self {
-        Self {
-            name: name.into(),
-            value_type,
-            shared_column: None,
-        }
-    }
-
-    pub fn shared(
-        name: impl Into<String>,
-        value_type: ValueType,
-        shared_column: impl Into<String>,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            value_type,
-            shared_column: Some(shared_column.into()),
-        }
-    }
+    shared_column: Option<String>,
 }
 
 /// Column name and type in declaration order.
@@ -395,7 +206,8 @@ impl PrimaryKey {
         }
     }
 
-    pub fn user_supplied(mut self) -> Self {
+    #[cfg(test)]
+    fn user_supplied(mut self) -> Self {
         self.generated = false;
         self
     }
@@ -420,7 +232,7 @@ pub struct PrimaryKeyColumn {
 }
 
 impl PrimaryKeyColumn {
-    pub fn new(column: impl Into<String>, key_type: PrimaryKeyType) -> Self {
+    fn new(column: impl Into<String>, key_type: PrimaryKeyType) -> Self {
         Self {
             column: column.into(),
             key_type,
@@ -533,7 +345,8 @@ impl IndexSchema {
         }
     }
 
-    pub fn unique(mut self) -> Self {
+    #[cfg(test)]
+    fn unique(mut self) -> Self {
         self.unique = true;
         self
     }
@@ -542,14 +355,15 @@ impl IndexSchema {
 /// Foreign-key metadata retained for future validation/planning.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Deserialize, serde::Serialize)]
 pub struct ForeignKey {
-    pub name: String,
-    pub columns: Vec<String>,
-    pub referenced_table: String,
-    pub referenced_columns: Vec<String>,
+    name: String,
+    columns: Vec<String>,
+    referenced_table: String,
+    referenced_columns: Vec<String>,
 }
 
+#[cfg(test)]
 impl ForeignKey {
-    pub fn new(
+    fn new(
         name: impl Into<String>,
         columns: impl IntoIterator<Item = impl Into<String>>,
         referenced_table: impl Into<String>,

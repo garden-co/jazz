@@ -60,7 +60,6 @@ fn main() {
     run_all(&config, true);
 }
 
-#[allow(dead_code)]
 pub fn smoke() {
     run_all(
         &Config {

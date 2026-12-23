@@ -2148,7 +2148,10 @@ fn a_session_read_is_decoded_only_where_its_leaves_may_have_to_be_fetched() {
             wait: None,
             view: Box::new(ReadViewSourceSpec::Current),
             since: None,
-            span: ReadSpan::Once { at: None },
+            span: ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
         });
         let before = jazz::cell_ranges_for_test();
         let mut settled = false;
@@ -2205,7 +2208,10 @@ fn a_session_read_of_a_value_with_a_lost_leaf_is_answered_with_its_row() {
             wait: None,
             view: Box::new(ReadViewSourceSpec::Current),
             since: None,
-            span: ReadSpan::Once { at: None },
+            span: ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
         });
         for _ in 0..8 {
             block_on(server.tick()).unwrap();

@@ -12,6 +12,8 @@ const LAST_PART: u8 = 0xFE;
 fn image(actor: u8, bytes: usize) -> Image {
     Image {
         written: None,
+        floor: None,
+        purged: false,
         table: "notes".into(),
         id: [actor; 16],
         key: vec![],
@@ -25,6 +27,8 @@ fn rows_message(images: Vec<Image>) -> SyncMessage {
     SyncMessage::Rows {
         images,
         tx_ids: vec![],
+        merges: Vec::new(),
+        fates: Vec::new(),
     }
 }
 fn raw(message: &SyncMessage) -> Vec<u8> {

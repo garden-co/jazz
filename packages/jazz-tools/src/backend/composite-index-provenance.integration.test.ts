@@ -21,18 +21,20 @@ const permissions = {
 
 it("serves a room's newest page from a composite index on (roomId, $createdAt)", async () => {
   const jazz = await createJazz({ app, permissions, store: memory() }).ready();
+  const client = await jazz.createClient();
   try {
     for (let n = 0; n < 6; n++) {
-      await jazz.db
+      await client.db
         .insert(app.messages, { roomId: n % 2 ? "b" : "a", text: `m${n}` })
         .wait({ tier: "local" });
       await new Promise((resolve) => setTimeout(resolve, 2));
     }
-    const page = await jazz.db.all(
+    const page = await client.db.all(
       app.messages.where({ roomId: "a" }).orderBy("$createdAt", "desc").limit(2),
     );
     expect(page.map((message) => message.text)).toEqual(["m4", "m2"]);
   } finally {
+    await client.close();
     await jazz.close();
   }
 });

@@ -263,6 +263,11 @@ export type NativeForegroundResponse =
        * absent when it left none out.
        */
       unreadable?: string;
+      /**
+       * A read as of a past time: the authority position it was answered at
+       * (a hybrid-clock timestamp). Absent for other reads.
+       */
+      answeredAt?: number;
     }
   | { type: "subscribed"; subscription: number }
   | { type: "subscriptionEvents"; events: NativeForegroundSubscriptionEvent[] }
@@ -1013,6 +1018,34 @@ export function decodeNativeForegroundResponse(bytes: Uint8Array): NativeForegro
     const unreadable = decodeForegroundString(bytes.subarray(rowsEnd), "unreadable rows");
     assertUnreadableJson(unreadable);
     return { type: "rows", rows: bytes.slice(lengthEnd + 1, rowsEnd), unreadable };
+  }
+  if (tag === 40) {
+    // PastRows: the position it was answered at, the rows, then the rows
+    // left out as JSON.
+    let positionEnd = 1;
+    while (positionEnd < bytes.length && (bytes[positionEnd]! & 0x80) !== 0) positionEnd++;
+    if (positionEnd >= bytes.length)
+      throw new Error("Jazz native foreground returned malformed past rows");
+    const answeredAt = decodeForegroundU64(bytes.subarray(1, positionEnd + 1), "answered position");
+    let lengthEnd = positionEnd + 1;
+    while (lengthEnd < bytes.length && (bytes[lengthEnd]! & 0x80) !== 0) lengthEnd++;
+    if (lengthEnd >= bytes.length)
+      throw new Error("Jazz native foreground returned malformed past rows");
+    const length = decodeForegroundU64(
+      bytes.subarray(positionEnd + 1, lengthEnd + 1),
+      "past rows length",
+    );
+    const rowsEnd = lengthEnd + 1 + length;
+    if (rowsEnd > bytes.length)
+      throw new Error("Jazz native foreground returned malformed past rows");
+    const unreadable = decodeForegroundString(bytes.subarray(rowsEnd), "unreadable rows");
+    assertUnreadableJson(unreadable);
+    return {
+      type: "rows",
+      rows: bytes.slice(lengthEnd + 1, rowsEnd),
+      ...(unreadable === "[]" ? {} : { unreadable }),
+      answeredAt,
+    };
   }
   if (
     tag === 16 &&

@@ -7,6 +7,7 @@ import type { WasmSchema } from "../drivers/types.js";
 import type { Db } from "../runtime/db.js";
 import type { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import type { SchemaSourceInput } from "../schema-source.js";
+import { TypedTableQueryBuilder } from "../typed-app.js";
 import { buildEncryption, compiledBindings } from "./build.js";
 import { declaresEncryption } from "./plain-schema.js";
 import {
@@ -101,18 +102,27 @@ export function keylessEncryption(
     list: reject,
     retire: reject,
   } satisfies Pick<Recovery, keyof Recovery>;
+  const notObserved = (error: unknown): error is Error =>
+    error instanceof Error &&
+    (("code" in error && error.code === "not_observed") || error.message.includes("NotObserved"));
+  let catalogueSynced: Promise<unknown> | undefined;
   const members = new Members(
     async ({ table, id }) => {
       try {
         return { scopeId: runtime.tableIdentity(table), identifier: id };
       } catch (error) {
-        if (
-          error instanceof Error &&
-          (("code" in error && error.code === "not_observed") ||
-            error.message.includes("NotObserved"))
-        ) {
-          throw new EncryptionError("not-observed", error.message);
-        }
+        if (!notObserved(error)) throw error;
+      }
+      // A client that just opened (one per request, say) hasn't synced the
+      // catalogue yet: a read from the server brings it.
+      catalogueSynced ??= db
+        .all(new TypedTableQueryBuilder("__e2ee_members", schema).limit(1), { tier: "remote" })
+        .finally(() => (catalogueSynced = undefined));
+      await catalogueSynced;
+      try {
+        return { scopeId: runtime.tableIdentity(table), identifier: id };
+      } catch (error) {
+        if (notObserved(error)) throw new EncryptionError("not-observed", error.message);
         throw error;
       }
     },

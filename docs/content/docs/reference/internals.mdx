@@ -127,9 +127,10 @@ page is read straight from the index:
 An array in `indexes` is a composite index. It adds to the per-column indexes; it doesn't drop them.
 
 A composite index takes two or more distinct declared columns, or the provenance timestamps
-`$createdAt` and `$updatedAt`, which every row carries. Adding one doesn't need a migration
-(see [Migrations](/docs/schemas/migrations)), but it does change the schema's hash: run
-`jazz-tools generate` and commit the regenerated `jazz.generated.ts` with the index.
+`$createdAt` and `$updatedAt`, which every row carries. Composite indexes are part of the schema
+version, so adding, changing or removing one needs a migration with an empty step: rows pass
+unchanged. Run `migrations create` after adding a single-column index too, to record its snapshot. See
+[Changes that keep every row](/docs/schemas/migrations#changes-that-keep-every-row).
 
 ### Deletion
 
@@ -139,16 +140,18 @@ history, but it disappears from ordinary live queries.
 Internally, the current visible state leaves the live `_id` index and can still be addressed
 through deleted-row paths such as `_id_deleted`.
 
-A **hard delete** mode also exists at the storage layer, but it is not currently exposed as the
-normal app-facing API.
+A **hard delete** is a separate operation for trusted backend code: `jazz.eraseRows()` removes the
+row's content and history and leaves an empty tombstone, so the row can't be restored. See
+[Erase a row](/docs/writing/truncate-and-erase#erase-a-row).
 
 ### Row history and truncation
 
 Row history is append-only by default. Every write creates a new row version and keeps older
 versions available for replay and reconciliation.
 
-There is a low-level truncation path that can drop older ancestry while preserving the current
-visible state, but it is not a normal application-facing feature yet.
+Trusted backend code can drop a row's older versions and keep its current values with
+`jazz.truncateHistory()`. See
+[Clear a row's history](/docs/writing/truncate-and-erase#clear-a-rows-history).
 
 ### Monotonic direct-write ordering
 

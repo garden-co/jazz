@@ -25,7 +25,7 @@ use jazz_types::{ids, local_executor, object, records};
 mod tools {
     pub use jazz_model::model::json_schema::CompiledSchema;
     pub use jazz_model::model::public_schema::{
-        CmpOp, ColumnType, Operation, PolicyExpr, PolicyValue, TablePolicies, Value,
+        CmpOp, ColumnType, HistoryPolicy, Operation, PolicyExpr, PolicyValue, TablePolicies, Value,
         json_schema_failure,
     };
     pub use jazz_model::model::transaction::OpenTransactionId;
@@ -54,6 +54,7 @@ pub mod link;
 pub(crate) mod merge;
 pub mod names;
 pub mod options;
+pub(crate) mod schema_objects;
 pub mod slow;
 #[cfg(feature = "sql-trace")]
 mod sql_trace;

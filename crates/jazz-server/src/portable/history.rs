@@ -1,22 +1,27 @@
-//! `jazz.truncateHistory` (`POST admin/history/truncate`), shared by the
-//! native server and the Durable Object host: parse the request, truncate
-//! on the store ([`jazz::db::Db::truncate_history`]), and answer.
+//! `jazz.truncateHistory` (`POST admin/history/truncate`) and
+//! `jazz.eraseRows` (`POST admin/rows/erase`), shared by the native server
+//! and the Durable Object host: parse the request, run it on the store
+//! ([`jazz::db::Db::truncate_history`], [`jazz::db::Db::erase_rows`]), and
+//! answer.
 
 use serde::{Deserialize, Serialize};
 
-/// The admin route, below `/apps/{app}/`.
+/// The truncation route, below `/apps/{app}/`.
 pub const ROUTE: &str = "admin/history/truncate";
 
-/// What the backend asks.
+/// The erasure route, below `/apps/{app}/`.
+pub const ERASE_ROUTE: &str = "admin/rows/erase";
+
+/// What the backend asks, of either route.
 #[derive(Debug, Deserialize)]
-pub struct TruncateHistoryRequest {
+pub struct RowsRequest {
     /// The table, by the name the app's current schema gives it.
     pub table: String,
-    /// The rows whose history to truncate.
+    /// The rows to truncate or erase.
     pub ids: Vec<uuid::Uuid>,
 }
 
-impl TruncateHistoryRequest {
+impl RowsRequest {
     /// The rows, as the store names them.
     pub fn rows(&self) -> Vec<jazz::ids::RowUuid> {
         self.ids
@@ -26,38 +31,50 @@ impl TruncateHistoryRequest {
     }
 }
 
-/// What it answers on success.
+/// What either route answers on success.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TruncateHistoryResponse {
-    /// The operation id recorded with each truncated row.
-    pub operation: uuid::Uuid,
-    /// The position below which the rows' history is now missing.
-    pub floor: u64,
-    /// The rows truncated: those of `ids` the table holds.
+pub struct RowsResponse {
+    /// The position of the version each row got: the truncation's version,
+    /// or the erasure's tombstone.
+    pub at: u64,
+    /// The rows truncated or erased: those of `ids` the table holds (and,
+    /// for an erasure, had not erased already).
     pub rows: Vec<uuid::Uuid>,
+    /// Versions deleted, over every row and branch.
     pub versions_deleted: u64,
 }
 
-impl From<jazz::db::HistoryTruncation> for TruncateHistoryResponse {
+fn uuids(rows: &[jazz::ids::RowUuid]) -> Vec<uuid::Uuid> {
+    rows.iter()
+        .map(|row| uuid::Uuid::from_bytes(*row.0.as_bytes()))
+        .collect()
+}
+
+impl From<jazz::db::HistoryTruncation> for RowsResponse {
     fn from(truncation: jazz::db::HistoryTruncation) -> Self {
         Self {
-            operation: uuid::Uuid::from_bytes(truncation.op),
-            floor: truncation.floor,
-            rows: truncation
-                .rows
-                .iter()
-                .map(|row| uuid::Uuid::from_bytes(*row.0.as_bytes()))
-                .collect(),
+            at: truncation.at,
+            rows: uuids(&truncation.rows),
             versions_deleted: truncation.versions_deleted,
+        }
+    }
+}
+
+impl From<jazz::db::RowErasure> for RowsResponse {
+    fn from(erasure: jazz::db::RowErasure) -> Self {
+        Self {
+            at: erasure.at,
+            rows: uuids(&erasure.rows),
+            versions_deleted: erasure.versions_deleted,
         }
     }
 }
 
 /// The HTTP status a store's refusal answers with: a refusal the caller
 /// may retry (a row held by a cross-shard commit, or changed since the
-/// last tick) 503; an unknown or unsupported table, or too many ids, 400;
-/// a store that is not the authority 409.
+/// last tick) 503; an unknown or unsupported table 400; a store that is
+/// not the authority 409.
 pub fn refusal_status(error: &jazz::db::Error) -> u16 {
     use jazz::db::ErrorCode;
     match error.code {

@@ -16,6 +16,7 @@ fn counter_error(message: impl Into<String>) -> Error {
 
 fn integer(value: &Value) -> Option<i128> {
     Some(match value {
+        Value::Nullable(Some(value)) => return integer(value),
         Value::U8(v) => (*v).into(),
         Value::U16(v) => (*v).into(),
         Value::U32(v) => (*v).into(),
@@ -28,6 +29,8 @@ fn integer(value: &Value) -> Option<i128> {
 
 fn of_type(ty: &ValueType, value: i128) -> Option<Value> {
     Some(match ty {
+        // A column only other versions declare reads as nullable.
+        ValueType::Nullable(ty) => Value::Nullable(Some(Box::new(of_type(ty, value)?))),
         ValueType::U8 => Value::U8(value.try_into().ok()?),
         ValueType::U16 => Value::U16(value.try_into().ok()?),
         ValueType::U32 => Value::U32(value.try_into().ok()?),
@@ -118,15 +121,17 @@ pub(crate) fn gset_union(
     held: Option<&Value>,
     written: &Value,
 ) -> Result<Value, Error> {
-    let items = |value: &Value| -> Result<Vec<Value>, Error> {
+    fn items(column: &str, value: &Value) -> Result<Vec<Value>, Error> {
         match value {
             Value::Array(items) => Ok(items.clone()),
+            Value::Nullable(Some(value)) => items(column, value),
             _ => Err(counter_error(format!("g-set `{column}` takes an array"))),
         }
-    };
-    let mut all = items(written)?;
-    if let Some(held) = held {
-        all.extend(items(held)?);
+    }
+    let mut all = items(column, written)?;
+    // A row older than the column holds null.
+    if let Some(held) = held.filter(|held| !matches!(held, Value::Nullable(None))) {
+        all.extend(items(column, held)?);
     }
     let mut keyed: Vec<(Vec<u8>, Value)> = all.into_iter().map(|v| (element_key(&v), v)).collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
@@ -137,6 +142,16 @@ pub(crate) fn gset_union(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row older than its g-set column holds null there: the first
+    /// elements written are the set.
+    #[test]
+    fn a_g_set_starts_from_null() {
+        let written = Value::Array(vec![Value::String("a".to_owned())]);
+        let null = Value::Nullable(None);
+        assert_eq!(gset_union("tags", Some(&null), &written).unwrap(), written);
+        assert_eq!(gset_union("tags", None, &written).unwrap(), written);
+    }
 
     /// Two writers that both saw 2 set 7 and 5: their changes travel as
     /// +5 and +3 and sum, in either order, rather than the last one winning.

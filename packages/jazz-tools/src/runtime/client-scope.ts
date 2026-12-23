@@ -49,7 +49,7 @@ export function refuseClientAppId(config: { appId?: unknown }): void {
 export const DEFAULT_SERVER_URL = "/jazz";
 
 /** The scope of a client that syncs with no server. */
-export const LOCAL_CLIENT_SCOPE = "local";
+const LOCAL_CLIENT_SCOPE = "local";
 
 /** The endpoint URL `serverUrl` names, in the form `clientScope` uses. */
 export function endpointScope(serverUrl: string): string {

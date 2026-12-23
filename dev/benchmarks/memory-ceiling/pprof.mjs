@@ -59,7 +59,7 @@ function packedOrSingle(wire, value) {
 }
 
 /** Decode a (gzipped) pprof profile. */
-export function decodeProfile(bytes) {
+function decodeProfile(bytes) {
   const buf = bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : Buffer.from(bytes);
   const strings = [];
   const sampleTypes = [];
@@ -123,7 +123,7 @@ const plumbing = [
 const isPlumbing = (name) => !name || name === "?" || plumbing.some((re) => re.test(name));
 
 /** The closest frame that is application code: who asked for the memory. */
-export function allocationSite(stack) {
+function allocationSite(stack) {
   for (const frame of stack) if (!isPlumbing(frame)) return frame.replace(/::\{\{closure\}\}/g, "");
   return stack[0] ?? "?";
 }

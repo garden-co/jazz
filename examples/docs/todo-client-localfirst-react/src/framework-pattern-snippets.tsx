@@ -1,25 +1,5 @@
-import {
-  JazzProvider,
-  useAll,
-  useDb,
-  useJazzSession,
-  type JazzClientConfig,
-} from "jazz-tools/react";
+import { useAll, useDb, useJazzSession } from "jazz-tools/react";
 import { app } from "../jazz.generated.js";
-
-function YourApp() {
-  return null;
-}
-
-// #region provider-react
-export function ProviderExample({ config }: { config: JazzClientConfig }) {
-  return (
-    <JazzProvider config={config} loading={<p>Loading...</p>}>
-      <YourApp />
-    </JazzProvider>
-  );
-}
-// #endregion provider-react
 
 // #region live-query-react
 export function LiveQueryExample() {

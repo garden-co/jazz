@@ -3,9 +3,9 @@ import { pathToFileURL } from "node:url";
 
 // Project acceptance budget, not a claimed npmjs service limit. Alpha.54
 // failed at 209,615,782 compressed bytes and recovered at 193,492,106.
-export const MAX_TARBALL_BYTES = 195_000_000;
-export const REQUEST_METADATA_RESERVE_BYTES = 1_000_000;
-export const MAX_ESTIMATED_REQUEST_BYTES = 261_000_000;
+const MAX_TARBALL_BYTES = 195_000_000;
+const REQUEST_METADATA_RESERVE_BYTES = 1_000_000;
+const MAX_ESTIMATED_REQUEST_BYTES = 261_000_000;
 export function verifyRnPackSize(tarballBytes) {
   if (!Number.isSafeInteger(tarballBytes) || tarballBytes <= 0)
     throw new Error("RN tarball size must be a positive safe integer");

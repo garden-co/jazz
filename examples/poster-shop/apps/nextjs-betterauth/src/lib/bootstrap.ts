@@ -5,8 +5,8 @@ import { demoPoster } from "@/src/lib/demo-poster";
 import { authorForSession } from "@/src/lib/identity";
 import { withBoundedConflictRetry } from "@/src/lib/retry";
 
-export const POSTER_WIDTH = 1080;
-export const POSTER_HEIGHT = 1350;
+const POSTER_WIDTH = 1080;
+const POSTER_HEIGHT = 1350;
 
 // Concurrent first opens for one account in this process share one run; the
 // serializable transaction below covers races across processes.
@@ -15,7 +15,7 @@ const inFlight = new Map<string, Promise<string>>();
 /**
  * The only first-open side effect, and the only place a canvas is created. It
  * runs server-side on a backend-authority `db` (the routes pass
- * `jazz.withAttribution(request)`), never from a query hook or a
+ * `await client.withAttribution(session)`), never from a query hook or a
  * browser-held secret. The serializable transaction makes it idempotent: a user
  * who already has a membership gets nothing new, and two racing first opens
  * cannot both seed a poster. Resolves to the user's first canvas id.

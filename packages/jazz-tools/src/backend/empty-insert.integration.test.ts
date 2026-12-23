@@ -17,16 +17,13 @@ describe("inserting with every optional column omitted through the native backen
       },
     });
     const server = await startLocalJazzServer({ appId: randomUUID(), inMemory: true });
-    // Each session is an app's own Jazz (createJazz) in front of the core.
+    // Each session is a client of an app's own Jazz (createJazz) in front of the core.
     const sessions: TestJazz[] = [];
     const openSession = async () => {
-      const session = await startTestJazz({
-        app,
-        permissions: { format: 1, tables: {} },
-        core: server,
-      });
+      const permissions = { format: 1, tables: {} };
+      const session = await startTestJazz({ app, permissions, core: server });
       sessions.push(session);
-      return session.jazz.db;
+      return (await session.jazz.createClient()).db;
     };
     try {
       await deploy({

@@ -1391,3 +1391,850 @@ fn one_undecodable_row_stops_a_bootstrap() {
     pump(&server, &db);
     assert_eq!(identity_and_root_counts(&server), (1, 0, 1));
 }
+
+/// Contract: once a reset cleared the device's stored verification, its
+/// held-key documents are saved without their authenticator for the rest
+/// of the session, a held key kept after the reset included: the next load
+/// checks every record again. That load authenticates them again.
+///
+/// Revert check: without the session's saves left unattested after the
+/// reset, the kept key's document is stored authenticated (`Some(0)`).
+#[test]
+fn held_keys_kept_after_a_reset_are_stored_unattested_until_the_next_load() {
+    let settings = EncryptionSettings {
+        allow_account_reset: true,
+        ..Default::default()
+    };
+    let alice = account(0xa4);
+    let server = secure_authority_with(&settings, None);
+    let first_store = MemoryStore::new();
+    let first = open_account(Rc::new(first_store.clone()), alice, settings.clone(), None);
+    let (first_db, _first_link) = session(&first, &server, alice, &settings, 1, None);
+    assert_eq!(
+        drive(&server, &[&first_db], first.ensure_account(&first_db)).unwrap(),
+        AccountStatus::Active
+    );
+    let space = project(&first_db, "plans");
+    let later = project(&first_db, "later");
+
+    let store = MemoryStore::new();
+    let second = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    let (second_db, _second_link) = session(&second, &server, alice, &settings, 2, None);
+    assert_eq!(
+        drive(&server, &[&second_db], second.ensure_account(&second_db)).unwrap(),
+        AccountStatus::AwaitingApproval
+    );
+    let held = new_space_key(&second.device().unwrap(), &address(&first_db, space));
+    let root = held.root_id().to_owned();
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+    assert_eq!(
+        drive(&server, &[&second_db], second.reset_account(&second_db)).unwrap(),
+        AccountStatus::Active
+    );
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let kept = new_space_key(&second.device().unwrap(), &address(&first_db, later));
+    let kept_root = kept.root_id().to_owned();
+    block_on(second.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &kept_root), None);
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let reopened = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    assert!(reopened.with_held(|keys| keys.space(&kept_root).is_some()));
+    assert_eq!(stored_verified_depth(&store, &kept_root), Some(0));
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+}
+
+/// Contract: a runtime of the device that opened before another one reset
+/// the account stores the held keys it keeps afterwards unattested too: it
+/// finds the device's verification marker changed before it saves.
+///
+/// Revert check: without the marker checked before a save, the other
+/// runtime stores the new root's document authenticated (`Some(0)`).
+#[test]
+fn another_runtime_keeps_held_keys_unattested_after_a_reset() {
+    let settings = EncryptionSettings {
+        allow_account_reset: true,
+        ..Default::default()
+    };
+    let alice = account(0xa5);
+    let server = secure_authority_with(&settings, None);
+    let first_store = MemoryStore::new();
+    let first = open_account(Rc::new(first_store.clone()), alice, settings.clone(), None);
+    let (first_db, _first_link) = session(&first, &server, alice, &settings, 1, None);
+    assert_eq!(
+        drive(&server, &[&first_db], first.ensure_account(&first_db)).unwrap(),
+        AccountStatus::Active
+    );
+    let space = project(&first_db, "plans");
+    let later = project(&first_db, "later");
+
+    let store = MemoryStore::new();
+    let second = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    let (second_db, _second_link) = session(&second, &server, alice, &settings, 2, None);
+    assert_eq!(
+        drive(&server, &[&second_db], second.ensure_account(&second_db)).unwrap(),
+        AccountStatus::AwaitingApproval
+    );
+    let held = new_space_key(&second.device().unwrap(), &address(&first_db, space));
+    let root = held.root_id().to_owned();
+    block_on(second.keep(held)).unwrap();
+    // Another tab of the same device, open before the reset.
+    let other = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    assert!(other.with_held(|keys| keys.space(&root).is_some()));
+
+    assert_eq!(
+        drive(&server, &[&second_db], second.reset_account(&second_db)).unwrap(),
+        AccountStatus::Active
+    );
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let kept = new_space_key(&other.device().unwrap(), &address(&first_db, later));
+    let kept_root = kept.root_id().to_owned();
+    block_on(other.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &kept_root), None);
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    // A runtime opened after the reset checks every record and
+    // authenticates them again.
+    let reopened = open_account(Rc::new(store.clone()), alice, settings.clone(), None);
+    assert!(reopened.with_held(|keys| keys.space(&kept_root).is_some()));
+    assert_eq!(stored_verified_depth(&store, &kept_root), Some(0));
+}
+
+/// Contract: a held-key save after a reset that meets another writer's save
+/// of the same document, and merges, still stores it unattested.
+///
+/// Revert check: without the staged space attested again before each
+/// attempt, the merged save stores it authenticated (`Some(0)`).
+#[test]
+fn a_conflicting_save_after_a_reset_stays_unattested() {
+    let settings = EncryptionSettings {
+        allow_account_reset: true,
+        ..Default::default()
+    };
+    let alice = account(0xa6);
+    let server = secure_authority_with(&settings, None);
+    let first_store = MemoryStore::new();
+    let first = open_account(Rc::new(first_store.clone()), alice, settings.clone(), None);
+    let (first_db, _first_link) = session(&first, &server, alice, &settings, 1, None);
+    assert_eq!(
+        drive(&server, &[&first_db], first.ensure_account(&first_db)).unwrap(),
+        AccountStatus::Active
+    );
+    let space = project(&first_db, "plans");
+    let later = project(&first_db, "later");
+
+    let store = MemoryStore::new();
+    let armed: Rc<std::cell::Cell<Option<String>>> = Rc::new(std::cell::Cell::new(None));
+    let raced = Rc::new(std::cell::Cell::new(false));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, armed, raced) = (store.clone(), armed.clone(), raced.clone());
+        move |scope, doc, bytes, expected| {
+            let target = armed.take();
+            let hit = target.as_deref() == Some(doc);
+            if !hit {
+                armed.set(target);
+            }
+            let (store, bytes, raced) = (store.clone(), bytes.to_vec(), raced.clone());
+            Box::pin(async move {
+                if hit {
+                    // Another writer of this device stores the same
+                    // document first, so this save conflicts and merges.
+                    let incarnation = store.open_scope(scope).await.unwrap();
+                    store
+                        .save(scope, incarnation, doc, &bytes, expected)
+                        .await
+                        .unwrap();
+                    raced.set(true);
+                }
+                Ok(())
+            })
+        }
+    });
+    let second = open_account(Rc::new(hooked), alice, settings.clone(), None);
+    let (second_db, _second_link) = session(&second, &server, alice, &settings, 2, None);
+    assert_eq!(
+        drive(&server, &[&second_db], second.ensure_account(&second_db)).unwrap(),
+        AccountStatus::AwaitingApproval
+    );
+    let held = new_space_key(&second.device().unwrap(), &address(&first_db, space));
+    let root = held.root_id().to_owned();
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+    assert_eq!(
+        drive(&server, &[&second_db], second.reset_account(&second_db)).unwrap(),
+        AccountStatus::Active
+    );
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let kept = new_space_key(&second.device().unwrap(), &address(&first_db, later));
+    let kept_root = kept.root_id().to_owned();
+    armed.set(Some(format!("held-{kept_root}")));
+    block_on(second.keep(kept)).unwrap();
+    assert!(raced.get(), "the save met another writer");
+    assert_eq!(stored_verified_depth(&store, &kept_root), None);
+}
+
+/// Alice's device, after her account was reset on her first device: her
+/// first device's session, and the server.
+struct ResettableAccount {
+    settings: EncryptionSettings,
+    alice: jazz::ids::AuthorSubject,
+    server: jazz::db::Db,
+    first_db: jazz::db::Db,
+    _first: jazz_e2ee_client::E2eeClient,
+    _first_link: jazz::db::Upstream,
+}
+
+impl ResettableAccount {
+    fn new(seed: u8) -> Self {
+        let settings = EncryptionSettings {
+            allow_account_reset: true,
+            ..Default::default()
+        };
+        let alice = account(seed);
+        let server = secure_authority_with(&settings, None);
+        let first = open_account(Rc::new(MemoryStore::new()), alice, settings.clone(), None);
+        let (first_db, first_link) = session(&first, &server, alice, &settings, 1, None);
+        assert_eq!(
+            drive(&server, &[&first_db], first.ensure_account(&first_db)).unwrap(),
+            AccountStatus::Active
+        );
+        Self {
+            settings,
+            alice,
+            server,
+            first_db,
+            _first: first,
+            _first_link: first_link,
+        }
+    }
+
+    /// A second device of alice's on `store`, its request waiting.
+    fn second(
+        &self,
+        store: &MemoryStore,
+    ) -> (
+        jazz_e2ee_client::E2eeClient,
+        jazz::db::Db,
+        jazz::db::Upstream,
+    ) {
+        let second = open_account(
+            Rc::new(store.clone()),
+            self.alice,
+            self.settings.clone(),
+            None,
+        );
+        let (db, link) = session(&second, &self.server, self.alice, &self.settings, 2, None);
+        assert_eq!(
+            drive(&self.server, &[&db], second.ensure_account(&db)).unwrap(),
+            AccountStatus::AwaitingApproval
+        );
+        (second, db, link)
+    }
+
+    /// A new space's key, created by `client`'s device.
+    fn new_key(
+        &self,
+        client: &jazz_e2ee_client::E2eeClient,
+        name: &str,
+    ) -> jazz_e2ee::protocol::content::held::HeldSpace {
+        new_space_key(
+            &client.device().unwrap(),
+            &address(&self.first_db, project(&self.first_db, name)),
+        )
+    }
+
+    fn open(&self, store: Rc<dyn PrivateStore>) -> jazz_e2ee_client::E2eeClient {
+        open_account(store, self.alice, self.settings.clone(), None)
+    }
+}
+
+/// Copies every document of `from` into `to`, over what `to` holds.
+fn copy_documents(from: &MemoryStore, to: &MemoryStore) {
+    for scope in from.scopes() {
+        let incarnation = block_on(to.open_scope(&scope)).unwrap();
+        for name in block_on(from.list(&scope)).unwrap() {
+            let bytes = block_on(from.load(&scope, &name)).unwrap().unwrap().bytes;
+            let current = block_on(to.load(&scope, &name))
+                .unwrap()
+                .map(|stored| stored.revision);
+            block_on(to.save(&scope, incarnation, &name, &bytes, current)).unwrap();
+        }
+    }
+}
+
+/// Contract: a reset in another runtime of the device whose marker lands
+/// between this runtime's check of it and its save of a held-key document
+/// leaves no authenticated document: the runtime reads the marker again
+/// after the save, finds it changed, and saves the document again
+/// unattested.
+///
+/// Revert check: without the marker read again after a save, the document
+/// stays authenticated (`Some(0)`) until the runtime saves it again.
+#[test]
+fn a_reset_landing_during_a_held_key_save_leaves_it_unattested() {
+    let account = ResettableAccount::new(0xb1);
+    let store = MemoryStore::new();
+    let (_second, _second_db, _second_link) = account.second(&store);
+    let armed: Rc<std::cell::Cell<Option<String>>> = Rc::new(std::cell::Cell::new(None));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, armed) = (store.clone(), armed.clone());
+        move |scope, doc, _bytes, _expected| {
+            let target = armed.take();
+            let hit = target.as_deref() == Some(doc);
+            if !hit {
+                armed.set(target);
+            }
+            let store = store.clone();
+            Box::pin(async move {
+                if hit {
+                    // Another runtime's reset writes its marker now.
+                    let incarnation = store.open_scope(scope).await.unwrap();
+                    let current = store
+                        .load(scope, "verification")
+                        .await
+                        .unwrap()
+                        .map(|stored| stored.revision);
+                    store
+                        .save(
+                            scope,
+                            incarnation,
+                            "verification",
+                            b"another-reset-xx",
+                            current,
+                        )
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            })
+        }
+    });
+    let other = account.open(Rc::new(hooked));
+    let kept = account.new_key(&other, "plans");
+    let kept_root = kept.root_id().to_owned();
+    armed.set(Some(format!("held-{kept_root}")));
+    block_on(other.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &kept_root), None);
+    assert!(other.with_held(|keys| keys.space(&kept_root).is_some()));
+}
+
+/// A store without an atomic read of all its documents, whose first read of
+/// a held-key document returns it as it was and then finds the store as it
+/// is `after`: another runtime of the device reset the account while this
+/// one opened.
+struct ResetDuringOpen {
+    inner: MemoryStore,
+    after: MemoryStore,
+    armed: std::cell::Cell<bool>,
+}
+
+impl PrivateStore for ResetDuringOpen {
+    fn load<'a>(
+        &'a self,
+        scope: &'a str,
+        doc: &'a str,
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<Option<jazz_e2ee_client::Stored>, jazz_e2ee_client::StoreError>,
+    > {
+        let loaded = block_on(self.inner.load(scope, doc));
+        if doc.starts_with("held-") && self.armed.replace(false) {
+            copy_documents(&self.after, &self.inner);
+        }
+        Box::pin(async move { loaded })
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.open_scope(scope)
+    }
+
+    fn save<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+        doc: &'a str,
+        bytes: &'a [u8],
+        expected: Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.save(scope, incarnation, doc, bytes, expected)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<String>, jazz_e2ee_client::StoreError>>
+    {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), jazz_e2ee_client::StoreError>> {
+        self.inner.delete(scope)
+    }
+
+    fn protect<'a>(
+        &'a self,
+        secret: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<u8>, jazz_e2ee_client::StoreError>> {
+        self.inner.protect(secret)
+    }
+
+    fn unprotect<'a>(
+        &'a self,
+        blob: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<jazz_e2ee::Zeroizing<Vec<u8>>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.unprotect(blob)
+    }
+}
+
+/// Contract: a runtime that opens, document by document, while another
+/// runtime of the device resets the account (it reads a held-key document
+/// before that reset clears it, and the marker an earlier reset left)
+/// stores the held keys it keeps afterwards unattested: it read the
+/// verification marker before the held-key documents, and the reset changed
+/// it.
+///
+/// Revert check: reading the marker with the other documents, after the
+/// held-key ones, pairs them with the reset's marker, and the runtime
+/// stores the new root's document authenticated (`Some(0)`).
+#[test]
+fn a_runtime_opening_during_a_reset_keeps_held_keys_unattested() {
+    let account = ResettableAccount::new(0xb2);
+    let store = MemoryStore::new();
+    let (second, second_db, _second_link) = account.second(&store);
+    // The marker an earlier reset left; a runtime opened since keeps a
+    // key, authenticated.
+    for scope in store.scopes() {
+        let incarnation = block_on(store.open_scope(&scope)).unwrap();
+        block_on(store.save(
+            &scope,
+            incarnation,
+            "verification",
+            b"earlier-reset-xx",
+            None,
+        ))
+        .unwrap();
+    }
+    let since = account.open(Rc::new(store.clone()));
+    let held = account.new_key(&since, "plans");
+    let root = held.root_id().to_owned();
+    block_on(since.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+    let before = MemoryStore::new();
+    copy_documents(&store, &before);
+    assert_eq!(
+        drive(
+            &account.server,
+            &[&second_db],
+            second.reset_account(&second_db)
+        )
+        .unwrap(),
+        AccountStatus::Active
+    );
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let opening = ResetDuringOpen {
+        inner: before.clone(),
+        after: store,
+        armed: std::cell::Cell::new(true),
+    };
+    let opener = account.open(Rc::new(opening));
+    assert!(opener.with_held(|keys| keys.space(&root).is_some()));
+    let kept = account.new_key(&opener, "later");
+    let kept_root = kept.root_id().to_owned();
+    block_on(opener.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&before, &kept_root), None);
+}
+
+/// Contract: a runtime that opens after a reset, which an earlier session
+/// made, stores the held keys it keeps authenticated: the marker it read at
+/// open is the one it finds before it saves.
+///
+/// Revert check: without the marker read at open, every runtime of a
+/// device that was ever reset finds it changed and stores them unattested
+/// (`None`).
+#[test]
+fn a_runtime_opened_after_a_reset_keeps_held_keys_attested() {
+    let account = ResettableAccount::new(0xb3);
+    let store = MemoryStore::new();
+    let (second, second_db, _second_link) = account.second(&store);
+    assert_eq!(
+        drive(
+            &account.server,
+            &[&second_db],
+            second.reset_account(&second_db)
+        )
+        .unwrap(),
+        AccountStatus::Active
+    );
+    drop(second);
+    let reopened = account.open(Rc::new(store.clone()));
+    let kept = account.new_key(&reopened, "plans");
+    let kept_root = kept.root_id().to_owned();
+    block_on(reopened.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &kept_root), Some(0));
+}
+
+/// Contract: a runtime that opens, document by document, during a reset in
+/// another runtime of the device, reading the marker that reset wrote
+/// first and then a held-key document the reset has not cleared yet,
+/// stores the held keys it keeps afterwards unattested: the reset writes
+/// the marker again once it cleared the documents.
+///
+/// Revert check: without the marker written again after the documents are
+/// cleared, the runtime stores the new root's document authenticated
+/// (`Some(0)`).
+#[test]
+fn a_runtime_reading_the_first_marker_of_a_reset_keeps_held_keys_unattested() {
+    let account = ResettableAccount::new(0xd1);
+    let store = MemoryStore::new();
+    let mid = MemoryStore::new();
+    let armed = Rc::new(std::cell::Cell::new(false));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, mid, armed) = (store.clone(), mid.clone(), armed.clone());
+        move |_scope, doc, _bytes, _expected| {
+            if doc.starts_with("held-") && armed.replace(false) {
+                // The reset's first marker is stored; no held-key document
+                // is cleared yet.
+                copy_documents(&store, &mid);
+            }
+            Box::pin(async { Ok(()) })
+        }
+    });
+    let second = account.open(Rc::new(hooked));
+    let (second_db, _link) = session(
+        &second,
+        &account.server,
+        account.alice,
+        &account.settings,
+        2,
+        None,
+    );
+    assert_eq!(
+        drive(
+            &account.server,
+            &[&second_db],
+            second.ensure_account(&second_db)
+        )
+        .unwrap(),
+        AccountStatus::AwaitingApproval
+    );
+    let held = account.new_key(&second, "plans");
+    let root = held.root_id().to_owned();
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), Some(0));
+    armed.set(true);
+    assert_eq!(
+        drive(
+            &account.server,
+            &[&second_db],
+            second.reset_account(&second_db)
+        )
+        .unwrap(),
+        AccountStatus::Active
+    );
+    assert!(!armed.get(), "the store was copied during the reset");
+    assert_eq!(stored_verified_depth(&mid, &root), Some(0));
+    assert_eq!(stored_verified_depth(&store, &root), None);
+
+    let opening = ResetDuringOpen {
+        inner: mid.clone(),
+        after: store,
+        armed: std::cell::Cell::new(true),
+    };
+    let opener = account.open(Rc::new(opening));
+    assert!(opener.with_held(|keys| keys.space(&root).is_some()));
+    let kept = account.new_key(&opener, "later");
+    let kept_root = kept.root_id().to_owned();
+    block_on(opener.keep(kept)).unwrap();
+    assert_eq!(stored_verified_depth(&mid, &kept_root), None);
+}
+
+/// Contract: a held-key save that met other writers on its first attempts,
+/// and finds on its last that another runtime cleared verification, saves
+/// the document again unattested and holds its keys: it gets one more
+/// attempt.
+///
+/// Revert check: without that attempt, the keep fails with a conflict,
+/// its keys are not held, and the document stays authenticated
+/// (`Some(0)`).
+#[test]
+fn a_clear_noticed_on_the_last_save_attempt_gets_one_more() {
+    let account = ResettableAccount::new(0xd3);
+    let store = MemoryStore::new();
+    let conflicts = Rc::new(std::cell::Cell::new(0u32));
+    let target: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, conflicts, target) = (store.clone(), conflicts.clone(), target.clone());
+        move |scope, doc, bytes, expected| {
+            let hit = target.borrow().as_deref() == Some(doc);
+            let seen = if hit { conflicts.get() } else { 99 };
+            if hit {
+                conflicts.set(seen + 1);
+            }
+            let (store, bytes) = (store.clone(), bytes.to_vec());
+            Box::pin(async move {
+                let incarnation = store.open_scope(scope).await.unwrap();
+                if seen < 2 {
+                    // Another writer saves the document first.
+                    store
+                        .save(scope, incarnation, doc, &bytes, expected)
+                        .await
+                        .unwrap();
+                } else if seen == 2 {
+                    // Another runtime's reset writes its marker before
+                    // the last attempt.
+                    let current = store
+                        .load(scope, "verification")
+                        .await
+                        .unwrap()
+                        .map(|stored| stored.revision);
+                    store
+                        .save(
+                            scope,
+                            incarnation,
+                            "verification",
+                            b"another-reset-xx",
+                            current,
+                        )
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            })
+        }
+    });
+    let second = account.open(Rc::new(hooked));
+    let (second_db, _link) = session(
+        &second,
+        &account.server,
+        account.alice,
+        &account.settings,
+        2,
+        None,
+    );
+    drive(
+        &account.server,
+        &[&second_db],
+        second.ensure_account(&second_db),
+    )
+    .unwrap();
+    let held = account.new_key(&second, "plans");
+    let root = held.root_id().to_owned();
+    *target.borrow_mut() = Some(format!("held-{root}"));
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(conflicts.get(), 4, "two conflicts, then two saves");
+    assert_eq!(stored_verified_depth(&store, &root), None);
+    assert!(second.with_held(|keys| keys.space(&root).is_some()));
+}
+
+/// A store whose next read of the verification marker fails, once armed.
+struct FailingMarkerRead {
+    inner: Rc<dyn PrivateStore>,
+    fail: Rc<std::cell::Cell<bool>>,
+}
+
+impl PrivateStore for FailingMarkerRead {
+    fn load<'a>(
+        &'a self,
+        scope: &'a str,
+        doc: &'a str,
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<Option<jazz_e2ee_client::Stored>, jazz_e2ee_client::StoreError>,
+    > {
+        if doc == "verification" && self.fail.replace(false) {
+            return Box::pin(async {
+                Err(jazz_e2ee_client::StoreError::Failed(
+                    "the marker read failed".into(),
+                ))
+            });
+        }
+        self.inner.load(scope, doc)
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.open_scope(scope)
+    }
+
+    fn save<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+        doc: &'a str,
+        bytes: &'a [u8],
+        expected: Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.save(scope, incarnation, doc, bytes, expected)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<String>, jazz_e2ee_client::StoreError>>
+    {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), jazz_e2ee_client::StoreError>> {
+        self.inner.delete(scope)
+    }
+
+    fn protect<'a>(
+        &'a self,
+        secret: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<u8>, jazz_e2ee_client::StoreError>> {
+        self.inner.protect(secret)
+    }
+
+    fn unprotect<'a>(
+        &'a self,
+        blob: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<jazz_e2ee::Zeroizing<Vec<u8>>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.unprotect(blob)
+    }
+}
+
+/// Alice's second device, on a store where another runtime's reset writes
+/// its marker during the first save of `held-<root>` once armed, and the
+/// marker read after that save fails; `fail_resave`: the save after it
+/// fails too.
+fn a_failing_marker_read_after_a_reset(
+    account: &ResettableAccount,
+    store: &MemoryStore,
+    fail_resave: bool,
+) -> (
+    jazz_e2ee_client::E2eeClient,
+    jazz::db::Db,
+    jazz::db::Upstream,
+    Rc<RefCell<Option<String>>>,
+) {
+    let fail = Rc::new(std::cell::Cell::new(false));
+    let target: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let saves = Rc::new(std::cell::Cell::new(0u32));
+    let hooked = jazz_e2ee_client::testing::StoreWithSaveHook::new(store.clone(), {
+        let (store, fail, target, saves) =
+            (store.clone(), fail.clone(), target.clone(), saves.clone());
+        move |scope, doc, _bytes, _expected| {
+            let hit = target.borrow().as_deref() == Some(doc);
+            let seen = if hit { saves.get() } else { 99 };
+            if hit {
+                saves.set(seen + 1);
+            }
+            let (store, fail) = (store.clone(), fail.clone());
+            Box::pin(async move {
+                if seen == 0 {
+                    // Another runtime's reset writes its marker now, and
+                    // the read after this save fails.
+                    fail.set(true);
+                    let incarnation = store.open_scope(scope).await.unwrap();
+                    let current = store
+                        .load(scope, "verification")
+                        .await
+                        .unwrap()
+                        .map(|stored| stored.revision);
+                    store
+                        .save(
+                            scope,
+                            incarnation,
+                            "verification",
+                            b"another-reset-xx",
+                            current,
+                        )
+                        .await
+                        .unwrap();
+                } else if seen == 1 && fail_resave {
+                    return Err(jazz_e2ee_client::StoreError::Failed(
+                        "the save failed".into(),
+                    ));
+                }
+                Ok(())
+            })
+        }
+    });
+    let wrapped = FailingMarkerRead {
+        inner: Rc::new(hooked),
+        fail,
+    };
+    let second = account.open(Rc::new(wrapped));
+    let (second_db, link) = session(
+        &second,
+        &account.server,
+        account.alice,
+        &account.settings,
+        2,
+        None,
+    );
+    drive(
+        &account.server,
+        &[&second_db],
+        second.ensure_account(&second_db),
+    )
+    .unwrap();
+    (second, second_db, link, target)
+}
+
+/// Contract: when the marker read after an authenticated held-key save
+/// fails, the save counts as one that met a clear: the document is saved
+/// again unattested and its keys are held, so no document a reset meant to
+/// clear stays trusted.
+///
+/// Revert check: with the failed read returned as the keep's error, the
+/// keys are not held and the document stays authenticated (`Some(0)`).
+#[test]
+fn a_failed_marker_read_after_a_save_saves_it_again_unattested() {
+    let account = ResettableAccount::new(0xe1);
+    let store = MemoryStore::new();
+    let (second, _second_db, _link, target) =
+        a_failing_marker_read_after_a_reset(&account, &store, false);
+    let held = account.new_key(&second, "plans");
+    let root = held.root_id().to_owned();
+    *target.borrow_mut() = Some(format!("held-{root}"));
+    block_on(second.keep(held.clone())).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), None);
+    assert!(second.with_held(|keys| keys.space(&root).is_some()));
+}
+
+/// Contract: when that save again fails too, the keep fails with the keys
+/// not held, and the next keep of the same keys in the session saves the
+/// document unattested.
+///
+/// Revert check: with the failed read returned as the keep's error, the
+/// next keep finds nothing to save over the authenticated document, which
+/// stays `Some(0)`.
+#[test]
+fn a_failed_save_again_after_a_failed_marker_read_is_saved_unattested_next() {
+    let account = ResettableAccount::new(0xe2);
+    let store = MemoryStore::new();
+    let (second, _second_db, _link, target) =
+        a_failing_marker_read_after_a_reset(&account, &store, true);
+    let held = account.new_key(&second, "plans");
+    let root = held.root_id().to_owned();
+    *target.borrow_mut() = Some(format!("held-{root}"));
+    assert!(block_on(second.keep(held.clone())).is_err());
+    assert!(second.with_held(|keys| keys.space(&root).is_none()));
+    block_on(second.keep(held)).unwrap();
+    assert_eq!(stored_verified_depth(&store, &root), None);
+    assert!(second.with_held(|keys| keys.space(&root).is_some()));
+}

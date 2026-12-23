@@ -32,6 +32,7 @@ use super::super::error::{ProtocolError, ProtocolResult, RefusalCode};
 use super::super::ids;
 use super::super::key_crypto::{self, Key32, Z32, provider_check, random_key, refuse};
 use super::super::position::Position;
+use super::super::post_quantum;
 use super::super::records::space::{SpaceAddress, SpaceDelivery, SpaceRoot, SpaceSuccessor};
 use super::chain::SpaceChain;
 use super::keys::{HeldVersion, Outcome, SpaceKeys, open_account_envelope};
@@ -55,6 +56,9 @@ pub struct SpaceWriter<'a> {
 /// so a rotation refuses an author state of another read than its chain.
 pub struct Author<'a> {
     state: AccountState,
+    /// Whether the account's current epoch has a valid X-Wing sealing key
+    /// record (§2.13): the author then seals to itself under it.
+    post_quantum: bool,
     through: Position,
     account_key: &'a AccountKey,
     device: &'a LocalDevice,
@@ -74,8 +78,12 @@ impl<'a> Author<'a> {
         let state = accounts
             .current(account_id)?
             .ok_or(ProtocolError::InconsistentEvidence)?;
+        let post_quantum = accounts
+            .sealing_keys(account_id)?
+            .is_some_and(|keys| keys.current(post_quantum::SEALING).is_some());
         Ok(Self {
             state,
+            post_quantum,
             through: accounts.through(),
             account_key,
             device,
@@ -152,7 +160,16 @@ impl SpaceWriter<'_> {
         key: &[u8; 32],
         rng: &mut dyn RandomSource,
     ) -> ProtocolResult<Vec<u8>> {
-        key_crypto::seal(&self.suite, recipient, context, key, rng)
+        // The recipient record was selected by mechanism already (§2.13).
+        let mechanism = recipient.mechanism.as_mechanism();
+        key_crypto::seal_preferring(
+            self.registry,
+            core::slice::from_ref(recipient),
+            &[mechanism],
+            context,
+            key,
+            rng,
+        )
     }
 
     /// Seals `key` to the author's own account sealing key of its current
@@ -164,7 +181,12 @@ impl SpaceWriter<'_> {
         key: &[u8; 32],
         rng: &mut dyn RandomSource,
     ) -> ProtocolResult<Vec<u8>> {
-        let pair = derive::account_sealing_key_pair(self.suite.key_seal, author.account_key.key())?;
+        let sealer = if author.post_quantum {
+            self.registry.key_sealer(post_quantum::SEALING)?
+        } else {
+            self.suite.key_seal
+        };
+        let pair = derive::account_sealing_key_pair(sealer, author.account_key.key())?;
         let envelope = self.seal(&pair.public, context, key, rng)?;
         match open_account_envelope(self.registry, author.account_key.key(), context, &envelope)? {
             Outcome::Ok(opened) => provider_check(*opened == *key)?,
@@ -173,10 +195,10 @@ impl SpaceWriter<'_> {
         Ok(envelope)
     }
 
-    /// Signs with the device's signing key and verifies the signature
-    /// again.
-    fn sign(&self, device: &LocalDevice, bytes: &[u8]) -> ProtocolResult<Vec<u8>> {
-        key_crypto::sign(self.registry, &device.signing, bytes)
+    /// Signs with the author device's key under its account's stage
+    /// (§2.13) and verifies the signature again.
+    fn sign(&self, author: &Author<'_>, bytes: &[u8]) -> ProtocolResult<Vec<u8>> {
+        key_crypto::sign(self.registry, author.device.signer(&author.state), bytes)
     }
 }
 
@@ -237,7 +259,7 @@ pub fn space_root(
         &key,
         rng,
     )?;
-    root.signature = writer.sign(author.device, &root.signed_bytes(&application)?)?;
+    root.signature = writer.sign(author, &root.signed_bytes(&application)?)?;
     Ok(RootRecords {
         root,
         key: key.into(),
@@ -389,8 +411,7 @@ fn successor(
         &key,
         rng,
     )?;
-    successor.signature =
-        writer.sign(author.device, &successor.signed_bytes(application, scope)?)?;
+    successor.signature = writer.sign(author, &successor.signed_bytes(application, scope)?)?;
     let new_version = HeldVersion {
         application,
         scope,

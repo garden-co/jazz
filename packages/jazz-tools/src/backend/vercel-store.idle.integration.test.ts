@@ -6,7 +6,8 @@ import {
   type AddressInfo,
   type Socket,
 } from "node:net";
-import { createJazz, vercel } from "./index.js";
+import { createJazz } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import { openVercelCore } from "./vercel-store.js";
 import {
   app,
@@ -28,7 +29,8 @@ const QUIET_MS = 15_000;
 /**
  * A backend on a fake Vercel whose router, like Vercel's, answers
  * `410 SANDBOX_STOPPED` while the Sandbox isn't running and passes
- * connections to the core while it is.
+ * connections to the core while it is, with a client of its Jazz (the
+ * backend's own database) that wrote a row.
  */
 async function backendOnVercel() {
   const core = await startTrustedCore(randomUUID());
@@ -70,14 +72,35 @@ async function backendOnVercel() {
     sdk: fake.sdk,
     backendCredential: core.credential,
   });
-  const jazz = await createJazz({ app, permissions, store }).ready();
+  const jazz = await createJazz({ app, permissions, store, authenticate }).ready();
   cleanups.push(() => jazz.close());
-  const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
+  const client = await jazz.createClient();
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  const row = await client.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
   /** Drop the connections the router passes, as a stopping session does. */
   const cut = () => {
     for (const socket of passing) socket.destroy();
   };
-  return { jazz, fake, row, cut, store };
+  return { jazz, client, fake, row, cut, store };
+}
+
+/** Every request is alice's. */
+const authenticate = (_request: Request) => ({
+  userId: "alice",
+  expiresAt: Math.floor(Date.now() / 1000) + 3600,
+});
+
+/** A hot reload that publishes another permissions bundle. */
+async function reloadWithOtherPermissions(store: ReturnType<typeof vercel>) {
+  await createJazz({
+    app,
+    permissions: {
+      ...permissions,
+      tables: { notes: { read: "true", insert: "true", update: "true" } },
+    },
+    store,
+    authenticate,
+  }).ready();
 }
 
 /** What the backend asked of Vercel, but the keepalive's extensions. */
@@ -86,7 +109,7 @@ const asked = (fake: ReturnType<typeof fakeVercel>) =>
 
 describe("vercel() store: a backend with no requests of its own (#6372)", () => {
   it("leaves its core stopped once it stops, until a request needs it", async () => {
-    const { jazz, fake, row, cut } = await backendOnVercel();
+    const { client, fake, row, cut } = await backendOnVercel();
 
     // The core stops under the backend's live session (its idle timeout, or
     // `vercel sandbox stop`), and nothing asks this backend for anything.
@@ -98,7 +121,7 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
     expect(fake.state.status).toBe("stopped");
 
     // A request that needs the core wakes it, and is answered.
-    const seen = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+    const seen = await client.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
     expect(seen.map((note) => note.text)).toEqual(["kept"]);
     expect(asked(fake)).toEqual([
       "resume jazz-prj-test-production",
@@ -107,7 +130,7 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
   }, 60_000);
 
   it("wakes its stopped core for a write made with no request, and delivers it", async () => {
-    const { jazz, fake, cut } = await backendOnVercel();
+    const { client, fake, cut } = await backendOnVercel();
     fake.state.status = "stopped";
     cut();
     fake.calls.length = 0;
@@ -116,21 +139,21 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
 
     // A write the app doesn't wait for (say, from a timer) still has to
     // reach the core: it wakes it.
-    jazz.db.insert(app.notes, { text: "later" });
+    client.db.insert(app.notes, { text: "later" });
     const deadline = Date.now() + 30_000;
     while (asked(fake).length < 2 && Date.now() < deadline) await sleep(200);
     expect(asked(fake)).toEqual([
       "resume jazz-prj-test-production",
       expect.stringMatching(/^start /),
     ]);
-    const delivered = await jazz.db.all(app.notes.where({ text: "later" }), { tier: "remote" });
+    const delivered = await client.db.all(app.notes.where({ text: "later" }), { tier: "remote" });
     expect(delivered.map((note) => note.text)).toEqual(["later"]);
   }, 60_000);
 
-  it("keeps a live subscription on jazz.db served: it wakes the core when it stops", async () => {
-    const { jazz, fake, cut } = await backendOnVercel();
+  it("keeps a live subscription on a client of the Jazz served: it wakes the core when it stops", async () => {
+    const { client, fake, cut } = await backendOnVercel();
     const seen: string[][] = [];
-    const stop = jazz.db.subscribe(app.notes, (rows) => seen.push(rows.map((note) => note.text)));
+    const stop = client.db.subscribe(app.notes, (rows) => seen.push(rows.map((note) => note.text)));
     cleanups.push(async () => stop());
     const until = Date.now() + 10_000;
     while (!seen.some((texts) => texts.includes("kept")) && Date.now() < until) await sleep(100);
@@ -164,7 +187,7 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
   }, 60_000);
 
   it("recreates a deleted core for app work that needs it, as a request would", async () => {
-    const { jazz, fake, cut } = await backendOnVercel();
+    const { client, fake, cut } = await backendOnVercel();
     fake.state.exists = false;
     fake.state.status = "stopped";
     fake.state.drive = false;
@@ -174,7 +197,7 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
 
     // A remote read asks for the core: it gets a fresh one, which the app
     // asked for, rather than waiting forever.
-    const seen = await jazz.db.all(app.notes, { tier: "remote" });
+    const seen = await client.db.all(app.notes, { tier: "remote" });
     expect(Array.isArray(seen)).toBe(true);
     expect(asked(fake)).toEqual([
       "drive jazz-prj-test-production-data in iad1",
@@ -183,20 +206,40 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
     ]);
   }, 60_000);
 
-  it("still waits for work after a hot reload swaps in a new backend session", async () => {
-    const { jazz, fake, row, cut, store } = await backendOnVercel();
+  it("wakes the core for a write a request's db makes after a hot reload changed permissions", async () => {
+    const { jazz, client, fake, cut, store } = await backendOnVercel();
+    // A request's Db, taken before the reload: it stays on the client's
+    // old bundle, and its writes still need the core.
+    await jazz.createAccountFor("alice");
+    const session = await jazz.sessionFor(new Request("http://app.test/api"));
+    const alices = await client.forUser(session!);
+    await reloadWithOtherPermissions(store);
 
-    // A hot reload with other permissions: a new backend session, and its
-    // own link, replace the first.
-    const reloaded = await createJazz({
-      app,
-      permissions: {
-        ...permissions,
-        tables: { notes: { read: "true", insert: "true", update: "false" } },
-      },
-      store,
-    }).ready();
-    expect(reloaded).toBe(jazz);
+    fake.state.status = "stopped";
+    cut();
+    fake.calls.length = 0;
+    await sleep(2_000);
+    expect(asked(fake)).toEqual([]);
+
+    const write = alices.insert(app.notes, { text: "after the reload" });
+    const deadline = Date.now() + 30_000;
+    while (asked(fake).length < 2 && Date.now() < deadline) await sleep(200);
+    expect(asked(fake)).toEqual([
+      "resume jazz-prj-test-production",
+      expect.stringMatching(/^start /),
+    ]);
+    // The core has the write before anything reads it back.
+    await write.wait({ tier: "global" });
+    const delivered = await client.db.all(app.notes.where({ text: "after the reload" }), {
+      tier: "remote",
+    });
+    expect(delivered).toHaveLength(1);
+  }, 90_000);
+
+  it("still waits for work after a hot reload publishes new permissions", async () => {
+    const { client, fake, row, cut, store } = await backendOnVercel();
+    // The reload's publish needs the core only while it runs.
+    await reloadWithOtherPermissions(store);
 
     fake.state.status = "stopped";
     cut();
@@ -204,7 +247,7 @@ describe("vercel() store: a backend with no requests of its own (#6372)", () => 
     await sleep(QUIET_MS);
     expect(asked(fake)).toEqual([]);
 
-    const seen = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+    const seen = await client.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
     expect(seen.map((note) => note.text)).toEqual(["kept"]);
     expect(asked(fake)).toEqual([
       "resume jazz-prj-test-production",

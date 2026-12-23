@@ -52,6 +52,12 @@ impl DeclaredEncryption {
         self.versions.get(hash).filter(|e| !e.is_empty())
     }
 
+    /// Whether some version declares an encrypted table. A version named
+    /// with no entries declares none, as [`Self::entries`] reads it.
+    pub fn declares_encrypted_tables(&self) -> bool {
+        self.versions.values().any(|entries| !entries.is_empty())
+    }
+
     /// Whether nothing is declared.
     pub fn is_empty(&self) -> bool {
         self.versions.values().all(BTreeMap::is_empty)
@@ -307,14 +313,9 @@ pub fn check_version_entry(
     Ok(())
 }
 
-/// Whether this build accepts encrypted text columns (E2EE §1.5): the
-/// `e2ee-text-merge` gate, until they ship.
-pub const TEXT_MERGES_ON_ENCRYPTED_COLUMNS: bool = cfg!(feature = "e2ee-text-merge");
-
 /// Check a merge strategy declared on an encrypted column's stored `bytes`
-/// (E2EE §1.5): only a text strategy, on an encrypted `string` column, and
-/// only with the `e2ee-text-merge` gate on. The server can't merge
-/// ciphertext, so `counter` and `g-set` stay refused.
+/// (E2EE §1.5): only a text strategy, on an encrypted `string` column. The
+/// server can't merge ciphertext, so `counter` and `g-set` stay refused.
 fn check_encrypted_merge(
     table: &str,
     name: &str,
@@ -327,7 +328,7 @@ fn check_encrypted_merge(
              merge ciphertext, so its writes are last-writer-wins."
         )
     };
-    if !TEXT_MERGES_ON_ENCRYPTED_COLUMNS || !strategy.is_text() {
+    if !strategy.is_text() {
         return Err(last_writer_wins());
     }
     if *plain != ColumnType::Text {
@@ -1444,7 +1445,7 @@ pub fn reaches_system_table(expr: &PolicyExpr) -> Option<String> {
         PolicyExpr::And(items) | PolicyExpr::Or(items) => {
             items.iter().find_map(reaches_system_table)
         }
-        PolicyExpr::Not(inner) => reaches_system_table(inner),
+        PolicyExpr::Not(inner) | PolicyExpr::AtVersion(inner) => reaches_system_table(inner),
         _ => None,
     }
 }

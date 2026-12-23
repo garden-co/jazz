@@ -43,8 +43,9 @@ pub enum Error {
     /// write's, a transaction's or [`wait_for_sync`](crate::Jazz::wait_for_sync)'s.
     /// `code` and `reason` are TS's (`PersistedWriteRejectedError`): `code`
     /// is `permission_denied`, `serialization_conflict`,
-    /// `transaction_conflict`, `client_clock_too_far_ahead` or
-    /// `write_rejected`; `reason` says why, readably.
+    /// `transaction_conflict`, `client_clock_too_far_ahead`,
+    /// `outcome_unknown` (the server may have applied it already: read before
+    /// writing it again) or `write_rejected`; `reason` says why, readably.
     #[error("write rejected ({code}): {reason}")]
     #[non_exhaustive]
     WriteRejected { code: String, reason: String },

@@ -60,7 +60,7 @@ pub(crate) fn public_value_to_record_value(
 
 /// Lower one column comparison. A null right-hand side tests nullness, as the
 /// TypeScript builders emit it; ordering against null has no meaning.
-pub(crate) fn relation_comparison(
+fn relation_comparison(
     column: &str,
     op: RelationCmpOp,
     right: Operand,
@@ -102,7 +102,7 @@ pub(crate) struct RelationConjunct<'a> {
     /// and compound conjuncts carry none.
     pub(crate) value: Option<RelationOperand>,
     /// Every relation column the conjunct reads, enum payload fields aside.
-    pub(crate) columns: Vec<&'a RelationColumnRef>,
+    columns: Vec<&'a RelationColumnRef>,
 }
 
 /// Lower a relation predicate into its top-level conjuncts. Queries and

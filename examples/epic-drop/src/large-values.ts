@@ -2,7 +2,7 @@ import type { Db } from "jazz-tools";
 import { app } from "../jazz.generated.js";
 
 /** `size_bytes` is a 32-bit integer column. */
-export const MAX_FILE_BYTES = 2 ** 31 - 1;
+const MAX_FILE_BYTES = 2 ** 31 - 1;
 
 export class UploadCancelled extends Error {
   constructor() {

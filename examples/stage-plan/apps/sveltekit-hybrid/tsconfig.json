@@ -1,4 +1,5 @@
 {
+  "contentMappers": [{ "package": "@sveltejs/ts-content-mapper", "extensions": [".svelte"] }],
   "extends": "./.svelte-kit/tsconfig.json",
   "compilerOptions": {
     "allowJs": true,

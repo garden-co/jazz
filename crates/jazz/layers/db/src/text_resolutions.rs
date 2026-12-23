@@ -174,9 +174,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         seq: u64,
     ) -> Result<MergeInsert, Error> {
         let table = &write.table;
-        if !cfg!(feature = "e2ee-text-merge")
-            || Self::logical_table_name(&self.names(), table) != MERGE_RESOLUTIONS_TABLE
-        {
+        if Self::logical_table_name(&self.names(), table) != MERGE_RESOLUTIONS_TABLE {
             return Ok(MergeInsert::Other);
         }
         if self.core_merge_write.get() {
@@ -232,7 +230,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         // 1. The update policy, before anything else.
         if !self
-            .may_resolve(&write.policies, &key, author, stamp, seq)
+            .may_resolve(&write.policies, &key, &author, stamp, seq)
             .await?
         {
             return Err(may_not_resolve());
@@ -308,7 +306,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         policies: &Rc<Schema>,
         (table_id, branch, row, column_id, _): &MarkKey,
-        author: AuthorSubject,
+        author: &Principal,
         stamp: &Stamp,
         seq: u64,
     ) -> Result<bool, Error> {
@@ -319,7 +317,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(false);
         };
         let row = RowUuid(*row);
-        let session = self.session(author);
+        let session = self.session_of(author);
         let update = &table.policies.update;
         let (read, using) = (
             self.holds_on_committed(policies, table, row, branch, seq, None, |ctx| {
@@ -367,6 +365,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // is refused whatever this sees. The cut keeps check 1 from ever
         // depending on that order.
         let cut = Cut {
+            kind: CutKind::Snapshot,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),
@@ -525,14 +524,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The row `op` is placed with: for a merge table row, the target row
     /// `(tableId, rowId)` names, by its stored table; for any other row (or
     /// a merge row naming no table this store knows), its own.
-    pub(crate) async fn placement_row(&self, op: &super::WireOp) -> Result<shard::HeldRow, Error> {
+    async fn placement_row(&self, op: &super::WireOp) -> Result<shard::HeldRow, Error> {
         let own = shard::HeldRow {
             table: op.table().to_owned(),
             row: op.write.row(),
         };
-        if !cfg!(feature = "e2ee-text-merge") {
-            return Ok(own);
-        }
         let Ok(merges) = self.merge_table() else {
             return Ok(own);
         };

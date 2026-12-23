@@ -19,7 +19,7 @@ impl PolicyBranch {
     /// `Predicate::Any(Vec::new())` is the schema-converter's explicit
     /// constant-false base used for pure disjunctions. Empty filters are a true
     /// base and must be retained.
-    pub fn alternatives_from_query(query: Query) -> Vec<Self> {
+    pub(crate) fn alternatives_from_query(query: Query) -> Vec<Self> {
         let Query {
             filters,
             joins,
@@ -46,20 +46,6 @@ impl PolicyBranch {
         alternatives
     }
 
-    /// Convert a query that is expected to represent exactly one policy
-    /// alternative. Panics if the query contains nested alternatives.
-    pub fn single_alternative_from_query(query: Query) -> Self {
-        let alternatives = Self::alternatives_from_query(query);
-        assert_eq!(
-            alternatives.len(),
-            1,
-            "expected exactly one policy alternative; use alternatives_from_query to preserve disjunctions"
-        );
-        alternatives
-            .into_iter()
-            .next()
-            .expect("length checked above")
-    }
 }
 
 /// Content-addressed query shape id.
@@ -380,7 +366,8 @@ impl Include {
     }
 
     /// Set include join mode.
-    pub fn join_mode(mut self, join_mode: JoinMode) -> Self {
+    #[cfg(test)]
+    fn join_mode(mut self, join_mode: JoinMode) -> Self {
         self.join_mode = join_mode;
         self
     }
@@ -515,10 +502,10 @@ pub struct InheritsVia {
     pub parent_column: String,
     /// Parent operation to require for the referenced row.
     #[serde(default)]
-    pub operation: InheritsOperation,
+    pub(crate) operation: InheritsOperation,
     /// Optional maximum recursive uses. Zero performs no inheritance hop and denies.
     #[serde(default)]
-    pub max_depth: Option<usize>,
+    pub(crate) max_depth: Option<usize>,
 }
 
 /// Parent operation required by an inheritance atom.
@@ -561,22 +548,10 @@ pub enum RecursionBound {
 
 impl RecursionBound {
     /// Legacy/default recursion bound used by old v0 query helpers.
-    pub fn default_max_depth() -> Self {
+    fn default_max_depth() -> Self {
         Self::MaxDepth(8)
     }
 
-    /// This bound expressed as a step count.
-    ///
-    /// `Fixpoint` carries no user-facing depth, so it falls back to the
-    /// conservative loop cap used by evaluator paths that are not true
-    /// fixpoint. `MaxDepth(0)` remains zero: callers that request no recursive
-    /// steps must never be widened to one.
-    pub fn depth_steps(self) -> usize {
-        match self {
-            Self::Fixpoint => 128,
-            Self::MaxDepth(max_depth) => max_depth,
-        }
-    }
 }
 
 /// Query predicate.
@@ -700,46 +675,6 @@ impl Query {
         }
         serde_json::to_value(self).is_ok_and(|value| walk(&value))
     }
-
-    /// Calls `f` on each top-level predicate of the query's row conditions:
-    /// its filters, join filters (including nested joins), reachable
-    /// access/edge/seed filters, and the same lists in every policy branch.
-    /// Flat joins, array subqueries, includes and relations are not visited.
-    pub fn for_each_condition_mut(&mut self, f: &mut impl FnMut(&mut Predicate)) {
-        for_each_condition_in(&mut self.filters, &mut self.joins, &mut self.reachable, f);
-        for branch in &mut self.policy_branches {
-            for_each_condition_in(&mut branch.filters, &mut branch.joins, &mut branch.reachable, f);
-        }
-    }
-}
-
-fn for_each_condition_in(
-    filters: &mut [Predicate],
-    joins: &mut [JoinVia],
-    reachable: &mut [ReachableVia],
-    f: &mut impl FnMut(&mut Predicate),
-) {
-    filters.iter_mut().for_each(&mut *f);
-    for join in joins {
-        join.for_each_condition_mut(f);
-    }
-    for reachable in reachable {
-        reachable.access_filters.iter_mut().for_each(&mut *f);
-        reachable.edge_filters.iter_mut().for_each(&mut *f);
-        if let Some(seed) = &mut reachable.seed {
-            seed.filters.iter_mut().for_each(&mut *f);
-        }
-    }
-}
-
-impl JoinVia {
-    /// Calls `f` on each top-level filter of this join and its nested joins.
-    pub fn for_each_condition_mut(&mut self, f: &mut impl FnMut(&mut Predicate)) {
-        self.filters.iter_mut().for_each(&mut *f);
-        for join in &mut self.nested_joins {
-            join.for_each_condition_mut(f);
-        }
-    }
 }
 
 impl serde::Serialize for Predicate {
@@ -834,7 +769,7 @@ pub enum Operand {
 
 /// Collision-proof internal namespace for raw identity-provider claims.
 /// Public policy paths remain `session.claims[<name>]`.
-pub const PROVIDER_CLAIM_PREFIX: &str = "\0claims:";
+const PROVIDER_CLAIM_PREFIX: &str = "\0claims:";
 
 /// Collision-proof storage key for a raw provider claim exposed as
 /// `session.claims[name]` in public policies.
@@ -843,7 +778,7 @@ pub fn provider_claim_key(name: &str) -> String {
 }
 
 #[doc(hidden)]
-pub fn provider_claim_operand_key(name: &str) -> String {
+pub(crate) fn provider_claim_operand_key(name: &str) -> String {
     format!("{PROVIDER_CLAIM_PREFIX}{name}")
 }
 
@@ -897,7 +832,7 @@ pub fn operand_claim_path(name: &str) -> Vec<String> {
 
 /// Recognize the finite structured author vocabulary without interpreting
 /// provider claim names as paths.
-pub fn author_claim_path_key(path: &[String]) -> Option<String> {
+pub(crate) fn author_claim_path_key(path: &[String]) -> Option<String> {
     let name = path.join(".");
     let valid = matches!(
         name.as_str(),

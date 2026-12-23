@@ -20,11 +20,11 @@ use super::super::domain::AppDomain;
 use super::super::error::{IntrinsicContradiction, ProtocolError, ProtocolResult};
 use super::super::ids::{self, IdForm};
 use super::super::position::{Accepted, Position, check_read};
+use super::super::post_quantum::ClassicalKeys;
 use super::super::records::account::AccountSealingKey;
 use super::super::records::space::{
     SpaceAddress, SpaceDelivery, SpaceMember, SpaceRoot, SpaceSuccessor,
 };
-use super::super::signing;
 
 /// The rows of one space at cut `through`: its member rows as the read sees
 /// them, and its roots, successors and deliveries (R12, R14). Rows naming
@@ -43,6 +43,9 @@ pub struct SpaceLedger {
     pub successors: Vec<Accepted<SpaceSuccessor>>,
     pub deliveries: Vec<Accepted<SpaceDelivery>>,
     kind: ReadKind,
+    /// The record whose successors on the read holds, when it holds only
+    /// those ([`SpaceLedger::successors_from`]).
+    successors_from: Option<String>,
 }
 
 /// What a space read covers.
@@ -74,7 +77,21 @@ impl SpaceLedger {
             successors: Vec::new(),
             deliveries: Vec::new(),
             kind,
+            successors_from: None,
         }
+    }
+
+    /// The same read, holding of the successors only the record `tip_id`
+    /// of a verified prefix and those that follow it by `predecessor`.
+    /// Only [`super::SpaceChain::resume`] from that prefix takes it.
+    pub fn successors_from(mut self, tip_id: impl Into<String>) -> Self {
+        self.successors_from = Some(tip_id.into());
+        self
+    }
+
+    /// The record a read of only some successors starts from.
+    pub fn successors_read_from(&self) -> Option<&str> {
+        self.successors_from.as_deref()
     }
 
     /// An empty read of the whole space at `address` at `through`: the
@@ -119,6 +136,19 @@ impl SpaceLedger {
                 epochs,
             } if epochs.contains(epoch) => Ok(()),
             _ => Err(ProtocolError::InconsistentEvidence),
+        }
+    }
+
+    /// Whether the read holds every delivery of `epoch` addressed to
+    /// `account`.
+    pub(crate) fn covers(&self, account: &str, epoch: &str) -> bool {
+        match &self.kind {
+            ReadKind::WholeSpace => true,
+            ReadKind::OneAccount(filtered) => filtered == account,
+            ReadKind::Epochs {
+                account: filtered,
+                epochs,
+            } => epochs.contains(epoch) && filtered.as_ref().is_none_or(|id| id == account),
         }
     }
 
@@ -219,6 +249,8 @@ pub struct AccountDirectory<'a> {
     domain: AppDomain,
     registry: &'a Registry,
     replays: BTreeMap<String, AccountReplay<'a>>,
+    /// The stages every account is replayed under.
+    stage: crate::protocol::post_quantum::StageHistory,
 }
 
 impl<'a> AccountDirectory<'a> {
@@ -245,6 +277,7 @@ impl<'a> AccountDirectory<'a> {
             domain: domain.clone(),
             registry,
             replays,
+            stage: Default::default(),
         })
     }
 
@@ -254,6 +287,34 @@ impl<'a> AccountDirectory<'a> {
 
     pub fn domain(&self) -> &AppDomain {
         &self.domain
+    }
+
+    /// Replays every account under `stage` (§2.13).
+    pub fn with_stage(self, stage: ClassicalKeys) -> Self {
+        self.with_stage_history(stage, &[])
+    }
+
+    /// [`Self::with_stage`], with the stricter stages `stage` was lowered
+    /// from, oldest first: a record accepted while one was in force is
+    /// judged under it.
+    pub fn with_stage_history(
+        mut self,
+        stage: ClassicalKeys,
+        earlier: &[crate::protocol::post_quantum::EarlierStage],
+    ) -> Self {
+        for replay in self.replays.values_mut() {
+            replay.set_stage_history(stage, earlier);
+        }
+        self.stage = crate::protocol::post_quantum::StageHistory {
+            current: stage,
+            earlier: earlier.to_vec(),
+        };
+        self
+    }
+
+    /// The stages the accounts are replayed under (§2.13).
+    pub fn stage_history(&self) -> &crate::protocol::post_quantum::StageHistory {
+        &self.stage
     }
 
     pub fn registry(&self) -> &'a Registry {
@@ -326,7 +387,13 @@ impl<'a> AccountDirectory<'a> {
         let key = state.keys.get(device_id).ok_or(ProtocolError::Intrinsic(
             IntrinsicContradiction::MissingSignerKey,
         ))?;
-        if signing::verify(self.registry, &key.signing_key(), bytes, signature)? {
+        if self.replay(account_id)?.verify_device_signature(
+            device_id,
+            &key.signing_key(),
+            position,
+            bytes,
+            signature,
+        )? {
             Ok(AuthorCheck::Valid)
         } else {
             Ok(AuthorCheck::SignatureInvalid)
@@ -343,11 +410,24 @@ impl<'a> AccountDirectory<'a> {
         account_id: &str,
         mechanism: Mechanism<'_>,
     ) -> ProtocolResult<Option<Recipient>> {
+        self.preferred_recipient(account_id, &[mechanism])
+    }
+
+    /// [`Self::recipient`] for the first of `preference` (§2.13) that the
+    /// account's current epoch has a valid record of: under the stage, its
+    /// X-Wing key when it published one, else (unless refused) its classical
+    /// key.
+    pub fn preferred_recipient(
+        &self,
+        account_id: &str,
+        preference: &[Mechanism<'_>],
+    ) -> ProtocolResult<Option<Recipient>> {
         let Some(keys) = self.sealing_keys(account_id)? else {
             return Ok(None);
         };
-        Ok(keys
-            .current(mechanism)
+        Ok(preference
+            .iter()
+            .find_map(|mechanism| keys.current(*mechanism))
             .map(|record| self.stamp(account_id, &keys, record)))
     }
 

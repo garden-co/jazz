@@ -9,7 +9,7 @@ import { ANONYMOUS_JWT_ISSUER, LOCAL_FIRST_JWT_ISSUER } from "../runtime/client-
 import type { Session } from "../runtime/context.js";
 import type { WasmSchema } from "../drivers/types.js";
 import { loadTestPermissions, type TestPermissionsFile } from "./test-app.js";
-import { deployApp } from "../dev/catalogue.js";
+import { deploy as deployApp } from "../dev/catalogue.js";
 import { startLocalJazzServer, type LocalJazzServerHandle } from "../dev/dev-server.js";
 
 // Node's engine, by direct reference (see node-native.ts).
@@ -118,7 +118,7 @@ const LOCAL_FIRST_TOKEN_TTL_SECONDS = 3600;
 /**
  * Build the session a real local-first client presents to a backend: a
  * self-signed local-first token for a key derived from `user_id`, verified and
- * bound to the registry's founding account exactly as `forReqUser()` does.
+ * bound to the registry's founding account exactly as `jazz.sessionFor()` does.
  * The native runtime then admits it through the same proof check, so no
  * reserved-issuer check is bypassed.
  */

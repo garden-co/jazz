@@ -81,6 +81,7 @@ mod jazz_session;
 mod large;
 mod lifecycle;
 mod members;
+mod metadata;
 mod query;
 mod read;
 mod relation;
@@ -130,6 +131,9 @@ pub use lifecycle::MutationErrors;
 #[doc(hidden)]
 pub use lifecycle::before_client_stops;
 pub use members::{NewSpaceMember, SpaceMember};
+pub use metadata::{
+    AuthorColumn, AuthorIdentity, Metadata, RowAuthor, WithMetadata, created_by, updated_by,
+};
 pub use query::{
     Column, Condition, Many, NotNull, Nullable, One, Order, Query, Refs, ValuePart, created_at,
     deleted_at, id, updated_at,

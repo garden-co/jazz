@@ -1,0 +1,22 @@
+{
+  "tables": {
+    "tasks": {
+      "space": "projectId",
+      "scope": "projects",
+      "columns": {
+        "title": "string",
+        "notes": "string?"
+      },
+      "equality": [
+        "title"
+      ]
+    },
+    "pages": {
+      "space": "projectId",
+      "scope": "projects",
+      "columns": {
+        "body": "string"
+      }
+    }
+  }
+}

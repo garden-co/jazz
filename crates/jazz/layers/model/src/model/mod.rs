@@ -13,8 +13,6 @@ pub mod json_schema_support;
 pub mod metadata;
 pub mod policy_claims;
 #[doc(hidden)]
-pub mod policy_directory;
-#[doc(hidden)]
 pub mod public_api;
 pub mod public_schema;
 #[doc(hidden)]

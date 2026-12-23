@@ -17,22 +17,6 @@ export type Anchors = {
   midY: number;
 };
 
-export function insetRect(rect: DOMRect, container: DOMRect): Anchors {
-  return {
-    left: rect.left - container.left + PATH_INSET,
-    right: rect.right - container.left - PATH_INSET,
-    top: rect.top - container.top + PATH_INSET,
-    bottom: rect.bottom - container.top - PATH_INSET,
-    midX: (rect.left + rect.right) / 2 - container.left,
-    midY: (rect.top + rect.bottom) / 2 - container.top,
-  };
-}
-
-export function anchorsFor(el: HTMLElement | null | undefined, container: DOMRect): Anchors | null {
-  if (!el) return null;
-  return insetRect(el.getBoundingClientRect(), container);
-}
-
 export type LoopSide = "top" | "bottom" | "left" | "right";
 
 // CCW (screen-space) perimeter loop around a rounded box, starting and ending

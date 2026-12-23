@@ -86,7 +86,12 @@ it("reports a server whose store was recreated as authority-changed", async () =
       (await alice.all(app.notes, { tier: "local-first" })).map((note) => note.title).sort(),
     ).toEqual(["first history", "written while away"]);
     // The old history's write never reached the new server.
-    expect(await server.jazz.db.all(app.notes)).toEqual([]);
+    const backend = await server.jazz.createClient();
+    try {
+      expect(await backend.db.all(app.notes, { tier: "remote" })).toEqual([]);
+    } finally {
+      await backend.close();
+    }
 
     // The recovery: a fresh local store syncs with the new server.
     reset = await createDb(await localAccountConfig(coreOptions.appId, url));

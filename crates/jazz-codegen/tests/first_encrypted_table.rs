@@ -49,6 +49,8 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
     let file = include_str!("apps/encrypted/jazz.app.json");
     let shipped = include_str!("apps/encrypted/jazz.generated.ts");
     let old_hash = "efa8966b106e7c6d98e20c503003d2af950b9680693b477a12c123eab9d8e598";
+    let fixture =
+        jazz::tools::deployment::artifact::system_tables::test_fixture_system_tables_version();
     let old = App::load(file.as_bytes()).unwrap();
     assert_eq!(old.compiled.current.to_string(), old_hash);
     assert_eq!(
@@ -56,6 +58,8 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
         shipped
     );
 
+    // With `tables` unchanged, the app still moves to the newest system
+    // tables: a new version, reached by a migration with no steps of its own.
     let stable = create(
         Lang::TypeScript,
         file.as_bytes(),
@@ -63,8 +67,11 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
         "unchanged",
     )
     .unwrap();
-    assert!(!stable.changed);
-    assert_eq!(stable.app, file);
+    assert!(stable.changed && stable.todos.is_empty(), "{stable:?}");
+    assert!(stable.note.is_some());
+    let moved = App::load(stable.app.as_bytes()).unwrap();
+    assert_eq!(moved.compiled.schemas[0].0.to_string(), old_hash);
+    assert_ne!(moved.compiled.current, old.compiled.current);
     let edit = file.replacen(
         r#""done": "boolean""#,
         r#""done": "boolean", "archived": "boolean?""#,
@@ -72,10 +79,27 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
     );
     let new_version = create(Lang::TypeScript, edit.as_bytes(), Some(shipped), "archive").unwrap();
     let source: serde_json::Value = serde_json::from_str(&new_version.app).unwrap();
-    assert_eq!(source["systemTablesVersion"], 2);
+    assert_eq!(source["systemTablesVersion"], fixture);
+    // The app moves to the newest system policies too, with one line saying so.
+    let policies = jazz::tools::deployment::artifact::system_tables::latest_system_policies();
+    assert_eq!(source["encryption"]["systemPolicies"], policies);
+    assert_eq!(
+        new_version.note.as_deref(),
+        Some(
+            format!(
+                "moved the app to Jazz's system tables version {fixture} and system policies \
+                 version {policies}"
+            )
+            .as_str()
+        )
+    );
     assert!(new_version.todos.is_empty());
 
-    let edited = file.replacen(r#""tables""#, r#""systemTablesVersion": 2, "tables""#, 1);
+    let edited = file.replacen(
+        r#""tables""#,
+        &format!(r#""systemTablesVersion": {fixture}, "tables""#),
+        1,
+    );
     let upgraded = create(
         Lang::TypeScript,
         edited.as_bytes(),
@@ -101,6 +125,8 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
         "add_done",
     )
     .unwrap();
+    // Already at the newest versions: nothing moves, and nothing is said.
+    assert_eq!(next.note, None);
     let file: serde_json::Value = serde_json::from_str(&next.app).unwrap();
     assert!(
         file["history"][&old_hash[..12]]
@@ -109,7 +135,7 @@ fn system_table_versions_survive_codegen_and_two_migrations() {
     );
     assert_eq!(
         file["history"][&v2.to_string()[..12]]["systemTablesVersion"],
-        2
+        fixture
     );
     let app = App::load(next.app.as_bytes()).unwrap();
     assert_eq!(app.compiled.schemas[0].0.to_string(), old_hash);

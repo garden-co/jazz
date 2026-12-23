@@ -426,6 +426,11 @@ RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_account(uint64_t ptr, RustCallSt
 RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_all(uint64_t ptr, RustBuffer query_json, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ALL_AS_OF
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ALL_AS_OF
+RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_all_as_of(uint64_t ptr, RustBuffer query_json, uint64_t as_of_ms, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ALL_AT
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ALL_AT
 RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_all_at(uint64_t ptr, RustBuffer query_json, RustBuffer tier, RustCallStatus *_Nonnull out_status
@@ -539,6 +544,11 @@ uint64_t uniffi_jazz_ffi_fn_method_jazzhandle_member_remove(uint64_t ptr, RustBu
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ONE
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ONE
 RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_one(uint64_t ptr, RustBuffer query_json, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ONE_AS_OF
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ONE_AS_OF
+RustBuffer uniffi_jazz_ffi_fn_method_jazzhandle_one_as_of(uint64_t ptr, RustBuffer query_json, uint64_t as_of_ms, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_JAZZHANDLE_ONE_AT
@@ -1257,6 +1267,12 @@ uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_all(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_ALL_AS_OF
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_ALL_AS_OF
+uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_all_as_of(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_ALL_AT
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_ALL_AT
 uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_all_at(void
@@ -1392,6 +1408,12 @@ uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_member_remove(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_ONE
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_ONE
 uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_one(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_ONE_AS_OF
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_JAZZHANDLE_ONE_AS_OF
+uint16_t uniffi_jazz_ffi_checksum_method_jazzhandle_one_as_of(void
     
 );
 #endif

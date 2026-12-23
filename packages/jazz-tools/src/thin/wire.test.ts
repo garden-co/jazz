@@ -99,6 +99,7 @@ const RESPONSES: Record<string, ThinBody> = {
   snapshot: { type: "snapshot", snapshot: text("snap") },
   written: { type: "written", row: ROW, seq: 300 },
   error: { type: "error", code: "Argument", message: "no" },
+  past_rows: { type: "pastRows", rows: bytes(1, 2), relation: false, answeredAt: 300 },
 };
 
 function leb128(value: number): Uint8Array {

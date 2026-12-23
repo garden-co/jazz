@@ -101,6 +101,10 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  * Calls method with args_json and returns its result as JSON:
  *   "all"     {"query": Q}                    -> [row, ...]
  *   "one"     {"query": Q}                    -> row | null
+ *   "allAsOf" {"query": Q, "asOf": ms}        -> {"rows": [row, ...], "asOf": ms}
+ *   "oneAsOf" {"query": Q, "asOf": ms}        -> {"row": row | null, "asOf": ms}
+ * The historical methods take Unix milliseconds and return the time the
+ * server answered at. They refuse local reads and transaction scopes.
  *   "insert"  {"table": T, "row": R}          -> the inserted row, with "id"
  *   "update"  {"table": T, "id": I, "patch": P} -> null
  *   "delete"  {"table": T, "id": I}           -> null
@@ -381,6 +385,17 @@ JazzSession *jazz_session_open(const char *config_json, JazzTokenCallback token_
  *   "createDeviceAccount" {} | "reopenDeviceAccount" {}
  *   | "restoreDeviceAccount" {"deviceKey"} | "linkDeviceAccount" {}
  *   | "signOut" {} (the session stays, signed out) | "retry" {} -> null
+ *                     With "storage": "memory", "linkDeviceAccount" first
+ *                     waits up to 10 s for the device account's writes to
+ *                     reach the server; it is refused if they haven't
+ *                     (nothing linked, the device account stays signed in).
+ *                     Writes made while the link runs and still unsent 10 s
+ *                     after it are lost with the device's client: the
+ *                     snapshot's "error" then says so (kind "unsynced").
+ *                     A sign-in that links its guest ("linkGuest") waits
+ *                     the same 10 s but links anyway, reporting unsent
+ *                     writes as "unsynced": its user keeps the guest's
+ *                     account.
  *   "exportDeviceKey" {} -> "jazz-auth-v1:..."
  *   "close" {} -> null (closes without freeing: see the top). May run
  *              beside any other call, and on a closed session; closing

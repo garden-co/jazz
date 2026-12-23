@@ -15,6 +15,8 @@ mod data_dir_corpus;
 mod device_account_corpus;
 #[cfg(feature = "embedded-server")]
 mod embedded;
+#[cfg(test)]
+mod encryption_settings_corpus;
 mod identity;
 pub use crate::runtime::{ServerRuntimeActivity, ServerRuntimeFrameStream, ServerRuntimeHandle};
 pub(crate) mod deployment;
@@ -132,6 +134,8 @@ pub struct ServerState {
     #[cfg(any(test, feature = "test"))]
     pub(crate) deploy_hooks: deployment::DeployHooks,
     pub shutdown: ShutdownController,
+    /// How far this core's store warm-up has come, for `/health`.
+    pub(crate) warmup: Arc<crate::store_warmup::WarmupProgress>,
 }
 
 impl ServerState {
