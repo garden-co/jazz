@@ -48,6 +48,33 @@ describe("branch API", () => {
     ).toMatchObject({ branch: "draft", title: "Draft title" });
   });
 
+  it("pages through branch copies with the same document ID", async () => {
+    db = await createDb({
+      ...(await localAccountConfig("branch-api-cursor")),
+      driver: { type: "memory" },
+    });
+    const main = db.insert(
+      app.documents,
+      { branch: "main", title: "Same" },
+      { branch: "main" },
+    ).value;
+    db.update(app.documents, main.id, { title: "Draft" }, { branch: "draft", base: "main" });
+    const query = app.documents.orderBy("id").limit(1);
+    const [first] = await db.all(query);
+    const [second] = await db.all(query.after(first));
+    expect(second.id).toBe(first.id);
+    expect([first.branch, second.branch].sort()).toEqual(["draft", "main"]);
+    expect(await db.all(query.after(second))).toEqual([]);
+
+    const view = { branch: "draft", base: "main" };
+    const [effective] = await db.all(query, view);
+    expect(effective.title).toBe("Draft");
+    expect(await db.all(query.after(effective), view)).toEqual([]);
+
+    const [projected] = await db.all(query.select("title"));
+    expect(() => query.after(projected)).toThrow('requires the selected branch column "branch"');
+  });
+
   it("rejects updates that try to change a branch column", async () => {
     db = await createDb({
       ...(await localAccountConfig("branch-api-immutable-column")),

@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::account::{AccountRead, AccountWatch};
 use crate::state::{RETRY_FIRST, RETRY_LAST};
 use crate::{
     AccountStatus, ClientConfig, ClientError, DeviceStatus, E2eeClient, PendingApproval,
@@ -167,6 +168,23 @@ impl RuntimeBuilder {
         id.parse().is_ok_and(|id| self.store.reply(id, ok, payload))
     }
 
+    /// [`Self::take_requests`], each request's bytes beside its text.
+    pub fn take_requests_with_bytes(&self) -> Vec<(String, Option<Zeroizing<Vec<u8>>>)> {
+        self.store.take_requests_with_bytes()
+    }
+
+    /// [`Self::reply`], with byte arrays beside the payload.
+    pub fn reply_with_bytes(
+        &self,
+        id: &str,
+        ok: bool,
+        payload: &str,
+        attached: Vec<Zeroizing<Vec<u8>>>,
+    ) -> bool {
+        id.parse()
+            .is_ok_and(|id| self.store.reply_with_bytes(id, ok, payload, attached))
+    }
+
     pub fn drive(&self, settle: impl FnOnce()) {
         let announced = self.store.announced_deadline();
         self.store.check_clock();
@@ -261,6 +279,16 @@ struct NativeReadiness {
     finished: Cell<u64>,
 }
 
+/// An automatic recovery handed to the loop before its first verification
+/// (`recoveryAtStart`): run in the turn that verifies, on the status it
+/// verified, and answered with that status and the one recovery reached.
+struct HandedRecovery {
+    secret: RecoverySecret,
+    answer: futures::channel::oneshot::Sender<RecoveryAtStart>,
+}
+
+type RecoveryAtStart = Result<(AccountStatus, Option<AccountStatus>), String>;
+
 enum Verification {
     Pending,
     AwaitingRecovery,
@@ -321,9 +349,14 @@ pub struct Encryption {
     /// before the loop starts), with or without the server.
     readable: Cell<bool>,
     native: Option<NativeReadiness>,
+    /// Automatic recoveries waiting for the loop's first verification.
+    handed: RefCell<VecDeque<HandedRecovery>>,
     last_error: RefCell<Option<String>>,
     /// What the loop is doing or waiting on, for a call that waits on it.
     stage: Cell<&'static str>,
+    /// Every stage the loop has set, in order (see [`Encryption::set_stage`]).
+    #[cfg(test)]
+    stages: RefCell<Vec<&'static str>>,
     /// The send batch for which a wake was last requested.
     woken_batch: Cell<Option<u64>>,
     preparations: super::PromiseQueue,
@@ -582,8 +615,11 @@ impl Encryption {
             status: Cell::new(None),
             readable: Cell::new(false),
             native,
+            handed: RefCell::default(),
             last_error: RefCell::default(),
             stage: Cell::new("starting"),
+            #[cfg(test)]
+            stages: RefCell::default(),
             woken_batch: Cell::new(None),
             preparations: Default::default(),
             main: RefCell::default(),
@@ -626,8 +662,25 @@ impl Encryption {
         }
     }
 
-    /// Lets the loop run as far as it can without waiting.
+    /// Lets the loop run as far as it can without waiting, on one reading
+    /// of the clock ([`crate::state::DriveClock`]).
     pub fn drive(&self) {
+        let shared = Rc::clone(&self.client.shared);
+        shared.drive_clock.during(|| self.drive_once());
+    }
+
+    fn drive_once(&self) {
+        // The app's reads that wait for the server, a live query's held
+        // opening among them, are polled after a tick only. One may wait
+        // for this answer, or for what the loop does with it below.
+        if self
+            .bridge_store
+            .as_ref()
+            .is_some_and(|store| store.take_answered())
+            && self.client.waiting_reads_in_flight()
+        {
+            (self.wake)();
+        }
         self.preparations.settle();
         let turn_was_held = self.gate.held.get();
         let mut main = self.main.borrow_mut();
@@ -662,6 +715,7 @@ impl Encryption {
         self.client.close();
         self.approvals.borrow_mut().clear();
         self.commands.borrow_mut().clear();
+        self.handed.borrow_mut().clear();
         if let Some(native) = &self.native {
             native.recovery.borrow_mut().take();
             *native.result.borrow_mut() = Verification::Failed(ClientError::Closed);
@@ -689,6 +743,17 @@ impl Encryption {
     pub fn use_space(&self, open: bool, table: String, id: String) {
         self.uses.borrow_mut().push_back((open, table, id));
         (self.wake)();
+    }
+
+    /// The host's link is live for the first time, and the host told
+    /// nothing before: the runtime took the connection for up already, so
+    /// this is no notice ([`Self::set_online`]) and starts nothing. It only
+    /// records that the host reports the link from here, so the delivery
+    /// pass's reads wait for the server and its offline notice ends them
+    /// (see [`E2eeClient::note_link_reported`]).
+    #[doc(hidden)]
+    pub fn note_link_live(&self) {
+        self.client.note_link_reported();
     }
 
     /// The connection to the server went away (`false`) or came back
@@ -753,6 +818,13 @@ impl Encryption {
         if let Some(store) = &self.bridge_store {
             store.notify_store(StoreWake::EncryptionState);
         }
+    }
+
+    /// Names the step the loop is on now, for [`Encryption::state`].
+    fn set_stage(&self, stage: &'static str) {
+        self.stage.set(stage);
+        #[cfg(test)]
+        self.stages.borrow_mut().push(stage);
     }
 
     fn set_status(&self, status: AccountStatus) {
@@ -925,9 +997,18 @@ impl Encryption {
             + Unpin,
     {
         let remaining = || deadline.saturating_duration_since(self.client.shared.now());
-        let fallback = |reason: &str| {
-            self.client
-                .retry_with_current_key(space, reason)
+        // A wiped store fails the write closed; one that does not answer
+        // in time is granted as before the check (a wipe is noticed at the
+        // next read or save).
+        let fallback = async |reason: &str| {
+            let checked = self
+                .within(
+                    Box::pin(self.client.retry_with_checked_key(space, reason)),
+                    CURRENT_KEY_CHECK,
+                )
+                .await;
+            checked
+                .unwrap_or_else(|| self.client.grant_current_key(space, reason))
                 .map_err(describe)
         };
         loop {
@@ -941,17 +1022,21 @@ impl Encryption {
             match self.within(prepare(), remaining()).await {
                 Some(Ok(Ok(true))) => return Ok(WriteRetry::Retry),
                 Some(Ok(Ok(false))) => repeated = true,
-                Some(Ok(Err(reason))) if fallback(&reason)? => return Ok(WriteRetry::Last),
+                Some(Ok(Err(reason))) if fallback(&reason).await? => {
+                    return Ok(WriteRetry::Last);
+                }
                 Some(Ok(Err(reason))) => return Err(reason),
                 Some(Err(_)) => return Err(describe(ClientError::Closed)),
                 None => break,
             }
         }
-        Ok(if fallback("rotation undecided at the write deadline")? {
-            WriteRetry::Last
-        } else {
-            WriteRetry::Stop
-        })
+        Ok(
+            if fallback("rotation undecided at the write deadline").await? {
+                WriteRetry::Last
+            } else {
+                WriteRetry::Stop
+            },
+        )
     }
 
     /// Waits `duration` before a write asks for its key again. A test that
@@ -998,19 +1083,23 @@ impl Encryption {
 
     /// Run one recovery step for the status the host just verified. With no
     /// recovery evidence yet, the host decides whether to wait or return.
+    /// `awaiting` is the read that verification found this device awaiting
+    /// approval in, when nothing else has run since it.
     async fn recover_after_verification(
         &self,
         status: AccountStatus,
         secret: &RecoverySecret,
         verify_registration: bool,
+        awaiting: Option<Rc<AccountRead>>,
     ) -> Result<Option<AccountStatus>, ClientError> {
         match status {
             AccountStatus::Active => {
-                // Native startup verifies again around registration. JS returns the
-                // status it already verified once the registration succeeds.
+                // Native startup verifies again after a registration that
+                // wrote anything. JS returns the status it already verified
+                // once the registration succeeds.
                 if verify_registration {
                     self.client
-                        .start_device_account(&self.db, secret)
+                        .start_verified_device_account(&self.db, secret)
                         .await
                         .map(Some)
                 } else {
@@ -1024,7 +1113,7 @@ impl Encryption {
             AccountStatus::AwaitingApproval => {
                 match self
                     .client
-                    .recover_device_when_available(&self.db, secret)
+                    .recover_device_when_available(&self.db, secret, awaiting)
                     .await
                 {
                     Err(ClientError::ApprovalAnswered) => {
@@ -1034,6 +1123,72 @@ impl Encryption {
                 }
             }
             AccountStatus::Reenrolled => Ok(Some(status)),
+        }
+    }
+
+    /// The automatic recovery a caller runs on the status the loop verified
+    /// (`active` or `awaiting-approval`): what recovery reached, which
+    /// becomes the runtime's status when the device was awaiting approval.
+    async fn automatic_recovery(
+        &self,
+        status: AccountStatus,
+        secret: &RecoverySecret,
+        awaiting: Option<Rc<AccountRead>>,
+    ) -> Result<Option<AccountStatus>, String> {
+        let restored = self
+            .recover_after_verification(status, secret, false, awaiting)
+            .await
+            .map_err(describe)?;
+        if status == AccountStatus::AwaitingApproval
+            && let Some(restored) = restored
+        {
+            self.set_status(restored);
+        }
+        Ok(restored)
+    }
+
+    /// `recoveryAtStart`: the automatic recovery of a start, on the status
+    /// the loop verifies. Before the loop's first verification it is handed
+    /// to the loop, which runs it in the turn that verifies, before anything
+    /// else can take that turn: the same recovery a caller waiting for the
+    /// status and then asking for it would run, with no other turn between.
+    /// After it, the caller's turn runs it on the status verified, as an
+    /// automatic `recoveryRestore` does.
+    async fn recover_at_start(&self, secret: RecoverySecret) -> RecoveryAtStart {
+        let Some(status) = self.status.get() else {
+            let (answer, answered) = futures::channel::oneshot::channel();
+            self.handed
+                .borrow_mut()
+                .push_back(HandedRecovery { secret, answer });
+            (self.wake)();
+            return answered
+                .await
+                .unwrap_or_else(|_| Err(describe(ClientError::Closed)));
+        };
+        let _turn = self.gate.enter().await;
+        self.client.ensure_open().map_err(describe)?;
+        let restored = self.automatic_recovery(status, &secret, None).await?;
+        Ok((status, restored))
+    }
+
+    /// Runs the recoveries handed to the loop, once it holds a verified
+    /// status, each on the status as it stands when it runs. `awaiting` is
+    /// the read of the verification that just ran, if any: the first may run
+    /// on it.
+    async fn run_handed(&self, mut awaiting: Option<Rc<AccountRead>>) {
+        loop {
+            let Some(status) = self.status.get() else {
+                return;
+            };
+            let Some(handed) = self.handed.borrow_mut().pop_front() else {
+                return;
+            };
+            let outcome = self
+                .automatic_recovery(status, &handed.secret, awaiting.take())
+                .await;
+            let _ = handed
+                .answer
+                .send(outcome.map(|restored| (status, restored)));
         }
     }
 
@@ -1063,7 +1218,9 @@ impl Encryption {
             _ => None,
         });
         let phrase = match op.as_str() {
-            "recoveryRegister" | "recoveryRestore" => take_recovery_phrase(&mut args),
+            "recoveryRegister" | "recoveryRestore" | "recoveryAtStart" => {
+                take_recovery_phrase(&mut args)
+            }
             _ => None,
         };
         Box::pin(async move {
@@ -1153,13 +1310,47 @@ impl Encryption {
                 .collect();
             return Ok(json!({ "active": active, "queued": queued }));
         }
+        if op == "recoveryAtStart" {
+            // Waits for the loop's verification, or takes a turn of its own.
+            let secret = recovery_secret(args, phrase, secret)?;
+            let (status, restored) = self.recover_at_start(secret).await?;
+            return Ok(json!({
+                "status": status_name(status),
+                "restored": restored.map(status_name),
+            }));
+        }
+        if op == "recoveryWithdraw" {
+            // The caller stopped waiting: what the loop has not started
+            // stays undone, as when a caller times out before asking.
+            //
+            // This withdraws every handed recovery, not only the caller's.
+            // That is fine: the host hands over at most one at a time (its
+            // start-up verification is one attempt shared by every caller,
+            // and it withdraws only when that attempt's deadline passes,
+            // before a new attempt can hand over another). Each recovery
+            // withdrawn answers `closed`, as its sender is dropped, so none
+            // is left waiting; none has run, so nothing is undone, and a
+            // later start asks for the secret again.
+            self.handed.borrow_mut().clear();
+            return Ok(Value::Null);
+        }
+        if op == "mergeResolutionMetrics" {
+            // Memory only: never waits for the loop's turn.
+            return Ok(merge_resolution_metrics_json(
+                &self.client.merge_resolution_metrics(),
+            ));
+        }
         // The delivery pass belongs to the loop, which takes its turn itself.
         // A space's row is a local catalogue lookup: it never waits for the
         // loop's work.
         let _turn = match op {
-            "keysDeliver" | "retryWrite" | "prepareSpace" | "retryWithCurrentKey" | "spaceRow" => {
-                None
-            }
+            "keysDeliver"
+            | "membersDelivered"
+            | "keysCompact"
+            | "retryWrite"
+            | "prepareSpace"
+            | "retryWithCurrentKey"
+            | "spaceRow" => None,
             _ => Some(self.gate.enter().await),
         };
         let (client, db) = (&self.client, &*self.db);
@@ -1267,15 +1458,7 @@ impl Encryption {
                     None => AccountStatus::AwaitingApproval,
                 };
                 let secret = recovery_secret(args, phrase, secret)?;
-                let restored = self
-                    .recover_after_verification(status, &secret, false)
-                    .await
-                    .map_err(describe)?;
-                if status == AccountStatus::AwaitingApproval
-                    && let Some(restored) = restored
-                {
-                    self.set_status(restored);
-                }
+                let restored = self.automatic_recovery(status, &secret, None).await?;
                 if op == "recoveryRegister" {
                     Value::Null
                 } else {
@@ -1310,7 +1493,17 @@ impl Encryption {
                             .state
                             .recovery_roots
                             .iter()
-                            .map(|root| json!({ "id": root.row.id, "device": root.row.signer_id }))
+                            .map(|root| {
+                                let post_quantum = account
+                                    .state
+                                    .root_keys(&root.row.id)
+                                    .is_some_and(|keys| keys.is_published());
+                                json!({
+                                    "id": root.row.id,
+                                    "device": root.row.signer_id,
+                                    "postQuantum": post_quantum,
+                                })
+                            })
                             .collect::<Vec<_>>()
                     })
                     .ok_or_else(|| describe(ClientError::NoAccount))?
@@ -1330,6 +1523,93 @@ impl Encryption {
                         }));
                     }
                 }
+            }
+            // The key deliveries to the accounts member rows of the app's
+            // writes added, once each settled: what a write's wait at the
+            // global tier waits for after its rows reached the authority
+            // (protocol §3.4). The rows' passes are due now, and the loop
+            // runs them; closing the client settles any still pending.
+            "membersDelivered" => {
+                let rows = args
+                    .get("rows")
+                    .and_then(Value::as_array)
+                    .ok_or("`rows` is missing")?
+                    .iter()
+                    .map(|row| {
+                        row.as_str()
+                            .and_then(|text| uuid::Uuid::parse_str(text).ok())
+                            .map(|id| jazz::ids::RowUuid::from_bytes(*id.as_bytes()))
+                            .ok_or_else(|| "`rows` must be row IDs".to_owned())
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                // What is left of the app's wait, if it has a limit: past
+                // it, the wait ends unanswered and its rows are left to the
+                // spaces' passes.
+                let limit = match args.get("timeoutMs") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(Duration::from_millis(
+                        value
+                            .as_f64()
+                            .ok_or("`timeoutMs` must be a number")?
+                            .max(0.0) as u64,
+                    )),
+                };
+                // A row whose write stored its space's root waits for the
+                // space's members, each as a member row of its own.
+                // The transaction of the write waited for, whose rows are
+                // among `rows`: a row whose write in it stored its space's
+                // root waits for the space's members.
+                let tx = match args.get("tx") {
+                    None | Some(Value::Null) => None,
+                    Some(tx) => Some(tx.as_str().ok_or("`tx` must be a transaction ID")?),
+                };
+                let roots = client.root_members(db, &rows, tx).await.map_err(describe)?;
+                let mut waited: Vec<jazz::ids::RowUuid> = Vec::new();
+                for row in &rows {
+                    match roots.get(row) {
+                        Some(root) => waited.extend(root.members.iter().map(|(id, _)| *id)),
+                        None => waited.push(*row),
+                    }
+                }
+                waited.sort();
+                waited.dedup();
+                client.hurry_member_deliveries(&waited);
+                (self.wake)();
+                let waiting = Box::pin(client.member_deliveries(&waited));
+                let outcomes: BTreeMap<_, _> = match limit {
+                    None => waiting.await,
+                    Some(limit) => match self.within(waiting, limit).await {
+                        Some(outcomes) => outcomes,
+                        None => return Ok(json!({ "timedOut": true })),
+                    },
+                }
+                .into_iter()
+                .collect();
+                let text_id =
+                    |row: &jazz::ids::RowUuid| uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
+                json!({
+                    "members": rows
+                        .iter()
+                        .map(|row| {
+                            let id = text_id(row);
+                            if let Some(root) = roots.get(row) {
+                                return root_answer(&id, root, &outcomes, &text_id);
+                            }
+                            match outcomes.get(row).cloned().flatten() {
+                                Some(crate::MemberDelivery::Pending(reason)) => {
+                                    json!({ "id": id, "status": "pending", "reason": reason })
+                                }
+                                Some(crate::MemberDelivery::Delivered) => {
+                                    json!({ "id": id, "status": "delivered" })
+                                }
+                                Some(crate::MemberDelivery::NothingToDeliverYet) => {
+                                    json!({ "id": id, "status": "nothing-to-deliver-yet" })
+                                }
+                                None => json!({ "id": id, "status": "none" }),
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                })
             }
             "retryWrite" => {
                 let space = SpaceAddress {
@@ -1361,7 +1641,8 @@ impl Encryption {
                 if op == "retryWithCurrentKey" {
                     json!(
                         client
-                            .retry_with_current_key(&space, &text("failure")?)
+                            .retry_with_checked_key(&space, &text("failure")?)
+                            .await
                             .map_err(describe)?
                     )
                 } else {
@@ -1405,6 +1686,31 @@ impl Encryption {
                 })?;
                 json!({ "delivered": delivered })
             }
+            "keysCompact" => {
+                let space = self.space_address(&text("table")?, &text("id")?).await?;
+                let done = client
+                    .compact_in_turns(db, &space, async |batch| {
+                        if batch > 0 {
+                            // The previous transaction has ended. Let queued reads,
+                            // deliveries and rotations take the gate on this drive.
+                            (self.wake)();
+                            yield_now().await;
+                        }
+                        self.gate.enter().await
+                    })
+                    .await
+                    .map_err(describe)?;
+                let skipped: Vec<_> = done
+                    .skipped
+                    .into_iter()
+                    .map(|recipient| {
+                        json!({
+                            "accountId": recipient.account_id, "reason": recipient.reason,
+                        })
+                    })
+                    .collect();
+                json!({ "deleted": done.deleted, "complete": done.complete, "skipped": skipped })
+            }
             other => return Err(format!("unknown encryption operation `{other}`")),
         })
     }
@@ -1422,8 +1728,7 @@ async fn main_loop(this: Rc<Encryption>) {
         *this.last_error.borrow_mut() = Some(describe(error));
     }
     // The runtime needs the catalogue identities, known after one sync.
-    this.stage
-        .set("waiting for the app's table identities from the server");
+    this.set_stage("waiting for the app's table identities from the server");
     loop {
         match Box::pin(client.prepare(&db)).await {
             Ok(true) => {
@@ -1452,12 +1757,33 @@ async fn main_loop(this: Rc<Encryption>) {
         }
         yield_now().await;
     }
+    // A device this store never verified writes its request in its first
+    // verification, and a write needs the core's encryption stage. Arriving
+    // during that verification's read, the stage makes the write a conflict
+    // and the account is read again in full; so while it may still come, it
+    // is waited for first, for a little while. Only when the first attempt
+    // starts changes: every read, check and write is the same. The stage is
+    // checked first: when it is already there, the store is not consulted.
+    if client.stage_awaited(&db) && !client.verified_before().await {
+        this.set_stage("waiting for the core's encryption stage");
+        // Polled again until the deadline, which wakes it, so it needs no
+        // waker of its own.
+        let awaited = std::future::poll_fn(|_| {
+            if client.stage_awaited(&db) {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        });
+        this.within(awaited, STAGE_WAIT).await;
+    }
     let mut account = None;
     let mut spaces = None;
     let mut verify = true;
     // A verification that failed for a reason that may pass (the server is
     // out of reach, the store failed) is tried again, later each time. A
     // protocol refusal is reported and waits for the account to change.
+    // On the runtime clock, which a test may hold and step.
     let mut backoff = RETRY_FIRST;
     let mut retry_at: Option<web_time::Instant> = None;
     // A completion of another device's removal request that failed is tried
@@ -1491,10 +1817,33 @@ async fn main_loop(this: Rc<Encryption>) {
     // The slow re-check of an open approval watch, and its backoff.
     let mut recheck_at: Option<web_time::Instant> = None;
     let mut recheck_backoff = APPROVAL_RECHECK_FIRST;
+    // Told offline after the session had been online (an outage), the
+    // loop's account steps (the check, the recoveries that run on its
+    // status, the removal completions after it, the challenge check) wait
+    // for the next connection instead of starting: started offline, their
+    // reads would wait for it inside the loop, which must go on answering
+    // the app's calls. The check stays due, and `set_online(true)`
+    // verifies again. A session told offline before it was ever online
+    // runs its check as before.
+    let told_offline =
+        || this.told.get() && this.been_online.get() && !client.shared.keys.borrow().online;
     loop {
-        this.stage.set("waiting for its turn");
+        // Whether this turn's sync succeeded: an author's step it leaves
+        // due then wakes the next turn, and a sync that keeps failing does
+        // not spin.
+        let mut synced_ok = false;
+        this.set_stage("waiting for its turn");
         let turn = this.gate.enter().await;
-        this.stage.set("watching the account");
+        // Told offline after an outage, they wait for the connection, as
+        // the loop's other account steps do (see `told_offline`):
+        // their reads would wait for it inside the loop.
+        if this.native.is_none() && !told_offline() {
+            // A status another call verified: the recoveries handed over
+            // run on it, as their callers would have once they saw it.
+            this.set_stage("recovering with the account secret");
+            Box::pin(this.run_handed(None)).await;
+        }
+        this.set_stage("watching the account");
         if account.is_none() {
             match Box::pin(client.watch_account(&db)).await {
                 Ok(watch) => account = Some(watch),
@@ -1521,7 +1870,7 @@ async fn main_loop(this: Rc<Encryption>) {
         if reconnect && let Some(queue) = background.as_mut() {
             queue.connected();
         }
-        if retry_at.is_some_and(|at| web_time::Instant::now() >= at) {
+        if retry_at.is_some_and(|at| client.shared.now() >= at) {
             retry_at = None;
             verify = true;
         }
@@ -1529,12 +1878,12 @@ async fn main_loop(this: Rc<Encryption>) {
             verify |= native.requested.get() > native.started.get();
         }
         let account_changed = verify;
-        if verify {
+        if verify && !told_offline() {
             verify = false;
             if let Some(native) = &this.native {
                 native.started.set(native.started.get() + 1);
             }
-            this.stage.set("verifying the account");
+            this.set_stage("verifying the account");
             let recovering = this.native.as_ref().filter(|native| {
                 !matches!(
                     *native.result.borrow(),
@@ -1551,18 +1900,56 @@ async fn main_loop(this: Rc<Encryption>) {
                     *result = Verification::Pending;
                 }
             }
-            let mut verified = Box::pin(client.ensure_account(&db)).await.map(Some);
+            // Going offline ends the check's wait for the authority: the
+            // loop goes on to the app's calls, and the check is tried again
+            // after `retry_at` or on the next connection. A publication the
+            // check committed before then reaches the authority with that
+            // connection, and the next check reads the account again.
+            let mut verified = Box::pin(client.while_still_online(client.ensure_account(&db)))
+                .await
+                .map(Some);
+            // Only the recovery that runs next, on this verification's
+            // status, may take its read. Taken whatever the outcome, so no
+            // read outlives its verification. A check cut short by going
+            // offline holds none: `ensure_account` clears it as it starts
+            // and sets it only in the step it returns from, so the cut
+            // never comes between the two. Its recoveries are not run; the
+            // next connection's check reads the account again and hands
+            // them that read.
+            let mut awaiting = client.take_awaiting_read();
             if let (Ok(Some(status)), Some(native)) = (&verified, recovering) {
                 this.set_status(*status);
-                this.stage.set("preparing account-secret recovery");
+                this.set_stage("preparing account-secret recovery");
                 let secret = native.recovery.borrow().clone();
                 if let Some(secret) = secret {
-                    verified =
-                        Box::pin(this.recover_after_verification(*status, &secret, true)).await;
+                    verified = Box::pin(this.recover_after_verification(
+                        *status,
+                        &secret,
+                        true,
+                        awaiting.take(),
+                    ))
+                    .await;
                 }
             }
             if let Some(native) = &this.native {
                 native.finished.set(native.started.get());
+            }
+            // The recoveries handed over before this verification run on
+            // the status it verified, before anything else takes a turn.
+            // Their outcome is their callers'; the verification stands as
+            // verified, at the status recovery reached.
+            //
+            // Told offline as the check answered, they stay handed over, for
+            // the next connection's check: not started offline, as above.
+            if this.native.is_none()
+                && let Ok(Some(status)) = verified
+                && !this.handed.borrow().is_empty()
+                && !told_offline()
+            {
+                this.set_status(status);
+                this.set_stage("recovering with the account secret");
+                Box::pin(this.run_handed(awaiting.take())).await;
+                verified = Ok(this.status.get());
             }
             match verified {
                 Ok(Some(status)) => {
@@ -1606,8 +1993,36 @@ async fn main_loop(this: Rc<Encryption>) {
                         // failure ended it are handled as any others.
                         let mut refused = Vec::new();
                         let mut retried = Vec::new();
-                        let (outcomes, ended) =
-                            Box::pin(client.complete_removal_requests_except(&db, &skipped)).await;
+                        // Going offline ends the completion's wait for the
+                        // authority, as the check's (see
+                        // `E2eeClient::while_still_online`): it is tried
+                        // again after a wait. A completion committed before then
+                        // reaches the authority with the next connection,
+                        // and the next attempt reads the account again.
+                        this.set_stage("completing removal requests");
+                        let (outcomes, ended) = {
+                            let completion = std::pin::pin!(
+                                client.complete_removal_requests_except(&db, &skipped)
+                            );
+                            if client.shared.keys.borrow().online {
+                                let offline = std::pin::pin!(client.until_offline());
+                                match futures::future::select(completion, offline).await {
+                                    futures::future::Either::Left((done, _)) => done,
+                                    futures::future::Either::Right(((), _)) => {
+                                        (Vec::new(), Err(crate::spaces::offline()))
+                                    }
+                                }
+                            } else if told_offline() {
+                                // Told offline as the check ended (its answer
+                                // and the notice in one turn): not started,
+                                // and due again with the next connection's
+                                // verification.
+                                verify = true;
+                                (Vec::new(), Ok(()))
+                            } else {
+                                completion.await
+                            }
+                        };
                         for (device, outcome) in outcomes {
                             match outcome {
                                 Err(error) if completion_refused(&error) => {
@@ -1648,7 +2063,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         if retried.is_empty() {
                             removal_backoff = RETRY_FIRST;
                         } else {
-                            let at = web_time::Instant::now() + removal_backoff;
+                            let at = client.shared.now() + removal_backoff;
                             retry_at = Some(retry_at.map_or(at, |due| due.min(at)));
                             removal_backoff = (removal_backoff * 2).min(RETRY_LAST);
                         }
@@ -1657,7 +2072,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 Ok(None) => {
                     let native = this.native.as_ref().expect("only native recovery can wait");
                     *native.result.borrow_mut() = Verification::AwaitingRecovery;
-                    retry_at = Some(web_time::Instant::now() + backoff);
+                    retry_at = Some(client.shared.now() + backoff);
                     backoff = (backoff * 2).min(RETRY_LAST);
                 }
                 Err(error) => {
@@ -1673,7 +2088,7 @@ async fn main_loop(this: Rc<Encryption>) {
                         may_pass_later(&error)
                     };
                     if retry {
-                        retry_at = Some(web_time::Instant::now() + backoff);
+                        retry_at = Some(client.shared.now() + backoff);
                         backoff = (backoff * 2).min(RETRY_LAST);
                     } else if this.native.is_some() {
                         retry_at = None;
@@ -1696,10 +2111,9 @@ async fn main_loop(this: Rc<Encryption>) {
                 retry_challenge_at = None;
                 recheck_at = None;
             }
-            if approval.is_none()
-                && retry_challenge_at.is_none_or(|at| web_time::Instant::now() >= at)
-            {
+            if approval.is_none() && retry_challenge_at.is_none_or(|at| client.shared.now() >= at) {
                 retry_challenge_at = None;
+                this.set_stage("watching for approval");
                 let opened = Box::pin(client.watch_approval(&db)).await;
                 #[cfg(any(test, feature = "testing"))]
                 let opened = if this.approval_watch_fault.get() == Some(ApprovalWatchFault::Install)
@@ -1713,9 +2127,9 @@ async fn main_loop(this: Rc<Encryption>) {
                     Ok(watch) => {
                         approval = Some(watch);
                         recheck_backoff = APPROVAL_RECHECK_FIRST;
-                        recheck_at = Some(web_time::Instant::now() + recheck_backoff);
+                        recheck_at = Some(client.shared.now() + recheck_backoff);
                     }
-                    Err(_) => retry_challenge_at = Some(web_time::Instant::now() + APPROVAL_RETRY),
+                    Err(_) => retry_challenge_at = Some(client.shared.now() + APPROVAL_RETRY),
                 }
             }
             if let Some((_, [challenges, proved])) = approval.as_mut() {
@@ -1733,7 +2147,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 let challenges_closed = challenges_closed
                     || (this.approval_watch_fault.get() == Some(ApprovalWatchFault::Closed)
                         && this.approval_watch_fault.take().is_some());
-                let now = web_time::Instant::now();
+                let now = client.shared.now();
                 let woke = account_changed || !changed.is_empty() || !proved_changed.is_empty();
                 if woke {
                     // Evidence moved: look again soon after, in case the
@@ -1751,6 +2165,11 @@ async fn main_loop(this: Rc<Encryption>) {
                         noticed = false;
                     }
                     retry_challenge_at = None;
+                } else if told_offline() {
+                    // Looked at again once the connection is back: its
+                    // verification wakes this watch.
+                    retry_challenge_at = None;
+                    recheck_at = None;
                 } else if woke || recheck || retry_challenge_at.is_some_and(|at| now >= at) {
                     // A watch only tells us when looking could help. A
                     // challenge still needs the account's authoritative cut.
@@ -1759,7 +2178,11 @@ async fn main_loop(this: Rc<Encryption>) {
                         recheck_backoff = (recheck_backoff * 2).min(APPROVAL_RECHECK_LAST);
                         recheck_at = Some(now + recheck_backoff);
                     }
-                    let challenged = Box::pin(client.challenged(&db)).await;
+                    // Going offline ends the read's wait for the authority:
+                    // it is tried again after `APPROVAL_RETRY`.
+                    this.set_stage("checking for a challenge");
+                    let challenged =
+                        Box::pin(client.while_still_online(client.challenged(&db))).await;
                     #[cfg(any(test, feature = "testing"))]
                     let challenged = if matches!(challenged, Ok(true))
                         && this.approval_watch_fault.get() == Some(ApprovalWatchFault::EarlyFalse)
@@ -1779,14 +2202,14 @@ async fn main_loop(this: Rc<Encryption>) {
                         Ok(false) => noticed = false,
                         Ok(true) => {}
                         Err(_) => {
-                            retry_challenge_at = Some(web_time::Instant::now() + APPROVAL_RETRY);
+                            retry_challenge_at = Some(client.shared.now() + APPROVAL_RETRY);
                         }
                     }
                 }
                 if challenges_closed || proofs_closed {
                     approval = None;
                     recheck_at = None;
-                    retry_challenge_at = Some(web_time::Instant::now() + APPROVAL_RETRY);
+                    retry_challenge_at = Some(client.shared.now() + APPROVAL_RETRY);
                 }
             }
         } else {
@@ -1808,23 +2231,25 @@ async fn main_loop(this: Rc<Encryption>) {
         }
         // Reads that left rows out for want of a key: acquire the keys and
         // settle what they reported.
-        if this.status.get() == Some(AccountStatus::Active)
-            && let Err(error) = Box::pin(client.settle_reads(&db)).await
-        {
-            *this.last_error.borrow_mut() = Some(describe(error));
+        if this.status.get() == Some(AccountStatus::Active) {
+            this.set_stage("settling reads that lacked a key");
+            if let Err(error) = Box::pin(client.settle_reads(&db)).await {
+                *this.last_error.borrow_mut() = Some(describe(error));
+            }
         }
         // Merge annotations received since the last pass, kept for a restart.
+        this.set_stage("keeping merge annotations");
         if let Err(error) = Box::pin(client.keep_merge_annotations()).await {
             *this.last_error.borrow_mut() = Some(describe(error));
         }
         // Encrypted text merges this client saves (protocol §5.7,
         // "Resolving"): fates of resolutions sent, rows it wrote, marks
         // due. Each resolution is a commit of its own, never an app's.
-        if this.status.get() == Some(AccountStatus::Active)
-            && client.resolving()
-            && let Err(error) = Box::pin(client.resolve_merges(&db)).await
-        {
-            *this.last_error.borrow_mut() = Some(describe(error));
+        if this.status.get() == Some(AccountStatus::Active) && client.resolving() {
+            this.set_stage("resolving text merges");
+            if let Err(error) = Box::pin(client.resolve_merges(&db)).await {
+                *this.last_error.borrow_mut() = Some(describe(error));
+            }
         }
         if this.status.get() == Some(AccountStatus::Active) {
             if spaces.is_none() && watch_retry.is_none_or(|(_, at)| client.shared.now() >= at) {
@@ -1866,8 +2291,10 @@ async fn main_loop(this: Rc<Encryption>) {
                         watch.release_space(&space);
                     }
                 }
+                this.set_stage("syncing the watched spaces");
                 let synced = Box::pin(client.sync_spaces(&db, watch)).await;
                 let covered = synced.is_ok();
+                synced_ok = covered;
                 if let Err(error) = synced {
                     *this.last_error.borrow_mut() = Some(describe(error));
                     let failures = sync_retry.map_or(1, |(failures, _)| failures + 1);
@@ -1883,6 +2310,7 @@ async fn main_loop(this: Rc<Encryption>) {
                     let Some(reply) = next else {
                         break;
                     };
+                    this.set_stage("running the delivery pass the app asked for");
                     let outcome = match Box::pin(client.deliver_keys(&db)).await {
                         Ok(results) => {
                             // Each failure is answered with its space and
@@ -2025,13 +2453,15 @@ async fn main_loop(this: Rc<Encryption>) {
                 // runs ahead of reads and the app's work for a while.
                 let now = client.shared.now();
                 let starved = background.as_ref().is_some_and(|queue| queue.starved(now));
-                let read_load = client.reads_due() || !this.uses.borrow().is_empty();
+                let read_load = client.reads_due()
+                    || client.waiting_reads_in_flight()
+                    || !this.uses.borrow().is_empty();
                 let blocked = (read_load && !starved) || !this.commands.borrow().is_empty();
                 if !blocked
                     && let Some(queue) = background.as_mut()
                     && let Some(mut step) = queue.next_due(now)
                 {
-                    this.stage.set("background pass");
+                    this.set_stage("background pass");
                     // A step never holds the loop: when a read is due, the
                     // app queued work, a call waits for its turn, or the
                     // connection changed (its requests went to the old
@@ -2058,7 +2488,10 @@ async fn main_loop(this: Rc<Encryption>) {
                             let sharing = share_ends.is_some_and(|ends| now < ends);
                             // Background work never pre-empts background
                             // work: a stalled step ends at its bound.
-                            if (!sharing && (client.reads_due() || !this.uses.borrow().is_empty()))
+                            if (!sharing
+                                && (client.reads_due()
+                                    || client.waiting_reads_in_flight()
+                                    || !this.uses.borrow().is_empty()))
                                 || !this.commands.borrow().is_empty()
                                 || this.notices.get() != notices
                                 || this.gate.waiting.get()
@@ -2156,7 +2589,16 @@ async fn main_loop(this: Rc<Encryption>) {
         let background_now = background
             .as_ref()
             .is_some_and(|queue| queue.due(client.shared.now()));
-        this.stage.set(if background_now {
+        // A step held back only by the app's waiting reads needs no turn
+        // until they end (the last one asks for it) or the pass starves:
+        // asking for one at once would turn the loop over and over while
+        // they run, taking the thread they need.
+        let starves_at = background
+            .as_ref()
+            .filter(|_| background_now && client.waiting_reads_in_flight())
+            .map(BackgroundQueue::starves_at)
+            .filter(|at| *at > client.shared.now());
+        this.set_stage(if background_now {
             "background pass"
         } else {
             "idle"
@@ -2165,12 +2607,17 @@ async fn main_loop(this: Rc<Encryption>) {
         // deadline covers a failed watch or authoritative challenge read,
         // and the slow re-check a watch that stalls or a read that ran early.
         // So does the retry wait of a rotation's remaining deliveries.
-        this.set_background_deadline(pending_deadline(
-            &client,
-            [retry_at, retry_challenge_at, recheck_at],
-            background.as_ref(),
-            [background_retry, watch_retry, sync_retry],
-        ));
+        this.set_background_deadline(
+            pending_deadline(
+                &client,
+                [retry_at, retry_challenge_at, recheck_at],
+                background.as_ref(),
+                [background_retry, watch_retry, sync_retry],
+            )
+            .into_iter()
+            .chain(starves_at)
+            .min(),
+        );
         drop(turn);
         // A wake from queueing work may have been consumed while this
         // iteration was suspended after its drain point. Ask for the next
@@ -2189,14 +2636,35 @@ async fn main_loop(this: Rc<Encryption>) {
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
                 && client.failed_retry_due(sync_retry.is_none()));
-        if this.reconnected.get()
+        // So is what the watches received, and the rows reads left out for
+        // want of a key, while this turn waited for the server: the turn
+        // looked before they came, and the host's drive that brought them
+        // is over. After a failed sync they wait for its retry.
+        let arrived = account.as_mut().is_some_and(AccountWatch::take_in)
+            || (synced_ok
+                && (client.reads_due()
+                    || spaces.as_mut().is_some_and(|watch| {
+                        client.sync_owed(watch)
+                            // The background pass's listing waits for the
+                            // opening of the deliveries.
+                            || (background_due
+                                && background_retry.is_none()
+                                && watch.delivery_opening().is_some())
+                    })))
+            || (this.status.get() == Some(AccountStatus::AwaitingApproval)
+                && approval.as_mut().is_some_and(|(_, watches)| {
+                    watches.iter_mut().any(|rows| rows.take_in(|_| Some(())))
+                }));
+        if arrived
+            || this.reconnected.get()
             || this.first_online.get()
-            || background_now
+            || (background_now && starves_at.is_none())
             || pass_owed
             || !this.commands.borrow().is_empty()
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
                 && (!this.uses.borrow().is_empty() || client.background_work_untaken()))
+            || (synced_ok && client.author_step_due())
         {
             (this.wake)();
         }
@@ -2324,7 +2792,12 @@ impl BackgroundQueue {
     /// The pass made no progress for [`BACKGROUND_WAIT`]: its next step
     /// gets its share.
     fn starved(&self, now: web_time::Instant) -> bool {
-        now >= self.progress_at + BACKGROUND_WAIT
+        now >= self.starves_at()
+    }
+
+    /// When the pass starves: from then its next step gets its share.
+    fn starves_at(&self) -> web_time::Instant {
+        self.progress_at + BACKGROUND_WAIT
     }
 
     /// A step ended, or ran its share: the wait starts again.
@@ -2510,6 +2983,14 @@ const APPROVAL_RECHECK_FIRST: Duration = Duration::from_secs(2);
 /// for approval with nothing changing.
 const APPROVAL_RECHECK_LAST: Duration = Duration::from_secs(30);
 
+/// How long a write's fallback waits for its read of the device document
+/// before it is granted the current key without the answer.
+const CURRENT_KEY_CHECK: Duration = Duration::from_secs(2);
+
+/// How long a new device's first verification waits for the core's
+/// encryption stage, while the link may still send it, before it reads.
+const STAGE_WAIT: Duration = Duration::from_millis(250);
+
 /// How long a call that waits for the loop's delivery pass may wait.
 const DELIVER_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -2587,6 +3068,51 @@ fn status_name(status: AccountStatus) -> &'static str {
 }
 
 /// Removal outcomes as JS sees them: each device, and its error or null.
+/// The answer for row `id`, whose write stored `root`'s space root: each
+/// member's delivery as `outcomes` settled it. Pending if any member's is,
+/// or if any member's outcome is not known (this client no longer holds
+/// it): that is not a delivery. Nothing to deliver yet if a member's is and
+/// the rest are delivered; delivered only if every member's is.
+fn root_answer(
+    id: &str,
+    root: &crate::client::RootMembers,
+    outcomes: &BTreeMap<jazz::ids::RowUuid, Option<crate::MemberDelivery>>,
+    text_id: &impl Fn(&jazz::ids::RowUuid) -> String,
+) -> Value {
+    let mut pending = Vec::new();
+    let mut nothing_yet = false;
+    for (member, account) in &root.members {
+        let reason = match outcomes.get(member).cloned().flatten() {
+            Some(crate::MemberDelivery::Delivered) => continue,
+            Some(crate::MemberDelivery::NothingToDeliverYet) => {
+                nothing_yet = true;
+                continue;
+            }
+            Some(crate::MemberDelivery::Pending(reason)) => reason,
+            None => "unknown: this client no longer holds the outcome of the member's key \
+                     delivery; the space's passes still serve it"
+                .to_owned(),
+        };
+        pending.push(json!({
+            "row": {
+                "id": text_id(member),
+                "scopeId": root.space.scope_id,
+                "identifier": root.space.identifier,
+                "accountId": account,
+            },
+            "reason": reason,
+        }));
+    }
+    if let Some(first) = pending.first() {
+        let reason = first["reason"].clone();
+        return json!({ "id": id, "status": "pending", "reason": reason, "pending": pending });
+    }
+    if nothing_yet {
+        return json!({ "id": id, "status": "nothing-to-deliver-yet" });
+    }
+    json!({ "id": id, "status": "delivered" })
+}
+
 fn removal_outcomes(outcomes: Vec<(String, Result<(), ClientError>)>) -> Value {
     json!(
         outcomes
@@ -2684,6 +3210,24 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
             "type": "conflicting-account-key", "recordId": record_id,
             "signerId": signer_id, "epochId": epoch_id,
         }),
+        Report::PostQuantumKeysRefused { reason } => {
+            json!({ "type": "post-quantum-keys-refused", "reason": reason })
+        }
+        Report::PostQuantumRotationNeedsSystemPolicies { version, required } => json!({
+            "type": "post-quantum-rotation-needs-system-policies",
+            "version": version, "required": required,
+        }),
+        Report::PostQuantumKeyMismatch {
+            subject_kind,
+            subject_id,
+            mechanism,
+        } => json!({
+            "type": "post-quantum-key-mismatch", "subjectKind": subject_kind.as_str(),
+            "subjectId": subject_id, "mechanism": mechanism,
+        }),
+        Report::DeviceFrozen { device_id } => {
+            json!({ "type": "device-frozen", "deviceId": device_id })
+        }
         Report::UnsupportedAccountKey {
             record_id,
             signer_id,
@@ -2708,6 +3252,15 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         } => json!({
             "type": "broken-history", "space": space(at), "epochId": key_epoch_id, "author": author,
         }),
+        Report::ChainFork {
+            space: at,
+            depth,
+            held_epoch_id,
+            shown_epoch_id,
+        } => json!({
+            "type": "chain-fork", "space": space(at), "depth": depth,
+            "heldEpochId": held_epoch_id, "shownEpochId": shown_epoch_id,
+        }),
         Report::AccountReset {
             account,
             space: at,
@@ -2724,14 +3277,34 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         Report::DeliveryFailed { space: at, reason } => {
             json!({ "type": "delivery-failed", "space": space(at), "reason": reason })
         }
+        Report::RowUnreadableToOthers {
+            table,
+            id,
+            columns,
+            space: at,
+            repair,
+        } => json!({
+            "type": "row-unreadable-to-others", "table": table, "id": id.0.to_string(),
+            "columns": columns, "space": space(at), "repair": repair.as_str(),
+        }),
         Report::RotationFailed { space: at, reason } => {
             json!({ "type": "rotation-failed", "space": space(at), "reason": reason })
+        }
+        Report::CompactionSkipped { space: at, reason } => {
+            json!({ "type": "compaction-skipped", "space": space(at), "reason": reason })
+        }
+        Report::CompactionFailed { space: at, reason } => {
+            json!({ "type": "compaction-failed", "space": space(at), "reason": reason })
         }
         Report::MergeFallback { table, id, column } => json!({
             "type": "merge-fallback", "table": table, "id": id.0.to_string(), "column": column,
         }),
         Report::MergeMismatch { table, id, column } => json!({
             "type": "merge-mismatch", "table": table, "id": id.0.to_string(), "column": column,
+        }),
+        Report::MergeResolutionUnreadable { table, id, column } => json!({
+            "type": "merge-resolution-unreadable", "table": table, "id": id.0.to_string(),
+            "column": column,
         }),
         Report::MergeResolutionRefused {
             table,
@@ -2760,6 +3333,25 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
             "column": column, "code": code.as_str(), "space": space(at),
         }),
     }
+}
+
+/// Resolving's metrics (protocol §5.7) as every binding's
+/// `mergeResolutionMetrics` answers them: counts, and the oldest unresolved
+/// mark's age in milliseconds (`null` when there is none).
+fn merge_resolution_metrics_json(metrics: &crate::MergeResolutionMetrics) -> Value {
+    json!({
+        "unresolved": metrics.unresolved,
+        "oldestUnresolvedMs": metrics
+            .oldest_unresolved
+            .map(|age| u64::try_from(age.as_millis()).unwrap_or(u64::MAX)),
+        "inFlight": metrics.in_flight,
+        "resolvedByWriter": metrics.resolved_by_writer,
+        "resolvedByWrite": metrics.resolved_by_write,
+        "resolvedByFallback": metrics.resolved_by_fallback,
+        "adopted": metrics.adopted,
+        "retried": metrics.retried,
+        "refused": metrics.refused,
+    })
 }
 
 /// A future that settles as a JSON text, for a JS promise.
@@ -3328,6 +3920,27 @@ mod tests {
         runtime.stop();
     }
 
+    /// A device that is not active has no keys to settle reads with: the
+    /// loop never names that step while it waits for its account.
+    #[test]
+    fn an_inactive_device_never_reports_settling_reads() {
+        let runtime = native_runtime(true, true, None);
+        for _ in 0..5 {
+            runtime.drive();
+        }
+        assert_ne!(runtime.status.get(), Some(AccountStatus::Active));
+        let stages = runtime.stages.borrow().clone();
+        assert!(
+            stages.contains(&"keeping merge annotations"),
+            "the loop ran: {stages:?}"
+        );
+        assert!(
+            !stages.contains(&"settling reads that lacked a key"),
+            "{stages:?}"
+        );
+        runtime.stop();
+    }
+
     /// Alice's delivery call wakes an idle host so the loop can answer it.
     /// Poll the call directly because the Node wrapper drives the loop itself.
     #[test]
@@ -3707,6 +4320,56 @@ mod tests {
         );
     }
 
+    /// Alice's background compaction refusal reaches the JS report listener
+    /// with its reason and space. This checks the host's JSON binding.
+    #[test]
+    fn compaction_failure_reports_the_space_and_reason_to_js() {
+        let space = SpaceAddress {
+            scope_id: uuid::Uuid::new_v4().to_string(),
+            identifier: uuid::Uuid::new_v4().to_string(),
+        };
+        let report = Report::CompactionFailed {
+            space: space.clone(),
+            reason: "delete refused".into(),
+        };
+        assert_eq!(
+            report_json(&report, |_| Some("projects".into())),
+            json!({
+                "type": "compaction-failed", "reason": "delete refused",
+                "space": { "id": space.identifier, "scopeId": space.scope_id, "table": "projects" }
+            })
+        );
+    }
+
+    /// Contract: every binding reads resolving's metrics with these names,
+    /// the oldest unresolved mark's age in whole milliseconds.
+    #[test]
+    fn merge_resolution_metrics_are_json_with_stable_names() {
+        let metrics = crate::MergeResolutionMetrics {
+            unresolved: 2,
+            oldest_unresolved: Some(std::time::Duration::from_micros(1_500_900)),
+            in_flight: 1,
+            resolved_by_writer: 3,
+            resolved_by_write: 4,
+            resolved_by_fallback: 5,
+            adopted: 6,
+            retried: 7,
+            refused: 8,
+        };
+        assert_eq!(
+            merge_resolution_metrics_json(&metrics),
+            json!({
+                "unresolved": 2, "oldestUnresolvedMs": 1500, "inFlight": 1,
+                "resolvedByWriter": 3, "resolvedByWrite": 4, "resolvedByFallback": 5,
+                "adopted": 6, "retried": 7, "refused": 8,
+            })
+        );
+        assert_eq!(
+            merge_resolution_metrics_json(&crate::MergeResolutionMetrics::default())["oldestUnresolvedMs"],
+            Value::Null
+        );
+    }
+
     /// A report on an obsolete scope still identifies the space after its table went away.
     #[test]
     fn a_report_preserves_an_unknown_scope() {
@@ -3739,5 +4402,76 @@ mod tests {
         assert_eq!(json["type"], "unreadable");
         assert_eq!(json["code"], "key-pending");
         assert_eq!(json["column"], "body");
+    }
+
+    fn root_members(count: u128) -> crate::client::RootMembers {
+        crate::client::RootMembers {
+            space: jazz_e2ee::protocol::records::space::SpaceAddress {
+                scope_id: "projects".into(),
+                identifier: "plans".into(),
+            },
+            members: (1..=count)
+                .map(|i| {
+                    (
+                        jazz::ids::RowUuid::from_bytes(i.to_be_bytes()),
+                        format!("account-{i}"),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn answer(outcomes: &[Option<crate::MemberDelivery>]) -> Value {
+        let root = root_members(outcomes.len() as u128);
+        let outcomes = root
+            .members
+            .iter()
+            .map(|(row, _)| *row)
+            .zip(outcomes.iter().cloned())
+            .collect();
+        let text_id =
+            |row: &jazz::ids::RowUuid| uuid::Uuid::from_bytes(*row.as_bytes()).to_string();
+        root_answer("written", &root, &outcomes, &text_id)
+    }
+
+    /// A key-creating write's wait is delivered only once every member's
+    /// delivery is: a member's outcome this client no longer holds is not
+    /// one, and reads as pending with the member's row.
+    #[test]
+    fn a_root_writes_answer_counts_only_what_was_delivered() {
+        use crate::MemberDelivery::{Delivered, NothingToDeliverYet, Pending};
+        assert_eq!(
+            answer(&[Some(Delivered), Some(Delivered)])["status"],
+            "delivered"
+        );
+        assert_eq!(
+            answer(&[Some(Delivered), Some(NothingToDeliverYet)])["status"],
+            "nothing-to-deliver-yet"
+        );
+
+        let unknown = answer(&[Some(Delivered), None]);
+        assert_eq!(unknown["status"], "pending", "{unknown}");
+        assert_eq!(unknown["pending"].as_array().unwrap().len(), 1, "{unknown}");
+        assert_eq!(
+            unknown["pending"][0]["row"]["accountId"], "account-2",
+            "{unknown}"
+        );
+        assert!(
+            unknown["reason"].as_str().unwrap().starts_with("unknown:"),
+            "{unknown}"
+        );
+
+        let pending = answer(&[
+            Some(Pending("no-sealing-key: none yet".into())),
+            Some(NothingToDeliverYet),
+            None,
+        ]);
+        assert_eq!(pending["status"], "pending", "{pending}");
+        assert_eq!(pending["reason"], "no-sealing-key: none yet", "{pending}");
+        assert_eq!(pending["pending"].as_array().unwrap().len(), 2, "{pending}");
+        assert_eq!(
+            pending["pending"][0]["row"]["scopeId"], "projects",
+            "{pending}"
+        );
     }
 }

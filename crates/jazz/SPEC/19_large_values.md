@@ -332,6 +332,17 @@ not in the browser: its WASM SQLite is built without FTS5 (#5516). An FTS5
 index therefore can't be the browser's answer; that target needs FTS5 back in
 its build or an index made of ordinary tables.
 
+Sync follows these rules too. A row image carries a chunked cell as its
+descriptor (§19.8), which names no stored value. When the server keys a written
+row's watches, or follows a shipped row's correlations to the rows that support
+it, a chunked cell stands for each cell the store holds its value as: every
+epoch over its tree whose edits begin with its tail. The rows SQL joins to it
+are among them, and the only extra rows woken or followed hold the same value.
+A deleted row's chunked cell may name no cell any more, so local fan-out wakes
+every live query that the row could have changed. No path reads a chunked cell
+as NULL: the conversion from an image cell to a stored value refuses one
+(jazz#6591).
+
 The only Rust-side query work on chunked values is reading them: whole
 projections, partial selections (19.12), splices and deltas. Every query,
 trigger and schema object uses only SQLite built-ins and runs on any SQLite,
@@ -472,7 +483,11 @@ that the receiver holds, named by its seq.
   stays unreadable. A relay judges "current" by its own store, which may
   lag its upstream: a version superseded upstream but not yet at the relay
   is current there, and the upstream judges again when the relay forwards
-  the pull.
+  the pull. This is the omitted history rule; a table that declares
+  `readHistory` (ch. 7.6, `INV-RLS-27`) has its superseded versions' chunks
+  pulled under that rule instead, so a version's chunks are readable exactly
+  when `history.<table>` lists it. The current version is always read under
+  `read` alone.
 - **Concurrent writes over a version read later.** The same rule governs a
   writer's delta bases and access proofs. A writer granted access after the
   row's last write bases its edit on the version it holds; when another
@@ -482,7 +497,10 @@ that the receiver holds, named by its seq.
   The commit's content says nothing about when it was staged: the authority
   trusts only its own history of the base and the grants, so naming a
   version superseded before the grant is refused (`WriteRejected`) as
-  before.
+  before. Naming a base is not reading history: a base is accepted when the
+  table's history rule lets the writer read it, or under the span rule
+  above whatever the history rule says (ch. 7.6). So concurrent edits
+  merge the same way under `readHistory: false`.
 - **No existence oracle.** The server never tells a client it already holds a
   node the client cannot read: an unreadable pull is answered as absent, and
   uploads are never skipped on the server's word. Deduplication is silent.

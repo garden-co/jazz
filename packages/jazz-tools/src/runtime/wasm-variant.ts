@@ -46,13 +46,13 @@ export function wasmVariantFor(
   return "plain";
 }
 
-export function namesOwnWasm(runtime: RuntimeSourcesConfig | undefined): boolean {
+function namesOwnWasm(runtime: RuntimeSourcesConfig | undefined): boolean {
   return Boolean(
     runtime?.wasmModule || runtime?.wasmSource || runtime?.wasmUrl || runtime?.baseUrl,
   );
 }
 
-export function currentWasmVariantHost(): WasmVariantHost {
+function currentWasmVariantHost(): WasmVariantHost {
   const node = typeof process !== "undefined" && Boolean(process.versions?.node);
   const locatesOwnWasm =
     typeof location !== "undefined" &&

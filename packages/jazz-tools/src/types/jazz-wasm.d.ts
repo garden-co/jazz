@@ -58,6 +58,8 @@ declare module "jazz-wasm" {
     setStoreWake(callback: ((wake: string) => void) | null): void;
     takeStoreRequests(): string[];
     replyStore(id: string, ok: boolean, payload: string): boolean;
+    takeStoreRequestsWithBytes(): (string | Uint8Array | null)[];
+    replyStoreWithBytes(id: string, ok: boolean, payload: string, bytes: Uint8Array[]): boolean;
   }
 
   export class PendingNativeRead {
@@ -139,6 +141,8 @@ declare module "jazz-wasm" {
       appId: string,
       claimedAuthor: string,
       founding?: string,
+      /** The account's published composite key, for a composite token. */
+      publishedKey?: Uint8Array,
     ): WasmDb;
     /**
      * Host-only relay open; `database` is the physical database name admitted by broker
@@ -214,6 +218,8 @@ declare module "jazz-wasm" {
     flush(): Promise<void>;
 
     registerSchema(schema: Uint8Array, migrations?: Uint8Array): WasmDb;
+    /** Admit another build of the app that differs only in indexes into this open store. */
+    admitSiblingBuild(schema: Uint8Array, migrations?: Uint8Array | null): void;
     captureSnapshot(): Uint8Array | PendingNativeRead;
     beginTransaction(
       openTransactionId: string,
@@ -339,7 +345,8 @@ declare module "jazz-wasm" {
     createUpstreamLink(seed: number): UpstreamLink;
     close(): Promise<boolean>;
     setSessionClaims(claims: Record<string, unknown> | null): void | Promise<void>;
-    connectUpstream(): Promise<WasmTransport>;
+    /** `features`: what the carrier negotiated, when it has no session context to pass. */
+    connectUpstream(features?: number): Promise<WasmTransport>;
     connectUpstreamWithSession(
       protocolVersion: number,
       features: number,

@@ -1,4 +1,10 @@
-import { SECRET_PREFIX, signToken, verifyToken } from "../local-first-auth/index.js";
+import { SECRET_PREFIX, verifyToken } from "../local-first-auth/index.js";
+import { mintSignInToken } from "./local-first-sign-in.js";
+import {
+  COMPOSITE_PROOF_MECHANISM,
+  tokenMechanism,
+  verifyCompositeToken,
+} from "../local-first-auth/composite.js";
 
 /**
  * Local-first tokens for Jazz, minted and verified by
@@ -13,14 +19,26 @@ export function mintLocalFirstTokenFromSeed(
   ttlSeconds: number,
   nowSeconds?: number,
 ): string {
-  return signToken(`${SECRET_PREFIX}${seed}`, {
+  // The composite kind once the identity published its key (see `local-first-sign-in`).
+  return mintSignInToken(`${SECRET_PREFIX}${seed}`, {
     audience: appId,
     ttlSeconds,
-    now: nowSeconds,
+    ...(nowSeconds === undefined ? {} : { now: nowSeconds }),
   });
 }
 
-/** The subject proven by a local-first token for `appId`; throws if it proves none. */
-export function verifyLocalFirstToken(token: string, appId: string): string {
+/**
+ * The subject proven by a local-first token for `appId`; throws if it proves
+ * none. A composite token is checked against `publishedKey`, the key its
+ * account published; without one it is refused (`unknown key`), never read
+ * as Ed25519.
+ */
+export function verifyLocalFirstToken(
+  token: string,
+  appId: string,
+  publishedKey?: Uint8Array | null,
+): string {
+  if (tokenMechanism(token) === COMPOSITE_PROOF_MECHANISM)
+    return verifyCompositeToken(token, publishedKey ?? null, { audience: appId }).subject;
   return verifyToken(token, { audience: appId }).subject;
 }

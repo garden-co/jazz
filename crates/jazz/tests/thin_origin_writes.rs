@@ -6,8 +6,7 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 
@@ -91,7 +90,7 @@ fn insert_as(db: &Db, n: u64, row: RowUuid, text: &str) -> OriginWrite {
             body(text),
             InsertOptions {
                 row_id: Some(row),
-                identity: WriteIdentity::Session(user(1)),
+                identity: WriteIdentity::session(user(1), Default::default()),
                 ..Default::default()
             },
         )
@@ -107,7 +106,7 @@ fn update_as(db: &Db, n: u64, row: RowUuid, text: &str) -> Result<OriginWrite, j
             row,
             body(text),
             UpdateOptions {
-                identity: WriteIdentity::Session(user(1)),
+                identity: WriteIdentity::session(user(1), Default::default()),
                 ..Default::default()
             },
         )
@@ -161,7 +160,7 @@ fn another_users_write_under_the_same_key_is_a_write_of_its_own() {
             row,
             body("theirs"),
             UpdateOptions {
-                identity: WriteIdentity::Session(user(2)),
+                identity: WriteIdentity::session(user(2), Default::default()),
                 ..Default::default()
             },
         )
@@ -311,7 +310,7 @@ fn two_users_writing_under_one_key_through_two_servers_both_land() {
                 body("theirs"),
                 InsertOptions {
                     row_id: Some(RowUuid::from_bytes([2; 16])),
-                    identity: WriteIdentity::Session(user(2)),
+                    identity: WriteIdentity::session(user(2), Default::default()),
                     ..Default::default()
                 },
             )

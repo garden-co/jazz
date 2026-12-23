@@ -18,7 +18,10 @@ import {
   commandEnvironment,
   exactCiEnvironment,
   planFor,
+  runCommand,
   runPlan,
+  SHADOW_TALLY,
+  shadowChecks,
 } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -304,6 +307,20 @@ test("CI-equivalent workspace check compiles every target class with the require
       : item,
   );
   assert.throws(() => assertFullWorkspaceCoverage(missingFeature), /required CI feature selection/);
+
+  // Test, bench and example targets are linted, not only compiled (#5590).
+  const warningsAllowed = complete.map((item) =>
+    item.label === "all Rust workspace target classes"
+      ? { ...item, args: item.args.filter((arg) => arg !== "-D" && arg !== "warnings") }
+      : item,
+  );
+  assert.throws(() => assertFullWorkspaceCoverage(warningsAllowed), /deny every Clippy warning/);
+  const checkOnly = complete.map((item) =>
+    item.label === "all Rust workspace target classes"
+      ? { ...item, args: ["check", ...item.args.slice(1)] }
+      : item,
+  );
+  assert.throws(() => assertFullWorkspaceCoverage(checkOnly), /omits the workspace target-class/);
 });
 
 test("CI-equivalent partitions cannot silently substitute their Rust or TypeScript runners", () => {
@@ -373,6 +390,32 @@ test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
     assert.ok(tests.length > 0, `${file} has SLH-DSA vectors`);
     assert.equal(wasm.length, tests.length, `every vector in ${file} runs on wasm32`);
     assert.doesNotMatch(source, /^\s*#\[test\]/m, `${file} has no native-only test`);
+  }
+});
+
+test("Rust partition runs jazz-e2ee's X-Wing and composite signature vectors on wasm32", () => {
+  const rust = planFor({ partition: "rust-workspace" });
+  for (const [label, target] of [
+    ["jazz-e2ee X-Wing vectors on wasm32", "xwing"],
+    ["jazz-e2ee composite signature vectors on wasm32", "composite_signature"],
+  ]) {
+    const vectors = rust.find((item) => item.label === label);
+    assert.ok(vectors, `the partition must run ${label}`);
+    assert.equal(vectors.executable, "bash");
+    assert.match(
+      vectors.args.join(" "),
+      new RegExp(`unset RUSTC_WRAPPER;.*dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test ${target}$`),
+    );
+    // The runner only runs #[wasm_bindgen_test] functions.
+    const source = fs.readFileSync(path.join(root, `crates/jazz-e2ee/tests/${target}.rs`), "utf8");
+    const tests = source.match(/#\[cfg_attr\(not\(target_arch = "wasm32"\), test\)\]/g) ?? [];
+    const wasm =
+      source.match(
+        /#\[cfg_attr\(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test\)\]/g,
+      ) ?? [];
+    assert.ok(tests.length > 0, `${target} has vectors`);
+    assert.equal(wasm.length, tests.length, `every test in ${target} runs on wasm32`);
+    assert.doesNotMatch(source, /^\s*#\[test\]/m, `${target} has no native-only test`);
   }
 });
 
@@ -638,5 +681,40 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
   await assert.rejects(
     runPlan(lint, executeValidator),
     /unresolved question lacks a GitHub issue link/,
+  );
+});
+
+test("the workspace Rust tests check read workers against the store thread", () => {
+  const rust = planFor({ partition: "rust-workspace" }).find(
+    ({ label }) => label === "workspace Rust tests",
+  );
+  assert.ok(rust);
+  // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
+  assert.deepEqual(rust.env, {
+    JAZZ_READ_WORKERS: "auto",
+    JAZZ_READ_WORKERS_SHADOW: "1",
+    JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+  });
+  assert.equal(rust.shadowTally, SHADOW_TALLY);
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  assert.equal(shadowChecks(tally), 0, "no tally yet");
+  fs.writeFileSync(tally, "3\n12\n");
+  assert.equal(shadowChecks(tally), 15);
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
+});
+
+test("a shadow-mode run that checked nothing fails the gate", async () => {
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  const writes = (count) => ({
+    label: "shadow run",
+    executable: "sh",
+    args: ["-c", count === null ? "true" : `echo ${count} >> "$JAZZ_READ_WORKERS_SHADOW_TALLY"`],
+    env: { JAZZ_READ_WORKERS_SHADOW_TALLY: tally },
+    shadowTally: tally,
+  });
+  await runCommand(writes(4), { PATH: process.env.PATH });
+  await assert.rejects(
+    runCommand(writes(null), { PATH: process.env.PATH }),
+    /checked no pooled answers/,
   );
 });

@@ -1,7 +1,7 @@
 import { stitchedFormerNames } from "../../../dev/benchmarks/metadata/index.ts";
 import type { Benchmark, Point } from "../perf-timeline/model.ts";
 
-export type HistoryEntry = { label: string; point: Point };
+type HistoryEntry = { label: string; point: Point };
 export type MetricSummary = {
   /** The number shown: the newest released measurement, else the newest main one. */
   headline: Point;
@@ -14,7 +14,7 @@ export type MetricSummary = {
   unreleased: Point | null;
 };
 
-export function releaseLabel(point: Point): string | null {
+function releaseLabel(point: Point): string | null {
   return point.backfill?.releaseTag ?? point.release ?? point.includedInRelease ?? null;
 }
 

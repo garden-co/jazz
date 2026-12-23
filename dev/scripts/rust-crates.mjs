@@ -7,11 +7,9 @@
 // jazz-tools npm package.
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 
 /** The crates users install; everything they need is published with them. */
-export const ROOT_CRATES = Object.freeze([
+const ROOT_CRATES = Object.freeze([
   "jazz-app-support",
   "jazz-tools",
   "jazz-codegen",
@@ -24,7 +22,6 @@ export const ROOT_CRATES = Object.freeze([
  * their upstream version.
  */
 export const INDEPENDENTLY_VERSIONED = Object.freeze({
-  "jazz-ruzstd": "the patched ruzstd 0.8.3 fork (vendor/ruzstd)",
   "jazz-wasm-tracing": "the maintained wasm-tracing fork (crates/wasm-tracing)",
 });
 
@@ -32,40 +29,9 @@ export const INDEPENDENTLY_VERSIONED = Object.freeze({
  * Workspace crates outside the closure that are published too, after it (the
  * wasm-tracing fork jazz-wasm uses, on crates.io since before the closure).
  */
-export const PUBLISHED_OUTSIDE_CLOSURE = Object.freeze({
+const PUBLISHED_OUTSIDE_CLOSURE = Object.freeze({
   "jazz-wasm-tracing": "jazz-wasm's tracing subscriber, a fork published at its own version",
 });
-
-/**
- * Vendored crates Jazz publishes that are not workspace members (their
- * upstream tests aren't vendored, so `cargo test --workspace` can't build
- * them). `withVendoredMembers` adds them to the workspace while packaging.
- */
-export const VENDORED_CRATES = Object.freeze({ "jazz-ruzstd": "vendor/ruzstd" });
-
-/**
- * Runs `fn` with the vendored crates as workspace members, so `cargo package`
- * verifies them together with the crates that depend on them. Cargo.toml and
- * Cargo.lock are restored afterwards, whatever happens.
- */
-export async function withVendoredMembers(fn, root = process.cwd()) {
-  const files = ["Cargo.toml", "Cargo.lock"].map((name) => join(root, name));
-  const saved = files.map((file) => readFileSync(file, "utf8"));
-  let manifest = saved[0];
-  for (const dir of Object.values(VENDORED_CRATES)) {
-    const excluded = `  "${dir}",\n`;
-    if (!manifest.includes(excluded)) throw new Error(`Cargo.toml doesn't exclude ${dir}`);
-    manifest = manifest
-      .replace(excluded, "")
-      .replace(/^members = \[\n/m, (start) => `${start}${excluded}`);
-  }
-  writeFileSync(files[0], manifest);
-  try {
-    return await fn();
-  } finally {
-    files.forEach((file, i) => writeFileSync(file, saved[i]));
-  }
-}
 
 export function cargoMetadata({ cwd = process.cwd(), noDeps = true, locked = true } = {}) {
   const args = ["metadata", "--format-version", "1"];
@@ -76,7 +42,7 @@ export function cargoMetadata({ cwd = process.cwd(), noDeps = true, locked = tru
   );
 }
 
-export function isPublishable(pkg) {
+function isPublishable(pkg) {
   return pkg.publish === null || (Array.isArray(pkg.publish) && pkg.publish.includes("crates-io"));
 }
 
@@ -86,6 +52,13 @@ export function isPublishable(pkg) {
  */
 function shippedDependencies(byName, pkg) {
   return pkg.dependencies.filter((dep) => dep.kind !== "dev" && byName.has(dep.name) && dep.path);
+}
+
+/** The workspace crates `pkg` names as dev dependencies with a version, which `cargo package` keeps. */
+function versionedDevDependencies(byName, pkg) {
+  return pkg.dependencies.filter(
+    (dep) => dep.kind === "dev" && byName.has(dep.name) && dep.path && dep.req !== "*",
+  );
 }
 
 /**
@@ -99,6 +72,29 @@ export function closureOf(plan, root) {
     if (needed.has(name)) return;
     needed.add(name);
     for (const dep of shippedDependencies(plan.byName, plan.byName.get(name))) visit(dep.name);
+  };
+  visit(root);
+  return plan.order.filter((name) => needed.has(name));
+}
+
+/**
+ * The crates of `plan` that `cargo package -p <root>` must package alongside
+ * `root`, in publish order: its shipped closure plus every workspace crate a
+ * packaged crate names as a versioned dev dependency (and their closures).
+ * `cargo package` keeps a dev dependency that has a version, and resolves it
+ * from crates.io unless it is packaged in the same run, so before a release
+ * (when the new version isn't on crates.io yet) leaving it out fails with
+ * "failed to select a version for the requirement".
+ */
+export function packagingClosureOf(plan, root) {
+  if (!plan.order.includes(root)) throw new Error(`${root} is not a published crate`);
+  const needed = new Set();
+  const visit = (name) => {
+    if (needed.has(name)) return;
+    needed.add(name);
+    const pkg = plan.byName.get(name);
+    for (const dep of shippedDependencies(plan.byName, pkg)) visit(dep.name);
+    for (const dep of versionedDevDependencies(plan.byName, pkg)) visit(dep.name);
   };
   visit(root);
   return plan.order.filter((name) => needed.has(name));
@@ -154,8 +150,16 @@ export function publishPlan(metadata) {
       place(name);
     }
 
+  const position = new Map(order.map((name, index) => [name, index]));
   for (const name of order) {
     const pkg = byName.get(name);
+    // `cargo publish` keeps a versioned dev dependency and resolves it from
+    // crates.io, so it must be published earlier in the order.
+    for (const dep of versionedDevDependencies(byName, pkg))
+      if (position.has(dep.name) && position.get(dep.name) > position.get(name))
+        problems.push(
+          `${name}'s dev dependency on ${dep.name} has a version, but ${dep.name} is published after it; drop the version (path only)`,
+        );
     if (!isPublishable(pkg))
       problems.push(`${name} is needed by ${ROOT_CRATES.join(", ")} but has publish = false`);
     const required =

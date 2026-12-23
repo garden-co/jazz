@@ -23,6 +23,7 @@ type AppConfig = Pick<CreateJazzOptions, "app" | "permissions">;
 export async function serveEncryptedTestApp(
   config: AppConfig & {
     authenticate?: CreateJazzOptions["authenticate"];
+    encryption?: CreateJazzOptions["encryption"];
     dir?: string;
     port?: number;
     storage?: "sqlite" | "memory";
@@ -36,6 +37,7 @@ export async function serveEncryptedTestApp(
     permissions: config.permissions,
     authenticate: config.authenticate ?? acceptDeviceAccounts,
     store: config.storage === "memory" ? memory() : sqlite({ path: storePath, blobs: "sqlite" }),
+    ...(config.encryption ? { encryption: config.encryption } : {}),
   });
   await jazz.ready().catch(async (error) => {
     await jazz.close().catch(() => undefined);
@@ -50,11 +52,13 @@ export async function serveEncryptedTestApp(
   let stopping: Promise<void> | undefined;
   const stop = () =>
     (stopping ??= (async () => {
+      // The server's close waits for its sockets, which the Jazz's close ends.
+      server.closeAllConnections();
+      const closed = new Promise((resolve) => server.close(resolve));
       try {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
-      } finally {
         await jazz.close();
+      } finally {
+        await closed;
       }
     })());
   cleanups.push(stop);

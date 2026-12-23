@@ -1,7 +1,12 @@
 //! Dedicated owner for the Rust account registry and its durable adapter.
 use super::account_store::{RegistryError, StoredAccountRegistry};
 use crate::kv::HostSql;
+use crate::portable::device_account_keys::{
+    ClassicalKeys, KeyCounts, PublishOutcome, PublishedKey, StageSummary,
+};
+use crate::portable::encryption_settings::{EncryptionKeyCounts, EncryptionSettings};
 use jazz::account_registry::{AccountCommand, AccountCommandResult, Assignment, Principal};
+use jazz::tools::identity::VerifiedDeviceAccountKeyPublish;
 use std::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -32,6 +37,32 @@ enum Request {
     BackendSigningKey(
         oneshot::Sender<Result<crate::portable::backend_signing_key::Key, RegistryError>>,
     ),
+    PublishDeviceAccountKey(
+        Box<VerifiedDeviceAccountKeyPublish>,
+        oneshot::Sender<Result<PublishOutcome, RegistryError>>,
+    ),
+    DeviceAccountKey(
+        String,
+        oneshot::Sender<Result<Option<PublishedKey>, RegistryError>>,
+    ),
+    DeviceAccountKeyCounts(oneshot::Sender<Result<KeyCounts, RegistryError>>),
+    ClassicalKeys(oneshot::Sender<Result<ClassicalKeys, RegistryError>>),
+    DeviceAccountStage(oneshot::Sender<Result<StageSummary, RegistryError>>),
+    SetClassicalKeys(
+        ClassicalKeys,
+        bool,
+        oneshot::Sender<Result<(), RegistryError>>,
+    ),
+    EncryptionSettings(
+        Option<ClassicalKeys>,
+        bool,
+        oneshot::Sender<Result<EncryptionSettings, RegistryError>>,
+    ),
+    EncryptionKeyCounts(
+        String,
+        String,
+        oneshot::Sender<Result<EncryptionKeyCounts, RegistryError>>,
+    ),
     Close(mpsc::Sender<Result<(), String>>),
 }
 
@@ -41,6 +72,13 @@ enum Request {
 pub(crate) struct SessionsRevoked {
     pub(crate) principal: Principal,
     pub(crate) before_ms: u64,
+}
+
+impl SessionsRevoked {
+    /// Whether it ends the session `session` checks for.
+    pub(crate) fn ends(&self, session: &crate::portable::admission::SessionRevocation) -> bool {
+        self.principal == session.principal && self.before_ms > session.authenticated_at_ms
+    }
 }
 
 /// Revocations a slow subscriber may fall behind by before it re-checks its
@@ -146,6 +184,34 @@ impl AccountRegistryOwner {
                             // On this one thread, so concurrent first
                             // requests keep one key between them.
                             let _ = response.send(registry.backend_signing_key());
+                        }
+                        Request::PublishDeviceAccountKey(verified, response) => {
+                            // A publish never founds: no assignment changes.
+                            let _ = response.send(registry.publish_device_account_key(&verified));
+                        }
+                        Request::DeviceAccountKey(subject, response) => {
+                            let _ = response.send(registry.device_account_key(&subject));
+                        }
+                        Request::DeviceAccountKeyCounts(response) => {
+                            let _ = response.send(registry.device_account_key_counts());
+                        }
+                        Request::ClassicalKeys(response) => {
+                            let _ = response.send(registry.classical_keys());
+                        }
+                        Request::DeviceAccountStage(response) => {
+                            let _ = response.send(registry.device_account_stage());
+                        }
+                        Request::SetClassicalKeys(stage, allow_lowering, response) => {
+                            let _ =
+                                response.send(registry.set_classical_keys(stage, allow_lowering));
+                        }
+                        Request::EncryptionSettings(next, allow_lowering, response) => {
+                            let _ =
+                                response.send(registry.encryption_settings(next, allow_lowering));
+                        }
+                        Request::EncryptionKeyCounts(app_id, environment, response) => {
+                            let _ =
+                                response.send(registry.encryption_key_counts(app_id, environment));
                         }
                         Request::Close(response) => {
                             drop(registry);
@@ -273,6 +339,75 @@ impl AccountRegistryOwner {
             .send(Request::LoginOrRegister(principal, reply))
             .map_err(|_| unavailable())?;
         response.await.map_err(|_| unavailable())?
+    }
+
+    /// Send the request `make` builds, and wait for its answer.
+    async fn ask<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, RegistryError>>) -> Request,
+    ) -> Result<T, RegistryError> {
+        let (reply, response) = oneshot::channel();
+        self.sender.send(make(reply)).map_err(|_| unavailable())?;
+        response.await.map_err(|_| unavailable())?
+    }
+
+    pub(crate) async fn publish_device_account_key(
+        &self,
+        verified: VerifiedDeviceAccountKeyPublish,
+    ) -> Result<PublishOutcome, RegistryError> {
+        self.ask(|reply| Request::PublishDeviceAccountKey(Box::new(verified), reply))
+            .await
+    }
+
+    pub(crate) async fn device_account_key(
+        &self,
+        subject: String,
+    ) -> Result<Option<PublishedKey>, RegistryError> {
+        self.ask(|reply| Request::DeviceAccountKey(subject, reply))
+            .await
+    }
+
+    pub(crate) async fn device_account_key_counts(&self) -> Result<KeyCounts, RegistryError> {
+        self.ask(Request::DeviceAccountKeyCounts).await
+    }
+
+    pub(crate) async fn classical_keys(&self) -> Result<ClassicalKeys, RegistryError> {
+        self.ask(Request::ClassicalKeys).await
+    }
+
+    pub(crate) async fn device_account_stage(&self) -> Result<StageSummary, RegistryError> {
+        self.ask(Request::DeviceAccountStage).await
+    }
+
+    pub(crate) async fn set_classical_keys(
+        &self,
+        stage: ClassicalKeys,
+        allow_lowering: bool,
+    ) -> Result<(), RegistryError> {
+        self.ask(|reply| Request::SetClassicalKeys(stage, allow_lowering, reply))
+            .await
+    }
+
+    /// Set the encryption stage to `next` if given (lowering it only if
+    /// `allow_lowering`); the settings in force.
+    pub(crate) async fn encryption_settings(
+        &self,
+        next: Option<ClassicalKeys>,
+        allow_lowering: bool,
+    ) -> Result<EncryptionSettings, RegistryError> {
+        self.ask(|reply| Request::EncryptionSettings(next, allow_lowering, reply))
+            .await
+    }
+
+    /// The core's device counts for app `app_id` (its UUID), verified under
+    /// `environment`, and the setting.
+    pub(crate) async fn encryption_key_counts(
+        &self,
+        app_id: String,
+        environment: String,
+    ) -> Result<EncryptionKeyCounts, RegistryError> {
+        self.ask(|reply| Request::EncryptionKeyCounts(app_id, environment, reply))
+            .await
     }
 
     pub(crate) async fn login(&self, principal: Principal) -> Result<Assignment, RegistryError> {

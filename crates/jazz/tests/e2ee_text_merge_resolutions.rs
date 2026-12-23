@@ -67,7 +67,7 @@ fn account(who: u8) -> Value {
 }
 
 fn session(who: u8) -> WriteIdentity {
-    WriteIdentity::Session(author(who))
+    WriteIdentity::session(author(who), Default::default())
 }
 
 // ---- the app ----
@@ -125,6 +125,7 @@ fn schema(using: PolicyExpr, with_check: Option<PolicyExpr>) -> JazzSchema {
             .with_insert(PolicyExpr::True)
             .with_update(Some(using), with_check.unwrap_or_else(writers))
             .with_delete(PolicyExpr::True),
+        sharding: None,
         branch_by: Vec::new(),
         history: Default::default(),
     };
@@ -1145,7 +1146,7 @@ fn a_resolution_is_placed_and_held_with_its_target_row() {
         *row().0.as_bytes(),
         "placed by the target row"
     );
-    assert_ne!(placed, HeldRow::of(std::slice::from_ref(&op)));
+    assert_ne!(placed[0].row, own);
     // Any other row is placed by its own key.
     let doc = WireOp::from(WireWrite::Delete {
         table: placed[0].table.clone(),
@@ -1153,9 +1154,13 @@ fn a_resolution_is_placed_and_held_with_its_target_row() {
         target: WireTarget::Root,
         at: None,
     });
+    let doc_placement = block_on(net.core.shard().placement(&[doc])).unwrap();
     assert_eq!(
-        block_on(net.core.shard().placement(std::slice::from_ref(&doc))).unwrap(),
-        HeldRow::of(std::slice::from_ref(&doc))
+        doc_placement,
+        [HeldRow {
+            table: placed[0].table.clone(),
+            row: *row().0.as_bytes(),
+        }]
     );
     let holder = CommitRef {
         node: [1; 16],
@@ -1166,7 +1171,7 @@ fn a_resolution_is_placed_and_held_with_its_target_row() {
         tx: 1,
     };
     assert!(matches!(
-        block_on(net.core.shard().hold(holder, &HeldRow::of(&[doc]), b"doc")).unwrap(),
+        block_on(net.core.shard().hold(holder, &doc_placement, b"doc")).unwrap(),
         Held::At(_)
     ));
     assert_eq!(
@@ -1174,4 +1179,80 @@ fn a_resolution_is_placed_and_held_with_its_target_row() {
         Held::Queued,
         "the resolution waits for the part holding its target row"
     );
+}
+
+/// Alice's and Bob's concurrent edits leave a mark, and Alice resolves it.
+/// Erasing the doc takes its merge rows with it: the mark and the
+/// resolution hold the erased body's ciphertext, so none of them stays
+/// (SPEC 4 §4.11).
+#[test]
+fn an_erasure_takes_the_rows_marks_and_resolutions_with_it() {
+    let net = Net::new();
+    let mark = net.concurrent_edits("alpha owner omega", "alpha omega coeditor");
+    net.resolve_as(
+        session(ALICE),
+        resolution(&mark, "alpha owner omega coeditor"),
+    )
+    .unwrap();
+    assert_eq!(net.rows("mark").len(), 1);
+    assert_eq!(net.rows("resolution").len(), 1);
+    block_on(net.core.tick()).unwrap();
+
+    let erasure = block_on(net.core.erase_rows("docs", &[row()])).unwrap();
+
+    assert_eq!(erasure.rows, [row()]);
+    assert!(net.rows("mark").is_empty());
+    assert!(net.rows("resolution").is_empty());
+    let docs = net.core.prepare_query(&Query::from("docs")).unwrap();
+    assert!(
+        block_on(net.core.all(&docs, ReadOpts::default()))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Carol's trusted replica holds ciphertext in both the doc and its merge
+/// rows. The purged doc tombstone removes the merge rows from her replica.
+#[test]
+fn a_purged_doc_tombstone_scrubs_a_replicas_merge_rows() {
+    let net = Net::new();
+    let mark = net.concurrent_edits("alpha owner omega", "alpha omega coeditor");
+    net.resolve_as(
+        session(ALICE),
+        resolution(&mark, "alpha owner omega coeditor"),
+    )
+    .unwrap();
+    let trusted = block_on(Db::open(DbConfig::new(
+        schema(writers(), None),
+        DbIdentity {
+            node: NodeUuid::from_bytes([0xce; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    let _received = link(&net.core, &trusted, AuthorSubject::SYSTEM);
+    let docs = trusted.prepare_query(&Query::from("docs")).unwrap();
+    let _watch = block_on(trusted.subscribe(&docs, ReadOpts::default())).unwrap();
+    let sync = || {
+        for _ in 0..8 {
+            block_on(trusted.tick()).unwrap();
+            block_on(net.core.tick()).unwrap();
+        }
+        block_on(trusted.tick()).unwrap();
+    };
+    let merges = trusted
+        .prepare_query(&Query::from(MERGE_RESOLUTIONS))
+        .unwrap();
+    let held_merges = || {
+        block_on(trusted.all(&merges, ReadOpts::default()))
+            .unwrap()
+            .len()
+    };
+
+    sync();
+    assert_eq!(held_merges(), 2);
+    block_on(net.core.erase_rows("docs", &[row()])).unwrap();
+    sync();
+
+    assert_eq!(held_merges(), 0);
 }

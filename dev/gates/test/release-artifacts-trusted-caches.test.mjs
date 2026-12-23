@@ -30,6 +30,7 @@ const CACHE_CAPABLE = {
   "./.github/actions/setup-build": { guard: "input", input: "restore-caches" },
   "./.github/actions/install-rust-tool": { guard: "input", input: "restore-cache" },
   "./.github/actions/apple-sccache": { guard: "input", input: "restore-cache" },
+  "./.github/actions/rn-ios-maven-mirror": { guard: "input", input: "restore-cache" },
   // A disk an untrusted ref commits is one main later mounts: the commit, not
   // the mount, is what has to be gated.
   "useblacksmith/stickydisk": { guard: "commit" },

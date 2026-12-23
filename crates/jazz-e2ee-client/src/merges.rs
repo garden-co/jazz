@@ -58,6 +58,13 @@ pub(crate) struct MergeState {
     pub(crate) check: bool,
     /// Marks already reported `merge-fallback` or `merge-mismatch`.
     reported: std::collections::BTreeSet<(MarkKey, bool)>,
+    /// Marks whose stored `merged` resolution did not open here: Core
+    /// gathers (and fetches) their inputs as for a pending mark
+    /// (`E2eeHooks::merge_resolution_unopened`).
+    unopened: std::collections::BTreeSet<MarkKey>,
+    /// Marks noted in `unopened` since Core last took them: their inputs
+    /// are to be fetched (`E2eeHooks::take_unopened_merges`).
+    pub(crate) newly_unopened: Vec<MarkKey>,
     /// Annotations received and not yet kept in the private store.
     pub(crate) unsaved: VecDeque<MergeAnnotation>,
     /// How many annotations were ever noted in `unsaved`: the one at its
@@ -69,6 +76,11 @@ pub(crate) struct MergeState {
     /// Which derived marks this client saves, and when
     /// ([`crate::resolve`]).
     pub(crate) resolver: crate::resolve::Resolver,
+    /// The tokens of the values merged lately: a mark chain merges each
+    /// step over the one before it, so each value is a few edits from one
+    /// already cut ([`jazz_text::merge_with`]). Only speeds merges up;
+    /// never changes one. Holds plaintext, wiped when dropped or cleared.
+    tokens: jazz_text::TokenCache,
 }
 
 impl Default for MergeState {
@@ -79,10 +91,13 @@ impl Default for MergeState {
             budget: jazz_text::MERGE_WORK_BUDGET,
             check: cfg!(any(test, feature = "testing")),
             reported: Default::default(),
+            unopened: Default::default(),
+            newly_unopened: Vec::new(),
             unsaved: VecDeque::new(),
             noted: 0,
             restored: Vec::new(),
             resolver: Default::default(),
+            tokens: jazz_text::TokenCache::new(),
         }
     }
 }
@@ -114,6 +129,24 @@ impl MergeState {
         }
     }
 
+    /// Whether the stored resolution of mark `key` did not open here.
+    pub(crate) fn unopened(&self, key: &MarkKey) -> bool {
+        self.unopened.contains(key)
+    }
+
+    /// Note that the stored resolution of mark `key` did not open: whether
+    /// for the first time (it is then reported).
+    fn note_unopened(&mut self, key: &MarkKey) -> bool {
+        if self.unopened.len() >= DERIVED_ENTRIES && !self.unopened.contains(key) {
+            self.unopened.clear();
+        }
+        let first = self.unopened.insert(key.clone());
+        if first && self.newly_unopened.len() < DERIVED_ENTRIES {
+            self.newly_unopened.push(key.clone());
+        }
+        first
+    }
+
     /// Whether a mark's fallback (`false`) or mismatch (`true`) is told
     /// for the first time.
     pub(crate) fn first_report(&mut self, mark: &MarkKey, mismatch: bool) -> bool {
@@ -128,7 +161,10 @@ impl MergeState {
     pub(crate) fn clear(&mut self) {
         self.derived.clear();
         self.order.clear();
+        self.unopened.clear();
+        self.newly_unopened.clear();
         self.resolver.clear();
+        self.tokens.clear();
     }
 
     /// Forget the derived value of one mark: its inputs are fetched and
@@ -198,6 +234,9 @@ pub(crate) enum Notice {
     Fallback(MarkKey),
     /// A stored resolution differs from the derivation.
     Mismatch(MarkKey),
+    /// A stored `merged` resolution did not open under the held keys: the
+    /// mark is derived from its inputs instead, never taken as unreadable.
+    ResolutionUnreadable,
 }
 
 /// Derives effective values for one cell's marks.
@@ -294,14 +333,22 @@ impl Deriver<'_> {
                         Ok(Input::Value(value))
                     }
                     // A merged value that does not decrypt is reported, and
-                    // the value is derived from the inputs instead.
+                    // the value is derived from the inputs instead (protocol
+                    // §5.7). It never makes the mark unreadable: only an
+                    // unreadable `sent` does, found by the derivation. With
+                    // the inputs not held (a resolved mark's are not
+                    // gathered until the hooks say it did not open), the
+                    // value is not established yet: `merge-pending`, never
+                    // a later mark's absent input.
                     Input::Unreadable => {
-                        self.notices.push(Notice::UnreadableInput);
+                        if self.state.borrow_mut().note_unopened(&key) {
+                            self.notices.push(Notice::ResolutionUnreadable);
+                        }
                         match &mark.inputs {
                             Some(inputs) => self.derived(&key, inputs),
                             None => Ok(match self.state.borrow().cached(&key) {
                                 Some(value) => Input::Value(value),
-                                None => Input::Unreadable,
+                                None => Input::Pending,
                             }),
                         }
                     }
@@ -319,15 +366,58 @@ impl Deriver<'_> {
                 }
                 None => Ok(Input::Unreadable),
             },
-            None => match &mark.inputs {
-                Some(inputs) => self.derived(&key, inputs),
-                // Core gathered nothing below a mark this client said it
-                // holds the value of.
-                None => Ok(match self.state.borrow().cached(&key) {
-                    Some(value) => Input::Value(value),
-                    None => Input::Pending,
-                }),
-            },
+            None => {
+                let derived = match &mark.inputs {
+                    Some(inputs) => self.derived(&key, inputs)?,
+                    // Core gathered nothing below a mark this client said
+                    // it holds the value of.
+                    None => match self.state.borrow().cached(&key) {
+                        Some(value) => Input::Value(value),
+                        None => Input::Pending,
+                    },
+                };
+                // A read at a cut (a serializable transaction's snapshot)
+                // that cannot derive the mark (an input not held, or one
+                // this client lacks the key or format for) takes the
+                // resolution stored after the cut: a mark at or before the
+                // cut has one effective value whenever its resolution
+                // arrives (protocol §5.7 "Branches"). One that derives
+                // keeps its snapshot's value. They differ only for a wrong
+                // resolution (`merge-mismatch`), whose treatment follows
+                // the stored-resolution-wins decision (§5.7).
+                match (&mark.after_cut, derived) {
+                    (Some(later), derived @ (Input::Pending | Input::Blocked(_))) => {
+                        Ok(match self.stored_resolution(later)? {
+                            Input::Value(value) => Input::Value(value),
+                            Input::Unreadable if matches!(later, MergeResolution::Unreadable) => {
+                                Input::Unreadable
+                            }
+                            // A `merged` value that does not decrypt: never
+                            // the value, never unreadable. Its inputs are
+                            // fetched, as for a resolution at the cut.
+                            Input::Unreadable => {
+                                if self.state.borrow_mut().note_unopened(&key) {
+                                    self.notices.push(Notice::ResolutionUnreadable);
+                                }
+                                derived
+                            }
+                            // It does not open here either.
+                            _ => derived,
+                        })
+                    }
+                    (_, derived) => Ok(derived),
+                }
+            }
+        }
+    }
+
+    /// What a stored resolution gives, opened, without checking it against
+    /// a derivation.
+    fn stored_resolution(&self, resolution: &MergeResolution) -> Result<Input, ContentError> {
+        match resolution {
+            MergeResolution::Merged(stored) => self.open(Some(stored)),
+            // `sent` did not decrypt: the stored bytes stand.
+            MergeResolution::Unreadable => Ok(Input::Unreadable),
         }
     }
 
@@ -403,8 +493,20 @@ impl Deriver<'_> {
         let Some((function, format)) = self.codec.merge else {
             return Input::Value(Some(sent_text));
         };
-        let budget = self.state.borrow().budget;
-        match jazz_text::merge(function, format, base, held, &sent_text, budget) {
+        let merged = {
+            let mut state = self.state.borrow_mut();
+            let budget = state.budget;
+            jazz_text::merge_with(
+                function,
+                format,
+                base,
+                held,
+                &sent_text,
+                budget,
+                &mut state.tokens,
+            )
+        };
+        match merged {
             Ok(Some(merged)) => Input::Value(Some(merged)),
             Ok(None) => {
                 self.notices.push(Notice::Fallback(key.clone()));

@@ -22,6 +22,8 @@ required-features = ["bindgen"]
 
 [features]
 bindgen = ["uniffi/cli"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 
 [dependencies]
 jazz-app-support = { workspace = true, features = ["e2ee-client"] }

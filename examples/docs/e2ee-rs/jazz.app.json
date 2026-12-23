@@ -2,9 +2,14 @@
   "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
   "$generated": {
     "by": "jazz-tools generate from schema.ts — edit the TypeScript, not this file",
-    "sha256": "de20b25ad7f8839542917ee790c3a9d3b8bbed56620717156452fd3b27f42334"
+    "sha256": "654dca2195fe930267cd84c8ee0179c866de47ba0ec770712151e950868db5fe"
   },
   "tables": {
+    "pages": {
+      "columns": { "projectId": "uuid", "body": { "type": "bytes", "merge": "markdown" } },
+      "relations": { "project": { "rel": "projects", "column": "projectId" } },
+      "encryption": { "space": "projectId", "scope": "projects", "columns": { "body": "string" } }
+    },
     "projects": { "columns": { "name": "string" } },
     "tasks": {
       "columns": {
@@ -21,5 +26,28 @@
         "equality": ["title"]
       }
     }
-  }
+  },
+  "systemTablesVersion": 1,
+  "history": {
+    "ce102527f29f": {
+      "tables": {
+        "projects": { "columns": { "name": "string" } },
+        "tasks": {
+          "columns": {
+            "projectId": { "type": "uuid", "references": "projects" },
+            "title": "bytes",
+            "__e2ee_eq_title": "bytes",
+            "notes": "bytes"
+          },
+          "encryption": {
+            "space": "projectId",
+            "scope": "projects",
+            "columns": { "notes": "string?", "title": "string" },
+            "equality": ["title"]
+          }
+        }
+      }
+    }
+  },
+  "migrations": [{ "from": "ce102527f29f", "createTables": ["pages"] }]
 }

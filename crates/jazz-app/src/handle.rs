@@ -557,6 +557,48 @@ impl Jazz {
         .await
     }
 
+    /// Every row `query` matched at `time`: the database as it was just
+    /// after the commits the server accepted at or before it (TypeScript's
+    /// `asOf`). Answered by the server, from its full history; a read with
+    /// no server is refused. Returns the rows and the time the server
+    /// answered at: `time`, or the latest it had settled when `time` is
+    /// later. A row the reader could read then is returned only if the
+    /// table's history rule (`readHistory`) lets them read it now too.
+    /// Slower than a read of the present: it reads every row changed since
+    /// `time`, in every table it touches.
+    pub async fn all_as_of<T: Row>(
+        &self,
+        query: Query<T>,
+        time: std::time::SystemTime,
+    ) -> Result<(Vec<T>, std::time::SystemTime)> {
+        if self.info.serverless {
+            return Err(crate::error::Error::Config(
+                "a read as of a past time needs a server; this app runs without one".into(),
+            ));
+        }
+        let ms = time
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| {
+                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+            });
+        let mut opts = read_opts(&query, ReadTier::Remote);
+        opts.as_of = Some(jazz::db::AsOf::Time(ms));
+        let query = query.into_untyped()?;
+        let implementations = self.info.implementations.clone();
+        self.with_client(move |client| async move {
+            let (rows, at) = client.query_as_of(query, opts).await?;
+            let rows = rows
+                .into_iter()
+                .map(|row| decode_result::<T>(row, &implementations))
+                .collect::<Result<Vec<T>>>()?;
+            // The time asked for, or the server's latest when that is earlier.
+            let answered = std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis(ms.min(jazz::db::shard::hlc_ms(at)));
+            Ok((rows, answered))
+        })
+        .await
+    }
+
     /// The first row `query` matches.
     pub async fn one<T: Row>(&self, query: Query<T>) -> Result<Option<T>> {
         Ok(self.all(query.limit(1)).await?.into_iter().next())
@@ -1315,6 +1357,12 @@ impl Place<'_> {
     }
 }
 
+/// The file in a device account's store that says its composite key was
+/// published: from then on it signs in with that key only. Empty, and only a
+/// cache, safe to lose: without it the client publishes again (the same key
+/// is a no-op that answers the same account) and writes it again.
+const PUBLISHED_KEY_MARK: &str = "device-account-key-published";
+
 /// Connects as an end user through the app's Jazz endpoint, as a browser
 /// does: a device account presents its own proof, which the backend vouches
 /// for; a bearer's user is signed in first, then states their session with
@@ -1332,7 +1380,20 @@ async fn connect_user(
         Auth::Device(key) => {
             let account = key.account(app);
             place.hold(&mut context, Owner::Account(account))?;
-            context.jwt_token = Some(key.mint(app, DEVICE_TOKEN_TTL_SECS)?);
+            // Once its key is published (marked in the account's store),
+            // the device signs in with the composite key only.
+            let mark = place.dir.as_ref().map(|dir| dir.join(PUBLISHED_KEY_MARK));
+            let composite = match mark.as_ref().is_some_and(|mark| mark.exists()) {
+                true => true,
+                false => {
+                    let published = backend::publish_key(endpoint, app, &key).await?;
+                    if published && let Some(mark) = &mark {
+                        let _ = std::fs::write(mark, b"");
+                    }
+                    published
+                }
+            };
+            context.jwt_token = Some(key.mint(app, DEVICE_TOKEN_TTL_SECS, composite)?);
             context.account_id = Some(account);
             let encryption = plan.device(account, Some(&key)).await?;
             let client =
@@ -1344,7 +1405,16 @@ async fn connect_user(
                 claims: serde_json::json!({}),
                 kind: UserKind::Device,
             };
-            Ok((client, user, Credential::Device { key, app }))
+            Ok((
+                client,
+                user,
+                Credential::Device {
+                    key,
+                    app,
+                    composite: std::sync::Arc::new(composite.into()),
+                    mark,
+                },
+            ))
         }
         Auth::Credential(_) => unreachable!("a backend client connects through backend_client"),
         Auth::Bearer(provider) => {
@@ -1490,7 +1560,6 @@ async fn open_offline(
     ))
 }
 
-#[allow(dead_code)]
 fn _assert_send_clone()
 where
     Jazz: Send + Sync + Clone,

@@ -8,9 +8,8 @@
 //! race.
 
 // Shared with jazz-testkit by path so Jazz needs no testkit dev-dependency.
+use crate::common::duplex_transport;
 use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
@@ -22,14 +21,14 @@ use crate::common;
 use duplex_transport::duplex;
 use jazz::block_on;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, FirstLoad, ReadOpts, RemoteLinkHint, SerializedReadResult,
-    SubscriptionEvent, SubscriptionStream,
+    Db, DbConfig, DbIdentity, FirstLoad, REMOTE_LINK_ATTEMPT_WINDOW, ReadOpts, RemoteLinkHint,
+    SerializedReadResult, SubscriptionEvent, SubscriptionStream,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 
 use common::{allow_all_policies, compile_schema};
 
@@ -546,6 +545,256 @@ fn a_read_asked_before_the_first_connection_waits_for_its_answer() {
             let mut rows: Vec<RowUuid> = rows.iter().map(|row| row.row_uuid()).collect();
             rows.sort();
             assert_eq!(rows, all_rows(), "the answer of the server it connected to");
+            return;
+        }
+        turn(&alice, Some(&server));
+    }
+    panic!("one-shot read did not complete within {MAX_TURNS} owner turns");
+}
+
+/// A backend's replica: its host reports no link hint, only that it is
+/// connecting its upstream.
+fn connecting_backend(node: u8) -> Db {
+    let backend = fresh_client(node);
+    block_on(backend.become_replica());
+    backend.set_upstream_connecting(true);
+    backend
+}
+
+/// A backend's first reads told to wait for the server wait while its
+/// connection is still being made, and open on the server's answer.
+///
+/// ```text
+/// alice (empty, connecting) ─ subscribe, one-shot (wait 60 s) ─ connect ══ server(a..j) ─► a..j
+/// ```
+#[test]
+fn a_connecting_backends_first_loads_wait_for_the_servers_answer() {
+    let server = seeded_server();
+    let alice = connecting_backend(0x78);
+    let mut stream = subscribe(&alice, &items(), first_load_remote_wait(LONG));
+    let bytes = postcard::to_allocvec(&items()).expect("encode query");
+    let read = alice.all_serialized_query(&bytes, first_load_remote_wait(LONG), None, None, None);
+    let mut read = pin!(read);
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..3 {
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert_withheld(&mut stream, &alice, None, 1);
+    }
+
+    connect(&alice, &server);
+    let (reset, mut rows, settled) = opening(first_event(&mut stream, &alice, Some(&server)));
+    rows.sort();
+    assert!(reset && settled, "the opening is the server's answer");
+    assert_eq!(rows, all_rows());
+    for _ in 0..MAX_TURNS {
+        if let Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            let SerializedReadResult::Rows(rows) = result.expect("one-shot read") else {
+                panic!("items is a row query");
+            };
+            let mut rows: Vec<RowUuid> = rows.iter().map(|row| row.row_uuid()).collect();
+            rows.sort();
+            assert_eq!(rows, all_rows());
+            return;
+        }
+        turn(&alice, Some(&server));
+    }
+    panic!("one-shot read did not complete within {MAX_TURNS} owner turns");
+}
+
+/// Reads waiting for a backend's connection answer locally as soon as the
+/// attempt fails, and reads opened after it don't wait at all.
+///
+/// ```text
+/// alice (empty, connecting) ─ subscribe, one-shot (wait 60 s) ─ attempt fails ─► empty, unsettled
+/// ```
+#[test]
+fn a_backends_failed_connection_releases_its_waiting_first_loads() {
+    let alice = connecting_backend(0x79);
+    let mut stream = subscribe(&alice, &items(), first_load_remote_wait(LONG));
+    let bytes = postcard::to_allocvec(&items()).expect("encode query");
+    let read = alice.all_serialized_query(&bytes, first_load_remote_wait(LONG), None, None, None);
+    let mut read = pin!(read);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    assert_withheld(&mut stream, &alice, None, 3);
+
+    alice.set_upstream_connecting(false);
+    let Poll::Ready(Ok(SerializedReadResult::Rows(rows))) = read.as_mut().poll(&mut context) else {
+        panic!("the one-shot answers locally once the attempt failed");
+    };
+    assert!(rows.is_empty());
+    let (reset, rows, settled) = opening(first_event(&mut stream, &alice, None));
+    assert!(reset && rows.is_empty() && !settled);
+
+    assert!(one_shot(&alice, None, &items(), first_load_remote_wait(LONG), 1).is_empty());
+}
+
+/// Only reads told to wait do: while a backend connects, a plain local-first
+/// one-shot, subscription and serializable transaction read answer at once.
+///
+/// ```text
+/// alice (empty, connecting) ─ one-shot, subscribe, serializable read ─► empty at once
+/// ```
+#[test]
+fn a_connecting_backend_delays_no_read_that_did_not_ask_to_wait() {
+    let alice = connecting_backend(0x7a);
+    let plain = || ReadOpts::for_read_tier(jazz::db::ReadTier::LocalFirst);
+    assert!(one_shot(&alice, None, &items(), plain(), 1).is_empty());
+    let mut stream = subscribe(&alice, &items(), plain());
+    let (_, rows, _) = opening(
+        stream
+            .try_next_event()
+            .expect("the opening is not withheld"),
+    );
+    assert!(rows.is_empty());
+
+    let tx = OpenTransactionId::new();
+    block_on(alice.begin_serializable(tx)).expect("begin");
+    let prepared = alice.prepare_query(&items()).expect("prepare query");
+    let transaction = alice.tx_ref(tx);
+    let mut read = pin!(transaction.all_prepared_with(&prepared, false));
+    let mut context = Context::from_waker(Waker::noop());
+    let Poll::Ready(rows) = read.as_mut().poll(&mut context) else {
+        panic!("a serializable read waited for the connection without asking to");
+    };
+    assert!(rows.expect("serializable read").is_empty());
+}
+
+/// A connection that neither succeeds nor fails holds first loads only for
+/// an attempt's window, whatever they were told to wait; a new attempt
+/// starts a new one.
+///
+/// ```text
+/// alice (empty, connecting) ─ subscribe, one-shot (wait 60 s) ─ 5 s ─► empty, unsettled
+/// ```
+#[test]
+fn a_backends_stalled_connection_holds_first_loads_only_for_its_window() {
+    let alice = connecting_backend(0x7b);
+    let mut stream = subscribe(&alice, &items(), first_load_remote_wait(LONG));
+    let bytes = postcard::to_allocvec(&items()).expect("encode query");
+    let read = alice.all_serialized_query(&bytes, first_load_remote_wait(LONG), None, None, None);
+    let mut read = pin!(read);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    assert_withheld(&mut stream, &alice, None, 1);
+
+    std::thread::sleep(REMOTE_LINK_ATTEMPT_WINDOW + Duration::from_millis(100));
+    let Poll::Ready(Ok(SerializedReadResult::Rows(rows))) = read.as_mut().poll(&mut context) else {
+        panic!("the one-shot outlasted the attempt's window");
+    };
+    assert!(rows.is_empty());
+    let (_, rows, settled) = opening(first_event(&mut stream, &alice, None));
+    assert!(rows.is_empty() && !settled);
+    assert!(one_shot(&alice, None, &items(), first_load_remote_wait(LONG), 1).is_empty());
+
+    alice.set_upstream_connecting(true);
+    let mut stream = subscribe(&alice, &items(), first_load_remote_wait(LONG));
+    assert_withheld(&mut stream, &alice, None, 3);
+}
+
+/// Connecting the upstream ends the attempt: once that link is lost, a
+/// first load has nothing to wait for until the host connects again.
+///
+/// ```text
+/// alice (connecting) ─ connect ─ detach ─ one-shot (wait 60 s) ─► empty at once
+/// ```
+#[test]
+fn a_backends_attempt_is_over_once_its_upstream_connects() {
+    let server = seeded_server();
+    let alice = connecting_backend(0x7c);
+    let (transport, server_transport) = duplex();
+    let upstream = block_on(alice.connect_upstream(transport));
+    let _subscriber = server
+        .accept_subscriber(server_transport, AuthorSubject::SYSTEM)
+        .unwrap();
+    assert!(alice.detach_connection(&upstream));
+    turn(&alice, None);
+    assert!(one_shot(&alice, None, &items(), first_load_remote_wait(LONG), 1).is_empty());
+}
+
+/// Losing a live link ends the waits armed on it, though the host connects
+/// the next one before they look. A first load made after that waits for the
+/// new link, and gets its answer.
+///
+/// ```text
+/// alice ══ server ─ subscribe, one-shot ─ detach, connecting ─► both open locally
+///                                         └ one-shot ─ connect ══ server ─► a..j
+/// ```
+#[test]
+fn a_backends_waits_on_a_lost_link_end_though_it_connects_again() {
+    let server = seeded_server();
+    let alice = fresh_client(0x7d);
+    block_on(alice.become_replica());
+    let (transport, _unanswered) = duplex();
+    let upstream = block_on(alice.connect_upstream(transport));
+    let mut stream = subscribe(&alice, &items(), first_load_remote_wait(LONG));
+    let bytes = postcard::to_allocvec(&items()).expect("encode query");
+    let read =
+        || alice.all_serialized_query(&bytes, first_load_remote_wait(LONG), None, None, None);
+    let mut armed = pin!(read());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(armed.as_mut().poll(&mut context).is_pending());
+    assert_withheld(&mut stream, &alice, None, 1);
+
+    assert!(alice.detach_connection(&upstream));
+    alice.set_upstream_connecting(true);
+    turn(&alice, None);
+    let Poll::Ready(Ok(SerializedReadResult::Rows(rows))) = armed.as_mut().poll(&mut context)
+    else {
+        panic!("the one-shot outlasted the link it waited on");
+    };
+    assert!(rows.is_empty());
+    let (_, rows, settled) = opening(first_event(&mut stream, &alice, None));
+    assert!(rows.is_empty() && !settled);
+
+    let mut later = pin!(read());
+    assert!(later.as_mut().poll(&mut context).is_pending());
+    connect(&alice, &server);
+    for _ in 0..MAX_TURNS {
+        if let Poll::Ready(result) = later.as_mut().poll(&mut context) {
+            let SerializedReadResult::Rows(rows) = result.expect("one-shot read") else {
+                panic!("items is a row query");
+            };
+            assert_eq!(rows.len(), LABELS.len());
+            return;
+        }
+        turn(&alice, Some(&server));
+    }
+    panic!("one-shot read did not complete within {MAX_TURNS} owner turns");
+}
+
+/// A first load made while the host connects a new link, before the last
+/// one is detached, asks the new link: its request would be lost with the
+/// last one, and the read would open on local data.
+///
+/// ```text
+/// alice ══ old ─ connecting ─ one-shot ─ detach ─ connect ══ server ─► a..j
+/// ```
+#[test]
+fn a_backends_first_load_made_before_the_old_link_detaches_asks_the_new_one() {
+    let server = seeded_server();
+    let alice = fresh_client(0x7e);
+    block_on(alice.become_replica());
+    let (transport, _unanswered) = duplex();
+    let upstream = block_on(alice.connect_upstream(transport));
+    alice.set_upstream_connecting(true);
+    let bytes = postcard::to_allocvec(&items()).expect("encode query");
+    let read = alice.all_serialized_query(&bytes, first_load_remote_wait(LONG), None, None, None);
+    let mut read = pin!(read);
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    turn(&alice, None);
+
+    assert!(alice.detach_connection(&upstream));
+    turn(&alice, None);
+    assert!(read.as_mut().poll(&mut context).is_pending());
+    connect(&alice, &server);
+    for _ in 0..MAX_TURNS {
+        if let Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            let SerializedReadResult::Rows(rows) = result.expect("one-shot read") else {
+                panic!("items is a row query");
+            };
+            assert_eq!(rows.len(), LABELS.len());
             return;
         }
         turn(&alice, Some(&server));

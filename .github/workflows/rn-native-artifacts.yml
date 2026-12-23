@@ -15,7 +15,6 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "crates/jazz/**"
-      - "crates/jazz-compression/**"
       - "crates/jazz-e2ee/**"
       - "crates/jazz-e2ee-client/**"
       - "crates/jazz-native-relay/**"
@@ -57,7 +56,7 @@ jobs:
       - uses: ./.github/actions/setup-build
         with:
           rust-cache: "true"
-          rust-cache-key: rn-artifacts-android-${{ env.JAZZ_RN_CARGO_NDK_VERSION }}-ndk-27.1.12297006-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/jazz/**', 'crates/jazz-compression/**', 'crates/jazz-e2ee/**', 'crates/jazz-e2ee-client/**', 'crates/jazz-native-relay/**', 'crates/jazz-native-transport/**', 'crates/jazz-rn/scripts/build-relay-artifacts.sh') }}
+          rust-cache-key: rn-artifacts-android-${{ env.JAZZ_RN_CARGO_NDK_VERSION }}-ndk-27.1.12297006-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/jazz/**', 'crates/jazz-e2ee/**', 'crates/jazz-e2ee-client/**', 'crates/jazz-native-relay/**', 'crates/jazz-native-transport/**', 'crates/jazz-rn/scripts/build-relay-artifacts.sh') }}
           rust-cache-bin: "true"
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
@@ -102,7 +101,7 @@ jobs:
       - uses: ./.github/actions/setup-build
         with:
           rust-cache: "true"
-          rust-cache-key: rn-artifacts-ios-macos-15-xcode-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/jazz/**', 'crates/jazz-compression/**', 'crates/jazz-e2ee/**', 'crates/jazz-e2ee-client/**', 'crates/jazz-native-relay/**', 'crates/jazz-native-transport/**', 'crates/jazz-rn/scripts/build-relay-artifacts.sh') }}
+          rust-cache-key: rn-artifacts-ios-macos-15-xcode-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/jazz/**', 'crates/jazz-e2ee/**', 'crates/jazz-e2ee-client/**', 'crates/jazz-native-relay/**', 'crates/jazz-native-transport/**', 'crates/jazz-rn/scripts/build-relay-artifacts.sh') }}
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: 1.100.0
@@ -185,8 +184,13 @@ jobs:
         run: JAZZ_NATIVE_RELAY_SOURCE_REVISION="$(git rev-parse HEAD)" JAZZ_NATIVE_RELAY_CARGO_NDK_VERSION="${JAZZ_RN_CARGO_NDK_VERSION}" node dev/artifacts/rn-packages.mjs stage ios
       - name: Generate the Expo iOS host with the staged relay package
         run: pnpm --filter todo-client-localfirst-expo verify:expo:ios
+      - name: Fetch React Native's iOS tarballs
+        id: rn-maven-mirror
+        uses: ./.github/actions/rn-ios-maven-mirror
+        with:
+          project-dir: examples/todo-client-localfirst-expo
       - name: Install the staged native pod
-        run: pod install
+        run: ../../../dev/scripts/pod-install-retrying.sh "${{ steps.rn-maven-mirror.outputs.dir }}"
         working-directory: examples/todo-client-localfirst-expo/ios
       - name: Link the relay through an iOS simulator app
         run: |

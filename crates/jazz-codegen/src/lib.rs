@@ -41,6 +41,8 @@ pub(crate) const EDIT_NOTE: &str = "Edit schema.ts and run `npx jazz-tools gener
 pub struct CodegenError {
     message: String,
     unsupported: bool,
+    /// The app file asks for system policies newer than this Jazz derives.
+    unsupported_system_policies: bool,
 }
 
 impl std::error::Error for CodegenError {}
@@ -56,6 +58,7 @@ impl CodegenError {
         Self {
             message: message.into(),
             unsupported: false,
+            unsupported_system_policies: false,
         }
     }
 
@@ -64,12 +67,15 @@ impl CodegenError {
         Self {
             message: message.into(),
             unsupported: true,
+            unsupported_system_policies: false,
         }
     }
 
     pub(crate) fn from_artifact(error: ArtifactError) -> Self {
         Self {
             unsupported: error.is_unsupported(),
+            unsupported_system_policies: error.kind()
+                == jazz::tools::deployment::artifact::ArtifactErrorKind::UnsupportedSystemPolicies,
             message: error.to_string(),
         }
     }
@@ -82,6 +88,13 @@ impl CodegenError {
     /// `error.code` `JAZZ_APP_FILES_UNSUPPORTED`, as the loaders do.
     pub fn is_unsupported(&self) -> bool {
         self.unsupported
+    }
+
+    /// Whether the app file asks for system policies newer than this Jazz
+    /// derives: bindings give it `error.code`
+    /// `JAZZ_UNSUPPORTED_SYSTEM_POLICIES`, as the loaders do.
+    pub fn is_unsupported_system_policies(&self) -> bool {
+        self.unsupported_system_policies
     }
 }
 
@@ -200,6 +213,9 @@ pub fn generate(lang: Lang, app_json: &[u8]) -> Result<String, CodegenError> {
 /// The bindings for a loaded `app` in `lang`.
 pub fn generate_app(lang: Lang, app: &App) -> Result<String, CodegenError> {
     refuse_stranded(app)?;
+    refuse_loop(app)?;
+    refuse_second_start(app)?;
+    refuse_undone_encryption(app)?;
     match lang {
         Lang::TypeScript => ts::generate(app),
         Lang::Rust => rust::generate(app),
@@ -223,6 +239,142 @@ fn refuse_stranded(app: &App) -> Result<(), CodegenError> {
         [] => Ok(()),
         stranded => Err(CodegenError::new(stranded.join("\n"))),
     }
+}
+
+/// Refuse a history the deploy would refuse as a cycle (#6777). It counts
+/// versions whose rows pass unchanged as one, so undoing an edit together
+/// with, say, a column reorder makes a new version and still closes a loop:
+/// better refused here than when the server starts.
+fn refuse_loop(app: &App) -> Result<(), CodegenError> {
+    use jazz::tools::deployment::compatible_form;
+    let schemas = &app.compiled.schemas;
+    let forms: Vec<_> = schemas.iter().map(|(_, s)| compatible_form(s)).collect();
+    // Each version's group: the first version with the same form.
+    let group: Vec<usize> = forms
+        .iter()
+        .map(|form| {
+            forms
+                .iter()
+                .position(|other| other == form)
+                .expect("itself")
+        })
+        .collect();
+    let group_of = |hash: &str| {
+        let at = schemas.iter().position(|(h, _)| h.to_string() == hash);
+        at.map(|at| group[at])
+    };
+    let edges: Vec<(usize, usize)> = app
+        .compiled
+        .migrations
+        .iter()
+        .filter_map(|m| Some((group_of(&m.from_hash)?, group_of(&m.to_hash)?)))
+        .filter(|(from, to)| from != to)
+        .collect();
+    for (first, _) in schemas.iter().enumerate().filter(|(i, _)| group[*i] == *i) {
+        let mut reached = vec![false; schemas.len()];
+        let mut pending = vec![first];
+        while let Some(at) = pending.pop() {
+            for (_, to) in edges.iter().filter(|(from, _)| *from == at) {
+                if !std::mem::replace(&mut reached[*to], true) {
+                    pending.push(*to);
+                }
+            }
+        }
+        if !reached[first] {
+            continue;
+        }
+        let last = group.iter().rposition(|g| *g == first).expect("itself");
+        let name = |at: usize| schemas[at].0.to_string()[..12].to_string();
+        return Err(CodegenError::new(format!(
+            "{}: version {} stores its rows as version {} does, but migrations lead from one to \
+             the other through a version that doesn't. The server refuses such a history as a \
+             cycle and wouldn't start. If `npx jazz-tools migrations create` wrote the migration to \
+             version {}, delete that migration and its snapshot (the files in `migrations/` whose \
+             names end with {}), then run `npx jazz-tools migrations create` again: it now leads on \
+             from the version whose rows the schema has",
+            jazz::tools::deployment::artifact::APP_FILE,
+            name(last),
+            name(first),
+            name(last),
+            name(last),
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse going back to a version from before encryption was added, as the
+/// deploy does: that version can't serve encrypted data.
+fn refuse_undone_encryption(app: &App) -> Result<(), CodegenError> {
+    use jazz::tools::deployment::artifact::{APP_FILE, has_system_tables};
+    if has_system_tables(app.compiled.current_schema()) {
+        return Ok(());
+    }
+    let mut later = vec![app.compiled.current.to_string()];
+    let mut at = 0;
+    while at < later.len() {
+        for migration in &app.compiled.migrations {
+            if migration.from_hash == later[at] && !later.contains(&migration.to_hash) {
+                later.push(migration.to_hash.clone());
+            }
+        }
+        at += 1;
+    }
+    let encrypted = app
+        .compiled
+        .schemas
+        .iter()
+        .find(|(hash, schema)| has_system_tables(schema) && later.contains(&hash.to_string()));
+    match encrypted {
+        None => Ok(()),
+        Some((hash, _)) => Err(CodegenError::new(format!(
+            "{APP_FILE}: the current version leads on to version {}, which has encryption. An app \
+             can't go back to a version from before encryption: the server refuses it, as that \
+             version can't serve encrypted data",
+            &hash.to_string()[..12]
+        ))),
+    }
+}
+
+/// Refuse a history with more than one version no migration leads to: the
+/// deploy takes exactly one, counting versions with one id as one.
+fn refuse_second_start(app: &App) -> Result<(), CodegenError> {
+    let schemas = &app.compiled.schemas;
+    let ids = schemas
+        .iter()
+        .map(|(_, schema)| {
+            jazz::schema::JazzSchema::new(schema)
+                .map(|schema| schema.version_id())
+                .map_err(|error| CodegenError::new(error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let id_of = |hash: &str| {
+        let at = schemas.iter().position(|(h, _)| h.to_string() == hash);
+        at.map(|at| ids[at])
+    };
+    let led_to: Vec<_> = app
+        .compiled
+        .migrations
+        .iter()
+        .filter_map(|m| Some((id_of(&m.from_hash)?, id_of(&m.to_hash)?)))
+        .filter(|(from, to)| from != to)
+        .map(|(_, to)| to)
+        .collect();
+    let starts: Vec<usize> = (0..ids.len())
+        .filter(|at| !led_to.contains(&ids[*at]) && !ids[..*at].contains(&ids[*at]))
+        .collect();
+    let [first, second, ..] = starts[..] else {
+        return Ok(());
+    };
+    let name = |at: usize| schemas[at].0.to_string()[..12].to_string();
+    Err(CodegenError::new(format!(
+        "{}: no migration leads to version {} or to version {}. The server takes only one first \
+         version and wouldn't start. If one of them comes from a merged branch, add the migration \
+         that leads to it. If `npx jazz-tools migrations create` just wrote a migration, delete \
+         that migration and its snapshot in `migrations/`, then run `npx jazz-tools generate`",
+        jazz::tools::deployment::artifact::APP_FILE,
+        name(first),
+        name(second),
+    )))
 }
 
 #[cfg(test)]

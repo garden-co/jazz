@@ -11,6 +11,7 @@
     "---Clients---",
     "setup/web-client",
     "setup/react-native",
+    "setup/nitro-ui",
     "setup/backend-client",
     "setup/swift",
     "setup/kotlin",

@@ -12,6 +12,7 @@ import { bindApp, type BoundApp } from "../../src/typed-app.js";
 import { resolveSchemaSource } from "../../src/schema-source.js";
 import type { TestPermissionsFile } from "../../src/testing/test-app.js";
 import { loadBackendApp } from "../../src/dev/codegen-napi.js";
+import type { AppPermissionsFile } from "../../src/backend/create-jazz.js";
 import type { LoadedDeployment } from "../../src/dev/catalogue.js";
 import {
   createTransportControl,
@@ -24,6 +25,8 @@ interface StartedJazzServer {
   front?: TestJazz;
   /** The schema the app backend runs (from its latest `jazzAppFront`). */
   frontSchema?: WasmSchema;
+  /** The `jazz.permissions.json` the app backend runs (from its latest `jazzAppFront`). */
+  frontPermissions?: AppPermissionsFile;
   appId: string;
   serverUrl: string;
   adminSecret: string;
@@ -186,15 +189,17 @@ export async function jazzAppFront(
   const started = found[1];
   const port = started.front ? Number(new URL(started.front.url).port) : undefined;
   await started.front?.stop();
+  const permissions = { format: 1, ...app.permissions };
   started.front = await startTestJazz({
     app: schema,
-    permissions: { format: 1, ...app.permissions },
+    permissions,
     core: started.server,
     port,
     // The test page is served from the browser runner's own origin.
     jazz: { allowedOrigins: [app.pageOrigin] },
   });
   started.frontSchema = schema;
+  started.frontPermissions = permissions;
   return started.front.url;
 }
 
@@ -209,7 +214,12 @@ export async function jazzAppBackendInsert(
   row: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const started = (await startedFor(frontUrl))?.[1];
-  if (!started?.front || started.front.url !== frontUrl || !started.frontSchema)
+  if (
+    !started?.front ||
+    started.front.url !== frontUrl ||
+    !started.frontSchema ||
+    !started.frontPermissions
+  )
     throw new Error(`No Jazz app backend is running at ${frontUrl}`);
   const proxy = {
     _table: table,
@@ -217,7 +227,16 @@ export async function jazzAppBackendInsert(
     _rowType: {} as Record<string, unknown>,
     _initType: {} as Record<string, unknown>,
   };
-  return started.front.jazz.db.insert(proxy, row).wait({ tier: "global" });
+  // A client of the app's Jazz for this one write, as a server route opens one.
+  const client = await started.front.jazz.createClient({
+    app: started.frontSchema,
+    permissions: started.frontPermissions,
+  });
+  try {
+    return await client.db.insert(proxy, row).wait({ tier: "global" });
+  } finally {
+    await client.close();
+  }
 }
 
 /** Sign `userId` in to the app backend at `frontUrl`: their own origin's `/jazz` URL. */
@@ -291,7 +310,7 @@ export const jazzBrowserServerLifecycle = {
   },
 };
 
-export async function stopJazzServer(): Promise<void> {
+async function stopJazzServer(): Promise<void> {
   for (const url of transportControls.keys()) await stopJazzServerTransportControl(url);
   const runningServers = [...jazzServerPromises.values()];
   jazzServerPromises.clear();
@@ -323,7 +342,7 @@ function transportControl(url: string): TransportControl {
  * an app backend (from `jazzAppUser`), it carries that user's sign-in, as the
  * browser behind it would.
  */
-export async function createJazzServerTransportControl(serverUrl: string): Promise<string> {
+async function createJazzServerTransportControl(serverUrl: string): Promise<string> {
   const control = await createTransportControl(serverUrl);
   transportControls.set(control.url, control);
   for (const runningServer of jazzServerPromises.values()) {
@@ -333,22 +352,22 @@ export async function createJazzServerTransportControl(serverUrl: string): Promi
   return control.url;
 }
 
-export function blockJazzServerTransport(url: string, direction: "both" | "inbound"): void {
+function blockJazzServerTransport(url: string, direction: "both" | "inbound"): void {
   const control = transportControl(url);
   if (direction === "inbound") control.blockInbound();
   else control.block();
 }
 
-export function unblockJazzServerTransport(url: string): void {
+function unblockJazzServerTransport(url: string): void {
   transportControl(url).unblock();
 }
 
-export function downJazzServerTransport(url: string): void {
+function downJazzServerTransport(url: string): void {
   transportControl(url).down();
 }
 
 /** Bring the transport back up in front of `serverUrl` (a restarted front). */
-export async function upJazzServerTransport(url: string, serverUrl?: string): Promise<void> {
+async function upJazzServerTransport(url: string, serverUrl?: string): Promise<void> {
   if (serverUrl) {
     for (const runningServer of jazzServerPromises.values()) {
       const front = (await runningServer.catch(() => undefined))?.front;
@@ -358,7 +377,7 @@ export async function upJazzServerTransport(url: string, serverUrl?: string): Pr
   transportControl(url).up(serverUrl);
 }
 
-export async function stopJazzServerTransportControl(url: string): Promise<void> {
+async function stopJazzServerTransportControl(url: string): Promise<void> {
   const control = transportControl(url);
   transportControls.delete(url);
   await control.stop();

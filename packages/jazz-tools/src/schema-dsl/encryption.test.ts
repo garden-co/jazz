@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createCliFixtures } from "../../tests/cli/fixtures.js";
@@ -14,8 +14,9 @@ import {
   writeAppFiles,
 } from "../dev/codegen-napi.js";
 import { createAppMigration, generateApp } from "../dev/project.js";
+import { SYSTEM_POLICIES_FILE, systemPoliciesText } from "../dev/migrations.js";
 import { printTs } from "../printer/cli.js";
-import { loadNapiModule } from "../runtime/testing/napi-runtime-test-utils.js";
+import { loadModule as loadSchemaModule } from "../schema-loader.js";
 
 const { createWorkspace } = createCliFixtures(import.meta.url);
 
@@ -50,15 +51,47 @@ async function written(handWritten: string, files: { app: string; permissions: s
   return (await writeAppFiles(handWritten, files.permissions, { generated: { by } })).app;
 }
 
-/** Whether the jazz-napi under test takes encrypted text columns (the `e2ee-text-merge` gate). */
-async function textMergeGate(): Promise<boolean> {
-  const napi = (await loadNapiModule()) as { __testE2eeTextMerge?: () => boolean };
-  return napi.__testE2eeTextMerge?.() === true;
-}
-
 function withoutMarker(text: string): unknown {
   const { $generated: _marker, ...rest } = JSON.parse(text) as Record<string, unknown>;
   return rest;
+}
+
+/**
+ * A hand-written app file as `generate` writes it for a new app: on system
+ * policies 2, which a new encrypted `schema.ts` app starts on.
+ */
+function onSystemPolicies2(text: string): string {
+  const app = JSON.parse(text) as { encryption?: Record<string, unknown> };
+  return JSON.stringify({ ...app, encryption: { ...app.encryption, systemPolicies: 2 } });
+}
+
+/** `jazz.app.json` without its `encryption.systemPolicies`. */
+function withoutPolicies(text: string): unknown {
+  const app = JSON.parse(text) as { encryption?: Record<string, unknown> };
+  const { systemPolicies: _policies, ...encryption } = app.encryption ?? {};
+  return {
+    ...app,
+    encryption: Object.keys(encryption).length > 0 ? encryption : undefined,
+  };
+}
+
+/**
+ * `migrations create` then `generate` on a JSON app's directory accept the
+ * app. `migrations create` changes the file, but only moves
+ * `encryption.systemPolicies` (every `migrations create` moves an encrypted
+ * app to the newest system policies), writing no history version or
+ * migration, and regenerates the bindings itself.
+ */
+async function acceptedByMigrationsCreate(dir: string, name: string): Promise<void> {
+  const path = join(dir, "jazz.app.json");
+  const before = await readFile(path, "utf8");
+  const created = await migrationsCreateForDir(dir, name);
+  const after = await readFile(path, "utf8");
+  expect(created.todos).toEqual([]);
+  expect(created.changed).toBe(true);
+  expect(after).not.toBe(before);
+  expect(withoutPolicies(after)).toEqual(withoutPolicies(before));
+  expect((await generateForDir(dir)).current).toEqual(["jazz.generated.ts"]);
 }
 
 describe("declaring encryption in schema.ts", () => {
@@ -88,9 +121,9 @@ export const permissions = definePermissions({
 `);
     const files = await generated(root);
     const handWritten = readFileSync(CODEGEN_FIXTURE, "utf8");
-    expect(files.app).toBe(await written(handWritten, files));
+    expect(files.app).toBe(await written(onSystemPolicies2(handWritten), files));
     // The same app as written by hand: the writer only orders an entry's columns.
-    expect(withoutMarker(files.app)).toEqual(JSON.parse(handWritten));
+    expect(withoutMarker(files.app)).toEqual(JSON.parse(onSystemPolicies2(handWritten)));
   });
 
   it("preserves account reset through generation and printing", async () => {
@@ -104,9 +137,81 @@ export const permissions = schema.definePermissions({
 });
 `);
     const files = await generated(root);
-    expect(JSON.parse(files.app).encryption).toEqual({ allowAccountReset: true });
+    expect(JSON.parse(files.app).encryption).toEqual({
+      allowAccountReset: true,
+      systemPolicies: 2,
+    });
     await printTs({ dir: root, force: true });
     expect((await generated(root)).app).toBe(files.app);
+  });
+
+  it("starts a new encrypted app on the newest system policies, so generate writes the same files twice", async () => {
+    const root = await project(`
+import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  rooms: s.table({ name: s.string().encrypted() }, {}, { space: "id" }),
+});
+export const permissions = schema.definePermissions({
+  rooms: { read: (room) => schema.isMember("rooms", room.id) },
+});
+`);
+    const files = await generated(root);
+    expect(JSON.parse(files.app).encryption).toEqual({ systemPolicies: 2 });
+    expect(readFileSync(join(root, "migrations", SYSTEM_POLICIES_FILE), "utf8")).toBe(
+      systemPoliciesText(2),
+    );
+    await generateApp({ cwd: root, check: true });
+    expect(await generated(root)).toEqual(files);
+
+    const unchanged = await createAppMigration({ cwd: root, name: "newest-policies" });
+    expect(unchanged.changed).toBe(false);
+    expect(unchanged.note).toBeUndefined();
+    expect(await generated(root)).toEqual(files);
+  });
+
+  it("keeps an existing app on its system policies when its migrations are missing", async () => {
+    const root = await project(`
+import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  rooms: s.table({ name: s.string().encrypted() }, {}, { space: "id" }),
+});
+export const permissions = schema.definePermissions({
+  rooms: { read: (room) => schema.isMember("rooms", room.id) },
+});
+`);
+    // An app older tooling generated: on version 1, its jazz.app.json committed.
+    await mkdir(join(root, "migrations"));
+    await writeFile(join(root, "migrations", SYSTEM_POLICIES_FILE), systemPoliciesText(1));
+    const files = await generated(root);
+    expect(JSON.parse(files.app).encryption).toBeUndefined();
+
+    // A checkout without migrations/: generate doesn't take it for a new app.
+    await rm(join(root, "migrations"), { recursive: true });
+    expect(await generated(root)).toEqual(files);
+    expect(existsSync(join(root, "migrations", SYSTEM_POLICIES_FILE))).toBe(false);
+  });
+
+  it("removes the system policies file a failed generate of a new app wrote", async () => {
+    const root = await project(`
+import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  rooms: s.table({ name: s.string().encrypted() }, {}, { space: "id" }),
+});
+export const permissions = schema.definePermissions({
+  rooms: { read: (room) => schema.isMember("rooms", room.id) },
+});
+`);
+    const policiesFile = join(root, "migrations", SYSTEM_POLICIES_FILE);
+    // The first snapshot, written after the system policies file, fails.
+    const loadModule = async (file: string) => {
+      if (file === policiesFile) throw new Error("the first snapshot failed");
+      return loadSchemaModule(file);
+    };
+    await expect(generateApp({ cwd: root, loadModule })).rejects.toThrow(
+      "the first snapshot failed",
+    );
+    expect(existsSync(policiesFile)).toBe(false);
+    expect(existsSync(join(root, "jazz.app.json"))).toBe(false);
   });
 
   it("stores every type the example app encrypts as bytes, its plaintext type in the entry", async () => {
@@ -143,6 +248,7 @@ export const permissions = definePermissions({
     const files = await generated(root);
     const handWritten = JSON.stringify({
       $schema: "https://jazz.tools/schemas/jazz.app.v1.json",
+      encryption: { systemPolicies: 2 },
       tables: {
         rooms: { columns: { name: "string" } },
         messages: {
@@ -303,6 +409,75 @@ describe("later versions of an encrypted app", () => {
     expect(
       Object.values(app.history).map((version) => version.tables.messages!.encryption),
     ).toEqual([TEXT_ENTRY]);
+  });
+
+  // The migration's witnesses spell an encrypted text column as it is
+  // stored, `s.bytes().merge("markdown")`: loading them must not refuse it.
+  it("generates a second version that adds a table with an encrypted text column", async () => {
+    const root = await firstVersion();
+    const files = await secondVersion(
+      root,
+      chat()
+        .replace(
+          "});\n\nconst { definePermissions",
+          `  pages: s.table(
+    { roomId: s.uuid(), body: s.string().merge("markdown").encrypted() },
+    { room: s.rel("rooms", "roomId") },
+    { space: "room" },
+  ),
+});
+
+const { definePermissions`,
+        )
+        .replace(
+          '  messages: { read: (message) => isMember("rooms", message.roomId) },',
+          `  messages: { read: (message) => isMember("rooms", message.roomId) },
+  pages: { read: (page) => isMember("rooms", page.roomId) },`,
+        ),
+    );
+    const [stub] = (await readdir(join(root, "migrations"))).filter((file) => file.endsWith(".ts"));
+    expect(await readFile(join(root, "migrations", stub!), "utf8")).toContain(
+      '"body": s.bytes().merge("markdown"),',
+    );
+    const app = JSON.parse(files.app) as {
+      tables: Record<string, { columns: Record<string, unknown>; encryption?: unknown }>;
+    };
+    expect(app.tables.pages!.columns.body).toEqual({ type: "bytes", merge: "markdown" });
+    expect(app.tables.pages!.encryption).toEqual({
+      space: "roomId",
+      scope: "rooms",
+      columns: { body: "string" },
+    });
+  });
+
+  // A witness may spell a text strategy on `bytes` only for an encrypted
+  // text column: on a plain one, the version it describes has no such
+  // column, and generate refuses it.
+  it("refuses a migration witness with a text strategy on a plain bytes column", async () => {
+    const root = await firstVersion();
+    await secondVersion(
+      root,
+      chat()
+        .replace(
+          "});\n\nconst { definePermissions",
+          `  files: s.table({ blob: s.bytes() }),
+});
+
+const { definePermissions`,
+        )
+        .replace(
+          "export const permissions = definePermissions({",
+          "export const permissions = definePermissions({\n  files: {},",
+        ),
+    );
+    const [stub] = (await readdir(join(root, "migrations"))).filter((file) => file.endsWith(".ts"));
+    const path = join(root, "migrations", stub!);
+    const text = await readFile(path, "utf8");
+    expect(text).toContain('"blob": s.bytes(),');
+    await writeFile(path, text.replace('"blob": s.bytes(),', '"blob": s.bytes().merge("text"),'));
+    await expect(generateApp({ cwd: root })).rejects.toThrow(
+      /to\.files\.blob: a text merge strategy on a `bytes` column is only for an encrypted text column; declare the column encrypted as a string/,
+    );
   });
 
   it("fills a new encrypted column with a declared default without asking", async () => {
@@ -578,6 +753,19 @@ ${tables}
 
   const ROOMS = "rooms: s.table({ name: s.string() }),";
 
+  // As Rust refuses it: a text strategy on `bytes` is only the stored
+  // column of an encrypted text column, which schema.ts never spells.
+  it("a text strategy on a plain bytes column", async () => {
+    for (const strategy of ["text", "markdown", "html"])
+      expect(await refusal(`files: s.table({ blob: s.bytes().merge("${strategy}") }),`)).toMatch(
+        /files\.blob: a text merge strategy on a `bytes` column is only for an encrypted text column; declare the column encrypted as a string/,
+      );
+    // Optional, it isn't even that column's stored shape.
+    expect(await refusal(`files: s.table({ blob: s.bytes().optional().merge("text") }),`)).toMatch(
+      /text merge strategy is only supported on TEXT columns/,
+    );
+  });
+
   it("a space that names no relation of the table", async () => {
     expect(
       await refusal(`${ROOMS}
@@ -639,11 +827,9 @@ messages: s.table(
   });
 
   // A text strategy on an encrypted string column makes an encrypted text
-  // column (E2EE §1.5), behind the `e2ee-text-merge` gate: without it the
-  // column is refused as before; with it, the strategy goes on the stored
-  // `bytes` column and the entry declares the string.
+  // column (E2EE §1.5): the strategy goes on the stored `bytes` column and
+  // the entry declares the string.
   it("a text strategy on an encrypted string column, declared before or after", async () => {
-    const gated = await textMergeGate();
     for (const text of [
       's.string().merge("text").encrypted()',
       's.string().encrypted().merge("markdown")',
@@ -655,17 +841,18 @@ messages: s.table(
   { room: s.rel("rooms", "roomId") },
   { space: "room" },
 ),`;
-      if (!gated) {
-        expect(await refusal(tables)).toMatch(
-          /messages\.text: an encrypted column takes no merge strategy/,
-        );
-        continue;
-      }
+      // A space table's read rule must come from its members table.
       const root = await project(`
 import { schema as s } from "jazz-tools";
 
 export const schema = s.defineSchema({
 ${tables}
+});
+
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  rooms: { read: (room) => isMember("rooms", room.id) },
+  messages: { read: (message) => isMember("rooms", message.roomId) },
 });
 `);
       const app = JSON.parse((await generated(root)).app) as {
@@ -679,8 +866,7 @@ ${tables}
     }
   });
 
-  it("an equality index on an encrypted text column, where the gate takes them", async () => {
-    const gated = await textMergeGate();
+  it("an equality index on an encrypted text column", async () => {
     expect(
       await refusal(`${ROOMS}
 messages: s.table(
@@ -688,11 +874,7 @@ messages: s.table(
   { room: s.rel("rooms", "roomId") },
   { space: "room" },
 ),`),
-    ).toMatch(
-      gated
-        ? /an encrypted text column takes no equality index/
-        : /messages\.text: an encrypted column takes no merge strategy/,
-    );
+    ).toMatch(/an encrypted text column takes no equality index/);
   });
 });
 
@@ -908,8 +1090,7 @@ describe("encrypted declarations across an index edit", () => {
       const first = await publish();
 
       await writeFile(path, notes(detail("a", "b", "c"), ["title"]));
-      expect((await migrationsCreateForDir(root, "index-title")).changed).toBe(false);
-      expect((await generateForDir(root)).written).toEqual(["jazz.generated.ts"]);
+      await acceptedByMigrationsCreate(root, "index-title");
       await generateForDir(root, { check: true });
       const next = await publish();
       expect(next.schema.status).toBe("published");
@@ -978,8 +1159,7 @@ describe("encrypted declarations across sibling versions", () => {
         expect(await readFile(bindings)).toEqual(original);
       },
       async accepted() {
-        expect((await migrationsCreateForDir(dir, "edit")).changed).toBe(false);
-        expect((await generateForDir(dir)).written).toEqual(["jazz.generated.ts"]);
+        await acceptedByMigrationsCreate(dir, "edit");
         await generateForDir(dir, { check: true });
       },
       publish: async (server: Awaited<ReturnType<typeof startLocalJazzServer>>) =>
@@ -1022,9 +1202,14 @@ describe("encrypted declarations across sibling versions", () => {
       await project.accepted();
       expect((await project.publish(server)).schema.status).toBe("published");
 
-      // A third diverges from both shipped branches: both refuse it.
+      // A third diverges from both shipped branches: both refuse it. It
+      // keeps the system policies `migrations create` moved the app to.
+      const { encryption } = JSON.parse(
+        await readFile(join(project.dir, "jazz.app.json"), "utf8"),
+      ) as { encryption?: unknown };
       await project.write(
         app(tables("detail", sealed("a", "c"), ["title", "rank"]), {
+          encryption,
           history: {
             root: { tables: root },
             shipped: { tables: shipped },

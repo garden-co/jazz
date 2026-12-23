@@ -1,8 +1,6 @@
 //! Ordinary transaction reads retain their lifetime, snapshot and admitted staging.
 use crate::common;
-use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 use duplex_transport::duplex;
 use jazz::db::{
     CurrentRow, Db, DbConfig, DbIdentity, ReadOpts, ReadTier, RemoteLinkHint, block_on,
@@ -12,6 +10,7 @@ use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 use jazz::tx::DurabilityTier;
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -635,7 +634,10 @@ mod ledger {
             matches!(
                 requests.as_slice(),
                 [SyncMessage::Read {
-                    span: ReadSpan::Once { at: None },
+                    span: ReadSpan::Once {
+                        at: None,
+                        mode: None
+                    },
                     ..
                 }]
             ),
@@ -653,10 +655,11 @@ mod ledger {
         };
 
         assert!(poll(second.as_mut()).is_pending());
+        // This transport advertises no features. The original pinned request still works.
         let requests = link.requests(&alice);
         assert!(matches!(
             requests.as_slice(),
-            [SyncMessage::Read { span: ReadSpan::Once { at: Some(at) }, .. }] if *at == first.through
+            [SyncMessage::Read { span: ReadSpan::Once { at: Some(at), mode: None }, .. }] if *at == first.through
         ));
         link.reply(&bob, requests);
         block_on(alice.tick()).unwrap();
@@ -879,7 +882,7 @@ mod ledger {
         );
         assert!(requests.iter().all(|request| matches!(
             request,
-            SyncMessage::Read { span: ReadSpan::Once { at: Some(at) }, .. } if *at == cut
+            SyncMessage::Read { span: ReadSpan::Once { at: Some(at), mode: None }, .. } if *at == cut
         )));
         link.reply(&bob, requests);
         block_on(alice.tick()).unwrap();

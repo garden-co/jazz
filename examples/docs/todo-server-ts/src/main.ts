@@ -112,8 +112,14 @@ export async function createServer(config: TodoServerConfig = {}): Promise<TodoS
       : sqlite({ path: dataPath, blobs: files() }),
     authenticate,
   });
-  // The backend's own database, with backend permissions.
-  const db = jazz.db;
+  // A client of that Jazz, in this process: its database acts with backend
+  // permissions, and `client.forUser` acts as a request's user. One for the
+  // server's lifetime.
+  const client = await jazz.createClient().catch(async (error: unknown) => {
+    await jazz.close();
+    throw error;
+  });
+  const db = client.db;
   // #endregion context-setup-ts-backend
 
   // Create Express app
@@ -202,16 +208,16 @@ export async function createServer(config: TodoServerConfig = {}): Promise<TodoS
   app.get("/todos/as/:userId", async (req: Request, res: Response, next: NextFunction) => {
     try {
       const request = toRequest(req);
-      const account = await jazz.accountFor(request);
-      if (!account) {
+      const session = await jazz.sessionFor(request);
+      if (!session?.user) {
         res.status(401).json({ error: "Unauthorized" });
         return;
       }
-      if (account !== req.params.userId) {
+      if (session.user !== req.params.userId) {
         res.status(403).json({ error: "Account mismatch" });
         return;
       }
-      const userDb = await jazz.forReqUser(request);
+      const userDb = await client.forUser(session);
       const todos = await userDb.all(schemaApp.todos);
       res.json(todos);
     } catch (e) {
@@ -325,9 +331,7 @@ export async function createServer(config: TodoServerConfig = {}): Promise<TodoS
   return {
     app,
     db,
-    shutdown: async () => {
-      await jazz.close();
-    },
+    shutdown: () => jazz.close(),
   };
 }
 

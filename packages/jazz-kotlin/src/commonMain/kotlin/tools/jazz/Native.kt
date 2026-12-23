@@ -26,6 +26,11 @@ public interface Native : AutoCloseable {
     ): () -> Unit
 
     /** [all] at a read tier: `local`, `localFirst` or `remote`. */
+    public fun allAsOf(queryJson: String, asOfMs: Long): String =
+        throw JazzException.Refused("This native core cannot read as of a past time")
+    public fun oneAsOf(queryJson: String, asOfMs: Long): String =
+        throw JazzException.Refused("This native core cannot read as of a past time")
+
     public fun allAt(queryJson: String, tier: String): String = all(queryJson)
     public fun oneAt(queryJson: String, tier: String): String? = one(queryJson)
 
@@ -139,7 +144,49 @@ public interface Native : AutoCloseable {
          */
         public fun openWithStore(configJson: String, store: PrivateStore, tokens: ((String) -> String?)?): Native =
             throw JazzException.NotSupported("end-to-end encryption through this opener")
+
+        /**
+         * Opens a user-following session ([JazzSession]) from a session config JSON (the open
+         * config, with `"initial"` and `"linkGuest"`); [tokens] for the app's bearer, if any.
+         */
+        public fun openSession(configJson: String, tokens: ((String) -> String?)?): NativeSession =
+            throw JazzException.NotSupported("sessions through this opener")
     }
+}
+
+/**
+ * A user-following session of the native core, which [JazzSession] wraps:
+ * who is signed in, and a client ([jazz]) for them, replaced when the user
+ * changes. Its operations may be called from any thread.
+ */
+public interface NativeSession : AutoCloseable {
+    /** The session's snapshot as JSON: `{"status", "user"?, "clientEpoch", "error"?, "recovery"?}`. */
+    public fun snapshot(): String
+
+    /**
+     * A client for the user signed in now: [JazzException.NoUser] while
+     * there is none. Once the user changes it fails with [JazzException.Replaced].
+     * Closing it leaves the session open.
+     */
+    public fun jazz(): Native
+
+    /** Calls [onChange] with each snapshot, the current one first, then a closed notice when the session closes; returns a cancel. */
+    public fun watch(onChange: (String) -> Unit): () -> Unit
+
+    public fun refresh()
+    public fun createDeviceAccount()
+    public fun restoreDeviceAccount(key: String)
+    public fun reopenDeviceAccount()
+    public fun linkDeviceAccount()
+    public fun exportDeviceKey(): String
+    public fun signOut()
+    public fun retry()
+
+    /** As [Native.newCall], for the session's own operations. */
+    public fun newCall(): NativeCall? = null
+
+    /** Closes the session and its clients, once; later calls throw [JazzException.Closed]. */
+    override fun close()
 }
 
 /** A transaction of the native core: use it from one thread at a time, and end it with [commit] or [rollback]. */

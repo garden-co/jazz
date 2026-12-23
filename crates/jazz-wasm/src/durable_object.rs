@@ -1172,8 +1172,8 @@ mod core_host {
         self, AccountRoute, RouteAuthority, RouteBody, RouteContext,
     };
     use jazz_server::portable::admission::{
-        admit_by_core_secret, same_secret, SessionRevocation, UpgradeCredential,
-        WebSocketCredential, WebSocketPrelude,
+        admit_by_core_secret, same_secret, vouches_for_device_account, SessionRevocation,
+        UpgradeCredential, WebSocketCredential, WebSocketPrelude,
     };
     use jazz_server::portable::backend_signing_key;
     use jazz_server::portable::catalogue::{CatalogueIndex, DeploymentResponse};
@@ -1552,7 +1552,9 @@ mod core_host {
             let (state, admission, frames) = SocketAttachment::restore(bytes).map_err(js)?;
             if let Some(check) = &admission.revocation {
                 let mark = self.revocation_mark(&check.principal).map_err(js)?;
-                if accounts::session_revoked(mark, check.authenticated_at_ms) {
+                if accounts::session_revoked(mark, check.authenticated_at_ms)
+                    || self.stated_key_revoked(check).map_err(js)?
+                {
                     return Err(js("session revoked"));
                 }
             }
@@ -1711,7 +1713,7 @@ mod core_host {
                     now / 1000,
                     &|| encrypts,
                 ))
-                .map_err(|refusal| refusal.to_string())
+                .map_err(jazz_server::portable::admission::CoreSecretRefusal::from)
             };
             let admission = match admit_by_core_secret(&prelude, upgrade, &secret, now, &mut guest)
             {
@@ -1734,11 +1736,56 @@ mod core_host {
             let guest = (admission.credential == WebSocketCredential::Session)
                 .then_some(admission.identity);
             if let Some(revocation) = &revocation {
+                // A backend states a device account's session without what
+                // proved it: unless it vouches for the account, the stage
+                // takes it as Ed25519, as on native.
+                if revocation.is_device_account() {
+                    let vouched = vouches_for_device_account(
+                        &prelude.auth,
+                        admission.credential == WebSocketCredential::Backend,
+                    );
+                    match self.stated_admits(&revocation.principal, vouched) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return refused(error_frame(
+                                &jazz_server::portable::admission::CoreSecretRefusal::from(
+                                    jazz_server::portable::guest::GuestRefusal::PostQuantumRequired,
+                                )
+                                .into_wire(),
+                                client_features,
+                            ));
+                        }
+                        Err(error) => {
+                            return refused(error_frame(
+                                &jazz::wire::WireError::new(
+                                    jazz::wire::WireErrorCode::NotReady,
+                                    jazz::wire::WireRetry::Later,
+                                    error,
+                                ),
+                                client_features,
+                            ));
+                        }
+                    }
+                }
                 match self.revocation_mark(&revocation.principal) {
                     Ok(mark) if accounts::session_revoked(mark, revocation.authenticated_at_ms) => {
                         return refused(error_frame(&revoked(), client_features));
                     }
                     Ok(_) => {}
+                    Err(error) => {
+                        return refused(error_frame(
+                            &jazz::wire::WireError::new(
+                                jazz::wire::WireErrorCode::NotReady,
+                                jazz::wire::WireRetry::Later,
+                                error,
+                            ),
+                            client_features,
+                        ));
+                    }
+                }
+                match self.stated_key_revoked(revocation) {
+                    Ok(false) => {}
+                    Ok(true) => return refused(error_frame(&key_revoked(), client_features)),
                     Err(error) => {
                         return refused(error_frame(
                             &jazz::wire::WireError::new(
@@ -1771,6 +1818,14 @@ mod core_host {
             } else {
                 None
             };
+            if !link.thin {
+                if let Err(error) = core.admit_encryption_features(hello.features) {
+                    return refused(error_frame(
+                        &error.durable_object_refusal(),
+                        client_features,
+                    ));
+                }
+            }
             let open = if link.thin {
                 ServerCore::open_thin_session
             } else {
@@ -2389,6 +2444,17 @@ mod core_host {
         .with_reason(jazz::wire::WireErrorReason::Revoked)
     }
 
+    /// What a stated session of a retired device account key is told, as
+    /// native tells it.
+    fn key_revoked() -> jazz::wire::WireError {
+        jazz::wire::WireError::new(
+            jazz::wire::WireErrorCode::AuthFailed,
+            jazz::wire::WireRetry::Never,
+            "account identity revoked",
+        )
+        .with_reason(jazz::wire::WireErrorReason::Revoked)
+    }
+
     fn no_content() -> HttpAnswer {
         HttpAnswer {
             status: 204,
@@ -2653,6 +2719,46 @@ mod core_host {
         }
     }
 
+    /// The object's core, as the encryption account routes read it: no core
+    /// is a store with no schema, so no rows (position 0, no devices).
+    struct EncryptionCoreView<'a> {
+        core: Option<&'a ServerCore>,
+        /// The app's UUID, which its clients' key rows sign over.
+        app_id: String,
+        /// The settings the route set, told to the core once it answered.
+        told:
+            std::cell::Cell<Option<jazz_server::portable::encryption_settings::EncryptionSettings>>,
+    }
+
+    impl accounts::EncryptionCore for EncryptionCoreView<'_> {
+        fn accepted_through(&self) -> Result<u64, accounts::RegistryError> {
+            Ok(self.core.map_or(0, |core| core.db().accepted_through()))
+        }
+
+        fn device_key_counts(
+            &self,
+            environment: &str,
+            settings: &jazz_server::portable::encryption_settings::EncryptionSettings,
+        ) -> Result<
+            jazz_server::portable::encryption_key_counts::DeviceKeyCounts,
+            accounts::RegistryError,
+        > {
+            self.core.map_or(Ok(Default::default()), |core| {
+                jazz_server::portable::encryption_key_counts::device_key_counts(
+                    core.db(),
+                    &self.app_id,
+                    environment,
+                    settings,
+                )
+                .map_err(|error| accounts::RegistryError::Unavailable(error.to_string()))
+            })
+        }
+
+        fn tell(&self, settings: jazz_server::portable::encryption_settings::EncryptionSettings) {
+            self.told.set(Some(settings));
+        }
+    }
+
     impl DurableObjectCore {
         /// The route `path` names, if it exists and the request's secrets
         /// grant it.
@@ -2686,6 +2792,11 @@ mod core_host {
                 ("GET", "admin/migrations/graph" | "admin/bundles") | ("POST", "admin/bundles") => {
                     credentials.admin(&self.secret)?
                 }
+                (
+                    "POST",
+                    jazz_server::portable::history::ROUTE
+                    | jazz_server::portable::history::ERASE_ROUTE,
+                ) => credentials.admin(&self.secret)?,
                 ("GET", backend_signing_key::ROUTE) => credentials.admin(&self.secret)?,
                 #[cfg(feature = "durable-object-tests")]
                 (
@@ -2699,6 +2810,34 @@ mod core_host {
                 _ => return Err(not_found()),
             }
             Ok(route)
+        }
+
+        /// `jazz.truncateHistory` and `jazz.eraseRows`, as native's `POST
+        /// admin/history/truncate` and `POST admin/rows/erase`.
+        fn remove_rows(&mut self, erase: bool, body: &[u8]) -> HttpAnswer {
+            use jazz::tools::transport_error::ErrorResponse;
+            use jazz_server::portable::history::{refusal_status, RowsRequest, RowsResponse};
+            let request = match serde_json::from_slice::<RowsRequest>(body) {
+                Ok(request) => request,
+                Err(error) => return refusal(400, ErrorResponse::bad_request(error.to_string())),
+            };
+            let Some(core) = self.core.as_mut() else {
+                return refusal(503, ErrorResponse::internal("no admitted schema"));
+            };
+            let db = core.db();
+            let result: Result<RowsResponse, jazz::db::Error> = if erase {
+                jazz::db::block_on(db.erase_rows(&request.table, &request.rows())).map(Into::into)
+            } else {
+                jazz::db::block_on(db.truncate_history(&request.table, &request.rows()))
+                    .map(Into::into)
+            };
+            match result {
+                Ok(response) => answer(200, response),
+                Err(error) => match refusal_status(&error) {
+                    400 => refusal(400, ErrorResponse::bad_request(error.message)),
+                    status => refusal(status, ErrorResponse::internal(error.message)),
+                },
+            }
         }
 
         fn serve(
@@ -2737,6 +2876,10 @@ mod core_host {
                     Ok(index) => answer(200, published_bundles(&index)),
                     Err(error) => refusal(500, ErrorResponse::internal(error)),
                 },
+                ("POST", jazz_server::portable::history::ROUTE) => self.remove_rows(false, body),
+                ("POST", jazz_server::portable::history::ERASE_ROUTE) => {
+                    self.remove_rows(true, body)
+                }
                 // The core secret is configured and outlives every
                 // deployment, so the key derives from it (jazz#5553).
                 ("GET", backend_signing_key::ROUTE) => HttpAnswer {
@@ -2813,6 +2956,34 @@ mod core_host {
             Ok(storage)
         }
 
+        /// Whether the stage admits a device-account session the backend
+        /// states, vouching for it or not.
+        fn stated_admits(
+            &mut self,
+            principal: &jazz::account_registry::Principal,
+            vouched: bool,
+        ) -> Result<bool, String> {
+            let storage = self.registry()?;
+            jazz::db::block_on(jazz_server::portable::device_account_keys::stated_admits(
+                &storage, principal, vouched,
+            ))
+            .map_err(|error| error.to_string())
+        }
+
+        /// Whether a stated session is a device account's whose key was
+        /// retired, as native checks it.
+        fn stated_key_revoked(&mut self, session: &SessionRevocation) -> Result<bool, String> {
+            if !session.is_device_account() {
+                return Ok(false);
+            }
+            let storage = self.registry()?;
+            accounts::identity_revoked(jazz::db::block_on(accounts::login(
+                &storage,
+                &session.principal,
+            )))
+            .map_err(|error| error.to_string())
+        }
+
         /// The revocation mark of `principal`'s sessions, if any.
         fn revocation_mark(
             &mut self,
@@ -2824,10 +2995,33 @@ mod core_host {
         }
 
         /// After an assignment may have changed: end every guest socket
-        /// whose identity no longer holds its account, as native ends it.
+        /// whose identity no longer holds its account, and every stated
+        /// device account's whose key was retired, as native ends them.
         fn recheck_guests(&mut self, storage: &jazz::storage::Storage<ObjectSql>) {
             use jazz::wire::{WireError, WireErrorCode, WireRetry};
             for state in self.sockets.values_mut() {
+                if let Some(stated) = state
+                    .revocation
+                    .as_ref()
+                    .filter(|stated| stated.is_device_account())
+                {
+                    let ends = match accounts::identity_revoked(jazz::db::block_on(
+                        accounts::login(storage, &stated.principal),
+                    )) {
+                        Ok(false) => None,
+                        Ok(true) => Some(key_revoked()),
+                        Err(_) => Some(WireError::new(
+                            WireErrorCode::NotReady,
+                            WireRetry::Later,
+                            "account registry unavailable",
+                        )),
+                    };
+                    if let Some(error) = ends {
+                        state.held.clear();
+                        state.held_bytes = 0;
+                        state.failed.get_or_insert(error);
+                    }
+                }
                 let Some(identity) = state.guest else {
                     continue;
                 };
@@ -2881,7 +3075,12 @@ mod core_host {
                 return refusal(500, ErrorResponse::internal("the app id is not a UUID"));
             };
             let encrypts = self.encrypts();
-            let (reply, effects) = jazz::db::block_on(accounts::serve(
+            let core = EncryptionCoreView {
+                core: self.core.as_ref(),
+                app_id: app_id.to_string(),
+                told: std::cell::Cell::new(None),
+            };
+            let (reply, effects) = jazz::db::block_on(accounts::serve_with_core(
                 &storage,
                 route,
                 body,
@@ -2891,7 +3090,13 @@ mod core_host {
                     fresh_id: &mut uuid::Uuid::new_v4,
                     encrypts: &|| encrypts,
                 },
+                &core,
             ));
+            // A stage the backend set reaches the core's clients on its
+            // next tick.
+            if let (Some(settings), Some(core)) = (core.told.take(), self.core.as_mut()) {
+                core.set_encryption_settings(settings);
+            }
             if effects.assignments_changed {
                 self.recheck_guests(&storage);
             }

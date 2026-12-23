@@ -21,8 +21,7 @@
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -411,9 +410,9 @@ impl World {
                 } else {
                     block_on(self.server.begin_serializable(id)).unwrap();
                 }
-                let identity = WriteIdentity::Session(who);
+                let identity = WriteIdentity::session(who, Default::default());
                 for write in writes {
-                    let staged = stage(&self.server, id, write, identity);
+                    let staged = stage(&self.server, id, write, identity.clone());
                     if let Err(error) = staged {
                         let _ = self.server.abandon_transaction_handle(id);
                         return Err(error);
@@ -901,7 +900,7 @@ fn an_existing_project_s_creator_is_added_by_an_updater() {
             project_cells("old"),
             InsertOptions {
                 row_id: Some(project),
-                identity: WriteIdentity::Session(alice()),
+                identity: WriteIdentity::session(alice(), Default::default()),
                 ..Default::default()
             },
         ))
@@ -1335,7 +1334,7 @@ fn the_creator_clause_names_the_branch_the_unit_inserted() {
             project_cells("p"),
             InsertOptions {
                 row_id: Some(project),
-                identity: WriteIdentity::Session(alice()),
+                identity: WriteIdentity::session(alice(), Default::default()),
                 target: branch(on),
                 ..Default::default()
             },
@@ -1352,7 +1351,7 @@ fn the_creator_clause_names_the_branch_the_unit_inserted() {
                 ("ws".to_owned(), ws(on)),
             ]),
             InsertOptions {
-                identity: WriteIdentity::Session(alice()),
+                identity: WriteIdentity::session(alice(), Default::default()),
                 ..Default::default()
             },
         ))
@@ -1419,7 +1418,7 @@ fn a_delete_judges_the_row_as_it_stood_before_the_unit() {
         },
     )))
     .unwrap();
-    let as_alice = || WriteIdentity::Session(alice());
+    let as_alice = || WriteIdentity::session(alice(), Default::default());
     let owned_by = |who| BTreeMap::from([("owner".to_owned(), account(who))]);
 
     // Bob owns the row before the unit; Alice makes herself the owner and

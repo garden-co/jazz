@@ -92,6 +92,57 @@ fn restore(db: &Db, id: RowUuid) {
     block_on(db.restore("notes", id, None, Default::default())).unwrap();
 }
 
+#[test]
+fn replacement_restore_preserves_the_deleted_rows_partition() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("workspaces")
+                    .root()
+                    .column("name", ColumnType::Text),
+            )
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .fk_column("workspace", "workspaces")
+                    .routed_by("workspace")
+                    .column("title", ColumnType::Text),
+            )
+            .build(),
+    );
+    let db = open(schema, 1, alice());
+    let note = row(1);
+    let cells = |tenant: u8, text: &str| {
+        let mut cells = title(text);
+        cells.insert("workspace".into(), Value::Uuid(row(tenant).0));
+        cells
+    };
+    block_on(db.insert(
+        "notes",
+        cells(2, "original"),
+        jazz::db::InsertOptions {
+            row_id: Some(note),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    delete(&db, note);
+    let error = block_on(db.restore("notes", note, Some(cells(3, "moved")), Default::default()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot change the partition key"),
+        "{error}"
+    );
+    block_on(db.restore(
+        "notes",
+        note,
+        Some(cells(2, "restored")),
+        Default::default(),
+    ))
+    .unwrap();
+}
+
 fn deleted() -> ReadOpts {
     ReadOpts {
         read_view: ReadViewSpec {
@@ -840,16 +891,14 @@ fn an_offline_edit_of_a_row_deleted_meanwhile_applies_and_leaves_it_deleted() {
         title("again"),
         Default::default(),
     ))
-    .err()
-    .expect("alice holds the deletion");
+    .expect_err("alice holds the deletion");
     assert!(
         refused.message.contains("row already deleted"),
         "{}",
         refused.message
     );
     let refused = block_on(synced.alice.delete("notes", row(1), Default::default()))
-        .err()
-        .expect("alice holds the deletion");
+        .expect_err("alice holds the deletion");
     assert!(
         refused.message.contains("row already deleted"),
         "{}",

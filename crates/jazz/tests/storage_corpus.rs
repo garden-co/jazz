@@ -21,8 +21,7 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -286,7 +285,7 @@ fn insert_as(
         cells(values),
         InsertOptions {
             row_id: Some(id),
-            identity: WriteIdentity::Session(by),
+            identity: WriteIdentity::session(by, Default::default()),
             updated_at_ms: at(n),
             ..Default::default()
         },
@@ -307,7 +306,7 @@ fn update_as(
         id,
         cells(values),
         UpdateOptions {
-            identity: WriteIdentity::Session(by),
+            identity: WriteIdentity::session(by, Default::default()),
             updated_at_ms: at(n),
             ..Default::default()
         },
@@ -571,7 +570,7 @@ fn produce_sqlite_storage_corpus_v1() {
             cells(&[("name", string("From the future"))]),
             InsertOptions {
                 row_id: Some(project(7)),
-                identity: WriteIdentity::Session(user(3)),
+                identity: WriteIdentity::session(user(3), Default::default()),
                 updated_at_ms: Some(FAR_FUTURE_MS),
                 ..Default::default()
             },
@@ -927,6 +926,54 @@ fn reading_and_ticking_the_pinned_client_store_writes_no_commit_seq_row() {
             .unwrap()
     };
     assert_eq!(row, None);
+}
+
+/// The pinned client's `_jazz_withheld` predates markers' positions (its
+/// table has no `at`). Opening and reading it, its draft view included,
+/// leaves the table as it was: the column comes with the first marker
+/// that has a position, never with an open (time-travel reads). Its
+/// marker, without a position, still hides the row it names.
+#[test]
+fn reading_the_pinned_client_store_leaves_its_withheld_markers_unpositioned() {
+    let dir = scratch("withheld-unpositioned");
+    let client_path = install(CLIENT_FILE, CLIENT_SHA256, &dir);
+    let table_sql = || -> (String, i64, bool) {
+        let conn = rusqlite::Connection::open(&client_path).unwrap();
+        let sql = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = '_jazz_withheld'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let markers = conn
+            .query_row("SELECT count(*) FROM _jazz_withheld", [], |r| r.get(0))
+            .unwrap();
+        let positioned = conn
+            .query_row(
+                "SELECT count(*) > 0 FROM pragma_table_info('_jazz_withheld') WHERE name = 'at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (sql, markers, positioned)
+    };
+    let before = table_sql();
+    assert!(!before.2, "the pinned table has no position column");
+    assert_eq!(before.1, 1);
+    {
+        let client = open_client(&client_path);
+        let mut view = draft_view();
+        view.tier = ReadTier::LocalOnly;
+        assert_eq!(
+            rows(&client, Query::from("drafts").select(["title"]), view).unwrap(),
+            vec![expect(draft(1), &[("title", string("On a branch"))])]
+        );
+        for _ in 0..3 {
+            block_on(client.tick()).unwrap();
+        }
+    }
+    assert_eq!(table_sql(), before);
 }
 
 #[test]

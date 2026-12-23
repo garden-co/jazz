@@ -15,7 +15,6 @@ use super::super::records::account::{
     DeviceProof, DeviceRequest, approval_signed_bytes, challenge_signed_bytes, nonce_commitment,
     proof_signed_bytes,
 };
-use super::super::signing;
 use super::ledger::{PrivateAccountLedger, PublicAccountLedger};
 use super::replay::{AccountReplay, AccountState};
 
@@ -122,7 +121,6 @@ pub fn verify_private(
     {
         return Err(ProtocolError::InconsistentEvidence);
     }
-    let registry = replay.registry();
     let application = replay.application();
     let account_id = &state.account_id;
     let requests = Requests {
@@ -217,9 +215,10 @@ pub fn verify_private(
         ) else {
             continue;
         };
-        if !signing::verify(
-            registry,
+        if !replay.verify_device_signature(
+            &challenge.row.signer_id,
             &signer.keys.signing_key(),
+            challenge.position,
             &challenge_bytes,
             &challenge.row.signature,
         )? {
@@ -243,14 +242,16 @@ pub fn verify_private(
         ) else {
             continue;
         };
-        if !signing::verify(
-            registry,
+        if !replay.verify_device_signature(
+            &recipient.id,
             &recipient.keys.signing_key(),
+            proof.position,
             &proof_bytes,
             &proof.row.signature,
-        )? || !signing::verify(
-            registry,
+        )? || !replay.verify_device_signature(
+            &approval.row.signer_id,
             &signer.keys.signing_key(),
+            position,
             &approval_bytes,
             &approval.row.signature,
         )? {
@@ -306,9 +307,10 @@ pub fn verify_private(
             })
         });
         if !complete
-            || !signing::verify(
-                registry,
+            || !replay.verify_device_signature(
+                &successor.row.columns.signer_id,
                 &signer.keys.signing_key(),
+                position,
                 &bytes,
                 &successor.row.signature,
             )?

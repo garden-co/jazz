@@ -1,18 +1,22 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, matchesGlob, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
-import { describe, expect, it } from "vitest";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
+import { afterAll, describe, expect, it } from "vitest";
+
+const api = new API();
+afterAll(() => api.close());
 
 const packageRoot = fileURLToPath(new URL("..", import.meta.url));
 const srcRoot = fileURLToPath(new URL(".", import.meta.url));
 
-/** Shipped sources: what `tsc` compiles into dist/ (see tsconfig.json's excludes). */
+/** Shipped sources: what `tsrs` compiles into dist/ (see tsconfig.json's excludes). */
 function shippedSources(dir = srcRoot): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = `${dir}/${entry.name}`;
     if (entry.isDirectory()) {
-      // tsc's `src/**/*` skips dot-directories (scratch dirs, caches).
+      // tsrs's `src/**/*` skips dot-directories (scratch dirs, caches).
       const unshipped =
         entry.name.startsWith(".") ||
         /^(fixtures|__fixtures__|__typecheck__|testing|client-tests)$/.test(entry.name);
@@ -25,7 +29,9 @@ function shippedSources(dir = srcRoot): string[] {
 }
 
 function distPath(path: string): string {
-  return `./dist/${relative(srcRoot, path).replace(/\.tsx?$/, ".js")}`;
+  // svelte-package emits src/svelte into dist/src.
+  const output = relative(srcRoot, path).replace(/^svelte[\\/]/, "src/");
+  return `./dist/${output.replace(/\.tsx?$/, ".js")}`;
 }
 
 /**
@@ -34,7 +40,8 @@ function distPath(path: string): string {
  * bundlers still run a listed module that an included module imports.
  */
 function topLevelEffects(path: string, listed: (distPath: string) => boolean = () => false) {
-  const file = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+  using parsed = api.createSourceFile(path, readFileSync(path, "utf8"));
+  const file = parsed.sourceFile;
   return file.statements.flatMap((statement) => {
     if (ts.isImportDeclaration(statement)) {
       if (statement.importClause) return [];
@@ -151,7 +158,8 @@ function isNamePath(node: ts.Expression): boolean {
  * Function bodies don't run on import, so they're skipped.
  */
 function initializerCalls(path: string): string[] {
-  const file = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+  using parsed = api.createSourceFile(path, readFileSync(path, "utf8"));
+  const file = parsed.sourceFile;
   const calls: string[] = [];
   const visit = (node: ts.Node) => {
     if (ts.isFunctionLike(node) || ts.isClassExpression(node)) return;
@@ -165,7 +173,7 @@ function initializerCalls(path: string): string[] {
           : callee.getText(file),
       );
     }
-    ts.forEachChild(node, visit);
+    node.forEachChild(visit);
   };
   for (const statement of file.statements) {
     if (ts.isVariableStatement(statement)) {

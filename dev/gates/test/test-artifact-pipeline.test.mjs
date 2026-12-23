@@ -169,14 +169,18 @@ test("artifact lock cleans up after a real failure and termination signal", asyn
 
   for (const signal of ["SIGINT", "SIGTERM"]) {
     const signalLock = join(fixture, `signal-lock-${signal}`);
+    // The lock runs its body only once its signal listeners are installed,
+    // so the body's `ready` line is the earliest moment a signal is
+    // handled; the lock file alone appears before them.
     const running = childWithLock(
       signalLock,
-      "await withArtifactBuildLock(() => new Promise(() => setInterval(() => {}, 1000)));",
+      "await withArtifactBuildLock(() => { console.log('ready'); return new Promise(() => setInterval(() => {}, 1000)); });",
     );
-    await waitFor(() => existsSync(signalLock), "signal child did not acquire lock");
-    // The receipt is written just before the signal listeners; give the
-    // subprocess one event-loop turn to install them before injecting a signal.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor(
+      () => running.output().includes("ready\n"),
+      "signal child did not install its signal listeners",
+    );
+    assert.equal(existsSync(signalLock), true);
     running.child.kill(signal);
     const terminated = await running.closed;
     assert.equal(terminated.signal, signal);

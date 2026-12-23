@@ -128,7 +128,7 @@ impl EventQueue {
         }
     }
 
-    pub(super) fn push_back(&mut self, event: SubscriptionEvent, table: &str) {
+    fn push_back(&mut self, event: SubscriptionEvent, table: &str) {
         if let SubscriptionEvent::Delta { settled, tier, .. } = &event
             && let Some(stale) = &mut self.stale
         {
@@ -668,8 +668,8 @@ struct RootPlans {
 
 const ROOT_PLANS_MAX: usize = 32;
 
-/// `prepared` narrowed to the root rows `ids` (as a root filter, unordered
-/// and unbounded): a re-check's query.
+/// Recheck the changed root rows without a limit. A cursor needs the
+/// original order to decide which side of its boundary each row falls on.
 fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
     let mut prepared = prepared.clone();
     prepared.query.filters.push(crate::query::Predicate::In(
@@ -679,7 +679,9 @@ fn narrowed_to(prepared: &PreparedQuery, ids: &[Value]) -> PreparedQuery {
             .map(crate::query::Operand::Literal)
             .collect(),
     ));
-    prepared.query.order_by.clear();
+    if prepared.query.after.is_none() {
+        prepared.query.order_by.clear();
+    }
     prepared.query.limit = None;
     prepared
 }
@@ -724,7 +726,7 @@ impl HeldRows {
 }
 
 /// Rows of a result whose sizes estimate its bytes.
-pub(super) const HELD_BYTES_SAMPLE: usize = 8;
+const HELD_BYTES_SAMPLE: usize = 8;
 
 /// A result's held rows and their estimated bytes, from up to
 /// [`HELD_BYTES_SAMPLE`] rows spread over it.
@@ -885,6 +887,12 @@ impl Group {
         &self.prepared.query
     }
 
+    /// What it takes to run this group's read again: its prepared query,
+    /// its reader and its read (view, cut).
+    pub(super) fn rerun(&self) -> (PreparedQuery, Option<AuthorSubject>, ReadSpec) {
+        (self.prepared.clone(), self.identity, self.read.clone())
+    }
+
     fn live(&self) -> bool {
         self.members.iter().any(|m| m.queue.strong_count() > 0)
     }
@@ -954,6 +962,19 @@ pub(super) struct Fanout {
 /// creator's account, not the stored code: a reader may have no code when
 /// it subscribes, and an account has one code per login identity.
 const CREATOR_KEY: &str = "$createdBy";
+
+/// A gone row's image as the stored values its cells name, to match it
+/// against correlations and policy evidence; `None` (undecided: every
+/// group the table may change wakes) when a cell is chunked. A chunked
+/// cell names no stored value (jazz#6591), and the cell the row held may
+/// be gone with it; a gone row past the inline limit only re-runs more.
+fn gone_cells(image: &crate::db::sync::Image) -> Option<Vec<(String, Sql)>> {
+    image
+        .cells
+        .iter()
+        .map(|(column, cell)| Some((column.clone(), Sql::try_from(cell).ok()?)))
+        .collect()
+}
 
 /// The canonical form of a stored SQL value, for watch matching.
 fn canon(value: &Sql) -> String {
@@ -1306,7 +1327,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .to_owned();
         // With relations, the watches must also allow it: decided at each
         // refresh (`Group::rechecks`), as `refresh_where` rebuilds them.
-        let recheck = recheckable(&prepared.query, &root, &read, compiled);
+        // The incremental recheck keys rows by ID alone. A page over all
+        // branches may hold two occurrences of the same ID at different positions.
+        let branched_page = (prepared.query.after.is_some() || prepared.query.limit.is_some())
+            && prepared
+                .source_schema(&self.owner())
+                .tables
+                .get(&prepared.query.table)
+                .is_some_and(|table| !table.branch_by.is_empty());
+        let recheck = !branched_page && recheckable(&prepared.query, &root, &read, compiled);
         let branches = view_branches(
             prepared.schema.as_ref().unwrap_or(&self.owner()),
             &read,
@@ -1511,7 +1540,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
-    fn compile_tracked(
+    pub(super) fn compile_tracked(
         &self,
         prepared: &PreparedQuery,
         identity: Option<AuthorSubject>,
@@ -1529,7 +1558,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 namespace,
             )
             .compile_query(&prepared.query, read.include_deleted)?;
-        self.refuse_latest_only_cut(&compiled, read)?;
+        self.refuse_unanswerable_read(&compiled, read)?;
         let used = claims.used.get() || policy.as_ref().is_some_and(|p| p.used.get());
         Ok((compiled, used))
     }
@@ -1629,7 +1658,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // What the read policies of every table read (the root's, applied
         // by its SQL; the relations', applied by `compile_children`; the
         // joins'), and how each `EXISTS` bounds the rows it can see.
+        // A history read is gated by the table's history rule (SPEC 7.6;
+        // omitted, `allOf(hasCurrentAccess(), hasHistoricalAccess())`), not
+        // the root's read policy: neither the read policy's evidence nor its
+        // pin bounds which changes move it, so every table the rule reads
+        // (`compiled.tables`) is watched whole.
+        let history_rule = history_source_table(&query.table).is_some();
         let readers: BTreeSet<String> = std::iter::once(root.stored.clone())
+            .filter(|_| !history_rule)
             .chain(related.iter().cloned())
             .chain(structural.iter().cloned())
             .collect();
@@ -1653,6 +1689,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // result.
             let policies = schema.policy_schema();
             let policy_root_key = identity
+                .filter(|_| !history_rule)
                 .and_then(|author| self.read_sessions(prepared, Some(author)).0)
                 .filter(|s| !s.system)
                 .and_then(|session| {
@@ -2065,10 +2102,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 if !columns.contains(column) {
                     continue;
                 }
+                // A chunked cell names no stored value, and the cell the
+                // row held may be gone with it: every live query keyed on
+                // the column wakes (a key on it is rare, and waking more
+                // is only a re-run, never a stale result).
+                let Ok(value) = Sql::try_from(cell) else {
+                    for ((t, c, _), groups) in &self.fan.borrow().keys {
+                        if *t == image.table && c == column {
+                            wake(groups, &image.table, row, &image.key);
+                        }
+                    }
+                    continue;
+                };
                 if let Some(groups) = self.fan.borrow().keys.get(&(
                     image.table.clone(),
                     column.to_owned(),
-                    canon(&Sql::from(cell)),
+                    canon(&value),
                 )) {
                     wake(groups, &image.table, row, &image.key);
                 }
@@ -2169,15 +2218,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         for image in &gone {
             if self.fan.borrow().related.contains_key(&image.table) {
-                let cells: Vec<(String, Sql)> = image
-                    .cells
-                    .iter()
-                    .map(|(column, cell)| (column.clone(), Sql::from(cell)))
-                    .collect();
+                let cells = gone_cells(image);
                 related(
                     &image.table,
                     RowUuid::from_bytes(image.id),
-                    Some(std::slice::from_ref(&cells)),
+                    cells.as_ref().map(std::slice::from_ref),
                 );
             }
         }
@@ -2227,12 +2272,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         for image in &gone {
             if self.fan.borrow().evidence.contains_key(&image.table) {
-                let cells: Vec<(String, Sql)> = image
-                    .cells
-                    .iter()
-                    .map(|(column, cell)| (column.clone(), Sql::from(cell)))
-                    .collect();
-                evident(&image.table, Some(std::slice::from_ref(&cells)), true);
+                let cells = gone_cells(image);
+                evident(&image.table, cells.as_ref().map(std::slice::from_ref), true);
             }
         }
         self.fan.borrow().stats.borrow_mut().unevidenced += unread;
@@ -3324,6 +3365,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return;
         };
         let policies = schema.policy_schema();
+        // Checked with the claims the result is read with.
+        let reader = group.identity.map(|author| Principal {
+            author,
+            claims: group
+                .prepared
+                .fixed_claims_for(author)
+                .cloned()
+                .map(Arc::new),
+        });
         for out in updated {
             let Some(before) = prior.get(&out.row.id) else {
                 continue;
@@ -3380,7 +3430,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         out.row.id,
                         column,
                         (from, to),
-                        group.identity,
+                        reader.as_ref(),
                         policies,
                     )
                     .await
@@ -3460,7 +3510,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         let was_awaiting = std::mem::take(&mut group.awaiting);
         group.set_unreadable(unreadable);
-        if let Some(mut event) = diff(&group.rows, &rows) {
+        if let Some(mut event) = diff(&group.rows, &rows, &group.unreadable) {
             self.add_splices(group, &prior, &mut event).await;
             group.push(event);
         } else if was_awaiting {
@@ -4492,6 +4542,7 @@ pub(crate) fn view_masks<'t>(
             base_cut: None,
         }),
         cut: view.base_cut.clone(),
+        in_transaction: read.in_transaction,
         splices: Vec::new(),
         local_only: read.local_only,
     };
@@ -4651,13 +4702,22 @@ fn new_version(prior: &CurrentRow, row: &CurrentRow) -> bool {
     prior.seq != row.seq && (prior.seq.accepted() || !row.seq.accepted())
 }
 
-fn diff(before: &[CurrentRow], after: &[CurrentRow]) -> Option<SubscriptionEvent> {
+fn diff(
+    before: &[CurrentRow],
+    after: &[CurrentRow],
+    unreadable: &Arc<[UnreadableRow]>,
+) -> Option<SubscriptionEvent> {
     let old: HashMap<RowKey, (usize, &CurrentRow)> = before
         .iter()
         .enumerate()
         .map(|(i, row)| (row_key(row), (i, row)))
         .collect();
     let new: BTreeSet<RowKey> = after.iter().map(row_key).collect();
+    // Branch-local rows can share a public result key. An ID-keyed patch
+    // cannot address those occurrences individually; publish their ordered page.
+    if old.len() != before.len() || new.len() != after.len() {
+        return (before != after).then(|| opening(after, unreadable));
+    }
     let moved = moved_rows(before, after, &new);
     let mut added = Vec::new();
     let mut updated = Vec::new();
@@ -4967,6 +5027,8 @@ impl EvidenceWalk<'_> {
                 list.iter().all(|p| self.walk(p, table, own, outer))
             }
             PolicyExpr::Not(inner) => self.walk(inner, table, own, outer),
+            // History-rule nodes: no read policy holds them.
+            PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => false,
             PolicyExpr::Cmp {
                 column: c,
                 value: v,

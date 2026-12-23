@@ -2,13 +2,11 @@ import type { ColumnDescriptor, ColumnType } from "jazz-tools";
 import { parseSignedBigInt64 } from "./parse-signed-bigint.js";
 import { stringifyForPresentation } from "../../utility/presentation-serialization.js";
 
-export type MutationFormMode = "edit" | "insert";
+export type MutationFieldReadOnlyReason = "binary" | "encrypted" | null;
 
-export type MutationFieldReadOnlyReason = "binary" | null;
-
-export interface MutationFormField {
-  column: ColumnDescriptor;
-  readOnlyReason: MutationFieldReadOnlyReason;
+/** Whether the backend's Inspector API marks `column` as encrypted: it holds no keys to read or write it. */
+export function isEncryptedColumn(column: ColumnDescriptor): boolean {
+  return (column as { encrypted?: boolean }).encrypted === true;
 }
 
 /** Parse `true`/`1` or `false`/`0` (case-insensitive); anything else is `null`. */
@@ -26,15 +24,9 @@ function isBinaryColumnType(columnType: ColumnType): boolean {
 }
 
 export function getFieldReadOnlyReason(column: ColumnDescriptor): MutationFieldReadOnlyReason {
+  if (isEncryptedColumn(column)) return "encrypted";
   if (isBinaryColumnType(column.column_type)) return "binary";
   return null;
-}
-
-export function buildMutationFormFields(columns: ColumnDescriptor[]): MutationFormField[] {
-  return columns.map((column) => ({
-    column,
-    readOnlyReason: getFieldReadOnlyReason(column),
-  }));
 }
 
 export function parseMutationFieldValue(columnType: ColumnType, valueText: string): unknown {

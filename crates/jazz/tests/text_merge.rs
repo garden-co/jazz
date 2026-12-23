@@ -11,8 +11,7 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -86,6 +85,7 @@ fn schema() -> JazzSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
         },

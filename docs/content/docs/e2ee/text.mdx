@@ -1,0 +1,138 @@
+---
+title: Encrypted Text
+description: "Encrypt text columns that merge concurrent edits, and what the server still sees."
+languageTabs: backend
+---
+
+A [mergeable text column](/docs/writing/text) keeps both people's edits when they change the same
+text at once. You can encrypt one: declare a text strategy on an encrypted `string` column. Your
+users' devices merge the edits, so the server never sees the text, and every device shows the
+same merged value a plain text column would.
+
+## Declare an encrypted text column
+
+Add `.merge("markdown")`, `.merge("text")` or `.merge("html")` to an encrypted `string` column, in
+either order. It can be optional.
+
+<include cwd lang="ts" meta='title="schema.ts"'>
+  ../examples/docs/e2ee-ts/schema.ts#e2ee-text-schema-ts
+</include>
+
+- Everyone who may update a row may save a merge of it, so give the table an `update` rule. A
+  member who may only read sees merged values, but the server refuses the merges they save.
+- An encrypted text column can't have `equality: true`, so you can't filter by it.
+- The strategy is part of how the column is encrypted. To change it later, add a new column and
+  copy the text over.
+
+## Read and write it like any string
+
+Read the column with a normal query, and write the whole value. To keep the other edits a user
+didn't see, pass the value the editor started from as `editedFrom`, as for any text column:
+
+<include cwd lang="ts">
+  ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-text-edit-ts
+</include>
+
+The [text field](/docs/writing/text#connecting-an-editor) and ProseMirror helpers work unchanged.
+
+## How merges work when the text is encrypted
+
+When two devices change the same text at once, the server can't merge what it can't read. Instead
+it decides, as it would for plain text, whether the later write needs a merge, and if so records
+that it does. Each device that reads the row then merges the edits itself and shows the result.
+Then one device that may update the row saves the merged value, encrypted, so the others don't
+need to merge it again:
+
+- Usually it's the device whose edit was merged, right after its write reaches the server.
+- A device that writes the row again saves the row's unsaved merges first.
+- Otherwise, a device that has the row open in a live query saves it after a few seconds.
+- A one-off read never saves a merge.
+
+Each merge is saved in a commit of its own, never inside your transaction, so it can't make your
+transaction fail.
+
+## What users see
+
+Every read shows the merged value, never one side of a merge. The only difference from a plain text
+column is when a device doesn't yet have the earlier versions it needs to merge:
+
+- The read leaves the row out and lists it in [`unreadableRows`](/docs/e2ee/getting-started#rows-this-device-cannot-read) with
+  the code `merge-pending`, as it does with `key-pending` while a key is on its way. The device
+  fetches the earlier versions, and a live query shows the row as soon as they arrive.
+- A read that can't leave rows out, such as one inside a serializable transaction, fails with
+  `merge-pending` instead.
+- Offline, a device merges what it already holds. A row whose earlier versions it never fetched
+  stays `merge-pending` until it's back online.
+- If a device can't decrypt a merge another device saved, it computes the merge itself from the
+  earlier versions instead, and reports `merge-resolution-unreadable`. Until it has those
+  versions, the row is `merge-pending`.
+
+<include cwd lang="ts">
+  ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-text-merge-pending-ts
+</include>
+
+A member who can read a [branch](/docs/recipes/drafts-and-branches) but not the row it copies from can't see
+that row's earlier versions, so they can't merge its edits themselves. They read the merge as it
+was saved, and the cell is `merge-pending` until a device saves one. That's usually right after the
+write, and a live query updates by itself when it arrives.
+
+Jazz also reports what happened as it goes, in `db.encryption.onReport` (`encryption.reports()` in
+Swift and Kotlin, `db.Encryption().Reports(ctx)` in Go, `take_reports()` in Rust):
+
+- `merge-fallback`: a merge would take too long, so the later write was kept whole, as a plain
+  text column does. The other edit stays in the row's history.
+- `merge-resolution-refused`: the server refused a merge this device saved, and this device won't
+  try that merge again. Devices keep showing the merge, computing it themselves, until one that may
+  update the row saves it.
+- `merge-mismatch`: a saved merge differs from the one this device computes. Jazz shows the saved
+  one. This check is off in apps and on in Jazz's own tests.
+- `merge-resolution-unreadable`: a merge another device saved doesn't decrypt on this device, so
+  this device computes it from the earlier versions instead.
+
+`db.encryption.mergeResolutionMetrics()` counts the merges this device has seen and saved, and how
+long the oldest unsaved one has been waiting, for your dashboards. It's `mergeResolutionMetrics()`
+in Swift and Kotlin, `MergeResolutionMetrics(ctx)` in Go and `merge_resolution_metrics()` in Rust.
+
+## Sizes and limits
+
+An encrypted text column is stored and synced as one value: each edit sends the whole encrypted
+text, and each device that merges reads the whole text. That suits notes and short documents. As a
+rough guide, estimated from our benchmarks of 1 KB to 875 KB notes with two or more writers:
+
+- With many people editing the same text at once, keep it to about 4 KB (about a page of prose).
+- With one or two people editing it, up to about 30 KB works well.
+- Longer documents, or documents many people edit live, aren't a good fit yet: they need
+  encrypted edits synced on their own, which Jazz doesn't do yet. Split a long document into
+  several rows, such as one per section, or keep it in a plain text column.
+
+Also:
+
+- Writing text splices, reading a range of the text and streaming a large document in pages aren't
+  supported on encrypted text columns yet. Live queries still get splices of the changes.
+- Every device that reads a merge no device has saved yet computes it. It keeps recent results in
+  memory, so it doesn't compute the same merge again on every read.
+- Store [anchors and ranges](/docs/writing/text#anchors-and-ranges) for an encrypted text column in
+  an encrypted column too, such as an encrypted JSON column. They contain words of the text around
+  them, so a plain column would show those words to the server.
+- Roll it out in order:
+  1. Upgrade your servers and relays first: a client of an app with an encrypted text column
+     refuses to connect to a server or relay that doesn't support encrypted text.
+  2. Release your app's clients on a Jazz version that supports it.
+  3. Deploy the column once clients on an older Jazz are gone. Mobile users may not update for a
+     while. From then on, an older client can't open the app at all, because it can't read the
+     schema. This can't be undone, even by dropping the column.
+
+## What the server sees
+
+The server still never sees the text and holds no key. For an encrypted text column it also learns:
+
+- that a write needed a merge, and when;
+- when the merge was saved, and by which user, which tells it that user was online with the row
+  open. A member who may only read the row tries to save a merge once, and the server refuses it,
+  which tells it the same about them;
+- how long each merged value is, which it would learn at the next write anyway, since an encrypted
+  value is as long as its text.
+
+A member who may update a row can save a wrong merge, as they could overwrite the text. The edits
+it was made from stay stored, so another device can check it. See
+[Encryption limits](/docs/e2ee/limits#what-the-server-can-do) for what the server can do in general.

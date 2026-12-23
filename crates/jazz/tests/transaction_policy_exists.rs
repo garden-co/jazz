@@ -77,7 +77,7 @@ fn schema() -> JazzSchema {
 
 fn session(author: AuthorSubject) -> InsertOptions {
     InsertOptions {
-        identity: WriteIdentity::Session(author),
+        identity: WriteIdentity::session(author, Default::default()),
         ..Default::default()
     }
 }
@@ -324,7 +324,7 @@ fn a_staged_row_is_no_evidence_for_its_own_check() {
         node,
         BTreeMap::from([("parent_id".to_owned(), uuid(node))]),
         jazz::db::UpdateOptions {
-            identity: WriteIdentity::Session(alice()),
+            identity: WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     ))
@@ -381,7 +381,7 @@ fn a_cycle_of_staged_rows_is_refused_at_commit() {
         x,
         BTreeMap::from([("parent_id".to_owned(), uuid(y))]),
         jazz::db::UpdateOptions {
-            identity: WriteIdentity::Session(alice()),
+            identity: WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     ))
@@ -400,7 +400,7 @@ fn a_cycle_of_staged_rows_is_refused_at_commit() {
 
 fn update_as(author: AuthorSubject) -> jazz::db::UpdateOptions {
     jazz::db::UpdateOptions {
-        identity: WriteIdentity::Session(author),
+        identity: WriteIdentity::session(author, Default::default()),
         ..Default::default()
     }
 }

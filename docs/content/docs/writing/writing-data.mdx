@@ -409,7 +409,8 @@ lasts. Both choices apply the initial mutation locally and upload it when connec
 
 A `global` wait fails early only when the client stops trying to reach Core: a
 protocol error, a closed client, or a credential the server refuses that nothing
-renews. Only an account context's refresh cycle and a device account's token the Db
+renews. A wait that closing the client ends rejects with `code: "closed"`; the
+write is kept and syncs the next time the app opens. Only an account context's refresh cycle and a device account's token the Db
 mints itself count as renewing a credential, so their waits outlast an expired
 token. With a static token or a backend secret, a refused credential ends the
 wait. To bound how long you wait, pass `timeoutMs`. The wait then rejects with
@@ -537,8 +538,14 @@ other's.
   from history) reloads too. If it loads the very same build again (a CDN that hasn't caught up, or
   a rollback to the previous build, which Jazz orders as older), it doesn't reload again in that tab's
   session: it waits as described above, and joins once the newer build's tabs have gone.
-- Builds Jazz can't order, because neither history contains the other (unrelated builds on one
-  origin) or one ships none, don't take the store from each other: the newer tab waits.
+- A build that [went back to an earlier schema version](/docs/schemas/migrations#going-back-to-an-earlier-version)
+  is newer than the one it went back from. If you then deploy the later version again unchanged, it is
+  the same build as before, which Jazz orders as older: its tabs reload once, then wait for tabs of the
+  build that went back to reload or close. After 30 seconds they report `held-by-another-tab`, and they
+  join on their own.
+- Builds Jazz can't order don't take the store from each other: the newer tab waits. That is so when
+  neither history contains the other (unrelated builds on one origin), when one ships none, or when both
+  ship the same versions and no migration leads from one build's version to the other's.
 
 To decide when the old tab reloads (after a "a new version is available" notice, or once a form is
 saved), pass `onNewerBuild` to `createJazzClient`. It gets the reload to call:
@@ -561,7 +568,8 @@ A brief drop shows as `connecting`, not `offline`, so a status badge doesn't fli
 In Node and React Native, `pendingUploads` includes transactions recovered from local storage after a
 restart. In the browser, each tab counts only the transactions it committed itself. Transactions
 recovered after a reload, or written by another tab, are uploaded by the shared worker and are not
-counted, and `db.waitForSync()` does not wait for them.
+counted, and `db.waitForSync()` does not wait for them. On a backend, every `Db` of one
+backend client reports the uploads of all of them.
 
 The framework bindings expose the same object: `useSyncStatus()` in React and React Native (from `jazz-tools/react-native`, also in Expo apps; the
 object), in Solid (an accessor) and in Vue (a ref), and `syncStatus()` in Svelte (a store, read as
@@ -655,11 +663,16 @@ Its event is not an `Error`: read `event.code` and `event.reason`, not `.message
 This includes mutations you did not wait for and mutations whose wait finished before a later
 rejection arrived.
 
-An event with code `outcome_unknown` is not a rejection: the thin client's connection ended for
-good before the server answered (after `refresh()` signed in someone else, `disconnect()` or
-`close()`), and the write may have been applied. Read the row again before you revert or retry it.
-An ordinary dropped socket doesn't cause this, since the thin client resends unanswered writes when
-it reconnects.
+An event with code `outcome_unknown` means that the write may have been applied. Read the row again
+before you revert or retry it. It has two causes:
+
+- The thin client's connection ended for good before the server answered (after `refresh()` signed in
+  someone else, `disconnect()` or `close()`). An ordinary dropped socket doesn't cause this, since the
+  thin client resends unanswered writes when it reconnects.
+- A local-first client had an unanswered update of a number, and the app's schema versions disagree on
+  whether that column is a counter. The client can't send the update again, because the server could
+  read "add 1" as "set to 1". `wait(...)` rejects with the same code. An update refused before it was
+  ever sent can have this code too.
 
 <Tabs groupId="jazz-environment" items={["TypeScript", "Effect"]} persist updateAnchor>
   <Tab value="TypeScript">
@@ -677,14 +690,41 @@ it reconnects.
 `onMutationError` returns an unsubscribe function. Without a listener, Jazz logs the rejection and
 keeps it so that a listener registered later can receive it.
 
-On a server, `jazz.db`, `jazz.forReqUser()` and `jazz.withAttribution()` from one `createJazz`
-share one runtime, but each rejection goes only to the `Db` that made the write. `jazz.db` and other
+Besides `code` and `reason`, the event says what was refused:
+
+- `rows`: the rows the rejected transaction wrote, as `{ table, id }`. These are the writer's own
+  writes, so naming them reveals nothing new. The list is empty when Jazz can't tell, for example
+  for a write refused locally before it got a row id.
+- `detail`: for a policy refusal (`code: "permission_denied"`), what the policy check said, e.g.
+  ``UPDATE policy (WITH CHECK) denied the new row in `todos` ``. It can name the table, the
+  operation (`INSERT`, `UPDATE`, `UPSERT`, `DELETE`, `RESTORE`) and the check that refused it
+  (`USING` or `WITH CHECK`), or say why no policy ran, e.g. `anonymous identities cannot write`. An
+  update of a row the writer may not read says
+  `read policy denied UPDATE on table todos: the row does not exist or the session may not read it`,
+  and a refusal decided on the whole transaction adds
+  `, on the state the whole transaction leaves behind`. It never shows a policy's conditions,
+  which part of a policy failed, or anything read from rows the writer can't read. A refused delete
+  reads the same whether or not the row exists. Use `detail` for logs and diagnostics, and branch on
+  `code`: its wording may change.
+
+To trace every rejection, including those a `wait(...)` already handled, pass
+`{ includeHandled: true }`. Those events have `handled: true`, and every other event has
+`handled: false`. Handled events go only to listeners that asked for them, and Jazz neither logs
+nor keeps them for later listeners.
+
+<include cwd lang="ts">
+  ../examples/docs/todo-client-localfirst-ts/src/docs-snippets.ts#writing-mutation-error-trace-ts
+</include>
+
+On a server, `client.db`, `client.forUser()` and `client.withAttribution()` from one client of your
+Jazz (`jazz.createClient()`) share one runtime, but each rejection goes only to the `Db` that
+made the write. `client.db` and other
 backend-wide `Db`s, which all write as the backend, share theirs. A per-request handler never sees
 another user's rejection, even one from another request by the same user, so it can forward what it
 gets to its requester. Rejections Jazz can't trace to the `Db`
-that made them go only to `jazz.db`: writes made while no listener was registered anywhere, and writes
+that made them go only to `client.db`: writes made while no listener was registered anywhere, and writes
 that were still in flight when the process stopped and are settled on restart. Those that arrive before
-`jazz.db` has a listener wait for its first one. Jazz keeps up to 256 of them and reports how many it
+`client.db` has a listener wait for its first one. Jazz keeps up to 256 of them and reports how many it
 dropped beyond that. A dropped or
-shut-down `Db` releases its listeners, so register long-lived listeners on `jazz.db`: a listener on a
+shut-down `Db` releases its listeners, so register long-lived listeners on `client.db`: a listener on a
 per-request `Db` stops firing once that `Db` is garbage-collected.

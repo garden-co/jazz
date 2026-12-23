@@ -1,0 +1,133 @@
+---
+title: Time Travel
+description: "Read your data as it was at a past time."
+---
+
+`db.allAsOf()` reads a query's rows as they were at a past time, once, from the server:
+
+```ts
+const { rows, asOf } = await db.allAsOf(
+  app.tasks.where({ projectId }).orderBy("title"),
+  new Date("2026-11-01T09:00:00Z"),
+);
+```
+
+It takes a `Date` or Unix milliseconds, and returns the rows with the time they were read as
+of. `db.oneAsOf()` returns the first matching row, or `null`:
+
+```ts
+const { row } = await db.oneAsOf(app.tasks.where({ id: taskId }), version.$acceptedAt);
+```
+
+Swift, Kotlin and Go take Unix milliseconds and return the server's answered time in milliseconds.
+
+```swift
+let query = JazzApp.tasks.query().where(JazzApp.tasks.projectId.eq(projectId))
+let (rows, answeredMs) = try await db.allAsOf(query, at: requestedMs)
+let (row, _) = try await db.oneAsOf(query, at: requestedMs)
+```
+
+```kotlin
+val query = Tasks.where(Tasks.projectId eq projectId)
+val (rows, answeredMs) = db.allAsOf(query, requestedMs)
+val (row, _) = db.oneAsOf(query, requestedMs)
+```
+
+```go
+query := jazzapp.Tasks.Query().Where(jazzapp.Tasks.ProjectID.Eq(projectID))
+rows, answeredMs, err := query.AllAsOf(ctx, db, requestedMs)
+if err != nil {
+    return err
+}
+row, _, err := query.OneAsOf(ctx, db, requestedMs)
+if err != nil {
+    return err
+}
+```
+
+A time reads the state after every commit the server accepted up to the end of that
+millisecond. So passing a version's `$acceptedAt` from [history](/docs/reading/history) reads
+that version, plus any later commit accepted in the same millisecond, to that row or any
+other. There is no way yet to read the state between two commits accepted in the same
+millisecond.
+
+The whole query is read at that time: filters and sorting see the rows as they were,
+including rows changed or deleted since. Rows created later don't show. A client can't
+yet read the past [with includes, relations or other tables](#what-a-client-cant-read-yet).
+
+## What it returns
+
+`asOf` is the requested time, or the time of the server's latest accepted commit when you
+ask for a later time. Show it in your UI ("as of 10:42:07") rather than the time you asked
+for.
+
+A read of the past is one-off. Subscriptions, [transactions](/docs/writing/transactions)
+and `db.all()` don't take an `asOf` option, and refuse it if you pass one. Branches work as
+usual: pass `branch` (and a live `base`) in the third argument.
+
+```ts
+const { rows } = await db.allAsOf(app.documents, lastWeek, { branch: "draft" });
+```
+
+## It needs the server
+
+The server answers every read of the past, whatever the client holds: a client keeps
+the versions it has seen, not the complete history, and its cache is left as it was. So
+`db.allAsOf()` waits for the server, as a [`"remote"` read](/docs/reading/loading-tiers) does.
+A local-only client or read tier refuses a historical read.
+
+A client returns only the rows the server's answer lists, even when it holds others as
+they were then. Connected to a server too old to read the past, it refuses the read
+rather than show the present.
+
+## What a client can't read yet
+
+The server's answer lists the rows the query returns, not the related rows it reads or
+nests. So a client refuses a read of the past that:
+
+- includes or nests related rows: `.include()` and relations, optional or required,
+- filters through another table: queries that filter through a relation, `.hopTo()` and
+  `.gather()`, or
+- aggregates or flat joins.
+
+It would read those rows from its own copies, which aren't the versions of then, nor
+necessarily yours to read then. A trusted [backend client](/docs/setup/backend-client) also
+refuses a read of the past through `client.forUser()`: the server answers it as the client,
+not as that user. The error names
+[issue #6702](https://github.com/garden-co/jazz/issues/6702), which tracks support. Read
+the related rows with a past read of their own table.
+
+## Permissions
+
+You must have been able to read the row at the requested time. If the version
+you requested is still current, you must also be able to read it today. If a
+later write replaced it, the table's [`readHistory`](/docs/reading/history#permissions)
+rule decides whether you can read that older version today.
+
+By default, leaving a project means losing access to its past, even if nobody edits
+the project after you leave. With `readHistory: true`, you can still read a draft
+you could read then if someone has since replaced it. If the draft is still the
+current version, leaving the project hides it. With `readHistory: false`, you can
+still see unchanged rows you could read then and can read now.
+
+## Truncated and erased rows
+
+[Truncating a row's history](/docs/writing/truncate-and-erase) removes its older versions,
+so a read of the past answers from what the row still holds: a read before its oldest
+kept version omits the row. An erased row is gone from every read of the past.
+
+## Cost
+
+<Callout type="warn" title="Reading far back reads a lot">
+  A read of the past reads the current rows plus the past version of every row changed since that
+  time, in every table it touches: the queried table, the tables its permissions read and, on a
+  backend, its includes and relations. The further back it goes on a busy table, the closer it gets
+  to a full scan. That costs latency, and money on platforms that bill per row read, such as
+  [Cloudflare Durable Objects](/docs/setup/deployment/cloudflare-durable-objects).
+</Callout>
+
+For example, a table of 100,000 rows that gets 5,000 edits a day, read 30 days back, reads
+about every row: 150,000 edits touch most of the table, whatever the query filters on.
+Reading one hour back reads a few hundred extra rows.
+
+Keep reads of the past close to the present where you can.

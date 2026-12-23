@@ -132,7 +132,10 @@ fn a_query_carrying_a_table_identity_is_refused() {
         wait: None,
         view: Box::new(jazz::protocol::ReadViewSourceSpec::Current),
         since: None,
-        span: jazz::db::ReadSpan::Once { at: None },
+        span: jazz::db::ReadSpan::Once {
+            at: None,
+            mode: None,
+        },
     })
     .unwrap();
     block_on(db.tick()).unwrap();

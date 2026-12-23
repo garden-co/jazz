@@ -107,9 +107,21 @@ impl Storage {
     pub fn native(conn: rusqlite::Connection) -> Self {
         Self::from_connection(conn)
     }
+
+    /// The SQLite connection itself.
+    #[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+    pub(crate) fn native_connection(&self) -> &rusqlite::Connection {
+        &self.provider
+    }
 }
 
 impl<C: SqlConnection> Storage<C> {
+    /// Whether this handle was opened read-only (see
+    /// [`SqlConnection::is_read_only`]).
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.provider.is_read_only()
+    }
+
     /// A second handle on a managed store's backend, for the chunk cache to
     /// read what it lacks: a Durable Object has one connection, which the
     /// cache shares (no hooks of its own; it sees the owner's open scope,
@@ -162,7 +174,7 @@ impl<C: SqlConnection> Storage<C> {
     /// ([`Scoped`]), and return its value either way: for a dry run (undo
     /// always) or a unit whose failure carries more than an [`Error`].
     /// `Err` only when the scope itself cannot open or close.
-    pub async fn scope_then<T>(
+    pub(crate) async fn scope_then<T>(
         &self,
         name: &str,
         f: impl AsyncFnOnce(&Self) -> Scoped<T>,
@@ -259,7 +271,7 @@ impl Storage {
 
     /// Open `path` with `flags`.
     #[cfg(feature = "sqlite")]
-    pub fn open_with_flags(
+    pub(crate) fn open_with_flags(
         path: impl AsRef<std::path::Path>,
         flags: rusqlite::OpenFlags,
     ) -> SqlResult<Self> {
@@ -270,7 +282,7 @@ impl Storage {
 
     /// Open `path` with `flags` on the SQLite VFS named `vfs`.
     #[cfg(feature = "sqlite")]
-    pub fn open_with_flags_and_vfs(
+    pub(crate) fn open_with_flags_and_vfs(
         path: impl AsRef<std::path::Path>,
         flags: rusqlite::OpenFlags,
         vfs: &str,
@@ -291,6 +303,10 @@ impl<C> Storage<C> {
 impl<C: SqlConnection> Storage<C> {
     /// Prepare SQL, allowing the connection to cache the statement when requested.
     pub fn prepare(&self, sql: &str, cache: bool) -> SqlResult<Statement<'_, C>> {
+        #[cfg(any(test, feature = "testing"))]
+        crate::values::refuse_deferred_tables(self.key, sql);
+        #[cfg(any(test, feature = "testing"))]
+        crate::db::note_statement_for_test(sql);
         self.provider.prepare(sql, cache)
     }
 
@@ -355,11 +371,11 @@ impl<T: ToSql> Params for &[T] {
     }
 }
 
-/// Parameters from an iterator ([`params_from_iter`]).
+/// Parameters from an iterator (`params_from_iter`).
 pub struct ParamsFromIter<I>(I);
 
 /// Bind each item of `iter`, in order.
-pub fn params_from_iter<I: IntoIterator>(iter: I) -> ParamsFromIter<I> {
+pub(crate) fn params_from_iter<I: IntoIterator>(iter: I) -> ParamsFromIter<I> {
     ParamsFromIter(iter)
 }
 
@@ -423,12 +439,12 @@ impl<'a, C: SqlConnection> Statement<'a, C> {
     }
 
     /// Whether it returns a row with `params`.
-    pub async fn exists<P: Params>(&mut self, params: P) -> SqlResult<bool> {
+    pub(crate) async fn exists<P: Params>(&mut self, params: P) -> SqlResult<bool> {
         Ok(self.query(params).await?.next().await?.is_some())
     }
 
     /// Read and reset a SQLite VM counter. Managed storage returns zero.
-    pub fn reset_status(&self, _status: StatementStatus) -> i32 {
+    pub(crate) fn reset_status(&self, _status: StatementStatus) -> i32 {
         C::reset_status(&self.0, _status)
     }
 }
@@ -459,7 +475,7 @@ pub struct MappedRows<
 }
 
 impl<T, C: SqlConnection, F: FnMut(&Row<'_, C>) -> SqlResult<T>> MappedRows<'_, F, C> {
-    pub async fn next(&mut self) -> Option<SqlResult<T>> {
+    pub(crate) async fn next(&mut self) -> Option<SqlResult<T>> {
         self.rows
             .next()
             .await
@@ -493,13 +509,13 @@ impl<C: SqlConnection> Row<'_, C> {
             reason,
         })
     }
-    pub fn get_ref(&self, index: usize) -> SqlResult<Cell<'_>> {
+    pub(crate) fn get_ref(&self, index: usize) -> SqlResult<Cell<'_>> {
         C::cell(&self.0, index)
     }
-    pub fn column_count(&self) -> usize {
+    pub(crate) fn column_count(&self) -> usize {
         C::column_count(&self.0)
     }
-    pub fn column_name(&self, index: usize) -> SqlResult<&str> {
+    pub(crate) fn column_name(&self, index: usize) -> SqlResult<&str> {
         C::column_name(&self.0, index)
     }
 }
@@ -535,8 +551,8 @@ pub fn backend_error(code: i32, message: String) -> SqlError {
     }
 }
 
-/// What a scope ([`Storage::scope_then`]) does with what it wrote.
-pub enum Scoped<T> {
+/// How a storage scope finishes its writes.
+pub(crate) enum Scoped<T> {
     /// Keep it (committed with the outermost scope).
     Keep(T),
     /// Undo it.

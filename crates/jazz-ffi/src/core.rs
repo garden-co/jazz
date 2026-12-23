@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 
 use futures_executor::block_on;
+use jazz_app_support::jazz::db::{AsOf, ReadOpts, shard::hlc_ms};
 use jazz_app_support::jazz::tools::{
     DurabilityTier, JazzClient, JazzTransaction, ReadTier, Schema, SubscriptionStreamItem,
     TableSchema, Value,
@@ -64,7 +65,7 @@ const BACKEND_ISSUER: &str = "jazz:backend";
 pub(crate) struct Core {
     jazz: Jazz,
     schema: Arc<Schema>,
-    relations: convert::Relations,
+    relations: convert::QueryMetadata,
     /// What a job needs of this handle on the client's thread.
     open: Open,
     /// A session's handle: whether its user has changed since it was
@@ -372,7 +373,7 @@ impl Core {
         let has_server = config.server_url.is_some();
         // Before opening, so an app whose relations don't resolve opens
         // nothing.
-        let relations = convert::Relations::read(&app_text)?;
+        let relations = convert::QueryMetadata::read(&app_text)?;
         let jazz = block_on(Jazz::open(files, config))?;
         let schema = block_on(jazz.with_client(|client| async move { Ok(client.schema()?) }))?;
         // A device's schema as the app sees it: encrypted columns have their
@@ -395,7 +396,7 @@ impl Core {
     pub(crate) fn for_session(
         jazz: Jazz,
         schema: Arc<Schema>,
-        relations: convert::Relations,
+        relations: convert::QueryMetadata,
         contract: u64,
         closed: Closed,
         next_tx: Arc<AtomicU64>,
@@ -416,7 +417,7 @@ impl Core {
     fn with(
         jazz: Jazz,
         schema: Arc<Schema>,
-        relations: convert::Relations,
+        relations: convert::QueryMetadata,
         has_server: bool,
         contract: u64,
         parent: Option<(Closed, Arc<AtomicU64>)>,
@@ -651,15 +652,97 @@ impl Core {
             .map(|account| account.0.to_string()))
     }
 
+    fn read_query_json(query_json: &str) -> Result<Json> {
+        let query = convert::parse(query_json, "the query")?;
+        if query.get("asOf").is_some() {
+            return Err(refused(
+                "asOf is not a query option: use allAsOf or oneAsOf to read the past",
+            ));
+        }
+        Ok(query)
+    }
+
+    pub fn read_as_of(&self, query_json: &str, ms: u64, opts: &Opts, one: bool) -> Result<String> {
+        let jazz = self.open_jazz()?;
+        if opts.tx.is_some() {
+            return Err(refused(
+                "Reading as of a past time inside a transaction is not supported: a transaction reads its own snapshot",
+            ));
+        }
+        if !self.has_server || opts.read_tier == Some(ReadTier::LocalOnly) {
+            return Err(refused(
+                "query (historical_read_requires_server): a read as of a past time needs the server",
+            ));
+        }
+        let parsed = Self::read_query_json(query_json)?;
+        // These shapes have no lowering in the binding's query language.
+        let has = |key| parsed.get(key).is_some_and(|value| !value.is_null());
+        let unsupported_shape = if has("flatJoin") || has("flat_join") {
+            Some("a flat join")
+        } else if has("aggregate") {
+            Some("an aggregate")
+        } else {
+            None
+        };
+        if let Some(shape) = unsupported_shape {
+            let table = parsed
+                .get("table")
+                .and_then(Json::as_str)
+                .unwrap_or_default();
+            return Err(refused(format!(
+                "query (query): Reading `{table}` through {shape} as of a time on a client is not supported yet \
+                 (https://github.com/garden-co/jazz/issues/6702)"
+            )));
+        }
+
+        let lowered = if crate::relational::is_relational(&parsed) {
+            let parsed = if one {
+                crate::relational::with_limit(&parsed, 1)
+            } else {
+                parsed
+            };
+            crate::relational::lower(&self.schema, &self.relations, &parsed)?
+        } else {
+            let (_, mut query, shape) = convert::query(&self.schema, &self.relations, &parsed)?;
+            if one {
+                query.limit = Some(query.limit.map_or(1, |limit| limit.min(1)));
+            }
+            crate::relational::Lowered {
+                query,
+                shape,
+                reads_deleted: false,
+                history: false,
+            }
+        };
+        let mut read = ReadOpts::for_read_tier(ReadTier::Remote);
+        read.as_of = Some(AsOf::Time(ms));
+        read.read_view.include_deleted = lowered.reads_deleted;
+        let query = lowered.query.clone();
+        let (rows, at) = self.wait(jazz.with_client(move |client| async move {
+            Ok(client.query_as_of(query, read).await?)
+        }))?;
+        let rows = rows
+            .into_iter()
+            .map(|row| crate::relational::row(&lowered, row))
+            .collect::<Result<Vec<_>>>()?;
+        let as_of = ms.min(hlc_ms(at));
+        Ok(if one {
+            serde_json::json!({ "row": rows.into_iter().next(), "asOf": as_of })
+        } else {
+            serde_json::json!({ "rows": rows, "asOf": as_of })
+        }
+        .to_string())
+    }
+
     pub fn all(&self, query_json: &str, opts: &Opts) -> Result<String> {
         self.ensure_open()?;
-        let rows = self.rows(&convert::parse(query_json, "the query")?, opts)?;
+        let rows = self.rows(&Self::read_query_json(query_json)?, opts)?;
         Ok(Json::Array(rows).to_string())
     }
 
     pub fn one(&self, query_json: &str, opts: &Opts) -> Result<Option<String>> {
         self.ensure_open()?;
-        let parsed = convert::parse(query_json, "the query")?;
+        let parsed = Self::read_query_json(query_json)?;
         if crate::relational::is_relational(&parsed) {
             return Ok(self
                 .relational_rows(&parsed, opts, Some(1))?
@@ -668,11 +751,7 @@ impl Core {
                 .map(|row| row.to_string()));
         }
         // Validated as given (a bad `limit` is refused), then limited to 1.
-        let (_, mut query, shape) = convert::query(
-            &self.schema,
-            &self.relations,
-            &convert::parse(query_json, "the query")?,
-        )?;
+        let (_, mut query, shape) = convert::query(&self.schema, &self.relations, &parsed)?;
         query.limit = Some(query.limit.map_or(1, |limit| limit.min(1)));
         Ok(self
             .run_query(shape, query, opts)?
@@ -921,11 +1000,13 @@ impl Core {
                 .update_with_edits(&name, id, cells, edits)
                 .map_err(|error| match error.into_original() {
                     // As jazz-app-support reports an edit of a row this client
-                    // cannot see.
+                    // cannot see; `merge-pending` keeps its reason.
                     jazz_app_support::jazz::tools::JazzError::Write(message)
-                        if message.contains("NotObserved") =>
+                        if jazz_app_support::row_not_observed(&message) =>
                     {
-                        jazz_app_support::Error::Config(format!("no {name} row {id}"))
+                        // The reason follows (such as `key-pending`, for a
+                        // space whose key this device can't use yet).
+                        jazz_app_support::Error::Config(format!("no {name} row {id} ({message})"))
                     }
                     other => other.into(),
                 })?;
@@ -964,7 +1045,7 @@ impl Core {
             return Err(unsupported("subscribing inside a transaction"));
         }
         let tier = opts.read_tier.unwrap_or(ReadTier::LocalFirst);
-        let parsed = convert::parse(query_json, "the query")?;
+        let parsed = Self::read_query_json(query_json)?;
         let (query, table, reads_deleted, history) = if crate::relational::is_relational(&parsed) {
             // A history subscription's versions share their row's id: a
             // host applies them by `$key`.
@@ -2744,7 +2825,7 @@ mod tests {
             let handle = Core::for_session(
                 jazz,
                 Arc::new(schema),
-                convert::Relations::read(ONE_TABLE).unwrap(),
+                convert::QueryMetadata::read(ONE_TABLE).unwrap(),
                 2,
                 Closed::new(),
                 Arc::new(AtomicU64::new(1)),

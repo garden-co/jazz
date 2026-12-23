@@ -4,9 +4,7 @@
 //! to "tasks whose project is closed" evicts a task whose project is open,
 //! and a serializable transaction that read it can no longer write it.
 use crate::common;
-use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 use duplex_transport::duplex;
 use jazz::db::{Db, DbConfig, DbIdentity, ReadOpts, ReadTier, RemoteLinkHint, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -14,6 +12,7 @@ use jazz::query::{ArraySubquery, ArraySubqueryRequirement, Include, Query, col, 
 use jazz::records::Value;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 use jazz::tx::DurabilityTier;
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;

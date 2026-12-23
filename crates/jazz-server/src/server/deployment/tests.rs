@@ -19,7 +19,7 @@ use tower::ServiceExt;
 fn schema(columns: &[&str]) -> Schema {
     let mut table = TableSchema::builder("notes").column("title", ColumnType::Text);
     for column in columns {
-        table = table.column(*column, ColumnType::Text);
+        table = table.column(column, ColumnType::Text);
     }
     SchemaBuilder::new().table(table).build()
 }
@@ -387,6 +387,15 @@ async fn deploy_runtime_predecessor_validation_precedes_storage_writes() {
             .contains("different predecessors"),
         "{error}"
     );
+    // It names the migration the store has and the one the app brings.
+    let short = |schema: &Schema| SchemaHash::compute(schema).to_string()[..12].to_owned();
+    for from in [&b, &c] {
+        let migration = format!("{}-{}", short(from), short(&d));
+        assert!(
+            error["error"].as_str().unwrap().contains(&migration),
+            "{error}"
+        );
+    }
     assert_eq!(graph(&router).await, before);
     server.shutdown().await;
 }

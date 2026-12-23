@@ -684,17 +684,20 @@ fn link_as(
     (link, wire)
 }
 
+/// An upstream link, with the bytes and the messages its client sent up.
+type RecordedLink = (
+    jazz::db::Upstream,
+    Rc<RefCell<Vec<u8>>>,
+    Rc<RefCell<Vec<SyncMessage>>>,
+);
+
 /// [`link_as`], also keeping every message `client` sends up.
 fn link_recording(
     client: &Db,
     server: &Db,
     author: AuthorSubject,
     reads: Option<Rc<RefCell<Vec<Query>>>>,
-) -> (
-    jazz::db::Upstream,
-    Rc<RefCell<Vec<u8>>>,
-    Rc<RefCell<Vec<SyncMessage>>>,
-) {
+) -> RecordedLink {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let wire = Rc::new(RefCell::new(Vec::new()));
@@ -902,9 +905,9 @@ fn advice_sent(sent: &RefCell<Vec<SyncMessage>>) -> usize {
         .count()
 }
 
-/// alice, linked to an authority, with the key of `space` held and its
-/// root written (so a later write to it stages no root).
-fn advising_client() -> (
+/// The hooks, alice, her authority, her link with what she sent up, and
+/// `space`.
+type AdvisingClient = (
     Rc<Fake>,
     Db,
     Db,
@@ -912,7 +915,11 @@ fn advising_client() -> (
     Rc<RefCell<Vec<u8>>>,
     Rc<RefCell<Vec<SyncMessage>>>,
     uuid::Uuid,
-) {
+);
+
+/// alice, linked to an authority, with the key of `space` held and its
+/// root written (so a later write to it stages no root).
+fn advising_client() -> AdvisingClient {
     let hooks = Fake::new();
     let alice = client(&hooks);
     let server = block_on(Db::open(DbConfig::new(schema(), identity(0)))).unwrap();
@@ -1162,7 +1169,10 @@ fn retry_after_failed_companion_stage_keeps_only_its_own_checks_and_chunks() {
     let tx = alice.tx_ref(id);
     let opts = |row| InsertOptions {
         row_id: Some(row),
-        identity: jazz::db::WriteIdentity::Session(AuthorSubject::for_test_bytes([1; 16])),
+        identity: jazz::db::WriteIdentity::session(
+            AuthorSubject::for_test_bytes([1; 16]),
+            Default::default(),
+        ),
         ..Default::default()
     };
     let original = RowUuid(space);

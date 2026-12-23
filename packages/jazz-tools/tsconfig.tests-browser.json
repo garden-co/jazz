@@ -1,5 +1,12 @@
 {
   "extends": "./tsconfig.tests.json",
+  "contentMappers": [
+    {
+      "package": "@sveltejs/ts-content-mapper",
+      "extensions": [".svelte"],
+      "include": ["src/svelte/**/*", "tests/browser/fixtures/**/*"]
+    }
+  ],
   "compilerOptions": {
     "resolveJsonModule": true,
     "types": ["node"]
