@@ -662,6 +662,24 @@ good before the server answered (after `refresh()` signed in someone else, `disc
 An ordinary dropped socket doesn't cause this, since the thin client resends unanswered writes when
 it reconnects.
 
+An `update` or `upsert` sometimes has to wait before it is stored: for its row to load, for the key
+of an encrypted space, or behind an earlier write that waits. If a column that merges (such as text
+or a counter) changed in the meantime, or could not be read when you made the write, nothing of it
+is stored and it fails with a `WriteBaseChangedError` (`code: "write_base_changed"`). It names the
+`table`, the `id` and the `columns`, and `values` holds what you tried to write. Read the row and
+write again: that is safe, and in a transaction it applies to the whole transaction. The event for
+`onMutationError` has the same `code`, with the row and the values in `event.write`.
+
+<Callout type="warn" title="These values are decrypted content">
+  For an encrypted table, `error.values` and `event.write.values` hold decrypted content. Don't log
+  them or send them to an error reporter. They are not enumerable, so `JSON.stringify` and spreading
+  leave them out, and Jazz never logs them.
+</Callout>
+
+An update of a row this device hasn't loaded is made from the version it loads, so it replaces that
+version's text. To keep other people's edits, read the row first, or, outside a transaction, pass
+`editedFrom`. On a backend, `editedFrom` isn't supported yet for writes made for a user.
+
 <Tabs groupId="jazz-environment" items={["TypeScript", "Effect"]} persist updateAnchor>
   <Tab value="TypeScript">
     <include cwd lang="ts">
