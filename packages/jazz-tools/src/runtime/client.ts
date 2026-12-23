@@ -28,6 +28,9 @@ import type { RemoteLinkState } from "./remote-link-state.js";
 import type { LinkFailure, LinkStatus, UploadStatus } from "./sync-status.js";
 import { toError } from "./util.js";
 import { parseUuidBytes } from "./hex.js";
+import { translateQuery } from "./query-adapter.js";
+import { storeOwnWrite, type HeldRow, type Writer } from "./write-base.js";
+import { loggableMutationEvent, type UnstoredWrite } from "./write-base-changed-error.js";
 import { cloneRowData } from "./structural-values.js";
 import { KeyDeliveryPendingError } from "../encryption/key-delivery-pending.js";
 
@@ -156,6 +159,14 @@ export interface Runtime {
    * fails `key-pending` (an encrypted app only).
    */
   retryAfterKey?<T>(operation: () => T): T | Promise<T>;
+  /**
+   * @internal A one-row query's answer from this device's store, deleted
+   * rows included, without asking or waiting for anything. Absent: the
+   * runtime holds no rows (a thin one).
+   */
+  heldRow?(queryJson: string, optionsJson?: string): HeldRow;
+  /** @internal Throws the strict read's refusal of a row this device can't open. */
+  requireRowKey?(table: string, objectId: string): void;
   /**
    * @internal The Db handed over to a successor: end reads not sent yet with
    * a `RuntimeClosedError` cause, so they ask the successor instead.
@@ -686,6 +697,13 @@ export interface MutationErrorEvent {
   code: string;
   reason: string;
   /**
+   * For a write that was not stored because its row changed while it waited
+   * (`code: "write_base_changed"`): the row, and what was to be written, to
+   * offer it again. For an encrypted table `write.values` is decrypted
+   * content: don't log it. See {@link WriteBaseChangedError}.
+   */
+  write?: UnstoredWrite;
+  /**
    * For a policy refusal (`code: "permission_denied"`), what the policy
    * check said: the table, the operation and the check that refused it,
    * e.g. ``UPDATE policy (WITH CHECK) denied the new row in `todos` ``, or
@@ -1142,6 +1160,33 @@ export function waitAsWritten<T extends WriteHandle<unknown, unknown>>(
   return handle;
 }
 
+/** Whether anyone waited on a handle, or on another handle of the same write. */
+const waits = new WeakMap<WriteHandle<unknown, unknown>, { waited: boolean }>();
+
+/** @internal A failure of `handle` before it was committed goes to `report`, unless a wait takes it. */
+export function reportUnwaited(
+  handle: WriteHandle<unknown, unknown>,
+  report: (error: unknown) => void,
+): void {
+  const entry = { waited: false };
+  waits.set(handle, entry);
+  handle.txId.catch((error: unknown) =>
+    // A task later: `(await db.transaction(...)).wait()` waits by then.
+    setTimeout(() => {
+      if (!entry.waited) report(error);
+    }, 0),
+  );
+}
+
+/** @internal A wait on `other` counts as one on `handle`: both are of the same write. */
+export function shareWaits(
+  handle: WriteHandle<unknown, unknown>,
+  other: WriteHandle<unknown, unknown>,
+): void {
+  const entry = waits.get(handle);
+  if (entry) waits.set(other, entry);
+}
+
 /** Wait for a held-back write: for it to run, then as the handle it returned. */
 async function waitForWritten(
   written: Promise<WriteHandle<unknown, unknown>>,
@@ -1205,6 +1250,8 @@ export class WriteHandle<T = void, WaitResult = void> {
     validateWriteWaitTimeout(options.timeoutMs);
     const started = Date.now();
     const heldBack = heldBackWrites.get(this);
+    const entry = waits.get(this);
+    if (entry) entry.waited = true;
     let result: WaitResult;
     if (heldBack) {
       heldBack.observed = true;
@@ -1544,7 +1591,8 @@ export class JazzClient {
     if (onAuthRestored) this.runtime.onAuthRestored?.(onAuthRestored);
 
     this.runtime.onMutationError((event) => {
-      if (!event.handled) console.error("Unhandled Jazz mutation error", event);
+      if (!event.handled)
+        console.error("Unhandled Jazz mutation error", loggableMutationEvent(event));
     });
   }
 
@@ -1642,6 +1690,26 @@ export class JazzClient {
   /** @internal See {@link Runtime.retryAfterKey}. */
   retryAfterKey<T>(operation: () => T): T | Promise<T> {
     return this.runtime.retryAfterKey ? this.runtime.retryAfterKey(operation) : operation();
+  }
+
+  /** @internal The row as this device's store has it at this moment. See {@link WriteBase}. */
+  heldRow(table: string, objectId: string, branch?: BranchView): HeldRow {
+    if (!this.runtime.heldRow) return "unreadable";
+    const query = JSON.stringify({
+      table,
+      conditions: [{ column: "id", op: "eq", value: objectId }],
+      includeDeleted: true,
+      limit: 1,
+    });
+    return this.runtime.heldRow(
+      translateQuery(query, this.getSchema()),
+      encodeQueryExecutionOptions({ branch } as ResolvedInternalQueryExecutionOptions),
+    );
+  }
+
+  /** @internal See {@link Runtime.requireRowKey}. */
+  requireRowKey(table: string, objectId: string): void {
+    this.runtime.requireRowKey?.(table, objectId);
   }
 
   /** @internal Shared across schema clients attached to one runtime owner. */
@@ -1758,6 +1826,23 @@ export class JazzClient {
     return state.pending;
   }
 
+  /**
+   * Run `store`, which stores a write by `writer` to one row, so the writes
+   * waiting behind it follow it ({@link storeOwnWrite}). A staged write
+   * changes nothing until its transaction commits.
+   */
+  private storeOwn<T>(
+    writer: Writer,
+    openTransactionId: OpenTransactionId | undefined,
+    table: string,
+    id: string | undefined,
+    store: () => T,
+  ): T {
+    return openTransactionId || id === undefined
+      ? store()
+      : storeOwnWrite(this, writer, { table, id }, store);
+  }
+
   private stageMutation(
     id: OpenTransactionId | undefined,
     values: InsertValues,
@@ -1799,9 +1884,9 @@ export class JazzClient {
     const state = this.transactionPreparations.get(id);
     if (state?.committing) throw new Error("Transaction is already committing");
     const runtime = this.runtime;
-    const submitted = state?.pending
-      ? state.pending.then(() => runtime.commitTransaction(id))
-      : runtime.commitTransaction(id);
+    const commit = () =>
+      storeOwnWrite(this, state ?? {}, undefined, () => runtime.commitTransaction(id));
+    const submitted = state?.pending ? state.pending.then(commit) : commit();
     if (typeof submitted === "string") {
       this.transactionPreparations.delete(id);
       return new WriteHandle(this.reportCommittedWrite(submitted, state), this);
@@ -2216,7 +2301,10 @@ export class JazzClient {
       table,
       values,
       options?.id,
-      (prepared, objectId) => this.runtime.insert(table, prepared, writeContext, objectId),
+      (prepared, objectId) =>
+        this.storeOwn({ session, attribution }, openTransactionId, table, objectId, () =>
+          this.runtime.insert(table, prepared, writeContext, objectId),
+        ),
     );
     return {
       ...row,
@@ -2297,7 +2385,9 @@ export class JazzClient {
   ): MutationResult {
     const writeContext = this.writeContext(session, attribution, openTransactionId, options);
     return this.stageMutation(openTransactionId, values, (prepared) =>
-      this.runtime.upsert(table, objectId, prepared, writeContext),
+      this.storeOwn({ session, attribution }, openTransactionId, table, objectId, () =>
+        this.runtime.upsert(table, objectId, prepared, writeContext),
+      ),
     );
   }
 
@@ -2420,7 +2510,10 @@ export class JazzClient {
     if (!this.runtime.updateLargeValues) {
       throw new Error("Native runtime does not support typed partial-value updates.");
     }
-    return this.runtime.updateLargeValues(table, objectId, updates, descriptors, writeContext);
+    const { updateLargeValues } = this.runtime;
+    return this.storeOwn({ session, attribution }, openTransactionId, table, objectId, () =>
+      updateLargeValues.call(this.runtime, table, objectId, updates, descriptors, writeContext),
+    );
   }
 
   /**
@@ -2441,7 +2534,9 @@ export class JazzClient {
       branch,
     });
     return this.stageMutation(openTransactionId, updates, (prepared) =>
-      this.runtime.update(table, objectId, prepared, writeContext),
+      this.storeOwn({ session, attribution }, openTransactionId, table, objectId, () =>
+        this.runtime.update(table, objectId, prepared, writeContext),
+      ),
     );
   }
 

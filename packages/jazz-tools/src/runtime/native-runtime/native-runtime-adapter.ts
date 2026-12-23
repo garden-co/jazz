@@ -24,6 +24,7 @@ export { formatUuid };
 import { runtimeConnectionIncarnation, runtimeRandomBytes } from "../runtime-entropy.js";
 import { stripColumnQualifier } from "../query-column-name.js";
 import { writeRow } from "../write-row.js";
+import type { HeldRow } from "../write-base.js";
 import { assertBacklogRows } from "../backlog-rows.js";
 import { RemoteLinkStatePublisher, type RemoteLinkState } from "../remote-link-state.js";
 import {
@@ -428,6 +429,8 @@ type NativeDb = {
     author?: Uint8Array,
     claims?: Record<string, unknown>,
   ): NativeReadResult | Promise<NativeReadResult>;
+  /** The row as stored, read strictly: throws if this device can't open it. */
+  localCurrentRow?(table: string, rowId: Uint8Array): Uint8Array;
   admitLocalFirstSession?(
     token: string,
     appId: string,
@@ -3442,6 +3445,38 @@ export class NativeRuntimeAdapter implements Runtime {
       ),
       answered,
     );
+  }
+
+  /** See {@link Runtime.heldRow}. Polled once, so it never waits for a value the store lacks. */
+  heldRow(queryJson: string, optionsJson?: string): HeldRow {
+    const query = nativeQueryInput(queryJson, this.schema);
+    const context = this.nativeReadContext(undefined);
+    const read = this.db.all(
+      query,
+      { ...(readOptions("local-only", true, optionsJson) as object), sync: true },
+      undefined,
+      this.nativeReadAuthor(context),
+      this.nativeReadClaims(context),
+    );
+    let bytes: Uint8Array | null;
+    if (isPendingNativeRead(read)) {
+      bytes = read.poll();
+      if (!bytes) read.cancel();
+      if (!bytes || read.unreadable?.()) return "unreadable";
+    } else if (read instanceof Uint8Array) {
+      bytes = read;
+    } else {
+      // A binding that answers later: nothing to compare with in this step.
+      void Promise.resolve(read).catch(() => {});
+      return "unreadable";
+    }
+    const [row] = rowsFromBatches(readRowBatches(bytes), this.schema);
+    return row?.valuesByColumn ?? "absent";
+  }
+
+  /** See {@link Runtime.requireRowKey}. */
+  requireRowKey(table: string, objectId: string): void {
+    this.db.localCurrentRow?.(table, parseUuid(objectId));
   }
 
   createSubscription(

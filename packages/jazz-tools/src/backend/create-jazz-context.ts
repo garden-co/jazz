@@ -35,6 +35,7 @@ import {
 } from "../schema-source.js";
 import { verifiedLocalFirstRequestProof } from "./request-auth.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
+import { loggableMutationEvent } from "../runtime/write-base-changed-error.js";
 
 export type BackendSchemaSource = WasmSchemaSource;
 export type BackendQuerySchemaSource = QuerySchemaSource;
@@ -403,9 +404,14 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
       });
   }
 
-  private handleMutationError(event: MutationErrorEvent): void {
+  /** @internal A write by `writer` that failed before it was made. */
+  reportUnmadeWrite(event: MutationErrorEvent, writer: BackendWriter): void {
+    this.handleMutationError(event, writer);
+  }
+
+  private handleMutationError(event: MutationErrorEvent, unmadeBy?: BackendWriter): void {
     const txId = event.transaction.transactionId;
-    const writer = this.unsettledWriters.get(txId);
+    const writer = unmadeBy ?? this.unsettledWriters.get(txId);
     this.unsettledWriters.delete(txId);
     const listening = this.listeningSinks();
     // A rejection a wait reported goes only to listeners that asked for
@@ -420,7 +426,8 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     if (writer) {
       // The write's own facades, or nobody: never another user's.
       const targets = listening.filter((target) => target.writesAs(writer));
-      if (targets.length === 0) console.error("Unhandled Jazz mutation error", event);
+      if (targets.length === 0)
+        console.error("Unhandled Jazz mutation error", loggableMutationEvent(event));
       for (const target of targets) target.deliverMutationError(event);
       return;
     }
@@ -428,7 +435,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     // listener existed): only backend-global facades may see it.
     const targets = listening.filter((target) => target.backendGlobal);
     if (targets.length === 0) {
-      console.error("Unhandled Jazz mutation error", event);
+      console.error("Unhandled Jazz mutation error", loggableMutationEvent(event));
       if (this.pendingMutationErrorEvents.length < MAX_PENDING_MUTATION_ERROR_EVENTS) {
         this.pendingMutationErrorEvents.push(event);
       } else {
@@ -737,6 +744,14 @@ class BackendDb extends Db implements BackendMutationErrorSink {
       this.backendMutationErrorListeners.delete(listener);
       if (this.backendMutationErrorListeners.size === 0) this.releaseMutationErrorListeners();
     };
+  }
+
+  /** To this writer's listeners, as a rejection of a write it made. */
+  protected override reportUnmadeWrite(event: MutationErrorEvent): void {
+    this.coreSource.reportUnmadeWrite(event, {
+      session: this.accessContext?.writeSession,
+      attribution: this.accessContext?.attribution,
+    });
   }
 
   /** @internal */

@@ -34,6 +34,11 @@ export {
   StoreHeldByAnotherTabError,
   isStoreHeldByAnotherTabError,
 } from "./store-held-by-another-tab-error.js";
+export {
+  WriteBaseChangedError,
+  WRITE_BASE_CHANGED_ERROR_CODE,
+  type UnstoredWrite,
+} from "./write-base-changed-error.js";
 export { DbReplacedError, type DbReplacedReason } from "./db-replaced-error.js";
 export {
   type SnapshotRef,
