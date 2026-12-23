@@ -1,4 +1,5 @@
 /**
+ * Experimental.
  * How many read workers a SQLite core runs beside its store thread, so a
  * slow query holds up neither writes nor other users' reads: a whole
  * number (`0` is none), `"off"` (none, the default) or `"auto"`. The same values as the

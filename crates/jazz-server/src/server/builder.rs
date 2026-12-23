@@ -185,6 +185,7 @@ impl ServerBuilder {
         self
     }
 
+    /// Experimental.
     /// Serve thin clients' one-shot queries on `workers` read workers beside
     /// the store thread, so a slow query holds up neither writes nor other
     /// sessions' reads (see [`crate::runtime::StorageConfig::with_read_workers`]).

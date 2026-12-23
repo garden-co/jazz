@@ -192,9 +192,9 @@ holds up the writes and other users' reads behind it. With read threads turned o
 [thin clients](/docs/setup/web-client/thin-client)' one-shot queries on those instead. Each read
 thread opens the store file read-only and answers from the latest committed state.
 
-They are off by default because they can also make reads slower and use more memory, above all with
-many tables. Turn them on if slow queries hold up your app's other reads, and compare your own
-read times and memory with and without them.
+Read workers are **experimental** and off by default: they can also make reads slower and use more
+memory, above all with many tables. Turn them on if slow queries hold up your app's other reads, and
+compare your own read times and memory with and without them.
 
 To turn them on, give the store a `readWorkers` option: `"auto"`, or a count. `"off"` (or `0`) is the
 default:
