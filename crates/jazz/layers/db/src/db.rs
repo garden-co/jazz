@@ -1668,8 +1668,6 @@ fn null_default_cell(
     let what = || format!("{}.{}", table.name, column.name);
     let kind = if table.branch_by.contains(&column.name) {
         Some("branch column")
-    } else if table.references.contains_key(&column.name) {
-        Some("reference")
     } else if column.merge != crate::schema::MergeStrategy::Lww {
         Some("merging column (a counter, g-set or merged text)")
     } else {

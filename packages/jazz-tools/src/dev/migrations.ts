@@ -384,7 +384,11 @@ function renderTableSteps(
         lines.push(
           step.needsDefault
             ? `// TODO: Kept column ${name} becomes required: give it the step ` +
-                `m.require({ default: ... }), the value its nulls read as from now on.`
+                `m.require({ default: ... }), ` +
+                (descriptor.references
+                  ? `the id of the ${JSON.stringify(descriptor.references)} row its nulls point to ` +
+                    `from now on, which must exist wherever the app runs.`
+                  : `the value its nulls read as from now on.`)
             : `${name}: m.require({ default: ${fill(descriptor)} }),`,
         );
         break;

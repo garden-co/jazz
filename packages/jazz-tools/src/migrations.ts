@@ -262,13 +262,16 @@ type SqlTypesCompatible<TLeft, TRight> = [TLeft, TRight] extends [TRight, TLeft]
  * `m.require` when `TRight` is `TLeft` made required and nothing else (an
  * enum may also gain variants), or `never`.
  */
-type RequireOperation<TLeft extends AnyTypedColumnBuilder, TRight extends AnyTypedColumnBuilder> = [
+type RequireOperation<
+  TLeft extends AnyTypedColumnBuilder,
+  TRight extends AnyTypedColumnBuilder,
+  TRenameTables,
+> = [
   ColumnBuilderReferences<TLeft>,
-  ColumnBuilderReferences<TRight>,
   ColumnBuilderOptional<TLeft>,
   ColumnBuilderOptional<TRight>,
   SqlTypesCompatible<ColumnBuilderSqlType<TLeft>, ColumnBuilderSqlType<TRight>>,
-] extends [undefined, undefined, true, false, true]
+] extends [SourceReferenceFor<ColumnBuilderReferences<TRight>, TRenameTables>, true, false, true]
   ? RequireOp<ColumnValue<TRight>>
   : never;
 
@@ -282,7 +285,8 @@ type RequiredColumnName<
   [TColumn in CommonColumnName<TTo, TTable, SourceColumnName<TFrom, TTo, TRenameTables, TTable>>]: [
     RequireOperation<
       BuilderForSourceColumn<TFrom, TTo, TRenameTables, TTable, TColumn>,
-      BuilderForTargetColumn<TTo, TTable, TColumn>
+      BuilderForTargetColumn<TTo, TTable, TColumn>,
+      TRenameTables
     >,
   ] extends [never]
     ? never
@@ -312,7 +316,8 @@ type MigrationTableShape<
   } & {
     [TColumn in RequiredColumnName<TFrom, TTo, TRenameTables, TTable>]?: RequireOperation<
       BuilderForSourceColumn<TFrom, TTo, TRenameTables, TTable, TColumn>,
-      BuilderForTargetColumn<TTo, TTable, TColumn>
+      BuilderForTargetColumn<TTo, TTable, TColumn>,
+      TRenameTables
     >;
   } & {
     [TColumn in RemovedColumnName<TFrom, TTo, TRenameTables, TTable>]?: DropOperationForBuilder<
@@ -556,7 +561,8 @@ type SharedColumnErrors<
       : [
             RequireOperation<
               BuilderForSourceColumn<TFrom, TTo, TRenameTables, TTable, TColumn>,
-              BuilderForTargetColumn<TTo, TTable, TColumn>
+              BuilderForTargetColumn<TTo, TTable, TColumn>,
+              TRenameTables
             >,
           ] extends [infer TOperation]
         ? [TOperation] extends [never]

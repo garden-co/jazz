@@ -43,6 +43,26 @@ m.defineMigration({
 // @ts-expect-error a null can't read as null
 m.require({ default: null });
 
+const project = "00000000-0000-4000-8000-000000000001";
+const unfiled = {
+  projects: s.table({ name: s.string() }, {}),
+  t: s.table({ projectId: s.uuid().optional() }, { project: s.rel("projects", "projectId") }),
+};
+const filed = {
+  projects: s.table({ name: s.string() }, {}),
+  t: s.table({ projectId: s.uuid() }, { project: s.rel("projects", "projectId") }),
+};
+
+// A reference's null points to a default row.
+m.defineMigration({
+  from: unfiled,
+  to: filed,
+  migrate: { t: { projectId: m.require({ default: project }) } },
+});
+
+// @ts-expect-error a reference needs the step too
+m.defineMigration({ from: unfiled, to: filed, migrate: {} });
+
 const before = { t: s.table({ rank: s.int().optional() }, {}) };
 
 // @ts-expect-error renaming it too takes another migration

@@ -547,8 +547,6 @@ fn refuse_shared_column_changes(
 fn fixed_optionality(table: &TableSchema, column: &ColumnDescriptor) -> Option<&'static str> {
     if table.branch_by.contains(&column.name) {
         Some("a row's branch columns decide which branch it belongs to")
-    } else if column.references.is_some() {
-        Some("it references another table, and a null has no row to stand for it")
     } else if column.merge_strategy.is_some() {
         Some("its values merge, and a null does not merge as a default would")
     } else {
@@ -839,7 +837,12 @@ fn table_steps_json(
                 needs_default,
             } => {
                 let column = column(to, name);
-                let default = if *needs_default {
+                let default = if *needs_default && let Some(table) = &column.references {
+                    todo(format!(
+                        "column `{name}` becomes required and needs the id of the `{}` row its nulls point to from now on, which must exist wherever the app runs; replace this with it.",
+                        table.as_str()
+                    ))
+                } else if *needs_default {
                     todo(format!(
                         "column `{name}` becomes required and needs the value its nulls read as from now on; replace this with it."
                     ))

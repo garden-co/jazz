@@ -27,7 +27,7 @@ use jazz::tools::{
 const NULL: Value = Value::Nullable(None);
 
 /// The columns the task app's migration makes required.
-const CHANGED: [&str; 4] = ["priority", "status", "note", "code"];
+const CHANGED: [&str; 6] = ["priority", "status", "note", "code", "owner", "watchers"];
 
 fn text(value: &str) -> Value {
     Value::String(value.into())
@@ -41,59 +41,77 @@ fn id(n: u8) -> RowUuid {
     RowUuid::from_bytes([n; 16])
 }
 
+/// The user a null owner reads as.
+const ANN: u8 = 40;
+
+fn user(n: u8) -> Value {
+    Value::Uuid(id(n).0)
+}
+
 fn null_default(column: &str) -> Value {
     match column {
         "priority" => Value::I32(3),
         "status" => text("paid"),
         "note" => text("n/a"),
+        "owner" => user(ANN),
+        "watchers" => Value::Array(vec![user(ANN)]),
         _ => text("none"),
     }
 }
 
 /// `tasks`, whose [`CHANGED`] columns are optional or required; `labels`,
-/// joined to it by `code`; and `secrets`, readable while a task of the same
+/// joined to it by `code`; `users`, whom its `owner` and `watchers` reference;
+/// and `secrets`, readable while a task of the same
 /// title has the default priority.
 fn task_app(optional: bool) -> JazzSchema {
-    let mut tasks = TableSchemaBuilder::new("tasks").column("title", ColumnType::Text);
-    for column in CHANGED {
-        let ty = match column {
-            "priority" => ColumnType::Integer,
-            "status" => ColumnType::Enum {
+    let tasks = TableSchemaBuilder::new("tasks")
+        .column("title", ColumnType::Text)
+        .column("priority", ColumnType::Integer)
+        .column(
+            "status",
+            ColumnType::Enum {
                 variants: vec!["open".into(), "paid".into(), "void".into()],
             },
-            _ => ColumnType::Text,
-        };
-        tasks = if optional {
-            tasks.nullable_column(column, ty)
-        } else {
-            tasks.column(column, ty)
-        };
+        )
+        .column("note", ColumnType::Text)
+        .column("code", ColumnType::Text)
+        .fk_column("owner", "users")
+        .array_fk_column("watchers", "users");
+    let mut schema = SchemaBuilder::new()
+        .table(
+            tasks
+                .composite_index(["status", "priority"])
+                .policies(allow_all_policies()),
+        )
+        .table(
+            TableSchemaBuilder::new("labels")
+                .column("code", ColumnType::Text)
+                .policies(allow_all_policies()),
+        )
+        .table(
+            TableSchemaBuilder::new("users")
+                .column("name", ColumnType::Text)
+                .policies(allow_all_policies()),
+        )
+        .table(
+            TableSchemaBuilder::new("secrets")
+                .column("title", ColumnType::Text)
+                .policies(allow_all_writes().with_select(exists(
+                    "tasks",
+                    vec![
+                        outer_eq("title", "title"),
+                        PolicyExpr::eq_literal("priority", jazz::tools::Value::Integer(3)),
+                    ],
+                ))),
+        )
+        .build();
+    let tasks = schema
+        .get_mut(&jazz::tools::TableName::from("tasks"))
+        .unwrap();
+    for column in &mut tasks.columns.columns {
+        column.nullable = optional && CHANGED.contains(&column.name.as_str());
     }
-    compile_schema(
-        &SchemaBuilder::new()
-            .table(
-                tasks
-                    .composite_index(["status", "priority"])
-                    .policies(allow_all_policies()),
-            )
-            .table(
-                TableSchemaBuilder::new("labels")
-                    .column("code", ColumnType::Text)
-                    .policies(allow_all_policies()),
-            )
-            .table(
-                TableSchemaBuilder::new("secrets")
-                    .column("title", ColumnType::Text)
-                    .policies(allow_all_writes().with_select(exists(
-                        "tasks",
-                        vec![
-                            outer_eq("title", "title"),
-                            PolicyExpr::eq_literal("priority", jazz::tools::Value::Integer(3)),
-                        ],
-                    ))),
-            )
-            .build(),
-    )
+    compile_schema(&schema)
 }
 
 fn table_lens(table: &str, ops: Vec<LensOp>) -> TableLens {
@@ -126,6 +144,7 @@ fn task_versions() -> (JazzSchema, JazzSchema, MigrationLens) {
             table_lens("tasks", ops),
             table_lens("labels", vec![]),
             table_lens("secrets", vec![]),
+            table_lens("users", vec![]),
         ],
     )
     .unwrap();
@@ -347,6 +366,37 @@ fn shapes() -> Vec<(&'static str, Query)> {
             Query::from("labels").flat_join("tasks", "labels.code", "tasks.code"),
         ),
         ("policy", Query::from("secrets")),
+        (
+            "reference = default",
+            tasks().filter(eq(col("owner"), lit(user(ANN)))),
+        ),
+        (
+            "included parent",
+            tasks().array_subquery(ArraySubquery::new("o", "users", "id", "owner")),
+        ),
+        (
+            "included parent, required",
+            tasks().array_subquery(
+                ArraySubquery::new("o", "users", "id", "owner")
+                    .requirement(ArraySubqueryRequirement::AtLeastOne),
+            ),
+        ),
+        (
+            "included by an array of references",
+            tasks().array_subquery(ArraySubquery::new("ws", "users", "id", "watchers")),
+        ),
+        (
+            "children of a reference",
+            Query::from("users").array_subquery(ArraySubquery::new("ts", "tasks", "owner", "id")),
+        ),
+        (
+            "joined by a reference",
+            Query::from("users").join_via("tasks", "owner", []),
+        ),
+        (
+            "array contains",
+            tasks().filter(contains(col("watchers"), lit(user(ANN)))),
+        ),
     ]
 }
 
@@ -356,6 +406,8 @@ enum Write {
     Insert(u8, Vec<(&'static str, Option<Value>)>),
     Update(u8, Vec<(&'static str, Option<Value>)>),
     Delete(u8),
+    /// Give a user this name, or delete them.
+    User(u8, Option<&'static str>),
 }
 
 impl Write {
@@ -379,6 +431,13 @@ impl Write {
             Self::Delete(n) => {
                 block_on(db.delete("tasks", id(*n), Default::default())).unwrap();
             }
+            Self::User(n, Some(name)) => {
+                let name = cells(&[("name", text(name))]);
+                block_on(db.upsert("users", id(*n), name, Default::default())).unwrap();
+            }
+            Self::User(n, None) => {
+                block_on(db.delete("users", id(*n), Default::default())).unwrap();
+            }
         }
     }
 }
@@ -395,15 +454,25 @@ fn writes() -> Vec<Write> {
             ("status", status.map(text)),
             ("note", note.map(text)),
             ("code", code.map(text)),
+            ("owner", code.map(|_| user(41))),
+            ("watchers", code.map(|_| Value::Array(vec![user(41)]))),
         ]
     };
     let int = |n| Some(Value::I32(n));
     vec![
+        Write::User(41, Some("bob")),
+        // Its owner reads as a user who doesn't exist yet.
         Write::Insert(1, row("a", None, None, None, None)),
+        Write::User(ANN, Some("ann")),
         Write::Insert(2, row("b", Some(5), Some("open"), Some("x"), Some("red"))),
         Write::Insert(3, row("c", Some(1), Some("void"), None, None)),
         Write::Update(2, vec![("priority", None)]),
         Write::Update(2, vec![("status", None), ("code", None)]),
+        Write::Update(2, vec![("owner", None), ("watchers", None)]),
+        Write::User(ANN, Some("anna")),
+        Write::Update(1, vec![("owner", Some(user(41)))]),
+        Write::User(ANN, None),
+        Write::User(41, None),
         Write::Update(1, vec![("priority", int(9))]),
         Write::Update(1, vec![("priority", None), ("note", Some(text("y")))]),
         Write::Update(3, vec![("title", Some(text("c2")))]),
@@ -428,7 +497,7 @@ fn seed(db: &Db) {
 /// (or the null, when his columns are optional too).
 ///
 /// ```text
-/// alice (optional) ──null──▶ server ──rows of one query──▶ bob ×21
+/// alice (optional) ──null──▶ server ──rows of one query──▶ bob ×28
 ///        └──────── the same write, by value ─────────▶ reference
 /// ```
 ///
@@ -1184,6 +1253,69 @@ fn a_single_column_index_finds_and_orders_by_the_default() {
             plan(&ordered)
         );
     }
+}
+
+/// Permissions inherited through a reference made required follow the default
+/// row: nobody gets in while it doesn't exist, and then whoever may read it.
+#[test]
+fn permissions_are_inherited_from_the_default_row() {
+    let app = |optional: bool| {
+        let docs = TableSchemaBuilder::new("t").column("title", ColumnType::Text);
+        let docs = if optional {
+            docs.nullable_fk_column("owner", "users")
+        } else {
+            docs.fk_column("owner", "users")
+        };
+        let inherits = PolicyExpr::inherits(jazz::tools::Operation::Select, "owner");
+        let ann = PolicyExpr::eq_literal("name", jazz::tools::Value::Text("ann".into()));
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(docs.policies(allow_all_writes().with_select(inherits)))
+                .table(
+                    TableSchemaBuilder::new("users")
+                        .column("name", ColumnType::Text)
+                        .policies(allow_all_writes().with_select(ann)),
+                )
+                .build(),
+        )
+    };
+    let (from, to) = (app(true), app(false));
+    let lens = MigrationLens::new(
+        from.version_id(),
+        to.version_id(),
+        vec![
+            table_lens("t", vec![require("owner", user(ANN))]),
+            table_lens("users", vec![]),
+        ],
+    )
+    .unwrap();
+    let versions = (from.clone(), to.clone(), lens.clone());
+    let server = open(version_config(&to, 0, &versions));
+    block_on(server.set_authority()).unwrap();
+    let alice = open(config(&from, 1));
+    let bob_user = AuthorSubject::for_test_bytes([9; 16]);
+    let bob = open(config_as(&to, 2, bob_user).with_migrations(vec![from], vec![lens]));
+    let _links = (
+        connect(&alice, &server),
+        connect_as(&bob, &server, bob_user),
+    );
+    let mut live = Live::open(&bob, &Query::from("t"));
+    let mut seen = |write: &dyn Fn()| {
+        write();
+        pump(&server, [&alice, &bob]);
+        let rows = live.rows();
+        assert_eq!(rows, read(&bob, &Query::from("t")));
+        rows.len()
+    };
+    let name = |name: &str| {
+        let cells = cells(&[("name", text(name))]);
+        block_on(server.upsert("users", id(ANN), cells, Default::default())).unwrap();
+    };
+    let doc = || insert(&alice, "t", 1, &[("title", text("a")), ("owner", NULL)]);
+    assert_eq!(seen(&doc), 0, "the default row doesn't exist");
+    assert_eq!(seen(&|| name("ann")), 1);
+    assert_eq!(seen(&|| name("bob")), 0, "bob may no longer read it");
+    assert_eq!(seen(&|| name("ann")), 1);
 }
 
 /// Renumbering an enum's tags (a version that lists its variants in another

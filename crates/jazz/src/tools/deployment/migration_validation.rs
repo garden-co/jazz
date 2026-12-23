@@ -96,9 +96,6 @@ fn require_column(
     if source.branch_by.contains(column) || target.branch_by.contains(column) {
         return refuse("a branch column's optionality is immutable");
     }
-    if target.references.contains_key(column) {
-        return refuse("making a reference required is not supported");
-    }
     if target
         .merge_strategies
         .get(column)

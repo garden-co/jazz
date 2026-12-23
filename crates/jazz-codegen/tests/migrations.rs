@@ -329,13 +329,34 @@ fn an_optional_column_made_required_takes_its_default_or_asks_for_one() {
     );
 }
 
+/// A null of a reference reads as a row's id, which only the author knows.
+#[test]
+fn a_reference_made_required_asks_for_a_default_row() {
+    let app = |optional| {
+        format!(
+            r#"{{ "todos": {{ "columns": {{ "owner": {{ "type": "uuid", "optional": {optional}, "references": "users" }} }} }}, "users": {{ "columns": {{ "name": "string" }} }} }}"#
+        )
+    };
+    let created = migrate(&app(true), &app(false));
+    let text = migration(&created);
+    assert!(
+        text.contains(r#""require": "uuid""#)
+            && text.contains("needs the id of the `users` row its nulls point to"),
+        "{text}"
+    );
+    assert_eq!(
+        created.todos,
+        vec!["migrations[0].migrate.todos.owner.default".to_string()]
+    );
+}
+
 /// Only a plain column's null can be read as a default.
 #[test]
 fn a_column_that_is_not_plain_keeps_its_optionality() {
     for (before, after) in [
         (
-            r#"{ "todos": { "columns": { "owner": { "type": "uuid", "optional": true, "references": "users" } } }, "users": { "columns": { "name": "string" } } }"#,
-            r#"{ "todos": { "columns": { "owner": { "type": "uuid", "references": "users" } } }, "users": { "columns": { "name": "string" } } }"#,
+            r#"{ "todos": { "columns": { "owner": { "type": "string", "optional": true } } } }"#,
+            r#"{ "todos": { "columns": { "owner": "string" }, "branchBy": ["owner"] } }"#,
         ),
         (
             r#"{ "todos": { "columns": { "owner": "int?" } } }"#,

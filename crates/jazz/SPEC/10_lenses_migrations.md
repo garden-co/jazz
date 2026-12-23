@@ -1310,7 +1310,10 @@ optional reads null, and one that requires it reads its **null default**.
   nor create a row without it.
   Editing another column of a row keeps its null; writing the default stores
   the default, for every version.
-- **Plain columns only.** Branch columns, references, merging columns
+- **References** read a null as the default row's id, everywhere: includes,
+  joins and permissions inherited through the reference. Nothing checks that
+  the row exists; until it does, the reference dangles like any other.
+- **Plain columns only.** Branch columns, merging columns
   (counters, g-sets, text) and encrypted columns are refused, as is a default
   that is null, NaN, too large to store inline, or not a value of the column
   in every version that would read it. A later version can't give a merge

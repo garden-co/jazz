@@ -355,6 +355,18 @@ Stored rows don't change. A `null` stays stored: clients on the older schema go 
 and clients on the new one read the default, in filters, sorting, aggregates, relations and
 permissions too. A client that edits another column of the row keeps the `null`.
 
+For a foreign key, the default is the id of a row that a `null` points to, such as an inbox project:
+
+```ts
+// from: projectId: s.uuid().optional()   to: projectId: s.uuid()
+projectId: m.require({ default: "00000000-0000-4000-8000-000000000001" }),
+```
+
+Create that row, with that id, in every environment the app runs in. Jazz doesn't check that it exists.
+Until it does, the rows act like any with a
+[missing reference](/docs/reading/includes-and-relations#missing-references). If they inherit their
+permissions through the foreign key, whoever may read the default row may also read them.
+
 A migration takes one step per column. To rename the column too, use two migrations: one renames it,
 the next makes it required.
 
@@ -405,7 +417,7 @@ older client can't write `"blocked"`.
   gets the new column's default, with no warning. There is no value-mapping step yet.
 - **Making a required column optional.** `migrations create` refuses it. Add an optional column
   under a new name instead. As above, that doesn't carry values over.
-- **Making some columns required.** References, encrypted columns, `branchBy` columns and columns
+- **Making some columns required.** Encrypted columns, `branchBy` columns and columns
   with a `.merge(...)` stay optional. A column that reads `null` as a default can't get a
   `.merge(...)` later either: add a new column instead.
 - **Moving data between tables.** A lens maps one table's rows; it can't copy values into another

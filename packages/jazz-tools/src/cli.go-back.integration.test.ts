@@ -165,13 +165,21 @@ async function client(server: TestJazz, app: App, permissions: AppPermissionsFil
   const { db } = session;
   const tables = app as unknown as Record<string, never>;
   return {
-    async insert(table: string, row: Row): Promise<string> {
-      const write = db.insert(tables[table]!, row as never);
+    async insert(table: string, row: Row, id?: string): Promise<string> {
+      const write = db.insert(tables[table]!, row as never, id ? { id } : undefined);
       await write.wait({ tier: "global" });
       return (write.value as { id: string }).id;
     },
     async update(table: string, id: string, row: Row): Promise<void> {
       await db.update(tables[table]!, id, row as never).wait({ tier: "global" });
+    },
+    /** The title of each todo's list, by the todo's. */
+    async lists(): Promise<(string | null)[]> {
+      const { todos } = app as unknown as {
+        todos: { include(relations: { list: true }): { orderBy(column: string): never } };
+      };
+      const rows = await db.all(todos.include({ list: true }).orderBy("title"), { tier: "remote" });
+      return (rows as { list: Row | null }[]).map(({ list }) => (list?.title as string) ?? null);
     },
     /** The table's rows without ids, by title. */
     async rows(table = "todos"): Promise<Row[]> {
@@ -380,6 +388,36 @@ describe("a deployed m.require default", () => {
     const [before] = await (await project.deploy()).rows();
     expect(Object.values(before!)).not.toContain(null);
     expect(await (await project.deploy()).rows()).toEqual([before]);
+  }, 60_000);
+});
+
+describe("a foreign key made required", () => {
+  it("points a null to the default row, once that exists", async () => {
+    const inbox = "00000000-0000-4000-8000-0000000000aa";
+    const tables = (optional: string) =>
+      `lists: s.table({ title: s.string() }, {}),
+       todos: s.table({ title: s.string(), listId: s.uuid()${optional} }, { list: s.rel("lists", "listId") })`;
+    const project = await Project.create(tables(".optional()"));
+    const first = await project.deploy();
+    const work = await first.insert("lists", { title: "Work" });
+    await first.insert("todos", { title: "1" });
+    await first.insert("todos", { title: "2", listId: work });
+    await project.edit(tables(""));
+    const { file } = await project.create();
+    const stub = await readFile(file!, "utf8");
+    expect(stub).toContain('the id of the "lists" row its nulls point to');
+    await writeFile(file!, stub.replace(TODO, `"listId": m.require({ default: "${inbox}" }),`));
+    await project.generate();
+
+    const second = await project.deploy();
+    expect(await second.rows()).toEqual([
+      { title: "1", listId: inbox },
+      { title: "2", listId: work },
+    ]);
+    expect(await second.lists()).toEqual([null, "Work"]);
+    await second.insert("lists", { title: "Inbox" }, inbox);
+    expect(await second.lists()).toEqual(["Inbox", "Work"]);
+    expect(await first.rows()).toMatchObject([{ listId: null }, { listId: work }]);
   }, 60_000);
 });
 
