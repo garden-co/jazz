@@ -163,7 +163,7 @@ function activeNapiGeneration(root) {
 
 function fileReceipt(destination) {
   const files = {};
-  for (const directory of ["wasm", "napi"])
+  for (const directory of ["wasm", "wasm-plain", "napi"])
     for (const path of walkRealFiles(join(destination, directory), `stored ${directory}`))
       files[relative(destination, path).split(sep).join("/")] = sha256(path);
   return files;
@@ -171,12 +171,14 @@ function fileReceipt(destination) {
 
 function validateReceiptShape(receipt, store, root) {
   if (
-    receipt?.schema !== 3 ||
+    receipt?.schema !== 4 ||
     !fingerprintPattern.test(receipt.fingerprint ?? "") ||
     !hashPattern.test(receipt.wasmFingerprint ?? "") ||
+    !hashPattern.test(receipt.wasmPlainFingerprint ?? "") ||
     !hashPattern.test(receipt.napiFingerprint ?? "") ||
     receipt.fingerprint !== `${receipt.wasmFingerprint}-${receipt.napiFingerprint}` ||
     typeof receipt.wasmPackage !== "string" ||
+    typeof receipt.wasmPlainPackage !== "string" ||
     typeof receipt.napiGeneration !== "string" ||
     !receipt.files ||
     Array.isArray(receipt.files) ||
@@ -187,6 +189,7 @@ function validateReceiptShape(receipt, store, root) {
   if (
     !isWithin(store, destination) ||
     resolve(receipt.wasmPackage) !== resolve(destination, "wasm") ||
+    resolve(receipt.wasmPlainPackage) !== resolve(destination, "wasm-plain") ||
     resolve(receipt.napiGeneration) !== resolve(destination, "napi")
   )
     throw new Error("correctness artifacts: snapshot pointer escapes this worktree store");
@@ -207,6 +210,9 @@ function validateStoredSnapshot(root, receipt) {
   if (JSON.stringify(storedReceipt) !== JSON.stringify(receipt))
     throw new Error("correctness artifacts: pointer and stored receipt differ");
   validateManifest(receipt.wasmPackage, "wasm", "fast", receipt.wasmFingerprint, {
+    published: true,
+  });
+  validateManifest(receipt.wasmPlainPackage, "wasm-plain", "fast", receipt.wasmPlainFingerprint, {
     published: true,
   });
   validateManifest(receipt.napiGeneration, "napi", "release", receipt.napiFingerprint, {
@@ -273,7 +279,12 @@ function removeOwnedStage(stage) {
   rmSync(stage, { recursive: true, force: true });
 }
 
-/** Seal the exact fast-WASM/release-NAPI pair into a content-addressed checkout store. */
+/**
+ * Seal the exact fast-WASM/release-NAPI pair, with the plain fast WASM built
+ * beside the full one, into a content-addressed checkout store. The plain
+ * build's fingerprint is a function of the full one's inputs (same sources,
+ * other features), so the pair's fingerprint still names the snapshot.
+ */
 export function snapshotCorrectnessArtifacts(rootInput, { beforePublish } = {}) {
   const root = resolve(rootInput);
   const store = correctnessArtifactStore(root);
@@ -281,14 +292,22 @@ export function snapshotCorrectnessArtifacts(rootInput, { beforePublish } = {}) 
   // an unexpected target symlink must not redirect a later mkdir/copy operation.
   rejectSymlinkAncestors(root, store, "snapshot store");
   const wasmSource = join(root, "crates", "jazz-wasm", "pkg");
+  const wasmPlainSource = join(root, "crates", "jazz-wasm", "plain", "pkg");
   const napiSource = activeNapiGeneration(root);
   rejectSymlinkAncestors(root, wasmSource, "WASM package");
+  rejectSymlinkAncestors(root, wasmPlainSource, "plain WASM package");
   rejectSymlinkAncestors(root, napiSource, "NAPI generation");
   walkRealFiles(wasmSource, "WASM package");
+  walkRealFiles(wasmPlainSource, "plain WASM package");
   walkRealFiles(napiSource, "NAPI generation");
   const wasm = parseJsonFile(join(wasmSource, ".jazz-artifact-manifest.json"), "WASM manifest");
+  const wasmPlain = parseJsonFile(
+    join(wasmPlainSource, ".jazz-artifact-manifest.json"),
+    "plain WASM manifest",
+  );
   const napi = parseJsonFile(join(napiSource, ".jazz-artifact-manifest.json"), "NAPI manifest");
   validateManifest(wasmSource, "wasm", "fast", wasm.nativeArtifactFingerprint);
+  validateManifest(wasmPlainSource, "wasm-plain", "fast", wasmPlain.nativeArtifactFingerprint);
   validateManifest(napiSource, "napi", "release", napi.nativeArtifactFingerprint);
 
   const fingerprint = `${wasm.nativeArtifactFingerprint}-${napi.nativeArtifactFingerprint}`;
@@ -303,13 +322,16 @@ export function snapshotCorrectnessArtifacts(rootInput, { beforePublish } = {}) 
     const stage = mkdtempSync(join(store, ".stage-"));
     try {
       copyRealTree(wasmSource, join(stage, "wasm"), "WASM package");
+      copyRealTree(wasmPlainSource, join(stage, "wasm-plain"), "plain WASM package");
       copyRealTree(napiSource, join(stage, "napi"), "NAPI generation");
       const receipt = {
-        schema: 3,
+        schema: 4,
         fingerprint,
         wasmFingerprint: wasm.nativeArtifactFingerprint,
+        wasmPlainFingerprint: wasmPlain.nativeArtifactFingerprint,
         napiFingerprint: napi.nativeArtifactFingerprint,
         wasmPackage: join(destination, "wasm"),
+        wasmPlainPackage: join(destination, "wasm-plain"),
         napiGeneration: join(destination, "napi"),
         files: fileReceipt(stage),
       };

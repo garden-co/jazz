@@ -34,6 +34,7 @@
 //! `_jazz_rejected_cells` and `_jazz_rejected_deltas`, in the same layout.
 
 use super::*;
+use crate::storage::SqlConnection;
 use crate::storage::Storage;
 
 // The columns of the op tables, which the retry store shares.
@@ -95,11 +96,12 @@ const PENDING_READ_VIEWS_DDL: &str = concat!(
 );
 
 /// Whether this store holds pending reads' views at all.
-async fn has_read_views(conn: &Storage) -> Result<bool, Error> {
+async fn has_read_views<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
     (async {
-        let mut statement = conn.prepare_cached(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_pending_read_views'",
-    )?;
+        let mut statement = conn.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_pending_read_views'", true)?;
         statement.exists([]).await
     })
     .await
@@ -282,8 +284,8 @@ fn sql_cell(ty: &str, nulls: i64, sql: SqlValue) -> Result<Value, Error> {
 }
 
 /// Store pending commit `tx`: `commit` and the local rows it wrote.
-pub(crate) async fn write(
-    conn: &Storage,
+pub(crate) async fn write<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     tx: u64,
     commit: &SyncMessage,
     rows: &[RowKey],
@@ -321,10 +323,9 @@ pub(crate) async fn write(
         ),
     };
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
         "INSERT INTO _jazz_pending (tx, node, seq, clock, snapshot, own, acting, author, claims) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-    )?;
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", true)?;
         {
             statement
                 .execute(crate::storage::params![
@@ -351,9 +352,10 @@ pub(crate) async fn write(
         let query = exact_json("a read's query", &read.query)?;
         let binding = exact_json("a read's binding", &read.binding)?;
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT INTO _jazz_pending_reads (tx, n, version, query, binding, include_deleted) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                true,
             )?;
             {
                 statement
@@ -376,8 +378,9 @@ pub(crate) async fn write(
                 .map_err(storage)?;
             let view = exact_json("a read's view", &read.view)?;
             (async {
-                let mut statement = conn.prepare_cached(
+                let mut statement = conn.prepare(
                     "INSERT INTO _jazz_pending_read_views (tx, n, view) VALUES (?1, ?2, ?3)",
+                    true,
                 )?;
                 statement
                     .execute(crate::storage::params![tx, n, view])
@@ -388,9 +391,10 @@ pub(crate) async fn write(
         }
         for (i, (id, node, t)) in read.rows.iter().enumerate() {
             (async {
-                let mut statement = conn.prepare_cached(
+                let mut statement = conn.prepare(
                     "INSERT INTO _jazz_pending_read_rows (tx, n, i, id, node, t) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    true,
                 )?;
                 {
                     statement
@@ -411,8 +415,9 @@ pub(crate) async fn write(
     }
     for (n, (table, row, key)) in rows.iter().enumerate() {
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT INTO _jazz_pending_rows (tx, n, tbl, id, key) VALUES (?1, ?2, ?3, ?4, ?5)",
+                true,
             )?;
             {
                 statement
@@ -432,7 +437,12 @@ pub(crate) async fn write(
     Ok(())
 }
 
-async fn write_op(conn: &Storage, tx: i64, n: i64, op: &WireOp) -> Result<(), Error> {
+async fn write_op<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: i64,
+    n: i64,
+    op: &WireOp,
+) -> Result<(), Error> {
     let none = || None::<&BTreeMap<String, Value>>;
     let (target, moved, at, cells, created) = match &op.write {
         WireWrite::Insert {
@@ -464,11 +474,10 @@ async fn write_op(conn: &Storage, tx: i64, n: i64, op: &WireOp) -> Result<(), Er
         Some(proof) => (Some(proof.key.as_slice()), Some(proof.seq as i64)),
         None => (None, None),
     };
-    (async { let mut statement = conn.prepare_cached(
+    (async { let mut statement = conn.prepare(
         "INSERT INTO _jazz_pending_ops \
          (tx, n, op, tbl, id, target, move_from, move_to, at, has_cells, bases, proof_key, proof_seq) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-    )?; {
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)", true)?; {
         statement.execute(crate::storage::params![
             tx,
             n,
@@ -490,9 +499,10 @@ async fn write_op(conn: &Storage, tx: i64, n: i64, op: &WireOp) -> Result<(), Er
         for (column, value) in cells.into_iter().flatten() {
             let (ty, nulls, value) = cell_sql(value)?;
             (async {
-                let mut statement = conn.prepare_cached(
+                let mut statement = conn.prepare(
                     "INSERT INTO _jazz_pending_cells (tx, n, list, col, ty, nulls, value) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    true,
                 )?;
                 {
                     statement
@@ -508,9 +518,10 @@ async fn write_op(conn: &Storage, tx: i64, n: i64, op: &WireOp) -> Result<(), Er
     }
     for (i, delta) in op.deltas.iter().enumerate() {
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT INTO _jazz_pending_deltas (tx, n, i, col, depth, key, seq, base, edits) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                true,
             )?;
             {
                 statement
@@ -535,9 +546,11 @@ async fn write_op(conn: &Storage, tx: i64, n: i64, op: &WireOp) -> Result<(), Er
 }
 
 /// The txs of the pending commits, oldest first.
-pub(crate) async fn txs(conn: &Storage) -> Result<Vec<u64>, Error> {
+pub(crate) async fn txs<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Vec<u64>, Error> {
     let mut statement = conn
-        .prepare_cached("SELECT tx FROM _jazz_pending ORDER BY tx")
+        .prepare("SELECT tx FROM _jazz_pending ORDER BY tx", true)
         .map_err(storage)?;
     statement
         .query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))
@@ -549,7 +562,10 @@ pub(crate) async fn txs(conn: &Storage) -> Result<Vec<u64>, Error> {
 }
 
 /// Pending commit `tx` as [`write`] stored it.
-pub(crate) async fn read(conn: &Storage, tx: u64) -> Result<SyncMessage, Error> {
+pub(crate) async fn read<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: u64,
+) -> Result<SyncMessage, Error> {
     type Header = (
         Vec<u8>,
         i64,
@@ -618,7 +634,11 @@ pub(crate) async fn read(conn: &Storage, tx: u64) -> Result<SyncMessage, Error> 
     })
 }
 
-async fn count(conn: &Storage, table: &str, tx: i64) -> Result<i64, Error> {
+async fn count<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    table: &str,
+    tx: i64,
+) -> Result<i64, Error> {
     conn.cached_row(
         &format!("SELECT count(*) FROM {table} WHERE tx = ?1"),
         [tx],
@@ -628,11 +648,15 @@ async fn count(conn: &Storage, table: &str, tx: i64) -> Result<i64, Error> {
     .map_err(storage)
 }
 
-async fn reads(conn: &Storage, tx: i64) -> Result<Vec<WireRead>, Error> {
+async fn reads<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: i64,
+) -> Result<Vec<WireRead>, Error> {
     let mut statement = conn
-        .prepare_cached(
+        .prepare(
             "SELECT n, version, query, binding, include_deleted \
              FROM _jazz_pending_reads WHERE tx = ?1 ORDER BY n",
+            true,
         )
         .map_err(storage)?;
     let stored = statement
@@ -659,9 +683,10 @@ async fn reads(conn: &Storage, tx: i64) -> Result<Vec<WireRead>, Error> {
                 (async {
                     {
                         let mut statement = conn
-                            .prepare_cached(
+                            .prepare(
                                 "SELECT id, node, t FROM _jazz_pending_read_rows \
                      WHERE tx = ?1 AND n = ?2 ORDER BY i",
+                                true,
                             )
                             .map_err(storage)?;
                         let rows = statement
@@ -688,9 +713,8 @@ async fn reads(conn: &Storage, tx: i64) -> Result<Vec<WireRead>, Error> {
                             .collect::<Result<Vec<_>, Error>>()?;
                         let view = if viewed {
                             (async {
-                                let mut statement = conn.prepare_cached(
-                    "SELECT view FROM _jazz_pending_read_views WHERE tx = ?1 AND n = ?2",
-                )?;
+                                let mut statement = conn.prepare(
+                    "SELECT view FROM _jazz_pending_read_views WHERE tx = ?1 AND n = ?2", true)?;
                                 {
                                     statement
                                         .query_row([tx, n], |r| r.get::<_, String>(0))
@@ -726,7 +750,11 @@ async fn reads(conn: &Storage, tx: i64) -> Result<Vec<WireRead>, Error> {
 
 /// The ops of commit `tx` in `{prefix}_ops` and its cell and delta tables:
 /// `_jazz_pending`'s or the retry store's `_jazz_rejected`.
-pub(crate) async fn ops(conn: &Storage, prefix: &str, tx: u64) -> Result<Vec<WireOp>, Error> {
+pub(crate) async fn ops<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    prefix: &str,
+    tx: u64,
+) -> Result<Vec<WireOp>, Error> {
     let tx = tx as i64;
     type Stored = (
         i64,
@@ -743,10 +771,10 @@ pub(crate) async fn ops(conn: &Storage, prefix: &str, tx: u64) -> Result<Vec<Wir
         Option<i64>,
     );
     let mut statement = conn
-        .prepare_cached(&format!(
+        .prepare(&format!(
             "SELECT n, op, tbl, id, target, move_from, move_to, at, has_cells, bases, proof_key, proof_seq \
              FROM {prefix}_ops WHERE tx = ?1 ORDER BY n"
-        ))
+        ), true)
         .map_err(storage)?;
     let stored: Vec<Stored> = statement
         .query_map([tx], |r| {
@@ -879,11 +907,19 @@ pub(crate) async fn ops(conn: &Storage, prefix: &str, tx: u64) -> Result<Vec<Wir
 
 type CellLists = (BTreeMap<String, Value>, BTreeMap<String, Value>);
 
-async fn cells(conn: &Storage, prefix: &str, tx: i64, n: i64) -> Result<CellLists, Error> {
+async fn cells<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    prefix: &str,
+    tx: i64,
+    n: i64,
+) -> Result<CellLists, Error> {
     let mut statement = conn
-        .prepare_cached(&format!(
-            "SELECT list, col, ty, nulls, value FROM {prefix}_cells WHERE tx = ?1 AND n = ?2"
-        ))
+        .prepare(
+            &format!(
+                "SELECT list, col, ty, nulls, value FROM {prefix}_cells WHERE tx = ?1 AND n = ?2"
+            ),
+            true,
+        )
         .map_err(storage)?;
     let mut rows = statement
         .query_map([tx, n], |r| {
@@ -910,12 +946,20 @@ async fn cells(conn: &Storage, prefix: &str, tx: i64, n: i64) -> Result<CellList
     Ok(lists)
 }
 
-async fn deltas(conn: &Storage, prefix: &str, tx: i64, n: i64) -> Result<Vec<CellDelta>, Error> {
+async fn deltas<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    prefix: &str,
+    tx: i64,
+    n: i64,
+) -> Result<Vec<CellDelta>, Error> {
     let mut statement = conn
-        .prepare_cached(&format!(
-            "SELECT col, depth, key, seq, base, edits FROM {prefix}_deltas \
+        .prepare(
+            &format!(
+                "SELECT col, depth, key, seq, base, edits FROM {prefix}_deltas \
              WHERE tx = ?1 AND n = ?2 ORDER BY i"
-        ))
+            ),
+            true,
+        )
         .map_err(storage)?;
     statement
         .query_map([tx, n], |r| {

@@ -5,6 +5,7 @@ use internment::Intern;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::*;
+use crate::model::public_schema_convert::{SchemaConversionError, validate_sharding};
 
 /// Interned name identifying a table in the schema.
 /// Pointer-sized (8 bytes), Copy, fast equality via pointer comparison.
@@ -159,6 +160,40 @@ pub struct LegacyEnumCase {
     pub fields: Vec<ColumnDescriptor>,
 }
 
+/// The merge-function version a text-merging column that names none merges
+/// with (SPEC 4 §4.3).
+pub const DEFAULT_MERGE_FN: u32 = 1;
+
+/// A column's merge-function version as the schema keeps it: version 1 is
+/// the default and is kept as none, so naming it changes nothing.
+pub fn normalized_merge_fn(version: Option<u32>) -> Option<u32> {
+    version.filter(|version| *version != DEFAULT_MERGE_FN)
+}
+
+/// Refuse a column pinned to a merge-function version this build does not
+/// implement (`jazz_text::supports_merge_fn`): Core merges each column with
+/// its own version and never another, so a deploy may not pin one it can't
+/// run. The app-file reader and the deploy call it; the schema conversion
+/// does not, so Core's own tests can build pinned schemas, and an older
+/// Core that meets one refuses the merge (`unsupported_merge_function`).
+pub fn check_supported_merge_fn(column: &ColumnDescriptor) -> Result<(), String> {
+    match normalized_merge_fn(column.merge_fn) {
+        Some(version) if !jazz_text::supports_merge_fn(version) => Err(format!(
+            "{}: merge-function version {version} is not supported by this version of Jazz \
+             (it implements {:?})",
+            column.name_str(),
+            jazz_text::SUPPORTED_MERGE_FNS
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn deserialize_merge_fn<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    Option::<u32>::deserialize(deserializer).map(normalized_merge_fn)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ColumnMergeStrategy {
     Counter,
@@ -302,6 +337,20 @@ pub struct ColumnDescriptor {
     /// Optional per-column merge strategy. Absence means MRCA-relative LWW.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_strategy: Option<ColumnMergeStrategy>,
+    /// The merge-function version (`MERGE_FN`) a text-merging column merges
+    /// with (SPEC 4 §4.3). Absent means version 1, and version 1 is always
+    /// absent: a column that names it serializes, hashes and compiles as
+    /// one that names none, so only another version appears anywhere. Only
+    /// a text strategy takes one. Readers and the builder normalise it;
+    /// code that sets the field directly should go through
+    /// [`normalized_merge_fn`], or `Some(1)` compares and serializes apart
+    /// from `None` (it still hashes and compiles as `None`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_merge_fn"
+    )]
+    pub merge_fn: Option<u32>,
 }
 
 impl ColumnDescriptor {
@@ -313,6 +362,7 @@ impl ColumnDescriptor {
             references: None,
             default: None,
             merge_strategy: None,
+            merge_fn: None,
         }
     }
 
@@ -341,7 +391,50 @@ impl ColumnDescriptor {
         self
     }
 
+    /// Set the merge-function version a text-merging column merges with.
+    pub fn merge_fn(mut self, version: u32) -> Self {
+        self.merge_fn = normalized_merge_fn(Some(version));
+        self
+    }
+
+    /// The merge-function version this column merges with: its own, or
+    /// version 1 for a text strategy that names none; `None` for a column
+    /// that does not text-merge.
+    pub fn effective_merge_fn(&self) -> Option<u32> {
+        self.merge_strategy
+            .is_some_and(ColumnMergeStrategy::is_text)
+            .then(|| self.merge_fn.unwrap_or(DEFAULT_MERGE_FN))
+    }
+
+    /// Whether this is the stored column of an encrypted text column: a
+    /// required `bytes` column with a text strategy (SPEC 4 `INV-HIST-24`,
+    /// E2EE §1.5). The schema alone cannot tell it is encrypted; the
+    /// deploy checks that against the encryption entries.
+    pub fn is_sealed_text(&self) -> bool {
+        !self.nullable
+            && matches!(self.column_type, ColumnType::Bytea)
+            && self
+                .merge_strategy
+                .is_some_and(ColumnMergeStrategy::is_text)
+    }
+
     pub fn validate_merge_strategy(&self) -> Result<(), String> {
+        if self.merge_fn.is_some()
+            && !self
+                .merge_strategy
+                .is_some_and(ColumnMergeStrategy::is_text)
+        {
+            return Err(format!(
+                "a merge-function version is only taken by a text merge strategy, got {}",
+                self.name_str()
+            ));
+        }
+        if self.merge_fn == Some(0) {
+            return Err(format!(
+                "merge-function versions start at 1, got 0 on {}",
+                self.name_str()
+            ));
+        }
         match self.merge_strategy {
             None => Ok(()),
             Some(ColumnMergeStrategy::Counter) => {
@@ -361,7 +454,12 @@ impl ColumnDescriptor {
                 | ColumnMergeStrategy::Markdown
                 | ColumnMergeStrategy::Html),
             ) => {
-                if !matches!(self.column_type, ColumnType::Text) {
+                // The one exception (SPEC 4 `INV-HIST-24`): the stored
+                // `bytes` column of an encrypted text column. Core never
+                // merges its values.
+                if self.is_sealed_text() {
+                    Ok(())
+                } else if !matches!(self.column_type, ColumnType::Text) {
                     Err(format!(
                         "{strategy:?} merge strategy is only supported on TEXT columns, got {} ({:?})",
                         self.name_str(),
@@ -415,6 +513,12 @@ impl RowDescriptor {
         self.columns.iter().find(|c| c.name.as_str() == name)
     }
 
+    pub(crate) fn routing_target(&self, column: &str) -> Option<TableName> {
+        self.column(column)
+            .filter(|c| c.column_type == ColumnType::Uuid && !c.nullable)
+            .and_then(|c| c.references)
+    }
+
     /// Combine multiple descriptors into one (for join outputs).
     /// Column names from later descriptors are preserved as-is.
     /// Use with table-qualified names to avoid ambiguity.
@@ -425,8 +529,18 @@ impl RowDescriptor {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ShardingRule {
+    Root,
+    Routed { column: String, root: String },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableSchema {
+    /// Partition identity is part of every structural schema version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharding: Option<ShardingRule>,
     /// Row structure definition.
     pub columns: RowDescriptor,
     /// User columns that should have secondary indexes.
@@ -492,6 +606,7 @@ impl PartialEq for TableSchema {
             && canonical_composite_index_order(&self.composite_indexes)
                 == canonical_composite_index_order(&other.composite_indexes)
             && self.policies == other.policies
+            && self.sharding == other.sharding
             && self.branch_by == other.branch_by
             && self.history == other.history
     }
@@ -500,7 +615,7 @@ impl PartialEq for TableSchema {
 /// Canonical order of a table's composite indexes: lexicographic over each
 /// index's column names compared as UTF-8 bytes (equivalently, Unicode code
 /// points). TypeScript's `structuralSchemaHash` must use the same comparator.
-pub fn canonical_composite_index_order(indexes: &[Vec<ColumnName>]) -> Vec<Vec<&str>> {
+pub(super) fn canonical_composite_index_order(indexes: &[Vec<ColumnName>]) -> Vec<Vec<&str>> {
     let mut sorted = indexes
         .iter()
         .map(|columns| {
@@ -559,6 +674,7 @@ impl TableSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: TablePolicies::default(),
+            sharding: None,
             branch_by: Vec::new(),
             history: HistoryRetention::Full,
         }
@@ -571,6 +687,7 @@ impl TableSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies,
+            sharding: None,
             branch_by: Vec::new(),
             history: HistoryRetention::Full,
         }
@@ -610,6 +727,13 @@ impl From<RowDescriptor> for TableSchema {
     }
 }
 
+#[derive(Debug, Clone)]
+enum ShardingDeclaration {
+    Explicit(ShardingRule),
+    RoutedBy(String),
+    Duplicate,
+}
+
 /// Builder for creating TableSchema with a fluent API.
 #[derive(Debug, Clone)]
 pub struct TableSchemaBuilder {
@@ -618,6 +742,7 @@ pub struct TableSchemaBuilder {
     indexed_columns: Option<Vec<ColumnName>>,
     composite_indexes: Vec<Vec<ColumnName>>,
     policies: TablePolicies,
+    sharding: Option<ShardingDeclaration>,
     branch_by: Vec<ColumnName>,
     history: HistoryRetention,
 }
@@ -631,6 +756,7 @@ impl TableSchemaBuilder {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: TablePolicies::default(),
+            sharding: None,
             branch_by: Vec::new(),
             history: HistoryRetention::Full,
         }
@@ -698,6 +824,31 @@ impl TableSchemaBuilder {
         self
     }
 
+    /// Declare how this table belongs to a partition.
+    pub fn sharding(self, rule: ShardingRule) -> Self {
+        self.declare_sharding(ShardingDeclaration::Explicit(rule))
+    }
+
+    /// Each row of this table identifies a partition.
+    pub fn root(self) -> Self {
+        self.sharding(ShardingRule::Root)
+    }
+
+    /// Route through a required UUID foreign key to a root table.
+    /// The column may be added before or after this call.
+    pub fn routed_by(self, column: impl Into<String>) -> Self {
+        self.declare_sharding(ShardingDeclaration::RoutedBy(column.into()))
+    }
+
+    fn declare_sharding(mut self, declaration: ShardingDeclaration) -> Self {
+        self.sharding = Some(if self.sharding.is_some() {
+            ShardingDeclaration::Duplicate
+        } else {
+            declaration
+        });
+        self
+    }
+
     /// Add an ordinary application column to this table's branch key.
     pub fn branch_by(mut self, column: impl Into<ColumnName>) -> Self {
         self.branch_by.push(column.into());
@@ -738,30 +889,48 @@ impl TableSchemaBuilder {
         &self.name
     }
 
-    /// Build the TableSchema (returns just the schema, not the name).
+    /// Build a table, panicking on invalid local sharding declarations.
+    /// Use `SchemaBuilder::try_build` to check the target table as well.
     pub fn build(self) -> TableSchema {
-        TableSchema {
-            columns: RowDescriptor::new(self.columns),
+        self.try_build().unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Resolve a route from this table's columns. The complete schema
+    /// determines whether the referenced table is a root.
+    pub fn try_build(self) -> Result<TableSchema, SchemaConversionError> {
+        let columns = RowDescriptor::new(self.columns);
+        let error =
+            |message| SchemaConversionError::new(format!("$.{}.sharding", self.name), message);
+        let sharding = match self.sharding {
+            None => None,
+            Some(ShardingDeclaration::Duplicate) => {
+                return Err(error("a table may declare sharding only once".to_owned()));
+            }
+            Some(ShardingDeclaration::Explicit(rule)) => Some(rule),
+            Some(ShardingDeclaration::RoutedBy(column)) => {
+                let root = columns.routing_target(&column).ok_or_else(|| {
+                    error(format!("`{column}` must be a non-null UUID reference"))
+                })?;
+                Some(ShardingRule::Routed {
+                    column,
+                    root: root.as_str().to_owned(),
+                })
+            }
+        };
+        Ok(TableSchema {
+            columns,
             indexed_columns: self.indexed_columns,
             composite_indexes: canonicalize_composite_indexes(self.composite_indexes),
             policies: self.policies,
+            sharding,
             branch_by: self.branch_by,
             history: self.history,
-        }
+        })
     }
 
     /// Build and return both name and schema (for inserting into Schema map).
     pub fn build_named(self) -> (TableName, TableSchema) {
-        let name = TableName::new(&self.name);
-        let schema = TableSchema {
-            columns: RowDescriptor::new(self.columns),
-            indexed_columns: self.indexed_columns,
-            composite_indexes: canonicalize_composite_indexes(self.composite_indexes),
-            policies: self.policies,
-            branch_by: self.branch_by,
-            history: self.history,
-        };
-        (name, schema)
+        (TableName::new(&self.name), self.build())
     }
 }
 
@@ -797,11 +966,19 @@ impl SchemaBuilder {
         self
     }
 
-    /// Build the complete schema.
+    /// Build the complete schema, panicking on invalid sharding declarations.
     pub fn build(self) -> Schema {
-        Schema {
-            tables: self.tables.into_iter().map(|t| t.build_named()).collect(),
+        self.try_build().unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Resolve routing columns and validate all partition roots.
+    pub fn try_build(self) -> Result<Schema, SchemaConversionError> {
+        let mut schema = Schema::new();
+        for table in self.tables {
+            schema.insert(TableName::new(table.name()), table.try_build()?);
         }
+        validate_sharding(&schema, "$")?;
+        Ok(schema)
     }
 
     /// Compute the schema hash.

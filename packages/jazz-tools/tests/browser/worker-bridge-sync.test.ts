@@ -948,6 +948,9 @@ describe("SharedWorker bridge with IndexedDB", () => {
     expect(mutationErrorSpy).toHaveBeenCalledWith({
       code: "permission_denied",
       reason: "Write rejected by server authorization",
+      detail: "INSERT policy denied the new row in `todos`",
+      rows: [{ table: "todos", id: insertResult.value.id }],
+      handled: false,
       transaction: {
         transactionId: txId,
         kind: "mergeable",
@@ -964,6 +967,38 @@ describe("SharedWorker bridge with IndexedDB", () => {
 
     const todosAfterRevert = await db.all(allTodos, { tier: "local-first" });
     expect(todosAfterRevert.length).toBe(0);
+  });
+
+  it("tells onMutationError of a refusal that comes after its wait timed out", async () => {
+    const syncServer = await publishSyncServerSchemaAndPermissions(
+      "sync-late-refusal",
+      readOnlyPermissions,
+    );
+    const db = await createSyncedDb(ctx, "sync-late-refusal", generateAuthSecret(), syncServer);
+    const mutationErrorSpy = vi.fn();
+    db.onMutationError(mutationErrorSpy);
+    await db.all(allTodos, { tier: "remote" });
+
+    await db.disconnect();
+    const inserted = db.insert(todos, { title: "Rejected late", done: false });
+    await expect(inserted.wait({ tier: "global", timeoutMs: 200 })).rejects.not.toMatchObject({
+      name: "PersistedWriteRejectedError",
+    });
+    expect(mutationErrorSpy).not.toHaveBeenCalled();
+    await db.reconnect();
+
+    await waitForCondition(
+      async () => mutationErrorSpy.mock.calls.length > 0,
+      5000,
+      "the late refusal should reach onMutationError",
+    );
+    expect(mutationErrorSpy).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        code: "permission_denied",
+        handled: false,
+        rows: [{ table: "todos", id: inserted.value.id }],
+      }),
+    );
   });
 
   it("wait() prevents onMutationError handler from firing", async () => {
@@ -1031,6 +1066,9 @@ describe("SharedWorker bridge with IndexedDB", () => {
     expect(mutationErrorSpy).toHaveBeenCalledWith({
       code: "permission_denied",
       reason: "Write rejected by server authorization",
+      detail: "INSERT policy denied the new row in `todos`",
+      rows: [{ table: "todos", id: insertResult.value.id }],
+      handled: false,
       transaction: {
         transactionId: txId,
         kind: "mergeable",

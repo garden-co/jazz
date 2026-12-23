@@ -1,9 +1,12 @@
 #![allow(dead_code)]
 
 use jazz::schema::JazzSchema;
-use jazz::tools::{PolicyExpr, Schema, TablePolicies};
+use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, Schema, TablePolicies};
 
+pub mod duplex_transport;
+pub mod long_lineage;
 pub mod member_chat;
+pub mod store_file;
 
 pub fn compile_schema(source: &Schema) -> JazzSchema {
     jazz::schema::JazzSchema::new(source).expect("integration-test public schema compiles")
@@ -39,30 +42,38 @@ pub fn outer_eq(column: &str, outer_column: &str) -> PolicyExpr {
     session_eq(column, &["__jazz_outer_row", outer_column])
 }
 
+pub fn member_of_same_space(members_table: &str) -> PolicyExpr {
+    exists(
+        members_table,
+        vec![
+            outer_eq("scopeId", "scopeId"),
+            outer_eq("identifier", "identifier"),
+            session_eq("accountId", &["user"]),
+        ],
+    )
+}
+
+pub fn member_of_space(members_table: &str, space_table: &str, row_column: &str) -> PolicyExpr {
+    exists(
+        members_table,
+        vec![
+            PolicyExpr::Cmp {
+                column: "scopeId".to_owned(),
+                op: CmpOp::Eq,
+                value: PolicyValue::TableIdentity {
+                    table: space_table.to_owned(),
+                },
+            },
+            outer_eq("identifier", row_column),
+            session_eq("accountId", &["user"]),
+        ],
+    )
+}
+
 pub fn exists(table: &str, conditions: Vec<PolicyExpr>) -> PolicyExpr {
     PolicyExpr::Exists {
         table: table.to_owned(),
         condition: Box::new(PolicyExpr::and(conditions)),
-    }
-}
-
-/// Give each admitted fixture scope a distinct ordinary usage handle.
-pub fn direct_subscription(
-    schema: &JazzSchema,
-    table: &str,
-    identity: jazz::ids::AuthorSubject,
-) -> jazz::protocol::SubscriptionKey {
-    let shape = jazz::query::Query::from(table).validate(schema).unwrap();
-    jazz::protocol::SubscriptionKey {
-        shape_id: shape.shape_id(),
-        // Fixture handles are distinct for the upstream SYSTEM subscription
-        // and the downstream user's subscription, even with identical queries.
-        // These fixtures have one immutable claims snapshot per identity.
-        binding_id: jazz::query::BindingId(uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_OID,
-            identity.canonical().as_bytes(),
-        )),
-        read_view: Default::default(),
     }
 }
 
@@ -164,7 +175,7 @@ pub fn reinstall(
     ))
     .unwrap();
     if authority {
-        jazz::db::block_on(db.set_authority());
+        jazz::db::block_on(db.set_authority()).unwrap();
     }
     db
 }

@@ -117,6 +117,7 @@ pub(crate) async fn connect(
     credential: Bearer,
     endpoint: &str,
     own_bundle: Option<String>,
+    plan: &crate::encryption::Plan,
     place: &mut crate::handle::Place<'_>,
 ) -> Result<(JazzClient, User, Credential, BackendClientLink)> {
     let app = context.app_id;
@@ -135,9 +136,13 @@ pub(crate) async fn connect(
         };
         context.backend_secret = Some(STAND_IN_SECRET.to_owned());
         place.hold(&mut context, crate::handle::Owner::Machine)?;
-        let client =
-            JazzClient::connect_with_native_transport_bearer(context, connector, first.clone())
-                .await?;
+        let client = JazzClient::connect_with(
+            context,
+            Some(connector),
+            Some(first.clone()),
+            plan.keyless(),
+        )
+        .await?;
         let user = User {
             account: SYSTEM_ACCOUNT_ID,
             issuer: SYSTEM_ISSUER.to_owned(),
@@ -169,8 +174,13 @@ pub(crate) async fn connect(
         &mut context,
         crate::handle::Owner::Account(signed_in.account),
     )?;
-    let client =
-        JazzClient::connect_with_native_transport_bearer(context, connector, first.clone()).await?;
+    let client = JazzClient::connect_with(
+        context,
+        Some(connector),
+        Some(first.clone()),
+        plan.keyless(),
+    )
+    .await?;
     let user = User {
         account: signed_in.account,
         issuer: signed_in.identity.issuer,
@@ -188,7 +198,8 @@ pub(crate) async fn connect(
 }
 
 /// The session `user_id` is acted for with (`backend/user-session`): the
-/// account the main backend's `forReqUser` would act as. Never creates one.
+/// account `client.forUser(await jazz.sessionFor(request))` would act as on the
+/// main backend. Never creates one.
 async fn user_session(link: &BackendClientLink, user_id: &str, claims: Value) -> Result<Session> {
     let bearer = token(&link.credential, TokenReason::Renew).await?;
     let response = http()?
@@ -246,7 +257,7 @@ impl Jazz {
     }
 
     /// This trusted backend client acting for one of the app's users (TS
-    /// `client.forUser(userId, { claims })`): reads and writes carry their
+    /// `client.forUser({ userId, claims })`): reads and writes carry their
     /// identity and are checked against their permissions, which see
     /// exactly `claims` (`{}` for `Value::Null`). `user_id` is the id the
     /// main backend's `authenticate` names them by.

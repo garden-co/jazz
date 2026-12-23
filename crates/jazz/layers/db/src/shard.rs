@@ -34,6 +34,9 @@
 //! what it commits, so every call below except `served_through` is
 //! refused there.
 
+#[cfg(feature = "sqlite")]
+use crate::storage::DefaultConnection;
+use crate::storage::SqlConnection;
 use std::collections::{BTreeMap, HashMap};
 use std::task::{Poll, Waker};
 
@@ -106,7 +109,9 @@ pub struct HeldRow {
 }
 
 impl HeldRow {
-    /// The rows a part's ops write, each once.
+    /// The rows a part's ops write, each once, by their own keys. A row of
+    /// `__e2ee_merge_resolutions` is placed with its target row instead:
+    /// [`ShardRole::placement`] names that.
     pub fn of(ops: &[super::WireOp]) -> Vec<HeldRow> {
         let mut rows: Vec<HeldRow> = ops
             .iter()
@@ -158,6 +163,9 @@ pub(crate) struct ShardState {
     waiters: Vec<Waker>,
     /// Whether [`SHARD_OBSERVED`] is set.
     observed: bool,
+    /// The log host assigns this role on each open. Only a leader can
+    /// close a snapshot by advancing the clock.
+    following: bool,
     /// On a replica applying its leader's log, the position the next thing
     /// it numbers takes ([`ShardRole::number_at`]), while above `seq`.
     pinned: Option<u64>,
@@ -183,7 +191,9 @@ const HOLDS_DDL: &str = "\
 /// `_jazz_shard_holds` without its `part` column: it gains it, empty for
 /// the holds it had. Only a store driven as a shard directly (a sharding
 /// simulation) could have one: the gateway resends such a part.
-async fn create_holds(conn: &crate::storage::Storage) -> Result<(), Error> {
+async fn create_holds<Driver: SqlConnection + Send>(
+    conn: &crate::storage::Storage<Driver>,
+) -> Result<(), Error> {
     conn.execute_batch(HOLDS_DDL).await.map_err(storage)?;
     let has_part: bool = conn
         .query_row(
@@ -252,7 +262,7 @@ impl ShardState {
 
     /// Whether a commit `by` writing `rows` waits: another part holds one
     /// of them.
-    pub(crate) fn blocks(&self, by: CommitRef, rows: &[HeldRow]) -> bool {
+    fn blocks(&self, by: CommitRef, rows: &[HeldRow]) -> bool {
         !self.rows.is_empty()
             && rows
                 .iter()
@@ -266,7 +276,7 @@ impl ShardState {
     }
 }
 
-impl Store {
+impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The position the next commit lands at: above every position handed
     /// out or observed, and on a shard no earlier than its clock (past the
     /// offset bound it waits out after a reopen, for a write that does not
@@ -300,7 +310,7 @@ impl Store {
 
     /// While a reopened shard waits out its offset bound: the clock reading
     /// (ms) it waits to pass.
-    pub(crate) fn waits_out(&self) -> Option<u64> {
+    fn waits_out(&self) -> Option<u64> {
         let clock = &self.clock;
         self.resumes_after.get().filter(|&after| clock() <= after)
     }
@@ -315,9 +325,11 @@ impl Store {
         ops: &[super::WireOp],
     ) -> Result<bool, Error> {
         // Most stores hold nothing: they skip naming the rows.
-        if !self.shard.borrow().rows.is_empty() && self.shard.borrow().blocks(by, &HeldRow::of(ops))
-        {
-            return Ok(true);
+        if !self.shard.borrow().rows.is_empty() {
+            let rows = self.placement_rows(ops).await?;
+            if self.shard.borrow().blocks(by, &rows) {
+                return Ok(true);
+            }
         }
         // A held part lands only at the position fixed for its commit: until
         // it is fixed (or released), it waits (INV-SHARD-27).
@@ -348,21 +360,14 @@ impl Store {
             self.resumes_after
                 .set(Some(clock().saturating_add(HLC_MAX_OFFSET_MS)));
         }
-        let kept: bool = self
-            .conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_shard_holds'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let kept = crate::schema_objects::has_table(&self.conn, "_jazz_shard_holds").await?;
         if !kept {
             return Ok(());
         }
         let holds: Vec<(u64, CommitRef, Option<u64>)> = {
             let mut statement = self
                 .conn
-                .prepare("SELECT at, node, tx, fixed FROM _jazz_shard_holds")
+                .prepare("SELECT at, node, tx, fixed FROM _jazz_shard_holds", false)
                 .map_err(storage)?;
             statement
                 .query_map([], |r| {
@@ -385,7 +390,7 @@ impl Store {
         let rows: Vec<(HeldRow, CommitRef)> = {
             let mut statement = self
                 .conn
-                .prepare("SELECT node, tx, tbl, id FROM _jazz_shard_held_rows")
+                .prepare("SELECT node, tx, tbl, id FROM _jazz_shard_held_rows", false)
                 .map_err(storage)?;
             statement
                 .query_map([], |r| {
@@ -446,7 +451,10 @@ impl Store {
         let queued: Vec<(CommitRef, Vec<u8>)> = {
             let mut statement = self
                 .conn
-                .prepare("SELECT node, tx, part FROM _jazz_shard_queued ORDER BY asked")
+                .prepare(
+                    "SELECT node, tx, part FROM _jazz_shard_queued ORDER BY asked",
+                    false,
+                )
                 .map_err(storage)?;
             statement
                 .query_map([], |r| {
@@ -477,6 +485,7 @@ impl Store {
                     .conn
                     .prepare(
                         "SELECT tbl, id FROM _jazz_shard_queued_rows WHERE node = ?1 AND tx = ?2",
+                        false,
                     )
                     .map_err(storage)?;
                 statement
@@ -578,7 +587,7 @@ impl Store {
     }
 
     /// `commit`'s recorded fate here, as a decision.
-    pub(crate) async fn resolution(&self, commit: CommitRef) -> Result<Option<Resolution>, Error> {
+    async fn resolution(&self, commit: CommitRef) -> Result<Option<Resolution>, Error> {
         let Some(fate) = self.applied_fate(commit.node, commit.tx).await? else {
             return Ok(None);
         };
@@ -629,14 +638,7 @@ impl Store {
         {
             return Ok(());
         }
-        let kept: bool = self
-            .conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_shard_holds'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let kept = crate::schema_objects::has_table(&self.conn, "_jazz_shard_holds").await?;
         if !kept {
             return Ok(());
         }
@@ -660,27 +662,43 @@ impl Store {
 use crate::storage::OptionalExtension;
 
 /// The shard role of a store (see the module docs), from [`Db::shard`].
-pub struct ShardRole<'a> {
-    db: &'a Db,
+pub struct ShardRole<
+    'a,
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    db: &'a Db<Driver>,
 }
 
-impl Db {
+impl<Driver: SqlConnection + Send> Db<Driver> {
     /// This store's shard role: the calls a sharded gateway makes of the
     /// store serving one shard.
-    pub fn shard(&self) -> ShardRole<'_> {
+    pub fn shard(&self) -> ShardRole<'_, Driver> {
         ShardRole { db: self }
     }
 }
 
-impl ShardRole<'_> {
+impl<Driver: SqlConnection + Send> ShardRole<'_, Driver> {
     /// Whether the store takes the shard role: it is the last word on what
     /// it commits (an authority, not a replica of an upstream).
     pub fn is_shard(&self) -> bool {
         !self.db.is_client()
     }
 
+    /// The rows a part's ops write, each once, as they are placed: a mark,
+    /// copy or resolution row of `__e2ee_merge_resolutions` by its
+    /// **target** row (E2EE §5.7, "Relays and shards"), every other row by
+    /// its own. A gateway holds a part by these rows, so a resolution waits
+    /// behind a part that holds its target row, and routes a merge row to
+    /// the shard owning its target row, moving it with that row when the
+    /// row's ownership key changes (SPEC 15 `INV-SHARD-7`).
+    pub async fn placement(&self, ops: &[super::WireOp]) -> Result<Vec<HeldRow>, Error> {
+        let inner = self.db.inner.without_overlay();
+        inner.placement_rows(ops).await
+    }
+
     /// The store must be a shard (see [`Self::is_shard`]).
-    fn require(&self, inner: &Store) -> Result<(), Error> {
+    fn require(&self, inner: &Store<Driver>) -> Result<(), Error> {
         if inner.client().is_some() {
             return Err(Error::new(
                 ErrorCode::Protocol,
@@ -704,6 +722,39 @@ impl ShardRole<'_> {
         let observed = position.min(hlc((inner.clock)().saturating_add(HLC_MAX_OFFSET_MS)));
         observe(inner, observed).await?;
         Ok(observed)
+    }
+
+    /// Close through a completed clock tick or refuse an unavailable cut.
+    /// A caller may retry after a pending hold has been resolved.
+    pub async fn close_snapshot(&self, at: u64) -> Result<(), Error> {
+        let _operation = self.db.write_operation().await;
+        self.close_snapshot_locked(at).await
+    }
+
+    /// Used by the sync pump and begin while they hold the store operation.
+    pub(super) async fn close_snapshot_locked(&self, at: u64) -> Result<(), Error> {
+        let inner = self.db.inner.without_overlay();
+        self.require(inner)?;
+        if at > inner.seq.get() {
+            if inner.shard.borrow().following {
+                return Err(super::sync::snapshot_unavailable(
+                    "the follower has not reached this position",
+                ));
+            }
+            // Never let an untrusted reader push the clock into the future.
+            if at >= hlc((inner.clock)()) {
+                return Err(super::sync::snapshot_unavailable(
+                    "the position is ahead of the authority clock",
+                ));
+            }
+            observe(inner, at).await?;
+        }
+        if inner.served_through() < at {
+            return Err(super::sync::snapshot_unavailable(
+                "a transaction is still pending at this position",
+            ));
+        }
+        Ok(())
     }
 
     /// The position the store serves its sessions as settled: its newest,
@@ -953,7 +1004,9 @@ impl ShardRole<'_> {
                 ),
             ));
         }
-        inner.shard.borrow_mut().pinned = Some(position);
+        let mut shard = inner.shard.borrow_mut();
+        shard.following = true;
+        shard.pinned = Some(position);
         inner.resumes_after.set(None);
         Ok(())
     }
@@ -977,6 +1030,10 @@ impl ShardRole<'_> {
     /// it numbers later lands at or below `position`. Unlike
     /// [`Self::observe`] it is not capped by the replica's clock: its
     /// leader checked it against its own.
+    ///
+    /// On opening or reopening a follower, call this with the last applied
+    /// position (zero for an empty log) before serving requests. Until
+    /// [`Self::lead`], snapshots beyond the applied position are refused.
     pub async fn follow(&self, position: u64) -> Result<(), Error> {
         let _operation = self.db.write_operation().await;
         let inner = self.db.inner.without_overlay();
@@ -985,6 +1042,7 @@ impl ShardRole<'_> {
             inner.persist_meta(SHARD_OBSERVED, 1).await?;
             inner.shard.borrow_mut().observed = true;
         }
+        inner.shard.borrow_mut().following = true;
         inner.seq.set(inner.seq.get().max(position));
         inner.resumes_after.set(None);
         Ok(())
@@ -1008,6 +1066,7 @@ impl ShardRole<'_> {
             inner.persist_meta(SHARD_OBSERVED, 1).await?;
             inner.shard.borrow_mut().observed = true;
         }
+        inner.shard.borrow_mut().following = false;
         Ok(())
     }
 
@@ -1038,7 +1097,10 @@ impl ShardRole<'_> {
 /// Note a position a peer named: nothing the store commits later lands at
 /// or below it. One further ahead of the clock than [`HLC_MAX_OFFSET_MS`]
 /// is refused, unless the store already numbered or held past it.
-async fn observe(inner: &Store, position: u64) -> Result<(), Error> {
+async fn observe<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    position: u64,
+) -> Result<(), Error> {
     if position > inner.seq.get()
         && position > hlc((inner.clock)().saturating_add(HLC_MAX_OFFSET_MS))
     {
@@ -1054,7 +1116,10 @@ async fn observe(inner: &Store, position: u64) -> Result<(), Error> {
 
 /// Raise the store's numbering to `position`, noting (durably, once) that
 /// it observed past what it numbered.
-async fn note_observed(inner: &Store, position: u64) -> Result<(), Error> {
+async fn note_observed<Driver: SqlConnection + Send>(
+    inner: &Store<Driver>,
+    position: u64,
+) -> Result<(), Error> {
     if position > inner.seq.get() && !inner.shard.borrow().observed {
         inner.persist_meta(SHARD_OBSERVED, 1).await?;
         inner.shard.borrow_mut().observed = true;

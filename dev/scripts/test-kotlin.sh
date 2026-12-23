@@ -27,5 +27,10 @@ cargo test -p jazz-codegen --test golden the_stage_plan_kotlin_cli_commits_its_b
 cargo test -p jazz-codegen --test golden the_docs_todo_kotlin_client_commits_its_bindings_byte_for_byte
 
 gradle --no-daemon --console=plain -p packages/jazz-kotlin test
+# A read of the past through the Kotlin bindings, against the show
+# jazz-ffi's as_of test edits on a live server (AsOfTest returns early
+# without its fixture).
+JAZZ_AS_OF_TEST_RUNNER="$PWD/dev/gates/as-of/kotlin.sh" \
+  cargo test -p jazz-ffi --test as_of -- --exact reads_a_show_before_its_edit
 gradle --no-daemon --console=plain -p "$example" test
 gradle --no-daemon --console=plain -p "$docs_example" test

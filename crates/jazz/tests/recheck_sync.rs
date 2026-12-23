@@ -8,8 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint, SubscriptionEvent,
@@ -534,7 +533,7 @@ fn a_subscription_survives_a_server_restart_and_receives_the_pending_write() {
             jazz::db::FileOptions::default(),
         ))
         .unwrap();
-        jazz::db::block_on(db.set_authority());
+        jazz::db::block_on(db.set_authority()).unwrap();
         db
     };
     let server = start();
@@ -615,7 +614,7 @@ fn writes_complete_in_one_poll_while_another_operation_waits() {
             Poll::Pending => panic!("a write waited on a suspended operation"),
         }
     }
-    let as_alice = jazz::db::WriteIdentity::Session(alice());
+    let as_alice = jazz::db::WriteIdentity::session(alice(), Default::default());
     once(client.insert(
         "notes",
         cells(vec![("title", text("second"))]),

@@ -45,6 +45,7 @@ import {
   nullableApp,
   nullablePermissions,
   allTodos,
+  catalogueAppBackInV1,
   catalogueAppV1,
   catalogueAppV2,
   makeStructurallyValidJwt,
@@ -1162,6 +1163,66 @@ describe("SharedWorker bridge with IndexedDB", () => {
       expect(reloads).toHaveBeenCalledOnce();
       void oldTab;
     } finally {
+      setNewerBuildHandler(() => {});
+    }
+  });
+
+  it("hands the store to a build that went back to an earlier version, and keeps every row", async () => {
+    const reloads = vi.fn();
+    setNewerBuildHandler(reloads);
+    try {
+      const { oldTab: v1Tab, open } = await oldBuildTab("went-back");
+      await v1Tab.shutdown();
+      const v2Tab = await open();
+      await v2Tab
+        .insert(catalogueAppV2.todos, { title: "In V2", completed: false, description: "kept" })
+        .wait({ tier: "global" });
+      const backTab = await open();
+      const titles = async (tab: Db, todos: QueryBuilder<{ title: string }>) =>
+        (await tab.all(todos, { tier: "local-first" })).map(({ title }) => title).sort();
+      expect(
+        await withTimeout(
+          titles(backTab, catalogueAppBackInV1.todos),
+          15_000,
+          "The build that went back should get the store without the other tab closing",
+        ),
+      ).toEqual(["In V2", "Old schema row"]);
+      await waitForCondition(
+        async () => reloads.mock.calls.length === 1,
+        5_000,
+        "V2's tab should be asked to reload",
+      );
+      backTab.insert(catalogueAppBackInV1.todos, { title: "Back in V1", completed: false });
+
+      // V2 deployed again is the build it was before, which can't say that it
+      // came last: its tab reloads once, then waits for the other to go.
+      reloads.mockClear();
+      const again = await open();
+      await expect(
+        withTimeout(titles(again, catalogueAppV2.todos), 15_000, "V2's tab should yield"),
+      ).rejects.toThrow("older build of this app");
+      expect(reloads).toHaveBeenCalledOnce();
+      sessionStorage.setItem(
+        "jazz:newer-build-reloaded-from",
+        browserBuildId(catalogueAppV2.wasmSchema),
+      );
+      const reloaded = await open();
+      const waiting = reloaded.all(catalogueAppV2.todos, { tier: "local-first" });
+      waiting.catch(() => {});
+      await waitForCondition(
+        async () => reloaded.getSyncStatus().link.state === "connecting",
+        10_000,
+        "V2's reloaded tab should wait for the store",
+      );
+      await backTab.shutdown();
+      const rows = await withTimeout(waiting, 20_000, "V2's tab should join on its own");
+      expect(rows.map(({ title, description }) => [title, description]).sort()).toEqual([
+        ["Back in V1", null],
+        ["In V2", "kept"],
+        ["Old schema row", null],
+      ]);
+    } finally {
+      sessionStorage.removeItem("jazz:newer-build-reloaded-from");
       setNewerBuildHandler(() => {});
     }
   });

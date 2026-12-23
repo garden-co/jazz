@@ -162,6 +162,8 @@ fn a_message_the_server_does_not_serve_ends_only_that_session() {
     bad_up.borrow_mut().push_back(SyncMessage::Rows {
         images: Vec::new(),
         tx_ids: Vec::new(),
+        merges: Vec::new(),
+        fates: Vec::new(),
     });
     for _ in 0..4 {
         block_on(alice.tick()).unwrap();
@@ -246,6 +248,8 @@ fn closed_sessions_are_kept_only_for_a_host_that_tracks_them() {
         up.borrow_mut().push_back(SyncMessage::Rows {
             images: Vec::new(),
             tx_ids: Vec::new(),
+            merges: Vec::new(),
+            fates: Vec::new(),
         });
         block_on(server.tick()).unwrap();
     }
@@ -475,7 +479,7 @@ fn a_handed_over_node_stays_handed_over_after_a_restart() {
             jazz::db::FileOptions::default(),
         ))
         .unwrap();
-        jazz::db::block_on(server.set_authority());
+        jazz::db::block_on(server.set_authority()).unwrap();
         server.track_closed_subscribers();
         server
     };
@@ -728,7 +732,7 @@ fn a_reopened_authority_continues_after_the_seq_of_a_rowless_commit() {
             FileOptions::default(),
         ))
         .unwrap();
-        jazz::db::block_on(db.set_authority());
+        jazz::db::block_on(db.set_authority()).unwrap();
         db
     };
     let server = open();

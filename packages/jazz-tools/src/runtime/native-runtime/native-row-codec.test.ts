@@ -373,6 +373,21 @@ describe("native row codec", () => {
     expect(decodeNativeRowValues(columns, encoded)).toEqual(values);
   });
 
+  it("reads a merge row's `at` past 2^53 exactly", () => {
+    // `__e2ee_merge_resolutions.at` is a seq stored as a signed 64-bit
+    // integer (E2EE protocol §1.3): it crosses as a bigint, never a number.
+    const columns = [{ name: "at", column_type: { type: "BigInt" as const }, nullable: false }];
+    for (const at of [(1n << 53n) + 1n, (1n << 62n) + 3n]) {
+      const decoded = decodeNativeRowValues(
+        columns,
+        encodeNativeRowValues(columns, [{ type: "BigInt", value: at }]),
+      );
+      expect(decoded).toEqual([{ type: "BigInt", value: at }]);
+      const [value] = decoded;
+      expect(value?.type === "BigInt" ? typeof value.value : value?.type).toBe("bigint");
+    }
+  });
+
   it("rejects signed integer values outside their declared widths", () => {
     const integerColumn = [
       { name: "value", column_type: { type: "Integer" as const }, nullable: false },

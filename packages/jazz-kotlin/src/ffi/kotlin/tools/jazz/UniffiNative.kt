@@ -2,10 +2,13 @@ package tools.jazz
 
 import uniffi.jazz_ffi.JazzHandle
 import uniffi.jazz_ffi.SubscriptionListener
+import uniffi.jazz_ffi.PrivateStoreException as FfiStoreException
+import uniffi.jazz_ffi.ScopeDocument as FfiScopeDocument
+import uniffi.jazz_ffi.StoredDocument as FfiDocument
 import uniffi.jazz_ffi.JazzException as FfiException
 
 /** [Native] over the Kotlin bindings uniffi-bindgen generates for jazz-ffi. */
-public class UniffiNative private constructor(private val root: JazzHandle) : Native {
+public class UniffiNative internal constructor(private val root: JazzHandle) : Native {
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /** The view a [NativeCall] runs this thread's calls through. */
@@ -63,31 +66,88 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
 
         @JvmStatic
         public fun openWithTokens(configJson: String, tokens: (String) -> String?): Native {
-            val provider = object : uniffi.jazz_ffi.TokenProvider {
-                // A provider that throws (offline, the sign-in server down) is an error the
-                // session retries, not a sign-out: only returning null signs the user out.
+            return UniffiNative(call { JazzHandle.openWithTokens(configJson, tokenProvider(tokens)) })
+        }
+
+        internal fun tokenProvider(tokens: (String) -> String?): uniffi.jazz_ffi.TokenProvider =
+            object : uniffi.jazz_ffi.TokenProvider {
                 override fun token(reason: String): String? = try {
                     tokens(reason)
                 } catch (e: Throwable) {
                     throw FfiException.Io(e.message ?: e.toString())
                 }
             }
-            return UniffiNative(call { JazzHandle.openWithTokens(configJson, provider) })
+
+        /** Opens an app that declares end-to-end encryption with its private store. */
+        @JvmStatic
+        public fun openWithStore(configJson: String, store: PrivateStore, tokens: ((String) -> String?)?): Native {
+            val privateStore = object : uniffi.jazz_ffi.PrivateStore {
+                override fun openScope(scope: String): ULong = storeCall { store.openScope(scope).toULong() }
+
+                override fun load(scope: String, doc: String): FfiDocument? = storeCall {
+                    store.load(scope, doc)?.let { FfiDocument(it.bytes, it.revision.toULong()) }
+                }
+
+                override fun loadAll(scope: String, incarnation: ULong): List<FfiScopeDocument> = storeCall {
+                    store.loadAll(scope, incarnation.toLong()).map { (doc, stored) ->
+                        FfiScopeDocument(doc, stored.bytes, stored.revision.toULong())
+                    }
+                }
+
+                override fun save(scope: String, incarnation: ULong, doc: String, bytes: ByteArray, expected: ULong?): ULong =
+                    storeCall { store.save(scope, incarnation.toLong(), doc, bytes, expected?.toLong()).toULong() }
+
+                override fun list(scope: String): List<String> = storeCall { store.list(scope) }
+                override fun delete(scope: String): Unit = storeCall { store.delete(scope) }
+
+                override fun protect(secret: ByteArray): ByteArray = storeCall {
+                    try {
+                        store.protect(secret).copyOf()
+                    } finally {
+                        secret.fill(0)
+                    }
+                }
+
+                override fun unprotect(blob: ByteArray): ByteArray = storeCall {
+                    val secret = store.unprotect(blob)
+                    try {
+                        secret.copyOf()
+                    } finally {
+                        secret.fill(0)
+                    }
+                }
+            }
+            val provider = tokens?.let(::tokenProvider)
+            return UniffiNative(call { JazzHandle.openWithStore(configJson, privateStore, provider) })
+        }
+
+        private inline fun <T> storeCall(block: () -> T): T = try {
+            block()
+        } catch (_: PrivateStoreException.Conflict) {
+            throw FfiStoreException.Conflict()
+        } catch (_: PrivateStoreException.Wiped) {
+            throw FfiStoreException.Wiped()
+        } catch (e: Throwable) {
+            throw FfiStoreException.Failed(e.message ?: e.toString())
         }
 
         @JvmStatic
         public fun generateDeviceKey(): String = call { uniffi.jazz_ffi.generateDeviceKey() }
 
-        private inline fun <T> call(block: () -> T): T = try {
+        internal inline fun <T> call(block: () -> T): T = try {
             block()
         } catch (e: FfiException) {
             throw when (e) {
                 is FfiException.Refused -> JazzException.Refused(e.reason)
                 is FfiException.Io -> JazzException.Io(e.reason)
+                is FfiException.Encryption -> if (e.io) JazzException.Io(e.reason, e.code)
+                    else JazzException.Refused(e.reason, e.code)
                 is FfiException.Closed -> JazzException.Closed()
                 is FfiException.Permission -> JazzException.Permission(e.reason)
                 is FfiException.NotSupported -> JazzException.NotSupported(e.reason)
                 is FfiException.Conflict -> JazzException.Conflict(e.reason)
+                is FfiException.Replaced -> JazzException.Replaced(e.reason)
+                is FfiException.NoUser -> JazzException.NoUser(e.status, e.reason)
                 // Cut short by its call's control, which only a cancelled coroutine
                 // cancels: the caller gets its own cancellation instead, unless a
                 // write was committed locally.
@@ -128,6 +188,8 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
         }
     }
 
+    override fun allAsOf(queryJson: String, asOfMs: Long): String = live { handle.allAsOf(queryJson, asOfMs.toULong()) }
+    override fun oneAsOf(queryJson: String, asOfMs: Long): String = live { handle.oneAsOf(queryJson, asOfMs.toULong()) }
     override fun allAt(queryJson: String, tier: String): String = live { handle.allAt(queryJson, tier) }
     override fun oneAt(queryJson: String, tier: String): String? = live { handle.oneAt(queryJson, tier) }
     override fun insertAt(table: String, rowJson: String, tier: String): String = live { handle.insertAt(table, rowJson, tier) }
@@ -141,6 +203,13 @@ public class UniffiNative private constructor(private val root: JazzHandle) : Na
     override fun syncStatus(): String = live { handle.syncStatus() }
     override fun refresh(): Unit = live { handle.refresh() }
     override fun bundle(): String? = live { handle.bundle() }
+    override fun memberAdd(table: String, id: String, accountId: String, tier: String?): String =
+        live { handle.memberAdd(table, id, accountId, tier) }
+    override fun memberList(table: String, id: String): String = live { handle.memberList(table, id) }
+    override fun memberRemove(table: String, id: String, accountId: String): ULong =
+        live { handle.memberRemove(table, id, accountId) }
+
+    override fun encryptionCall(op: String, argsJson: String): String = live { handle.encryptionCall(op, argsJson) }
 
     override fun beginUpload(table: String, column: String, kind: String, id: String?, rowJson: String?): NativeUpload {
         val upload = live { handle.beginUpload(table, column, kind, id, rowJson) }

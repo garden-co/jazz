@@ -40,7 +40,7 @@ fn the_webpki_roots_are_trusted_whatever_the_os_store_holds() {
             assert!(error.contains("BadSignature"), "{error}");
             // Without webpki's roots there is no such issuer.
             let no_roots = reqwest::Client::builder()
-                .tls_built_in_root_certs(false)
+                .tls_backend_preconfigured(tls::client_config(rustls::RootCertStore::empty()))
                 .build()
                 .unwrap();
             let error = refusal(no_roots, &forged.url).await;
@@ -94,4 +94,15 @@ fn a_ca_nobody_trusts_is_refused() {
             assert_eq!(https.handshakes(), 0);
         },
     );
+}
+
+/// Jazz's clients bring their own crypto: one builds in a program that
+/// installed no default rustls provider, and installs none for the app.
+#[test]
+fn a_client_needs_no_default_crypto_provider() {
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    jazz_native_transport::http_client_builder()
+        .build()
+        .expect("builds");
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
 }

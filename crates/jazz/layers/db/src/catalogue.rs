@@ -37,7 +37,7 @@
 //! An authority's server writes these in the same transaction as the
 //! admission they describe, so a deploy is never half written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::storage::{OptionalExtension, params};
 use serde::Serialize;
@@ -46,8 +46,8 @@ use serde::de::DeserializeOwned;
 use crate::ids::SchemaVersionId;
 use crate::options::{Error, ErrorCode};
 use crate::schema::JazzSchema;
-use crate::storage::Storage;
-use crate::values::{CachedRow, storage};
+use crate::storage::{SqlConnection, Storage};
+use crate::values::storage;
 use jazz_model::model::public_schema::{
     Schema as PublicSchema, SchemaHash, TableName, TablePolicies,
 };
@@ -101,7 +101,7 @@ pub struct PermissionsRevision {
     /// The write schema it selects (structural hash).
     pub schema: SchemaHash,
     /// Unix milliseconds, on the store that published it.
-    pub published_at: Option<u64>,
+    published_at: Option<u64>,
     /// The seq its read policies took effect at, once activated.
     pub activated_seq: Option<u64>,
     pub permissions: Permissions,
@@ -327,15 +327,19 @@ pub(crate) fn now_millis() -> u64 {
 }
 
 /// Write `put` (the caller holds a savepoint or transaction).
-pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error> {
+pub(crate) async fn put(
+    conn: &Storage<impl SqlConnection>,
+    put: &CataloguePut,
+) -> Result<(), Error> {
     conn.execute_batch(DDL).await.map_err(storage)?;
     for (schema, published_at) in &put.schemas {
         let (hash, def) = structural_def(schema)?;
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, NULL, ?2, ?3) \
              ON CONFLICT (hash) DO UPDATE SET \
              published_at = max(coalesce(published_at, 0), excluded.published_at)",
+                true,
             )?;
             {
                 statement
@@ -349,9 +353,10 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
     for lens in &put.lenses {
         let def = canonical_json(&lens.forward)?;
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT OR REPLACE INTO _jazz_lenses (source, target, published_at, def) \
              VALUES (?1, ?2, ?3, ?4)",
+                true,
             )?;
             {
                 statement
@@ -375,10 +380,11 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
             .collect();
         let def = canonical_json(&permissions)?;
         (async {
-            let mut statement = conn.prepare_cached(
+            let mut statement = conn.prepare(
                 "INSERT INTO _jazz_permissions (revision, hash, published_at, def) \
              VALUES (?1, ?2, ?3, ?4) ON CONFLICT (revision) DO UPDATE SET \
              hash = excluded.hash, published_at = excluded.published_at, def = excluded.def",
+                true,
             )?;
             {
                 statement
@@ -415,24 +421,24 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
         let at = last.map_or(*published_at as i64, |last| {
             (*published_at as i64).max(last + 1)
         });
-        let inserted = (async {
-            let mut statement = conn.prepare_cached(
+        let inserted =
+            (async {
+                let mut statement = conn.prepare(
                 "INSERT INTO _jazz_bundles (id, hash, published_at, def) VALUES (?1, ?2, ?3, ?4) \
-                 ON CONFLICT (id) DO NOTHING",
-            )?;
-            {
-                statement
-                    .execute(params![
-                        id.as_bytes().to_vec(),
-                        schema.as_bytes().to_vec(),
-                        at,
-                        def
-                    ])
-                    .await
-            }
-        })
-        .await
-        .map_err(storage)?;
+                 ON CONFLICT (id) DO NOTHING", true)?;
+                {
+                    statement
+                        .execute(params![
+                            id.as_bytes().to_vec(),
+                            schema.as_bytes().to_vec(),
+                            at,
+                            def
+                        ])
+                        .await
+                }
+            })
+            .await
+            .map_err(storage)?;
         if inserted > 0 {
             last = Some(at);
         }
@@ -440,19 +446,15 @@ pub(crate) async fn put(conn: &Storage, put: &CataloguePut) -> Result<(), Error>
     Ok(())
 }
 
-async fn has_bundles(conn: &Storage) -> Result<bool, Error> {
-    conn.cached_row(
-        "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_bundles'",
-        [],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+async fn has_bundles(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
+    crate::values::has_jazz_table(conn, "_jazz_bundles").await
 }
 
 /// Whether this store has published any permissions bundle: its app is
 /// served through createJazz, which pins every session it opens.
-pub(crate) async fn serves_bundles(conn: &Storage) -> Result<bool, Error> {
+pub(crate) async fn serves_bundles<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
     if !has_bundles(conn).await? {
         return Ok(false);
     }
@@ -463,9 +465,40 @@ pub(crate) async fn serves_bundles(conn: &Storage) -> Result<bool, Error> {
     .map_err(storage)
 }
 
+/// Every published bundle's id.
+pub(crate) async fn bundle_ids(
+    conn: &Storage<impl SqlConnection + Send>,
+) -> Result<Vec<BundleId>, Error> {
+    if !has_bundles(conn).await? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn
+        .prepare("SELECT id FROM _jazz_bundles", true)
+        .map_err(storage)?;
+    let ids: Vec<Vec<u8>> = statement
+        .query_map([], |row| row.get(0))
+        .await
+        .map_err(storage)?
+        .collect()
+        .await
+        .map_err(storage)?;
+    ids.into_iter()
+        .map(|id| {
+            <[u8; 32]>::try_from(id.as_slice())
+                .map(BundleId)
+                .map_err(|_| {
+                    Error::new(
+                        ErrorCode::Storage,
+                        "a bundle id in _jazz_bundles is not 32 bytes",
+                    )
+                })
+        })
+        .collect()
+}
+
 /// The published bundle `id`: its write schema and permissions.
-pub(crate) async fn bundle(
-    conn: &Storage,
+pub(crate) async fn bundle<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     id: &BundleId,
 ) -> Result<Option<(SchemaHash, Permissions)>, Error> {
     if !has_bundles(conn).await? {
@@ -490,38 +523,67 @@ pub(crate) async fn bundle(
         .transpose()
 }
 
-async fn exists(conn: &Storage) -> Result<bool, Error> {
-    conn.cached_row(
-        "SELECT count(*) = 3 FROM sqlite_master WHERE type = 'table' \
-         AND name IN ('_jazz_schemas', '_jazz_lenses', '_jazz_permissions')",
-        [],
-        |r| r.get(0),
-    )
-    .await
-    .map_err(storage)
+async fn exists(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
+    for table in ["_jazz_schemas", "_jazz_lenses", "_jazz_permissions"] {
+        if !crate::values::has_jazz_table(conn, table).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The policies of every permissions revision and published bundle the
+/// store holds, each decoded on its own: one this build cannot decode (a
+/// newer build's, say: not text, not UTF-8, or not permissions it knows) is
+/// left out, and the rest are still returned. For
+/// derived structures that are only an optimisation, such as the creator
+/// indexes.
+pub(crate) async fn granted_permissions(
+    conn: &Storage<impl SqlConnection + Send>,
+) -> Result<Vec<Permissions>, Error> {
+    let mut granted = Vec::new();
+    if !exists(conn).await? {
+        return Ok(granted);
+    }
+    let mut sources = vec!["SELECT def FROM _jazz_permissions ORDER BY revision"];
+    if has_bundles(conn).await? {
+        sources.push("SELECT def FROM _jazz_bundles ORDER BY id");
+    }
+    for sql in sources {
+        let mut statement = conn.prepare(sql, false).map_err(storage)?;
+        // As a raw cell: a definition that is not text is skipped like
+        // one that does not parse, not taken for a failed read.
+        let mut found = statement
+            .query_map([], |r| r.get::<_, crate::values::Sql>(0))
+            .await
+            .map_err(storage)?;
+        while let Some(def) = found.next().await {
+            let crate::values::Sql::Text(def) = def.map_err(storage)? else {
+                continue;
+            };
+            if let Ok(permissions) = serde_json::from_slice(&def) {
+                granted.push(permissions);
+            }
+        }
+    }
+    Ok(granted)
 }
 
 /// The whole catalogue. A file with none (a store no version was admitted
 /// to yet) reads empty.
-pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
+pub(crate) async fn read(conn: &Storage<impl SqlConnection>) -> Result<CatalogueRows, Error> {
     let mut rows = CatalogueRows::default();
     if !exists(conn).await? {
         return Ok(rows);
     }
-    let has_versions: bool = conn
-        .cached_row(
-            "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_versions'",
-            [],
-            |r| r.get(0),
-        )
-        .await.map_err(storage)?;
+    let has_versions = crate::values::has_jazz_table(conn, "_jazz_versions").await?;
     let sql = if has_versions {
         "SELECT s.hash, v.version, s.published_at, s.def, v.n FROM _jazz_schemas s \
          LEFT JOIN _jazz_versions v ON v.n = s.n ORDER BY s.hash"
     } else {
         "SELECT hash, NULL, published_at, def, NULL FROM _jazz_schemas ORDER BY hash"
     };
-    let mut statement = conn.prepare(sql).map_err(storage)?;
+    let mut statement = conn.prepare(sql, false).map_err(storage)?;
     let mut found = statement
         .query_map([], |r| {
             Ok((
@@ -567,6 +629,7 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
     let mut statement = conn
         .prepare(
             "SELECT source, target, published_at, def FROM _jazz_lenses ORDER BY source, target",
+            false,
         )
         .map_err(storage)?;
     let mut found = statement
@@ -602,6 +665,7 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
         .prepare(
             "SELECT revision, hash, published_at, activated_seq, def FROM _jazz_permissions \
              ORDER BY revision",
+            false,
         )
         .map_err(storage)?;
     let mut found = statement
@@ -633,7 +697,10 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
     drop(statement);
     if has_bundles(conn).await? {
         let mut statement = conn
-            .prepare("SELECT id, hash, published_at, def FROM _jazz_bundles ORDER BY id")
+            .prepare(
+                "SELECT id, hash, published_at, def FROM _jazz_bundles ORDER BY id",
+                false,
+            )
             .map_err(storage)?;
         let mut found = statement
             .query_map([], |r| {
@@ -663,8 +730,8 @@ pub(crate) async fn read(conn: &Storage) -> Result<CatalogueRows, Error> {
 /// Record that admitted version `n` is `schema` (structural). A schema
 /// with no public source (an engine test's, built from compiled tables)
 /// has no definition to keep, so it is not recorded.
-pub(crate) async fn record_admitted(
-    conn: &Storage,
+pub(crate) async fn record_admitted<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     n: i64,
     schema: &JazzSchema,
 ) -> Result<(), Error> {
@@ -673,9 +740,10 @@ pub(crate) async fn record_admitted(
     }
     let (hash, def) = structural_def(schema.public_schema())?;
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, ?2, NULL, ?3) \
          ON CONFLICT (hash) DO UPDATE SET n = excluded.n WHERE n IS NULL",
+            true,
         )?;
         statement
             .execute(params![hash.as_bytes().to_vec(), n, def])
@@ -691,15 +759,39 @@ pub(crate) async fn record_admitted(
 /// the version): its definition is kept, so a bundle selecting it resolves
 /// on any later open, but `n` stays with the hash first admitted as that
 /// version. A definition already kept is left as it is.
-pub(crate) async fn record_equivalent(conn: &Storage, schema: &JazzSchema) -> Result<(), Error> {
+pub(crate) async fn record_equivalent<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    schema: &JazzSchema,
+) -> Result<(), Error> {
     if schema.public_schema().is_empty() && !schema.tables().is_empty() {
         return Ok(());
     }
     let (hash, def) = structural_def(schema.public_schema())?;
+    // A read worker opens after its writer, which recorded it already;
+    // one that finds it missing is behind and must not serve.
+    if conn.is_read_only() {
+        let kept = conn
+            .query_row(
+                "SELECT 1 FROM _jazz_schemas WHERE hash = ?1",
+                params![hash.as_bytes().to_vec()],
+                |_| Ok(()),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        return match kept {
+            Some(()) => Ok(()),
+            None => Err(Error::new(
+                ErrorCode::Storage,
+                "a read worker opened under a schema its writer has not recorded",
+            )),
+        };
+    }
     (async {
-        let mut statement = conn.prepare_cached(
+        let mut statement = conn.prepare(
             "INSERT INTO _jazz_schemas (hash, n, published_at, def) VALUES (?1, NULL, NULL, ?2) \
          ON CONFLICT (hash) DO NOTHING",
+            true,
         )?;
         statement
             .execute(params![hash.as_bytes().to_vec(), def])
@@ -712,8 +804,8 @@ pub(crate) async fn record_equivalent(conn: &Storage, schema: &JazzSchema) -> Re
 
 /// The structural schema the catalogue keeps as `hash`, if any, checked to
 /// hash to its key.
-pub(crate) async fn schema(
-    conn: &Storage,
+pub(crate) async fn schema<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
     hash: &SchemaHash,
 ) -> Result<Option<PublicSchema>, Error> {
     if !exists(conn).await? {
@@ -741,13 +833,66 @@ pub(crate) async fn schema(
     Ok(Some(schema))
 }
 
+/// The targets of the forward migrations starting at this schema.
+pub(crate) async fn successors<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    source: &SchemaHash,
+) -> Result<HashSet<SchemaHash>, Error> {
+    forward_targets(
+        conn,
+        source,
+        "SELECT target FROM _jazz_lenses WHERE source = ?1",
+    )
+    .await
+}
+
+/// Every schema reachable from `source` by a forward migration.
+pub(crate) async fn descendants<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    source: &SchemaHash,
+) -> Result<HashSet<SchemaHash>, Error> {
+    forward_targets(
+        conn,
+        source,
+        "WITH RECURSIVE descendants(hash) AS (
+             SELECT target FROM _jazz_lenses WHERE source = ?1
+             UNION SELECT l.target FROM _jazz_lenses l JOIN descendants d ON l.source = d.hash
+         ) SELECT hash FROM descendants",
+    )
+    .await
+}
+
+async fn forward_targets<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    source: &SchemaHash,
+    sql: &str,
+) -> Result<HashSet<SchemaHash>, Error> {
+    let mut statement = conn.prepare(sql, true).map_err(storage)?;
+    let hashes: Vec<Vec<u8>> = statement
+        .query_map([source.as_bytes().as_slice()], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .await
+        .map_err(storage)?
+        .collect()
+        .await
+        .map_err(storage)?;
+    hashes
+        .into_iter()
+        .map(|hash| hash_of(hash, "_jazz_lenses"))
+        .collect()
+}
+
 /// The admitted versions' schemas, in admission order, each checked to
 /// compile to the version it was admitted as.
-pub(crate) async fn admitted(conn: &Storage) -> Result<Vec<(SchemaVersionId, JazzSchema)>, Error> {
+pub(crate) async fn admitted<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Vec<(SchemaVersionId, JazzSchema)>, Error> {
     let mut statement = conn
         .prepare(
             "SELECT v.version, s.def FROM _jazz_schemas s JOIN _jazz_versions v ON v.n = s.n \
              ORDER BY s.n",
+            false,
         )
         .map_err(storage)?;
     let mut found = statement
@@ -782,7 +927,9 @@ pub(crate) async fn admitted(conn: &Storage) -> Result<Vec<(SchemaVersionId, Jaz
 }
 
 /// The seq the current read policies took effect at.
-pub(crate) async fn activated_seq(conn: &Storage) -> Result<Option<u64>, Error> {
+pub(crate) async fn activated_seq<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Option<u64>, Error> {
     conn.cached_row(
         "SELECT activated_seq FROM _jazz_permissions WHERE activated_seq IS NOT NULL \
          ORDER BY revision DESC LIMIT 1",
@@ -793,4 +940,39 @@ pub(crate) async fn activated_seq(conn: &Storage) -> Result<Option<u64>, Error> 
     .optional()
     .map(|seq| seq.map(|seq| seq as u64))
     .map_err(storage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::block_on;
+
+    /// Alice's first bundle deploy creates `_jazz_bundles` and reads it
+    /// back, then fails and rolls back, taking the table with it. Her
+    /// store must not answer later bundle reads from the table it saw in
+    /// that deploy: it is gone, so they find no bundle rather than fail
+    /// with "no such table".
+    ///
+    /// A unit test: whether a catalogue table exists is kept per
+    /// connection, below any public call, and no public call fails a
+    /// deploy after the store has read its new bundles table, so this
+    /// drives a scope on the connection and returns an error from it.
+    ///
+    /// ```text
+    /// scope: CREATE _jazz_bundles, read bundles (table seen), roll back
+    /// read bundles -> none, no error
+    /// ```
+    #[test]
+    fn a_bundles_table_seen_in_a_rolled_back_deploy_is_not_kept() {
+        let conn = Storage::open_in_memory().unwrap();
+        let undone = block_on(conn.db_scope("deploy", async || {
+            conn.execute_batch(BUNDLES_DDL).await.map_err(storage)?;
+            assert!(!serves_bundles(&conn).await?, "no bundle yet");
+            Err::<(), _>(Error::new(ErrorCode::Storage, "the deploy fails"))
+        }));
+        assert!(undone.is_err());
+
+        assert!(!block_on(serves_bundles(&conn)).expect("no bundles table"));
+        assert!(block_on(bundle_ids(&conn)).unwrap().is_empty());
+    }
 }

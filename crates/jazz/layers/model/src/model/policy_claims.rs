@@ -99,7 +99,7 @@ pub enum NumericClaimOrigin {
 /// Integral JSON numbers preserve their exact 64-bit representation. At a
 /// JavaScript boundary, only safe integral numbers participate as integers;
 /// larger values remain doubles and cannot match integer policy columns.
-pub fn json_number_to_policy_claim(
+fn json_number_to_policy_claim(
     number: serde_json::Number,
     origin: NumericClaimOrigin,
 ) -> Result<Value, String> {

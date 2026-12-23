@@ -199,7 +199,10 @@ extension Query {
 extension Client {
     /// Every row `query` (a hop, gather or union) reads.
     public func all<Q: ReadQuery>(_ query: Q, tier: ReadTier? = nil) async throws -> [Q.Row] {
-        try await Self.typed {
+        if let tableQuery = query as? Query<Q.Row> {
+            return try await all(tableQuery, tier: tier)
+        }
+        return try await Self.typed {
             let json = try Coding.json(JSONValue.object(try query.object()))
             let rows = try await self.controlled { handle in
                 if let tier { try handle.allAt(queryJson: json, tier: tier.rawValue) } else { try handle.all(queryJson: json) }
@@ -232,7 +235,7 @@ extension Client {
     }
 
     /// Replaces `column` of row `id` with what `bytes` streams.
-    public func upload<R: Row, S: AsyncSequence & Sendable>(
+    public func upload<R: Updatable, S: AsyncSequence & Sendable>(
         _ type: R.Type, id: Jazz.ID, column: String, from bytes: S
     ) async throws -> R where S.Element == Data {
         try await upload(R.self, column: column, kind: "update", id: id, row: Optional<NoRow>.none, from: bytes)

@@ -43,8 +43,9 @@ pub enum Error {
     /// write's, a transaction's or [`wait_for_sync`](crate::Jazz::wait_for_sync)'s.
     /// `code` and `reason` are TS's (`PersistedWriteRejectedError`): `code`
     /// is `permission_denied`, `serialization_conflict`,
-    /// `transaction_conflict`, `client_clock_too_far_ahead` or
-    /// `write_rejected`; `reason` says why, readably.
+    /// `transaction_conflict`, `client_clock_too_far_ahead`,
+    /// `outcome_unknown` (the server may have applied it already: read before
+    /// writing it again) or `write_rejected`; `reason` says why, readably.
     #[error("write rejected ({code}): {reason}")]
     #[non_exhaustive]
     WriteRejected { code: String, reason: String },
@@ -93,6 +94,21 @@ pub enum Error {
     )]
     BundleMismatch { own: String, served: String },
 
+    /// Opening an app with end-to-end encryption through [`crate::JazzSession`].
+    #[error(
+        "opening an app with end-to-end encryption is not supported in JazzSession yet. \
+         Use Jazz::open with Config::encryption and a private store."
+    )]
+    EncryptedSessionUnsupported,
+
+    /// An end-to-end encryption call failed. `code` is the runtime's
+    /// (`approval-answered`, `no-challenge`, `approval-code-mismatch`,
+    /// `device-no-longer-active`, `unsupported`, `store`, `closed`,
+    /// `database`, ...), or `keyless` / `not-declared` for an app or
+    /// backend that has no keys to use.
+    #[error("encryption ({code}): {message}")]
+    Encryption { code: String, message: String },
+
     /// Something this crate does not support yet.
     #[error("not supported yet: {0}")]
     Unsupported(String),
@@ -135,7 +151,7 @@ pub enum Error {
 
 impl From<JazzError> for Error {
     fn from(error: JazzError) -> Self {
-        match error {
+        match error.into_original() {
             JazzError::WriteRejected { code, reason, .. } => Error::WriteRejected { code, reason },
             error => Error::Jazz(error),
         }

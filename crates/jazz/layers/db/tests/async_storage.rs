@@ -72,7 +72,7 @@ fn a_synchronous_host_rolls_back_if_its_body_suspends() {
 /// from the root connection. Both starting Bob's query and reading its row suspend.
 #[test]
 fn managed_transaction_uses_the_scoped_backend_across_suspension() {
-    use jazz_db::storage::{Backend, Cursor, SqlResult, TransactionBody, Value};
+    use jazz_db::storage::{Cursor, SqlResult, TransactionBody, Value};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -100,7 +100,6 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
         .await
     }
 
-    #[async_trait::async_trait(?Send)]
     impl Cursor for CounterRow {
         async fn next(&mut self) -> SqlResult<Option<&[Value]>> {
             yield_once().await;
@@ -116,8 +115,59 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
         }
     }
 
-    #[async_trait::async_trait(?Send)]
-    impl Backend for Counter {
+    struct CounterConnection {
+        scopes: jazz_db::storage::host::HostScopes<Counter>,
+    }
+    impl Counter {
+        fn connect(self) -> CounterConnection {
+            CounterConnection {
+                scopes: jazz_db::storage::host::HostScopes::new(self),
+            }
+        }
+    }
+
+    impl jazz_db::storage::SqlConnection for CounterConnection {
+        jazz_db::storage::host_sql_handles!(scopes, Counter, CounterRow);
+        async fn query<'a>(
+            stmt: &'a mut Self::Stmt<'_>,
+        ) -> jazz_db::storage::SqlResult<Self::Rows<'a>> {
+            stmt.query(Counter::query).await
+        }
+        async fn execute(stmt: &mut Self::Stmt<'_>) -> jazz_db::storage::SqlResult<usize> {
+            stmt.execute(Counter::execute).await
+        }
+        async fn execute_batch(&self, sql: &str) -> jazz_db::storage::SqlResult<()> {
+            self.scopes
+                .command(async |c| c.execute_script(sql).await)
+                .await
+        }
+        async fn transaction(
+            &self,
+            name: &str,
+            bind_root: bool,
+            body: impl AsyncFnOnce(Option<Self>) -> bool,
+        ) -> Result<(), jazz_db::db::Error> {
+            self.scopes
+                .transaction(
+                    name,
+                    bind_root,
+                    async |scopes| body(Some(Self { scopes })).await,
+                    Counter::transaction,
+                )
+                .await
+        }
+        async fn last_insert_rowid(&self) -> jazz_db::storage::SqlResult<i64> {
+            self.scopes.command(Counter::last_insert_rowid).await
+        }
+        async fn total_changes(&self) -> jazz_db::storage::SqlResult<u64> {
+            self.scopes.command(Counter::total_changes).await
+        }
+        fn max_parameters(&self) -> jazz_db::storage::SqlResult<usize> {
+            Ok(1)
+        }
+    }
+
+    impl Counter {
         async fn execute(&self, sql: &str, params: &[Value]) -> SqlResult<usize> {
             assert_eq!(sql, "UPDATE counter SET value = ?1");
             let [Value::Integer(value)] = params else {
@@ -131,7 +181,7 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
             Ok(1)
         }
 
-        async fn query(&self, sql: &str, _: &[Value]) -> SqlResult<Box<dyn Cursor + '_>> {
+        async fn query(&self, sql: &str, _: &[Value]) -> SqlResult<CounterRow> {
             assert_eq!(sql, "SELECT value FROM counter");
             yield_once().await;
             let value = self
@@ -139,13 +189,13 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
                 .as_ref()
                 .unwrap_or(&self.committed)
                 .load(Ordering::SeqCst);
-            Ok(Box::new(CounterRow {
+            Ok(CounterRow {
                 value: Some([Value::Integer(value)]),
                 returned: false,
-            }))
+            })
         }
 
-        async fn transaction(&self, body: TransactionBody<'_>) -> SqlResult<()> {
+        async fn transaction(&self, body: TransactionBody<'_, Self>) -> SqlResult<()> {
             let scoped = Arc::new(Self {
                 committed: self.committed.clone(),
                 transaction: Some(AtomicI64::new(self.committed.load(Ordering::SeqCst))),
@@ -168,17 +218,17 @@ fn managed_transaction_uses_the_scoped_backend_across_suspension() {
         async fn total_changes(&self) -> SqlResult<u64> {
             unreachable!()
         }
-        fn max_parameters(&self) -> usize {
-            1
-        }
     }
 
     block_on(async {
         let committed = Arc::new(AtomicI64::new(41));
-        let storage = Storage::from_backend(Counter {
-            committed: committed.clone(),
-            transaction: None,
-        });
+        let storage = Storage::from_connection(
+            Counter {
+                committed: committed.clone(),
+                transaction: None,
+            }
+            .connect(),
+        );
         let operation = storage.scope("increment", async |tx| {
             let old: i64 = tx
                 .query_row("SELECT value FROM counter", [], |r| r.get(0))

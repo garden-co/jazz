@@ -56,4 +56,11 @@ val stagePlanBindings by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("generated/stage-plan"))
 }
 android.sourceSets.getByName("main").kotlin.srcDir(layout.buildDirectory.dir("generated/stage-plan"))
-tasks.named("preBuild") { dependsOn(stagePlanBindings) }
+// The text merge conformance corpus, for the `text-merge` phase: this
+// emulator's jazz-ffi must reproduce it (crates/jazz-text/conformance).
+val textMergeCorpus by tasks.registering(Sync::class) {
+    from(repo.resolve("crates/jazz-text/fixtures/text_merge_vectors_v1.json"))
+    into(layout.buildDirectory.dir("generated/text-merge-assets"))
+}
+android.sourceSets.getByName("main").assets.srcDir(layout.buildDirectory.dir("generated/text-merge-assets"))
+tasks.named("preBuild") { dependsOn(stagePlanBindings, textMergeCorpus) }

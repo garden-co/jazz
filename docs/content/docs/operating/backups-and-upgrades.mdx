@@ -6,7 +6,7 @@ description: "Learn how to keep the data in your backend's Jazz directory safe a
 ## What the data directory holds
 
 Everything your [main backend](/docs/how-jazz-works#how-a-backend-talks-to-jazz) stores lives in the directory you pass to
-`sqlite({ path })`:
+`sqlite({ path, blobs: files() })`:
 
 | File or folder                         | What it is                                                                                                                                       |
 | :------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -79,6 +79,11 @@ can't talk to a newer backend.
 Back up before you upgrade. Releases don't migrate a data directory back to an older format, so
 rolling back means restoring the backup.
 
+A server or relay from before [`readHistory`](/docs/schemas/policies#history-access-readhistory)
+ignores the rule rather than refusing it, and shows a row's history to anyone who can read the row
+now. That is wider than the default and than `readHistory: false`, so don't roll a server or relay back
+past the release that added it.
+
 From `2.0.0-beta.0` on, we try not to break the parts that [What beta means](#what-beta-means)
 lists as stable. When a beta release must, it gets an "Upgrading from …" section below, and where
 feasible the old API keeps working for a deprecation period first. Experimental parts can change in
@@ -91,6 +96,69 @@ deployment isn't a fallback: the core always runs the newest `jazz-tools` its Dr
 once the new deployment has woken it, promoting the old deployment again doesn't roll back its data.
 To try an upgrade first, deploy it to a preview branch: with the per-branch setup, that preview gets
 a core of its own, separate from production's (a dry run with its own data, not a copy).
+
+## Upgrading from beta.9
+
+History is narrower by default. A table without a `readHistory` rule now shows a past version to a
+reader who can read the row now and could read it while that version was current. Before, anyone
+who could read the row now saw all of its history, including versions written before they had
+access. Large values of past versions already followed the new rule, so rows and their chunks now
+agree. Reads as of a past snapshot, and reads through a branch view frozen at a snapshot, follow it
+too: a reader who has lost access to a row no longer reads its old versions that way.
+
+If your app relies on the old behaviour, for example an activity view that shows a document's full
+history to members who joined later, keep it per table with one line:
+
+```ts
+definePermissions({
+  documents: {
+    read: { teamId: isIn(session.claims.teams) },
+    readHistory: hasCurrentAccess(),
+  },
+});
+```
+
+See [History access](/docs/schemas/policies#history-access-readhistory).
+
+Rolling a server back past this release widens history again for every table without a
+`readHistory` rule, as well as for tables that set one.
+
+`createJazz` no longer opens a database of its own: it serves Jazz's routes and decides who each
+request is. `jazz.db`, `jazz.forReqUser(request)` and `jazz.withAttribution(request)` are gone. Your
+backend reads and writes through a client of its Jazz instead, opened in the same process with no
+URL or credential (see
+[Read and write from your backend](/docs/setup/deployment/own-server#read-and-write-from-your-backend)):
+
+```ts
+const client = await jazz.createClient();
+```
+
+Check for a missing session before passing it to either method. Signed-out requests and users without a Jazz account both return `null`.
+
+```ts
+const session = await jazz.sessionFor(request);
+if (!session) return new Response("Sign in first", { status: 401 });
+```
+
+| Before                                     | After                                                |
+| :----------------------------------------- | :--------------------------------------------------- |
+| `jazz.db`                                  | `client.db`                                          |
+| `await jazz.forUser(userId, { claims })`   | `await client.forUser({ userId, claims })`           |
+| `await client.forUser(userId, { claims })` | `await client.forUser({ userId, claims })`           |
+| `await client.forUser(userId)`             | `await client.forUser({ userId })`                   |
+| `await jazz.accountFor(request)`           | `session?.user ?? null`                              |
+| `await jazz.forReqUser(request)`           | `await client.forUser(session)`                      |
+| `await jazz.withAttribution(request)`      | `await client.withAttribution(session)`              |
+| a device account's request to `forReqUser` | `jazz.sessionFor(request, { deviceAccounts: true })` |
+| `forReqUser` throwing `"signed_out"`       | `sessionFor` returning `null`                        |
+| `JazzBackend.layerJazz(jazz)` (Effect)     | `JazzBackend.layerJazz(jazz, client)`                |
+
+Open one client per process on a long-lived server. `jazz.close()` closes it for you. Its
+`app` and `permissions` must be the ones the Jazz publishes: after a reload with new permissions,
+open a new client. On Cloudflare (experimental), `jazzWorker` serves Jazz's routes in the Worker
+itself and only HTTP stream sessions in the `JazzBackend` object; open a client inside each route
+that needs one and close it before the route returns. See
+[Cloudflare](/docs/setup/deployment/cloudflare-durable-objects).
 
 ## Upgrading from beta.2 to beta.3
 
@@ -187,7 +255,7 @@ here, and where feasible the old API keeps working for a deprecation period firs
 These stay **experimental** and may change in any release: the Rust, Swift, Kotlin and Go clients
 ([Language Support](/docs/reference/language-support)),
 [transformed columns](/docs/schemas/column-types#transformed-columns), and running your backend in a
-Cloudflare Worker with `jazzBackend`.
+Cloudflare Worker with `jazzWorker`.
 
 [Jazz Cloud](/docs/setup/deployment/jazz-cloud) stays deprecated for new apps; existing apps keep
 running.
@@ -717,7 +785,7 @@ used: follow them with that release installed, one release at a time, before upg
   schema-history step above, and deploy it all in one release:
   1. Upgrade `better-auth` to 1.7.22 (or a later 1.7.x) and `jazz-tools`.
   2. Regenerate the auth tables:
-     `npx auth@latest generate --config ./auth-generate.ts --output ./schema-better-auth/schema.ts --yes`.
+     `npx auth@1.7 generate --config ./auth-generate.ts --output ./schema-better-auth/schema.ts --yes`.
   3. Write the migration with `npx jazz-tools migrations create --name remove-better-auth-issuer`,
      give the dropped column a backwards default (`issuer: m.drop.string({ backwardsDefault: "" })`),
      and run `npx jazz-tools validate`.
@@ -1003,7 +1071,7 @@ Then:
 `--app-id` is your app's ID exactly as before, case included: the import uses it to link each
 returning user's old sign-in to their account, as `jazz:backend` with their old `sub` (as [`fromJWT()`](/docs/setup/auth/custom) returns it), and to keep
 guests on their device accounts once the client is scoped to the alpha.59 app ID (step 5). The store keeps it in `jazz.sqlite`, so your code never needs
-it: `sqlite({ path })` runs as the old app. Pass
+it: `sqlite({ path, blobs: files() })` runs as the old app. Pass
 `--no-backend-identity-links` to skip that. The dump holds all your app's data, so store it like the
 data directory and delete it when you're done.
 

@@ -1,4 +1,6 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createDb as createLocalFirstDb } from "../runtime/default-create-db.js";
 import type { Db } from "../runtime/db.js";
 import { formatAuthSecret } from "../runtime/auth-secret-codec.js";
@@ -14,7 +16,13 @@ import {
   prefetchThinQueries,
   upgradeToLocalFirst,
 } from "./index.js";
-import { THIN_WRITE_RESEND_WINDOW_MS, ThinRuntime } from "./thin-runtime.js";
+import {
+  THIN_WRITE_RESEND_WINDOW_MS,
+  ThinConnectionLostError,
+  ThinRuntime,
+  ThinTransactionLostError,
+} from "./thin-runtime.js";
+import { killedServerApp } from "./fixtures/killed-server-app.js";
 
 /** The account manager the thin entry used to export: it signs in JavaScript. */
 const createAccountManager = (config: AccountManagerConfig) =>
@@ -61,7 +69,7 @@ async function startServer(
   return server;
 }
 
-async function thinDb(server: TestJazz, secret?: string): Promise<Db> {
+async function thinDb(server: Pick<TestJazz, "appId" | "url">, secret?: string): Promise<Db> {
   let stored: string | null = null;
   const accounts = await createAccountManager({
     appId: server.appId,
@@ -224,6 +232,36 @@ describe("thin client", () => {
       .toEqual(["from the replica", "from thin"]);
   }, 60_000);
 
+  it("reads the server as of a past time, thin and local-first alike", async () => {
+    const server = await startServer();
+    const secret = formatAuthSecret(new Uint8Array(32).fill(5));
+    const thin = await thinDb(server, secret);
+    const written = thin.insert(app.notes, { text: "then", done: false });
+    await written.wait({ tier: "global" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const then = new Date();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await thin.update(app.notes, written.value.id, { text: "now" }).wait({ tier: "global" });
+
+    const local = await createLocalFirstDb(
+      await localAccountConfig(server.appId, server.url, secret),
+    );
+    opened.push(local);
+    for (const db of [thin, local]) {
+      const past = await db.allAsOf(app.notes, then);
+      expect(past.rows.map((row) => row.text)).toEqual(["then"]);
+      expect(past.asOf).toEqual(then);
+      const one = await db.oneAsOf(app.notes.where({ id: written.value.id }), then);
+      expect(one.row?.text).toBe("then");
+      expect((await db.all(app.notes, { tier: "remote" })).map((row) => row.text)).toEqual(["now"]);
+      // Before anything was written, and after the server's latest commit.
+      expect((await db.allAsOf(app.notes, 0)).rows).toEqual([]);
+      const later = await db.allAsOf(app.notes, Date.now() + 60_000);
+      expect(later.rows.map((row) => row.text)).toEqual(["now"]);
+      expect(later.asOf.getTime()).toBeLessThanOrEqual(Date.now());
+    }
+  }, 60_000);
+
   // A first visit offline (or an outage): there is nothing to prefetch, and
   // holding the upgrade would keep a guest's writes in memory only.
   it("doesn't hold the upgrade for a server that doesn't answer", async () => {
@@ -382,6 +420,30 @@ describe("thin client", () => {
     ]);
   }, 60_000);
 
+  // The backend's session client holds the app's tables but none of its
+  // policies: a partial-value update reads its base as that client holds
+  // it, and the core checks the write as the session. Before, every one
+  // failed at commit with "large-value cell is not observed".
+  it("commits applyDiffs inside a transaction", async () => {
+    const server = await startServer();
+    const db = await thinDb(server);
+    const note = db.insert(app.notes, { text: "Hello", done: false });
+    await note.wait({ tier: "global" });
+    const tx = db.beginTransaction();
+    tx.update(
+      app.notes,
+      note.value.id,
+      {},
+      {
+        applyDiffs: {
+          text: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "!" }] },
+        },
+      },
+    );
+    await tx.commit().wait({ tier: "global" });
+    expect((await db.one(app.notes.where({ id: note.value.id })))?.text).toBe("Hello!");
+  }, 60_000);
+
   it("reads its own staged writes inside a transaction", async () => {
     const server = await startServer();
     const db = await thinDb(server);
@@ -423,6 +485,238 @@ describe("thin client", () => {
     expect(await db.one(app.documents, { branch: "main" })).toMatchObject({ title: "Changed" });
   }, 60_000);
 
+  it("applies partial-value updates through a branch view, copying the inherited row", async () => {
+    const server = await startServer();
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const view = { branch: "draft", base: "main" } as const;
+    await db
+      .update(
+        app.documents,
+        original.value.id,
+        {},
+        {
+          ...view,
+          applyDiffs: {
+            title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+          },
+        },
+      )
+      .wait({ tier: "global" });
+    expect(await db.one(app.documents, view)).toMatchObject({
+      branch: "draft",
+      title: "Hello, world",
+    });
+    expect(await db.one(app.documents, { branch: "main" })).toMatchObject({
+      title: "Hello world",
+    });
+  }, 60_000);
+
+  // An older core (Jazz Cloud runs beta.0) negotiates no
+  // FEATURE_THIN_VIEW_PARTIAL_UPDATES: the edit is refused here, unsent, and
+  // the link keeps serving everything else.
+  it("refuses a branch-view partial-value update when the server did not negotiate it", async () => {
+    const server = await startServer();
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const diff = {
+      applyDiffs: {
+        title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+      },
+    };
+    expect(() =>
+      db.update(app.documents, original.value.id, {}, { branch: "draft", base: "main", ...diff }),
+    ).toThrow("in branch views are not supported by this Jazz server yet");
+    // Nothing was written, and the link still serves ordinary writes.
+    await db
+      .update(app.documents, original.value.id, { title: "Hi world" }, { branch: "main" })
+      .wait({ tier: "global" });
+    expect(await db.one(app.documents, { branch: "draft", base: "main" })).toMatchObject({
+      branch: "draft",
+      title: "Hi world",
+    });
+  }, 60_000);
+
+  // A server that answers without FEATURE_TEXT_AFFIX_PREDICATES can't decode
+  // a starts/ends-with read: it is refused here, unsent; other reads go on.
+  it("refuses a starts/ends-with read when the server did not negotiate it", async () => {
+    const server = await startServer();
+    const current = await thinDb(server);
+    await current.insert(app.notes, { text: "Hello world", done: false }).wait({ tier: "global" });
+    expect(
+      (await current.all(app.notes.where({ text: { startsWith: "Hello" } }))).map(
+        (row) => row.text,
+      ),
+    ).toEqual(["Hello world"]);
+
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const older = await thinDb(server);
+    await older.insert(app.notes, { text: "Hi world", done: false }).wait({ tier: "global" });
+    await expect(older.all(app.notes.where({ text: { endsWith: "world" } }))).rejects.toThrow(
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+    expect(
+      (await older.all(app.notes.where({ text: { contains: "world" } }))).map((row) => row.text),
+    ).toEqual(["Hi world"]);
+    // A live query is refused the same way.
+    const errors: unknown[] = [];
+    const unsubscribe = older.subscribe(app.notes.where({ text: { startsWith: "Hi" } }), {
+      onUpdate: () => {},
+      onError: (error) => errors.push(error),
+    });
+    await expect.poll(() => errors.length, { timeout: 10_000 }).toBe(1);
+    expect(String(errors[0])).toContain(
+      "a starts/ends-with predicate: not supported yet by this server",
+    );
+    unsubscribe();
+  }, 60_000);
+
+  // An OR group in a hand-built query reaches the
+  // server, which ANDs it with the read policy: an alternative that holds
+  // for every row does not show another user's notes; `{ or: [] }` holds
+  // for none.
+  it("an OR group in a thin read cannot widen the read policy", async () => {
+    const server = await startServer();
+    const alice = await thinDb(server);
+    const bob = await thinDb(server);
+    await alice.insert(app.notes, { text: "alice secret", done: false }).wait({ tier: "global" });
+    await bob.insert(app.notes, { text: "bob note", done: false }).wait({ tier: "global" });
+    const withConditions = (conditions: unknown[]) => {
+      const query = app.notes.where({});
+      const built = JSON.parse(query._build());
+      built.conditions = conditions;
+      return Object.assign(Object.create(Object.getPrototypeOf(query)), query, {
+        _build: () => JSON.stringify(built),
+      }) as typeof query;
+    };
+    const texts = async (conditions: unknown[]) =>
+      (await bob.all(withConditions(conditions))).map((row) => row.text).sort();
+    expect(await texts([{ or: [[]] }])).toEqual(["bob note"]);
+    expect(
+      await texts([
+        {
+          or: [
+            [{ column: "text", op: "startsWith", value: "alice" }],
+            [{ column: "text", op: "endsWith", value: "" }],
+          ],
+        },
+      ]),
+    ).toEqual(["bob note"]);
+    expect(await texts([{ or: [] }])).toEqual([]);
+    expect(await texts([{ or: [[{ column: "text", op: "startsWith", value: "%" }]] }])).toEqual([]);
+  }, 60_000);
+
+  // As for an encrypted refusal: once a transaction's branch-view edit is
+  // refused, the transaction can only roll back, even if the caller caught
+  // the throw, so nothing of it is applied.
+  it("refuses the whole transaction when its branch-view partial-value edit is refused", async () => {
+    const server = await startServer();
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const db = await thinDb(server);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const tx = db.beginTransaction();
+    tx.insert(app.notes, { text: "staged beside the edit", done: false });
+    expect(() =>
+      tx.update(
+        app.documents,
+        original.value.id,
+        {},
+        {
+          branch: "draft",
+          base: "main",
+          applyDiffs: {
+            title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+          },
+        },
+      ),
+    ).toThrow("in branch views are not supported by this Jazz server yet");
+    const committed = await Promise.resolve()
+      .then(() => tx.commit().wait({ tier: "global" }))
+      .then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+    expect(String(committed)).toMatch(/not supported by this Jazz server yet/);
+    expect(await db.all(app.notes)).toEqual([]);
+    expect(await db.one(app.documents, { branch: "draft", base: "main" })).toMatchObject({
+      title: "Hello world",
+    });
+  }, 60_000);
+
+  // The send-time gate: an edit queued while offline is judged against the
+  // link it would go out on. An older core cannot decode thin op tag 18 and
+  // would close the whole link (`thin_malformed`), so the edit is refused,
+  // unsent, and the link reconnects and serves on.
+  it("refuses unsent a branch-view edit queued offline when the next link is to an older core", async () => {
+    const opTags = (frames: Uint8Array[]): number[] =>
+      frames.flatMap((frame) => {
+        const reader = new PostcardReader(frame);
+        if (Number(reader.u64()) !== 4) return [];
+        reader.u64();
+        return [Number(reader.u64())];
+      });
+    const first = await startServer();
+    const port = Number(new URL(first.url).port);
+    const db = await thinDb(first);
+    const original = db.insert(
+      app.documents,
+      { branch: "main", title: "Hello world" },
+      { branch: "main" },
+    );
+    await original.wait({ tier: "global" });
+    const sent: Uint8Array[] = [];
+    const prototype = ThinRuntime.prototype as unknown as {
+      sendFrame: (...args: unknown[]) => boolean;
+    };
+    const sendFrame = prototype.sendFrame;
+    vi.spyOn(prototype, "sendFrame").mockImplementation(function (this: unknown, ...args) {
+      sent.push(args[1] as Uint8Array);
+      return sendFrame.apply(this, args);
+    });
+    await first.stop();
+    await expect
+      .poll(() => db.getSyncStatus().link.state, { timeout: 5_000 })
+      .not.toBe("connected");
+    // The next link negotiates an older core's features: no bit 16.
+    vi.spyOn(WebSocketCarrier.prototype, "features", "get").mockReturnValue(1 << 10);
+    const edit = db.update(
+      app.documents,
+      original.value.id,
+      {},
+      {
+        branch: "draft",
+        base: "main",
+        applyDiffs: {
+          title: { within: { from: 5, to: 5 }, splices: [{ at: 0, delete: 0, insert: "," }] },
+        },
+      },
+    );
+    server = await startTestJazz({ app, permissions, coreOptions: { inMemory: true }, port });
+    const error = await edit.wait({ tier: "global" }).then(
+      () => undefined,
+      (failure: unknown) => failure,
+    );
+    expect(String(error)).toMatch(/not supported by this Jazz server yet/);
+    expect(opTags(sent)).not.toContain(18);
+    await expect.poll(() => db.getSyncStatus().link.state, { timeout: 10_000 }).toBe("connected");
+  }, 60_000);
+
   it("keeps each user's live queries to that user's rows", async () => {
     const server = await startServer();
     const alice = await thinDb(server);
@@ -443,6 +737,27 @@ describe("thin client", () => {
     stopAlice();
     stopBob();
   }, 60_000);
+
+  it("applies the same cursor to a thin read and subscription", async () => {
+    const db = await thinDb(await startServer());
+    for (const text of ["first", "second", "third"]) {
+      await db.insert(app.notes, { text, done: false }).wait({ tier: "global" });
+    }
+    const ordered = app.notes.orderBy("id");
+    const rows = await db.all(ordered);
+    expect(rows).toHaveLength(3);
+    const page = ordered.after(rows[0]!).limit(1);
+    expect(await db.all(page)).toEqual(rows.slice(1, 2));
+    let ids: string[] = [];
+    const stop = db.subscribe(page, (next) => {
+      ids = next.map((row) => row.id);
+    });
+    try {
+      await expect.poll(() => ids).toEqual([rows[1]!.id]);
+    } finally {
+      stop();
+    }
+  });
 
   it("reopens live queries after a reconnect, replacing what they delivered", async () => {
     const server = await startServer();
@@ -1428,3 +1743,90 @@ function causes(error: unknown): string[] {
   for (let at = error; at instanceof Error; at = at.cause) names.push(at.name);
   return names;
 }
+
+// A server that dies (SIGKILL, no shutdown of any kind) never takes the app's
+// process with it: whatever was waiting on it ends with an error the app can
+// catch, and nothing escapes from the socket's callbacks. An uncaught
+// exception or unhandled rejection here fails the run.
+describe("thin client when its server is killed", () => {
+  const killedServerHost = fileURLToPath(
+    new URL("./fixtures/killed-server-host.ts", import.meta.url),
+  );
+  // Where tsx (a dev dependency of the workspace root) resolves from.
+  const packageRoot = fileURLToPath(new URL("../..", import.meta.url));
+
+  it("ends each operation waiting on it, and a write waits to go out again", async () => {
+    // tsx's loader only, so the server is this child itself and SIGKILL ends it.
+    const host = spawn(process.execPath, ["--import", "tsx", killedServerHost], {
+      cwd: packageRoot,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    // Also when the test times out, which skips its `finally`.
+    onTestFinished(() => void host.kill("SIGKILL"));
+    const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+      host.on("exit", (_code, signal) => resolve(signal)),
+    );
+    try {
+      const [url, appId] = await new Promise<string[]>((resolve, reject) => {
+        let out = "";
+        host.stdout!.on("data", (chunk: Buffer) => {
+          out += `${chunk}`;
+          const line = out.split("\n").find((l) => /^http\S+ \S+$/.test(l.trim()));
+          if (line) resolve(line.trim().split(" "));
+        });
+        host.on("error", reject);
+        host.on("exit", () => reject(new Error("the server exited before it served")));
+      });
+      const db = await thinDb({ url: url!, appId: appId! });
+      const notes = killedServerApp.notes;
+      await db.insert(notes, { text: "before" }).wait({ tier: "global" });
+      // A live query is open as the server dies.
+      const unsubscribe = db.subscribe(notes, () => undefined);
+      const lostTransaction = db.beginTransaction();
+      lostTransaction.insert(notes, { text: "staged" });
+
+      // Frozen first, so nothing sent from here on is answered.
+      host.kill("SIGSTOP");
+      const settled = <T>(promise: Promise<T>) =>
+        promise.then(
+          () => "resolved",
+          (error: unknown) => error,
+        );
+      // Bounded, so an operation that never ends fails here, by name, rather
+      // than as the test's timeout.
+      const within = (outcome: Promise<unknown>, what: string) =>
+        Promise.race([
+          outcome,
+          new Promise((resolve) => setTimeout(() => resolve(`${what} never ended`), 10_000)),
+        ]);
+      const read = settled(db.all(notes));
+      const committing = db.beginTransaction();
+      committing.insert(notes, { text: "committing" });
+      const commit = settled(committing.commit().wait({ tier: "global" }));
+      let writeSettled = false;
+      const write = settled(db.insert(notes, { text: "unanswered" }).wait({ tier: "global" }));
+      void write.then(() => (writeSettled = true));
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      host.kill("SIGKILL");
+      expect(await exited).toBe("SIGKILL");
+
+      // What was sent and waits for an answer ends with the connection.
+      expect(await within(read, "the read")).toBeInstanceOf(ThinConnectionLostError);
+      expect(await within(commit, "the commit")).toBeInstanceOf(ThinConnectionLostError);
+      // A transaction committed after the loss can't commit: the server
+      // abandoned it with the connection it was begun on.
+      await expect(
+        Promise.resolve().then(() => lostTransaction.commit().wait({ tier: "global" })),
+      ).rejects.toBeInstanceOf(ThinTransactionLostError);
+      // A standalone write waits to go out again on the next connection (for
+      // its resend window), until the app disconnects.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect(writeSettled).toBe(false);
+      await db.disconnect();
+      expect(await within(write, "the write")).toBeInstanceOf(ThinConnectionLostError);
+      unsubscribe();
+    } finally {
+      host.kill("SIGKILL");
+    }
+  }, 60_000);
+});

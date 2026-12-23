@@ -6,7 +6,8 @@ import {
   type AddressInfo,
   type Socket,
 } from "node:net";
-import { createJazz, vercel } from "./index.js";
+import { createJazz } from "./index.js";
+import { vercel } from "../vercel/index.js";
 import {
   app,
   cleanups,
@@ -61,6 +62,7 @@ describe("vercel() store: a session connections stop reaching", () => {
       app,
       permissions,
       store: vercel({
+        blobs: "sqlite",
         namespace: legacyNamespace,
         region: "iad1",
         sdk: fake.sdk,
@@ -68,7 +70,9 @@ describe("vercel() store: a session connections stop reaching", () => {
       }),
     }).ready();
     cleanups.push(() => jazz.close());
-    const row = await jazz.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
+    const client = await jazz.createClient();
+    cleanups.push(() => client.close({ timeoutMs: 0 }));
+    const row = await client.db.insert(app.notes, { text: "kept" }).wait({ tier: "global" });
 
     cut = true;
     for (const socket of passing) socket.destroy();
@@ -84,7 +88,7 @@ describe("vercel() store: a session connections stop reaching", () => {
     let seen: string[] | undefined;
     while (!seen && Date.now() < deadline) {
       try {
-        const notes = await jazz.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
+        const notes = await client.db.all(app.notes.where({ id: row.id }), { tier: "remote" });
         seen = notes.map((note) => note.text);
       } catch {
         await sleep(500);

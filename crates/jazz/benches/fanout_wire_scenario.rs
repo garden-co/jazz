@@ -37,11 +37,13 @@ impl db::Transport for Duplex {
 }
 
 /// (client side, server side, server→client queue for counting).
-fn duplex() -> (
+type DuplexEnds = (
     Box<dyn db::Transport>,
     Box<dyn db::Transport>,
     Rc<RefCell<VecDeque<SyncMsg>>>,
-) {
+);
+
+fn duplex() -> DuplexEnds {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     (

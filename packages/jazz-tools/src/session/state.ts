@@ -2,6 +2,7 @@ import {
   ensureAutomaticLocalFirst,
   keepDeviceKeyOnSignOut,
   keptDeviceKey,
+  primeRestoredFounding,
 } from "../accounts/persistence.js";
 import { NoKeptDeviceAccountError } from "./no-kept-device-account-error.js";
 import { deviceAccountStoreMissing } from "../accounts/process-store.js";
@@ -41,7 +42,7 @@ function stillUsable(client: unknown, cause: unknown): boolean {
   if (usable !== undefined) return usable;
   return cause instanceof GracefulShutdownSyncError || cause instanceof SharedClientShutdownError;
 }
-export type SessionCoreOperation =
+type SessionCoreOperation =
   | "createLocalFirst"
   | "restoreLocalFirst"
   | "reopenLocalFirst"
@@ -58,7 +59,7 @@ export interface SessionCoreSnapshot<Client> {
   /** Whether recovery repeats an uncommitted action or only reopens the selected account. */
   readonly recovery?: "action" | "session";
 }
-export interface SessionCoreActions {
+interface SessionCoreActions {
   createLocalFirst(): Promise<void>;
   restoreLocalFirst(secret: string): Promise<void>;
   /**
@@ -514,7 +515,11 @@ export async function createJazzSessionOwner<
       } catch (error) {
         return Promise.reject(error);
       }
-      return run("restoreLocalFirst", () => accounts.restoreLocalFirst(secret));
+      // A key this device doesn't keep opens the account it was founded as.
+      return run("restoreLocalFirst", async () => {
+        await primeRestoredFounding(accounts, secret);
+        return accounts.restoreLocalFirst(secret);
+      });
     },
     reopenLocalFirst: async () => {
       const missing = deviceAccountStoreMissing(accounts, "reopenDeviceAccount()");

@@ -1,7 +1,7 @@
 import XCTest
 @testable import Jazz
 
-struct Task: Row {
+struct Task: Updatable {
     static let table = "tasks"
     let id: Jazz.ID
     var title: String
@@ -48,6 +48,19 @@ final class QueryTests: XCTestCase {
             try query.json(),
             #"{"limit":10,"offset":5,"orderBy":[{"column":"rank","direction":"desc"}],"table":"tasks","where":[{"column":"title","op":"eq","value":"Load in"},{"column":"due","op":"isNull"},{"column":"rank","op":"in","value":[1,2.5]}]}"#
         )
+    }
+
+    func testCursorDistinguishesSelectedNilFromAnUnselectedColumn() throws {
+        struct Due: Codable, Sendable {
+            let id: Jazz.ID
+            let due: Date?
+        }
+        let query = Query<Task>().orderBy(Tasks.due)
+        let row = Due(id: "last", due: nil)
+        let selected = try query.select(Tasks.due).after(row).json()
+        let omitted = try query.select(Tasks.title).after(row).json()
+        XCTAssertTrue(selected.contains(#""cursor":{"due":null,"id":"last"}"#))
+        XCTAssertTrue(omitted.contains(#""cursor":{"id":"last"}"#))
     }
 
     func testDatesAreMilliseconds() throws {

@@ -117,7 +117,7 @@ fn authority(schema: JazzSchema, node: u8) -> Db {
         AuthorSubject::SYSTEM,
     )))
     .unwrap();
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     db
 }
 
@@ -125,7 +125,7 @@ fn authority(schema: JazzSchema, node: u8) -> Db {
 /// schema (see [`common::reinstall`]).
 fn authority_at(schema: JazzSchema, node: u8, path: &Path) -> Db {
     let db = open_at(schema, node, path);
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     db
 }
 
@@ -267,12 +267,12 @@ fn a_reopened_authority_keeps_its_identities() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("authority.sqlite");
     let db = open_at(notes("notes", "text"), 1, &path);
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     let table = db.table_identity("notes").unwrap();
     let column = db.column_identity("notes", "text").unwrap();
     drop(db);
     let db = open_at(notes("notes", "text"), 1, &path);
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     assert_eq!(db.table_identity("notes").unwrap(), table);
     assert_eq!(db.column_identity("notes", "text").unwrap(), column);
 }
@@ -356,7 +356,7 @@ fn a_version_only_the_replica_admitted_has_no_identity_until_the_authority_admit
     let table = server.table_identity("notes").unwrap();
     assert_eq!(client.table_identity("notes").unwrap(), table);
 
-    block_on(client.admit_schema_with_lenses(v2.clone(), &[lens.clone()])).unwrap();
+    block_on(client.admit_schema_with_lenses(v2.clone(), std::slice::from_ref(&lens))).unwrap();
     let ahead = block_on(client.register_schema_view(v2.clone())).unwrap();
     not_observed(block_on(ahead.table_identity("tasks")));
 
@@ -377,7 +377,7 @@ fn an_attached_store_marked_authority_mints_nothing() {
     .unwrap();
     let (c, _s) = pipe();
     let _link = block_on(client.connect_upstream(c));
-    jazz::db::block_on(client.set_authority());
+    jazz::db::block_on(client.set_authority()).unwrap();
     not_observed(block_on(client.table_identity("notes")));
 }
 
@@ -486,7 +486,7 @@ fn a_column_added_again_with_another_type_is_a_new_column() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
     let db = open_at(notes("notes", "text"), 1, &path);
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     insert(
         &db,
         1,
@@ -502,7 +502,7 @@ fn a_column_added_again_with_another_type_is_a_new_column() {
     drop(db);
     // Reopened, so only the file knows `rank` held integers.
     let db = open_at(without_rank(), 1, &path);
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     let db = common::reinstall(
         db,
         &path,
@@ -527,7 +527,7 @@ fn a_type_changed_in_place_is_a_new_column() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.sqlite");
     let db = open_at(notes("notes", "text"), 1, &path);
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     insert(
         &db,
         1,
@@ -536,7 +536,7 @@ fn a_type_changed_in_place_is_a_new_column() {
     let rank = db.column_identity("notes", "rank").unwrap();
     drop(db);
     let db = open_at(text_rank(), 1, &path);
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     let text = db.column_identity("notes", "rank").unwrap();
     assert!(text.is_some());
     assert_ne!(text, rank);
@@ -1178,8 +1178,8 @@ fn a_replica_with_bundled_lenses_stores_a_renamed_column_where_the_authority_doe
             .collect()
     };
     let offline = Some(Value::String("offline".into()));
-    assert_eq!(read(&client, "body"), [offline.clone()]);
-    assert_eq!(read(&server, "body"), [offline.clone()]);
+    assert_eq!(read(&client, "body"), std::slice::from_ref(&offline));
+    assert_eq!(read(&server, "body"), std::slice::from_ref(&offline));
     let old = block_on(server.register_schema_view(v1)).unwrap();
     assert_eq!(read(&old, "text"), [offline]);
 }

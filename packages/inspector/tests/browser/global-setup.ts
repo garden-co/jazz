@@ -1,10 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { fetchSchemaHashes } from "jazz-tools";
 import { startTestJazz, type LocalJazzServerHandle, type TestJazz } from "jazz-tools/testing";
 import runServer from "../../scripts/dev-sync-server.js";
 import { createServer } from "vite";
 import { fileURLToPath } from "node:url";
 import { createServer as createHttpServer } from "node:http";
-import { app, permissions, standalonePermissions } from "./schema.js";
+import { app, encrypted, permissions, standalonePermissions } from "./schema.js";
 
 export default async function globalSetup(): Promise<() => Promise<void>> {
   // #2641: let each listener own an OS-assigned port for its entire lifetime.
@@ -12,9 +13,11 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   const servers: LocalJazzServerHandle[] = [];
   const httpServer = createHttpServer();
   let backend: TestJazz | undefined;
+  let encryptedBackend: TestJazz | undefined;
   let webServer: Awaited<ReturnType<typeof createServer>> | undefined;
   const cleanup = async () => {
     await backend?.stop();
+    await encryptedBackend?.stop();
     await Promise.all([
       webServer?.close(),
       ...servers.map((server) => server.stop()),
@@ -62,6 +65,18 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
       jazz: { allowedOrigins: [process.env.JAZZ_INSPECTOR_TEST_WEB_URL] },
     });
     process.env.JAZZ_INSPECTOR_TEST_SERVER_URL = backend.url;
+    // An app with encrypted columns, on a core of its own.
+    encryptedBackend = await startTestJazz({
+      ...encrypted,
+      // Encryption takes only a well-formed UUID, unlike the default test id.
+      coreOptions: { inMemory: true, appId: randomUUID() },
+      jazz: {
+        allowedOrigins: [process.env.JAZZ_INSPECTOR_TEST_WEB_URL],
+        inspect: () => ({ by: "test" }),
+        inspector: { audit: () => {} },
+      },
+    });
+    process.env.JAZZ_INSPECTOR_TEST_ENCRYPTED_SERVER_URL = encryptedBackend.url;
     process.env.JAZZ_INSPECTOR_TEST_STANDALONE_SERVER_URL = core.url;
     console.log("Inspector browser endpoints", {
       web: process.env.JAZZ_INSPECTOR_TEST_WEB_URL,

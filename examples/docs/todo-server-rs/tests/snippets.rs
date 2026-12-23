@@ -8,7 +8,7 @@ use jazz_server::JazzServer;
 use tempfile::TempDir;
 use todo_server_docs::docs_snippets as snippets;
 use todo_server_docs::jazz_app::{
-    self, AppId, Backend, Config, NewProject, NewTodo, ObjectId, Storage, todos,
+    self, AppId, Backend, Config, DurabilityTier, NewProject, NewTodo, ObjectId, Storage, todos,
 };
 use todo_server_docs::required_references;
 
@@ -380,12 +380,39 @@ async fn error_snippets_report_rejections() {
         .unwrap();
     assert!(refused.is_none());
 
-    // A plain insert lands locally (the server refuses it later); the
-    // transaction's update of it is refused too.
-    let todo = jazz
-        .insert(NewTodo::new("Local only", false))
+    // The transaction updates a todo the server holds, so the only verdict
+    // left is the server's refusal of the update itself. Sessions are pinned
+    // to the bundle their client published: a second client seeds the todo
+    // under the app's own permissions, which allow it. (A plain insert from
+    // Alice raced the server's refusal of it, which can remove the row
+    // locally before the update reads it: jazz#6136.)
+    let seed_data = TempDir::new().unwrap();
+    let seeder = jazz_app::open(
+        Config::new(app_id)
+            .server(server.base_url())
+            .storage(Storage::Dir(seed_data.path().to_path_buf()))
+            .backend(
+                Backend::new(server.backend_secret(), server.admin_secret(), "alice")
+                    .permissions(include_bytes!("../jazz.permissions.json").as_slice()),
+            ),
+    )
+    .await
+    .expect("open as a backend that may write");
+    let todo = within(
+        seeder
+            .durable(DurabilityTier::GlobalServer)
+            .insert(NewTodo::new("Seeded", false)),
+    )
+    .await
+    .expect("the server answers")
+    .unwrap();
+    seeder.shutdown().await.unwrap();
+    // Alice reads it from the server, so her update observes it.
+    let seen = within(jazz.all_with(todos::query(), jazz_app::ReadTier::Remote))
         .await
+        .expect("the server answers")
         .unwrap();
+    assert_eq!(ids(&seen), vec![todo.id]);
     let committed = within(snippets::complete_todo_in_transaction(&jazz, todo.id))
         .await
         .expect("the server answers")
@@ -395,7 +422,8 @@ async fn error_snippets_report_rejections() {
         .await
         .expect("the server answers")
         .unwrap();
-    assert!(remote.is_empty());
+    assert_eq!(ids(&remote), vec![todo.id]);
+    assert!(remote.iter().all(|todo| !todo.done));
 
     jazz.shutdown().await.unwrap();
     server.shutdown().await;

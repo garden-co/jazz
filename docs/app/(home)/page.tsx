@@ -29,6 +29,7 @@ import { FrameworkLogos } from "@/components/home/framework-logos";
 import { ExampleReel, type ReelItem } from "@/components/home/example-reel";
 import { heroExamples } from "@/lib/showcase/catalogue";
 import { adopterQuotes } from "@/lib/home-quotes";
+import { BlogAuthor } from "@/components/blog-author";
 import { blogSource } from "@/lib/source";
 
 /** The agent quickstart, shown in full in the call to action. */
@@ -58,7 +59,11 @@ export const metadata: Metadata = {
   title: "Jazz - The data layer that you own.",
 };
 
-const serverCode = `import { createJazz, vercel } from "jazz-tools/backend";
+const serverCode = `import {
+  createJazz,
+  type BackendClientSession,
+} from "jazz-tools/backend";
+import { vercel } from "jazz-tools/vercel";
 // Generated from schema.ts by \`jazz-tools generate\`
 import { app } from "./jazz.generated";
 import permissions from "./jazz.permissions.json" with { type: "json" };
@@ -69,9 +74,10 @@ export const jazz = createJazz({
 
   // Where the data lives: one core per Vercel environment,
   // so production, each preview and development are apart.
-  // On your own servers: sqlite({ path: "./data" }).
+  // On your own servers: sqlite({ path: "./data", blobs: files() }).
   // On Cloudflare, inside jazzWorker: durableObjects({ binding: env.JAZZ }).
   store: vercel({
+    blobs: "sqlite",
     namespace: ({ environment }) => environment,
     // Where the cores run and keep their data: your
     // functions' region, fixed once a core exists.
@@ -90,15 +96,23 @@ export const jazz = createJazz({
       claims: { role: user.role },
     };
   },
-});`;
+});
 
-const routeCode = `import { jazz } from "@/jazz.server";
+// Your backend's client of it, for the reads and writes
+// your routes make. Opened on first use, once per process.
+let client: Promise<BackendClientSession> | undefined;
+export const jazzClient = () =>
+  (client ??= jazz.createClient());`;
+
+const routeCode = `import { jazz, jazzClient } from "@/jazz.server";
 import { app } from "@/jazz.generated";
 
 export async function GET(request: Request) {
+  const session = await jazz.sessionFor(request);
+  if (!session) return new Response(null, { status: 401 });
   // Runs as the signed-in user: only their todos
   // according to the permissions in schema.ts
-  const db = await jazz.forReqUser(request);
+  const db = await (await jazzClient()).forUser(session);
   const todos = await db.all(app.todos.where({ done: false }));
   return Response.json(todos);
 }`;
@@ -557,7 +571,7 @@ export default function HomePage() {
                     <time dateTime={new Date(post.data.date).toISOString().slice(0, 10)}>
                       {dateFormatter.format(new Date(post.data.date))}
                     </time>{" "}
-                    · {post.data.author}
+                    · <BlogAuthor name={post.data.author} />
                   </Text>
                   <Heading level={3} className="mt-3">
                     <a href={post.url} className="home-post-link">

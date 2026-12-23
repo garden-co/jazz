@@ -1,10 +1,10 @@
 /**
- * How a backend reaches a core over the network: `fetch` for its HTTP routes
- * and a WebSocket for each session. By default the global `fetch` and Node's
- * WebSocket (undici, which takes upgrade headers). In a Cloudflare Worker a
- * core in a Durable Object of the same Worker is reached through its binding
- * instead: `stub.fetch`, and a socket upgraded through `stub.fetch`.
+ * A backend sends HTTP requests and opens a socket per core session.
+ * Node's WebSocket accepts upgrade headers directly. A Worker upgrades with
+ * fetch, using the global fetch for a remote core or stub.fetch for a binding.
  */
+
+import { backendNative } from "./backend-native.js";
 
 /** What `openRemoteCore` uses of a WebSocket. */
 export interface CoreWebSocket {
@@ -27,12 +27,13 @@ export interface CoreTransport {
   openWebSocket(url: string, headers: Record<string, string>): CoreWebSocket;
 }
 
-/** The global `fetch` and Node's WebSocket. */
+/** Network requests and authenticated socket upgrades on the backend host. */
 export function networkTransport(): CoreTransport {
+  // A redirect could forward the core credential to another origin.
+  const fetchCore: CoreFetch = (url, init) => fetch(url, { ...init, redirect: "manual" });
+  if (backendNative().host === "workerd") return workerdTransport(fetchCore);
   return {
-    // Every request carries the backend credential, which a redirect would
-    // hand to wherever it points: never follow one (see `refuseRedirect`).
-    fetch: (url, init) => fetch(url, { ...init, redirect: "manual" }),
+    fetch: fetchCore,
     openWebSocket(url, headers) {
       if (!globalThis.WebSocket) {
         throw new Error("remote() needs a global WebSocket (Node 22 or newer)");
@@ -92,59 +93,15 @@ export async function refuseRedirect(
   throw new CoreRedirectError(coreUrl, resolved, store);
 }
 
-/** A Durable Object namespace binding, or a stub/service binding (anything with `fetch`). */
-export type CoreBinding =
-  | { idFromName(name: string): unknown; get(id: unknown): CoreStub }
-  | CoreStub;
+export type CoreFetch = (input: string | Request, init?: RequestInit) => Promise<Response>;
 
-/** The app's core object through its binding: `fetch`, and its RPC methods when it has them. */
-type CoreStub = { fetch: StubFetch; coreCredential?(): Promise<string> };
-
-type StubFetch = (input: string | Request, init?: RequestInit) => Promise<Response>;
-
-/** The name `routeJazzRequest` (jazz-wasm's Durable Object host) gives the app's one object. */
-const CORE_OBJECT_NAME = "jazz";
-
-/** The origin requests through a binding carry; the object serves its one app whatever it is. */
-export const BINDING_ORIGIN = "https://jazz-core.internal";
-
-/** A core in a Durable Object of this Worker, through its binding. */
-function coreStub(binding: CoreBinding): CoreStub {
-  return "idFromName" in binding ? binding.get(binding.idFromName(CORE_OBJECT_NAME)) : binding;
-}
-
-/**
- * The core's secret, from the object itself (`JazzCore.coreCredential`, an
- * RPC method only a binding reaches): `JAZZ_CORE_SECRET`, or the one it made
- * on its first start.
- */
-export async function bindingCredential(binding: CoreBinding): Promise<string> {
-  const stub = coreStub(binding);
-  const missing =
-    "durableObjects(): the binding's object hands out no core secret (a service binding, or a JazzCore from an older jazz-tools): pass secret: env.JAZZ_CORE_SECRET";
-  // A Durable Object stub answers every method name; one the class lacks
-  // rejects when called.
-  if (typeof stub.coreCredential !== "function") throw new Error(missing);
-  let secret: unknown;
-  try {
-    secret = await stub.coreCredential();
-  } catch (error) {
-    throw new Error(missing, { cause: error });
-  }
-  if (typeof secret !== "string" || secret.length < 32) {
-    throw new Error("durableObjects(): the core object handed out no core secret");
-  }
-  return secret;
-}
-
-export function bindingTransport(binding: CoreBinding): CoreTransport {
-  const stub = coreStub(binding);
-  const stubFetch: StubFetch = (input, init) => stub.fetch(input, init);
+/** Workerd opens authenticated sockets with a fetch upgrade. */
+export function workerdTransport(fetch: CoreFetch): CoreTransport {
   return {
-    fetch: (url, init) => stubFetch(url, init),
+    fetch,
     openWebSocket(url, headers) {
       return upgradedSocket(
-        stubFetch(url.replace(/^ws/, "http"), { headers: { ...headers, Upgrade: "websocket" } }),
+        fetch(url.replace(/^ws/, "http"), { headers: { ...headers, Upgrade: "websocket" } }),
       );
     },
   };

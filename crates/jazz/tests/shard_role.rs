@@ -256,6 +256,26 @@ fn a_hold_keeps_what_is_served_as_settled_below_it() {
         held - 1,
         "a commit accepted past the hold is not yet settled"
     );
+    assert!(db.shard().close_snapshot(held).is_err());
+    let mut snapshot = db.capture_snapshot().unwrap();
+    snapshot.global_base = jazz::time::GlobalTime(held + 1);
+    let query = db.prepare_query(&jazz::query::Query::from("docs")).unwrap();
+    let frozen = || {
+        block_on(db.all(
+            &query,
+            jazz::db::ReadOpts {
+                read_view: jazz::protocol::ReadViewSpec {
+                    source: jazz::protocol::ReadViewSourceSpec::Snapshot {
+                        snapshot: snapshot.clone(),
+                    },
+                    include_deleted: false,
+                },
+                ..Default::default()
+            },
+        ))
+    };
+    assert!(frozen().is_err());
+    assert_eq!(db.capture_snapshot().unwrap().global_base.0, held - 1);
     let error = db.shard().fix(part, held - 1).unwrap_err();
     assert!(
         error.to_string().contains("below the part's hold"),
@@ -269,15 +289,21 @@ fn a_hold_keeps_what_is_served_as_settled_below_it() {
     db.shard().release(part).unwrap();
     assert_eq!(db.shard().lowest_hold(), None);
     assert_eq!(db.shard().served_through(), held + 1);
+    db.shard().close_snapshot(held).unwrap();
+    assert_eq!(frozen().unwrap().len(), 2);
 }
 
 struct Pipe {
+    features: jazz::wire::WireFeatures,
     send: Rc<RefCell<VecDeque<SyncMessage>>>,
     recv: Rc<RefCell<VecDeque<SyncMessage>>>,
     log: Rc<RefCell<Vec<SyncMessage>>>,
 }
 
 impl Transport for Pipe {
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.features
+    }
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
         self.log.borrow_mut().push(message.clone());
         self.send.borrow_mut().push_back(message);
@@ -309,12 +335,14 @@ fn connect(writer: &Db, db: &Db) -> (Upstream, Log, Log) {
     let sent_up = Rc::new(RefCell::new(Vec::new()));
     let sent_down = Rc::new(RefCell::new(Vec::new()));
     let upstream = block_on(writer.connect_upstream(Box::new(Pipe {
+        features: 0,
         send: up.clone(),
         recv: down.clone(),
         log: sent_up.clone(),
     })));
     db.accept_subscriber(
         Box::new(Pipe {
+            features: 0,
             send: down.clone(),
             recv: up.clone(),
             log: sent_down.clone(),
@@ -987,6 +1015,41 @@ fn a_part_is_checked_as_its_session_without_writing() {
     assert!(error.to_string().contains("read"), "{error}");
 }
 
+/// Alice requests a snapshot beyond a follower's last entry. Even with
+/// its clock ahead, the follower must leave room for the next log entry.
+/// After a restart the host restores the role before accepting requests.
+#[test]
+fn exact_close_on_a_follower_must_not_outrun_its_leader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica.sqlite");
+    let now = Rc::new(Cell::new(NOW + 100));
+    let replica = shard_at(&path, &now);
+    let first = hlc(NOW);
+    let cut = hlc(NOW + 10);
+    replica.shard().number_at(first).unwrap();
+    insert(&replica, "first");
+    replica.shard().close_snapshot(first).unwrap();
+    assert!(replica.shard().close_snapshot(cut).is_err());
+    assert_eq!(newest(&replica), first);
+    drop(replica);
+
+    let replica = shard_at(&path, &now);
+    replica.shard().follow(first).unwrap();
+    assert!(replica.shard().close_snapshot(cut).is_err());
+    replica.shard().number_at(first + 1).unwrap();
+    insert(&replica, "next");
+    assert_eq!(newest(&replica), first + 1);
+    replica.shard().follow(cut).unwrap();
+    replica.shard().close_snapshot(cut).unwrap();
+
+    replica.shard().lead().unwrap();
+    now.set(NOW + 100 + HLC_MAX_OFFSET_MS);
+    let tick = hlc(now.get());
+    assert!(replica.shard().close_snapshot(tick).is_err());
+    replica.shard().close_snapshot(tick - 1).unwrap();
+    assert_eq!(newest(&replica), tick - 1);
+}
+
 /// A replica applies its leader's log at the leader's positions: a local
 /// write, a hold and a fixed position land where the leader numbered them,
 /// however far its own clock is off, and an observed position is followed
@@ -1078,5 +1141,109 @@ fn a_new_leader_restarted_mid_wait_waits_again() {
     assert!(
         db.shard().waits_out().is_some(),
         "and waits again after a restart mid-wait"
+    );
+}
+
+#[test]
+fn exact_tx_old_supplied_position_is_refused_for_a_session() {
+    let (db, now) = shard(1);
+    let cells = |title: &str| BTreeMap::from([("title".to_owned(), Value::String(title.into()))]);
+    let row = db
+        .insert("docs", cells("old"), Default::default())
+        .unwrap()
+        .row_uuid();
+    let old = newest(&db);
+    now.set(NOW + 120_000);
+    db.update("docs", row, cells("new"), Default::default())
+        .unwrap();
+    let open = jazz::tools::OpenTransactionId::new();
+    db.begin_serializable_at(open, old).unwrap();
+    let query = db.prepare_query(&jazz::query::Query::from("docs")).unwrap();
+    let alice = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let read = block_on(db.tx_ref(open).all_prepared_at(
+        &query,
+        false,
+        Some(alice),
+        jazz::db::ReadTier::LocalFirst,
+    ));
+    assert!(read.is_err(), "served old history to a session");
+}
+
+#[test]
+fn a_snapshot_dot_cannot_read_a_commit_above_a_hold() {
+    let (db, _) = shard(1);
+    let part = CommitRef {
+        node: [9; 16],
+        tx: 1,
+    };
+    held_at(&db, part, &[]);
+    let (writer, _upstream, sent_up, _) = writer_of(&db);
+    let mut snapshot = db.capture_snapshot().unwrap();
+    let uploaded = upload(&writer, &sent_up, None);
+    snapshot.dots.push(jazz::tx::TxId {
+        node: NodeUuid::from_bytes(uploaded.node),
+        time: jazz::time::TxTime(uploaded.tx),
+    });
+    pump(&db, &writer);
+    assert!(db.shard().numbered() > newest(&db));
+    let query = db.prepare_query(&jazz::query::Query::from("docs")).unwrap();
+    let read = || {
+        block_on(db.all(
+            &query,
+            jazz::db::ReadOpts {
+                read_view: jazz::protocol::ReadViewSpec {
+                    source: jazz::protocol::ReadViewSourceSpec::Snapshot {
+                        snapshot: snapshot.clone(),
+                    },
+                    include_deleted: false,
+                },
+                ..Default::default()
+            },
+        ))
+    };
+    assert!(read().is_err());
+    db.shard().release(part).unwrap();
+    assert_eq!(read().unwrap().len(), 1);
+}
+
+#[test]
+fn exact_sync_read_closes_an_idle_shard_before_answering() {
+    let (db, now) = shard(1);
+    insert(&db, "before");
+    now.set(NOW + 20);
+    let at = hlc(NOW + 10);
+    let inbound = Rc::new(RefCell::new(VecDeque::new()));
+    let replies = Rc::new(RefCell::new(VecDeque::new()));
+    db.accept_subscriber(
+        Box::new(Pipe {
+            send: replies.clone(),
+            recv: inbound.clone(),
+            log: Default::default(),
+            features: jazz::wire::FEATURE_EXACT_SNAPSHOTS,
+        }),
+        AuthorSubject::SYSTEM,
+    )
+    .unwrap();
+    inbound.borrow_mut().push_back(SyncMessage::Read {
+        id: 1,
+        query: Box::new(jazz::query::Query::from("docs")),
+        binding: Default::default(),
+        include_deleted: false,
+        tier: jazz::db::ReadTier::Remote,
+        wait: None,
+        view: Box::new(jazz::protocol::ReadViewSourceSpec::Current),
+        since: None,
+        span: jazz::db::ReadSpan::Once {
+            at: Some(at),
+            mode: None,
+        },
+    });
+    block_on(db.tick()).unwrap();
+    assert_eq!(newest(&db), at);
+    assert!(
+        replies
+            .borrow()
+            .iter()
+            .any(|m| matches!(m, SyncMessage::Settled { id: 1, .. }))
     );
 }

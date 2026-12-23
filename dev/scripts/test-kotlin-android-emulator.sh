@@ -64,6 +64,11 @@ install_zip "$image_url" "$image_sha256" "$sdk/$image_dir"
 work="$(mktemp -d)"
 app=dev/kotlin-android-smoke
 package=tools.jazz.smoke
+# A crash of the app's own process or its :holder, in logcat's words: after an
+# exception "Process: <name>, PID: …", after a signal "pid … (<name>)", the
+# name cut to its last 15 characters. Not any process's: the emulator's
+# Bluetooth service aborts now and then.
+app_crash="Process: $package[,:]\|Fatal signal.*, pid [0-9]* ([a-z.]*\.smoke\(:holder\)\?)"
 # An emulator and adb server of this test's own: never another one's device.
 # The last console port in the range adb supports (5554-5584).
 console_port=5584
@@ -148,7 +153,8 @@ mark "AAR ready"
   fi
 ) &
 host_build_pid=$!
-gradle --no-daemon --console=plain -p "$app" \
+# --stacktrace: a packaging failure otherwise shows no cause.
+gradle --no-daemon --console=plain --stacktrace -p "$app" \
   -PjazzRepository="$work/repository" -PjazzVersion="$version" assembleRelease
 mark "app built"
 wait "$host_build_pid" || fail "the server or the relay didn't build"
@@ -206,15 +212,16 @@ run="run-$app_id"
 declare -A phase_rules=(
   [memory]="android.memory"
   [write]="persist.reopen.bearer persist.reopen.device"
-  [offline]="offline.device-open offline.bearer-open"
+  [offline]="offline.device-open offline.bearer-open offline.bearer-open-needs-sign-in"
+  [text-merge]="text-merge.corpus"
   [restart]="persist.killed-process sync.offline-write store.second-open store.reopen store.second-open.process store.killed-holder store.reopen-after-failed-open store.delete-reopen"
 )
-# A bearer user's open waits for the backend's sign-in (2.0.0-beta.0 and
-# later): proposed out of beta.1's contract.
-observe_only=" offline.bearer-open "
+# Rules printed but not scored, space-separated within spaces (none now:
+# offline.bearer-open is scored since the app signs in with a JWT bearer).
+observe_only=" "
 results=()
 # Every phase runs, so one failure doesn't hide the next.
-for phase in memory write offline restart; do
+for phase in memory write offline restart text-merge; do
   # SIGKILLs the last phase's process, which `write` leaves with its apps open.
   timeout 30 "$adb" shell am force-stop "$package"
   timeout 30 "$adb" logcat -c
@@ -230,7 +237,7 @@ for phase in memory write offline restart; do
   while :; do
     log="$(timeout 20 "$adb" logcat -d -v brief -s JazzSmoke:V AndroidRuntime:E libc:F 2>/dev/null || true)"
     if grep -q "$run $phase DONE" <<<"$log"; then break; fi
-    if grep -q "FATAL EXCEPTION\|Fatal signal" <<<"$log"; then crashed="the app crashed"; break; fi
+    if grep -q "$app_crash" <<<"$log"; then crashed="the app crashed"; break; fi
     if [ "$SECONDS" -ge "$deadline" ]; then crashed="no end within ${phase_seconds}s"; break; fi
     sleep 1
   done

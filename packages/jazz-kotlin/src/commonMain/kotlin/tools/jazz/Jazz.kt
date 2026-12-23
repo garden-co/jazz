@@ -27,18 +27,21 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
 
 /**
  * What [start] returns on [dispatcher], for a handle someone must give back:
  * withContext drops its result when the caller was cancelled meanwhile, so
  * [giveBack] gets the handle then.
  */
-private suspend fun <T : Any> startHandle(dispatcher: CoroutineDispatcher, giveBack: (T) -> Unit, start: () -> T): T {
+internal suspend fun <T : Any> startHandle(dispatcher: CoroutineDispatcher, giveBack: (T) -> Unit, start: () -> T): T {
     var started: T? = null
     try {
         return withContext(dispatcher) { start().also { started = it } }
@@ -55,6 +58,12 @@ public val jazzJson: Json = Json {
     explicitNulls = false
 }
 
+/** Matching rows and the time the server answered at, in Unix milliseconds. */
+public data class AsOfRows<Row>(val rows: List<Row>, val asOf: Long)
+
+/** The first matching row, if any, and the time the server answered at, in Unix milliseconds. */
+public data class AsOfRow<Row>(val row: Row?, val asOf: Long)
+
 /**
  * What changed in a subscription's result. The first delta is a [reset]
  * with the whole result in [added].
@@ -67,7 +76,14 @@ public data class Delta<Row>(
     val coalesced: Boolean,
 )
 
-/** An open app. Every call may be made from any coroutine; [close] when done. */
+/**
+ * An open app. Every call may be made from any coroutine; [close] when done.
+ *
+ * A [JazzSession]'s client acts for the user signed in when the session
+ * gave it. Once that user signs out or changes, the client is replaced: its
+ * calls (and subscriptions) fail with [JazzException.Replaced] and it never
+ * recovers. Take the new client from [JazzSession.clients].
+ */
 public class Jazz internal constructor(
     private val native: Native,
     /** The app's `JazzComputed`, for transforms and computed fields. */
@@ -78,6 +94,8 @@ public class Jazz internal constructor(
     private val store: String? = null,
     /** Set by [close]; also stops the bearer provider being asked. */
     private val closedFlag: AtomicBoolean = AtomicBoolean(false),
+    /** A [JazzSession]'s client: the session signs in, out and links, not it. */
+    private val ofSession: Boolean = false,
 ) : AutoCloseable {
     public companion object {
         /** How [open] reaches jazz-ffi; replace it to open through something else. */
@@ -118,19 +136,27 @@ public class Jazz internal constructor(
                     )
                 }
                 val json = config.toJson(app)
-                val native = when (val auth = config.auth) {
-                    // The native core asks on a thread of its own: blocking there is fine.
-                    is JazzAuth.Bearer -> opener.openWithTokens(json) { reason ->
+                val encryption = config.encryption
+                // The native core asks on a thread of its own: blocking there is fine.
+                val bearer = (config.auth as? JazzAuth.Bearer)?.let { auth ->
+                    { reason: String ->
                         // Once closed, the provider isn't asked any more: a failed fetch, never a sign-out.
                         if (closed.load()) throw JazzException.Closed()
                         blockOn { auth.token(TokenReason.of(reason)) }
                     }
+                }
+                val native = when {
+                    encryption != null -> opener.openWithStore(json, encryption.store, bearer)
+                    bearer != null -> opener.openWithTokens(json, bearer)
                     else -> opener.open(json)
                 }
                 Jazz(native, implementations, config.dispatcher, store, closed)
             }
         }
     }
+
+    /** The app's end-to-end encryption: its account, devices, recovery and keys (see [Encryption]). */
+    public val encryption: Encryption get() = Encryption(native) { call -> io(call) }
 
     /**
      * The end user's session: [SessionState.SignedIn] with who, `Expired`
@@ -175,6 +201,8 @@ public class Jazz internal constructor(
      * reads `SignedOut`.
      */
     public suspend fun deleteClientStorage() {
+        // Refused, as jazz-ffi reports it: the app is still open.
+        if (ofSession) throw JazzException.Refused("deleting the store of a JazzSession's client isn't supported: close the session")
         // Another app on this store that was just closed may still be letting go of it.
         store?.let { awaitTeardown(it) }
         deleteNow()
@@ -210,18 +238,17 @@ public class Jazz internal constructor(
         awaitClose { cancel() }
     }.buffer(Channel.UNLIMITED)
 
-    private fun isClosedNotice(json: String): Boolean =
-        json.contains("\"kind\"") &&
-            ((jazzJson.parseToJsonElement(json) as? JsonObject)?.get("kind") as? JsonPrimitive)?.content == "closed"
-
     /** Asks the [JazzAuth.Bearer] provider for a fresh token ([TokenReason.Refresh]), e.g. after an `Expired` session. */
     public suspend fun refreshSession(): Unit = io { native.refresh() }
 
     /**
      * Signs the end user out, and closes the app: [session] reads
-     * `SignedOut` when this returns or throws.
+     * `SignedOut` when this returns or throws. On a [JazzSession]'s client
+     * it throws [JazzException.NotSupported], and the client stays open: use
+     * [JazzSession.signOut].
      */
     public suspend fun signOut(): Unit = io {
+        notOfSession("signOut on a JazzSession's client: use JazzSession.signOut")
         try {
             native.signOut()
         } finally {
@@ -235,8 +262,14 @@ public class Jazz internal constructor(
     /**
      * Links this device account to the user's account with your app's own
      * sign-in ([bearer]): the session becomes that user's. Returns them.
+     * This app's later writes still carry the device's login until it is
+     * opened again with the bearer; a [JazzSession]'s
+     * [JazzSession.linkDeviceAccount] goes on with a client for the linked
+     * login at once. On a [JazzSession]'s client this throws
+     * [JazzException.NotSupported].
      */
     public suspend fun link(bearer: String): JazzUser = io {
+        notOfSession("link on a JazzSession's client: use JazzSession.linkDeviceAccount")
         (SessionState.parse("""{"status":"signedIn","user":${native.link(bearer)}}""") as SessionState.SignedIn).user
     }
 
@@ -267,8 +300,8 @@ public class Jazz internal constructor(
      * Nothing is written if [data] fails or the call is cancelled before [data]
      * completes; a cancellation after that may still write it.
      */
-    public suspend fun <Row : Any, Insert : Any, P : Patch> insertStreaming(
-        table: Table<Row, Insert, P>,
+    public suspend fun <Row : Any, Insert : Any> insertStreaming(
+        table: BaseTable<Row, Insert>,
         row: Insert,
         column: Column<*>,
         data: Flow<ByteArray>,
@@ -296,7 +329,7 @@ public class Jazz internal constructor(
     ): Row = stream(table, column, "upsert", id, insertJson(table, row), data)
 
     private suspend fun <Row : Any> stream(
-        table: Table<Row, *, *>,
+        table: BaseTable<Row, *>,
         column: Column<*>,
         kind: String,
         id: String?,
@@ -314,8 +347,11 @@ public class Jazz internal constructor(
         }
     }
 
-    /** Brings back deleted row [id] of [table], as it was or with [row] as its content; returns it. */
-    public suspend fun <Row : Any, Insert : Any, P : Patch> restore(table: Table<Row, Insert, P>, id: String, row: Insert? = null): Row =
+    /**
+     * Brings back deleted row [id] of [table], as it was or with [row] as its content; returns it.
+     * A restore is checked against the update policy, so it takes a [Table], not a [BaseTable].
+     */
+    public suspend fun <Row : Any, Insert : Any> restore(table: Table<Row, Insert, *>, id: String, row: Insert? = null): Row =
         io { decodeStored(table, native.restore(table.tableName, id, row?.let { insertJson(table, it) })) }
 
     /** Every row [query] matches, read at [tier] (by default local-first). */
@@ -330,13 +366,29 @@ public class Jazz internal constructor(
         json?.let { decode(query, jazzJson.parseToJsonElement(it) as JsonObject) }
     }
 
+    /** Reads every matching row on the server as of [milliseconds] since the Unix epoch. */
+    public suspend fun <Row : Any> allAsOf(query: Query<Row>, milliseconds: Long): AsOfRows<Row> = io {
+        if (milliseconds < 0) throw JazzException.Refused("asOf must be a non-negative time in Unix milliseconds")
+        val result = jazzJson.parseToJsonElement(native.allAsOf(query.toJson(), milliseconds)).jsonObject
+        val rows = result.getValue("rows").jsonArray.map { decode(query, it.jsonObject) }
+        AsOfRows(rows, result.getValue("asOf").jsonPrimitive.long)
+    }
+
+    /** Reads the first matching row on the server as of [milliseconds] since the Unix epoch. */
+    public suspend fun <Row : Any> oneAsOf(query: Query<Row>, milliseconds: Long): AsOfRow<Row> = io {
+        if (milliseconds < 0) throw JazzException.Refused("asOf must be a non-negative time in Unix milliseconds")
+        val result = jazzJson.parseToJsonElement(native.oneAsOf(query.toJson(), milliseconds)).jsonObject
+        val row = result.getValue("row").takeUnless { it == JsonNull }?.let { decode(query, it.jsonObject) }
+        AsOfRow(row, result.getValue("asOf").jsonPrimitive.long)
+    }
+
     /**
      * Inserts [row] into [table]; returns the stored row with its `id`. With
      * [tier] [WriteTier.Global] it returns once the sync server accepted it,
      * and a refusal throws ([JazzException.Permission]).
      */
-    public suspend fun <Row : Any, Insert : Any, P : Patch> insert(
-        table: Table<Row, Insert, P>,
+    public suspend fun <Row : Any, Insert : Any> insert(
+        table: BaseTable<Row, Insert>,
         row: Insert,
         tier: WriteTier? = null,
     ): Row = io {
@@ -357,7 +409,7 @@ public class Jazz internal constructor(
     }
 
     /** Deletes the row [id] of [table]. */
-    public suspend fun delete(table: Table<*, *, *>, id: String, tier: WriteTier? = null): Unit = io {
+    public suspend fun delete(table: BaseTable<*, *>, id: String, tier: WriteTier? = null): Unit = io {
         if (tier == null) native.delete(table.tableName, id) else native.deleteAt(table.tableName, id, tier.wire)
     }
 
@@ -384,10 +436,10 @@ public class Jazz internal constructor(
     }
 
     /** Whether this user may read row [id] of [table]: the server's advice, or `null` when it can't say. */
-    public suspend fun canRead(table: Table<*, *, *>, id: String): Boolean? = io { native.can(table.tableName, "read", idArgs(id)) }
+    public suspend fun canRead(table: BaseTable<*, *>, id: String): Boolean? = io { native.can(table.tableName, "read", idArgs(id)) }
 
     /** Whether this user may insert [row] into [table]; `null` when the server can't say. */
-    public suspend fun <Row : Any, Insert : Any, P : Patch> canInsert(table: Table<Row, Insert, P>, row: Insert): Boolean? = io {
+    public suspend fun <Row : Any, Insert : Any> canInsert(table: BaseTable<Row, Insert>, row: Insert): Boolean? = io {
         native.can(table.tableName, "insert", "{\"row\":${insertJson(table, row)}}")
     }
 
@@ -398,7 +450,7 @@ public class Jazz internal constructor(
     }
 
     /** Whether this user may delete row [id] of [table]. */
-    public suspend fun canDelete(table: Table<*, *, *>, id: String): Boolean? = io { native.can(table.tableName, "delete", idArgs(id)) }
+    public suspend fun canDelete(table: BaseTable<*, *>, id: String): Boolean? = io { native.can(table.tableName, "delete", idArgs(id)) }
 
     private fun idArgs(id: String): String = "{\"id\":${JsonPrimitive(id)}}"
 
@@ -472,7 +524,7 @@ public class Jazz internal constructor(
         public suspend fun <Row : Any> one(query: Query<Row>): Row? =
             run { tx.one(query.toJson())?.let { decode(query, jazzJson.parseToJsonElement(it) as JsonObject) } }
 
-        public suspend fun <Row : Any, Insert : Any, P : Patch> insert(table: Table<Row, Insert, P>, row: Insert): Row =
+        public suspend fun <Row : Any, Insert : Any> insert(table: BaseTable<Row, Insert>, row: Insert): Row =
             run { decodeStored(table, tx.insert(table.tableName, insertJson(table, row))) }
 
         public suspend fun <Row : Any, Insert : Any, P : Patch> update(
@@ -481,14 +533,14 @@ public class Jazz internal constructor(
             patch: P.() -> Unit,
         ): Unit = run { tx.update(table.tableName, id, patchJson(table, patch)) }
 
-        public suspend fun delete(table: Table<*, *, *>, id: String): Unit = run { tx.delete(table.tableName, id) }
+        public suspend fun delete(table: BaseTable<*, *>, id: String): Unit = run { tx.delete(table.tableName, id) }
 
         /** [Jazz.upsert], in the transaction. */
         public suspend fun <Row : Any, Insert : Any, P : Patch> upsert(table: Table<Row, Insert, P>, id: String, row: Insert): Row =
             run { decodeStored(table, tx.upsert(table.tableName, id, insertJson(table, row))) }
 
         /** [Jazz.restore], in the transaction. */
-        public suspend fun <Row : Any, Insert : Any, P : Patch> restore(table: Table<Row, Insert, P>, id: String, row: Insert? = null): Row =
+        public suspend fun <Row : Any, Insert : Any> restore(table: Table<Row, Insert, *>, id: String, row: Insert? = null): Row =
             run { decodeStored(table, tx.restore(table.tableName, id, row?.let { insertJson(table, it) })) }
 
         /** [Jazz.editText], in the transaction. */
@@ -507,12 +559,12 @@ public class Jazz internal constructor(
     private fun <Row : Any> decodeAll(query: Query<Row>, json: String): List<Row> =
         (jazzJson.parseToJsonElement(json) as JsonArray).map { decode(query, it as JsonObject) }
 
-    private fun <Row : Any, Insert : Any> insertJson(table: Table<Row, Insert, *>, row: Insert): String {
+    private fun <Row : Any, Insert : Any> insertJson(table: BaseTable<Row, Insert>, row: Insert): String {
         val values = jazzJson.encodeToJsonElement(table.insertSerializer, row) as JsonObject
         return table.toStored(values, implementations).toString()
     }
 
-    private fun <Row : Any> decodeStored(table: Table<Row, *, *>, json: String): Row {
+    private fun <Row : Any> decodeStored(table: BaseTable<Row, *>, json: String): Row {
         val stored = jazzJson.parseToJsonElement(json) as JsonObject
         return jazzJson.decodeFromJsonElement(table.rowSerializer, table.fromStored(stored, implementations))
     }
@@ -668,6 +720,14 @@ public class Jazz internal constructor(
         return mine
     }
 
+    /** A session's client leaves signing in and out to its session: not supported, as in jazz-ffi, with [message]. */
+    private fun notOfSession(message: String) {
+        if (ofSession) throw JazzException.NotSupported(message)
+    }
+
+    /** Whether [close] (or a sign-out, or a deletion) ended it. */
+    internal val isClosed: Boolean get() = closedFlag.load()
+
     private fun checkOpen() {
         if (closedFlag.load()) throw JazzException.Closed()
     }
@@ -678,38 +738,48 @@ public class Jazz internal constructor(
         sessionFlow?.let { flow -> if (flow.value != null) flow.value = SessionState.SignedOut }
     }
 
-    /**
-     * [block] on [dispatcher], as one native call that a cancelled caller (or
-     * `withTimeout`) cuts short: its wait on the server ends at once. A write
-     * cut short after it committed locally throws [JazzException.StillQueued],
-     * even past a cancellation: it may still reach the server.
-     */
+    /** [controlledIo] on an open app. */
     private suspend fun <T> io(block: () -> T): T {
         checkOpen()
-        // A caller cancelled already starts nothing, not even its call.
-        currentCoroutineContext().ensureActive()
-        val call = native.newCall() ?: return withContext(dispatcher) { block() }
-        var cancelledBy: CancellationException? = null
-        try {
-            // Not withContext, whose block can't be interrupted: a cancelled caller
-            // would wait for the server.
-            return coroutineScope {
-                val running = async(dispatcher) { call.run(block) }
-                try {
-                    running.await()
-                } catch (e: CancellationException) {
-                    cancelledBy = e
-                    call.cancel()
-                    throw e
-                }
-            }
-        } catch (e: JazzException.StillQueued) {
-            // On the innermost one: kotlinx may have wrapped it in a copy.
-            cancelledBy?.let { cancel -> runCatching { generateSequence<Throwable>(e) { it.cause }.last().initCause(cancel) } }
-            throw e
-        }
+        return controlledIo(dispatcher, native::newCall, block)
     }
 
     /** [io] without the closed check, nor a control: for what gives a handle back (rollback, abort), which ignores controls anyway. */
     private suspend fun <T> ioAlways(block: () -> T): T = withContext(dispatcher) { block() }
 }
+
+/**
+ * [block] on [dispatcher], as one native call (made by [newCall]) that a cancelled caller (or
+ * `withTimeout`) cuts short: its wait on the server ends at once. A write
+ * cut short after it committed locally throws [JazzException.StillQueued],
+ * even past a cancellation: it may still reach the server.
+ */
+internal suspend fun <T> controlledIo(dispatcher: CoroutineDispatcher, newCall: () -> NativeCall?, block: () -> T): T {
+    // A caller cancelled already starts nothing, not even its call.
+    currentCoroutineContext().ensureActive()
+    val call = newCall() ?: return withContext(dispatcher) { block() }
+    var cancelledBy: CancellationException? = null
+    try {
+        // Not withContext, whose block can't be interrupted: a cancelled caller
+        // would wait for the server.
+        return coroutineScope {
+            val running = async(dispatcher) { call.run(block) }
+            try {
+                running.await()
+            } catch (e: CancellationException) {
+                cancelledBy = e
+                call.cancel()
+                throw e
+            }
+        }
+    } catch (e: JazzException.StillQueued) {
+        // On the innermost one: kotlinx may have wrapped it in a copy.
+        cancelledBy?.let { cancel -> runCatching { generateSequence<Throwable>(e) { it.cause }.last().initCauseCompat(cancel) } }
+        throw e
+    }
+}
+
+/** A watch's last state when the app (or session) closes: `{"kind": "closed"}`. */
+internal fun isClosedNotice(json: String): Boolean =
+    json.contains("\"kind\"") &&
+        ((jazzJson.parseToJsonElement(json) as? JsonObject)?.get("kind") as? JsonPrimitive)?.content == "closed"

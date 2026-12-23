@@ -17,7 +17,7 @@ use jazz_types::records::{
 use crate::model::public_api::policy::{CmpOp, PolicyValue};
 use crate::model::public_schema::{
     ColumnDescriptor, ColumnMergeStrategy, ColumnType, HistoryRetention, Operation, PolicyExpr,
-    Schema, TableName, TableSchema, Value,
+    Schema, ShardingRule, TableName, TableSchema, Value,
 };
 use crate::query::{
     RecursionBound, RelationColumnRef, RelationExpr, RelationJoinKind, RelationPredicate,
@@ -66,7 +66,7 @@ pub struct SchemaConversionError {
 }
 
 impl SchemaConversionError {
-    fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             message: message.into(),
@@ -119,13 +119,44 @@ impl fmt::Display for SchemaConversionError {
 
 impl std::error::Error for SchemaConversionError {}
 
+/// Validate both readable artifacts and engine schemas submitted directly.
+pub fn validate_sharding(schema: &Schema, path: &str) -> Result<(), SchemaConversionError> {
+    for (name, table) in schema {
+        if let Some(ShardingRule::Routed { column, root }) = &table.sharding {
+            let path = format!("{path}.{}.sharding", name.as_str());
+            if !matches!(
+                schema
+                    .get(&TableName::from(root.as_str()))
+                    .and_then(|t| t.sharding.as_ref()),
+                Some(ShardingRule::Root)
+            ) {
+                return Err(err(&path, format!("`{root}` must be declared as a root")));
+            }
+            if table
+                .columns
+                .routing_target(column)
+                .is_none_or(|target| target.as_str() != root)
+            {
+                return Err(err(
+                    &path,
+                    format!("`{column}` must be a non-null UUID reference to `{root}`"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn convert_public_schema(schema: &Schema) -> Result<JazzSchema, SchemaConversionError> {
+    validate_sharding(schema, "$")?;
     let mut converted = schema
         .iter()
         .map(|(name, table)| convert_table(schema, name, table))
         .collect::<Result<Vec<_>, _>>()?;
     coerce_typed_literals(schema, &mut converted);
     validate_converted_schema(&converted)?;
+    validate_negated_exists(schema, &converted)?;
+    validate_history_rules(schema, &converted)?;
     Ok(JazzSchema::from_runtime(
         schema.clone(),
         RuntimeSchema { tables: converted },
@@ -160,6 +191,25 @@ pub fn check_deployable_json_schemas(schema: &Schema) -> Result<(), SchemaConver
 /// and sync the row under check), so the form is not supported until that
 /// is settled.
 ///
+/// An `InheritsFrom` whose candidate's policy for its operation reaches
+/// another `InheritsFrom` (directly, through an inherited policy, or the
+/// same node naming its own table) is refused: the SQL compiler follows one
+/// level only, so every check of it would fail. An `InheritsFrom` a read
+/// (`select`) policy reaches is refused too: Jazz derives the node
+/// for write policies only, and no sync support ships for it.
+///
+/// An `InsertedByThisTransaction` is refused unless it is inside an `Exists`
+/// of an insert or update `WITH CHECK`, with no `NOT` above it outside an
+/// `Exists`: everywhere else it is false, so under a
+/// `NOT` it would hold for every row. A policy that inherits one (through
+/// `Inherits`, `InheritsReferencing` or `InheritsFrom`) is held to the same
+/// placement.
+///
+/// An `InheritsFrom` whose `table_column` or `id_column` is an array or
+/// row column is refused:
+/// an address names one row, and a row listing several would inherit from
+/// any one of them.
+///
 /// A policy comparing `session.authMode` with `"local-first"` is refused:
 /// device accounts are `"device-account"` since the rename, and such a
 /// policy would quietly never match. One already published fails closed when
@@ -183,21 +233,574 @@ pub fn check_deployable_policies(schema: &Schema) -> Result<(), SchemaConversion
             ),
             ("delete.using", table.policies.delete.using.as_ref()),
         ];
-        for (slot, expr) in slots {
-            if let Some(expr) = expr {
-                let at = format!("$.{}.policies.{slot}", name.as_str());
-                if let Some(message) = expr.removed_auth_mode_error() {
-                    return Err(err(at, message));
+        let policy_path = |slot| format!("$.{}.policies.{slot}", name.as_str());
+        check_history_rule(name, table)?;
+        let history_rule = match &table.policies.history {
+            crate::model::public_schema::HistoryPolicy::Rule(rule) => Some(rule),
+            _ => None,
+        };
+        // History is never a condition of a permission, and the history
+        // helpers mean nothing outside a history rule (SPEC 7.6).
+        for (slot, expr) in slots
+            .iter()
+            .map(|(slot, expr)| (*slot, *expr))
+            .chain(std::iter::once(("history", history_rule)))
+        {
+            let Some(expr) = expr else {
+                continue;
+            };
+            walk_policy(
+                schema,
+                Some(table),
+                expr,
+                &policy_path(slot),
+                Placement {
+                    with_check: false,
+                    in_exists: false,
+                    negated: false,
+                },
+                &|_, expr, path, _| {
+                    match expr {
+                        PolicyExpr::Exists { table, .. }
+                            if crate::schema::history::is_history_table(table) =>
+                        {
+                            return Err(err(
+                                path,
+                                format!(
+                                    "a policy cannot read `{table}`: history is never a \
+                                     condition of a permission"
+                                ),
+                            ));
+                        }
+                        PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) if slot != "history" => {
+                            return Err(err(path, HISTORY_ONLY_NODES));
+                        }
+                        _ => {}
+                    }
+                    Ok(true)
+                },
+            )?;
+        }
+        let placement = Placement {
+            with_check: false,
+            in_exists: false,
+            negated: false,
+        };
+        if !crate::schema::is_system_table(name.as_str()) {
+            for (slot, expr) in slots {
+                if let Some(expr) = expr {
+                    walk_policy(
+                        schema,
+                        Some(table),
+                        expr,
+                        &policy_path(slot),
+                        placement,
+                        &|_, expr, path, _| {
+                            refuse_system_only_node(expr, path)?;
+                            Ok(true)
+                        },
+                    )?;
                 }
-                refuse_nested_outer_rows(
-                    expr,
-                    &format!("$.{}.policies.{slot}", name.as_str()),
-                    false,
-                )?;
             }
+        }
+        // The one read-side `InheritsFrom`: the merge-resolutions table's
+        // read rule, a row readable iff its target row is (E2EE R19). Jazz
+        // derives it, compiles it in SQL and ships its rows with their
+        // target rows, never through a replica's own policy check.
+        let merge_read = name.as_str() == crate::schema::MERGE_RESOLUTIONS_TABLE
+            && matches!(
+                table.policies.select.using.as_ref(),
+                Some(PolicyExpr::InheritsFrom {
+                    branch_column: Some(_),
+                    ..
+                })
+            );
+        if let Some(read) = table.policies.select.using.as_ref().filter(|_| !merge_read) {
+            walk_policy(
+                schema,
+                Some(table),
+                read,
+                &policy_path("select.using"),
+                placement,
+                &|table, expr, path, _| {
+                    if matches!(
+                        expr,
+                        PolicyExpr::And(_) | PolicyExpr::Or(_) | PolicyExpr::Not(_)
+                    ) {
+                        return Ok(true);
+                    }
+                    if table.is_some_and(|table| {
+                        reaches_policy_node(
+                            schema,
+                            table,
+                            expr,
+                            &mut Vec::new(),
+                            SearchedNode::InheritsFrom,
+                        )
+                    }) {
+                        return Err(err(
+                            path,
+                            "`InheritsFrom` is not supported in a read policy: Jazz derives it for write \
+                         policies only, and no sync support ships for it",
+                        ));
+                    }
+                    // The reachability check already looked through any Exists here.
+                    Ok(false)
+                },
+            )?;
+        }
+        for (slot, expr) in slots {
+            let Some(expr) = expr else {
+                continue;
+            };
+            let path = policy_path(slot);
+            if let Some(message) = expr.removed_auth_mode_error() {
+                return Err(err(path, message));
+            }
+            let placement = Placement {
+                with_check: matches!(slot, "insert.with_check" | "update.with_check"),
+                ..placement
+            };
+            // Keep the refusal order independent of where each shape appears.
+            let walk = |check: &dyn Fn(
+                Option<&TableSchema>,
+                &PolicyExpr,
+                &str,
+                Placement,
+            ) -> Result<(), SchemaConversionError>| {
+                walk_policy(
+                    schema,
+                    Some(table),
+                    expr,
+                    &path,
+                    placement,
+                    &|table, expr, path, placement| {
+                        check(table, expr, path, placement)?;
+                        Ok(true)
+                    },
+                )
+            };
+            walk(&refuse_nested_outer_row)?;
+            walk(&|_, expr, path, _| refuse_nested_inherits_from(schema, expr, path))?;
+            walk(&|table, expr, path, placement| {
+                refuse_misplaced_inserted(schema, table, expr, path, placement)
+            })?;
+            walk(&|table, expr, path, _| refuse_non_scalar_addresses(table, expr, path))?;
         }
     }
     Ok(())
+}
+
+/// The refusal for a history-rule node outside a history rule.
+const HISTORY_ONLY_NODES: &str = "hasCurrentAccess(), hasHistoricalAccess(), `now` and `past` are \
+     only allowed in a table's readHistory rule";
+
+/// `rule`, a history rule, with `hasCurrentAccess()` as `true` and each
+/// `past` as the condition it wraps: what its conditions read.
+fn history_rule_conditions(rule: &PolicyExpr) -> PolicyExpr {
+    match rule {
+        PolicyExpr::SelfRead => PolicyExpr::True,
+        PolicyExpr::AtVersion(inner) => history_rule_conditions(inner),
+        PolicyExpr::And(parts) => {
+            PolicyExpr::And(parts.iter().map(history_rule_conditions).collect())
+        }
+        PolicyExpr::Or(parts) => {
+            PolicyExpr::Or(parts.iter().map(history_rule_conditions).collect())
+        }
+        PolicyExpr::Not(inner) => PolicyExpr::Not(Box::new(history_rule_conditions(inner))),
+        other => other.clone(),
+    }
+}
+
+/// Whether every way `rule` can pass checks current state (SPEC 7.6):
+/// `hasCurrentAccess()` and any condition but literal `true` do; `past`
+/// does not; `allOf` does when any part does, `anyOf` when every part does.
+pub fn history_rule_requires_now(rule: &PolicyExpr) -> bool {
+    match rule {
+        PolicyExpr::True | PolicyExpr::AtVersion(_) => false,
+        PolicyExpr::And(parts) => parts.iter().any(history_rule_requires_now),
+        PolicyExpr::Or(parts) => !parts.is_empty() && parts.iter().all(history_rule_requires_now),
+        _ => true,
+    }
+}
+
+/// Whether `expr` holds a history-rule node (`SelfRead` or `AtVersion`).
+fn has_history_node(expr: &PolicyExpr) -> bool {
+    match expr {
+        PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => true,
+        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => parts.iter().any(has_history_node),
+        PolicyExpr::Not(inner) => has_history_node(inner),
+        PolicyExpr::Exists { condition, .. } => has_history_node(condition),
+        _ => false,
+    }
+}
+
+/// The deployment checks of `table`'s history rule (SPEC 7.6): it needs a
+/// current-state check on every way it can pass, a `past` holds no other
+/// `past` and no `hasCurrentAccess()` but its own (`hasHistoricalAccess()`),
+/// and neither helper is negated or used inside an `exists`.
+fn check_history_rule(name: &TableName, table: &TableSchema) -> Result<(), SchemaConversionError> {
+    let crate::model::public_schema::HistoryPolicy::Rule(rule) = &table.policies.history else {
+        return Ok(());
+    };
+    check_history_rule_expr(rule, &format!("$.{}.policies.history", name.as_str()))
+}
+
+/// [`check_history_rule`] of one rule, reported at `path`. The permissions
+/// file's loader runs it too, so `jazz-tools generate` refuses what deploy
+/// would.
+pub fn check_history_rule_expr(rule: &PolicyExpr, path: &str) -> Result<(), SchemaConversionError> {
+    fn walk(expr: &PolicyExpr, path: &str, in_past: bool) -> Result<(), SchemaConversionError> {
+        match expr {
+            PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
+                let kind = if matches!(expr, PolicyExpr::And(_)) {
+                    "And"
+                } else {
+                    "Or"
+                };
+                for (index, part) in parts.iter().enumerate() {
+                    walk(part, &format!("{path}.{kind}[{index}]"), in_past)?;
+                }
+                Ok(())
+            }
+            PolicyExpr::Not(inner) if has_history_node(inner) => Err(err(
+                path,
+                "`not` cannot wrap hasCurrentAccess(), hasHistoricalAccess() or `past` in a \
+                 readHistory rule",
+            )),
+            PolicyExpr::Exists { condition, .. } if has_history_node(condition) => Err(err(
+                path,
+                "an `exists` in a readHistory rule cannot hold hasCurrentAccess(), \
+                 hasHistoricalAccess() or `past`",
+            )),
+            PolicyExpr::AtVersion(inner) if in_past => Err(err(
+                path,
+                "`past` cannot hold another `past` or hasHistoricalAccess(): it already means \
+                 the version's own time",
+            )),
+            PolicyExpr::AtVersion(inner) if **inner == PolicyExpr::SelfRead => Ok(()),
+            PolicyExpr::AtVersion(inner) => walk(inner, &format!("{path}.AtVersion"), true),
+            PolicyExpr::SelfRead if in_past => Err(err(
+                path,
+                "`past` cannot hold hasCurrentAccess(): use hasHistoricalAccess() for the read \
+                 policy at the version's time",
+            )),
+            _ => Ok(()),
+        }
+    }
+    walk(rule, path, false)?;
+    if !history_rule_requires_now(rule) {
+        return Err(err(
+            path,
+            "a readHistory rule must check current access on every way it can pass, so losing \
+             what that check requires hides the history at once: add hasCurrentAccess() or a \
+             `now` condition (for example allOf(hasCurrentAccess(), hasHistoricalAccess())). To read \
+             history without current access (an audit), read it from your backend",
+        ));
+    }
+    Ok(())
+}
+
+/// Visit a policy before its children. A visitor can skip descent with
+/// `Ok(false)`. A missing table still allows checks that need only the syntax.
+fn walk_policy(
+    schema: &Schema,
+    table: Option<&TableSchema>,
+    expr: &PolicyExpr,
+    path: &str,
+    placement: Placement,
+    visit: &impl Fn(
+        Option<&TableSchema>,
+        &PolicyExpr,
+        &str,
+        Placement,
+    ) -> Result<bool, SchemaConversionError>,
+) -> Result<(), SchemaConversionError> {
+    if !visit(table, expr, path, placement)? {
+        return Ok(());
+    }
+    match expr {
+        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
+            let kind = if matches!(expr, PolicyExpr::And(_)) {
+                "And"
+            } else {
+                "Or"
+            };
+            for (index, part) in parts.iter().enumerate() {
+                walk_policy(
+                    schema,
+                    table,
+                    part,
+                    &format!("{path}.{kind}[{index}]"),
+                    placement,
+                    visit,
+                )?;
+            }
+        }
+        PolicyExpr::AtVersion(inner) => walk_policy(
+            schema,
+            table,
+            inner,
+            &format!("{path}.AtVersion"),
+            placement,
+            visit,
+        )?,
+        PolicyExpr::Not(inner) => walk_policy(
+            schema,
+            table,
+            inner,
+            &format!("{path}.Not"),
+            Placement {
+                negated: placement.negated || !placement.in_exists,
+                ..placement
+            },
+            visit,
+        )?,
+        PolicyExpr::Exists {
+            table: name,
+            condition,
+        } => walk_policy(
+            schema,
+            table.and_then(|_| schema.get(&TableName::new(name.clone()))),
+            condition,
+            &format!("{path}.Exists.condition"),
+            Placement {
+                in_exists: true,
+                ..placement
+            },
+            visit,
+        )?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn refuse_system_only_node(expr: &PolicyExpr, path: &str) -> Result<(), SchemaConversionError> {
+    let node = match expr {
+        PolicyExpr::InheritsFrom { .. } => "InheritsFrom",
+        PolicyExpr::InsertedByThisTransaction => "InsertedByThisTransaction",
+        _ => return Ok(()),
+    };
+    Err(err(
+        path,
+        format!(
+            "`{node}` is for Jazz's system tables only; an app table's policy reaches \
+             other rows through references (`allowedTo`) and `exists`"
+        ),
+    ))
+}
+
+fn refuse_nested_inherits_from(
+    schema: &Schema,
+    expr: &PolicyExpr,
+    path: &str,
+) -> Result<(), SchemaConversionError> {
+    let PolicyExpr::InheritsFrom {
+        operation, tables, ..
+    } = expr
+    else {
+        return Ok(());
+    };
+    for candidate in tables {
+        let Some(target) = schema.get(&TableName::new(candidate.clone())) else {
+            continue;
+        };
+        let mut seen = Vec::new();
+        if target
+            .policies
+            .inherited_clauses(*operation)
+            .into_iter()
+            .flatten()
+            .any(|clause| {
+                reaches_policy_node(
+                    schema,
+                    target,
+                    clause,
+                    &mut seen,
+                    SearchedNode::InheritsFrom,
+                )
+            })
+        {
+            return Err(err(
+                format!("{path}.InheritsFrom"),
+                format!(
+                    "an `InheritsFrom` whose candidate `{candidate}`'s {operation:?} \
+                     policy has an `InheritsFrom` of its own is not supported: an \
+                     `InheritsFrom` reaches one level of rows"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn refuse_non_scalar_addresses(
+    table: Option<&TableSchema>,
+    expr: &PolicyExpr,
+    path: &str,
+) -> Result<(), SchemaConversionError> {
+    let (
+        Some(table),
+        PolicyExpr::InheritsFrom {
+            table_column,
+            id_column,
+            ..
+        },
+    ) = (table, expr)
+    else {
+        return Ok(());
+    };
+    for (field, column) in [("table_column", table_column), ("id_column", id_column)] {
+        let Some(descriptor) = table
+            .columns
+            .columns
+            .iter()
+            .find(|descriptor| descriptor.name.as_str() == column)
+        else {
+            continue;
+        };
+        if matches!(
+            descriptor.column_type,
+            ColumnType::Array { .. } | ColumnType::Row { .. }
+        ) {
+            return Err(err(
+                format!("{path}.InheritsFrom.{field}"),
+                format!(
+                    "an `InheritsFrom` {field} must be a scalar column, but `{column}` \
+                     is not: an address names one row, and a column listing several \
+                     would inherit from any one of them"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Where a policy part sits, for checks inside `Exists` and under `Not`.
+#[derive(Clone, Copy)]
+struct Placement {
+    /// In an insert or update `WITH CHECK`.
+    with_check: bool,
+    /// Inside an `Exists` condition.
+    in_exists: bool,
+    /// Under a `NOT` that is outside every `Exists`.
+    negated: bool,
+}
+
+const MISPLACED_INSERTED: &str = "`InsertedByThisTransaction` is supported only inside an \
+     `exists` of an insert or update WITH CHECK, and not under a `NOT` outside that `exists`: \
+     anywhere else it is always false, so under a `NOT` it would hold for every row";
+
+fn refuse_misplaced_inserted(
+    schema: &Schema,
+    table: Option<&TableSchema>,
+    expr: &PolicyExpr,
+    path: &str,
+    placement: Placement,
+) -> Result<(), SchemaConversionError> {
+    let Some(table) = table else {
+        return Ok(());
+    };
+    let admits_inherited = placement.with_check && !placement.negated;
+    match expr {
+        PolicyExpr::InsertedByThisTransaction if !(admits_inherited && placement.in_exists) => {
+            Err(err(
+                format!("{path}.InsertedByThisTransaction"),
+                MISPLACED_INSERTED,
+            ))
+        }
+        PolicyExpr::Inherits { .. }
+        | PolicyExpr::InheritsReferencing { .. }
+        | PolicyExpr::InheritsFrom { .. }
+            if !admits_inherited
+                && reaches_policy_node(
+                    schema,
+                    table,
+                    expr,
+                    &mut Vec::new(),
+                    SearchedNode::InsertedByThisTransaction,
+                ) =>
+        {
+            Err(err(path, MISPLACED_INSERTED))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SearchedNode {
+    InheritsFrom,
+    InsertedByThisTransaction,
+}
+
+/// Search the policy and the policies it inherits. The seen set breaks cycles
+/// between inherited policies without skipping other clauses of the operation.
+fn reaches_policy_node(
+    schema: &Schema,
+    table: &TableSchema,
+    expr: &PolicyExpr,
+    seen: &mut Vec<(TableName, Operation)>,
+    node: SearchedNode,
+) -> bool {
+    let inherited = |name: &TableName, operation: Operation, seen: &mut Vec<_>| {
+        if seen.contains(&(*name, operation)) {
+            return false;
+        }
+        seen.push((*name, operation));
+        schema.get(name).is_some_and(|parent| {
+            // The InheritsFrom search follows ordinary inheritance, which
+            // selects one update clause. The inserted-node check inspects both.
+            let [first, second] = parent.policies.inherited_clauses(operation);
+            let clauses = match node {
+                SearchedNode::InheritsFrom => [first.or(second), None],
+                SearchedNode::InsertedByThisTransaction => [first, second],
+            };
+            clauses
+                .into_iter()
+                .flatten()
+                .any(|policy| reaches_policy_node(schema, parent, policy, seen, node))
+        })
+    };
+    match expr {
+        PolicyExpr::InsertedByThisTransaction => {
+            matches!(node, SearchedNode::InsertedByThisTransaction)
+        }
+        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => parts
+            .iter()
+            .any(|part| reaches_policy_node(schema, table, part, seen, node)),
+        PolicyExpr::Not(inner) => reaches_policy_node(schema, table, inner, seen, node),
+        PolicyExpr::Exists {
+            table: exists,
+            condition,
+        } => schema
+            .get(&TableName::new(exists.clone()))
+            .is_some_and(|exists| reaches_policy_node(schema, exists, condition, seen, node)),
+        PolicyExpr::Inherits {
+            operation,
+            via_column,
+            ..
+        } => table
+            .columns
+            .columns
+            .iter()
+            .find(|column| column.name.as_str() == via_column)
+            .and_then(|column| column.references.as_ref())
+            .is_some_and(|parent| inherited(parent, *operation, seen)),
+        PolicyExpr::InheritsReferencing {
+            operation,
+            source_table,
+            ..
+        } => inherited(&TableName::new(source_table.clone()), *operation, seen),
+        PolicyExpr::InheritsFrom {
+            operation, tables, ..
+        } => {
+            matches!(node, SearchedNode::InheritsFrom)
+                || tables.iter().any(|candidate| {
+                    inherited(&TableName::new(candidate.clone()), *operation, seen)
+                })
+        }
+        _ => false,
+    }
 }
 
 /// The outer-row column `expr` refers to, if any (inside nested `Exists`
@@ -209,7 +812,7 @@ fn outer_row_reference(expr: &PolicyExpr) -> Option<String> {
     };
     let value = |value: &PolicyValue| match value {
         PolicyValue::SessionRef(path) => outer(path),
-        PolicyValue::Literal(_) => None,
+        PolicyValue::Literal(_) | PolicyValue::TableIdentity { .. } => None,
     };
     match expr {
         PolicyExpr::Cmp { value: v, .. } | PolicyExpr::Contains { value: v, .. } => value(v),
@@ -236,44 +839,28 @@ const OUTER_ROW: &str = "__jazz_outer_row";
 pub const NESTED_OUTER_ROW: &str = "not supported in policies yet: an `exists` inside another \
      `exists` can't refer to the checked row's columns";
 
-/// Refuse an `Exists` inside another `Exists`'s condition (`nested`) that
-/// refers to the outer row.
-fn refuse_nested_outer_rows(
+fn refuse_nested_outer_row(
+    _: Option<&TableSchema>,
     expr: &PolicyExpr,
     path: &str,
-    nested: bool,
+    placement: Placement,
 ) -> Result<(), SchemaConversionError> {
-    match expr {
-        PolicyExpr::And(parts) | PolicyExpr::Or(parts) => {
-            let kind = if matches!(expr, PolicyExpr::And(_)) {
-                "And"
-            } else {
-                "Or"
-            };
-            for (index, part) in parts.iter().enumerate() {
-                refuse_nested_outer_rows(part, &format!("{path}.{kind}[{index}]"), nested)?;
-            }
-            Ok(())
-        }
-        PolicyExpr::Not(inner) => refuse_nested_outer_rows(inner, &format!("{path}.Not"), nested),
-        PolicyExpr::Exists { table, condition } => {
-            let path = format!("{path}.Exists");
-            if nested && let Some(column) = outer_row_reference(condition) {
-                return Err(SchemaConversionError::new(
-                    path,
-                    format!(
-                        "{NESTED_OUTER_ROW} (this `exists` over `{table}` refers to \
-                         `{OUTER_ROW}.{column}`). Correlate with the outer `exists`'s row \
-                         through a relation instead (`ExistsRel`, e.g. \
-                         `policy.<table>.where(...).hopTo(...)`), or move the condition onto \
-                         the outermost `exists`"
-                    ),
-                ));
-            }
-            refuse_nested_outer_rows(condition, &format!("{path}.condition"), true)
-        }
-        _ => Ok(()),
+    if placement.in_exists
+        && let PolicyExpr::Exists { table, condition } = expr
+        && let Some(column) = outer_row_reference(condition)
+    {
+        return Err(err(
+            format!("{path}.Exists"),
+            format!(
+                "{NESTED_OUTER_ROW} (this `exists` over `{table}` refers to \
+                 `{OUTER_ROW}.{column}`). Correlate with the outer `exists`'s row \
+                 through a relation instead (`ExistsRel`, e.g. \
+                 `policy.<table>.where(...).hopTo(...)`), or move the condition onto \
+                 the outermost `exists`"
+            ),
+        ));
     }
+    Ok(())
 }
 
 /// Decode and compile the public JSON schema used by native bindings.
@@ -345,25 +932,152 @@ fn validate_converted_schema(tables: &[CoreTableSchema]) -> Result<(), SchemaCon
             }
         }
     }
+    // Validating a policy against the schema hashes it for its version:
+    // hash it once, not once per policy (a schema of many tables has
+    // hundreds, and every shipped version is compiled on each open).
+    let version = schema.version_id();
     for table in tables {
         if let Some(policy) = &table.read_policy {
-            policy.validate_runtime(&schema).map_err(|error| {
-                refused_policy(
-                    format!("$.{}.policies.select.using", table.name),
-                    format!("read policy is invalid: {error}"),
-                    &error,
-                )
-            })?;
+            policy
+                .validate_with_schema_version(&schema, version)
+                .map_err(|error| {
+                    refused_policy(
+                        format!("$.{}.policies.select.using", table.name),
+                        format!("read policy is invalid: {error}"),
+                        &error,
+                    )
+                })?;
         }
         for (label, policy) in table.write_policies.iter() {
-            policy.validate_runtime(&schema).map_err(|error| {
+            policy
+                .validate_with_schema_version(&schema, version)
+                .map_err(|error| {
+                    refused_policy(
+                        format!("$.{}.policies.{label}", table.name),
+                        format!("write policy is invalid: {error}"),
+                        &error,
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// A history rule's conditions name columns and rows as a read policy
+/// does: each is checked the same way, with `hasCurrentAccess()` and
+/// `past` taken as the conditions they wrap (SPEC 7.6).
+/// The lowered form leaves a negated table `exists` out (see
+/// [`append_policy_clause`]), so the checks a positive `exists` gets there
+/// (unknown columns, types, join shapes) are run here on the negated
+/// operand, lowered on its own as if it stood alone.
+fn validate_negated_exists(
+    schema: &Schema,
+    tables: &[CoreTableSchema],
+) -> Result<(), SchemaConversionError> {
+    fn operands<'p>(expr: &'p PolicyExpr, path: String, out: &mut Vec<(String, &'p PolicyExpr)>) {
+        match expr {
+            PolicyExpr::Not(inner) if policy_requires_branch(inner) && negatable(inner) => {
+                // A `not` under it leaves its own operand out again.
+                operands(inner, format!("{path}.Not"), out);
+                out.push((format!("{path}.Not"), inner));
+            }
+            PolicyExpr::Not(inner) => operands(inner, format!("{path}.Not"), out),
+            PolicyExpr::And(exprs) => {
+                for (index, expr) in exprs.iter().enumerate() {
+                    operands(expr, format!("{path}.And[{index}]"), out);
+                }
+            }
+            PolicyExpr::Or(exprs) => {
+                for (index, expr) in exprs.iter().enumerate() {
+                    operands(expr, format!("{path}.Or[{index}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    for (name, table) in schema {
+        let slots = [
+            ("select.using", table.policies.select.using.as_ref()),
+            (
+                "insert.with_check",
+                table.policies.insert.with_check.as_ref(),
+            ),
+            ("update.using", table.policies.update.using.as_ref()),
+            (
+                "update.with_check",
+                table.policies.update.with_check.as_ref(),
+            ),
+            ("delete.using", table.policies.delete.using.as_ref()),
+        ];
+        for (slot, policy) in slots {
+            if let Some(policy) = policy {
+                let mut list = Vec::new();
+                operands(policy, String::new(), &mut list);
+                found.extend(
+                    list.into_iter()
+                        .map(|(path, expr)| (name, table, slot, path, expr)),
+                );
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let runtime = RuntimeSchema {
+        tables: tables.to_vec(),
+    };
+    let version = runtime.version_id();
+    let column_types = typed_literal_targets(schema, tables);
+    for (name, table, slot, path, expr) in found {
+        let mut query =
+            convert_policy(schema, table, name, &format!("policies.{slot}{path}"), expr)?;
+        coerce_query_typed_literals(&mut query, &column_types);
+        query
+            .validate_with_schema_version(&runtime, version)
+            .map_err(|error| {
                 refused_policy(
-                    format!("$.{}.policies.{label}", table.name),
-                    format!("write policy is invalid: {error}"),
+                    format!("$.{}.policies.{slot}", name.as_str()),
+                    if slot == "select.using" {
+                        format!("read policy is invalid: {error}")
+                    } else {
+                        format!("write policy is invalid: {error}")
+                    },
                     &error,
                 )
             })?;
-        }
+    }
+    Ok(())
+}
+
+fn validate_history_rules(
+    schema: &Schema,
+    tables: &[CoreTableSchema],
+) -> Result<(), SchemaConversionError> {
+    let runtime = RuntimeSchema {
+        tables: tables.to_vec(),
+    };
+    let mut version = None;
+    for (name, table) in schema {
+        let crate::model::public_schema::HistoryPolicy::Rule(rule) = &table.policies.history else {
+            continue;
+        };
+        let conditions = history_rule_conditions(rule);
+        let Some(policy) =
+            convert_optional_policy(schema, table, name, "policies.history", Some(&conditions))?
+        else {
+            continue;
+        };
+        let version = *version.get_or_insert_with(|| runtime.version_id());
+        policy
+            .validate_with_schema_version(&runtime, version)
+            .map_err(|error| {
+                refused_policy(
+                    format!("$.{}.policies.history", name.as_str()),
+                    format!("readHistory rule is invalid: {error}"),
+                    &error,
+                )
+            })?;
     }
     Ok(())
 }
@@ -428,7 +1142,21 @@ fn column_target<'a>(
 }
 
 fn coerce_typed_literals(schema: &Schema, tables: &mut [CoreTableSchema]) {
-    let column_types = tables
+    let column_types = typed_literal_targets(schema, tables);
+    for table in tables {
+        if let Some(policy) = &mut table.read_policy {
+            coerce_query_typed_literals(policy, &column_types);
+        }
+        coerce_optional_query_typed_literals(&mut table.write_policies.insert_check, &column_types);
+        coerce_optional_query_typed_literals(&mut table.write_policies.update_using, &column_types);
+        coerce_optional_query_typed_literals(&mut table.write_policies.update_check, &column_types);
+        coerce_optional_query_typed_literals(&mut table.write_policies.delete_using, &column_types);
+    }
+}
+
+/// What each column's typed literals coerce to (see [`coerce_typed_literals`]).
+fn typed_literal_targets(schema: &Schema, tables: &[CoreTableSchema]) -> ColumnTypes {
+    tables
         .iter()
         .map(|table| {
             let columns = table
@@ -448,17 +1176,7 @@ fn coerce_typed_literals(schema: &Schema, tables: &mut [CoreTableSchema]) {
                 .collect::<BTreeMap<_, _>>();
             (table.name.clone(), columns)
         })
-        .collect::<BTreeMap<_, _>>();
-
-    for table in tables {
-        if let Some(policy) = &mut table.read_policy {
-            coerce_query_typed_literals(policy, &column_types);
-        }
-        coerce_optional_query_typed_literals(&mut table.write_policies.insert_check, &column_types);
-        coerce_optional_query_typed_literals(&mut table.write_policies.update_using, &column_types);
-        coerce_optional_query_typed_literals(&mut table.write_policies.update_check, &column_types);
-        coerce_optional_query_typed_literals(&mut table.write_policies.delete_using, &column_types);
-    }
+        .collect::<BTreeMap<_, _>>()
 }
 
 fn coerce_optional_query_typed_literals(query: &mut Option<Query>, column_types: &ColumnTypes) {
@@ -736,6 +1454,7 @@ fn convert_table(
     let mut references = BTreeMap::new();
     let mut columns = Vec::with_capacity(table.columns.columns.len());
     let mut merge_strategies = BTreeMap::new();
+    let mut merge_fns = BTreeMap::new();
     let mut column_names = BTreeSet::new();
     for column in &table.columns.columns {
         if column.name.as_str() == "id" {
@@ -767,6 +1486,9 @@ fn convert_table(
             ));
         }
         let converted = convert_column(name, column)?;
+        column
+            .validate_merge_strategy()
+            .map_err(|message| column_err(name, column.name.as_str(), message))?;
         let strategy = column
             .merge_strategy
             .map(|strategy| convert_merge_strategy(name, column, strategy))
@@ -786,10 +1508,15 @@ fn convert_table(
         if let Some(strategy) = strategy {
             merge_strategies.insert(column.name.as_str().to_owned(), strategy);
         }
+        if let Some(version) = crate::model::public_api::types::normalized_merge_fn(column.merge_fn)
+        {
+            merge_fns.insert(column.name.as_str().to_owned(), version);
+        }
         columns.push(converted);
     }
 
     let mut converted = CoreTableSchema::new(name.as_str(), columns);
+    converted.sharding = table.sharding.clone();
     converted.branch_by = table
         .branch_by
         .iter()
@@ -857,6 +1584,7 @@ fn convert_table(
         }
     }
     converted.merge_strategies = merge_strategies;
+    converted.merge_fns = merge_fns;
     converted.history = table.history;
     if table.history == HistoryRetention::Latest {
         validate_latest_only(name, table)?;
@@ -1116,10 +1844,8 @@ fn convert_merge_strategy(
     column: &ColumnDescriptor,
     strategy: ColumnMergeStrategy,
 ) -> Result<MergeStrategy, SchemaConversionError> {
-    column
-        .validate_merge_strategy()
-        .map_err(|message| column_err(table, column.name.as_str(), message))?;
-
+    // `convert_table` has validated the column's strategy.
+    let _ = (table, column);
     match strategy {
         ColumnMergeStrategy::Counter => Ok(MergeStrategy::Counter),
         ColumnMergeStrategy::GSet => Ok(MergeStrategy::GSet),
@@ -1238,11 +1964,28 @@ fn policy_requires_branch(expr: &PolicyExpr) -> bool {
     match expr {
         PolicyExpr::Inherits { .. }
         | PolicyExpr::InheritsReferencing { .. }
+        | PolicyExpr::InheritsFrom { .. }
         | PolicyExpr::Exists { .. }
         | PolicyExpr::ExistsRel { .. } => true,
         PolicyExpr::And(exprs) | PolicyExpr::Or(exprs) => exprs.iter().any(policy_requires_branch),
         PolicyExpr::Not(expr) => policy_requires_branch(expr),
         _ => false,
+    }
+}
+
+/// Whether `expr` may stand under a `not`: the rows it reads are reached
+/// only through table `exists` (`Exists`), never a relation (`ExistsRel`)
+/// or inheritance, which stay refused there.
+fn negatable(expr: &PolicyExpr) -> bool {
+    match expr {
+        PolicyExpr::Exists { condition, .. } => negatable(condition),
+        PolicyExpr::And(exprs) | PolicyExpr::Or(exprs) => exprs.iter().all(negatable),
+        PolicyExpr::Not(expr) => negatable(expr),
+        PolicyExpr::ExistsRel { .. }
+        | PolicyExpr::Inherits { .. }
+        | PolicyExpr::InheritsReferencing { .. }
+        | PolicyExpr::InheritsFrom { .. } => false,
+        _ => true,
     }
 }
 
@@ -1338,6 +2081,47 @@ fn append_policy_clause(
         } => append_exists_policy_clause(schema, table, path, query, exists_table, condition),
         PolicyExpr::ExistsRel { rel } => {
             append_exists_rel_policy_clause(schema, table, path, query, rel)
+        }
+        // A `branch_column` is left out of the lowered form: no engine
+        // enforces a policy from it (SQLite compiles the node itself and
+        // refuses lowered policy branches), and dropping a conjunct only
+        // widens it.
+        PolicyExpr::InheritsFrom {
+            operation,
+            table_column,
+            id_column,
+            tables,
+            branch_column: _,
+        } => append_inherits_from_clause(
+            schema,
+            table,
+            path,
+            query,
+            *operation,
+            table_column,
+            id_column,
+            tables,
+            expansion_path,
+        ),
+        // A `not` around table `exists` (`not exists t(…)`): the lowered
+        // form has no anti-join, so the clause is left out of it, which only
+        // widens it, as with a `branch_column` below. No engine enforces a
+        // policy from the lowered form: SQLite compiles the node itself
+        // (`NOT EXISTS`), and sync and the write checks walk the node. Its
+        // operand is still lowered on its own, so the refusals a positive
+        // `exists` gets (an unknown table, an unsupported shape) reach it too.
+        // A negated relation or inheritance stays refused (below).
+        PolicyExpr::Not(inner) if policy_requires_branch(inner) && negatable(inner) => {
+            convert_policy_with_native_select_inherits(
+                schema,
+                table_schema,
+                table,
+                &format!("{path}.Not"),
+                inner,
+                false,
+                expansion_path,
+            )?;
+            Ok(query)
         }
         PolicyExpr::Or(exprs) if exprs.iter().any(policy_requires_branch) => {
             let existing_branches = PolicyBranch::alternatives_from_query(query);
@@ -1507,16 +2291,8 @@ fn append_inherited_referencing_policy(
 }
 
 fn source_operation_policy(table: &TableSchema, operation: Operation) -> Option<&PolicyExpr> {
-    match operation {
-        Operation::Select => table.policies.select.using.as_ref(),
-        Operation::Insert => table.policies.insert.with_check.as_ref(),
-        Operation::Update => table.policies.update.using.as_ref().or(table
-            .policies
-            .update
-            .with_check
-            .as_ref()),
-        Operation::Delete => table.policies.delete.using.as_ref(),
-    }
+    let [first, second] = table.policies.inherited_clauses(operation);
+    first.or(second)
 }
 
 fn convert_inherits_operation(operation: Operation) -> InheritsOperation {
@@ -2902,6 +3678,95 @@ fn rel_value_to_policy_operand(
     }
 }
 
+/// [`PolicyExpr::InheritsFrom`], expanded: one policy alternative per
+/// candidate `T`, each `table_column = table_id(T)` and an existence join
+/// on `T` by `T.id = this.<id_column>` whose condition is `T`'s own policy
+/// for `operation` (both update clauses for `Update`), lowered as a direct
+/// policy of `T`. A candidate without that policy grants nothing. Each
+/// alternative is conjoined with every alternative `query` already holds.
+#[allow(clippy::too_many_arguments)]
+fn append_inherits_from_clause(
+    schema: &Schema,
+    table: &TableName,
+    path: &str,
+    query: Query,
+    operation: Operation,
+    table_column: &str,
+    id_column: &str,
+    tables: &[String],
+    expansion_path: &mut Vec<(String, Operation)>,
+) -> Result<Query, SchemaConversionError> {
+    let existing = PolicyBranch::alternatives_from_query(query);
+    let mut combined = Query::from(table.as_str()).filter(Predicate::Any(Vec::new()));
+    for candidate in tables {
+        let path = format!("{path}.InheritsFrom[{candidate}]");
+        let candidate_name = TableName::new(candidate.clone());
+        let candidate_schema = schema.get(&candidate_name).ok_or_else(|| {
+            err(
+                policy_path(table, &path),
+                format!("InheritsFrom names unknown table '{candidate}'"),
+            )
+        })?;
+        let [using, check] = candidate_schema.policies.inherited_clauses(operation);
+        let clause = if operation == Operation::Update {
+            using.map(|using| PolicyExpr::And(vec![using.clone(), check.unwrap_or(using).clone()]))
+        } else {
+            using.cloned()
+        };
+        let Some(clause) = clause else {
+            continue;
+        };
+        let lowered = append_inherited_policy_expanded_fallback(
+            schema,
+            candidate_schema,
+            table,
+            &path,
+            Query::from(table.as_str()),
+            &candidate_name,
+            id_column,
+            &clause,
+            operation,
+            expansion_path,
+        )?;
+        let named = Predicate::Eq(
+            Operand::Column(table_column.to_owned()),
+            Operand::TableIdentity(candidate.clone()),
+        );
+        for alternative in PolicyBranch::alternatives_from_query(lowered) {
+            for before in &existing {
+                combined = combined.policy_branch(PolicyBranch {
+                    filters: before
+                        .filters
+                        .iter()
+                        .cloned()
+                        .chain(std::iter::once(named.clone()))
+                        .chain(alternative.filters.iter().cloned())
+                        .collect(),
+                    joins: before
+                        .joins
+                        .iter()
+                        .chain(alternative.joins.iter())
+                        .cloned()
+                        .collect(),
+                    reachable: before
+                        .reachable
+                        .iter()
+                        .chain(alternative.reachable.iter())
+                        .cloned()
+                        .collect(),
+                    inherits: before
+                        .inherits
+                        .iter()
+                        .chain(alternative.inherits.iter())
+                        .cloned()
+                        .collect(),
+                });
+            }
+        }
+    }
+    Ok(combined)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_inherited_policy(
     schema: &Schema,
@@ -3296,6 +4161,17 @@ fn convert_policy_predicate(
                 convert_session_path_operand(table, path, path_segments)
                     .map(|operand| Predicate::In(operand, values))
             }),
+        // The lowered form is the query form, read outside any write check,
+        // where the node is false (only a unit's write checks evaluate it).
+        PolicyExpr::InsertedByThisTransaction => Ok(Predicate::Any(Vec::new())),
+        PolicyExpr::InheritsFrom { .. } => Err(err(
+            policy_path(table, path),
+            "core schema policies support `InheritsFrom` only as a conjunct or disjunct, \
+             not as a plain predicate (under `Not`)",
+        )),
+        PolicyExpr::SelfRead | PolicyExpr::AtVersion(_) => {
+            Err(err(policy_path(table, path), HISTORY_ONLY_NODES))
+        }
         other => Err(err(
             policy_path(table, path),
             format!("core schema policies do not support {other:?} yet"),
@@ -3315,6 +4191,9 @@ fn convert_policy_operand(
         PolicyValue::Literal(value) => Ok(Operand::Literal(convert_policy_literal(
             table, path, value,
         )?)),
+        // The name, not the identity: the lowering stays a pure function of
+        // the schema, and the SQL compiler binds the identity.
+        PolicyValue::TableIdentity { table } => Ok(Operand::TableIdentity(table.clone())),
     }
 }
 
@@ -3347,7 +4226,7 @@ fn author_session_column<'a>(
 /// `Ok(Some(column))` names the column it compares by instead, `Ok(None)`
 /// keeps it, and `Err` names the forms that compare. `eq_or_ne` is whether
 /// the comparison is Eq or Ne; `op` names it otherwise.
-pub fn author_column_for_session(
+fn author_column_for_session(
     column: &str,
     eq_or_ne: bool,
     session: &[String],
@@ -3382,7 +4261,7 @@ pub fn author_column_for_session(
 /// Rewrite every author record compared with a session path inside a
 /// relation by [`author_column_for_session`], as plain policy comparisons
 /// are, so `{ $createdBy: session.user }` reads the same inside a relation.
-pub fn normalize_author_relation(rel: &mut RelationExpr) -> Result<(), String> {
+fn normalize_author_relation(rel: &mut RelationExpr) -> Result<(), String> {
     match rel {
         RelationExpr::TableScan { .. } => Ok(()),
         RelationExpr::Filter { input, predicate } => {
@@ -3409,9 +4288,7 @@ pub fn normalize_author_relation(rel: &mut RelationExpr) -> Result<(), String> {
 }
 
 /// [`normalize_author_relation`] for one predicate.
-pub fn normalize_author_relation_predicate(
-    predicate: &mut RelationPredicate,
-) -> Result<(), String> {
+fn normalize_author_relation_predicate(predicate: &mut RelationPredicate) -> Result<(), String> {
     match predicate {
         RelationPredicate::Cmp {
             left,
@@ -6413,5 +7290,81 @@ mod tests {
         assert_eq!(seed.user_column.as_deref(), Some("user_id"));
         assert_eq!(seed.user_claim.as_deref(), Some(DIRECT_USER_ID_CLAIM));
         assert_eq!(seed.team_column, "team");
+    }
+
+    /// An address names one row: an `InheritsFrom` in a table's own policy
+    /// whose `id_column` or `table_column` is one of that table's array
+    /// columns is refused as not scalar, at its own path and
+    /// under `Or`; the scalar pair passes.
+    ///
+    /// ```text
+    /// members.insert = IF(scopeId, identifiers: [uuid])          ✗
+    /// members.insert = false ∨ IF(scopeIds: [uuid], identifier)  ✗
+    /// members.insert = IF(scopeId, identifier)                   ✓
+    /// ```
+    ///
+    /// A unit test: only Jazz's system tables may hold an `InheritsFrom`,
+    /// and the registered fragment has scalar address columns alone, so no
+    /// deployable schema reaches these top-level paths. The integration
+    /// tests in `inherits_from_refusals.rs` reach the check inside an
+    /// `exists` on an app table.
+    #[test]
+    fn a_top_level_inherits_from_with_a_non_scalar_address_column_is_refused() {
+        let uuids = || ColumnType::Array {
+            element: Box::new(ColumnType::Uuid),
+        };
+        let address = |table_column: &str, id_column: &str| PolicyExpr::InheritsFrom {
+            operation: Operation::Select,
+            table_column: table_column.to_owned(),
+            id_column: id_column.to_owned(),
+            tables: vec!["projects".to_owned()],
+            branch_column: None,
+        };
+        let members = |check: PolicyExpr| {
+            SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("projects")
+                        .column("name", ColumnType::Text)
+                        .policies(TablePolicies::new().with_select(PolicyExpr::True)),
+                )
+                .table(
+                    TableSchemaBuilder::new("__e2ee_members")
+                        .column("scopeId", ColumnType::Uuid)
+                        .column("identifier", ColumnType::Uuid)
+                        .column("identifiers", uuids())
+                        .column("scopeIds", uuids())
+                        .policies(
+                            TablePolicies::new()
+                                .with_select(PolicyExpr::True)
+                                .with_insert(check),
+                        ),
+                )
+                .build()
+        };
+        let insert = "$.__e2ee_members.policies.insert.with_check";
+
+        check_deployable_policies(&members(address("scopeId", "identifier")))
+            .expect("a scalar address passes");
+        for (check, path, column) in [
+            (
+                address("scopeId", "identifiers"),
+                format!("{insert}.InheritsFrom.id_column"),
+                "identifiers",
+            ),
+            (
+                PolicyExpr::Or(vec![PolicyExpr::False, address("scopeIds", "identifier")]),
+                format!("{insert}.Or[1].InheritsFrom.table_column"),
+                "scopeIds",
+            ),
+        ] {
+            let error = check_deployable_policies(&members(check)).expect_err("refused");
+            assert_eq!(error.path, path, "{error}");
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("must be a scalar column, but `{column}` is not")),
+                "{error}"
+            );
+        }
     }
 }

@@ -13,12 +13,14 @@
 // `output: "standalone"`. That copies exactly the route's `.nft.json` trace
 // into .next/standalone, which is the file set Vercel ships. It then moves the
 // app's own node_modules away, starts the standalone server and requests the
-// route.
+// route. It also checks that the build ships no Jazz WASM, and that the
+// Inspector still serves its page and the overlay's gzipped WASM from those files.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -29,8 +31,9 @@ import {
 } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join, relative } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const repo = join(packageDir, "..", "..");
@@ -144,6 +147,38 @@ function packNativePair(dest) {
   return { napi: published, platform: { name, tarball: platformTarball } };
 }
 
+/**
+ * The packed jazz-tools with the Inspector UI staged in, as a release packs
+ * it (build-jazz-packages.yml's "Stage inspector overlay assets into
+ * jazz-tools"): the inspector's embedded build copied to
+ * dist/dev/inspector-overlay/embedded and written into
+ * dist/backend/inspector-ui-files.js. Staged into a copy of the tarball, by
+ * the same script, so the workspace's own dist stays as the other suites
+ * expect it.
+ */
+function withInspectorUi(tarball, dest) {
+  const inspectorBuild = join(repo, "packages", "inspector", "dist-embedded");
+  assert.ok(
+    existsSync(join(inspectorBuild, "embedded.html")),
+    "the inspector's embedded build is missing: pnpm --filter inspector run build:embedded",
+  );
+  // The script reads ../../inspector/dist-embedded from its own directory.
+  const work = join(dest, "jazz-tools-with-inspector");
+  cpSync(inspectorBuild, join(work, "inspector", "dist-embedded"), { recursive: true });
+  run("tar", ["-xzf", tarball, "-C", work], dest);
+  const scripts = join(work, "package", "scripts");
+  mkdirSync(scripts, { recursive: true });
+  cpSync(
+    join(packageDir, "scripts", "stage-inspector-overlay.mjs"),
+    join(scripts, "stage-inspector-overlay.mjs"),
+  );
+  run(process.execPath, [join(scripts, "stage-inspector-overlay.mjs")], work);
+  rmSync(scripts, { recursive: true });
+  const staged = join(dest, "jazz-tools-with-inspector.tgz");
+  run("tar", ["-czf", staged, "-C", work, "package"], dest);
+  return staged;
+}
+
 function consumerApp(root, tarballs) {
   writeFileSync(
     join(root, "package.json"),
@@ -197,20 +232,46 @@ function consumerApp(root, tarballs) {
     join(root, "app", "layout.js"),
     "export default function Root({ children }) { return children; }\n",
   );
+  // One Jazz for both routes: /jazz (below) and everything under it, the
+  // Inspector's page and assets included (app/jazz/[...path]).
   writeFileSync(
-    join(root, "app", "jazz", "route.ts"),
+    join(root, "jazz.server.ts"),
     `import { createJazz, memory } from "jazz-tools/backend";
-import { app } from "../../jazz.generated";
-import permissions from "../../jazz.permissions.json";
+import { app } from "./jazz.generated";
+import permissions from "./jazz.permissions.json";
+
+declare global {
+  var __traceJazz: ReturnType<typeof createJazz> | undefined;
+}
+export const jazz = (globalThis.__traceJazz ??= createJazz({ app, permissions, store: memory() }));
+export { app, permissions };
+`,
+  );
+  mkdirSync(join(root, "app", "jazz", "[...path]"), { recursive: true });
+  writeFileSync(
+    join(root, "app", "jazz", "[...path]", "route.ts"),
+    `import { jazz } from "../../../jazz.server";
 
 export const dynamic = "force-dynamic";
-const jazz = createJazz({ app, permissions, store: memory() });
+export const { GET, POST, DELETE } = jazz.next();
+`,
+  );
+  writeFileSync(
+    join(root, "app", "jazz", "route.ts"),
+    `import { jazz, app } from "../../jazz.server";
+
+export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
     await jazz.ready();
-    const { value } = jazz.db.insert(app.notes, { body: "traced" });
-    return Response.json({ ok: true, body: value.body });
+    const client = await jazz.createClient();
+    try {
+      const { value } = client.db.insert(app.notes, { body: "traced" });
+      return Response.json({ ok: true, body: value.body });
+    } finally {
+      await client.close();
+    }
   } catch (error) {
     return Response.json({ ok: false, error: String(error) }, { status: 503 });
   }
@@ -219,11 +280,16 @@ export async function GET() {
   );
 }
 
-async function get(url, deadline) {
+async function get(url, deadline, read = (response) => response.json()) {
   for (;;) {
     try {
       const response = await fetch(url);
-      return { status: response.status, body: await response.json() };
+      return {
+        status: response.status,
+        type: response.headers.get("content-type"),
+        encoding: response.headers.get("content-encoding"),
+        body: await read(response),
+      };
     } catch (error) {
       if (Date.now() > deadline) throw error;
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -242,7 +308,7 @@ test(
     mkdirSync(project);
     try {
       const tarballs = {
-        tools: pack(packageDir, packs),
+        tools: withInspectorUi(pack(packageDir, packs), packs),
         ...packNativePair(packs),
         wasm: pack(join(repo, "crates", "jazz-wasm"), packs),
       };
@@ -266,6 +332,15 @@ test(
         recursive: true,
         verbatimSymlinks: true,
       });
+      // A backend route never loads a WASM build (it runs on jazz-napi), and
+      // the Inspector serves its own from inspector-ui-files' modules. Any
+      // .wasm here was traced by mistake: Turbopack reading a dynamic import
+      // as "every file in this directory" shipped the overlay's two builds.
+      const shippedWasm = [];
+      for (const entry of readdirSync(deployed, { recursive: true, withFileTypes: true }))
+        if (entry.isFile() && entry.name.endsWith(".wasm"))
+          shippedWasm.push(relative(deployed, join(entry.parentPath, entry.name)));
+      assert.deepEqual(shippedWasm, [], "the standalone build ships WASM a backend never loads");
       renameSync(join(project, "node_modules"), join(project, "node_modules.hidden"));
       const port = 7800 + Math.floor(Math.random() * 100);
       const server = spawn(process.execPath, [join(deployed, "server.js")], {
@@ -284,6 +359,44 @@ test(
           `the route answered ${status} from its traced files: ${JSON.stringify(body)}\n${output}`,
         );
         assert.deepEqual(body, { ok: true, body: "traced" });
+
+        // The Inspector, from the same traced files: its page, and the one WASM
+        // build its overlay loads (gzipped, see packages/inspector/embedded-build.ts),
+        // served from inspector-ui-files' modules.
+        const text = (response) => response.text();
+        const page = await get(`http://127.0.0.1:${port}/jazz/inspect/`, Date.now() + 10_000, text);
+        assert.equal(page.status, 200, `the Inspector page answered ${page.status}\n${output}`);
+        assert.match(page.body, /<script/);
+        // The asset names, from the installed package (the build bundles it).
+        const { INSPECTOR_UI_FILES } = await import(
+          pathToFileURL(
+            join(
+              project,
+              "node_modules.hidden",
+              "jazz-tools",
+              "dist",
+              "backend",
+              "inspector-ui-files.js",
+            ),
+          ).href
+        );
+        const runtimes = Object.keys(INSPECTOR_UI_FILES ?? {}).filter((path) =>
+          /\.(wasm|gz)$/.test(path),
+        );
+        assert.equal(runtimes.length, 1, `the Inspector carries one WASM build: ${runtimes}`);
+        assert.match(runtimes[0], /^assets\/jazz_wasm_plain_bg-[^/]+\.gz$/);
+        const [path] = runtimes;
+        const asset = await get(
+          `http://127.0.0.1:${port}/jazz/inspect/${path}`,
+          Date.now() + 10_000,
+          async (response) => Buffer.from(await response.arrayBuffer()),
+        );
+        assert.equal(asset.status, 200, `${path} answered ${asset.status}\n${output}`);
+        assert.equal(asset.type, "application/gzip", path);
+        assert.equal(asset.encoding, null, "the overlay unzips it, not the browser");
+        const wasm = gunzipSync(asset.body);
+        assert.equal(wasm.subarray(0, 4).toString("latin1"), "\0asm", path);
+        assert.ok(wasm.byteLength > 1_000_000, `${path} is ${wasm.byteLength} bytes`);
       } finally {
         server.kill();
       }

@@ -25,7 +25,7 @@ use jazz_types::{ids, local_executor, object, records};
 mod tools {
     pub use jazz_model::model::json_schema::CompiledSchema;
     pub use jazz_model::model::public_schema::{
-        CmpOp, ColumnType, Operation, PolicyExpr, PolicyValue, TablePolicies, Value,
+        CmpOp, ColumnType, HistoryPolicy, Operation, PolicyExpr, PolicyValue, TablePolicies, Value,
         json_schema_failure,
     };
     pub use jazz_model::model::transaction::OpenTransactionId;
@@ -41,6 +41,12 @@ pub mod compile;
 pub mod db;
 #[cfg(feature = "durable-object-limits")]
 mod durable_object_limits;
+#[cfg(feature = "e2ee-client")]
+pub mod e2ee;
+// The shared database paths compile against the hook contract in either build.
+#[cfg(not(feature = "e2ee-client"))]
+#[allow(dead_code)]
+mod e2ee;
 pub mod format;
 pub mod host;
 pub(crate) mod large;
@@ -48,6 +54,7 @@ pub mod link;
 pub(crate) mod merge;
 pub mod names;
 pub mod options;
+pub(crate) mod schema_objects;
 pub mod slow;
 #[cfg(feature = "sql-trace")]
 mod sql_trace;
@@ -55,6 +62,8 @@ pub mod storage;
 pub mod thin_transactions;
 pub mod values;
 
+#[cfg(feature = "testing")]
+pub use db::derived_binds_for_test;
 #[cfg(feature = "testing")]
 pub use db::sync::{decode_session_read_cells_for_test, pruned_txs_lookups_for_test};
 #[cfg(feature = "testing")]

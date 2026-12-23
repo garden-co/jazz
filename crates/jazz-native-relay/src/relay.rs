@@ -31,6 +31,8 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use crate::NATIVE_RELAY_ABI_V1;
 use jazz::binding_host::{self, Binding, EventChunk, HostError, Link};
 use jazz::db::{
     Db, DbConfig, DbIdentity, FileOptions, LargeValueUpdate, Migrations, RemoteLinkHint,
@@ -52,15 +54,14 @@ use jazz::tools::transaction::TransactionId;
 use jazz::tools::websocket_prelude_auth::AuthConfig;
 use jazz::tx::DurabilityTier;
 use jazz::wire::{TransportError, WireTransport};
-use jazz_native_transport::NativeWebSocketConnector;
 use thiserror::Error;
 
 use crate::node_lease::ForegroundNodeLease;
 use crate::{
-    FOREGROUND_WAKE_IMMEDIATE, ForegroundDbCommandRequest, ForegroundDbCommandResponse,
-    ForegroundMutationKind, ForegroundPermissionAdvice, ForegroundPermissionAdviceAction,
-    ForegroundSubscriptionEvent, ForegroundTransactionKind, ForegroundWakeState,
-    NATIVE_RELAY_ABI_V1, NativeRelayAbiRange, ensure_native_relay_abi_compatible,
+    FOREGROUND_WAKE_ENCRYPTION_STATE, FOREGROUND_WAKE_IMMEDIATE, ForegroundDbCommandRequest,
+    ForegroundDbCommandResponse, ForegroundMutationKind, ForegroundPermissionAdvice,
+    ForegroundPermissionAdviceAction, ForegroundSubscriptionEvent, ForegroundTransactionKind,
+    ForegroundWakeState, NativeRelayAbiRange, ensure_native_relay_abi_compatible,
 };
 
 /// Frames one host-carried queue holds before a producer sees backpressure.
@@ -80,7 +81,7 @@ const NATIVE_RELAY_DRIVE_ROUNDS: usize = 64;
 /// its first answer, a read waiting for the server) while some is pending.
 const NATIVE_RELAY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// Bounds on the per-foreground handles a JavaScript runtime may hold open.
-const NATIVE_RELAY_FOREGROUND_PENDING_MAX: usize = 64;
+pub(crate) const NATIVE_RELAY_FOREGROUND_PENDING_MAX: usize = 64;
 const NATIVE_RELAY_FOREGROUND_TRANSACTION_MAX: usize = 64;
 /// Committed writes a foreground remembers for later waits by transaction id.
 const NATIVE_RELAY_FOREGROUND_WRITES_MAX: usize = 16 * 1024;
@@ -103,7 +104,7 @@ pub struct RelayScope {
 }
 
 impl RelayScope {
-    pub fn validate(&self) -> Result<(), RelayError> {
+    pub(super) fn validate(&self) -> Result<(), RelayError> {
         for (field, value) in [
             ("app namespace", self.app_namespace.as_str()),
             ("storage namespace", self.storage_namespace.as_str()),
@@ -147,19 +148,40 @@ pub struct RelayOpenConfig {
     /// Inclusive ABI range implemented by the calling platform wrapper. This
     /// is mandatory: opening a scope must reject an OTA/native mismatch before
     /// allocating an owner thread or touching SQLite.
-    pub supported_abi: NativeRelayAbiRange,
-    pub scope: RelayScope,
+    pub(super) supported_abi: NativeRelayAbiRange,
+    pub(super) scope: RelayScope,
     /// Exact owned path chosen by the platform wrapper. The native relay never
     /// interpolates auth tokens or untrusted strings into a filesystem path.
-    pub sqlite_path: PathBuf,
-    pub schema: JazzSchema,
+    pub(super) sqlite_path: PathBuf,
+    pub(super) schema: JazzSchema,
     /// The app's earlier schema versions and the lenses between them, as it
     /// ships them: the store keeps each column where the authority does.
-    pub migrations: Migrations,
-    pub identity: DbIdentity,
+    pub(super) migrations: Migrations,
+    pub(super) identity: DbIdentity,
+    pub(crate) declarations: Option<Declarations>,
 }
 
 impl RelayOpenConfig {
+    /// Creates a relay configuration for an app without encryption declarations.
+    pub fn new(
+        supported_abi: NativeRelayAbiRange,
+        scope: RelayScope,
+        sqlite_path: PathBuf,
+        schema: JazzSchema,
+        migrations: Migrations,
+        identity: DbIdentity,
+    ) -> Self {
+        Self {
+            supported_abi,
+            scope,
+            sqlite_path,
+            schema,
+            migrations,
+            identity,
+            declarations: None,
+        }
+    }
+
     /// What identifies this config's schema history: its earlier versions
     /// and its content-addressed lenses, in the order shipped. A scope
     /// reopened with another history is another configuration.
@@ -244,8 +266,15 @@ impl NativeRelayWire {
         Ok(Self::lock(&self.outbound).frames.drain(..).collect())
     }
 
+    /// Signalled when frames for the server are queued: a test carrying the
+    /// wire itself waits on it instead of polling.
+    #[cfg(test)]
+    pub(crate) fn outbound_ready(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.outbound_ready)
+    }
+
     /// Queued (inbound, outbound) frames.
-    pub fn queue_depths(&self) -> (usize, usize) {
+    fn queue_depths(&self) -> (usize, usize) {
         (
             Self::lock(&self.inbound).frames.len(),
             Self::lock(&self.outbound).frames.len(),
@@ -288,7 +317,7 @@ impl NativeRelayWire {
     }
 
     /// Why the relay refused this connection, once it has.
-    pub fn refusal(&self) -> Option<String> {
+    fn refusal(&self) -> Option<String> {
         self.refusal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -297,6 +326,10 @@ impl NativeRelayWire {
 }
 
 // ---- the relay handle ---------------------------------------------------------------
+
+use crate::encryption::Declarations;
+use crate::encryption::{Built as BuiltDevice, ForegroundEncryption};
+use jazz_e2ee_client::host::bridge::{JsStore, StoreWake};
 
 type RelayJob = Box<dyn FnOnce(&mut RelayWorker) + Send + 'static>;
 
@@ -319,6 +352,7 @@ struct RelayInner {
     schema_version: jazz::ids::SchemaVersionId,
     migrations: MigrationsKey,
     identity: DbIdentity,
+    declarations: Option<Declarations>,
 }
 
 impl RelayInner {
@@ -370,6 +404,7 @@ impl NativeRelay {
         let schema_version = config.schema.version_id();
         let migrations = config.migrations_key();
         let identity = config.identity;
+        let declarations = config.declarations.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let (commands, receiver) =
             mpsc::sync_channel::<RelayCommand>(NATIVE_RELAY_OWNER_COMMAND_MAX);
@@ -404,18 +439,9 @@ impl NativeRelay {
                 schema_version,
                 migrations,
                 identity,
+                declarations,
             }),
         })
-    }
-
-    pub fn abi_version(&self) -> u16 {
-        NATIVE_RELAY_ABI_V1
-    }
-
-    /// Verify that a host wrapper understands this embedded native relay
-    /// before opening a scope.
-    pub fn ensure_abi_compatible(wrapper_range: NativeRelayAbiRange) -> Result<u16, RelayError> {
-        ensure_native_relay_abi_compatible(wrapper_range)
     }
 
     fn is_alive(&self) -> bool {
@@ -453,12 +479,71 @@ impl NativeRelay {
         })
     }
 
+    pub(crate) fn attach_foreground_encrypted(
+        &self,
+        identity: DbIdentity,
+        claims: BTreeMap<String, Value>,
+        lease: ForegroundNodeLease,
+        encryption: ForegroundEncryption,
+        device_account_secret: Option<jazz::identity::DeviceAccountSecret>,
+    ) -> Result<NativeRelayClient, RelayError> {
+        if identity.author != self.inner.identity.author
+            || self.inner.declarations.as_ref() != Some(&encryption.declarations)
+        {
+            return Err(RelayError::ScopeConfigurationMismatch);
+        }
+        let id = self.run(move |worker| {
+            let account = identity
+                .author
+                .account_id()
+                .ok_or(RelayError::ScopeConfigurationMismatch)?;
+            let store = Rc::new(JsStore::default());
+            let build = encryption.build(
+                account.0.to_string(),
+                device_account_secret,
+                Rc::clone(&store),
+            );
+            worker.next_client += 1;
+            let id = worker.next_client;
+            worker.encrypted_opens.insert(
+                id,
+                EncryptedOpen {
+                    identity,
+                    claims,
+                    high_water: lease.high_water,
+                    store,
+                    build: EncryptedBuild::Building(Box::pin(build)),
+                    wake: None,
+                },
+            );
+            Ok(id)
+        })?;
+        Ok(NativeRelayClient {
+            relay: self.clone(),
+            id,
+        })
+    }
+
     /// Run one drive turn now: apply arrived frames, tick, move frames.
     pub fn pump(&self) -> Result<(), RelayError> {
         self.run(|worker| {
             worker.drive();
             Ok(())
         })
+    }
+
+    /// Whether the relay's database knows its upstream sends the
+    /// encryption stage, and whether it holds one.
+    #[cfg(test)]
+    pub(crate) fn encryption_stage_heard(&self) -> (Option<bool>, bool) {
+        self.run(|worker| {
+            let db = &worker.persistent.db;
+            Ok((
+                db.upstream_sends_encryption_stage(),
+                db.encryption_stage().is_some(),
+            ))
+        })
+        .unwrap()
     }
 
     /// Frames between the relay and its host-carried upstream. Connecting it
@@ -526,7 +611,40 @@ impl NativeRelay {
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<(u64, NativeRelayWire), RelayError> {
-        self.run(move |worker| Ok(worker.begin_socket_upstream(features)))
+        self.run(move |worker| Ok(worker.begin_socket_upstream(Some(features))))
+    }
+
+    /// The features the host negotiated with the server on the upstream it
+    /// carries ([`Self::wire`]). Until it reports them they are unknown, and
+    /// the relay tells its clients no encryption stage it has not heard.
+    /// Refused unless the current upstream is one the host carries: the
+    /// socket worker reports its own, and between connections there is
+    /// nothing to report on.
+    pub(super) fn set_upstream_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), RelayError> {
+        self.run(move |worker| match &worker.upstream {
+            // Reporting schedules the relay database's tick.
+            Some(upstream) if upstream.host_carried => {
+                upstream.link.set_features(features);
+                Ok(())
+            }
+            _ => Err(RelayError::NoHostCarriedUpstream),
+        })
+    }
+
+    /// The encryption stage each attached foreground holds.
+    #[cfg(test)]
+    pub(crate) fn foreground_stages(&self) -> Vec<Option<jazz::db::EncryptionStage>> {
+        self.run(|worker| {
+            Ok(worker
+                .clients
+                .values()
+                .map(|client| client.binding.db.encryption_stage())
+                .collect())
+        })
+        .unwrap()
     }
 
     fn retire_socket_upstream(&self, generation: u64) -> Result<(), RelayError> {
@@ -541,13 +659,27 @@ impl NativeRelay {
         &self,
         operation: impl FnOnce(&mut RelayWorker) -> Result<T, RelayError> + Send + 'static,
     ) -> Result<T, RelayError> {
+        self.enqueue(operation)?
+            .recv()
+            .map_err(|_| self.owner_closed())?
+    }
+
+    fn enqueue<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut RelayWorker) -> Result<T, RelayError> + Send + 'static,
+    ) -> Result<mpsc::Receiver<Result<T, RelayError>>, RelayError> {
+        let (response_tx, response_rx) = mpsc::channel();
+        self.send_job(Box::new(move |worker| {
+            let _ = response_tx.send(operation(worker));
+        }))?;
+        Ok(response_rx)
+    }
+
+    /// Queue `job` for the owner thread.
+    fn send_job(&self, job: RelayJob) -> Result<(), RelayError> {
         if !self.is_alive() {
             return Err(RelayError::Closed);
         }
-        let (response_tx, response_rx) = mpsc::channel();
-        let job: RelayJob = Box::new(move |worker| {
-            let _ = response_tx.send(operation(worker));
-        });
         {
             let commands = self
                 .inner
@@ -563,10 +695,108 @@ impl NativeRelay {
                     mpsc::TrySendError::Disconnected(_) => RelayError::Closed,
                 })?;
         }
-        response_rx.recv().map_err(|_| {
-            self.inner.alive.store(false, Ordering::Release);
-            RelayError::Closed
-        })?
+        Ok(())
+    }
+
+    fn owner_closed(&self) -> RelayError {
+        self.inner.alive.store(false, Ordering::Release);
+        RelayError::Closed
+    }
+}
+
+/// A foreground waiter is polled by JavaScript without waiting on the relay
+/// owner. The owner alone requests and observes verification.
+#[derive(Clone)]
+pub(crate) struct ForegroundReady {
+    request: Arc<Mutex<ForegroundReadyState>>,
+    started: Instant,
+    timeout: Duration,
+}
+
+type ReadyOutcome = Result<&'static str, String>;
+
+enum ForegroundReadyState {
+    Waiting(Option<ReadyOutcome>),
+    Settled(ReadyOutcome),
+    Cancelled,
+}
+
+impl ForegroundReady {
+    pub(crate) fn new(started: Instant, timeout: Duration) -> Self {
+        Self {
+            request: Arc::new(Mutex::new(ForegroundReadyState::Waiting(None))),
+            started,
+            timeout,
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.started.elapsed() >= self.timeout
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, ForegroundReadyState> {
+        self.request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn cancel(&self) {
+        *self.state() = ForegroundReadyState::Cancelled;
+    }
+
+    pub(crate) fn poll(&self) -> Option<ForegroundDbCommandResponse> {
+        let mut state = self.state();
+        if matches!(*state, ForegroundReadyState::Waiting(_)) && !self.expired() {
+            return None;
+        }
+        let result = match std::mem::replace(&mut *state, ForegroundReadyState::Cancelled) {
+            ForegroundReadyState::Settled(result) | ForegroundReadyState::Waiting(Some(result)) => {
+                result
+            }
+            _ => Err(
+                "timeout: the account was not verified in time (waiting: relay owner)".to_owned(),
+            ),
+        };
+        Some(operation_response(
+            result
+                .map(|status| ForegroundDbCommandResponse::EncryptionResult {
+                    json: serde_json::Value::from(status).to_string(),
+                })
+                .map_err(HostError::Argument),
+        ))
+    }
+
+    fn admit(
+        &self,
+        encryption: Option<&jazz_e2ee_client::host::runtime::Encryption>,
+    ) -> Option<u64> {
+        let mut state = self.state();
+        if !matches!(*state, ForegroundReadyState::Waiting(_)) || self.expired() {
+            return None;
+        }
+        match encryption {
+            Some(encryption) => Some(encryption.request_foreground_ready()),
+            None => {
+                *state = ForegroundReadyState::Settled(Err(
+                    "the app does not declare encryption".to_owned()
+                ));
+                None
+            }
+        }
+    }
+
+    /// Returns true while the owner should keep observing this waiter.
+    fn observe(&self, encryption: &jazz_e2ee_client::host::runtime::Encryption, pass: u64) -> bool {
+        let mut state = self.state();
+        if !matches!(*state, ForegroundReadyState::Waiting(_)) || self.expired() {
+            return false;
+        }
+        if let Some(result) = encryption.foreground_ready_outcome(pass, false) {
+            *state = ForegroundReadyState::Settled(result);
+            return false;
+        }
+        *state = ForegroundReadyState::Waiting(encryption.foreground_ready_outcome(pass, true));
+        true
     }
 }
 
@@ -578,8 +808,27 @@ pub struct NativeRelayClient {
 }
 
 impl NativeRelayClient {
-    pub fn id(&self) -> u64 {
-        self.id
+    pub(crate) fn enqueue_foreground_ready(
+        &self,
+        ready: ForegroundReady,
+    ) -> Result<(), RelayError> {
+        let id = self.id;
+        self.relay.enqueue(move |worker| {
+            let client = worker.clients.get_mut(&id);
+            let encryption = client
+                .as_ref()
+                .and_then(|client| client.encryption.as_deref());
+            if let Some(pass) = ready.admit(encryption)
+                && ready.observe(encryption.expect("encrypted foreground"), pass)
+            {
+                client
+                    .expect("encrypted foreground")
+                    .readiness
+                    .push((ready, pass));
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Run one ordinary core turn for this foreground and its relay. A
@@ -587,6 +836,9 @@ impl NativeRelayClient {
     pub(crate) fn pump_foreground(&self) -> Result<(), RelayError> {
         let id = self.id;
         self.relay.run(move |worker| {
+            if worker.encrypted_opens.contains_key(&id) {
+                return Ok(());
+            }
             worker.client(id)?;
             worker.drive();
             match worker.drive_error.take() {
@@ -613,8 +865,29 @@ impl NativeRelayClient {
     ) -> Result<(), RelayError> {
         let id = self.id;
         self.relay.run(move |worker| {
-            let client = worker.client_mut(id)?;
-            client.wake = wake.map(|wake| (foreground, wake));
+            let store = if let Some(open) = worker.encrypted_opens.get_mut(&id) {
+                open.wake = wake.clone().map(|wake| (foreground, wake));
+                Some(open.store.as_ref())
+            } else {
+                let client = worker.client_mut(id)?;
+                client.wake = wake.clone().map(|wake| (foreground, wake));
+                client
+                    .encryption
+                    .as_ref()
+                    .map(|runtime| runtime.bridge_store())
+            };
+            if let Some(store) = store {
+                store.set_store_wake(wake.map(|wake| {
+                    Box::new(move |event| {
+                        let kind = match event {
+                            StoreWake::Request => FOREGROUND_WAKE_IMMEDIATE,
+                            StoreWake::EncryptionState => FOREGROUND_WAKE_ENCRYPTION_STATE,
+                            StoreWake::Deadline(_) => return,
+                        };
+                        wake.wake(foreground, kind, 0);
+                    }) as Box<dyn Fn(_)>
+                }));
+            }
             Ok(())
         })
     }
@@ -623,8 +896,12 @@ impl NativeRelayClient {
     /// lease's next holder starts above it.
     pub(crate) fn minted_high_water(&self) -> Result<u64, RelayError> {
         let id = self.id;
-        self.relay
-            .run(move |worker| Ok(worker.client(id)?.binding.db.seq_high_water()))
+        self.relay.run(move |worker| {
+            if let Some(open) = worker.encrypted_opens.get(&id) {
+                return Ok(open.high_water);
+            }
+            Ok(worker.client(id)?.binding.db.seq_high_water())
+        })
     }
 
     /// Run an operation against this UI peer's database on the owner thread.
@@ -667,6 +944,9 @@ struct UpstreamConnection {
     generation: u64,
     link: Link,
     wire: NativeRelayWire,
+    /// Carried by the host through [`NativeRelay::wire`], not the socket
+    /// worker: the host reports its features.
+    host_carried: bool,
 }
 
 type PendingFuture = Pin<Box<dyn Future<Output = Result<ForegroundDbCommandResponse, HostError>>>>;
@@ -694,7 +974,8 @@ struct TrackedWrite {
     claimed: Rc<Cell<bool>>,
 }
 
-/// A rejected write no wait has claimed (yet).
+/// A rejected write; a wait may have claimed it (it is then reported as
+/// handled).
 struct MutationErrorReport {
     claimed: Option<Rc<Cell<bool>>>,
     event: serde_json::Value,
@@ -708,6 +989,7 @@ struct Foreground {
     /// a relay answers its own subscribers' advice requests `Unknown`.
     authority: Binding,
     dirty: Rc<Cell<bool>>,
+    deadline: Rc<Cell<Option<Instant>>>,
     /// The foreground's upstream link to the relay.
     link: Link,
     /// The relay's subscriber link serving it.
@@ -726,6 +1008,9 @@ struct Foreground {
     /// Something changed for this foreground since the drive began.
     notify: bool,
     next_handle: u64,
+    /// A device's encryption runtime, driven with each drive of the relay.
+    encryption: Option<Rc<jazz_e2ee_client::host::runtime::Encryption>>,
+    readiness: Vec<(ForegroundReady, u64)>,
 }
 
 impl Foreground {
@@ -746,6 +1031,7 @@ impl Foreground {
                     error,
                     write.serializable,
                     false,
+                    &[],
                 ),
             });
             self.notify = true;
@@ -826,29 +1112,12 @@ impl Foreground {
                 && let Some(event) = subscription.stream.try_next_event()
             {
                 subscription.opened = true;
-                let event = match binding_host::event_chunk(event).map_err(|e| e.to_string())? {
-                    EventChunk::Delta {
-                        delta,
-                        reset,
-                        settled,
-                        tier,
-                        // Not in the foreground ABI yet: a coalesced backlog
-                        // reaches React Native as a plain reset.
-                        coalesced: _,
-                    } => ForegroundSubscriptionEvent::Delta {
-                        reset,
-                        settled,
-                        tier,
-                        delta,
-                    },
-                    EventChunk::Rejected { detail, .. } => {
-                        ForegroundSubscriptionEvent::Rejected { reason: detail }
-                    }
-                    EventChunk::Closed => {
-                        subscription.closed = true;
-                        ForegroundSubscriptionEvent::Closed
-                    }
-                };
+                let event = foreground_subscription_event(
+                    binding_host::event_chunk(event).map_err(|e| e.to_string())?,
+                );
+                if event == ForegroundSubscriptionEvent::Closed {
+                    subscription.closed = true;
+                }
                 subscription.buffer.push_back(event);
                 self.notify = true;
             }
@@ -858,6 +1127,9 @@ impl Foreground {
 
     /// Whether time-bound work is pending that a drive must re-check.
     fn awaits_time(&self) -> bool {
+        if !self.readiness.is_empty() {
+            return true;
+        }
         !self.pending.is_empty() || self.subscriptions.values().any(|s| !s.opened)
     }
 
@@ -883,6 +1155,9 @@ impl Foreground {
             let _ = upload.abort();
         }
         self.subscriptions.clear();
+        if let Some(encryption) = &self.encryption {
+            encryption.stop();
+        }
         self.link.close();
         self.served.close();
         let _ = block_on(self.binding.close());
@@ -895,14 +1170,30 @@ fn poll_once<T>(future: &mut Pin<Box<dyn Future<Output = T>>>) -> Poll<T> {
         .poll(&mut Context::from_waker(Waker::noop()))
 }
 
+struct EncryptedOpen {
+    identity: DbIdentity,
+    claims: BTreeMap<String, Value>,
+    high_water: u64,
+    store: Rc<JsStore>,
+    build: EncryptedBuild,
+    wake: Option<(u64, Arc<ForegroundWakeState>)>,
+}
+
+enum EncryptedBuild {
+    Building(Pin<Box<dyn Future<Output = Result<BuiltDevice, String>>>>),
+    Failed(String),
+}
+
 pub(crate) struct RelayWorker {
     schema: JazzSchema,
     migrations: Migrations,
     persistent: Binding,
     persistent_dirty: Rc<Cell<bool>>,
+    persistent_deadline: Rc<Cell<Option<Instant>>>,
     upstream: Option<UpstreamConnection>,
     generation: u64,
     clients: BTreeMap<u64, Foreground>,
+    encrypted_opens: BTreeMap<u64, EncryptedOpen>,
     next_client: u64,
     /// The last drive failed; reported by the next foreground tick.
     drive_error: Option<String>,
@@ -925,14 +1216,26 @@ pub(crate) struct RelayWorker {
     redrive: bool,
     /// When time-bound waits were last evaluated.
     timed: Instant,
+    /// The keyless hooks an encrypted relay's databases open with unless a
+    /// device UI peer brings the runtime's.
+    keyless: Option<Rc<dyn jazz::e2ee::E2eeHooks>>,
 }
 
-/// A binding's tick requests set `dirty`; the owner's drive ticks it.
-fn hook(binding: &Binding) -> Rc<Cell<bool>> {
+/// The owner services immediate ticks and the earliest delayed tick per binding.
+fn hook(binding: &Binding) -> (Rc<Cell<bool>>, Rc<Cell<Option<Instant>>>) {
     let dirty = Rc::new(Cell::new(true));
     let flag = Rc::clone(&dirty);
     *binding.hooks.schedule_tick.borrow_mut() = Some(Box::new(move || flag.set(true)));
-    dirty
+    let deadline = Rc::new(Cell::new(None));
+    let next = Rc::clone(&deadline);
+    *binding.hooks.schedule_tick_after.borrow_mut() = Some(Box::new(move |ms| {
+        if let Some(at) = Instant::now().checked_add(Duration::from_millis(ms))
+            && next.get().is_none_or(|current| at < current)
+        {
+            next.set(Some(at));
+        }
+    }));
+    (dirty, deadline)
 }
 
 /// Refuse a file a pre-SQLite native relay wrote: its ordered-KV tables
@@ -999,28 +1302,46 @@ fn relay_db_config(schema: JazzSchema, identity: DbIdentity, migrations: &Migrat
 }
 
 impl RelayWorker {
+    /// The config of one of this relay's databases, with the keyless hooks
+    /// of an encrypted relay.
+    fn db_config(&self, schema: JazzSchema, identity: DbIdentity) -> DbConfig {
+        let config = relay_db_config(schema, identity, &self.migrations);
+        if let Some(hooks) = &self.keyless {
+            return config.with_e2ee(Rc::clone(hooks));
+        }
+        config
+    }
+
     fn open(config: RelayOpenConfig) -> Result<Self, RelayError> {
+        let keyless = config.declarations.clone().map(crate::encryption::keyless);
         ensure_sqlite_store(&config.sqlite_path)?;
         if let Some(parent) = config.sqlite_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| RelayError::Storage(error.to_string()))?;
         }
-        let db = block_on(Db::open_at(
-            relay_db_config(config.schema.clone(), config.identity, &config.migrations),
+        let mut db_config =
+            relay_db_config(config.schema.clone(), config.identity, &config.migrations);
+        if let Some(hooks) = &keyless {
+            db_config = db_config.with_e2ee(Rc::clone(hooks));
+        }
+        let db = block_on(binding_host::open_file(
+            db_config,
             &config.sqlite_path,
             FileOptions::default(),
         ))
         .map_err(|error| RelayError::Host(error.into()))?;
         let persistent = block_on(Binding::new(db, config.identity, false));
-        let persistent_dirty = hook(&persistent);
+        let (persistent_dirty, persistent_deadline) = hook(&persistent);
         Ok(Self {
             schema: config.schema,
             migrations: config.migrations,
             persistent,
             persistent_dirty,
+            persistent_deadline,
             upstream: None,
             generation: 0,
             clients: BTreeMap::new(),
+            encrypted_opens: BTreeMap::new(),
             next_client: 0,
             drive_error: None,
             refusal: None,
@@ -1031,19 +1352,45 @@ impl RelayWorker {
             rebuilt: false,
             redrive: false,
             timed: Instant::now(),
+            keyless,
         })
     }
 
     fn run(&mut self, receiver: mpsc::Receiver<RelayCommand>) {
+        let mut clock_checked = Instant::now();
         loop {
-            let command = if self.redrive {
+            let deadline = self
+                .persistent_deadline
+                .get()
+                .into_iter()
+                .chain(self.clients.values().flat_map(|client| {
+                    let store_deadline = client.encryption.as_ref().and_then(|encryption| {
+                        encryption.bridge_store().next_deadline_after(clock_checked)
+                    });
+                    client.deadline.get().into_iter().chain(store_deadline)
+                }))
+                .min();
+            let wait = deadline.map(|at| at.saturating_duration_since(Instant::now()));
+            let wait = if self.awaits_time() {
+                Some(
+                    wait.unwrap_or(NATIVE_RELAY_POLL_INTERVAL)
+                        .min(NATIVE_RELAY_POLL_INTERVAL),
+                )
+            } else {
+                wait
+            };
+            // Encryption can request another tick after the database tick rounds.
+            let command = if self.redrive
+                || self.persistent_dirty.get()
+                || self.clients.values().any(|client| client.dirty.get())
+            {
                 match receiver.try_recv() {
                     Ok(command) => Some(command),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => break,
                 }
-            } else if self.awaits_time() {
-                match receiver.recv_timeout(NATIVE_RELAY_POLL_INTERVAL) {
+            } else if let Some(wait) = wait {
+                match receiver.recv_timeout(wait) {
                     Ok(command) => Some(command),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -1075,6 +1422,7 @@ impl RelayWorker {
                 }
                 self.persistent_dirty.set(true);
             }
+            clock_checked = Instant::now();
             self.drive();
         }
         self.shutdown();
@@ -1085,6 +1433,7 @@ impl RelayWorker {
     }
 
     fn shutdown(&mut self) {
+        self.encrypted_opens.clear();
         for (_, client) in std::mem::take(&mut self.clients) {
             client.close();
         }
@@ -1117,12 +1466,30 @@ impl RelayWorker {
             .db
             .check_serves(identity.author)
             .map_err(|error| RelayError::Host(error.into()))?;
-        let db = block_on(Db::open(relay_db_config(
-            self.schema.clone(),
-            identity,
-            &self.migrations,
-        )))
-        .map_err(|error| RelayError::Host(error.into()))?;
+        self.next_client += 1;
+        let id = self.next_client;
+        self.finish_attach(id, identity, claims, high_water, None)?;
+        self.drive();
+        Ok(id)
+    }
+
+    fn finish_attach(
+        &mut self,
+        id: u64,
+        identity: DbIdentity,
+        claims: BTreeMap<String, Value>,
+        high_water: u64,
+        runtime: Option<BuiltDevice>,
+    ) -> Result<(), RelayError> {
+        // A device brings the runtime's hooks; any other peer of an
+        // encrypted relay is keyless like the relay.
+        let mut db_config = self.db_config(self.schema.clone(), identity);
+        if let Some(runtime) = &runtime {
+            db_config = db_config.with_e2ee(runtime.built.client().hooks());
+            db_config.add_creator_as_member = runtime.add_creator_as_member;
+        }
+        let db = block_on(binding_host::open_memory(db_config))
+            .map_err(|error| RelayError::Host(error.into()))?;
         // Continue after the node's previous holder: its transaction ids
         // were (seq, node), and the relay deduplicates by them.
         if high_water > 0 {
@@ -1131,17 +1498,35 @@ impl RelayWorker {
         block_on(db.set_identity_claims(identity.author, claims.clone()));
         let binding = block_on(Binding::new(db, identity, false));
         block_on(binding.set_non_durable_client());
-        let dirty = hook(&binding);
+        let (dirty, deadline) = hook(&binding);
+        let encryption = runtime.map(|built| {
+            let flag = Rc::clone(&dirty);
+            built.store.set_wake(Box::new(move || flag.set(true)));
+            let wake_store = Rc::clone(&built.store);
+            jazz_e2ee_client::host::runtime::Encryption::new_native(
+                built.built,
+                Some(built.store),
+                Rc::clone(&binding.db),
+                Rc::new(move || wake_store.request_wake()),
+            )
+        });
         let mutation_errors = Rc::new(RefCell::new(Vec::new()));
         let reports = Rc::clone(&mutation_errors);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, claimed| {
-                reports.borrow_mut().push(MutationErrorReport {
-                    claimed,
-                    event: mutation_error_event(&tx_id.to_string(), error, serializable, true),
-                });
-                true
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            let mut event = mutation_error_event(
+                &report.tx_id.to_string(),
+                report.error,
+                report.serializable,
+                true,
+                report.rows,
+            );
+            event["handled"] = serde_json::Value::Bool(report.handled);
+            reports.borrow_mut().push(MutationErrorReport {
+                claimed: report.claim.clone(),
+                event,
+            });
+            true
+        }));
         block_on(
             self.persistent
                 .db
@@ -1150,17 +1535,18 @@ impl RelayWorker {
         self.claims = Some(claims.clone());
         let served = block_on(self.persistent.accept_subscriber(identity.author, claims))
             .map_err(RelayError::Host)?;
+        // Served in process: both ends run this build and its features.
+        served.set_features(jazz::wire::current_wire_features());
         let link = binding.connect_upstream();
         // The foreground store and this relay run the same build.
         link.set_features(jazz::wire::current_wire_features());
-        self.next_client += 1;
-        let id = self.next_client;
         self.clients.insert(
             id,
             Foreground {
                 binding,
                 authority: self.persistent.clone(),
                 dirty,
+                deadline,
                 link,
                 served,
                 subscriptions: BTreeMap::new(),
@@ -1174,13 +1560,17 @@ impl RelayWorker {
                 wake: None,
                 notify: false,
                 next_handle: 0,
+                encryption,
+                readiness: Vec::new(),
             },
         );
-        self.drive();
-        Ok(id)
+        Ok(())
     }
 
     fn detach(&mut self, id: u64) -> Result<(), RelayError> {
+        if self.encrypted_opens.remove(&id).is_some() {
+            return Ok(());
+        }
         let client = self
             .clients
             .remove(&id)
@@ -1200,6 +1590,9 @@ impl RelayWorker {
         );
         self.persistent.hooks.progress.wake_all();
         self.persistent_dirty.set(true);
+        for open in self.encrypted_opens.values_mut() {
+            open.claims = claims.clone();
+        }
         for client in self.clients.values() {
             block_on(
                 client
@@ -1214,9 +1607,12 @@ impl RelayWorker {
 
     /// Connect the relay's upstream through a fresh host-carried wire,
     /// replacing any earlier connection.
+    /// `features` are what the server negotiated over the socket, or `None`
+    /// for a connection the host carries, whose features are unknown until
+    /// the host reports them.
     fn begin_socket_upstream(
         &mut self,
-        features: jazz::wire::WireFeatures,
+        features: Option<jazz::wire::WireFeatures>,
     ) -> (u64, NativeRelayWire) {
         self.refusal = None;
         if let Some(mut previous) = self.upstream.take() {
@@ -1226,12 +1622,15 @@ impl RelayWorker {
         self.generation += 1;
         let link = self.persistent.connect_upstream();
         // What the server negotiated it can take (jazz#5806).
-        link.set_features(features);
+        if let Some(features) = features {
+            link.set_features(features);
+        }
         let wire = NativeRelayWire::default();
         self.upstream = Some(UpstreamConnection {
             generation: self.generation,
             link,
             wire: wire.clone(),
+            host_carried: features.is_none(),
         });
         self.persistent_dirty.set(true);
         (self.generation, wire)
@@ -1257,10 +1656,11 @@ impl RelayWorker {
     fn host_upstream(&mut self) -> NativeRelayWire {
         match &self.upstream {
             Some(upstream) => upstream.wire.clone(),
-            // The host negotiates this wire's features itself and does not
-            // report them yet: none, so branch-read serializable commits are
-            // refused here rather than validated as root reads.
-            None => self.begin_socket_upstream(jazz::wire::FEATURE_NONE).1,
+            // The host negotiates this wire's features itself: unknown until
+            // it reports them ([`NativeRelay::set_upstream_features`]), so
+            // branch-read serializable commits are refused here rather than
+            // validated as root reads, and no encryption stage is told.
+            None => self.begin_socket_upstream(None).1,
         }
     }
 
@@ -1376,8 +1776,8 @@ impl RelayWorker {
         }
         block_on(self.persistent.close()).map_err(|error| error.to_string())?;
         delete_store_files(&self.sqlite_path).map_err(|error| error.to_string())?;
-        let db = block_on(Db::open_at(
-            relay_db_config(self.schema.clone(), self.identity, &self.migrations),
+        let db = block_on(binding_host::open_file(
+            self.db_config(self.schema.clone(), self.identity),
             &self.sqlite_path,
             FileOptions::default(),
         ))
@@ -1392,11 +1792,14 @@ impl RelayWorker {
         let claims = self.claims.clone().unwrap_or_default();
         block_on(db.set_identity_claims(author, claims.clone()));
         self.persistent = block_on(Binding::new(db, self.identity, false));
-        self.persistent_dirty = hook(&self.persistent);
+        (self.persistent_dirty, self.persistent_deadline) = hook(&self.persistent);
         for client in self.clients.values_mut() {
             client.authority = self.persistent.clone();
             client.served = block_on(self.persistent.accept_subscriber(author, claims.clone()))
                 .map_err(|error| error.to_string())?;
+            client
+                .served
+                .set_features(jazz::wire::current_wire_features());
             client.link = client.binding.connect_upstream();
             client
                 .link
@@ -1410,6 +1813,7 @@ impl RelayWorker {
     /// Tick what asked for a tick and move frames until nothing moves.
     pub(crate) fn drive(&mut self) {
         self.redrive = false;
+        let now = Instant::now();
         for round in 0.. {
             if round == NATIVE_RELAY_DRIVE_ROUNDS {
                 self.redrive = true;
@@ -1424,7 +1828,9 @@ impl RelayWorker {
                 }
             }
             for client in self.clients.values() {
-                if client.dirty.replace(false) {
+                if client.dirty.replace(false) || client.deadline.get().is_some_and(|at| at <= now)
+                {
+                    client.deadline.set(None);
                     if let Err(error) = block_on(client.binding.tick()) {
                         self.drive_error = Some(error.to_string());
                     }
@@ -1436,7 +1842,10 @@ impl RelayWorker {
                     progressed = true;
                 }
             }
-            if self.persistent_dirty.replace(false) {
+            if self.persistent_dirty.replace(false)
+                || self.persistent_deadline.get().is_some_and(|at| at <= now)
+            {
+                self.persistent_deadline.set(None);
                 if let Err(error) = block_on(self.persistent.tick()) {
                     self.drive_error = Some(error.to_string());
                 }
@@ -1454,6 +1863,16 @@ impl RelayWorker {
             }
             if !progressed {
                 break;
+            }
+        }
+        // A device's encryption runtime goes on as far as it can without
+        // waiting.
+        for client in self.clients.values_mut() {
+            if let Some(encryption) = &client.encryption {
+                encryption.drive();
+                client
+                    .readiness
+                    .retain(|(ready, pass)| ready.observe(encryption, *pass));
             }
         }
         // A refused upstream syncs nothing: stop its connection and say why,
@@ -1487,12 +1906,60 @@ impl RelayWorker {
         id: u64,
         command: ForegroundDbCommandRequest,
     ) -> Result<ForegroundDbCommandResponse, RelayError> {
+        use ForegroundDbCommandRequest as Request;
+        if self.encrypted_opens.contains_key(&id) {
+            let response = match command {
+                Request::EncryptionOpen => self.finish_encrypted_open(id),
+                Request::TakeStoreRequests => Ok(ForegroundDbCommandResponse::StoreRequests {
+                    requests: self.encrypted_opens[&id].store.take_requests(),
+                }),
+                Request::ReplyStore {
+                    id: request,
+                    ok,
+                    payload,
+                } => reply_store(&self.encrypted_opens[&id].store, &request, ok, &payload),
+                _ => Err("the encrypted foreground is still opening".into()),
+            };
+            return Ok(operation_response(response));
+        }
         let client = self.client_mut(id)?;
         let response = match foreground_command(client, command) {
             Ok(response) => response,
             Err(error) => operation_error(error),
         };
         Ok(response)
+    }
+
+    fn finish_encrypted_open(&mut self, id: u64) -> Result<ForegroundDbCommandResponse, HostError> {
+        let open = self.encrypted_opens.get_mut(&id).expect("encrypted open");
+        let built = match &mut open.build {
+            EncryptedBuild::Building(build) => match poll_once(build) {
+                Poll::Pending => {
+                    return Ok(ForegroundDbCommandResponse::EncryptionOpen { ready: false });
+                }
+                Poll::Ready(built) => built,
+            },
+            EncryptedBuild::Failed(reason) => return Err(reason.clone().into()),
+        };
+        let mut open = self.encrypted_opens.remove(&id).expect("encrypted open");
+        let result = built.and_then(|built| {
+            self.finish_attach(
+                id,
+                open.identity,
+                open.claims.clone(),
+                open.high_water,
+                Some(built),
+            )
+            .map_err(|error| error.to_string())
+        });
+        if let Err(reason) = result {
+            open.build = EncryptedBuild::Failed(reason.clone());
+            self.encrypted_opens.insert(id, open);
+            return Err(reason.into());
+        }
+        self.clients.get_mut(&id).expect("attached client").wake = open.wake;
+        self.drive();
+        Ok(ForegroundDbCommandResponse::EncryptionOpen { ready: true })
     }
 }
 
@@ -1501,13 +1968,27 @@ impl RelayWorker {
 /// The response for a failed foreground operation: a core error keeps its
 /// display text and adds its stable code and reason name.
 fn operation_error(error: HostError) -> ForegroundDbCommandResponse {
-    match error {
-        HostError::Engine(error) => ForegroundDbCommandResponse::CodedOperationError {
-            code: error.code.as_str().to_owned(),
-            reason_name: error.reason.map(|reason| reason.as_str().to_owned()),
-            reason: error.to_string(),
-        },
-        HostError::Argument(reason) => ForegroundDbCommandResponse::OperationError { reason },
+    let core = match error {
+        HostError::Engine(core) => core,
+        HostError::Argument(reason) => {
+            return ForegroundDbCommandResponse::OperationError { reason };
+        }
+    };
+    let code = core.code.as_str().to_owned();
+    let reason = core.to_string();
+    if let (Some(space), Some(name)) = (core.space, core.reason) {
+        return ForegroundDbCommandResponse::KeyRefusal {
+            code,
+            reason_name: name.as_str().to_owned(),
+            reason,
+            scope_id: space.scope_id,
+            identifier: space.identifier,
+        };
+    }
+    ForegroundDbCommandResponse::CodedOperationError {
+        code,
+        reason_name: core.reason.map(|name| name.as_str().to_owned()),
+        reason,
     }
 }
 
@@ -1517,6 +1998,55 @@ fn operation_response(
     result.unwrap_or_else(operation_error)
 }
 
+fn reply_store(
+    store: &JsStore,
+    request: &str,
+    ok: bool,
+    payload: &str,
+) -> Result<ForegroundDbCommandResponse, HostError> {
+    let request = request
+        .parse()
+        .map_err(|_| HostError::Argument("invalid store request ID".to_owned()))?;
+    Ok(ForegroundDbCommandResponse::StoreReply {
+        accepted: store.reply(request, ok, payload),
+    })
+}
+
+fn foreground_encryption(
+    client: &Foreground,
+) -> Result<Rc<jazz_e2ee_client::host::runtime::Encryption>, HostError> {
+    client
+        .encryption
+        .clone()
+        .ok_or_else(|| "the app does not declare encryption".into())
+}
+
+fn foreground_encryption_call(
+    client: &mut Foreground,
+    op: String,
+    args_json: &str,
+) -> Result<ForegroundDbCommandResponse, HostError> {
+    let encryption = foreground_encryption(client)?;
+    let result = |value: serde_json::Value| ForegroundDbCommandResponse::EncryptionResult {
+        json: value.to_string(),
+    };
+    if op == "ready" {
+        return Err("readiness must start at the foreground host".into());
+    }
+    let args =
+        serde_json::from_str(args_json).map_err(|error| HostError::Argument(error.to_string()))?;
+    client.pending_or_ready(
+        Box::pin(async move {
+            let value = encryption
+                .call(op, args)
+                .await
+                .map_err(HostError::Argument)?;
+            Ok(result(value))
+        }),
+        None,
+    )
+}
+
 /// A `MutationErrorEvent` for transaction `tx` rejected with `error` (by
 /// the authority, if `upstream`), as NAPI reports it.
 fn mutation_error_event(
@@ -1524,11 +2054,18 @@ fn mutation_error_event(
     error: &jazz::db::Error,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> serde_json::Value {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
-    serde_json::json!({
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({ "table": row.table, "id": row.row.0.to_string() }))
+        .collect();
+    let mut event = serde_json::json!({
         "code": code,
         "reason": reason,
+        "rows": rows,
+        "handled": false,
         "transaction": {
             "transactionId": tx,
             "kind": binding_host::transaction_kind(serializable),
@@ -1540,7 +2077,11 @@ fn mutation_error_event(
                 "reason": reason,
             },
         },
-    })
+    });
+    if let Some(detail) = binding_host::mutation_error_detail(error) {
+        event["detail"] = serde_json::Value::String(detail);
+    }
+    event
 }
 
 fn json(options: &str) -> Result<serde_json::Value, HostError> {
@@ -1658,6 +2199,8 @@ struct StreamingOptions {
     base: Option<jazz::protocol::BranchViewBase>,
     /// The open transaction the finished value is staged in.
     transaction: Option<String>,
+    /// A streamed insert's `addCreatorAsMember`.
+    add_creator_as_member: Option<bool>,
 }
 
 fn foreground_command(
@@ -1676,7 +2219,7 @@ fn foreground_command(
             let transaction = transaction
                 .map(|handle| client.transaction(handle).map(|(id, _)| id.clone()))
                 .transpose()?;
-            let read = binding.all(
+            let read = binding.all_reporting(
                 query,
                 &json(&options_json)?,
                 transaction.as_deref(),
@@ -1684,7 +2227,10 @@ fn foreground_command(
                 None,
             )?;
             client.pending_or_ready(
-                Box::pin(async move { Ok(Response::Rows { rows: read.await? }) }),
+                Box::pin(async move {
+                    let (rows, unreadable, answered) = read.await?;
+                    Ok(rows_response(rows, &unreadable, answered))
+                }),
                 None,
             )?
         }
@@ -1946,8 +2492,13 @@ fn foreground_command(
             let reports = std::mem::take(&mut *client.mutation_errors.borrow_mut());
             let events = reports
                 .into_iter()
-                .filter(|report| report.claimed.as_ref().is_none_or(|claimed| !claimed.get()))
-                .map(|report| report.event)
+                .map(|report| {
+                    let mut event = report.event;
+                    if report.claimed.as_ref().is_some_and(|claimed| claimed.get()) {
+                        event["handled"] = serde_json::Value::Bool(true);
+                    }
+                    event
+                })
                 .collect::<Vec<_>>();
             Response::MutationErrors {
                 events_json: serde_json::Value::Array(events).to_string(),
@@ -1999,7 +2550,7 @@ fn foreground_command(
                     HostError::Argument(format!("invalid streaming mutation options: {error}"))
                 })?,
             };
-            let upload = binding.begin_streaming_mutation(
+            let mut upload = binding.begin_streaming_mutation(
                 table,
                 &row_id,
                 &cells,
@@ -2012,6 +2563,7 @@ fn foreground_command(
                 options.base,
                 options.transaction.as_deref(),
             )?;
+            upload.set_add_creator_as_member(options.add_creator_as_member)?;
             let handle = client.handle();
             client.uploads.insert(handle, upload);
             Response::StreamingMutationOpened { upload: handle }
@@ -2069,6 +2621,29 @@ fn foreground_command(
                 tx_id: *tx_id.as_bytes(),
             }
         }
+        Request::UpdateLargeValuesWithOptions {
+            table,
+            row_id,
+            patch,
+            descriptors_json,
+            options_json,
+        } => {
+            let mutations: Vec<LargeValueUpdate> = serde_json::from_str(&descriptors_json)
+                .map_err(|error| {
+                    HostError::Argument(format!("invalid partial-value update descriptor: {error}"))
+                })?;
+            let write = binding.update_large_values_with_options(
+                &table,
+                &row_id,
+                &patch,
+                mutations,
+                &mutation_options(&options_json, None)?,
+            )?;
+            let (tx_id, _) = client.track(write);
+            Response::TransactionCommitted {
+                tx_id: *tx_id.as_bytes(),
+            }
+        }
         Request::DirectMutation {
             mutation,
             table,
@@ -2110,6 +2685,29 @@ fn foreground_command(
                 row_id: *row.as_bytes(),
             }
         }
+        Request::EncryptionOpen => {
+            foreground_encryption(client)?;
+            Response::EncryptionOpen { ready: true }
+        }
+        Request::TakeStoreRequests => Response::StoreRequests {
+            requests: foreground_encryption(client)?
+                .bridge_store()
+                .take_requests(),
+        },
+        Request::ReplyStore { id, ok, payload } => {
+            return reply_store(
+                foreground_encryption(client)?.bridge_store(),
+                &id,
+                ok,
+                &payload,
+            );
+        }
+        Request::EncryptionCall { op, args_json } => {
+            return foreground_encryption_call(client, op, &args_json);
+        }
+        Request::TakeEncryptionReports => Response::EncryptionReports {
+            reports: foreground_encryption(client)?.take_reports(),
+        },
         // Host-level commands never reach a foreground's owner.
         Request::Probe
         | Request::Tick
@@ -2206,6 +2804,13 @@ pub struct NativeRelayRegistry {
 
 impl NativeRelayRegistry {
     pub fn open_admitted(&self, config: RelayOpenConfig) -> Result<NativeRelay, RelayError> {
+        self.open_admitted_with(config)
+    }
+
+    pub(crate) fn open_admitted_with(
+        &self,
+        config: RelayOpenConfig,
+    ) -> Result<NativeRelay, RelayError> {
         config.validate()?;
         let mut relays = self
             .relays
@@ -2216,6 +2821,7 @@ impl NativeRelayRegistry {
                 || existing.inner.schema_version != config.schema.version_id()
                 || existing.inner.migrations != config.migrations_key()
                 || existing.inner.identity != config.identity
+                || existing.inner.declarations != config.declarations
             {
                 return Err(RelayError::ScopeConfigurationMismatch);
             }
@@ -2290,9 +2896,10 @@ impl Default for NetworkPath {
 }
 
 pub const NETWORK_INTERFACE_WIFI: u32 = 1 << 0;
-pub const NETWORK_INTERFACE_CELLULAR: u32 = 1 << 1;
-pub const NETWORK_INTERFACE_WIRED: u32 = 1 << 2;
-pub const NETWORK_INTERFACE_OTHER: u32 = 1 << 3;
+#[cfg(test)]
+pub(super) const NETWORK_INTERFACE_CELLULAR: u32 = 1 << 1;
+const NETWORK_INTERFACE_WIRED: u32 = 1 << 2;
+const NETWORK_INTERFACE_OTHER: u32 = 1 << 3;
 
 /// Interfaces the device only stops routing through when they go away: Wi-Fi,
 /// wired, and other (a VPN's tunnel, whose sockets die with it). The path
@@ -2440,24 +3047,6 @@ impl std::fmt::Debug for NativeRelaySocketConfig {
 }
 
 impl NativeRelaySocketWorker {
-    /// Start the production native WebSocket worker.
-    pub fn start(relay: NativeRelay, config: NativeRelaySocketConfig) -> Result<Self, RelayError> {
-        Self::start_with_connector(relay, config, Arc::new(NativeWebSocketConnector))
-    }
-
-    /// Composition seam for deterministic tests. Production uses
-    /// [`NativeWebSocketConnector`]; the connector owns TLS, WebSocket
-    /// framing and Core's authenticated handshake.
-    pub fn start_with_connector(
-        relay: NativeRelay,
-        config: NativeRelaySocketConfig,
-        connector: Arc<dyn NativeTransportConnector>,
-    ) -> Result<Self, RelayError> {
-        let worker = Self::prepare_with_connector(relay, config, connector)?;
-        worker.activate();
-        Ok(worker)
-    }
-
     pub(crate) fn activate(&self) {
         if let Some(start) = self
             .activation
@@ -2976,6 +3565,76 @@ pub enum RelayError {
     Drive(String),
     #[error("native relay socket: {0}")]
     Socket(String),
+    #[error("native relay has no upstream its host carries to report features for")]
+    NoHostCarriedUpstream,
+}
+
+/// A one-shot read's answer: `PastRows` for a read as of a past time,
+/// `ReportedRows` when it left rows out because the encryption runtime
+/// could not open them, else `Rows`.
+pub(crate) fn rows_response(
+    rows: Vec<u8>,
+    unreadable: &[jazz::db::UnreadableRow],
+    answered: Option<u64>,
+) -> ForegroundDbCommandResponse {
+    if let Some(answered_at) = answered {
+        ForegroundDbCommandResponse::PastRows {
+            answered_at,
+            rows,
+            unreadable_json: binding_host::unreadable_json(unreadable),
+        }
+    } else if unreadable.is_empty() {
+        ForegroundDbCommandResponse::Rows { rows }
+    } else {
+        ForegroundDbCommandResponse::ReportedRows {
+            rows,
+            unreadable_json: binding_host::unreadable_json(unreadable),
+        }
+    }
+}
+
+/// One subscription event in the foreground ABI.
+pub(crate) fn foreground_subscription_event(chunk: EventChunk) -> ForegroundSubscriptionEvent {
+    match chunk {
+        EventChunk::Delta {
+            delta,
+            reset,
+            settled,
+            tier,
+            // Not in the foreground ABI yet: a coalesced backlog reaches
+            // React Native as a plain reset.
+            coalesced: _,
+            unreadable,
+        } => match unreadable {
+            // A reset with no rows left out is a plain reset: the reader
+            // takes a reset without a list as an empty one. So an app
+            // without encryption keeps event 0.
+            Some(json) if reset && json == "[]" => ForegroundSubscriptionEvent::Delta {
+                reset,
+                settled,
+                tier,
+                delta,
+            },
+            // The list changed, or a reset restates a non-empty one.
+            Some(unreadable_json) => ForegroundSubscriptionEvent::UnreadableDelta {
+                reset,
+                settled,
+                tier,
+                delta,
+                unreadable_json,
+            },
+            None => ForegroundSubscriptionEvent::Delta {
+                reset,
+                settled,
+                tier,
+                delta,
+            },
+        },
+        EventChunk::Rejected { detail, .. } => {
+            ForegroundSubscriptionEvent::Rejected { reason: detail }
+        }
+        EventChunk::Closed => ForegroundSubscriptionEvent::Closed,
+    }
 }
 
 #[cfg(test)]
@@ -2994,6 +3653,163 @@ mod relay_config_tests {
         let config = relay_db_config(schema, identity, &Migrations::default());
         assert!(config.chunk_store.is_none());
         assert!(!config.host_chunk_io);
+    }
+
+    /// A features report is for an upstream the host carries. With no
+    /// upstream, or one the socket worker carries, it is refused and starts
+    /// no host-carried upstream: the socket worker reports its own.
+    ///
+    /// ```text
+    /// no upstream ──SetRelayFeatures──► refused, still none
+    /// socket upstream ──SetRelayFeatures──► refused, still the socket's
+    /// ```
+    #[test]
+    fn a_features_report_needs_a_host_carried_upstream() {
+        let directory = tempfile::tempdir().unwrap();
+        let relay = NativeRelay::spawn(RelayOpenConfig::new(
+            NativeRelayAbiRange {
+                minimum: NATIVE_RELAY_ABI_V1,
+                maximum: NATIVE_RELAY_ABI_V1,
+            },
+            RelayScope {
+                app_namespace: "app".to_owned(),
+                storage_namespace: "default".to_owned(),
+                auth_scope: Some("alice".to_owned()),
+            },
+            directory.path().join("relay.sqlite"),
+            JazzSchema::new(&jazz::tools::SchemaBuilder::new().build()).unwrap(),
+            Migrations::default(),
+            DbIdentity {
+                node: jazz::ids::NodeUuid::from_bytes([1; 16]),
+                author: AuthorSubject::for_test_bytes([2; 16]),
+            },
+        ))
+        .unwrap();
+        let upstream = || {
+            relay
+                .run(|worker| {
+                    Ok(worker
+                        .upstream
+                        .as_ref()
+                        .map(|upstream| (upstream.generation, upstream.host_carried)))
+                })
+                .unwrap()
+        };
+        let report = || relay.set_upstream_features(jazz::wire::current_wire_features());
+
+        assert!(matches!(report(), Err(RelayError::NoHostCarriedUpstream)));
+        assert_eq!(upstream(), None, "no host-carried upstream was started");
+
+        let (generation, _) = relay
+            .begin_socket_upstream(jazz::wire::current_wire_features())
+            .unwrap();
+        assert!(matches!(report(), Err(RelayError::NoHostCarriedUpstream)));
+        assert_eq!(upstream(), Some((generation, false)), "still the socket's");
+
+        relay.retire_socket_upstream(generation).unwrap();
+        assert!(matches!(report(), Err(RelayError::NoHostCarriedUpstream)));
+        assert_eq!(upstream(), None, "between connections, still none");
+
+        relay.wire().unwrap();
+        assert!(
+            report().is_ok(),
+            "the host reports on the upstream it carries"
+        );
+    }
+
+    /// Alice's local-first read settles on the relay when the authority
+    /// stays silent. Use the core subscriber directly so the foreground's
+    /// pending-operation polling cannot supply the missing database tick.
+    ///
+    /// Alice ──read──► relay ──read──► silent authority
+    /// Alice ◄──local settlement on deadline── relay
+    #[test]
+    fn an_unanswered_read_settles_at_the_relay_deadline() {
+        use jazz::db::{ReadSpan, ReadTier, SyncMessage, Transport};
+        use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+
+        struct Peer {
+            read: Option<SyncMessage>,
+            settled: mpsc::Sender<Instant>,
+        }
+
+        impl Transport for Peer {
+            fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+                if matches!(
+                    message,
+                    SyncMessage::Settled {
+                        id: 1,
+                        global: false,
+                        ..
+                    }
+                ) {
+                    let _ = self.settled.send(Instant::now());
+                }
+                Ok(())
+            }
+
+            fn try_recv(&mut self) -> Option<SyncMessage> {
+                self.read.take()
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let author = AuthorSubject::for_test_bytes([2; 16]);
+        let schema = SchemaBuilder::new()
+            .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
+            .build();
+        let relay = NativeRelay::spawn(RelayOpenConfig::new(
+            NativeRelayAbiRange {
+                minimum: NATIVE_RELAY_ABI_V1,
+                maximum: NATIVE_RELAY_ABI_V1,
+            },
+            RelayScope {
+                app_namespace: "app".to_owned(),
+                storage_namespace: "default".to_owned(),
+                auth_scope: Some("alice".to_owned()),
+            },
+            directory.path().join("relay.sqlite"),
+            JazzSchema::new(&schema).unwrap(),
+            Migrations::default(),
+            DbIdentity {
+                node: jazz::ids::NodeUuid::from_bytes([1; 16]),
+                author,
+            },
+        ))
+        .unwrap();
+        let _upstream = relay.wire().unwrap();
+        relay.set_remote_link_hint(RemoteLinkHint::Live).unwrap();
+        let (settled, answer) = mpsc::channel();
+        let started = Instant::now();
+        relay
+            .run(move |worker| {
+                let read = SyncMessage::Read {
+                    id: 1,
+                    query: Box::new(jazz::query::Query::from("notes")),
+                    binding: BTreeMap::new(),
+                    include_deleted: false,
+                    tier: ReadTier::LocalFirst,
+                    wait: Some(150),
+                    view: Box::new(jazz::protocol::ReadViewSourceSpec::Current),
+                    since: None,
+                    span: ReadSpan::Live,
+                };
+                block_on(worker.persistent.db.accept_subscriber(
+                    Box::new(Peer {
+                        read: Some(read),
+                        settled,
+                    }),
+                    author,
+                ))
+                .unwrap();
+                worker.persistent_dirty.set(true);
+                Ok(())
+            })
+            .unwrap();
+        let settled = answer
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the relay must wake at the database's read deadline");
+        assert!(settled.duration_since(started) >= Duration::from_millis(150));
     }
 }
 

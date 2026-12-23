@@ -91,6 +91,14 @@ gives `JazzApp.Task`, not `Task`. For each table, it gives you:
 The app syncs through your app's Jazz endpoint (its backend's `createJazz` handler, never the sync
 server itself), signed in with a device account or with your own sign-in's bearer tokens:
 
+Configure your backend's app id: the `appId` you give `remote({ url, appId })`, or `jazz.appId`
+(after `await jazz.ready()`) for a store that keeps its own, as `sqlite()` and `vercel()` do
+(across restarts and deployments). A `memory()` store gets a new id on every start, so native
+clients can't use it. Unlike a browser, a native client doesn't learn the id from the
+endpoint yet ([#6692](https://github.com/garden-co/jazz/issues/6692)), so an id derived from the
+endpoint URL doesn't match a TypeScript backend: its device accounts' post-quantum key publish and
+links are refused.
+
 <include cwd lang="swift" meta='title="Sources/StagePlan/DocsSnippets.swift"'>
   ../examples/stage-plan/apps/swift-cli/Sources/StagePlan/DocsSnippets.swift#context-setup-swift-client
 </include>

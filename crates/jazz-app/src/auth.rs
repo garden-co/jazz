@@ -359,21 +359,46 @@ impl DeviceKey {
         device_account_id(*app.uuid(), &self.user_id())
     }
 
-    /// A proof of this key for one challenge a server issued.
-    pub(crate) fn sign_challenge(&self, challenge: &str) -> Result<String> {
-        identity::sign_device_account_challenge(&self.0, challenge).map_err(Error::Config)
-    }
-
-    /// A self-signed proof of this key for `app`, valid for `ttl_secs`.
-    pub(crate) fn mint(&self, app: AppId, ttl_secs: u64) -> Result<String> {
-        identity::mint_jazz_self_signed_token(
-            &self.0,
-            identity::DEVICE_ACCOUNT_ISSUER,
-            &app.to_string(),
-            ttl_secs,
-        )
+    /// A proof of this key for one challenge a server issued: with the
+    /// composite key once the account published it.
+    pub(crate) fn sign_challenge(&self, challenge: &str, composite: bool) -> Result<String> {
+        if composite {
+            identity::sign_device_account_challenge_composite(&self.0, challenge)
+        } else {
+            identity::sign_device_account_challenge(&self.0, challenge)
+        }
         .map_err(Error::Config)
     }
+
+    /// A self-signed proof of this key for `app`, valid for `ttl_secs`: with
+    /// the composite key once the account published it.
+    pub(crate) fn mint(&self, app: AppId, ttl_secs: u64, composite: bool) -> Result<String> {
+        if composite {
+            identity::mint_jazz_composite_token_at(&self.0, &app.to_string(), ttl_secs, now()?)
+        } else {
+            identity::mint_jazz_self_signed_token(
+                &self.0,
+                identity::DEVICE_ACCOUNT_ISSUER,
+                &app.to_string(),
+                ttl_secs,
+            )
+        }
+        .map_err(Error::Config)
+    }
+
+    /// Its composite key's publish for `app`, issued now.
+    pub(crate) fn publish(&self, app: AppId) -> Result<identity::DeviceAccountKeyPublish> {
+        identity::sign_device_account_key_publish(&self.0, &app.to_string(), now()?)
+            .map_err(Error::Config)
+    }
+}
+
+/// Unix seconds.
+fn now() -> Result<u64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| Error::Config(error.to_string()))?
+        .as_secs())
 }
 
 impl std::fmt::Display for DeviceKey {
@@ -519,7 +544,7 @@ mod tests {
     fn a_device_token_proves_the_key_for_its_app() {
         let key = DeviceKey::from_bytes([7; 32]);
         let app = AppId::random();
-        let token = key.mint(app, 60).unwrap();
+        let token = key.mint(app, 60, false).unwrap();
         let verified = identity::verify_jazz_self_signed_proof(&token, &app.to_string()).unwrap();
         assert_eq!(verified.user_id, key.user_id());
         assert!(jwt_expiry(&token).is_some());

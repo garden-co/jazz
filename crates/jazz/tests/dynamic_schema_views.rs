@@ -82,6 +82,7 @@ fn metadata_schema(
                 .map(|columns| columns.into_iter().map(Into::into).collect()),
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
         },
@@ -660,7 +661,10 @@ mod executing_policy_context {
         let governed = db.governed_view(db.current_schema().version_id()).unwrap();
         let pinned = pinned(&db, &bundle);
         let opts = InsertOptions {
-            identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([1; 16])),
+            identity: WriteIdentity::session(
+                AuthorSubject::for_test_bytes([1; 16]),
+                Default::default(),
+            ),
             ..Default::default()
         };
         let cells = [("body".into(), Value::String("new note".into()))].into();

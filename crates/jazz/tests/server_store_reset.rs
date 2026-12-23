@@ -11,9 +11,8 @@
 //! store is reset. A store restored from a backup keeps its namespace, so its
 //! replicas resume against it.
 
+use crate::common::duplex_transport;
 use jazz_types::legacy_test_future::ResultFutureExt;
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -406,7 +405,7 @@ fn file_server(path: &std::path::Path) -> Db {
         jazz::db::FileOptions::default(),
     ))
     .expect("open file server");
-    jazz::db::block_on(db.set_authority());
+    jazz::db::block_on(db.set_authority()).unwrap();
     db
 }
 

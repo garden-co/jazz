@@ -22,6 +22,9 @@
 //!   refusal that rejected it; never at the local commit.
 //! - Open transactions end with the session ([`ThinTransactions::release`]).
 
+#[cfg(feature = "sqlite")]
+use crate::storage::DefaultConnection;
+use crate::storage::SqlConnection;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jazz_model::model::transaction::OpenTransactionId;
@@ -51,12 +54,18 @@ struct Open {
     /// The first staged write refused for its row's state: the commit
     /// reports it instead of committing.
     refused: Option<Error>,
+    /// What its writes run as: the session, with the claims its client
+    /// database held for it when the transaction began, for every write.
+    session: WriteIdentity,
 }
 
 /// A large value the session is uploading in chunks into an open
 /// transaction.
-struct Stream {
-    upload: StreamingValueUpload,
+struct Stream<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
+    upload: StreamingValueUpload<Driver>,
     mutation: StreamingMutationKind,
     table: String,
     row: RowUuid,
@@ -70,17 +79,20 @@ struct Stream {
 
 /// One thin session's transactions, served from a client [`Db`] linked to
 /// the core as that session.
-pub struct ThinTransactions {
+pub struct ThinTransactions<
+    #[cfg(feature = "sqlite")] Driver: SqlConnection + Send = DefaultConnection,
+    #[cfg(not(feature = "sqlite"))] Driver: SqlConnection + Send,
+> {
     /// The session: every staged write runs as it. `None` for a session
     /// the core trusts as the backend: its writes are the database's own.
     identity: Option<AuthorSubject>,
     open: BTreeMap<OpenTransactionId, Open>,
     /// Uploads begun inside a transaction, by the id of the request that
     /// began them.
-    streams: BTreeMap<u64, Stream>,
+    streams: BTreeMap<u64, Stream<Driver>>,
 }
 
-impl ThinTransactions {
+impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
     /// The transactions of a thin session the core trusts as the backend
     /// itself (a trusted backend client's): its writes are the client
     /// database's own, linked to the core over the backend's trusted link,
@@ -130,18 +142,29 @@ impl ThinTransactions {
     /// Serve request `id`, one [`Self::serves`] accepts, against `db`. The
     /// session's requests are served one at a time, in order: a commit's
     /// answer waits for the core's verdict.
-    pub async fn serve(&mut self, db: &Db, id: u64, op: &ThinOp) -> ThinBody {
+    pub async fn serve(&mut self, db: &Db<Driver>, id: u64, op: &ThinOp) -> ThinBody {
         self.serve_op(db, id, op).await.unwrap_or_else(|body| body)
     }
 
     /// End what the session left open: its transactions roll back (nothing
     /// of them reached the core), its uploads are dropped.
-    pub async fn release(self, db: &Db) {
+    pub async fn release(self, db: &Db<Driver>) {
         for id in self.open.into_keys() {
             let _ = db.abandon_transaction_handle(id);
         }
         for stream in self.streams.into_values() {
             let _ = db.abort_streaming_value_upload(stream.upload).await;
+        }
+    }
+
+    /// What transaction `transaction`'s writes run as.
+    fn session_in(&self, transaction: &str) -> Result<WriteIdentity, ThinBody> {
+        let id = open_transaction(transaction).map_err(host_error)?;
+        match self.open.get(&id) {
+            Some(open) => Ok(open.session.clone()),
+            None => Err(argument(format!(
+                "transaction {transaction} is not open in this session"
+            ))),
         }
     }
 
@@ -167,7 +190,7 @@ impl ThinTransactions {
     /// the current row.
     async fn load_row(
         &self,
-        db: &Db,
+        db: &Db<Driver>,
         open: OpenTransactionId,
         table: &str,
         row: RowUuid,
@@ -188,8 +211,12 @@ impl ThinTransactions {
         Ok(())
     }
 
-    async fn serve_op(&mut self, db: &Db, id: u64, op: &ThinOp) -> Result<ThinBody, ThinBody> {
-        let identity = self.identity;
+    async fn serve_op(
+        &mut self,
+        db: &Db<Driver>,
+        id: u64,
+        op: &ThinOp,
+    ) -> Result<ThinBody, ThinBody> {
         Ok(match op {
             ThinOp::Begin { transaction, kind } => {
                 let open = open_transaction(transaction).map_err(host_error)?;
@@ -214,6 +241,7 @@ impl ThinTransactions {
                             Open {
                                 serializable,
                                 refused: None,
+                                session: written_as(db, self.identity),
                             },
                         );
                         ThinBody::Ok
@@ -314,7 +342,7 @@ impl ThinTransactions {
                 let cells = decode_cells(cells).map_err(host_error)?;
                 let json = staged_options(options)?;
                 let mut options = insert_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, identity)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let row = *options.row_id.get_or_insert_with(|| db.next_row_id());
                 let (open, state) = self.transaction(transaction)?;
                 staged(
@@ -334,7 +362,7 @@ impl ThinTransactions {
                 let patch = decode_cells(patch).map_err(host_error)?;
                 let json = staged_options(options)?;
                 let mut options = update_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, identity)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -355,7 +383,7 @@ impl ThinTransactions {
                 let json = staged_options(options)?;
                 let mut options = upsert_options(&json).map_err(host_error)?;
                 let cells = decode_cells(cells).map_err(host_error)?;
-                as_session(&mut options.identity, identity)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -374,7 +402,7 @@ impl ThinTransactions {
                 let row = RowUuid::from_bytes(*row);
                 let json = staged_options(options)?;
                 let mut options = delete_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, identity)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -399,7 +427,7 @@ impl ThinTransactions {
                     .map_err(host_error)?;
                 let json = staged_options(options)?;
                 let mut options = restore_options(&json).map_err(host_error)?;
-                as_session(&mut options.identity, identity)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
                 let open = self.transaction(transaction)?.0;
                 self.load_row(db, open, table, row).await?;
                 let state = self.open.get_mut(&open).expect("checked above");
@@ -407,6 +435,34 @@ impl ThinTransactions {
                     state,
                     row,
                     db.tx_ref(open).restore(table, row, cells, options).await,
+                )
+            }
+            ThinOp::UpdateLargeValuesWithOptions {
+                table,
+                row,
+                patch,
+                mutations,
+                options,
+                transaction: Some(transaction),
+            } => {
+                let row = RowUuid::from_bytes(*row);
+                let patch = decode_cells(patch).map_err(host_error)?;
+                let mutations: Vec<LargeValueUpdate> =
+                    serde_json::from_slice(mutations).map_err(|error| {
+                        argument(format!("invalid partial-value update descriptor: {error}"))
+                    })?;
+                let json = staged_options(options)?;
+                let mut options = update_options(&json).map_err(host_error)?;
+                as_session(&mut options.identity, &self.session_in(transaction)?)?;
+                let open = self.transaction(transaction)?.0;
+                self.load_row(db, open, table, row).await?;
+                let state = self.open.get_mut(&open).expect("checked above");
+                staged(
+                    state,
+                    row,
+                    db.tx_ref(open)
+                        .update_with_large_value_mutations(table, row, patch, mutations, options)
+                        .await,
                 )
             }
             ThinOp::UpdateLargeValues {
@@ -424,7 +480,7 @@ impl ThinTransactions {
                         argument(format!("invalid partial-value update descriptor: {error}"))
                     })?;
                 let options = UpdateOptions {
-                    identity: written_as(identity),
+                    identity: self.session_in(transaction)?,
                     updated_at_ms: *updated_at_ms,
                     ..UpdateOptions::default()
                 };
@@ -512,6 +568,7 @@ impl ThinTransactions {
                         .await?;
                 }
                 let state = self.open.get_mut(&open.transaction).expect("checked above");
+                let session = state.session.clone();
                 let write = db
                     .tx_ref(open.transaction)
                     .finish_streaming_value_upload(
@@ -521,7 +578,7 @@ impl ThinTransactions {
                         open.row,
                         open.cells,
                         &open.column,
-                        written_as(identity),
+                        session,
                         open.updated_at_ms,
                         open.head,
                         open.base,
@@ -587,23 +644,26 @@ fn staged_options(options: &[u8]) -> Result<serde_json::Value, ThinBody> {
 
 /// Every thin write runs as the session: options may not name an author
 /// or attribution of their own.
-fn as_session(
-    identity: &mut WriteIdentity,
-    session: Option<AuthorSubject>,
-) -> Result<(), ThinBody> {
+fn as_session(identity: &mut WriteIdentity, session: &WriteIdentity) -> Result<(), ThinBody> {
     if *identity != WriteIdentity::Database {
         return Err(argument(
             "thin writes run as the session; options name no author or attribution",
         ));
     }
-    *identity = written_as(session);
+    *identity = session.clone();
     Ok(())
 }
 
-/// The identity a session's writes run as: the session's, or the
+/// The identity a session's writes run as: the session's, with the claims
+/// its client database holds for it (it serves that one session), or the
 /// database's own for a session the core trusts as the backend.
-fn written_as(session: Option<AuthorSubject>) -> WriteIdentity {
-    session.map_or(WriteIdentity::Database, WriteIdentity::Session)
+fn written_as<Driver: SqlConnection + Send>(
+    db: &Db<Driver>,
+    session: Option<AuthorSubject>,
+) -> WriteIdentity {
+    session.map_or(WriteIdentity::Database, |author| {
+        db.session_as_bound(author)
+    })
 }
 
 /// A staged write's answer. A refusal decided by the row's stored state, or
@@ -677,7 +737,7 @@ fn stream_options(options: &serde_json::Value) -> Result<StreamOptions, ThinBody
 
 /// Whether request `op` belongs to a transaction, ignoring uploads (see
 /// [`ThinRouter`]): it begins, commits or rolls one back, or names one.
-pub fn names_transaction(op: &ThinOp) -> bool {
+fn names_transaction(op: &ThinOp) -> bool {
     match op {
         ThinOp::Begin { .. } | ThinOp::Commit { .. } | ThinOp::Rollback { .. } => true,
         ThinOp::Query { transaction, .. }
@@ -687,6 +747,7 @@ pub fn names_transaction(op: &ThinOp) -> bool {
         | ThinOp::Delete { transaction, .. }
         | ThinOp::Restore { transaction, .. }
         | ThinOp::UpdateLargeValues { transaction, .. }
+        | ThinOp::UpdateLargeValuesWithOptions { transaction, .. }
         | ThinOp::BeginStream { transaction, .. } => transaction.is_some(),
         ThinOp::StreamChunk { .. }
         | ThinOp::FinishStream { .. }
@@ -694,7 +755,8 @@ pub fn names_transaction(op: &ThinOp) -> bool {
         | ThinOp::Schema { .. }
         | ThinOp::Subscribe { .. }
         | ThinOp::Unsubscribe { .. }
-        | ThinOp::CaptureSnapshot => false,
+        | ThinOp::CaptureSnapshot
+        | ThinOp::CloseSnapshot { .. } => false,
     }
 }
 

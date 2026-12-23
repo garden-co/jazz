@@ -8,8 +8,14 @@ import { verifyPackageArtifacts } from "./verify-package-artifacts.mjs";
 const fingerprintA = "a".repeat(64);
 const fingerprintB = "b".repeat(64);
 
-function writeFingerprint(path, symbol, fingerprint) {
-  writeFileSync(path, `export const ${symbol} = ${JSON.stringify(fingerprint)};\n`);
+function writeFingerprint(path, symbol, fingerprint, plainFingerprint) {
+  writeFileSync(
+    path,
+    `export const ${symbol} = ${JSON.stringify(fingerprint)};\n` +
+      (plainFingerprint === undefined
+        ? ""
+        : `export const EXPECTED_WASM_PLAIN_ARTIFACT_FINGERPRINT = ${JSON.stringify(plainFingerprint)};\n`),
+  );
 }
 
 function fixture({
@@ -19,12 +25,24 @@ function fixture({
   napiActual = napiPointer,
   compiledWasm = wasm,
   compiledNapi = napiManifest,
+  // The plain build, without end-to-end encryption, is checked like the full one.
+  wasmPlain = wasm,
+  compiledWasmPlain = wasmPlain,
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), "jazz-package-artifacts-"));
   const wasmDir = join(root, "crates/jazz-wasm/pkg");
   const runtimeDir = join(root, "packages/jazz-tools/dist/runtime");
   const generationDir = join(root, "crates/jazz-napi/.native-artifacts/generation-test");
   mkdirSync(wasmDir, { recursive: true });
+  mkdirSync(join(root, "crates/jazz-wasm/plain/pkg"), { recursive: true });
+  writeFileSync(
+    join(root, "crates/jazz-wasm/plain/pkg/.jazz-artifact-manifest.json"),
+    JSON.stringify({
+      kind: "wasm-plain",
+      profile: "release",
+      nativeArtifactFingerprint: wasmPlain,
+    }),
+  );
   mkdirSync(runtimeDir, { recursive: true });
   mkdirSync(generationDir, { recursive: true });
   writeFileSync(
@@ -47,6 +65,7 @@ function fixture({
     join(runtimeDir, "native-artifact-fingerprint-wasm.js"),
     "EXPECTED_WASM_ARTIFACT_FINGERPRINT",
     compiledWasm,
+    compiledWasmPlain,
   );
   writeFingerprint(
     join(runtimeDir, "native-artifact-fingerprint-napi.js"),
@@ -95,5 +114,23 @@ test("package artifact hand-off rejects a NAPI pointer receipt that disagrees wi
   await assert.rejects(
     () => verifyPackageArtifacts(root, async () => fingerprintA),
     /manifest and jazz-tools expect a{64}, pointer expects b{64}, module returns b{64}/,
+  );
+});
+
+test("package artifact hand-off checks the plain build against its own expectation and module", async () => {
+  const plainModule = async (_root, kind) => (kind === "wasm-plain" ? fingerprintB : fingerprintA);
+  const { root } = fixture({ wasmPlain: fingerprintB });
+  await verifyPackageArtifacts(root, plainModule);
+  await assert.rejects(
+    () =>
+      verifyPackageArtifacts(
+        fixture({ wasmPlain: fingerprintB, compiledWasmPlain: fingerprintA }).root,
+        plainModule,
+      ),
+    /plain WASM package hand-off mismatch: jazz-tools expects a{64}, native artifact is b{64}/,
+  );
+  await assert.rejects(
+    () => verifyPackageArtifacts(root, async () => fingerprintA),
+    /plain WASM package hand-off mismatch: manifest expects b{64}, module returns a{64}/,
   );
 });

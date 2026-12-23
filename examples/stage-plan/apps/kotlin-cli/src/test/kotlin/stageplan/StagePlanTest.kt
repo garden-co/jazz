@@ -5,6 +5,7 @@ import jazzapp.CrewTable
 import jazzapp.NewComment
 import jazzapp.NewCrew
 import jazzapp.TaskStatus
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -13,6 +14,8 @@ import tools.jazz.include
 import jazzapp.Tasks
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import tools.jazz.Jazz
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -537,6 +540,80 @@ class StagePlanTest {
             val serial = race(serializable = true)
             assertEquals(1, serial.count { it.isSuccess }, "$serial")
             kotlin.test.assertIs<tools.jazz.JazzException.Conflict>(serial.single { it.isFailure }.exceptionOrNull())
+        }
+    }
+
+    /**
+     * A session's link (`linkDeviceAccount`) goes on with a client for the
+     * linked login, without reopening the app: the session and its new
+     * client report that login, the new client writes as the same account
+     * with that login, and the device's client is replaced for good.
+     */
+    @Test
+    fun a_sessions_link_goes_on_with_a_client_for_the_linked_login(): Unit = runBlocking {
+        val dir = kotlin.io.path.createTempDirectory("stageplan-session").toFile()
+        // No one to sign in through the bearer until the guest signs up.
+        val token = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val session = tools.jazz.JazzSession.open(
+            jazzapp.APP,
+            tools.jazz.JazzConfig(
+                appId = appId,
+                serverUrl = endpoint,
+                storage = tools.jazz.Storage.Persistent,
+                dataDir = dir.path,
+                auth = tools.jazz.JazzAuth.Bearer { token.get() },
+            ),
+            start = tools.jazz.JazzSession.Start.Device,
+            linkGuest = false,
+        )
+        try {
+            val guest = session.client()
+            val device = session.snapshot().user ?: error("no device account")
+            assertEquals("device", device.kind)
+            fun show(name: String) =
+                jazzapp.NewShow(name = name, venue = "V", date = "D", doors = "19:00", chiefAccount = device.account)
+            guest.insert(jazzapp.Shows, show("Before"), tier = tools.jazz.WriteTier.Global)
+
+            token.set("token-synthetic-linked")
+            session.linkDeviceAccount()
+
+            val linked = kotlinx.coroutines.withTimeout(30_000) {
+                session.clients.filterNotNull().first { it !== guest }
+            }
+            val user = session.snapshot().user ?: error("signed out after the link")
+            assertEquals("backend", user.kind)
+            assertEquals("synthetic-linked", user.subject)
+            assertEquals(device.account, user.account, "the linked user keeps the device's account")
+            assertEquals(user, (linked.session.value as tools.jazz.SessionState.SignedIn).user)
+            linked.insert(jazzapp.Shows, show("After"), tier = tools.jazz.WriteTier.Global)
+
+            // Both writes are the account's, and the server has them.
+            assertEquals(
+                listOf("After", "Before"),
+                linked.all(jazzapp.Shows.where(jazzapp.Shows.chiefAccount eq device.account), tools.jazz.ReadTier.Remote)
+                    .map { it.name }.sorted(),
+            )
+            // Each carries the login that wrote it: the device's before the
+            // link, the linked user's after. (A condition by hand: the
+            // generated columns don't include a row's authors yet.)
+            suspend fun createdBy(login: tools.jazz.JazzUser): List<String> {
+                val identity = buildJsonObject {
+                    put("issuer", login.issuer)
+                    put("subject", login.subject)
+                }
+                val byLogin = tools.jazz.Condition("\$createdBy.identity", "eq", identity)
+                return linked.all(jazzapp.Shows.where(byLogin), tools.jazz.ReadTier.Remote).map { it.name }
+            }
+            assertEquals(listOf("Before"), createdBy(device))
+            assertEquals(listOf("After"), createdBy(user))
+
+            // The device's client never recovers.
+            repeat(2) {
+                kotlin.test.assertFailsWith<tools.jazz.JazzException.Replaced> { guest.all(jazzapp.Shows.query()) }
+            }
+        } finally {
+            session.closeAndWait()
+            dir.deleteRecursively()
         }
     }
 }

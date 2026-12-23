@@ -10,8 +10,7 @@
 use crate::common;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -380,7 +379,7 @@ fn a_reopened_replica_resumes_its_subscription_from_its_stored_watermark() {
 fn a_serializable_commit_is_not_validated_against_an_unreadable_store() {
     let path = scratch("serializable-validation");
     let server = block_on(Db::open_at(config(0xee), &path, FileOptions::default())).unwrap();
-    jazz::db::block_on(server.set_authority());
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = block_on(Db::open(config(0x11))).unwrap();
     let (client_side, server_side) = duplex();
     let _upstream = block_on(client.connect_upstream(client_side));

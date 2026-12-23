@@ -40,10 +40,12 @@ internal const val TAG = "JazzSmoke"
  *
  * - `memory`: memory storage. Signs in, writes, watches, syncs to a second
  *   client, and is refused as another user.
- * - `write`: persistent stores for a bearer user and a device account. Writes,
- *   closes, reopens and reads, writes offline, and is left open to be killed.
+ * - `write`: persistent stores for a bearer user (signed in with a JWT) and a
+ *   device account. Writes, closes, reopens and reads, writes offline, and is
+ *   left open to be killed.
  * - `offline`: run with the server unreachable (`adb reverse --remove`): each
- *   store opens and reads what the killed process wrote.
+ *   store opens and reads what the killed process wrote, and a bearer that
+ *   never signed in here (opaque, or another user's) is refused.
  * - `restart`: the server is back. The offline write syncs, then the store's
  *   rules (one app per store directory): a second open is refused in this
  *   process and in another ([HolderService]), a killed holder lets go, and the
@@ -69,8 +71,14 @@ class SmokeActivity : Activity() {
                     when (phase) {
                         "memory" -> smoke.memory()
                         "write" -> smoke.write()
-                        "offline" -> smoke.offline()
+                        "offline" -> {
+                            smoke.offline()
+                            smoke.offlineRefusals()
+                        }
                         "restart" -> smoke.restart(hold = { startService(holder) }, letGo = { stopService(holder) })
+                        "text-merge" -> smoke.textMerge(
+                            assets.open("text_merge_vectors_v1.json").bufferedReader().use { it.readText() },
+                        )
                         else -> error("no phase $phase")
                     }
                 }
@@ -79,6 +87,40 @@ class SmokeActivity : Activity() {
             }
             Log.i(TAG, "$run $phase DONE")
         }
+    }
+}
+
+/**
+ * The text merge must give the same bytes on every platform (E2EE §5.7,
+ * "Determinism"): this device's jazz-ffi reproduces merge-function version 1's
+ * frozen corpus (crates/jazz-text/fixtures/text_merge_vectors_v1.json), vector
+ * for vector, and refuses a version it doesn't implement.
+ */
+internal suspend fun Smoke.textMerge(corpusJson: String) {
+    rules.rule("text-merge.corpus") {
+        val corpus = org.json.JSONObject(corpusJson)
+        check(corpus.getString("format") == "jazz-text-merge-vectors-v1") { "corpus format" }
+        val mergeFn = corpus.getInt("merge_fn").toUInt()
+        val defaultBudget = corpus.getLong("default_budget").toULong()
+        val vectors = corpus.getJSONArray("vectors")
+        check(vectors.length() > 1000) { "only ${vectors.length()} vectors" }
+        val mismatches = (0 until vectors.length()).map { vectors.getJSONObject(it) }.filter { vector ->
+            val got = uniffi.jazz_ffi.internalTextMergeConformanceVector(
+                mergeFn,
+                vector.getString("format"),
+                vector.getString("base"),
+                vector.getString("held"),
+                vector.getString("sent"),
+                if (vector.has("budget")) vector.getLong("budget").toULong() else defaultBudget,
+            )
+            val expected = if (vector.isNull("result")) null else vector.getString("result")
+            got != expected
+        }.map { it.getString("name") }
+        check(mismatches.isEmpty()) { "${mismatches.size} vectors differ: ${mismatches.take(5)}" }
+        val refused = runCatching {
+            uniffi.jazz_ffi.internalTextMergeConformanceVector(2u, "plain", "a", "b", "c", 100uL)
+        }
+        check(refused.isFailure) { "merge-function version 2 was not refused" }
     }
 }
 
@@ -104,7 +146,7 @@ internal class Smoke(
     private val files: File,
     private val endpoint: String,
     private val appId: String,
-    private val rules: Rules,
+    internal val rules: Rules,
 ) {
     private val store = File(files, "jazz")
     private val deviceStore = File(files, "device")
@@ -127,7 +169,11 @@ internal class Smoke(
 
     private suspend fun openDevice(): Jazz = open(JazzAuth.DeviceAccount(savedKey.readText()), deviceStore)
 
-    private fun user(name: String) = JazzAuth.Bearer { "token-$name" }
+    /**
+     * [name], signed in by the backend with a JWT bearer: opening offline
+     * needs one (an opaque bearer names no user the device can remember).
+     */
+    private fun user(name: String) = JazzAuth.Bearer { jwt(name) }
 
     private suspend fun <T> using(jazz: Jazz, block: suspend (Jazz) -> T): T =
         try {
@@ -236,6 +282,28 @@ internal class Smoke(
         }
     }
 
+    /**
+     * With the server unreachable, what isn't an earlier sign-in on this
+     * device is refused: an opaque bearer, or a user who never signed in here.
+     */
+    suspend fun offlineRefusals() {
+        rules.rule("offline.bearer-open-needs-sign-in") {
+            for ((what, auth) in listOf(
+                "an opaque bearer" to JazzAuth.Bearer { "token-smoke" },
+                "a user never signed in here" to user("smoke-never"),
+            )) {
+                val opened = try {
+                    withTimeout(20_000) { open(auth, store) }
+                } catch (e: JazzException) {
+                    check("opening offline needs an earlier sign-in" in (e.message ?: "")) { "$what: ${e.message}" }
+                    continue
+                }
+                withContext(NonCancellable + Dispatchers.IO) { opened.close() }
+                error("$what opened offline")
+            }
+        }
+    }
+
     suspend fun restart(hold: () -> Unit, letGo: () -> Unit) {
         val rulesNeedingTheStore = listOf(
             "persist.killed-process", "sync.offline-write", "store.second-open", "store.reopen",
@@ -334,4 +402,17 @@ internal class Smoke(
         /** Kept reachable until the process is killed. */
         @Volatile var leftOpen: List<Jazz> = emptyList()
     }
+}
+
+/**
+ * An unsigned JWT for [user] from `https://idp.test`, the identity provider
+ * jazz-app-test-relay's `authenticate` takes (`sub` is the user). A test
+ * stand-in: a real backend verifies its provider's signature.
+ */
+private fun jwt(user: String): String {
+    fun part(json: String) = android.util.Base64.encodeToString(
+        json.toByteArray(),
+        android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP,
+    )
+    return part("""{"alg":"none","typ":"JWT"}""") + "." + part("""{"iss":"https://idp.test","sub":"$user"}""") + ".sig"
 }

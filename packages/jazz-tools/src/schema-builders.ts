@@ -96,6 +96,8 @@ export type {
   RefColumn,
   ArrayColumn,
   ColumnAlias,
+  EncryptedColumn,
+  ColumnEncryption,
 } from "./dsl.js";
 export type {
   OldValue,
@@ -116,6 +118,8 @@ export type {
   TableHandles,
   PolicyInput,
   ConditionsIn,
+  HistoryOnly,
+  NowPast,
   PermissionError,
   CheckPermissions,
   RuleFor,
@@ -135,6 +139,7 @@ export type {
   AllowedTarget,
   AllowedTo,
   AllowedPolicy,
+  HistoryPolicy,
   DefinePermissions,
   PermissionTools,
 } from "./permissions/dsl.js";

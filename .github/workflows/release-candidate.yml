@@ -594,6 +594,13 @@ jobs:
             github-token: "${{ github.token }}",
           }
 
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: release-rivet
+          path: rivet
+          run-id: ${{ needs.artifacts.outputs.run_id }}
+          github-token: ${{ github.token }}
+
       - name: Upload to the draft
         run: |
           set -euo pipefail
@@ -601,7 +608,8 @@ jobs:
           test -s server/jazz-tools-linux-arm64
           (cd server && sha256sum jazz-tools-linux-x64 jazz-tools-linux-arm64 > SHA256SUMS && cat SHA256SUMS)
           test "$(gh release view "v${VERSION}" --json isDraft --jq .isDraft)" = true
-          gh release upload "v${VERSION}" server/jazz-tools-linux-x64 server/jazz-tools-linux-arm64 server/SHA256SUMS
+          (cd rivet && sha256sum -c jazz-rivet-linux-x64.sha256)
+          gh release upload "v${VERSION}" server/jazz-tools-linux-x64 server/jazz-tools-linux-arm64 server/SHA256SUMS rivet/jazz-rivet-linux-x64{,.sha256}
 
   publish:
     name: Publish the prerelease
@@ -663,7 +671,7 @@ jobs:
         run: |
           set -euo pipefail
           assets=$(gh release view "v${VERSION}" --json assets --jq '.assets[].name')
-          for asset in jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS; do
+          for asset in jazz-tools-linux-x64 jazz-tools-linux-arm64 SHA256SUMS jazz-rivet-linux-x64 jazz-rivet-linux-x64.sha256; do
             grep -qx "${asset}" <<<"${assets}" || { echo "::error::missing ${asset}"; exit 1; }
           done
           gh release edit "v${VERSION}" --draft=false --prerelease --latest=false

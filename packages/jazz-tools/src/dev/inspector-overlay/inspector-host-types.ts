@@ -11,11 +11,20 @@ export type InspectorHostConfig = Pick<
   | "appId"
   | "accountId"
   | "accountRegistryAuthority"
+  | "localFirstFounding"
   | "serverUrl"
   | "env"
   | "driver"
   | "runtimeSources"
-> & { jwtToken: string };
+> & {
+  jwtToken: string;
+  /**
+   * The Ed25519 copy of a composite `jwtToken`, which a runtime opens its
+   * local database with (see `authorTokenFor`): kept in the host's realm
+   * only, so handed over with the token.
+   */
+  authorToken?: string;
+};
 
 /** Active subscription as sent to the overlay — the trace minus the JS stack. */
 export type InspectorSubscription = Omit<ActiveQuerySubscriptionTrace, "stack">;

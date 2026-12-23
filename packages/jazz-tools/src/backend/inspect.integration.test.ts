@@ -9,6 +9,7 @@ import { testApp } from "../testing/index.js";
 import {
   createJazz,
   memory,
+  files,
   sqlite,
   type InspectEvent,
   type InspectGrant,
@@ -148,6 +149,20 @@ async function refused(
   return { status: answered.status, ...(await answered.json()) };
 }
 
+/**
+ * The database of a client of `jazz` in this process (backend authority),
+ * closed after the test, before `jazz`.
+ */
+async function backendDb(
+  jazz: Jazz,
+  appInput: Parameters<typeof createJazz>[0]["app"] = app,
+  rules: Parameters<typeof createJazz>[0]["permissions"] = permissions,
+) {
+  const client = await jazz.createClient({ app: appInput, permissions: rules });
+  cleanups.push(() => client.close());
+  return client.db;
+}
+
 async function accountOf(jazz: Jazz, userId: string): Promise<string> {
   return jazz.createAccountFor(userId);
 }
@@ -156,17 +171,18 @@ async function accountOf(jazz: Jazz, userId: string): Promise<string> {
 async function seed(jazz: Jazz) {
   const alice = await accountOf(jazz, "alice");
   const bob = await accountOf(jazz, "bob");
-  const a = await jazz.db
+  const db = await backendDb(jazz);
+  const a = await db
     .insert(app.todos, {
       title: "alice's",
       owner: alice,
       secretNote: "a-secret",
     })
     .wait({ tier: "global" });
-  const b = await jazz.db
+  const b = await db
     .insert(app.todos, { title: "bob's", owner: bob, secretNote: "b-secret" })
     .wait({ tier: "global" });
-  await jazz.db.insert(app.notes, { body: "hidden from everyone" }).wait({ tier: "global" });
+  await db.insert(app.notes, { body: "hidden from everyone" }).wait({ tier: "global" });
   return { alice, bob, aliceTodo: a.id, bobTodo: b.id };
 }
 
@@ -454,6 +470,15 @@ describe("Inspector reads", () => {
     expect(await ok(api(jazz, { op: "sessions" }, STAFF))).toEqual({
       scope: "this backend instance",
       sessions: [],
+      // No device account yet: a new app's stage is decided at its first sign-in.
+      deviceAccountKeyCounts: { total: 0, published: 0, unpublished: 0, classicalKeys: "accept" },
+      encryptionKeyCounts: {
+        total: 0,
+        published: 0,
+        unpublished: 0,
+        unverified: 0,
+        classicalKeys: "accept",
+      },
     });
   });
 
@@ -502,6 +527,7 @@ describe("Inspector UI", () => {
     await writeFile(join(dir, "backend.html"), "<!doctype html><title>Inspector</title>");
     await writeFile(join(dir, "embedded.html"), "overlay");
     await writeFile(join(dir, "assets", "app-abc.js"), "console.log(1)");
+    await writeFile(join(dir, "assets", "runtime-abc.gz"), "gzipped");
     await writeFile(join(dir, "secret.txt"), "nope");
     const serve = createInspectorUi(dir);
     const request = new Request("http://localhost:3000/jazz/inspect/");
@@ -517,6 +543,13 @@ describe("Inspector UI", () => {
     const asset = (await serve(request, "/assets/app-abc.js"))!;
     expect(asset.headers.get("content-type")).toMatch(/^text\/javascript/);
     expect(asset.headers.get("cache-control")).toContain("immutable");
+
+    // The overlay unzips its runtime itself: a `Content-Encoding` would have a
+    // host that wraps the response compress it a second time.
+    const runtime = (await serve(request, "/assets/runtime-abc.gz"))!;
+    expect(runtime.headers.get("content-type")).toBe("application/gzip");
+    expect(runtime.headers.get("content-encoding")).toBeNull();
+    expect(await runtime.text()).toBe("gzipped");
 
     // The overlay page: framed by this origin's pages, nobody else's.
     const overlay = (await serve(request, "/embedded.html"))!;
@@ -621,7 +654,7 @@ describe("Inspector writes", () => {
       ),
     );
     expect(done.ids).toHaveLength(2);
-    const titles = (await jazz.db.all(app.todos)).map((todo) => todo.title).sort();
+    const titles = (await (await backendDb(jazz)).all(app.todos)).map((todo) => todo.title).sort();
     expect(titles).toEqual(["added", "alice's", "fixed"]);
     await ok(
       api(
@@ -630,10 +663,9 @@ describe("Inspector writes", () => {
         STAFF_WRITER,
       ),
     );
-    expect((await jazz.db.all(app.todos)).map((todo) => todo.title).sort()).toEqual([
-      "added",
-      "alice's",
-    ]);
+    expect((await (await backendDb(jazz)).all(app.todos)).map((todo) => todo.title).sort()).toEqual(
+      ["added", "alice's"],
+    );
     expect(events.filter((event) => event.op === "write" && !event.error)).toEqual([
       expect.objectContaining({
         by: "ops@example.com",
@@ -871,7 +903,7 @@ describe("agent tokens", () => {
     const options = (inspector: Parameters<typeof createJazz>[0]["inspector"] = {}) => ({
       app,
       permissions,
-      store: sqlite({ path: dir }),
+      store: sqlite({ path: dir, blobs: files() }),
       authenticate,
       inspect: staffOnly,
       inspector: { audit: () => {}, ...inspector },
@@ -1022,11 +1054,11 @@ describe("agent tokens", () => {
   it("survive a restart of a SQLite store, and need a secret where the store has none", async () => {
     const dir = await mkdtemp(join(tmpdir(), "jazz-inspect-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
-    const once = await start({ store: sqlite({ path: dir }) });
+    const once = await start({ store: sqlite({ path: dir, blobs: files() }) });
     const { token } = await mint(once.jazz);
     expect(((await stat(join(dir, "inspect-token-secret"))).mode & 0o777).toString(8)).toBe("600");
     await once.jazz.close();
-    const again = await start({ store: sqlite({ path: dir }) });
+    const again = await start({ store: sqlite({ path: dir, blobs: files() }) });
     expect(await ok(api(again.jazz, { op: "whoami" }, bearer(token)))).toMatchObject({
       via: "token",
     });
@@ -1243,7 +1275,9 @@ describe("Viewing as a user whose permissions read claims", () => {
     cleanups.push(() => jazz.close());
     const worker = await accountOf(jazz, "worker");
     await accountOf(jazz, "manager");
-    await jazz.db
+    await (
+      await backendDb(jazz, claimsApp, claimsPermissions)
+    )
       .insert(claimsApp.expenses, { title: "the worker's", owner: worker })
       .wait({ tier: "global" });
     return { jazz, worker };
@@ -1342,7 +1376,8 @@ describe("Large values through the Inspector (#5202)", () => {
     });
     cleanups.push(() => jazz.close());
     const data = new Uint8Array(600 * 1024).map((_, index) => index % 251);
-    const { id } = await jazz.db
+    const db = await backendDb(jazz, filesApp, filesPermissions);
+    const { id } = await db
       .insert(filesApp.files, { name: "photo.jpg", data })
       .wait({ tier: "global" });
 
@@ -1381,5 +1416,59 @@ describe("Large values through the Inspector (#5202)", () => {
     expect(
       (await ok(api(jazz, { op: "get", table: "files", id, column: "name" }, STAFF))).value,
     ).toBe("photo.jpg");
+  });
+});
+
+describe("explain through an inherited clause", () => {
+  const nestedApp = testApp({
+    tables: {
+      projects: { columns: { owner: "uuid" } },
+      tasks: {
+        columns: { title: "string", projectId: "uuid" },
+        relations: { project: { rel: "projects", column: "projectId" } },
+      },
+    },
+  });
+  const nestedPermissions = {
+    format: 1,
+    tables: {
+      projects: { read: "owner = session.user" },
+      tasks: { read: "allowedTo.read(project)" },
+    },
+  };
+
+  it("names the parent row each row points to, and its own verdict", async () => {
+    const jazz = await createJazz({
+      app: nestedApp,
+      permissions: nestedPermissions,
+      store: memory(),
+      authenticate,
+      inspect: staffOnly,
+    });
+    cleanups.push(() => jazz.close());
+    const alice = await accountOf(jazz, "alice");
+    const bob = await accountOf(jazz, "bob");
+    const db = await backendDb(jazz, nestedApp, nestedPermissions);
+    const mine = await db.insert(nestedApp.projects, { owner: alice }).wait({ tier: "global" });
+    const theirs = await db.insert(nestedApp.projects, { owner: bob }).wait({ tier: "global" });
+    await db
+      .insert(nestedApp.tasks, { title: "mine", projectId: mine.id })
+      .wait({ tier: "global" });
+    await db
+      .insert(nestedApp.tasks, { title: "theirs", projectId: theirs.id })
+      .wait({ tier: "global" });
+
+    const answer = await ok(
+      api(
+        jazz,
+        { op: "explain", query: { table: "tasks", orderBy: [["title", "asc"]] }, as: "alice" },
+        STAFF,
+      ),
+    );
+    expect(answer.inherited[0]).toMatchObject({ table: "projects", column: "projectId" });
+    expect(answer.rows.map((row: any) => [row.row.title, row.allowed, row.via[0]])).toEqual([
+      ["mine", true, { id: mine.id, allowed: true, by: [0] }],
+      ["theirs", false, { id: theirs.id, allowed: false, by: [] }],
+    ]);
   });
 });
