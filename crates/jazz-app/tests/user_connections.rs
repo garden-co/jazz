@@ -1,0 +1,358 @@
+//! A trusted backend client's users (`for_user`): each has a store and a
+//! connection of their own, which the server admits as that user.
+//!
+//! ```text
+//! job ─────────────── the job's store ──┐
+//! job.for_user("a") ─ A's store ────────┼──► the main backend ──► core
+//! job.for_user("b") ─ B's store ────────┘
+//! ```
+//!
+//! They close once unused for `UserConnections::idle`, and at most
+//! `UserConnections::max` are open.
+
+#[allow(dead_code)]
+#[path = "bindings/guarded.rs"]
+mod guarded;
+#[allow(dead_code)]
+mod relay;
+
+use std::future::Future;
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use guarded::{NewNote, notes};
+use jazz_app_support::{
+    AppFiles, AppId, Auth, Backend, Config, DurabilityTier, Error, Jazz, ObjectId, ReadTier,
+    Storage, TokenReason, UserConnectionLimitKind, UserConnections,
+};
+use jazz_server::JazzServer;
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/guarded");
+/// Longer than any test may run: what ends was not ended by its limit.
+const LONG: Duration = Duration::from_secs(600);
+const SOON: Duration = Duration::from_millis(20);
+
+fn files() -> AppFiles {
+    AppFiles::read(FIXTURE).unwrap()
+}
+
+fn token(token: &'static str) -> impl jazz_app_support::TokenProvider + 'static {
+    move |_: TokenReason| async move { Ok(Some(token.to_owned())) }
+}
+
+struct World {
+    app: AppId,
+    relay: relay::Relay,
+    a: Jazz,
+    b: Jazz,
+    backend: Jazz,
+    _server: JazzServer,
+}
+
+impl World {
+    async fn start() -> Self {
+        let app = AppId::random();
+        let server = JazzServer::builder()
+            .with_app_id(app)
+            .start()
+            .await
+            .unwrap();
+        let backend = Backend::new(
+            server.backend_secret(),
+            server.admin_secret(),
+            "notes-service",
+        );
+        let config = Config::new(app).server(server.base_url()).backend(backend);
+        let backend = Jazz::open(files(), config).await.unwrap();
+        let relay = relay::start(
+            &server.base_url(),
+            app,
+            server.backend_secret(),
+            server.admin_secret(),
+            backend.bundle().unwrap(),
+        )
+        .await;
+        let user = |bearer: &'static str| {
+            let config = Config::new(app)
+                .server(&relay.endpoint)
+                .user(Auth::bearer(token(bearer)));
+            Jazz::open(files(), config)
+        };
+        let (a, b) = (
+            user("token-a").await.unwrap(),
+            user("token-b").await.unwrap(),
+        );
+        Self {
+            app,
+            relay,
+            a,
+            b,
+            backend,
+            _server: server,
+        }
+    }
+
+    async fn job(&self, connections: UserConnections) -> Jazz {
+        self.job_with(connections, Storage::Memory).await
+    }
+
+    async fn job_with(&self, connections: UserConnections, storage: Storage) -> Jazz {
+        let config = Config::new(self.app)
+            .server(&self.relay.endpoint)
+            .credential(token("machine-trusted"))
+            .storage(storage)
+            .user_connections(connections);
+        Jazz::open(files(), config).await.unwrap()
+    }
+
+    async fn end(self, job: Jazz) {
+        job.shutdown().await.unwrap();
+        self.a.shutdown().await.unwrap();
+        self.b.shutdown().await.unwrap();
+        self.backend.shutdown().await.unwrap();
+    }
+}
+
+async fn acting_for(job: &Jazz, user: &str) -> Jazz {
+    job.for_user(user, serde_json::Value::Null).await.unwrap()
+}
+
+fn owner(user: &Jazz) -> ObjectId {
+    ObjectId::from_uuid(user.account().unwrap().0)
+}
+
+async fn bodies(jazz: &Jazz) -> Vec<String> {
+    let rows = jazz.all_with(notes::query(), ReadTier::Remote).await;
+    let mut bodies: Vec<String> = rows.unwrap().into_iter().map(|note| note.body).collect();
+    bodies.sort();
+    bodies
+}
+
+/// Until `check` holds; the test's own limit is only a backstop.
+async fn until<F: Future<Output = bool>>(what: &str, mut check: impl FnMut() -> F) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !check().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("never: {what}"));
+}
+
+async fn open(job: &Jazz) -> usize {
+    job.open_user_connections().await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_users_connection_closes_unused_and_opens_again_on_the_next_use() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(SOON)).await;
+    let as_a = acting_for(&job, "a").await;
+    let own = owner(&world.a);
+    as_a.insert(NewNote::new(own, "one")).await.unwrap();
+    as_a.wait_for_sync().await.unwrap();
+    assert_eq!(bodies(&as_a).await, ["one"]);
+    until("closed", async || open(&job).await == 0).await;
+
+    let durable = world.a.durable(DurabilityTier::GlobalServer);
+    durable.insert(NewNote::new(own, "two")).await.unwrap();
+    assert_eq!(bodies(&as_a).await, ["one", "two"]);
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_or_an_open_transaction_keeps_it_open() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(SOON)).await;
+    let as_a = acting_for(&job, "a").await;
+    let as_b = acting_for(&job, "b").await;
+    let mut live = as_a.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    // B's closes, long after A's would have.
+    bodies(&as_b).await;
+    until("only A's is open", async || open(&job).await == 1).await;
+    tokio::time::sleep(SOON * 5).await;
+    assert_eq!(open(&job).await, 1);
+    // Still followed.
+    let durable = world.a.durable(DurabilityTier::GlobalServer);
+    durable
+        .insert(NewNote::new(owner(&world.a), "live"))
+        .await
+        .unwrap();
+    live.next().await.unwrap().unwrap();
+
+    let transaction = as_a.begin_transaction().await.unwrap();
+    drop(live);
+    tokio::time::sleep(SOON * 5).await;
+    assert_eq!(open(&job).await, 1);
+    transaction.rollback().await.unwrap();
+    until("closed", async || open(&job).await == 0).await;
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_write_is_reported_also_once_the_connection_closed() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(SOON)).await;
+    let mut errors = job.mutation_errors().await.unwrap();
+    let as_b = acting_for(&job, "b").await;
+    as_b.insert(NewNote::new(owner(&world.a), "not B's"))
+        .await
+        .unwrap();
+    // To the trusted client's listener, to the next wait, and in its status.
+    tokio::time::timeout(Duration::from_secs(30), errors.next())
+        .await
+        .unwrap()
+        .unwrap();
+    until("closed", async || open(&job).await == 0).await;
+    let refused = as_b.wait_for_sync().await;
+    assert!(
+        matches!(&refused, Err(Error::WriteRejected { code, .. }) if code == "permission_denied"),
+        "{refused:?}"
+    );
+    as_b.wait_for_sync().await.unwrap();
+    until("counted", async || {
+        let status = job.sync_status();
+        status.rejected == 1 && status.pending_uploads == 0
+    })
+    .await;
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_the_limit_a_read_waits_for_a_connection_and_then_fails() {
+    let world = World::start().await;
+    let full = UserConnections::default().idle(LONG).max(1);
+    let job = world.job(full.wait(Duration::from_millis(50))).await;
+    let as_a = acting_for(&job, "a").await;
+    let as_b = acting_for(&job, "b").await;
+    let mut live = as_a.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    let limited = as_b.all(notes::query()).await;
+    let Err(Error::UserConnectionLimit(limit)) = &limited else {
+        panic!("{limited:?}");
+    };
+    assert_eq!(limit.limit, UserConnectionLimitKind::Total);
+    assert_eq!((limit.max, limit.code()), (1, "user_connection_limit"));
+    assert_eq!(limit.setting(), "UserConnections::max");
+    drop(live);
+    until("a place comes free", async || {
+        as_b.all(notes::query()).await.is_ok()
+    })
+    .await;
+    job.shutdown().await.unwrap();
+
+    // With time to wait, the same read is answered once one comes free.
+    let job = world.job(full.wait(LONG)).await;
+    let as_a = acting_for(&job, "a").await;
+    let as_b = acting_for(&job, "b").await;
+    let mut live = as_a.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    let reading = tokio::spawn(async move { as_b.all(notes::query()).await });
+    drop(live);
+    assert_eq!(reading.await.unwrap().unwrap(), vec![]);
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_user_may_have_only_so_many() {
+    let world = World::start().await;
+    let one_each = UserConnections::default()
+        .idle(LONG)
+        .max_per_user(1)
+        .wait(Duration::from_millis(50));
+    let job = world.job(one_each).await;
+    let as_a = acting_for(&job, "a").await;
+    let mut live = as_a.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    let elsewhere = job
+        .for_user("a", serde_json::json!({ "room": "b" }))
+        .await
+        .unwrap();
+    let limited = elsewhere.all(notes::query()).await;
+    let Err(Error::UserConnectionLimit(limit)) = &limited else {
+        panic!("{limited:?}");
+    };
+    assert_eq!(limit.limit, UserConnectionLimitKind::PerUser);
+    assert_eq!(limit.setting(), "UserConnections::max_per_user");
+    // Nobody else is held up.
+    assert_eq!(bodies(&acting_for(&job, "b").await).await, [""; 0]);
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_write_uploads_once_a_connection_comes_free_and_before_close_ends() {
+    let world = World::start().await;
+    let full = UserConnections::default().idle(LONG).max(1).wait(LONG);
+    let job = world.job(full).await;
+    let as_a = acting_for(&job, "a").await;
+    let as_b = acting_for(&job, "b").await;
+    let mut live = as_a.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    let own = owner(&world.b);
+    as_b.insert(NewNote::new(own, "queued")).await.unwrap();
+    until("counted", async || job.sync_status().pending_uploads == 1).await;
+    // A wait on it ends in time, and doesn't take it back.
+    let waited = tokio::time::timeout(Duration::from_millis(50), as_b.wait_for_sync()).await;
+    assert!(waited.is_err(), "{waited:?}");
+    drop(live);
+    as_b.wait_for_sync().await.unwrap();
+    assert_eq!(bodies(&world.b).await, ["queued"]);
+
+    // `close` has queued writes go before subscriptions.
+    let mut live = as_b.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    as_a.insert(NewNote::new(owner(&world.a), "at close"))
+        .await
+        .unwrap();
+    job.close(LONG).await.unwrap();
+    assert_eq!(bodies(&world.a).await, ["at close"]);
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_counts_a_users_unsent_write_also_with_a_persistent_store() {
+    let world = World::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::Dir(dir.path().to_owned());
+    let job = world.job_with(UserConnections::default(), storage).await;
+    let as_a = acting_for(&job, "a").await;
+    job.disconnect().await.unwrap();
+    as_a.insert(NewNote::new(owner(&world.a), "unsent"))
+        .await
+        .unwrap();
+    let closed = job.close(Duration::from_millis(50)).await;
+    assert!(
+        matches!(closed, Err(Error::Unsynced { pending: 1 })),
+        "{closed:?}"
+    );
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_local_first_read_waits_for_the_server_but_not_for_a_dead_link() {
+    let world = World::start().await;
+    let durable = world.a.durable(DurabilityTier::GlobalServer);
+    durable
+        .insert(NewNote::new(owner(&world.a), "there"))
+        .await
+        .unwrap();
+    let job = world.job(UserConnections::default().idle(SOON)).await;
+    let as_a = acting_for(&job, "a").await;
+    let local_first = || as_a.all_with(notes::query(), ReadTier::LocalFirst);
+    assert_eq!(local_first().await.unwrap().len(), 1);
+    until("closed", async || open(&job).await == 0).await;
+    // Opened again, it waits again.
+    assert_eq!(local_first().await.unwrap().len(), 1);
+    until("closed", async || open(&job).await == 0).await;
+    world.relay.set_unreachable(true);
+    let started = std::time::Instant::now();
+    assert_eq!(local_first().await.unwrap(), vec![]);
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    world.relay.set_unreachable(false);
+    world.end(job).await;
+}

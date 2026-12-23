@@ -170,8 +170,8 @@ impl Jazz {
     /// The client a backend's endpoint acts for its users with
     /// (`Endpoint::for_user`), as `createJazz`'s backend session:
     /// its link states only the backend's secret and the bundle it is pinned
-    /// to, so the core trusts it to act for the sessions its calls name, and
-    /// its schema carries the permissions, so their reads evaluate here too.
+    /// to, so the core trusts it to open connections for the sessions its calls
+    /// name.
     #[cfg_attr(not(feature = "unstable-endpoint"), allow(dead_code))]
     pub(crate) async fn open_for_users(&self) -> Result<Self> {
         let Some((files, config)) = self.info.opened_with.clone() else {
@@ -719,9 +719,9 @@ impl Jazz {
     /// provider's own threads or tasks.
     ///
     /// On a handle acting for a user ([`Jazz::for_user`], or
-    /// `Endpoint::for_user`) it does nothing: the client it shares stops
-    /// with the trusted client's own `shutdown` or `close`, or with
-    /// `Endpoint::shutdown`.
+    /// `Endpoint::for_user`) it does nothing: the user's connection closes
+    /// once unused ([`crate::UserConnections::idle`]), and with the trusted
+    /// client's own `shutdown` or `close`, or `Endpoint::shutdown`.
     pub async fn shutdown(&self) -> Result<()> {
         if self.for_user {
             return Ok(());

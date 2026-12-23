@@ -148,6 +148,8 @@ pub use subscription::{Added, Delta, Removed, Rows, Subscription, Updated, Value
 pub use table::{Fields, Implementations, Insert, NoUpdate, Table, Updatable, Update};
 pub use transaction::{OpenTransaction, Transaction};
 pub use users::UserConnections;
+#[doc(hidden)]
+pub use users::confirm_users_write;
 pub use value::{ColumnValue, Json, Timestamp};
 #[doc(hidden)]
 pub use writes::note_committed;

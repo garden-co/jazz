@@ -203,7 +203,7 @@ struct ActingFor {
     first_load: Duration,
     /// Refusals of an earlier client of the same user no
     /// [`JazzClient::wait_for_sync`] reported.
-    unreported: Vec<JazzError>,
+    unreported: Vec<(TransactionId, JazzError)>,
 }
 
 /// Jazz client for building applications.
@@ -276,7 +276,7 @@ struct Shared {
     first_load: Option<Duration>,
     /// Refusals of an earlier client of the same user, oldest first, for
     /// [`JazzClient::wait_for_sync`].
-    unreported: RefCell<std::collections::VecDeque<JazzError>>,
+    unreported: RefCell<std::collections::VecDeque<(TransactionId, JazzError)>>,
     /// Held by each open [`StreamingUpload`].
     uploads_open: Arc<()>,
     /// The upstream link is a trusted backend or admin link, which may
@@ -2633,7 +2633,7 @@ impl JazzClient {
             })
         })?;
         match self.shared.unreported.borrow_mut().pop_front() {
-            Some(refused) => Err(refused),
+            Some((_, refused)) => Err(refused),
             None => Ok(()),
         }
     }
@@ -3046,7 +3046,7 @@ impl JazzClient {
         authenticated_at_ms: u64,
         turn: Rc<dyn ConnectionTurn>,
         first_load: Duration,
-        unreported: Vec<JazzError>,
+        unreported: Vec<(TransactionId, JazzError)>,
     ) -> Result<JazzClient> {
         self.shared.ensure_open()?;
         let Some(OpenedWith { context, connector }) = &self.shared.opened_with else {
@@ -3132,15 +3132,36 @@ impl JazzClient {
     /// nothing is pending: for the next client of the same user. Not public
     /// API.
     #[doc(hidden)]
-    pub async fn take_unreported_refusals(&self) -> Vec<JazzError> {
-        let mut refusals = Vec::new();
-        while let Err(error) = self.wait_for_sync().await {
-            if !error.is_transaction_rejection() {
-                break;
+    pub async fn take_unreported_refusals(&self) -> Vec<(TransactionId, JazzError)> {
+        let mut refusals: Vec<_> = self.shared.unreported.borrow_mut().drain(..).collect();
+        let Ok(db) = self.db() else {
+            return refusals;
+        };
+        for seq in db.unreported_rejections() {
+            let state = self.shared.state.borrow();
+            let id = state.writes.iter().find(|(_, of)| **of == seq);
+            let Some(id) = id.map(|(id, _)| *id) else {
+                continue;
+            };
+            drop(state);
+            if let Err(error) = self
+                .wait_for_transaction(id, DurabilityTier::GlobalServer)
+                .await
+                && error.is_transaction_rejection()
+            {
+                refusals.push((id, error));
             }
-            refusals.push(error);
         }
         refusals
+    }
+
+    /// Takes the refusal of `id` that an earlier client of this user left
+    /// unreported. Not public API.
+    #[doc(hidden)]
+    pub fn take_unreported(&self, id: TransactionId) -> Option<JazzError> {
+        let mut unreported = self.shared.unreported.borrow_mut();
+        let at = unreported.iter().position(|(of, _)| *of == id)?;
+        unreported.remove(at).map(|(_, refused)| refused)
     }
 
     /// `opts` with this client's wait for the server on a local-first read

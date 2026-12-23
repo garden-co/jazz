@@ -262,12 +262,18 @@ impl Jazz {
     /// exactly `claims` (`{}` for `Value::Null`). `user_id` is the id the
     /// main backend's `authenticate` names them by.
     ///
-    /// Their writes are checked by the core, against the permissions the
-    /// main backend serves. Their reads are evaluated by this client,
-    /// against the permissions it was opened with (as TS's): open it with
-    /// the app's published `jazz.permissions.json`. A main backend that
-    /// names the bundle it serves (`X-Jazz-Bundle` on `backend/admit`) is
-    /// checked: with other permissions, `for_user` fails with
+    /// Reads and writes go over a connection of the user's own, which the
+    /// server admits as them and answers by the permissions the main
+    /// backend serves. Handles for the same user and claims share it, with
+    /// a store in memory; it closes when unused
+    /// ([`crate::UserConnections`]). As that store starts empty, a
+    /// local-first read that names no wait waits up to 5 s for the server.
+    /// Writes not yet uploaded are lost if the process stops:
+    /// [`Jazz::wait_for_sync`] or [`Jazz::durable`] wait for them.
+    ///
+    /// Open the client with the app's published `jazz.permissions.json`: a
+    /// main backend names the bundle it serves (`X-Jazz-Bundle` on
+    /// `backend/admit`), and with other permissions `for_user` fails with
     /// [`Error::BundleMismatch`] naming both bundles (jazz#5808).
     ///
     /// Never creates an account: a user who has none yet fails with

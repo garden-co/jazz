@@ -235,7 +235,9 @@ const rows = useAll(app.todos, {
 - Queries with an `offset` read the server's page while waiting, because a partly synced cache
   would apply the offset to the wrong rows. On timeout they show the cached page.
 - With an explicit `tier: "local-first"` the default is `0`, plain `"local-first"`. A browser or
-  React Native read that names no tier defaults to `5000` when a server is configured; pass
+  React Native read that names no tier defaults to `5000` when a server is configured. So does a
+  `"local-first"` read through a backend's
+  [`client.forUser()`](/docs/setup/backend-client#connections-for-users). In either case, pass
   `firstLoadRemoteWaitMs: 0` to show local data at once. TypeScript rejects the option on a `"remote"` read, which
   always waits for the server (plain JavaScript callers have it ignored).
 

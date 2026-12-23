@@ -4818,8 +4818,7 @@ export class Db {
    * A client returns only the rows the server's answer lists. It refuses,
    * with an error naming https://github.com/garden-co/jazz/issues/6702, a
    * read that includes or nests related rows, filters through another table,
-   * aggregates or flat-joins, or is made for another user
-   * (`client.forUser()`), and one its server is too old to answer. A Db
+   * aggregates or flat-joins, and one its server is too old to answer. A Db
    * with no server (`serverUrl`) refuses every read of the past.
    *
    * @param asOf A `Date`, or Unix milliseconds.

@@ -72,7 +72,9 @@ Remote reads and your own writes:
 A local-first read accepts an optional `firstLoadRemoteWaitMs` that bounds how long
 its first result may wait for the server. With an explicit `tier: "local-first"` the default is `0`,
 plain `"local-first"`. A browser or React Native read that names no tier defaults to `5000` when a
-server is configured; pass `firstLoadRemoteWaitMs: 0` to show local data at once. TypeScript rejects
+server is configured, and so does a `"local-first"` read through a backend's
+[`client.forUser()`](/docs/setup/backend-client#connections-for-users), whose store starts empty.
+Pass `firstLoadRemoteWaitMs: 0` to show local data at once. TypeScript rejects
 the option with `"remote"` (JavaScript callers have it ignored).
 
 Only the initial load waits: a one-shot read, or a subscription's first callback. While the client

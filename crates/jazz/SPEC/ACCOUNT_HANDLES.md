@@ -297,8 +297,10 @@ backend authority in its `db`. `jazz.sessionFor(request)` asks the app's
 through the core registry; `client.forUser(session)` creates an immutable
 policy scope for it; the backend does not verify external JWTs itself (an app can use
 `fromJWT` as its `authenticate`). External JWT claims cannot choose an account.
-It creates no separate runtime and does not change the backend's selected
-account. These operations do not switch the shared owner to serve concurrent
+The scope reads and writes through a store and a connection of its own, which
+states the session under the backend's credential and which the core admits as
+that user; handles for one user, login and claims share it, and it closes when
+unused. It does not change the backend's selected account. These operations do not switch the shared owner to serve concurrent
 requests. `await client.withAttribution(session)` retains backend permissions with
 that user's authorship. A trusted remote client can use the same original
 request session in the process that verified it. The app ID returned on

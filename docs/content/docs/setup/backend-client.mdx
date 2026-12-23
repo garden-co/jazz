@@ -143,7 +143,7 @@ fresh token. Jazz calls it for every request and socket, so short-lived tokens j
     </include>
 
     A backend client needs your app's `jazz.permissions.json`, as TypeScript's `createJazzClient`
-    takes `permissions`: it checks the users it acts for by them. The generated `jazz_app::open`
+    takes `permissions`: they must be the ones your main backend serves. The generated `jazz_app::open`
     embeds only the schema, so open with
     `Jazz::open(AppFiles::new(jazz_app::APP, None).with_permissions(…), config)`.
 
@@ -195,9 +195,8 @@ fresh token. Jazz calls it for every request and socket, so short-lived tokens j
 lost, and `close()` rejects saying how many; `close({ timeoutMs: 0 })` closes at once and accepts
 that. Exiting the process without `close()` loses them too, so always await it before a script
 ends. Each token
-needs at least 60 seconds of validity left when Jazz uses it; one closer to expiry is refused. Each
-identity can hold at most 4 sync sockets at a time for now, so keep to four workers per trusted
-identity.
+needs at least 60 seconds of validity left when Jazz uses it; one closer to expiry is refused. A
+trusted client also holds one connection for [each user it acts for](#connections-for-users).
 While your main backend is unreachable, `createJazzClient` waits without logging anything, so give a job
 its own timeout.
 
@@ -275,8 +274,9 @@ to `await client.forUser(session)` to preserve the login and claims.
   permissions see exactly the `claims` you pass as the user's claims, and `{}` when you pass none.
 - If your main backend refuses the identity, for example because it was revoked, `forUser`
   rejects with an error whose `status` is 403.
-- The user's reads are checked by the client itself, against the `permissions` you opened it
-  with, so they must match the `jazz.permissions.json` your main backend serves. The client
+- The user's reads and writes go over a [connection of their own](#connections-for-users), and the
+  server applies your permissions to them, as it does for the user's browser. The `permissions` you
+  opened the client with must match the `jazz.permissions.json` your main backend serves. The client
   checks this: if its app and permissions make a different bundle from the one your main backend
   publishes, `forUser` rejects with `code: "bundle_mismatch"`, naming both bundle ids. Redeploy
   the client with the current `jazz.generated.ts` and `jazz.permissions.json`. The client's own
@@ -284,6 +284,59 @@ to `await client.forUser(session)` to preserve the login and claims.
 - Only a trusted client has `forUser`. On a scoped client it throws, because that client already
   acts as its user. In your main backend itself, pass `forUser` the session `jazz.sessionFor(request)` names.
   For a user your code already verified, use `client.forUser({ userId, claims })`.
+
+### Connections for users
+
+`forUser` reads and writes over its own connection as that user, with its own store in memory.
+Handles for the same user, login and claims share one connection.
+
+- **It closes when unused.** 30 seconds after its last use the connection closes and its store is
+  dropped. The next read or write opens it again. A live read, an open transaction or an upload the
+  server hasn't answered keeps it open. In TypeScript, `await db.shutdown()` on the last handle for
+  a user closes it sooner; it never ends the reads of another handle.
+- **A first read waits for the server.** The store starts empty, so a `"local-first"` read, or a
+  live read's first callback, waits up to 5 seconds for the server's answer. Pass
+  `firstLoadRemoteWaitMs` for another limit, or `0` to answer from the store at once. When the
+  connection is down, the read returns local data without waiting. For a user this process hasn't
+  read before, that is an empty list, and nothing marks it as incomplete. Use the default
+  `"remote"` tier when you need to know that the server answered.
+- **Their number is limited.** A client keeps at most 256 users' connections open, and 16 for one
+  user (who has more than one only with different claims). At the limit, the one unused for longest
+  closes for the next user. When all are in use, a read waits up to 5 seconds for one, then fails
+  with a `UserConnectionLimitError` (`code: "user_connection_limit"`; `Error::UserConnectionLimit`
+  in Rust), whose `setting` names the option that raises the limit.
+- **Writes never fail at the limit.** They queue until a connection is free. Queued writes, like
+  any of a user's writes that haven't uploaded, are held in memory only, also with a persistent
+  driver: they're lost if the process stops first. To be certain, wait for the write with a timeout:
+  `await db.insert(...).wait({ tier: "global", timeoutMs: 10_000 })`. A wait that times out leaves
+  the write queued. `session.close()` waits for users' writes as for the client's own, and rejects
+  with how many didn't arrive.
+- **`db.getSyncStatus()` counts them.** On the client's own `db`, `pendingUploads` includes its users'
+  writes.
+
+Set the limits where you open the client, with `createJazzClient` or `jazz.createClient`:
+
+```ts
+const session = await createJazzClient({
+  app,
+  permissions,
+  serverUrl: "https://my-app.com/jazz",
+  driver: { type: "memory" },
+  credential: githubOidcToken,
+  userConnections: {
+    idleMs: 30_000, // how long an unused connection stays open
+    max: 256, // open connections, for all users
+    maxPerUser: 16, // open connections for one user
+    waitMs: 5_000, // how long a read waits when all are in use
+  },
+});
+```
+
+In Rust, pass `UserConnections::default().max(64)` and its other setters to
+`Config::user_connections`. The Go client uses the defaults.
+
+The server accepts 1,024 connections in all, browsers and apps included. When more than a few
+backend processes act for users, lower `max` so that together they stay well below that.
 
 ### Recording authorship with backend authority
 

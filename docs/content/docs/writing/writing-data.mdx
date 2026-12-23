@@ -706,7 +706,7 @@ nor keeps them for later listeners.
 </include>
 
 On a server, `client.db`, `client.forUser()` and `client.withAttribution()` from one client of your
-Jazz (`jazz.createClient()`) share one runtime, but each rejection goes only to the `Db` that
+Jazz (`jazz.createClient()`) report rejections separately: each goes only to the `Db` that
 made the write. `client.db` and other
 backend-wide `Db`s, which all write as the backend, share theirs. A per-request handler never sees
 another user's rejection, even one from another request by the same user, so it can forward what it

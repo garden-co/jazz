@@ -11,7 +11,8 @@ export interface UserConnectionOptions {
    * How many users' connections this client keeps open at most (default
    * 256). At the limit, the one unused for longest closes for the next user.
    * Each holds a store in memory and counts toward the connections the
-   * server accepts.
+   * server accepts (1,024 in all): lower it when more than a few processes
+   * act for users of one app.
    */
   max?: number;
   /**

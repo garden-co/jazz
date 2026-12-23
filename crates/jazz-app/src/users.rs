@@ -12,8 +12,8 @@ use futures_util::FutureExt as _;
 use futures_util::future::LocalBoxFuture;
 use jazz::db::UploadStatus;
 use jazz::tools::{
-    ConnectionTurn, JazzClient, JazzError, MutationError, ReadGuard, Session, UserConnectionLimit,
-    UserConnectionLimitKind,
+    ConnectionTurn, DurabilityTier, JazzClient, JazzError, MutationError, ReadGuard, Session,
+    TransactionId, UserConnectionLimit, UserConnectionLimitKind,
 };
 use tokio::sync::{Notify, OnceCell, oneshot};
 use tokio::time::Instant;
@@ -814,6 +814,8 @@ const REFUSED_USERS_MAX: usize = 1024;
 const RENEW_AGAIN: Duration = Duration::from_secs(1);
 const RENEW_AGAIN_MAX: Duration = Duration::from_secs(5 * 60);
 
+/// The writes the server refused, and why.
+type Refusals = Vec<(TransactionId, JazzError)>;
 type Opening = Rc<OnceCell<Rc<UserClient>>>;
 
 /// The clients of the users one trusted client acts for, on its thread.
@@ -825,7 +827,7 @@ pub(crate) struct Users {
     settled: RefCell<Option<UploadStatus>>,
     /// Refusals of clients that closed which no `wait_for_sync` reported,
     /// by user, oldest first.
-    refused_writes: RefCell<VecDeque<(String, Vec<JazzError>)>>,
+    refused_writes: RefCell<VecDeque<(String, Refusals)>>,
     /// Users whose session the server refused for good, and how new that
     /// session was: only a newer one shares a client with later handles.
     refused: RefCell<HashMap<String, u64>>,
@@ -897,6 +899,32 @@ pub(crate) fn take_mutation_errors() -> Vec<MutationError> {
         .into_iter()
         .flatten()
         .collect()
+}
+
+/// Waits until the server answered `write`, which a user's client made,
+/// failing if it refused it and nobody heard so yet. One it doesn't know is
+/// long answered. For `jazz-ffi`: not public API.
+#[doc(hidden)]
+pub async fn confirm_users_write(write: TransactionId) -> jazz::tools::Result<()> {
+    let found = with(|users| {
+        let open = users.pool.connections();
+        if let Some(user) = open.iter().find(|user| user.client.committed_here(write)) {
+            return Some(Ok(user.client.clone()));
+        }
+        let refused = open
+            .iter()
+            .find_map(|user| user.client.take_unreported(write));
+        refused.or_else(|| users.take_refusal(write)).map(Err)
+    });
+    match found.flatten() {
+        Some(Ok(client)) => {
+            client
+                .wait_for_transaction(write, DurabilityTier::GlobalServer)
+                .await
+        }
+        Some(Err(refused)) => Err(refused),
+        None => Ok(()),
+    }
 }
 
 /// Users' writes the server hasn't answered.
@@ -1088,7 +1116,7 @@ impl Users {
         self.clients.borrow_mut().remove(&*user.key.borrow());
     }
 
-    fn keep_refusals(&self, key: &str, refusals: Vec<JazzError>) {
+    fn keep_refusals(&self, key: &str, refusals: Refusals) {
         if refusals.is_empty() {
             return;
         }
@@ -1103,11 +1131,19 @@ impl Users {
         kept.push_back((key.to_owned(), refusals));
     }
 
-    fn take_refusals(&self, key: &str) -> Vec<JazzError> {
+    fn take_refusals(&self, key: &str) -> Refusals {
         let mut kept = self.refused_writes.borrow_mut();
         let at = kept.iter().position(|(of, _)| of == key);
         at.and_then(|at| kept.remove(at))
             .map_or_else(Vec::new, |(_, refusals)| refusals)
+    }
+
+    fn take_refusal(&self, write: TransactionId) -> Option<JazzError> {
+        let mut kept = self.refused_writes.borrow_mut();
+        kept.iter_mut().find_map(|(_, refusals)| {
+            let at = refusals.iter().position(|(of, _)| *of == write)?;
+            Some(refusals.remove(at).1)
+        })
     }
 
     fn check_refusals(&self) {
@@ -1168,4 +1204,297 @@ const REFUSED: &str = "\0refused";
 
 fn refused_key(key: &str) -> String {
     format!("{key}{REFUSED}")
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::task::{JoinHandle, LocalSet, spawn_local};
+
+    use super::*;
+
+    type Log = Rc<RefCell<Vec<String>>>;
+
+    /// Records what the pool does with it.
+    struct Fake {
+        user: &'static str,
+        name: &'static str,
+        used: Cell<bool>,
+        carries: Cell<Carries>,
+        log: Log,
+    }
+
+    impl Fake {
+        fn note(&self, what: &str) {
+            self.log.borrow_mut().push(format!("{what} {}", self.name));
+        }
+
+        fn carry(&self, carries: Carries) {
+            self.carries.set(carries);
+            self.used.set(carries > Carries::Nothing);
+        }
+    }
+
+    impl Connection for Fake {
+        fn user(&self) -> &str {
+            self.user
+        }
+        fn in_use(&self) -> bool {
+            self.used.get()
+        }
+        fn carries(&self) -> Carries {
+            self.carries.get()
+        }
+        fn connect(&self) {
+            self.note("open");
+        }
+        fn disconnect(&self) {
+            self.note("suspend");
+        }
+        fn close(self: Rc<Self>) -> LocalBoxFuture<'static, ()> {
+            self.note("close");
+            async {}.boxed_local()
+        }
+    }
+
+    struct Users {
+        pool: Rc<Pool<Fake>>,
+        log: Log,
+    }
+
+    impl Users {
+        fn new(options: UserConnections) -> Self {
+            Self {
+                pool: Pool::new(options),
+                log: Log::default(),
+            }
+        }
+
+        fn add(&self, user: &'static str, name: &'static str) -> (u64, Rc<Fake>) {
+            let one = Rc::new(Fake {
+                user,
+                name,
+                used: Cell::new(false),
+                carries: Cell::new(Carries::Nothing),
+                log: Rc::clone(&self.log),
+            });
+            let id = self.pool.reserve();
+            self.pool.add(id, Rc::clone(&one));
+            (id, one)
+        }
+
+        /// One with a subscription.
+        fn live(&self, user: &'static str) -> (u64, Rc<Fake>) {
+            let (id, one) = self.add(user, user);
+            self.pool.request(id, false);
+            one.carry(Carries::Subscriptions);
+            (id, one)
+        }
+
+        async fn read(&self, id: u64) -> JoinHandle<Granted> {
+            let admission = self.pool.admission(id);
+            let read = spawn_local(async move {
+                match admission {
+                    Ok(guard) => Ok(guard),
+                    Err(waiting) => waiting.await,
+                }
+            });
+            tokio::task::yield_now().await;
+            read
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.borrow().clone()
+        }
+    }
+
+    async fn pass(ms: u64) {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    }
+
+    fn limit(granted: Granted) -> UserConnectionLimit {
+        match granted {
+            Err(JazzError::UserConnectionLimit(limit)) => limit,
+            Err(error) => panic!("{error:?}"),
+            Ok(_) => panic!("granted"),
+        }
+    }
+
+    const S: Duration = Duration::from_secs(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn closes_after_its_last_use_and_never_while_in_use() {
+        LocalSet::new()
+            .run_until(async {
+                let users = Users::new(UserConnections::default());
+                let (id, a) = users.live("a");
+                pass(300_000).await;
+                assert_eq!(users.log(), ["open a"]);
+                a.carry(Carries::Nothing);
+                let reading = users.read(id).await.await.unwrap().ok().unwrap();
+                pass(28_000).await;
+                drop(reading);
+                pass(3_000).await;
+                assert_eq!(users.log(), ["open a", "close a"]);
+                assert_eq!(users.pool.size(), 0);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closes_the_least_recently_used_idle_one_for_the_next_user() {
+        LocalSet::new()
+            .run_until(async {
+                let users = Users::new(UserConnections::default().max(3));
+                let (_, _a) = users.live("a");
+                let (b, _) = users.add("b", "b");
+                let (c, _) = users.add("c", "c");
+                for id in [b, c] {
+                    pass(10).await;
+                    users.pool.request(id, false);
+                }
+                pass(10).await;
+                users.pool.touch(b);
+                let (d, _) = users.add("d", "d");
+                let read = users.read(d).await;
+                assert!(read.await.unwrap().is_ok());
+                assert_eq!(users.log()[3..], ["close c", "open d"]);
+                assert_eq!(users.pool.size(), 3);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_user_at_their_own_limit_holds_up_nobody_else() {
+        LocalSet::new()
+            .run_until(async {
+                let options = UserConnections::default().max(4).max_per_user(1).wait(S);
+                let users = Users::new(options);
+                let (_, first) = users.live("a");
+                let (second, _) = users.add("a", "a2");
+                let read = users.read(second).await;
+                let (b, _) = users.add("b", "b");
+                assert!(users.pool.admission(b).is_ok());
+                let error = limit(read.await.unwrap());
+                assert_eq!(error.limit, UserConnectionLimitKind::PerUser);
+                assert_eq!(error.max, 1);
+                // It left the queue: a place that comes free isn't its.
+                first.carry(Carries::Nothing);
+                pass(100).await;
+                assert_eq!(users.log(), ["open a", "open b"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn serves_those_who_wait_in_order_and_skips_who_left() {
+        LocalSet::new()
+            .run_until(async {
+                let users = Users::new(UserConnections::default().max(1));
+                let (_, a) = users.live("a");
+                let mut reads = Vec::new();
+                for user in ["b", "c", "d"] {
+                    let (id, _) = users.add(user, user);
+                    reads.push(users.read(id).await);
+                }
+                reads.remove(0).abort();
+                pass(1_000).await;
+                a.carry(Carries::Nothing);
+                pass(40).await;
+                assert_eq!(users.log(), ["open a", "close a", "open c"]);
+                // D's turn comes once C's read has ended.
+                drop(reads.remove(0).await.unwrap().ok().unwrap());
+                assert!(reads.remove(0).await.unwrap().is_ok());
+                assert_eq!(users.log()[3..], ["close c", "open d"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_fails_in_time_and_a_write_keeps_its_turn() {
+        LocalSet::new()
+            .run_until(async {
+                let users = Users::new(UserConnections::default().max(1).wait(S * 2));
+                let (_, a) = users.live("a");
+                let (b, _) = users.add("b", "b");
+                users.pool.request(b, true);
+                let asked = Instant::now();
+                let error = limit(users.read(b).await.await.unwrap());
+                assert_eq!(asked.elapsed().as_secs(), 2);
+                assert_eq!(error.limit, UserConnectionLimitKind::Total);
+                pass(60_000).await;
+                assert_eq!(users.log(), ["open a"]);
+                a.carry(Carries::Nothing);
+                pass(40).await;
+                assert_eq!(users.log(), ["open a", "close a", "open b"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reads_that_never_pause_hand_their_place_over_to_a_waiting_write() {
+        LocalSet::new()
+            .run_until(async {
+                let users = Users::new(UserConnections::default().max(2).wait(S));
+                let (reader, _) = users.add("reader", "reader");
+                let reading = users.read(reader).await.await.unwrap().ok().unwrap();
+                let (_, _live) = users.live("live");
+                let (writer, writes) = users.add("writer", "writer");
+                writes.carry(Carries::Writes);
+                users.pool.request(writer, true);
+                // Until then the reader keeps its place, and after that for
+                // the reads under way.
+                pass(980).await;
+                assert!(users.pool.admission(reader).is_ok());
+                pass(60).await;
+                let next = users.read(reader).await;
+                pass(100).await;
+                assert_eq!(users.log(), ["open reader", "open live"]);
+                drop(reading);
+                pass(40).await;
+                assert_eq!(users.log()[2..], ["suspend reader", "open writer"]);
+                writes.carry(Carries::Nothing);
+                assert!(next.await.unwrap().is_ok());
+                assert_eq!(users.log()[4..], ["close writer", "open reader"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn draining_puts_queued_writes_before_subscriptions() {
+        LocalSet::new()
+            .run_until(async {
+                let users = Users::new(UserConnections::default().max(1));
+                let (_, _a) = users.live("a");
+                let (b, writes) = users.add("b", "b");
+                writes.carry(Carries::Writes);
+                users.pool.request(b, true);
+                pass(20_000).await;
+                assert_eq!(users.log(), ["open a"]);
+                users.pool.drain();
+                pass(40).await;
+                assert_eq!(users.log(), ["open a", "suspend a", "open b"]);
+            })
+            .await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_and_going_offline_end_every_wait() {
+        LocalSet::new()
+            .run_until(async {
+                let users = Users::new(UserConnections::default().max(1));
+                let (_, _a) = users.live("a");
+                let (b, _) = users.add("b", "b");
+                // Offline, a read answers from its store.
+                let read = users.read(b).await;
+                users.pool.set_offline(true);
+                assert!(read.await.unwrap().is_ok());
+                users.pool.set_offline(false);
+                assert_eq!(users.log(), ["open a", "suspend a", "open a"]);
+                let read = users.read(b).await;
+                assert_eq!(users.pool.stop().len(), 2);
+                let ended = read.await.unwrap();
+                assert!(matches!(ended, Err(JazzError::ChannelClosed)));
+            })
+            .await;
+    }
 }

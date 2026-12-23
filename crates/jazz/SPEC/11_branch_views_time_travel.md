@@ -173,9 +173,10 @@ name: a flat join; joins, relation facades (`hopTo`, `gather`, unions),
 reachability and inheritance atoms, which filter through other tables;
 includes and array relations, optional or required, which nest related rows;
 and aggregates. It refuses a read for an explicit identity the same way (a
-request scope, such as a backend client's `forUser`): the server answers as
-the client's own identity, and the replica can't judge another identity's
-rules as of the cut. A client sends a pinned read only over a link that
+request scope on a shared connection): the server answers as the client's own
+identity, and the replica can't judge another identity's rules as of the cut.
+A backend client's `forUser` isn't such a scope: it reads over its own
+connection as that user, so the server answers as them. A client sends a pinned read only over a link that
 negotiated `FEATURE_HIDDEN_CURRENT` (an older server would answer with the
 present and ship no current versions): over any other link, the read fails
 with `historical_read_requires_server`. A past

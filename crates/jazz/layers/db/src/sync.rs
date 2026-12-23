@@ -13999,6 +13999,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
     }
 
+    /// The local transactions whose rejection no caller heard of yet, oldest
+    /// first.
+    pub fn unreported_rejections(&self) -> Vec<u64> {
+        self.inner.client().map_or_else(Vec::new, |client| {
+            client.unreported_rejections.keys().copied().collect()
+        })
+    }
+
     /// Like [`Db::wait_for_transaction`], but a rejection it sees stays
     /// unreported: a later [`Db::wait_for_sync`] reports it. For
     /// waits that only watch a write (a host routing its mutation errors).
