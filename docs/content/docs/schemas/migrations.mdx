@@ -113,9 +113,14 @@ side of the generated files, and run `npx jazz-tools generate` to write them aga
 
 ### Changes that keep every row
 
-<Callout type="warn" title="Don't add a single-column index to an app that already has migrations">
-  `generate` accepts it, but after you deploy, backend client reads fail with
-  `StoreOpenedWithoutMigrations`, and new local-first browsers show no rows and can't write.
+<Callout
+  type="warn"
+  title="Before 2.0.0-beta.12, a single-column index could break an app with a migration"
+>
+  Once deployed, backend reads failed with `StoreOpenedWithoutMigrations`, new local-first browsers
+  showed no rows, and some writes made in reopened browsers were lost. To recover, upgrade Jazz and
+  redeploy. A browser that first opened the app while it was broken also needs `await
+  db.deleteClientStorage()`, which drops its unsynced writes.
 </Callout>
 
 After adding any index, single-column or composite, record it with `migrations create`, even when
