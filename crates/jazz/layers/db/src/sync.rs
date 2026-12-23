@@ -9030,6 +9030,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .await?;
         if whole && !self.authority.get() {
             self.drop_target_merge_rows(table, row, key).await?;
+            self.forget_forms(table, row, key).await?;
         }
         Ok(())
     }
@@ -9044,6 +9045,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<(), Error> {
         if let Some(image) = self.current_image(table, row, key).await? {
             self.gone.borrow_mut().push(image);
+        }
+        if !replaced {
+            self.note_epochs(table, row).await?;
         }
         // An eviction (`AccessLost`, another answer's listing), or a
         // version dropped that nothing writes again: the row may be gone
@@ -9191,7 +9195,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<(), Error> {
         if purged {
             self.drop_target_merge_rows(table, row, key).await?;
+        } else {
+            self.note_truncated(table, row, key);
         }
+        self.note_epochs(table, row).await?;
         let history = quote(&format!("{table}__h"));
         let deleted = self
             .exec(
@@ -14701,7 +14708,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // when it only reads, and must leave its file as it was.
         let conn = self.inner.without_overlay().conn.clone();
         let applied = conn
-            .db_scope("sync_tick", async || self.client_apply().await)
+            .db_scope("sync_tick", async || {
+                let store = self.inner.without_overlay();
+                store.drop_noted();
+                self.client_apply().await?;
+                store.queue_noted().await
+            })
             .await;
         if applied.is_err() {
             // The tick's markers (their table, position column and rows)
@@ -16510,7 +16522,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Note a removal from stored `table`'s current rows that writes no
     /// newer version (see [`Removals`]).
-    fn note_removal(&self, table: &str) {
+    pub(crate) fn note_removal(&self, table: &str) {
         let seq = self.removal_seq.get() + 1;
         self.removal_seq.set(seq);
         self.removals
@@ -17489,7 +17501,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Whether a pending commit writes any branch of `row`'s row.
-    fn pending_on_row(&self, row: &RowKey) -> bool {
+    pub(crate) fn pending_on_row(&self, row: &RowKey) -> bool {
         self.client()
             .is_some_and(|client| client.pending.borrow().on_id(row).next().is_some())
     }
