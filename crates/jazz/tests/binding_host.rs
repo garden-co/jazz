@@ -2720,7 +2720,8 @@ fn an_attempts_ended_window_does_not_spin_the_host_of_a_live_link() {
 }
 
 /// The same for a subscription made while the last link, about to be
-/// replaced, is still attached: its detach asks for no tick.
+/// replaced, is still attached: it asks for that tick itself, and doesn't
+/// rely on the one the link's detach asks for.
 #[test]
 fn a_subscription_made_before_the_old_link_detaches_asks_for_that_tick_too() {
     let backend = open(0xb4);
