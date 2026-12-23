@@ -528,7 +528,7 @@ pub async fn stage_admits(
 /// Whether a backend's word for a device account counts
 /// (`deviceAccountVouched`), given what the registry's `login` answers for it
 /// and whether it `published` a key: only once the account was founded or has
-/// its key. Before that, [`apply_publish`] takes its first key on an Ed25519
+/// its key. Before that, `apply_publish` takes its first key on an Ed25519
 /// attestation under every stage, which holds only while nothing is served as
 /// it. (A revoked identity is known too: it is refused as revoked.)
 pub async fn vouchable<E: From<RegistryError>>(

@@ -715,15 +715,30 @@ test("a device account the backend vouches for is admitted under refuse, and not
     const { deviceAccountVouched: _, ...unvouched } = vouched;
     const open = [];
     for (const backend_session of [vouched, unvouched]) {
-      const [hello, socket] = await first(backend, { backend_session });
+      const headers = { ...backend, "X-Jazz-Socket-Lifecycle": "hibernate" };
+      const [hello, socket] = await first(headers, { backend_session });
       assert.deepEqual(hello, { hello: true, heartbeat: false });
       open.push(socket);
     }
+    // What each socket would wake from hibernation with.
+    const saved = (await (await mf.dispatchFetch("http://core/test/saved")).json()).filter(
+      (bytes) => bytes.length > 0,
+    );
+    assert.equal(saved.length, open.length);
+    const restore = async (bytes) =>
+      (
+        await mf.dispatchFetch("http://core/test/restore", {
+          method: "POST",
+          body: Uint8Array.from(bytes),
+        })
+      ).text();
+    for (const bytes of saved) assert.equal(await restore(bytes), "restored");
     await admin("revoke", { approver: identity, target: identity });
     for (const socket of open) {
       assert.match((await socket.next()).error ?? "", /account identity revoked/);
       await eventually(() => socket.closed(), "the retired key's socket closes");
     }
+    for (const bytes of saved) assert.equal(await restore(bytes), "session revoked");
     for (const backend_session of [vouched, unvouched]) {
       const [again] = await first(backend, { backend_session });
       assert.match(again.error ?? JSON.stringify(again), /account identity revoked/);
