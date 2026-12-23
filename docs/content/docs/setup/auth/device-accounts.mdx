@@ -329,7 +329,10 @@ publishes again, and the proofs it hands out after that are good again.
   (`startLocalJazzServer`, for tests and development) still accepts them unless you pass
   `classicalKeys`.
 - **Sessions your backend states.** A custom backend that states a device account's session on a
-  socket (rather than relaying the device's own proof) is treated as an Ed25519 sign-in.
+  socket (rather than relaying the device's own proof) is treated as an Ed25519 sign-in, unless it
+  vouches for the account: `deviceAccountVouched: true` in the session it states, once it has verified
+  the account itself. Only a backend that presents the backend secret can say so, and servers from
+  before this version ignore it and keep refusing the session under `"refuse"`.
 - **Transient failures.** A publish that fails or takes longer than 5 seconds leaves that sign-in on
   Ed25519. Under `"unpublished-only"` or `"refuse"`, the client publishes again after each refusal,
   waiting longer each time (up to 5 minutes), and signs in with the post-quantum key once a publish

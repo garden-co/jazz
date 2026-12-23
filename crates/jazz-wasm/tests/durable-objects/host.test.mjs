@@ -604,6 +604,99 @@ test("revoking a user's sessions ends their stated sessions and refuses older on
   }
 });
 
+// As native's `ws_a_vouched_device_account_is_admitted_at_every_stage`.
+test("a device account the backend vouches for is admitted under refuse, and nothing else is", async () => {
+  const mf = start(mkdtempSync(join(tmpdir(), "jazz-do-vouched-")));
+  try {
+    const published = await mf.dispatchFetch(`http://core/apps/${APP}/admin/bundles`, {
+      method: "POST",
+      headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
+      body: fixture.testDeployRequest(SCHEMA),
+    });
+    const { bundle } = await published.json();
+    const staged = await mf.dispatchFetch(
+      `http://core/apps/${APP}/admin/accounts/device-account-settings`,
+      {
+        method: "POST",
+        headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
+        body: JSON.stringify({ classicalKeys: "refuse" }),
+      },
+    );
+    assert.equal(staged.status, 200, await staged.clone().text());
+    const { appId } = await (
+      await mf.dispatchFetch("http://core/app", { headers: backend })
+    ).json();
+    const guest = JSON.parse(fixture.testGuest(9, appId, BigInt(Math.floor(Date.now() / 1000))));
+    const session = (extra) => ({
+      account_id: JSON.parse(guest.peer)[0],
+      issuer: guest.issuer,
+      user_id: guest.subject,
+      claims: {},
+      authMode: "device-account",
+      ...extra,
+    });
+    const vouched = session({ deviceAccountVouched: true });
+    const first = async (headers, auth, extra = {}) => {
+      const socket = await connect(mf, headers);
+      socket.send(JSON.stringify({ peer_identity: guest.peer, bundle, auth, ...extra }));
+      socket.send(fixture.testThinHello());
+      const answer = await socket.next();
+      return [answer, socket];
+    };
+
+    // By the upgrade's credential, or by the prelude's secret.
+    for (const [headers, auth] of [
+      [backend, { backend_session: vouched }],
+      [{}, { backend_secret: SECRET, backend_session: vouched }],
+    ]) {
+      const [hello, socket] = await first(headers, auth);
+      assert.deepEqual(hello, { hello: true, heartbeat: false });
+      socket.send(fixture.testThinSchema(1n, SCHEMA));
+      assert.deepEqual(await socket.next(), { id: 1, ok: true });
+      socket.close();
+    }
+
+    const postQuantum = /post_quantum_required/;
+    const relay = { "X-Jazz-Backend-Credential": SECRET };
+    const statement = { deviceAccountVouched: true };
+    for (const [name, headers, auth, refusal, extra] of [
+      ["no secret", {}, { backend_session: vouched }, /admits only its app's backend/],
+      [
+        "a wrong secret",
+        {},
+        { backend_secret: "x".repeat(40), backend_session: vouched },
+        /Invalid backend secret/,
+      ],
+      ["a relayed client", relay, { backend_session: vouched }, /Session required/],
+      ["no statement", backend, { backend_session: session() }, postQuantum],
+      [
+        "a statement that isn't true",
+        backend,
+        { backend_session: session({ deviceAccountVouched: "true" }) },
+        postQuantum,
+      ],
+      [
+        "a device's own Ed25519 proof",
+        relay,
+        { jwt_token: guest.proof, ...statement },
+        postQuantum,
+        { local_first_audience: appId, ...statement },
+      ],
+      [
+        "that proof beside a vouched session",
+        backend,
+        { jwt_token: guest.proof, backend_session: vouched },
+        postQuantum,
+      ],
+    ]) {
+      const [answer] = await first(headers, auth, extra);
+      assert.match(answer.error ?? JSON.stringify(answer), refusal, name);
+    }
+  } finally {
+    await mf.dispose();
+  }
+});
+
 test("a guest the backend relays syncs by its own proof, until its identity is revoked", async () => {
   const mf = start(mkdtempSync(join(tmpdir(), "jazz-do-guest-")));
   const audience = "https://my-app.example";

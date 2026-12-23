@@ -1172,8 +1172,8 @@ mod core_host {
         self, AccountRoute, RouteAuthority, RouteBody, RouteContext,
     };
     use jazz_server::portable::admission::{
-        admit_by_core_secret, same_secret, SessionRevocation, UpgradeCredential,
-        WebSocketCredential, WebSocketPrelude,
+        admit_by_core_secret, same_secret, vouches_for_device_account, SessionRevocation,
+        UpgradeCredential, WebSocketCredential, WebSocketPrelude,
     };
     use jazz_server::portable::backend_signing_key;
     use jazz_server::portable::catalogue::{CatalogueIndex, DeploymentResponse};
@@ -1734,9 +1734,15 @@ mod core_host {
             let guest = (admission.credential == WebSocketCredential::Session)
                 .then_some(admission.identity);
             if let Some(revocation) = &revocation {
-                // A backend can state a device account's session, but not
-                // what proved it on a socket: the stage takes it as Ed25519.
-                if revocation.principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
+                // A backend states a device account's session without what
+                // proved it: unless it vouches for the account, the stage
+                // takes it as Ed25519, as on native.
+                if revocation.principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER
+                    && !vouches_for_device_account(
+                        &prelude.auth,
+                        admission.credential == WebSocketCredential::Backend,
+                    )
+                {
                     match self.stated_stage_admits(&revocation.principal) {
                         Ok(true) => {}
                         Ok(false) => {
@@ -2925,8 +2931,8 @@ mod core_host {
         }
 
         /// The revocation mark of `principal`'s sessions, if any.
-        /// Whether the stage admits a backend-stated device-account session
-        /// (as an Ed25519 proof).
+        /// Whether the stage admits a device-account session the backend
+        /// states without vouching for it (as an Ed25519 proof).
         fn stated_stage_admits(
             &mut self,
             principal: &jazz::account_registry::Principal,

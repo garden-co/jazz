@@ -149,6 +149,28 @@ pub struct SessionRevocation {
     pub authenticated_at_ms: u64,
 }
 
+/// Whether the backend vouches for the device account whose session it
+/// states in `auth`: `"deviceAccountVouched": true` in `backend_session`. The
+/// stage (`classicalKeys`) judges what proved a sign-in, and a stated session
+/// carries no proof, so without this it counts as an Ed25519 one; a backend
+/// that verified the account itself says so here, and the stage doesn't apply.
+///
+/// `backend_access`: the connection presented the backend's secret. Without
+/// it, or beside a device's own proof (`jwt_token`), the statement counts for
+/// nothing.
+pub fn vouches_for_device_account(
+    auth: &jazz::tools::websocket_prelude_auth::AuthConfig,
+    backend_access: bool,
+) -> bool {
+    backend_access
+        && auth.jwt_token.is_none()
+        && auth
+            .backend_session
+            .as_ref()
+            .and_then(|session| session.get("deviceAccountVouched"))
+            == Some(&serde_json::Value::Bool(true))
+}
+
 /// Select the server-owned link capability after credential admission and wire
 /// feature negotiation. This stays separate from the client prelude because a
 /// request alone cannot grant scoped relay authority.

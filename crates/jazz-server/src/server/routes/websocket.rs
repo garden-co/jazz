@@ -728,9 +728,12 @@ async fn ws_admission(
         crate::portable::guest::bind_account(&mut session, account, assignment).map_err(
             |message| super::accounts::AdmissionError::refused(message, WireErrorReason::Revoked),
         )?;
-    } else if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
-        // A backend can state a device account's session, but not what
-        // proved it on a socket: the stage takes it as Ed25519.
+    } else if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER
+        && !crate::portable::admission::vouches_for_device_account(&auth, backend_stated)
+    {
+        // A backend states a device account's session without what proved
+        // it: unless it vouches for the account, the stage takes it as
+        // Ed25519.
         let principal = crate::portable::guest::principal_of(&session);
         super::accounts::admit_stage(state, &principal, false).await?;
     }
@@ -5235,6 +5238,154 @@ mod tests {
             "refuse admits the composite: {composite:?}"
         );
         core.shutdown().await;
+    }
+
+    /// A backend that vouches for the device account whose session it states
+    /// (`deviceAccountVouched`) has it admitted at every stage. The statement
+    /// counts only from a peer with the backend's secret, only as `true`, and
+    /// never for a device's own proof.
+    #[tokio::test]
+    async fn ws_a_vouched_device_account_is_admitted_at_every_stage() {
+        use crate::portable::device_account_keys::ClassicalKeys;
+        use jazz::tools::identity::{
+            DEVICE_ACCOUNT_ISSUER, derive_user_id, mint_jazz_self_signed_token,
+        };
+        use serde_json::json;
+        for stage in [
+            ClassicalKeys::Accept,
+            ClassicalKeys::UnpublishedOnly,
+            ClassicalKeys::Refuse,
+        ] {
+            let state = ServerBuilder::new(AppId::random())
+                .with_auth_config(AuthConfig {
+                    admin_secret: Some("admin-secret".to_owned()),
+                    backend_secret: Some("backend-secret".to_owned()),
+                    ..Default::default()
+                })
+                .with_storage(StorageBackend::InMemory)
+                .with_schema(Schema::new())
+                .with_classical_keys(stage)
+                .build()
+                .await
+                .expect("build websocket test state")
+                .state;
+            let seed = [0x72; 32];
+            let subject = derive_user_id(&seed).to_string();
+            let device = AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &subject)
+                .unwrap()
+                .with_account(jazz::account_registry::device_account_id(
+                    *state.app_id.uuid(),
+                    &subject,
+                ));
+            let proof = mint_jazz_self_signed_token(
+                &seed,
+                DEVICE_ACCOUNT_ISSUER,
+                &state.app_id.to_string(),
+                3_600,
+            )
+            .unwrap();
+            let stated = |vouched: serde_json::Value| {
+                json!({
+                    "account_id": device.account_id(),
+                    "issuer": DEVICE_ACCOUNT_ISSUER,
+                    "user_id": subject,
+                    "claims": {},
+                    "authMode": "device-account",
+                    "deviceAccountVouched": vouched,
+                })
+            };
+            let admit = |prelude: serde_json::Value| {
+                let mut whole = json!({ "peer_identity": device.canonical() });
+                whole
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(prelude.as_object().unwrap().clone());
+                let prelude = serde_json::from_value(whole).expect("prelude");
+                let state = &state;
+                async move { ws_admission(prelude, &HeaderMap::new(), state).await }
+            };
+
+            let admission = admit(json!({ "auth": {
+                "backend_secret": "backend-secret",
+                "backend_session": stated(json!(true)),
+            } }))
+            .await
+            .unwrap_or_else(|error| panic!("{stage:?}: {error}"));
+            // Served as that account, under its policies.
+            assert_eq!(admission.identity, device);
+            assert_eq!(admission.trust, CommitUnitTrust::Session);
+            assert!(admission.revocation.is_some(), "still revocable");
+
+            // No secret, or a wrong one.
+            for (secret, expected) in [
+                (json!(null), "admits only its app's backend"),
+                (json!("not-the-secret"), "Invalid backend secret"),
+            ] {
+                let error = admit(json!({ "auth": {
+                    "backend_secret": secret,
+                    "backend_session": stated(json!(true)),
+                } }))
+                .await
+                .expect_err("only the backend vouches");
+                assert!(error.to_string().contains(expected), "{stage:?}: {error}");
+            }
+
+            if stage != ClassicalKeys::Refuse {
+                continue;
+            }
+            let secret = "backend-secret";
+            for (name, prelude) in [
+                (
+                    "a device's own Ed25519 proof",
+                    json!({
+                        "deviceAccountVouched": true,
+                        "auth": {
+                            "backend_secret": secret,
+                            "jwt_token": proof,
+                            "deviceAccountVouched": true,
+                        },
+                    }),
+                ),
+                (
+                    "that proof beside a vouched session",
+                    json!({ "auth": {
+                        "backend_secret": secret,
+                        "jwt_token": proof,
+                        "backend_session": stated(json!(true)),
+                    } }),
+                ),
+                (
+                    "a session stated without the statement",
+                    json!({ "auth": {
+                        "backend_secret": secret,
+                        "backend_session": stated(json!(null)),
+                    } }),
+                ),
+                (
+                    "a statement that isn't `true`",
+                    json!({ "auth": {
+                        "backend_secret": secret,
+                        "backend_session": stated(json!("true")),
+                    } }),
+                ),
+                (
+                    "a statement beside the session",
+                    json!({
+                        "deviceAccountVouched": true,
+                        "auth": {
+                            "backend_secret": secret,
+                            "backend_session": stated(json!(false)),
+                        },
+                    }),
+                ),
+            ] {
+                let error = admit(prelude).await.expect_err(name);
+                assert!(
+                    error.to_string().starts_with("post_quantum_required"),
+                    "{name}: {error}"
+                );
+            }
+        }
     }
 
     /// A browser guest founded under its endpoint (any bundle before the
