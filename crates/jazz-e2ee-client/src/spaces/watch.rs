@@ -60,6 +60,12 @@ impl SpaceWatch {
         }
     }
 
+    /// Whether this device's own member rows or deliveries changed since
+    /// the last sync read them.
+    fn take_in(&mut self) -> bool {
+        self.own.iter_mut().any(|(_, rows)| rows.take_in(row_space))
+    }
+
     pub(super) fn covers_delivery(&self, space: &SpaceAddress) -> bool {
         self.interest.contains(space) && !self.unserved.contains(space)
     }
@@ -690,6 +696,21 @@ impl E2eeClient {
                 self.tell_delivery_failed(&space, &error);
             }
         }
+    }
+
+    /// Whether something the next [`E2eeClient::sync_spaces`] serves arrived
+    /// after the last one looked: a sync waits for the server's answers, and
+    /// what comes in meanwhile (a delivery behind the position it reads at)
+    /// wakes nothing by itself.
+    pub(crate) fn sync_owed(&self, watch: &mut SpaceWatch) -> bool {
+        self.shared.notice_member_changes();
+        let members_changed = !self
+            .shared
+            .member_watch
+            .borrow()
+            .changed
+            .is_disjoint(&watch.interest);
+        watch.take_in() || members_changed
     }
 
     /// Acquires the keys of every space of interest (see
