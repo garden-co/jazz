@@ -110,12 +110,12 @@ import {
   startTimer,
   withCheckedExpiry,
 } from "./session-expiry.js";
+import { noteEstablished } from "./session-times.js";
 import { NoJazzAccountError } from "./no-account-error.js";
 import {
   deviceAccountSession,
   deviceProofOf,
   isAuthenticationUnavailableError,
-  noteEstablished,
   RequestAuthenticationError,
 } from "./request-auth.js";
 import { closeBeforeDeadline } from "./socket-deadline.js";

@@ -42,7 +42,8 @@ import {
   type SchemaSourceInput,
   type WasmSchemaSource,
 } from "../schema-source.js";
-import { establishedAt, proofExpiry, verifiedLocalFirstRequestProof } from "./request-auth.js";
+import { verifiedLocalFirstRequestProof } from "./request-auth.js";
+import { establishedAt, proofExpiry } from "./session-times.js";
 import { startTimer } from "./session-expiry.js";
 import {
   resolveUserConnectionOptions,
