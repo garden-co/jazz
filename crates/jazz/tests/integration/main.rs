@@ -293,6 +293,8 @@ mod serializable_sync;
 mod serializable_windows;
 #[path = "../server_store_reset.rs"]
 mod server_store_reset;
+#[path = "../session_claims_served.rs"]
+mod session_claims_served;
 #[path = "../session_policy_values.rs"]
 mod session_policy_values;
 #[path = "../session_read_claims.rs"]
