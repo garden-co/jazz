@@ -931,6 +931,68 @@ fn a_reopened_store_seeks_by_the_default() {
     assert!(plan.contains("SEARCH") && plan.contains("INDEX"), "{plan}");
 }
 
+/// A single-column index serves the version that requires the column too,
+/// for filters and for order, also when it is declared after the migration.
+#[test]
+fn a_single_column_index_finds_and_orders_by_the_default() {
+    let app = |optional: bool, indexed: bool| {
+        let table = TableSchemaBuilder::new("t").column("title", ColumnType::Text);
+        let table = if optional {
+            table.nullable_column("n", ColumnType::Integer)
+        } else {
+            table.column("n", ColumnType::Integer)
+        };
+        let indexed: &[&str] = if indexed { &["n"] } else { &[] };
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(
+                    table
+                        .index_only(indexed.iter().copied())
+                        .policies(allow_all_policies()),
+                )
+                .build(),
+        )
+    };
+    for indexed_before in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("core.sqlite");
+        let (from, to) = (app(true, indexed_before), app(false, indexed_before));
+        let lens = small_lens(&from, &to, vec![require("n", Value::I32(3))]);
+        let versions = (from.clone(), to.clone(), lens.clone());
+        let db = block_on(Db::open_at(config(&from, 0), &path, FileOptions::default())).unwrap();
+        block_on(db.set_authority()).unwrap();
+        block_on(db.admit_schema_with_lenses(to, &[lens])).unwrap();
+        for (n, value) in [
+            (1, some(Value::I32(5))),
+            (2, NULL),
+            (3, some(Value::I32(1))),
+        ] {
+            insert(&db, "t", n, &[("title", text("x")), ("n", value)]);
+        }
+        drop(db);
+        let config = version_config(&app(false, true), 0, &versions);
+        let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
+        let plan = |query: &Query| {
+            let prepared = db.prepare_query(query).unwrap();
+            block_on(db.explain_query_plan(&prepared, None)).unwrap().1
+        };
+        let equal = Query::from("t").filter(eq(col("n"), lit(Value::I32(3))));
+        assert_eq!(read(&db, &equal).len(), 1);
+        assert!(plan(&equal).contains("SEARCH"), "{}", plan(&equal));
+        let ordered = Query::from("t").order_by("n", OrderDirection::Asc).limit(2);
+        let rows = read(&db, &ordered);
+        assert!(
+            rows[0].contains("I32(1)") && rows[1].contains("I32(3)"),
+            "{rows:?}"
+        );
+        assert!(
+            !plan(&ordered).contains("TEMP B-TREE"),
+            "{}",
+            plan(&ordered)
+        );
+    }
+}
+
 /// Renumbering an enum's tags (a version that lists its variants in another
 /// order becomes current) keeps its default the same variant, and the index
 /// that finds it.
