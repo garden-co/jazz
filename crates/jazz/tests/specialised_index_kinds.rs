@@ -767,6 +767,49 @@ fn vector_and_point_refusals_reach_policies_relations_and_aggregates() {
             }),
             &format!("policy contains on {column}"),
         );
+        // Against a claim, and on the right of a comparison: another row's
+        // value, whatever the type of the column it is compared with.
+        let of_row = |column: &str| {
+            PolicyValue::SessionRef(vec!["__jazz_outer_row".to_owned(), column.to_owned()])
+        };
+        let exists_place = |condition: PolicyExpr| PolicyExpr::Exists {
+            table: "places".into(),
+            condition: Box::new(condition),
+        };
+        for op in [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
+            let claim = PolicyValue::SessionRef(vec!["claims".to_owned(), "level".to_owned()]);
+            let case = format!("policy {op:?} of {column} and a claim");
+            refused(
+                read_under(PolicyExpr::Cmp {
+                    column: column.into(),
+                    op: op.clone(),
+                    value: claim,
+                }),
+                &case,
+            );
+            for left in ["name", column] {
+                let case = format!("policy {left} {op:?} another row's {column}");
+                let error = read_under(exists_place(PolicyExpr::Cmp {
+                    column: left.into(),
+                    op: op.clone(),
+                    value: of_row(column),
+                }))
+                .expect_err(&case);
+                assert!(
+                    error.contains("core schema policies only support"),
+                    "{case}: {error}"
+                );
+            }
+        }
+        assert!(
+            read_under(exists_place(PolicyExpr::Cmp {
+                column: column.into(),
+                op: CmpOp::Eq,
+                value: of_row(column),
+            }))
+            .is_ok(),
+            "policy {column} equal to another row's"
+        );
         assert!(
             read_under(PolicyExpr::IsNotNull {
                 column: column.into(),
