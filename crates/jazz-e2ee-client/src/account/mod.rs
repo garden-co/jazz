@@ -1322,7 +1322,10 @@ impl E2eeClient {
             let prepared = db.prepare_query(&by_account(table, &account))?;
             streams.push(db.subscribe(&prepared, Default::default()).await?);
         }
-        Ok(AccountWatch { streams })
+        Ok(AccountWatch {
+            streams,
+            taken: false,
+        })
     }
 }
 
@@ -1348,19 +1351,28 @@ enum Step {
 /// Live subscriptions to the rows that change this device's account.
 pub struct AccountWatch {
     streams: Vec<SubscriptionStream>,
+    /// A change [`Self::take_in`] saw and [`Self::changed`] has not
+    /// returned yet.
+    taken: bool,
 }
 
 impl AccountWatch {
     /// Whether any of the account's rows changed since the last call; the
     /// first call reports the rows already there.
     pub fn changed(&mut self) -> bool {
-        let mut changed = false;
+        self.take_in();
+        std::mem::take(&mut self.taken)
+    }
+
+    /// Takes in what the streams have now, for the next [`Self::changed`].
+    /// Whether that will report a change.
+    pub(crate) fn take_in(&mut self) -> bool {
         for stream in &mut self.streams {
             while stream.try_next_event().is_some() {
-                changed = true;
+                self.taken = true;
             }
         }
-        changed
+        self.taken
     }
 }
 
