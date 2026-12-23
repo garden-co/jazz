@@ -1813,7 +1813,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let now = streaming_now_ms();
         let max_age = i64::try_from(self.inner.staging_policy.get().max_age_ms).unwrap_or(i64::MAX);
         self.inner.release_dropped_uploads(&conn).await?;
-        crate::large::expire_receipts(&conn, now).await?;
+        self.inner.without_overlay().expire_receipts(now).await?;
         crate::large::expire_uploads(&conn, now.saturating_sub(max_age)).await
     }
 }

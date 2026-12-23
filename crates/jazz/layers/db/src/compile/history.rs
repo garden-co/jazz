@@ -186,8 +186,10 @@ impl Ctx<'_> {
                 "v._clock <= {}",
                 self.bind(Sql::Integer(cut.seq.t()))
             )];
-            for (at, _) in &cut.extra {
-                versions.push(format!("v._clock = {}", self.bind(Sql::Integer(at.t()))));
+            // Named by position: each is the reader's own, accepted.
+            if !cut.extra.is_empty() {
+                let own = self.bind(super::NamedVersions::of(&cut.extra).accepted);
+                versions.push(format!("v._clock IN (SELECT value FROM json_each({own}))"));
             }
             keep.push(super::or(&versions));
         }
@@ -289,6 +291,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            null_reads: None,
             counting: None,
         });
     }
@@ -306,6 +309,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            null_reads: None,
             counting: None,
         });
     }
