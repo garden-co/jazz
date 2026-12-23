@@ -1,6 +1,13 @@
 import { commands } from "vitest/browser";
 import { describe, expect, it } from "vitest";
-import { createDb } from "../../src/runtime/default-create-db.js";
+import { generateAuthSecret } from "../../src/index.js";
+import { createBrowserTestDb } from "./account-fixtures.js";
+// EXPERIMENT ONLY: one local account per app, so a reopened store has its owner.
+const secrets = new Map<string, string>();
+const createDb = (config: any) => {
+  if (!secrets.has(config.appId)) secrets.set(config.appId, generateAuthSecret());
+  return createBrowserTestDb({ ...config, secret: secrets.get(config.appId) });
+};
 import type { Db, QueryBuilder, TableProxy } from "../../src/runtime/db.js";
 import { generateAuthSecret } from "../../src/runtime/auth-secret-store.js";
 import type { WasmSchema } from "../../src/drivers/types.js";
