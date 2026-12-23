@@ -2405,6 +2405,16 @@ async fn main_loop(this: Rc<Encryption>) {
                         Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
                     }
                 }
+                // So do spaces with a refused repair, once the connection is
+                // under permissions it was not refused under (protocol
+                // §3.2): the watch serves only spaces that changed.
+                let repairs = client.take_due_repairs(&db);
+                if !repairs.is_empty() {
+                    let now = client.shared.now();
+                    background
+                        .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                        .add(repairs, now);
+                }
                 // The pass counts as started only once its spaces are
                 // listed: a failed listing is tried again after a wait. It
                 // lists once the watch read the opening of its deliveries,
@@ -2444,7 +2454,12 @@ async fn main_loop(this: Rc<Encryption>) {
                 // reads this turn put in back-off wake the host on time.
                 this.set_background_deadline(pending_deadline(
                     &client,
-                    [retry_at, retry_challenge_at, recheck_at],
+                    [
+                        retry_at,
+                        retry_challenge_at,
+                        recheck_at,
+                        client.next_repair_retry(&db),
+                    ],
                     background.as_ref(),
                     [background_retry, watch_retry, sync_retry],
                 ));
@@ -2511,7 +2526,12 @@ async fn main_loop(this: Rc<Encryption>) {
                             this.set_background_deadline(Some(
                                 pending_deadline(
                                     &client,
-                                    [retry_at, retry_challenge_at, recheck_at],
+                                    [
+                                        retry_at,
+                                        retry_challenge_at,
+                                        recheck_at,
+                                        client.next_repair_retry(&db),
+                                    ],
                                     Some(queue),
                                     [background_retry, watch_retry, sync_retry],
                                 )
@@ -2569,7 +2589,11 @@ async fn main_loop(this: Rc<Encryption>) {
                                 "the background pass over this space ran past its 15 s bound",
                             ));
                             let reason = error.to_string();
-                            if step.told.as_ref() != Some(&reason) {
+                            // A repair takes as long as it takes: the keys
+                            // were delivered before it began.
+                            if step.told.as_ref() != Some(&reason)
+                                && !client.cut_in_repair(&step.space.space)
+                            {
                                 client.tell_delivery_failed(&step.space.space, &error);
                                 step.told = Some(reason);
                             }
@@ -2610,7 +2634,12 @@ async fn main_loop(this: Rc<Encryption>) {
         this.set_background_deadline(
             pending_deadline(
                 &client,
-                [retry_at, retry_challenge_at, recheck_at],
+                [
+                    retry_at,
+                    retry_challenge_at,
+                    recheck_at,
+                    client.next_repair_retry(&db),
+                ],
                 background.as_ref(),
                 [background_retry, watch_retry, sync_retry],
             )
@@ -2663,7 +2692,9 @@ async fn main_loop(this: Rc<Encryption>) {
             || !this.commands.borrow().is_empty()
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
-                && (!this.uses.borrow().is_empty() || client.background_work_untaken()))
+                && (!this.uses.borrow().is_empty()
+                    || client.background_work_untaken()
+                    || client.repair_due(&db)))
             || (synced_ok && client.author_step_due())
         {
             (this.wake)();
@@ -2679,7 +2710,7 @@ async fn main_loop(this: Rc<Encryption>) {
 /// failed sync. No kind of work hides another's.
 fn pending_deadline(
     client: &E2eeClient,
-    loop_retries: [Option<web_time::Instant>; 3],
+    loop_retries: [Option<web_time::Instant>; 4],
     background: Option<&BackgroundQueue>,
     session_retries: [Option<(u32, web_time::Instant)>; 3],
 ) -> Option<web_time::Instant> {
@@ -2831,6 +2862,21 @@ impl BackgroundQueue {
             step.waits_online = true;
         }
         self.steps.push_back(step);
+    }
+
+    /// Queues `spaces` as steps due at once. A space already queued keeps
+    /// its step, due at once too.
+    fn add(&mut self, spaces: Vec<crate::spaces::BackgroundSpace>, now: web_time::Instant) {
+        for step in Self::new(spaces, now).steps {
+            let queued = self
+                .steps
+                .iter_mut()
+                .find(|queued| queued.space.space == step.space.space);
+            match queued {
+                Some(queued) => (queued.retry_at, queued.waits_online) = (None, false),
+                None => self.steps.push_back(step),
+            }
+        }
     }
 
     /// Queues `spaces` that a failed attempt elsewhere left unserved, each

@@ -284,6 +284,42 @@ pub enum Report {
     },
 }
 
+/// Where the repair of one table in one space stands.
+#[derive(Debug)]
+pub(crate) struct TableRepair {
+    /// The connection contexts (`Db::upstream_context`: identity,
+    /// permissions, claims) under which every row was tried and the
+    /// authority refused some, `None` if unknown.
+    pub contexts: BTreeSet<Option<[u8; 32]>>,
+    /// When its last attempt began, or ended with a refusal.
+    pub last: web_time::Instant,
+    /// The attempt that has not tried every row: it runs, or was cut short
+    /// (the connection dropped, an error, a step stopped for other work).
+    pub unfinished: Option<RepairAttempt>,
+}
+
+/// A repair transaction not yet answered: the rows it rewrites, each with
+/// the columns.
+#[derive(Debug)]
+pub(crate) struct SentRepair {
+    pub tx: u64,
+    pub space: SpaceAddress,
+    pub table: String,
+    pub rows: Vec<(RowUuid, BTreeSet<String>)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RepairAttempt {
+    /// The connection context it began under.
+    pub context: Option<[u8; 32]>,
+    /// The rows refused by themselves so far: going on under the same
+    /// context leaves them out.
+    pub refused: BTreeSet<RowUuid>,
+    /// The halves of the batches refused so far: it goes on with those that
+    /// hold rows still to repair, so every refusal brings it further.
+    pub halves: Vec<Vec<RowUuid>>,
+}
+
 /// What the repair of a row only this device can read waits for (protocol
 /// §3.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,8 +328,12 @@ pub enum RepairState {
     /// once it does.
     WaitingForKey,
     /// The authority refused the rewrite: the app's rules do not let this
-    /// account update the row. The device tries again after a restart.
+    /// account update the row. The device tries again after a restart, or
+    /// when its connection comes back under other permissions.
     Refused,
+    /// Nothing: the row was told as one of the others while the client
+    /// runs, and is now encrypted under the space's key.
+    Repaired,
 }
 
 impl RepairState {
@@ -301,6 +341,7 @@ impl RepairState {
         match self {
             Self::WaitingForKey => "waiting-for-key",
             Self::Refused => "refused",
+            Self::Repaired => "repaired",
         }
     }
 }
@@ -700,10 +741,23 @@ pub(crate) struct KeyState {
     /// member account changed since. A space whose members never did skips
     /// the read before a write: no removed device can hold its versions.
     pub(crate) space_removals: BTreeMap<SpaceAddress, bool>,
-    /// Spaces whose repair the authority refused (this device may not update
-    /// the rows it wrote): the natural moments stop repairing them while the
-    /// client runs; an explicit call always attempts (protocol §3.2).
-    pub(crate) repair_refused: BTreeSet<SpaceAddress>,
+    /// Tables, by space, whose repair is not done: it was cut short, or the
+    /// authority refused rows (this device may not update them). The natural
+    /// moments go on with the first; they try the second again only under a
+    /// connection context it was not refused under, and go on with the
+    /// space's other tables. An explicit call always attempts (protocol
+    /// §3.2).
+    pub(crate) repairs: BTreeMap<(SpaceAddress, String), TableRepair>,
+    /// Rewrites on their way whose outcome nobody waits for any more (the
+    /// connection dropped, a step stopped for other work): the app is told
+    /// once the authority accepted them.
+    pub(crate) repairs_sent: Vec<SentRepair>,
+    /// The space a repair runs in, or was cut short in, since the background
+    /// pass last began a step.
+    pub(crate) repair_running: Option<SpaceAddress>,
+    /// The tables of `repairs` that the runtime handed to the background
+    /// pass, with the context it did so under: once each.
+    pub(crate) repair_queued: BTreeMap<(SpaceAddress, String), [u8; 32]>,
     /// Rotation attempts made during a host preparation (`Some` of its
     /// number), and grants that its next retry consumes when sealing (`None`).
     pub(crate) rotation_tried: BTreeSet<(Option<u64>, SpaceAddress)>,
@@ -1076,6 +1130,12 @@ pub(crate) struct MemberWatch {
     /// Tests: the background pass's step of this space waits forever.
     #[cfg(any(test, feature = "testing"))]
     pub hold_background_space: Option<SpaceAddress>,
+    /// Tests: a repair of this table finds rows not accepted yet.
+    #[cfg(any(test, feature = "testing"))]
+    pub repair_waits: Option<String>,
+    /// Tests: the next repair transaction fails on the store.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_repair: bool,
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
@@ -1816,6 +1876,64 @@ impl Shared {
         }
     }
 
+    /// Tells the app that only this device can read a row, once per `repair`.
+    pub(crate) fn row_unreadable_to_others(
+        &self,
+        space: &SpaceAddress,
+        table: &str,
+        id: RowUuid,
+        columns: BTreeSet<String>,
+        repair: RepairState,
+    ) {
+        let key = unreadable_to_others_key(table, id, repair);
+        self.event(
+            key,
+            Report::RowUnreadableToOthers {
+                table: table.to_owned(),
+                id,
+                columns: columns.into_iter().collect(),
+                space: db_address(space),
+                repair,
+            },
+        );
+    }
+
+    /// Tells the app that `rows` are repaired, also those it was not told of
+    /// before: it may keep what an earlier run told it.
+    pub(crate) fn rows_repaired(
+        &self,
+        space: &SpaceAddress,
+        table: &str,
+        rows: Vec<(RowUuid, BTreeSet<String>)>,
+    ) {
+        {
+            let mut published = self.published.borrow_mut();
+            let mut forgotten = BTreeSet::new();
+            for (id, _) in &rows {
+                for repair in [RepairState::WaitingForKey, RepairState::Refused] {
+                    let key = unreadable_to_others_key(table, *id, repair);
+                    if published.events.remove(&key) {
+                        forgotten.insert(key);
+                    }
+                }
+            }
+            if !forgotten.is_empty() {
+                published.event_order.retain(|key| !forgotten.contains(key));
+            }
+        }
+        let report = |(id, columns): (RowUuid, BTreeSet<String>)| Report::RowUnreadableToOthers {
+            table: table.to_owned(),
+            id,
+            columns: columns.into_iter().collect(),
+            space: db_address(space),
+            repair: RepairState::Repaired,
+        };
+        let told: Vec<_> = rows.into_iter().map(report).collect();
+        if !told.is_empty() {
+            self.flush(told);
+        }
+    }
+
     pub(crate) fn conflicting_account_key(
         &self,
         key: &jazz_e2ee::protocol::account::NonDerivedSealingKey,
@@ -1844,6 +1962,15 @@ impl Shared {
             listener(report);
         }
     }
+}
+
+/// What makes a report of a row only this device can read the same event.
+fn unreadable_to_others_key(table: &str, id: RowUuid, repair: RepairState) -> String {
+    format!(
+        "row-unreadable-to-others:{}:{table}:{}",
+        repair.as_str(),
+        id.0
+    )
 }
 
 /// The core's form of a space address.

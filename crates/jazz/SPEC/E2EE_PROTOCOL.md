@@ -2419,36 +2419,56 @@ device wrote under it. It repairs its own rows:
 
 The runtime tells the app each row it holds with a cell under such a key,
 `row-unreadable-to-others` `{table, id, columns, space, repair}`: `repair` is
-`waiting-for-key` while the device holds no real key of the space, and
-`refused` once the authority refused the row's repair. It is told once per row
-and `repair` while the client runs, and again after a restart if it still
-holds, whether or not the space is watched. The report says what the device
-knows, no more: a transaction refused for one row tells every row it held as
-`refused`; a removed member is told `waiting-for-key`, though no key comes
-unless it is added again; and past 10,000 rows of a table the rest are not
-told, and those told may be told again. While the device waits for the key,
-each retry of the background pass (at most 32 seconds apart) reads the
-space's encrypted rows from the local store, a cost proportional to them. A
-refusal of the root is enough to start it: the runtime settles the creation in
-the background pass (§3.4) or the space's next sync, without waiting for
-another write.
+`waiting-for-key` while the device holds no real key of the space, `refused`
+once the authority refused the row's repair, and `repaired` once it is
+rewritten and accepted. The first two are told once per row while the client
+runs, and again after a restart if they still hold, whether or not the space
+is watched; `repaired` is told of every repaired row, also one this run told
+nothing of, since the app may keep what an earlier run was told. The report
+says what the device knows, no more: a rewrite the client sent before it went
+offline is told `repaired` once it sees the acceptance, and not at all if the
+app was closed in between; a row deleted before
+its repair is told nothing more; a removed member is told `waiting-for-key`,
+though no key comes unless it is added again; and past 10,000 rows of a table
+the rest are not told, and those told may be told again. While the device
+waits for the key, each retry of the background pass (at most 32 seconds
+apart) reads the space's encrypted rows from the local store, a cost
+proportional to them. A refusal of the root is enough to start it: the runtime
+settles the creation in the background pass (§3.4) or the space's next sync,
+without waiting for another write.
 
-**Repair** is an online background task of the runtime. It finds the
-space's rows with a cell naming the losing epoch (it reads the space's rows,
-a cost proportional to the space), and rewrites them in serializable
-transactions of bounded size (default 100 rows). Each transaction reads
-every row it repairs, including the row's space coordinate and the exact
-cells it rewrites; it decrypts the cells that still name the losing epoch,
-and only those, and writes the same plaintext re-encrypted under the newest
-held version of the space's chain (§5.2), with fresh equality tags. Other
-cells are not written. Read-set validation (§0 item 5) refuses the
-transaction if any row it read changed after its cut, so a concurrent edit
-or delete is never overwritten: the runtime re-reads and repairs only
-the cells that still name the losing epoch. A cell a later write replaced is
-left as it is. Repair never replays an application callback or source; its
-transactions are runtime publications, retried internally after a conflict
-(§7). It needs Jazz update permission on the rows: a row whose repair is
-refused is skipped and stays unreadable to others. It does not run offline.
+**Repair** is an online background task of the runtime. It finds the space's
+rows with a cell naming the losing epoch (it reads the space's rows, a cost
+proportional to the space), and rewrites them in serializable transactions of
+bounded size (default 100 rows). Each transaction reads every row it repairs,
+including the row's space coordinate and the exact cells it rewrites; it
+decrypts the cells that still name the losing epoch, and only those, and
+writes the same plaintext re-encrypted under the newest held version of the
+space's chain (§5.2), with fresh equality tags. Other cells are not written.
+Read-set validation (§0 item 5) refuses the transaction if any row it read
+changed after its cut, so a concurrent edit or delete is never overwritten:
+the runtime re-reads and repairs only the cells that still name the losing
+epoch. A cell a later write replaced is left as it is. Repair never replays an
+application callback or source; its transactions are runtime publications,
+retried internally after a conflict (§7). It needs Jazz update permission on
+the rows: a row whose repair is refused is skipped and stays unreadable to
+others, and does not keep the repair from the space's other rows and tables. A
+refused transaction does not say which of its rows the authority refused: the
+runtime halves it and tries the halves, down to single rows, so finding one
+refused row among 100 takes about 14 transactions and a table whose n rows are
+all refused about 2n. A pass that holds other work back (a sync of the watched
+spaces, a reconnect) goes on with at most 64 refused batches of a table and
+leaves the rest to the background pass (§3.4), which stops for other work.
+That pass takes the table with the fewest batches left first, and goes to the
+next after 64 refused ones: a table with many refused rows does not hold the
+others up. Its 15 s bound cuts a long repair into several steps; that is no
+failed delivery, and the app is told none. Repair does not run offline. One
+that begins while a rewrite sent earlier has no answer yet waits for it.
+
+What the app writes to a row while a repair of it waits for its answer is
+kept if the repair is refused (ch. 4 §4.6). The refusal of a repair is not a
+refusal of the app's: it reaches neither the host's rejection listener nor
+the upload status. The app is told of the rows, as above.
 
 **When repair runs.** A pass runs at the natural moments of the delivery
 pass (§3.4: start, reconnect, the app's call, a watched space's change), once
@@ -2472,9 +2492,31 @@ Since the rewrite is an ordinary update, Jazz permissions decide it like any
 other: a creator that may not update the rows it wrote has the repair refused
 by the authority (`authorization-denied`), and those rows stay unreadable to
 the other members; the application's own rules decide whether that can happen.
-The natural moments then stop repairing that space for the rest of the run,
-like the in-run refusal of a creation (this section), and an explicit call
-attempts again.
+The natural moments then leave that table of the space alone. They try it
+again once when the connection comes back under another context (the digest
+its `Welcome` names: identity, permissions bundle and claims) that it was not
+refused under, so an app that stays open repairs its rows once new permissions
+allow it. The runtime hands such a space to the background pass (§3.4),
+whether or not the space is watched, once the `Welcome` arrived. An attempt
+counts as refused only once every row was tried: one cut short (the connection
+drops, an error, the step stops for other work or at its bound, the key is
+checked first, a row is not accepted yet) stays due, under the same context
+too, with the pass's back-off. Under the same context it goes on where it was:
+without the rows already refused, and with the halves of the batches already
+refused. That is kept in memory: after a restart the rows are tried again. A
+reconnect with no repair to go on with or try again adds no work. Claims that
+differ in every token (a session ID, the minutes since login) make every
+connection another context: after 8 refusals in a run, the next try under a
+new context waits until 10 minutes after the last refusal, so such claims
+neither keep asking nor use the tries up. A tab behind a relay sees the
+relay's context, not the authority's, and tries again when it is reloaded. An
+explicit call always attempts.
+
+The context names the permissions, not the rows they read: when a rule depends
+on a row (a role in a table) and only that row changes, the repair is tried
+again after a restart, on an explicit call or under another context. A storage
+error, or a conflict that outlasts the retries of §7, ends the call before the
+space's remaining tables; they stay due like an attempt cut short.
 
 Required tests: device A wrote row R under the losing key with value `old`;
 after the space's root is known, another member writes `new` to R under the
