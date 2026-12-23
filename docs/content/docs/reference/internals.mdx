@@ -129,7 +129,7 @@ An array in `indexes` is a composite index. It adds to the per-column indexes; i
 A composite index takes two or more distinct declared columns, or the provenance timestamps
 `$createdAt` and `$updatedAt`, which every row carries. Composite indexes are part of the schema
 version, so adding, changing or removing one needs a migration with an empty step: rows pass
-unchanged. Single-column indexes don't. See
+unchanged. Run `migrations create` after adding a single-column index too, to record its snapshot. See
 [Changes that keep every row](/docs/schemas/migrations#changes-that-keep-every-row).
 
 ### Deletion
