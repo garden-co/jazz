@@ -527,6 +527,7 @@ describe("Inspector UI", () => {
     await writeFile(join(dir, "backend.html"), "<!doctype html><title>Inspector</title>");
     await writeFile(join(dir, "embedded.html"), "overlay");
     await writeFile(join(dir, "assets", "app-abc.js"), "console.log(1)");
+    await writeFile(join(dir, "assets", "runtime-abc.gz"), "gzipped");
     await writeFile(join(dir, "secret.txt"), "nope");
     const serve = createInspectorUi(dir);
     const request = new Request("http://localhost:3000/jazz/inspect/");
@@ -542,6 +543,13 @@ describe("Inspector UI", () => {
     const asset = (await serve(request, "/assets/app-abc.js"))!;
     expect(asset.headers.get("content-type")).toMatch(/^text\/javascript/);
     expect(asset.headers.get("cache-control")).toContain("immutable");
+
+    // The overlay unzips its runtime itself: a `Content-Encoding` would have a
+    // host that wraps the response compress it a second time.
+    const runtime = (await serve(request, "/assets/runtime-abc.gz"))!;
+    expect(runtime.headers.get("content-type")).toBe("application/gzip");
+    expect(runtime.headers.get("content-encoding")).toBeNull();
+    expect(await runtime.text()).toBe("gzipped");
 
     // The overlay page: framed by this origin's pages, nobody else's.
     const overlay = (await serve(request, "/embedded.html"))!;

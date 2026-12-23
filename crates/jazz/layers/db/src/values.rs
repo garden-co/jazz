@@ -1747,11 +1747,10 @@ impl Schema {
                     let Some(stored) = stored.column(&column.stored) else {
                         continue;
                     };
-                    // A g-set any admitted version declares, and how numbers
-                    // read, though the current one, a server core's genesis
-                    // say, was made before it. A text column of the current
-                    // schema merges by that schema's setting.
-                    column.join_merge(stored, false);
+                    // A merge any admitted version declares applies, and so
+                    // does how numbers read, though the current one, a server
+                    // core's genesis say, was made before it.
+                    column.join_merge(stored, !latest_only.contains(&table.stored));
                     // A column a lens added keeps the lens's default in the
                     // store (its DDL default), though the schema declares
                     // none.

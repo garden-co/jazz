@@ -1083,6 +1083,10 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: a held-chain record fails before it is sealed, as a failed
+    /// signature would.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_record_seals: bool,
     /// Tests: rewrites what the server shows of space roots and successors.
     #[cfg(any(test, feature = "testing"))]
     pub server_view: Option<std::rc::Rc<ServerView>>,
