@@ -514,6 +514,8 @@ repair it refuses itself, and remembers what is beneath every refused repair,
 also over a restart, since a session may write over one before it is told and
 send that much later. A commit is marked as a repair by the entry 0 in its `own` list, which no commit has as
 its seq; Core passes over it, as over any commit there that it does not know.
+A marked commit with an op that names more than two bases, or whose bases take
+more than 64 KiB, is no repair: it is handled as any other commit.
 
 **Validating the base at Core.** For an incoming write `W` from node `N`
 built on a pending predecessor `P` of `N`, Core refuses the write when `P`
