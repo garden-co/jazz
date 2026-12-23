@@ -50,6 +50,7 @@ export class SubmitSignIn extends Command.Service<SubmitSignIn>()("stage-plan/Su
 
 const SignInView = Html.component({
   name: "SignIn",
+  props: Schema.Struct({ notice: Schema.optionalKey(Schema.String) }),
   model: Schema.Struct({
     signingUp: Schema.Boolean,
     name: Schema.String,
@@ -95,6 +96,8 @@ const SignInView = Html.component({
           h.p
             .class("secondary")
             .children("Plan your shows with your crew: tasks for every gig, live on every device."),
+          h.props.notice !== undefined &&
+            h.p.class("error").attr("role", "alert").children(h.props.notice),
           model.signingUp &&
             field(
               h,

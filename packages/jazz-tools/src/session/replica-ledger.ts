@@ -449,10 +449,12 @@ export async function wipeAccountStoreNow(
     account,
     async (): Promise<"deleted" | "held" | "cancelled"> => {
       if (finishing && !finishing.wanted()) return "cancelled";
+      // A mark an earlier sign-out or crashed delete left must survive a held-off attempt.
+      const marked = ledger.get(account)?.wiping === true;
       ledger.markWiping(account, true);
       const deleted = await deleteStore(account);
       if (deleted !== "deleted") {
-        ledger.markWiping(account, false);
+        ledger.markWiping(account, marked);
         return deleted;
       }
       ledger.forget(account);

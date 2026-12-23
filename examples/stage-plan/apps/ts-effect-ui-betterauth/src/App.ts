@@ -47,7 +47,14 @@ export const App = Html.component({
     // Signed out offline: no one can sign in until the last changes uploaded.
     if (session._tag === "SigningOut")
       return status("Finishing sign-out: your last changes upload once you're back online…");
-    if (auth === "signed-out") return SignIn(h, {});
+    // `error`: why Jazz signed out, such as changes it could no longer save.
+    if (auth === "signed-out")
+      return SignIn(h, {
+        props:
+          session._tag === "SignedOut" && session.error !== undefined
+            ? { notice: session.error }
+            : {},
+      });
     switch (session._tag) {
       case "Failed":
         return status(session.error, true);

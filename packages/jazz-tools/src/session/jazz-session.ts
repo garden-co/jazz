@@ -92,7 +92,8 @@ export interface JazzSessionSnapshot<Client> {
    * - `starting`: opening; nothing to show yet.
    * - `ready`: `client` is usable. `error` may still be set: an operation
    *   failed and left the client as it was (see `recovery`).
-   * - `signed-out`: no one is signed in. `error` may say why.
+   * - `signed-out`: no one is signed in. `error` may say why, or that
+   *   changes were lost (`UnsyncedWritesLostError`).
    * - `transitioning`: signing in, out, or switching users.
    * - `signing-out`: signed out on this device, but the server hasn't
    *   taken the signed-out user's last writes yet (offline). Their client
@@ -211,7 +212,10 @@ export interface JazzSession<Client> {
    * (`reason: "superseded"`), and nothing they finish later signs anyone
    * back in. Calls while one runs share it. Resolves once signed out here:
    * if the server can't take the user's last writes yet (offline), the
-   * session is `signing-out` until it has.
+   * session is `signing-out` until it has. A thin client keeps those writes
+   * in memory only: closing the page loses them, and if the server refuses
+   * the sign-in once it is back, the session is `signed-out` with an
+   * `UnsyncedWritesLostError`.
    *
    * `discardUnsynced: true` doesn't wait for the server: it **loses the
    * signed-out user's writes the server hasn't confirmed**, wipes their local

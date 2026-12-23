@@ -30,7 +30,7 @@ type WipeableClient = {
     markReplaced?(reason: DbReplacedReason): void;
     waitForSync?(options?: { timeoutMs?: number }): Promise<void>;
     deleteClientStorage?(): Promise<void>;
-    getSyncStatus?(): { pendingUploads: number };
+    getSyncStatus?(): { pendingUploads: number; link?: { state: string; reason?: string } };
     isUsable?(): boolean;
     abortGracefulShutdown?(): void;
     getConfig?(): { driver?: { type?: string } };
@@ -179,6 +179,24 @@ export class DiscardedDeviceAccountError extends Error {
   constructor() {
     super(
       "Jazz couldn't sign in: this device account was discarded on this device (signOut({ discardUnsynced })) while it opened, so its data and key are gone here. Restore it with its key (restoreDeviceAccount) to use it again.",
+    );
+  }
+}
+/**
+ * On `signed-out`: the server no longer accepted the user's sign-in, so
+ * their last writes couldn't upload, and a client that keeps nothing on the
+ * device (thin, or in memory) lost them.
+ */
+export class UnsyncedWritesLostError extends Error {
+  override readonly name = "UnsyncedWritesLostError";
+  constructor(
+    /** How many writes were lost. */
+    readonly writes: number,
+    cause?: unknown,
+  ) {
+    super(
+      `Signed out, but ${writes === 1 ? "1 change" : `${writes} changes`} couldn't be saved: the server no longer accepted this sign-in, and this device keeps no copy.`,
+      { cause },
     );
   }
 }
@@ -397,6 +415,8 @@ export async function createJazzSessionOwner<
   const showDiscardState = () => {
     if (selected || closed || snapshot.status !== "signed-out") return;
     const error = discardError();
+    // A finished wipe doesn't take back that a sign-out lost writes.
+    if (!error && snapshot.error instanceof UnsyncedWritesLostError) return;
     if (error?.message === snapshot.error?.message && !!error === !!snapshot.error) return;
     publish({ status: "signed-out", ...(error ? { error, recovery: "action" as const } : {}) });
   };
@@ -520,6 +540,26 @@ export async function createJazzSessionOwner<
       if (uploadGivenUp) (uploading as WipeableClient | undefined)?.db?.abortGracefulShutdown?.();
     });
   };
+  /**
+   * A thin client's upload waits through an outage. A sign-out doesn't, as
+   * with a local-first client: once the link is known to be out, stop its
+   * wait, so the session signs out here and shows that it still uploads
+   * (`signing-out`). Returns what stops watching.
+   */
+  const endUploadOnOutage = (watched: Client): (() => void) | undefined => {
+    const db = (watched as WipeableClient).db;
+    if (!db || !isThinDb(db as Db)) return undefined;
+    const check = () => {
+      const link = db.getSyncStatus?.().link;
+      if (link?.state !== "offline" || link.reason !== "network") return;
+      // A task later, as in `cancelUpload`.
+      setTimeout(() => {
+        if (uploading === watched) db.abortGracefulShutdown?.();
+      });
+    };
+    check();
+    return db.onSyncStatusChange?.(check);
+  };
   const publish = (next: SessionCoreSnapshot<Client>) => {
     snapshot = Object.freeze({ ...next });
     versions.set(snapshot, ++version);
@@ -591,6 +631,8 @@ export async function createJazzSessionOwner<
     let uploadingSignOut = false;
     // The client it stopped once those were uploaded.
     let uploaded: Client | undefined;
+    // The writes it left behind for good: the server refused the user.
+    let lostWrites: UnsyncedWritesLostError | undefined;
     await (detached ??
       detach({ status: "transitioning", account: selected, pending: operation }).done);
     if (token !== generation) throw superseded();
@@ -644,9 +686,11 @@ export async function createJazzSessionOwner<
           );
           uploading = client;
           if (uploadGivenUp) cancelUpload();
+          const stopWatching = uploadingSignOut ? endUploadOnOutage(client) : undefined;
           try {
-            await stopped;
+            lostWrites = await stopped;
           } finally {
+            stopWatching?.();
             uploading = undefined;
           }
           if (uploadingSignOut) uploaded = client;
@@ -832,15 +876,20 @@ export async function createJazzSessionOwner<
         ? { error: unfinishedWipe, recovery: "session" as const }
         : discarding
           ? { error: discarding, recovery: "action" as const }
-          : {}),
+          : lostWrites && !client
+            ? { error: lostWrites, recovery: "action" as const }
+            : {}),
     });
   };
   type Drain = NonNullable<typeof draining>;
   /** The `signed-out` a sign-out's upload ends in: with its notice, if any. */
-  const drainEnded = (drain: Drain): SessionCoreSnapshot<Client> => ({
-    status: "signed-out",
-    ...(drain.notice ? { error: drain.notice, recovery: "action" as const } : {}),
-  });
+  const drainEnded = (
+    drain: Drain,
+    lost?: UnsyncedWritesLostError,
+  ): SessionCoreSnapshot<Client> => {
+    const error = drain.notice ?? lost;
+    return { status: "signed-out", ...(error ? { error, recovery: "action" as const } : {}) };
+  };
   /**
    * A sign-out that left its upload pending but couldn't save the signed-out
    * selection shows `error`: save it again first, so a reload can't reopen
@@ -993,10 +1042,10 @@ export async function createJazzSessionOwner<
     if (!drain || closed) return Promise.resolve();
     if (drain.attempt) return drain.attempt;
     const attempt = stopPastRefusal(drain.client, "Jazz signed out").then(
-      () => {
+      (lost) => {
         if (draining !== drain) return;
         endDrain(drain);
-        publish(drainEnded(drain));
+        publish(drainEnded(drain, lost));
       },
       (cause: unknown) => {
         drain.attempt = undefined;
@@ -1334,12 +1383,17 @@ type SigningOutClient = {
  * on this device, under that account, and uploads them when it next opens;
  * one that keeps nothing (in memory, or thin) loses them. Any refusal counts,
  * an `expired` credential too: the user is leaving, and no one renews it once
- * they have. Any other failure (an outage) may pass, so it still fails the
- * sign-out for the app to retry, unless nothing waits to upload.
+ * they have. It returns the error a sign-out shows for writes lost for good.
+ * Any other failure (an outage) may pass, so it still fails the sign-out for
+ * the app to retry, unless nothing waits to upload.
  */
-async function stopPastRefusal(client: SigningOutClient, lead: string) {
+async function stopPastRefusal(
+  client: SigningOutClient,
+  lead: string,
+): Promise<UnsyncedWritesLostError | undefined> {
   try {
     await client.shutdown({ waitForSync: true });
+    return undefined;
   } catch (cause) {
     const db = client.db;
     if (!(cause instanceof GracefulShutdownSyncError)) throw cause;
@@ -1348,7 +1402,7 @@ async function stopPastRefusal(client: SigningOutClient, lead: string) {
       const stored = await db.storePendingUploads?.().catch(() => undefined);
       if (!stored) {
         await client.shutdown();
-        return;
+        return undefined;
       }
     }
     if (!db?.getAuthState?.().error) throw cause;
@@ -1363,5 +1417,6 @@ async function stopPastRefusal(client: SigningOutClient, lead: string) {
         cause.cause,
       );
     await client.shutdown();
+    return writes > 0 && !kept ? new UnsyncedWritesLostError(writes, cause.cause) : undefined;
   }
 }

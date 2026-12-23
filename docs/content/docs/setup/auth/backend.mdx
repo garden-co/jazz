@@ -527,6 +527,13 @@ down gracefully with its writes synced, and only then signs in and opens the new
   that account's next sign-in. A reload does the same: the page starts `signed-out`, and the writes
   upload when that account signs in again. The user's other tabs stay signed in, and upload them
   too.
+- A [thin client](/docs/setup/web-client/thin-client) keeps those writes in memory only. An offline
+  `signOut()` waits a few seconds for the connection, then is `signing-out` the same way, but
+  **closing or reloading the page loses the writes**. While `signing-out`, ask the user to keep the
+  page open, for example with a `beforeunload` handler. If the server no longer accepts the user's
+  sign-in when it is back, the writes can't upload: the session is `signed-out` with an
+  `UnsyncedWritesLostError` as its `error` (`writes` says how many), and anyone can sign in again.
+  To avoid that, [upload before you end your own login](#upload-before-you-end-your-own-login).
 - On a connection that stalls without closing, or after `db.disconnect()`, `signOut()` waits, and the
   session stays `transitioning` until the connection moves again or closes. To let the user leave
   anyway, call `signOut({ discardUnsynced: true })`, also while the first `signOut()` still waits.
@@ -535,8 +542,9 @@ down gracefully with its writes synced, and only then signs in and opens the new
   browser, their end-to-end encryption keys too), and the session is `signed-out` at once. Call it
   while `signing-out` (still offline) to give up the upload so someone else can sign in. Writes the
   server already has stay there, and the device forgets a device account's key with its data, so
-  `reopenDeviceAccount()` can't open it again. Plain `signOut()` never drops writes. In a browser, a
-  store another tab still has open stays for that tab (which may still upload its writes): the
+  `reopenDeviceAccount()` can't open it again. With `clearOnSignOut`, changes that haven't uploaded
+  within 5 seconds are deleted. Without it, a plain `signOut()` never drops a local-first client's
+  writes. In a browser, a store another tab still has open stays for that tab (which may still upload its writes): the
   session is `signed-out` with an `error` saying so, and `retry()` finishes the wipe once that tab
   has closed. The pending wipe is kept on the device, so the next page load (or a later sign-in or
   sign-out in any tab) finishes it too, once no tab has the account open; signing in as that account
@@ -545,6 +553,32 @@ down gracefully with its writes synced, and only then signs in and opens the new
   as the account while another tab's wipe of it finishes fails with `DiscardedDeviceAccountError`
   (its key and data are gone); restoring it with its key brings it back. On Node, a persistent store
   isn't deleted (only its client closes); a memory store keeps nothing.
+
+#### Upload before you end your own login
+
+A write uploads as the signed-in user, so it needs their login. A sign-out that ends your auth
+library's session first leaves nothing to upload with. A local-first client keeps such writes on the
+device for that user's next sign-in; a thin client loses them. Wait for the upload first, and let the
+user decide if it fails, for example on a shared computer:
+
+```ts
+async function signOut({ anyway = false } = {}) {
+  if (!anyway) {
+    try {
+      await db.waitForSync({ timeoutMs: 5_000 });
+    } catch {
+      // Still signed in. Offer "Try again" and "Sign out anyway".
+      return showUnsavedChanges();
+    }
+  }
+  await authClient.signOut();
+  // `discardUnsynced` gives up what couldn't upload.
+  await session.signOut({ discardUnsynced: anyway });
+}
+```
+
+`db.getSyncStatus().pendingUploads` says how many writes still wait, a transaction counted as one, if
+you want to warn before the user asks to leave.
 
 ### Reactive state
 
@@ -555,6 +589,8 @@ down gracefully with its writes synced, and only then signs in and opens the new
 - `signing-out` means signed out on this device while the signed-out user's last writes wait to
   upload (an offline sign-out; see [Switching accounts](#switching-accounts)). `error` says why it
   waits, and `<JazzProvider>` shows its `signedOut` view. No one can sign in until it ends.
+- `signed-out` can carry an `error` too, such as an `UnsyncedWritesLostError`. Show it on your
+  sign-in screen.
 
 - A failed operation that leaves the client usable (a refused link, a sign-in that failed while the
   previous account keeps working) keeps the session `ready`, with `error` set and `recovery:
