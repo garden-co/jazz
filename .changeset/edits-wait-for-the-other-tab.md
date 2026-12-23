@@ -1,0 +1,7 @@
+---
+"jazz-tools": patch
+---
+
+An edit made on top of another tab's edit is no longer refused just because the browser's shared worker or the native relay lost that other edit. If the other tab is still open, it sends its edit again, and the worker now waits up to 5 seconds for it. Both edits are then saved in the right order. Before, the second edit was refused and undone if its tab reconnected first.
+
+If the other tab is gone, the edit is still refused, and the app still hears of it through `onMutationError`, now up to 5 seconds later. During the wait, that tab's later writes wait too. So do its new reads of the same tables that need the worker.

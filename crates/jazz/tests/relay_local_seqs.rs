@@ -1864,6 +1864,7 @@ fn a_base_on_a_commit_the_worker_never_carried_is_refused() {
         ("full history", schema),
     ] {
         let net = tab_writes_over_another_tabs_settled_commit(schema);
+        net.worker.set_base_wait_for_test(std::time::Duration::ZERO);
         *net.rename.borrow_mut() = Some(BuiltOn::Commit {
             node: [0x77; 16],
             tx: 1,
