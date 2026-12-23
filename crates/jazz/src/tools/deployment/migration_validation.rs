@@ -2,10 +2,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::protocol::{LensOp, MigrationLens, SchemaVersion};
-use crate::records::ValueType;
 use crate::schema::{
-    ColumnSchema, JazzSchema, TableSchema, physical_value_epoch_is_compatible,
-    registered_column_transform,
+    ColumnSchema, JazzSchema, physical_value_epoch_is_compatible, registered_column_transform,
 };
 
 /// Why a schema/lens pair was refused.
@@ -70,41 +68,6 @@ fn enum_variants_problem(produced: &ColumnSchema, target: &ColumnSchema) -> Opti
             missing.join(", ")
         )
     })
-}
-
-/// Make optional `column` (its target name) required: the target reads a
-/// stored null as one default (SPEC 10.11), which only a plain column can do.
-fn require_column(
-    columns: &mut BTreeMap<String, ColumnSchema>,
-    source: &TableSchema,
-    target: &TableSchema,
-    column: &String,
-) -> Result<(), Error> {
-    let refuse = |reason| Err(Error::InvalidCatalogueUpdate(reason));
-    let Some(changed) = columns.get_mut(column) else {
-        return refuse("column made required is unknown");
-    };
-    let Some(target_column) = target.columns.iter().find(|found| found.name == *column) else {
-        return refuse("column made required is absent from target");
-    };
-    let ValueType::Nullable(inner) = &changed.column_type else {
-        return refuse("column made required is not optional in the source");
-    };
-    if optional(target_column) {
-        return refuse("column made required is optional in the target");
-    }
-    if source.branch_by.contains(column) || target.branch_by.contains(column) {
-        return refuse("a branch column's optionality is immutable");
-    }
-    if target
-        .merge_strategies
-        .get(column)
-        .is_some_and(|merge| *merge != crate::schema::MergeStrategy::Lww)
-    {
-        return refuse("making a merging column required is not supported");
-    }
-    changed.column_type = (**inner).clone();
-    Ok(())
 }
 
 pub fn validate_migration_lens_between(
@@ -241,9 +204,6 @@ pub fn validate_migration_lens_between(
                         ));
                     }
                     columns.insert(column.clone(), target_column.clone());
-                }
-                LensOp::RequireColumn { column, .. } => {
-                    require_column(&mut columns, source_table, target_table, column)?;
                 }
                 LensOp::RejectSourceDelta { .. } => {}
             }

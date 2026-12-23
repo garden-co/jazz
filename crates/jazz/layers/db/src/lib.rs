@@ -54,7 +54,6 @@ pub(crate) mod large;
 pub mod link;
 pub(crate) mod merge;
 pub mod names;
-pub(crate) mod null_defaults;
 pub mod options;
 pub(crate) mod schema_objects;
 pub mod slow;

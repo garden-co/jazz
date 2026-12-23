@@ -272,13 +272,13 @@ function renderColumnOperationExpression(
  * schema, so it cannot deploy.
  */
 export const UNFILLED_STUB_TODO =
-  /\/\/ TODO: ((?:Added|Removed|Kept)(?: required)? column "([^"]+)" (?:needs an explicit (?:default|backwardsDefault)|may be a rename of [^:]+:[^\n]*|becomes required:[^\n]*)\.)/;
+  /\/\/ TODO: ((?:Added|Removed)(?: required)? column "([^"]+)" (?:needs an explicit (?:default|backwardsDefault)|may be a rename of [^:]+:[^\n]*)\.)/;
 
 /**
  * What a migration between two snapshots does, as Rust decides it
  * (jazz-napi `migrationDiff`, the diff `jazz.app.json`'s `migrations create`
- * writes too). It refuses a change no step does (a kept column's type,
- * a required column becoming optional, a reference moving to another table).
+ * writes too). It refuses a change no step does (a kept column's type or
+ * optionality, a reference moving to another table).
  */
 export interface MigrationDiff {
   createTables: string[];
@@ -297,8 +297,7 @@ export type MigrationDiffStep =
   | { step: "add"; column: string; needsDefault: boolean }
   | { step: "drop"; column: string; needsBackwardsDefault: boolean }
   | { step: "maybeRenamed"; column: string; candidates: string[] }
-  | { step: "maybeRenamedAway"; column: string }
-  | { step: "require"; column: string; needsDefault: boolean };
+  | { step: "maybeRenamedAway"; column: string };
 
 async function migrationDiff(fromSchema: WasmSchema, toSchema: WasmSchema): Promise<MigrationDiff> {
   const napi = await jazzNapi();
@@ -376,20 +375,6 @@ function renderTableSteps(
           step.needsBackwardsDefault
             ? `// TODO: Removed required column ${name} needs an explicit backwardsDefault.`
             : `${name}: ${renderColumnOperationExpression("drop", descriptor, fill(descriptor))},`,
-        );
-        break;
-      }
-      case "require": {
-        const descriptor = column(toTable, step.column);
-        lines.push(
-          step.needsDefault
-            ? `// TODO: Kept column ${name} becomes required: give it the step ` +
-                `m.require({ default: ... }), ` +
-                (descriptor.references
-                  ? `the id of the ${JSON.stringify(descriptor.references)} row its nulls point to ` +
-                    `from now on, which must exist wherever the app runs.`
-                  : `the value its nulls read as from now on.`)
-            : `${name}: m.require({ default: ${fill(descriptor)} }),`,
         );
         break;
       }
@@ -1436,10 +1421,13 @@ async function earlierVersion(
     "jazz.permissions.json, jazz.generated.ts) from version control, as they were before the edit in a commit " +
     "that has every version deployed so far. Remove the files added to migrations/ since, then run " +
     `\`npx jazz-tools generate\`. Without version control, ${otherwise}.`;
+  // Not only a version in `later`: up to beta.11, `migrations create` wrote
+  // no migration for an added index, say, so none may lead there from here.
+  const migrated = new Set(migrations.flatMap(({ fromHash, toHash }) => [fromHash, toHash]));
   const encrypts =
     !hasSystemTables(schema) &&
     snapshots.some(
-      (entry) => later.has(shortSchemaHash(entry.hash)) && hasSystemTables(entry.schema),
+      (entry) => migrated.has(shortSchemaHash(entry.hash)) && hasSystemTables(entry.schema),
     );
   if (encrypts)
     throw new Error(
