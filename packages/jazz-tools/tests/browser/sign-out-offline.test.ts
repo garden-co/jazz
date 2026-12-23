@@ -331,7 +331,11 @@ it("wipes a device-only account's encryption keys with its store", async () => {
   const keys = encryptionStoreScope(scope, "test", account!.id);
   const store = browserPrivateStore();
   expect(await store.list(keys)).toContain("device");
-  expect((await vfsPages(path, "x")).pages).toBeGreaterThan(0);
+  await waitForCondition(
+    async () => (await vfsPages(path, "x")).pages > 0,
+    15_000,
+    "The store should reach IndexedDB",
+  );
   await session.logout({ discardUnsynced: true });
   expect(session.getSnapshot().status).toBe("signed-out");
   expect(session.getSnapshot().error).toBeUndefined();
