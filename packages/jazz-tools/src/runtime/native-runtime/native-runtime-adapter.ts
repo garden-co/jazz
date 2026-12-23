@@ -3302,7 +3302,7 @@ export class NativeRuntimeAdapter implements Runtime {
     // never sees an unhandled Promise rejection while readiness is pending.
     void settlement.catch(() => undefined);
     if (options.observeOnly) return this.settleWait(txId, tier, settlement, options);
-    const claims = this.claimWait(txId, settlement);
+    const claims = this.claimWait(txId, tier, settlement);
     let refused: { error: unknown } | undefined;
     void settlement.catch((error: unknown) => {
       refused = { error };
@@ -3323,7 +3323,7 @@ export class NativeRuntimeAdapter implements Runtime {
   }
 
   /** Counts a caller's wait for `txId`, until `settlement` says its outcome. */
-  private claimWait(txId: TxId, settlement: Promise<unknown>): ClaimedWaits {
+  private claimWait(txId: TxId, tier: string, settlement: Promise<unknown>): ClaimedWaits {
     let claims = this.claimedWaits.get(txId);
     if (!claims) {
       claims = { open: 0, unsettled: 0, reported: false, missed: null };
@@ -3334,12 +3334,15 @@ export class NativeRuntimeAdapter implements Runtime {
     counted.unsettled++;
     void settlement.then(
       () => {
-        // Accepted at every tier waited for: no rejection of it is claimed.
-        if (--counted.unsettled === 0) this.claimedWaits.delete(txId);
+        // No rejection of it is claimed: it reached every tier waited for, or
+        // the server accepted it, whatever became of the local waits.
+        if (--counted.unsettled === 0 || tier === "global") this.claimedWaits.delete(txId);
       },
       () => {
-        // The rejection's event takes the entry, unless it came before.
-        if (this.deliveredMutationErrors.has(txId)) this.claimedWaits.delete(txId);
+        // The rejection's event takes the entry, unless it came before or has
+        // nobody to go to.
+        if (this.deliveredMutationErrors.has(txId) || !this.mutationErrorCallback)
+          this.claimedWaits.delete(txId);
       },
     );
     return counted;
@@ -3351,8 +3354,11 @@ export class NativeRuntimeAdapter implements Runtime {
     if (!event || (claims.open > 0 && !claims.reported)) return;
     claims.missed = null;
     const outcome = claims.reported ? event : { ...event, handled: false };
-    // On its own: a listener that throws must not change how a wait ends.
-    queueMicrotask(() => this.emitMutationError(outcome));
+    // On its own: a listener that throws must not change how a wait ends. A
+    // closed runtime reports nothing more.
+    queueMicrotask(() => {
+      if (!this.closed) this.emitMutationError(outcome);
+    });
   }
 
   private async settleWait(

@@ -1925,31 +1925,81 @@ describe("a refusal that arrives after a wait for its write ended", () => {
     }
   });
 
-  it("reaches its wait though the listener throws", async () => {
-    const { runtime, listener, refuse } = await waitedWrite({ includeHandled: true });
-    listener.mockImplementation(() => {
-      throw new Error("the listener failed");
-    });
-    const ready = settledByTest();
-    const wait = runtime.waitForTransaction(TX, "global", { ready: ready.promise });
-    const reported = expect(wait).rejects.toMatchObject({ kind: "rejected" });
-    await refuse();
-    expect(listener).not.toHaveBeenCalled();
+  it.each(["reports the refusal", "is aborted first"])(
+    "leaves a wait that %s its own error though the listener throws",
+    async (how) => {
+      const aborted = how === "is aborted first";
+      const { runtime, listener, refuse } = await waitedWrite({ includeHandled: !aborted });
+      listener.mockImplementation(() => {
+        throw new Error("the listener failed");
+      });
+      const ready = settledByTest();
+      const control = new AbortController();
+      const wait = runtime.waitForTransaction(TX, "global", {
+        ready: ready.promise,
+        signal: control.signal,
+      });
+      const ended = aborted
+        ? expect(wait).rejects.toThrow("stopped waiting")
+        : expect(wait).rejects.toMatchObject({ kind: "rejected" });
+      await refuse();
+      expect(listener).not.toHaveBeenCalled();
 
-    // The listener runs on its own, so its error is an uncaught one.
-    const tasks: Array<() => void> = [];
-    const queue = vi.spyOn(globalThis, "queueMicrotask").mockImplementation((task) => {
-      tasks.push(task);
-    });
-    try {
-      ready.resolve();
-      await reported;
-    } finally {
-      queue.mockRestore();
-    }
-    expect(tasks).toHaveLength(1);
-    expect(tasks[0]).toThrow("the listener failed");
-    expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: true }));
+      // The listener runs on its own, so its error is an uncaught one.
+      const tasks: Array<() => void> = [];
+      const queue = vi.spyOn(globalThis, "queueMicrotask").mockImplementation((task) => {
+        tasks.push(task);
+      });
+      try {
+        if (aborted) control.abort(new Error("stopped waiting"));
+        else ready.resolve();
+        await ended;
+      } finally {
+        queue.mockRestore();
+      }
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]).toThrow("the listener failed");
+      expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: !aborted }));
+    },
+  );
+
+  it("goes nowhere once the runtime closed", async () => {
+    const held = await waitedWrite();
+    const wait = await endedWait(held.runtime, new Promise<void>(() => undefined));
+    await held.refuse();
+    await held.runtime.close();
+    await wait.end().catch(() => undefined);
+
+    const late = await waitedWrite();
+    await (await endedWait(late.runtime)).end();
+    await late.runtime.close();
+    await late.refuse();
+
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(held.listener).not.toHaveBeenCalled();
+    expect(late.listener).not.toHaveBeenCalled();
+  });
+
+  it("is no longer expected once the write has an outcome", async () => {
+    const claimed = (runtime: NativeRuntimeAdapter) =>
+      (runtime as unknown as { claimedWaits: Map<TxId, unknown> }).claimedWaits.size;
+
+    // Accepted, though a local wait failed for another reason.
+    const accepted = await waitedWrite();
+    const local = expect(accepted.runtime.waitForTransaction(TX, "local")).rejects.toThrow("disk");
+    accepted.tiers.local.reject(Object.assign(new Error("Storage: disk"), { code: "storage" }));
+    await local;
+    expect(claimed(accepted.runtime)).toBe(1);
+    accepted.tiers.global.resolve();
+    await accepted.runtime.waitForTransaction(TX, "global");
+    expect(claimed(accepted.runtime)).toBe(0);
+
+    // Refused, with its event delivered.
+    const refused = await waitedWrite();
+    await (await endedWait(refused.runtime)).end();
+    expect(claimed(refused.runtime)).toBe(1);
+    await refused.refuse();
+    expect(claimed(refused.runtime)).toBe(0);
   });
 
   it("goes to onMutationError once a wait that held it back ends", async () => {
