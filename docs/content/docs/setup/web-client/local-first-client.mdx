@@ -70,15 +70,15 @@ running thin, and `"now"` without `client` is refused.
   With the default, an account's first visit in a browser runs on the thin client until the
   local-first client has downloaded, which can take many seconds on a slow connection. Until then,
   nothing is stored on the device: a write made offline waits in memory, and is lost if the page
-  closes before it reconnects. Wait until `db.isLocalFirst()` is `true` before you rely on offline
-  writes, or set `localFirst: "now"`.
+  closes before it reconnects, even if the upgrade finishes in the meantime. Set `localFirst:
+  "now"`, or check that `db.isLocalFirst()` is `true` before each write that has to survive offline.
 </Callout>
 
 The `import()` stays in your code, so the Wasm engine downloads only when the client upgrades (see
 [its size](#two-wasm-builds)). After the first render, local storage keeps filling for a
-few seconds. A write that reached the server before the upgrade can be read offline afterwards only
-when a query the client subscribes to covers it. The local-first chunk and Wasm load lazily, so when you deploy
-a new build, keep the previous builds' hashed assets available for a while: tabs still open on the
+few seconds. To read a write made online before the
+upgrade when the app is offline later, subscribe to a query that covers it. The local-first chunk
+and Wasm load lazily, so when you deploy a new build, keep the previous builds' hashed assets available for a while: tabs still open on the
 old build fetch them when they upgrade. To
 upgrade only on demand, call `useDb().upgradeToLocalFirst(() => import("jazz-tools/local-first"))`
 instead; see [Upgrading to local-first](/docs/setup/web-client/thin-client#upgrading-to-local-first).
