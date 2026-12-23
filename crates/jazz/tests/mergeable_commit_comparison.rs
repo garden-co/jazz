@@ -452,7 +452,7 @@ fn history(db: &Db, table: usize) -> Vec<String> {
     let ids = (0..80)
         .map(|n| lit(id_of(row(table, n))))
         .collect::<Vec<_>>();
-    let query = Query::from(&format!("history.{name}"))
+    let query = Query::from(format!("history.{name}"))
         .filter(in_list(col("id"), ids))
         .select(columns.iter().copied().chain(["$acceptedAt", "$updatedAt"]));
     if table != DOCS {
