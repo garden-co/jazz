@@ -4421,7 +4421,7 @@ fn and(parts: &[String]) -> String {
     }
 }
 
-fn or(parts: &[String]) -> String {
+pub(crate) fn or(parts: &[String]) -> String {
     if parts.is_empty() {
         "0".to_owned()
     } else {
