@@ -308,11 +308,10 @@ Handles for the same user, login and claims share one connection.
 - **Unsent writes stay in their own store.** A user's `"local-first"` reads don't show what the
   client's own `db` or other users have written until the server sends it, and `"local-first"` reads
   on the client's `db` don't show what its users have written.
-- **Read a row before a transaction changes it.** A user's store holds only what that user's handle
-  has read or written since it opened, not what the client's own `db` has loaded. In a transaction,
-  read the row through the transaction first. Otherwise an update throws `NotObserved`, and a
-  serializable delete is refused with `serialization_conflict`. Outside a transaction, an update
-  loads the row by itself.
+- **Read a row before you change it.** A user's store holds only what that user's handle has read or
+  written since it opened, not what the client's own `db` has loaded, and the client's `db` doesn't
+  hold what its users wrote. See [Rows the store hasn't loaded](/docs/writing/transactions#rows-the-store-hasnt-loaded)
+  for the writes that need it. In TypeScript, a plain `update` loads the row by itself.
 - **Their number is limited.** A client keeps at most 256 users' connections open, and 16 for one
   user (who has more than one only with different claims). At the limit, the one unused for longest
   closes for the next user. When all are in use, a read waits up to 5 seconds for one, then fails
@@ -322,7 +321,9 @@ Handles for the same user, login and claims share one connection.
   any of a user's writes that haven't uploaded, are held in memory only, also with a persistent
   driver: they're lost if the process stops first. To be certain, wait for the write with a timeout:
   `await db.insert(...).wait({ tier: "global", timeoutMs: 10_000 })`. A wait that times out leaves
-  the write queued. `session.close()` waits for users' writes as for the client's own, and rejects
+  the write queued. Always pass `timeoutMs` when you wait for one user's write inside another user's
+  transaction: open transactions keep their connections, so when they hold all of them, the write
+  can't upload until one of them ends. `session.close()` waits for users' writes as for the client's own, and rejects
   with how many didn't arrive.
 - **`db.getSyncStatus()` counts them.** On the client's own `db`, `pendingUploads` includes its users'
   writes.
