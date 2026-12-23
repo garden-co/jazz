@@ -11158,3 +11158,70 @@ fn changes_that_keep_arriving_do_not_hold_back_other_work() {
         host.stop_at_rest();
     });
 }
+
+/// Alice owns a project that only she may update, and bob is a member of
+/// it. Nothing encrypted has been written, so the space has no root, and
+/// the authority refuses one bob makes.
+fn member_of_a_space_without_a_root() -> (Db, Device, Device, uuid::Uuid) {
+    let server = block_on(Db::open(jazz::db::DbConfig::new(
+        owned_schema(),
+        identity(0),
+    )))
+    .unwrap();
+    block_on(server.set_authority()).unwrap();
+    let alice = owned_device(&server, account(0xa1), MemoryStore::new(), 1);
+    alice.activate(&server);
+    let bob = owned_device(&server, account(0xb0), MemoryStore::new(), 2);
+    bob.activate(&server);
+    let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+    let space = block_on(alice.db.insert(
+        "projects",
+        BTreeMap::from([
+            ("name".to_owned(), text("plans")),
+            ("ownerId".to_owned(), owner),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid()
+    .0;
+    pump(&server, &alice.db);
+    add_member(&server, &alice, space, &alice.id());
+    add_member(&server, &alice, space, &bob.id());
+    alice.follow_notes(&server);
+    bob.follow_notes(&server);
+    pump(&server, &bob.db);
+    (server, alice, bob, space)
+}
+
+/// Contract: once the authority has refused bob's root, his next write is
+/// not sealed under that root's key: it fails `space-pending`, and the
+/// server holds no row that only his device can open.
+///
+/// ```text
+/// bob (not owner) ──note 1 + root──► server ✗ refused
+/// bob ──note 2──✗ space-pending (nothing sent)
+/// ```
+#[test]
+fn a_write_after_a_refused_creation_is_not_sealed_under_its_key() {
+    within(|| {
+        let (server, _alice, bob, space) = member_of_a_space_without_a_root();
+        write_note(&server, &bob, space, "first").unwrap();
+        pump(&server, &bob.db);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 0));
+
+        let second = write_note(&server, &bob, space, "second");
+        pump(&server, &bob.db);
+        assert_eq!(
+            (count(&server, SPACES), count(&server, "notes")),
+            (0, 0),
+            "the server took a note under a key with no root"
+        );
+        match second {
+            Err(ClientError::Database(error)) => {
+                assert_eq!(error.reason, Some(jazz::db::Reason::SpacePending));
+            }
+            other => panic!("expected space-pending, got {other:?}"),
+        }
+    });
+}

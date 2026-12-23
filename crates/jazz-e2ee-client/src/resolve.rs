@@ -894,12 +894,9 @@ impl E2eeClient {
         if keys.closed || crate::hooks::waits_for_rotation(&self.shared, &keys, &candidate.space) {
             return None;
         }
-        let write = crate::hooks::write_key(
-            &keys,
-            &self.shared.creations.borrow().dropped,
-            &candidate.space,
-        )
-        .ok()?;
+        let write =
+            crate::hooks::write_key(&keys, &self.shared.creations.borrow(), &candidate.space)
+                .ok()?;
         // A space this client created and has not published: its rows'
         // marks resolve once the space is (a resolution is its commit's
         // only write, so it cannot carry the root).
