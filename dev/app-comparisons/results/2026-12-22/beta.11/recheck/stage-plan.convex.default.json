@@ -1,0 +1,51 @@
+{
+  "hero": "stage-plan",
+  "stack": "convex",
+  "variant": "default",
+  "date": "2026-12-22T22:53:32.039Z",
+  "where": "local (anonymous Convex local backend via `npx convex dev`, Vite preview for the app)",
+  "runs": 7,
+  "samples": 20,
+  "sp_join_board": {
+    "median": 301,
+    "p95": 319,
+    "min": 282,
+    "n": 7
+  },
+  "sp_reload_board": {
+    "median": 109,
+    "p95": 135,
+    "min": 95,
+    "n": 7
+  },
+  "loaded_js_gzip_kb": 247,
+  "sp_add_task": {
+    "median": 32.8,
+    "p95": 42.1,
+    "min": 27.4,
+    "n": 20
+  },
+  "sp_move_done": {
+    "median": 34.9,
+    "p95": 55.3,
+    "min": 28.8,
+    "n": 20
+  },
+  "sp_cross_client": {
+    "median": 39.5,
+    "p95": 44.6,
+    "min": 33,
+    "n": 20
+  },
+  "bundle": {
+    "raw_kb": 846,
+    "gzip_kb": 251,
+    "wasm_gzip_kb": 0,
+    "worker_js_gzip_kb": 0
+  },
+  "rtt_ms": 0.9,
+  "lost_samples": 0,
+  "settle_ms": 5000,
+  "self_reloads": 0,
+  "self_reload_phases": {}
+}

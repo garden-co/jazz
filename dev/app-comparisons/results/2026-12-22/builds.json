@@ -1,0 +1,758 @@
+[
+ {
+  "jazz": "alpha.66",
+  "hero": "band-chat",
+  "variant": "default",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-Biazm84G.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | WS /jazz/apps/<id>/ws 101": 1,
+   "settle | shared_worker | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | WS /jazz/apps/<id>/ws 101": 1
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "band-chat",
+  "variant": "now",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-Biazm84G.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "shared_worker",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | shared_worker | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | WS /jazz/apps/<id>/ws 101": 1
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "band-chat",
+  "variant": "thin",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-Biazm84G.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 0,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": 101
+   },
+   {
+    "realm": "page",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "big-label",
+  "variant": "default",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.133-dv2l5s-ci.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | POST /jazz/apps/<id>/ws": 1,
+   "load | page | POST /jazz/apps/<id>/stream": 1,
+   "load | page | POST /jazz/apps/<id>/stream/<id>": 5,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream/<id>": 5,
+   "settle | page | POST /jazz/apps/<id>/stream/<id>": 1,
+   "settle | page | DELETE /jazz/apps/<id>/stream/<id>": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 4
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "big-label",
+  "variant": "now",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.133-dv2l5s-ci.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "shared_worker",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/ws": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/stream/<id>": 4,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 2,
+   "after-reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 1
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "big-label",
+  "variant": "thin",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.133-dv2l5s-ci.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 0,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | POST /jazz/apps/<id>/ws": 1,
+   "load | page | POST /jazz/apps/<id>/stream": 1,
+   "load | page | POST /jazz/apps/<id>/stream/<id>": 5,
+   "reload | page | DELETE /jazz/apps/<id>/stream/<id>": 1,
+   "reload | page | POST /jazz/apps/<id>/stream": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | page | POST /jazz/apps/<id>/stream/<id>": 5
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "stage-plan",
+  "variant": "default",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-Biazm84G.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | WS /jazz/apps/<id>/ws 101": 1,
+   "settle | shared_worker | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | WS /jazz/apps/<id>/ws 101": 1
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "stage-plan",
+  "variant": "now",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-Biazm84G.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "shared_worker",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | shared_worker | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | WS /jazz/apps/<id>/ws 101": 1
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "stage-plan",
+  "variant": "thin",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-Biazm84G.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 0,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": 101
+   },
+   {
+    "realm": "page",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "wequencer",
+  "variant": "default",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.133-dv2l5s-ci.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | POST /jazz/apps/<id>/ws": 1,
+   "load | page | POST /jazz/apps/<id>/stream": 1,
+   "load | page | POST /jazz/apps/<id>/stream/<id>": 5,
+   "settle | page | POST /jazz/apps/<id>/stream/<id>": 3,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream/<id>": 6,
+   "settle | page | DELETE /jazz/apps/<id>/stream/<id>": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 3,
+   "after-reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 2
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "wequencer",
+  "variant": "now",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.133-dv2l5s-ci.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "shared_worker",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/ws": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/stream/<id>": 3,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream/<id>": 2,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 3,
+   "after-reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 2
+  }
+ },
+ {
+  "jazz": "alpha.66",
+  "hero": "wequencer",
+  "variant": "thin",
+  "native_module": [
+   "jazz-napi@2.0.0-alpha.66"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.133-dv2l5s-ci.wasm": "pkg/jazz_wasm_bg.wasm"
+  },
+  "shared_workers": 0,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | POST /jazz/apps/<id>/ws": 1,
+   "load | page | POST /jazz/apps/<id>/stream": 1,
+   "load | page | POST /jazz/apps/<id>/stream/<id>": 5,
+   "settle | page | POST /jazz/apps/<id>/stream/<id>": 3,
+   "reload | page | DELETE /jazz/apps/<id>/stream/<id>": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | page | POST /jazz/apps/<id>/stream": 1,
+   "reload | page | POST /jazz/apps/<id>/stream/<id>": 5,
+   "after-reload | page | POST /jazz/apps/<id>/stream/<id>": 2
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "band-chat",
+  "variant": "default",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-NWP2lWGW.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg-KO7deAyv.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | WS /jazz/apps/<id>/ws 101": 1,
+   "settle | shared_worker | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | WS /jazz/apps/<id>/ws 101": 1
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "band-chat",
+  "variant": "now",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-NWP2lWGW.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg-KO7deAyv.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "shared_worker",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | shared_worker | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | WS /jazz/apps/<id>/ws 101": 1
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "band-chat",
+  "variant": "thin",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-NWP2lWGW.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg-KO7deAyv.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 0,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": 101
+   },
+   {
+    "realm": "page",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "big-label",
+  "variant": "default",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.43b5jwadwtm6_.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg.2lzjd17qbeoua.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | POST /jazz/apps/<id>/ws": 1,
+   "load | page | POST /jazz/apps/<id>/stream": 1,
+   "load | page | POST /jazz/apps/<id>/stream/<id>": 3,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream/<id>": 6,
+   "settle | page | POST /jazz/apps/<id>/stream/<id>": 1,
+   "settle | page | DELETE /jazz/apps/<id>/stream/<id>": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 4
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "big-label",
+  "variant": "now",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.43b5jwadwtm6_.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg.2lzjd17qbeoua.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "shared_worker",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/ws": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/stream/<id>": 4,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 4
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "big-label",
+  "variant": "thin",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.43b5jwadwtm6_.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg.2lzjd17qbeoua.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 0,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | POST /jazz/apps/<id>/ws": 1,
+   "load | page | POST /jazz/apps/<id>/stream": 1,
+   "load | page | POST /jazz/apps/<id>/stream/<id>": 3,
+   "reload | page | DELETE /jazz/apps/<id>/stream/<id>": 1,
+   "reload | page | POST /jazz/apps/<id>/stream": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | page | POST /jazz/apps/<id>/stream/<id>": 3
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "stage-plan",
+  "variant": "default",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-NWP2lWGW.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg-KO7deAyv.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 2,
+   "load | page | POST /jazz/apps/<id>/accounts/device-account-key": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | WS /jazz/apps/<id>/ws 101": 1,
+   "settle | shared_worker | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | WS /jazz/apps/<id>/ws 101": 1
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "stage-plan",
+  "variant": "now",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-NWP2lWGW.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg-KO7deAyv.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "shared_worker",
+    "status": 101
+   },
+   {
+    "realm": "shared_worker",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 2,
+   "load | page | POST /jazz/apps/<id>/accounts/device-account-key": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | shared_worker | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | WS /jazz/apps/<id>/ws 101": 1
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "stage-plan",
+  "variant": "thin",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg-NWP2lWGW.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg-KO7deAyv.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 0,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": 101
+   },
+   {
+    "realm": "page",
+    "status": 101
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 2,
+   "load | page | POST /jazz/apps/<id>/accounts/device-account-key": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | WS /jazz/apps/<id>/ws 101": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "wequencer",
+  "variant": "default",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.43b5jwadwtm6_.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg.2lzjd17qbeoua.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | POST /jazz/apps/<id>/ws": 1,
+   "load | page | POST /jazz/apps/<id>/stream": 1,
+   "load | page | POST /jazz/apps/<id>/stream/<id>": 3,
+   "settle | page | POST /jazz/apps/<id>/stream/<id>": 2,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream/<id>": 7,
+   "settle | page | DELETE /jazz/apps/<id>/stream/<id>": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 3,
+   "after-reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 2
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "wequencer",
+  "variant": "now",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.43b5jwadwtm6_.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg.2lzjd17qbeoua.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 2,
+  "websockets": [
+   {
+    "realm": "shared_worker",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/ws": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "load | shared_worker | POST /jazz/apps/<id>/stream/<id>": 3,
+   "settle | shared_worker | POST /jazz/apps/<id>/stream/<id>": 2,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream": 1,
+   "reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 3,
+   "after-reload | shared_worker | POST /jazz/apps/<id>/stream/<id>": 2
+  }
+ },
+ {
+  "jazz": "beta.11",
+  "hero": "wequencer",
+  "variant": "thin",
+  "native_module": [
+   "@garden-co+jazz-napi-linux-x64-gnu@2.0.0-beta.11"
+  ],
+  "wasm_in_build_matches_package": {
+   "jazz_wasm_bg.43b5jwadwtm6_.wasm": "pkg/jazz_wasm_bg.wasm",
+   "jazz_wasm_plain_bg.2lzjd17qbeoua.wasm": "pkg/jazz_wasm_plain_bg.wasm"
+  },
+  "shared_workers": 0,
+  "websockets": [
+   {
+    "realm": "page",
+    "status": null
+   }
+  ],
+  "jazz_requests_by_phase_and_realm": {
+   "load | page | GET /jazz/apps/<id>/accounts/founding": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "load | page | POST /jazz/apps/<id>/accounts/backend-sign-in": 1,
+   "load | page | POST /jazz/apps/<id>/ws": 1,
+   "load | page | POST /jazz/apps/<id>/stream": 1,
+   "load | page | POST /jazz/apps/<id>/stream/<id>": 2,
+   "settle | page | POST /jazz/apps/<id>/stream/<id>": 3,
+   "reload | page | DELETE /jazz/apps/<id>/stream/<id>": 1,
+   "reload | page | POST /jazz/apps/<id>/accounts/backend-user": 1,
+   "reload | page | POST /jazz/apps/<id>/stream": 1,
+   "reload | page | POST /jazz/apps/<id>/stream/<id>": 2,
+   "after-reload | page | POST /jazz/apps/<id>/stream/<id>": 3
+  }
+ }
+]

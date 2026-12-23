@@ -11,7 +11,8 @@ The findings are in the reports. Their numbers are unchanged from the runs that 
   alpha.62), plus the profiling write-ups next to it (`thin-startup/`, `lf-startup/`, `lf-delivery/`,
   `breakdown/`, `bundle-size/`, `biglabel-writes/`, `LOW-HANGING-FRUIT.md`);
 - [`results/2026-11-15/REPORT.md`](results/2026-11-15/REPORT.md): v4, what alpha.64 changed for Jazz;
-- [`results/2026-11-17/REPORT.md`](results/2026-11-17/REPORT.md): the alpha.66 regression check.
+- [`results/2026-11-17/REPORT.md`](results/2026-11-17/REPORT.md): the alpha.66 regression check;
+- [`results/2026-12-22/REPORT.md`](results/2026-12-22/REPORT.md): Jazz on beta.11 against alpha.66.
 
 This code was developed in a separate repository and moved here. Its
 [raw captures (team-only)](https://github.com/garden-co/jazz-app-comparisons), its history and the port
