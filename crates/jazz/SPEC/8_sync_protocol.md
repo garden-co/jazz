@@ -377,7 +377,22 @@ The prelude object has these server-owned fields:
 
 - `peer_identity`: required canonical `AuthorSubject` JSON string.
 - `auth`: required `AuthConfig` object (`jwt_token`, `backend_secret`,
-  `admin_secret`, `backend_session`).
+  `admin_secret`, `backend_session`). A `backend_session` counts only with
+  the backend's credential. When it is a device account's (issuer
+  `urn:jazz:local-first`), it carries no proof, so the app's `classicalKeys`
+  stage takes it as an Ed25519 sign-in unless it holds
+  `"deviceAccountVouched": true`: the backend's word that it verified the
+  account itself. The stage then doesn't apply to it, provided the registry
+  has assigned the account or holds its published key; for an account it
+  doesn't know, the stage still decides. The field counts for
+  nothing anywhere else in the prelude, beside a `jwt_token`, or as any value
+  but `true`; a device's own proof is always judged by the stage. A core that
+  doesn't know the field ignores it, and refuses the session with
+  `post_quantum_required` where its stage refuses Ed25519. Vouched for or
+  not, a stated device account's session is refused with
+  `AuthFailed/Never` once the registry has revoked that identity, and an open
+  one ends then; an identity the registry never assigned is not refused
+  for that.
 - `bootstrap_catalogue`: decode-only legacy boolean; `true` is rejected with
   `UnsupportedFeature/Never`.
 - `requested_link`: optional, `ordinary_session` (the default) or
