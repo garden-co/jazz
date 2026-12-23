@@ -21,12 +21,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use futures::FutureExt;
 use jazz::db::{Db, ErrorCode, ReadOpts, ReadTier, Reason};
 use jazz::e2ee::{E2eeRefusal, SpaceAddress as DbSpaceAddress};
 use jazz::ids::RowUuid;
 use jazz::query::{Operand, Predicate, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::OpenTransactionId;
+use jazz::tx::DurabilityTier;
 use jazz_e2ee::protocol::content::{KeyMark, WriteChoice};
 use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz_e2ee::protocol::space::members::DELIVERY_BATCH;
@@ -34,7 +36,7 @@ use jazz_e2ee::protocol::space::members::DELIVERY_BATCH;
 use super::{ATTEMPTS, BackgroundSpace, protocol_address};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
-use crate::state::{KeyState, RepairAttempt, RepairState, Repairable, TableRepair};
+use crate::state::{KeyState, RepairAttempt, RepairState, Repairable, SentRepair, TableRepair};
 
 /// Rows one repair transaction reads and rewrites (protocol §3.2).
 const REPAIR_BATCH: usize = DELIVERY_BATCH;
@@ -51,10 +53,10 @@ const REFUSALS: usize = 8;
 /// See [`REFUSALS`].
 const REFUSED_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// How many halves of refused batches a pass that holds other work back
-/// goes on with for a table, to find which rows the authority accepts. The
-/// table stays due with the rest, which the background pass goes on with: it
-/// stops for other work.
+/// How many halves of refused batches a repair goes on with for a table, to
+/// find which rows the authority accepts, before the space's next table. A
+/// pass that holds other work back leaves the rest due; the background pass,
+/// which stops for other work, comes back to it after the other tables.
 const SPLITS: usize = 64;
 
 /// One call's repair, as far as it came.
@@ -146,7 +148,7 @@ impl E2eeClient {
             }
         }
         let tables = self.tables_of(&space);
-        self.repair(db, &space, tables, usize::MAX).await
+        self.repair(db, &space, tables, true).await
     }
 
     /// Repairs `tables` of `space`, each by itself: one whose rows cannot be
@@ -159,15 +161,16 @@ impl E2eeClient {
         db: &Db,
         space: &SpaceAddress,
         tables: Vec<String>,
-        most_splits: usize,
+        to_the_end: bool,
     ) -> Result<usize, ClientError> {
         self.ensure_open()?;
         if !self.holds_refused_key(space) {
             return Ok(0);
         }
+        self.shared.keys.borrow_mut().repair_running = Some(space.clone());
         let mut repairing = Repairing::default();
         let outcome = self
-            .repair_rounds(db, space, tables, most_splits, &mut repairing)
+            .repair_rounds(db, space, tables, to_the_end, &mut repairing)
             .await;
         for table in &repairing.finished {
             self.finish_repair(space, table);
@@ -175,6 +178,7 @@ impl E2eeClient {
         for (table, rows) in &repairing.refused {
             self.tell_refused(db, space, table, rows).await;
         }
+        self.shared.keys.borrow_mut().repair_running = None;
         outcome?;
         match repairing.refusal {
             Some(error) => Err(ClientError::Database(error)),
@@ -285,10 +289,9 @@ impl E2eeClient {
         db: &Db,
         space: &SpaceAddress,
         mut tables: Vec<String>,
-        most_splits: usize,
+        to_the_end: bool,
         repairing: &mut Repairing,
     ) -> Result<(), ClientError> {
-        let mut splits: BTreeMap<String, usize> = BTreeMap::new();
         for round in 0..ROUNDS {
             // Without a real key the rewrite would be refused: wait.
             let ready = {
@@ -311,6 +314,15 @@ impl E2eeClient {
                 }
             }
             if !self.shared.keys.borrow().online {
+                return Ok(());
+            }
+            // What an earlier attempt sent is answered first: a refused
+            // rewrite's rows are found again, an accepted one's are told.
+            if self
+                .while_online(self.sent_repairs_answered(db, space))
+                .await
+                .is_err()
+            {
                 return Ok(());
             }
             // A rewrite seals like any write: a space whose mark this runtime
@@ -340,11 +352,22 @@ impl E2eeClient {
                 break;
             }
             let mut progressed = false;
-            for (table, rows) in found {
+            let mut queue: VecDeque<_> = found
+                .into_iter()
+                .map(|(table, rows)| {
+                    let batches = self.batches(space, &table, rows);
+                    (table, batches)
+                })
+                .collect();
+            // The table with the least to do first, also when a step cut
+            // short goes on: a long search holds no other table back.
+            queue
+                .make_contiguous()
+                .sort_by_key(|(_, batches)| batches.len());
+            while let Some((table, mut batches)) = queue.pop_front() {
                 // Halves go to the end: large batches that are accepted come
                 // before the search in small ones.
-                let mut batches = self.batches(space, &table, rows);
-                let mut unsplit = false;
+                let mut splits = 0;
                 while let Some(batch) = batches.pop_front() {
                     // Going offline ends the batch's wait for the authority
                     // (`NotObserved`, below): the table stays due.
@@ -355,12 +378,8 @@ impl E2eeClient {
                         .await
                     {
                         Ok(rewritten) => {
-                            repairing.written += rewritten.len();
-                            progressed |= !rewritten.is_empty();
-                            // Offline since: not known to be accepted.
-                            if self.shared.keys.borrow().online {
-                                self.shared.rows_repaired(space, &table, rewritten);
-                            }
+                            repairing.written += rewritten;
+                            progressed |= rewritten > 0;
                         }
                         // Rows not accepted yet, or a key still to come:
                         // the table stays due.
@@ -385,20 +404,21 @@ impl E2eeClient {
                                 refused.or_default().extend(batch);
                                 continue;
                             }
-                            let splits = splits.entry(table.clone()).or_default();
-                            if *splits == most_splits {
-                                unsplit = true;
+                            batches.extend(halves);
+                            splits += 1;
+                            if splits < SPLITS {
                                 continue;
                             }
-                            *splits += 1;
-                            batches.extend(halves);
+                            if to_the_end {
+                                queue.push_back((table, batches));
+                            } else {
+                                // Rows left to try: the table stays due.
+                                tables.retain(|other| *other != table);
+                            }
+                            break;
                         }
                         Err(error) => return Err(error),
                     }
-                }
-                if unsplit {
-                    // Rows left to try: the table stays due.
-                    tables.retain(|other| *other != table);
                 }
             }
             if !progressed {
@@ -436,8 +456,7 @@ impl E2eeClient {
         // A creation refused since the last write is settled here: the app
         // may not write to the space again.
         self.settle_creations(db, space, None).await?;
-        let most_splits = if background { usize::MAX } else { SPLITS };
-        self.repair(db, space, tables, most_splits).await
+        self.repair(db, space, tables, background).await
     }
 
     /// The tables whose repair, cut short or refused, may be tried again
@@ -451,13 +470,15 @@ impl E2eeClient {
         if keys.repairs.is_empty() || !keys.online {
             return Vec::new();
         }
-        let context = db.upstream_context();
+        // Unknown until the server's `Welcome`; one that names none leaves
+        // a repair to the space's next pass.
+        let Some(context) = db.upstream_context() else {
+            return Vec::new();
+        };
         keys.repairs
             .iter()
-            .filter(|(table, _)| {
-                context.is_none() || keys.repair_queued.get(*table) != context.as_ref()
-            })
-            .filter_map(|(table, repair)| Some((table.clone(), repair.retry_at(context)?)))
+            .filter(|(table, _)| keys.repair_queued.get(*table) != Some(&context))
+            .filter_map(|(table, repair)| Some((table.clone(), repair.retry_at(Some(context))?)))
             .collect()
     }
 
@@ -493,17 +514,16 @@ impl E2eeClient {
         };
         let now = self.shared.now();
         {
-            // A mark stands for a step that is still to do: not for one of
-            // an earlier connection, nor for a repair that is done.
+            // A mark stands for a step that is still to do, not for a repair
+            // that is done. One under another context counts for nothing.
             let KeyState {
                 repairs,
                 repair_queued,
                 ..
             } = &mut *self.shared.keys.borrow_mut();
-            repair_queued.retain(|table, queued| {
+            repair_queued.retain(|table, _| {
                 let repair = repairs.get(table);
-                *queued == context
-                    && repair.is_some_and(|repair| repair.retry_at(Some(context)).is_some())
+                repair.is_some_and(|repair| repair.retry_at(Some(context)).is_some())
             });
         }
         let mut spaces = BTreeSet::new();
@@ -618,7 +638,7 @@ impl E2eeClient {
         space: &SpaceAddress,
         table: &str,
         rows: &[RowUuid],
-    ) -> Result<Vec<(RowUuid, BTreeSet<String>)>, ClientError> {
+    ) -> Result<usize, ClientError> {
         #[cfg(any(test, feature = "testing"))]
         self.shared
             .member_watch
@@ -669,12 +689,70 @@ impl E2eeClient {
                 .await?;
             rewritten.push((uuid, columns.clone()));
         }
+        let written = rewritten.len();
+        if written == 0 {
+            return Ok(0);
+        }
+        self.check_stage(db)?;
+        let receipt = db.commit_reseal_handle(tx).await?;
+        self.shared.keys.borrow_mut().repairs_sent.push(SentRepair {
+            tx: receipt.0,
+            space: space.clone(),
+            table: table.to_owned(),
+            rows: rewritten,
+        });
         // Rewritten but not seen accepted before the client went offline:
         // counted, as the rewrite reaches the authority with the next
         // connection; a later repair reads the rows again.
-        if !rewritten.is_empty() {
-            self.publish_unless_offline(db, tx).await?;
+        let outcome = self.accepted_unless_offline(db, receipt).await;
+        self.tell_sent_repairs(db);
+        outcome?;
+        Ok(written)
+    }
+
+    /// Whether a repair cut the background step over `space` short, not the
+    /// delivery before it.
+    pub(crate) fn cut_in_repair(&self, space: &SpaceAddress) -> bool {
+        self.shared.keys.borrow().repair_running.as_ref() == Some(space)
+    }
+
+    async fn sent_repairs_answered(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+    ) -> Result<(), ClientError> {
+        let sent: Vec<u64> = {
+            let keys = self.shared.keys.borrow();
+            let of = keys.repairs_sent.iter().filter(|sent| sent.space == *space);
+            of.map(|sent| sent.tx).collect()
+        };
+        for tx in sent {
+            // A refusal is no error here: the rows are found again.
+            let _ = db.wait_for_transaction(tx, DurabilityTier::Global).await;
         }
-        Ok(rewritten)
+        self.tell_sent_repairs(db);
+        Ok(())
+    }
+
+    /// Tells the app of the rows whose rewrite the authority has accepted,
+    /// also of one that nobody waited for to the end.
+    pub(crate) fn tell_sent_repairs(&self, db: &Db) {
+        if self.shared.keys.borrow().repairs_sent.is_empty() {
+            return;
+        }
+        let sent = std::mem::take(&mut self.shared.keys.borrow_mut().repairs_sent);
+        for repair in sent {
+            match db
+                .observe_transaction(repair.tx, DurabilityTier::Global)
+                .now_or_never()
+            {
+                Some(Ok(_)) => self
+                    .shared
+                    .rows_repaired(&repair.space, &repair.table, repair.rows),
+                // Refused: its rows are found, or told, again.
+                Some(Err(error)) if error.code != ErrorCode::NotObserved => {}
+                _ => self.shared.keys.borrow_mut().repairs_sent.push(repair),
+            }
+        }
     }
 }

@@ -11619,6 +11619,15 @@ fn two_table_device(
     who: AuthorSubject,
     node: u8,
 ) -> Device {
+    two_table_device_with_wire(server, schema, who, node).0
+}
+
+fn two_table_device_with_wire(
+    server: &Db,
+    schema: &jazz::schema::JazzSchema,
+    who: AuthorSubject,
+    node: u8,
+) -> Wired {
     let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
         store: Rc::new(MemoryStore::new()),
         declarations: two_table_declarations(),
@@ -11628,7 +11637,7 @@ fn two_table_device(
         device_account: None,
     }))
     .unwrap();
-    let (db, link, _) = recorded_session_with(&client, server, who, schema.clone(), node, None);
+    let (db, link, wire) = recorded_session_with(&client, server, who, schema.clone(), node, None);
     let device = Device {
         who,
         client,
@@ -11637,14 +11646,15 @@ fn two_table_device(
         live: Default::default(),
     };
     device.activate(server);
-    device
+    (device, wire)
 }
 
 /// Contract: a repair the authority refuses in one table does not keep it
 /// from the space's other tables, and is not tried again at the natural
 /// moments: the first `deliver_keys` repairs the task and returns the
 /// refusal of the note, the next writes nothing and is refused nothing. The
-/// app is told `refused` for the rows of every refused table, and only them.
+/// app is told `refused` for the rows of every refused table, and
+/// `repaired` for the others.
 ///
 /// ```text
 /// bob: note + root ✗ refused, note ✓, task ✓ (only bob reads them)
@@ -11778,19 +11788,23 @@ fn a_repair_refused_in_one_table_still_repairs_the_others() {
             };
             let tasks = usize::from(repaired);
             assert_eq!((read("notes"), read("tasks")), (1, tasks), "alice reads");
-            let refused: Vec<String> = reports
+            let mut told: Vec<(String, &str)> = reports
                 .borrow()
                 .iter()
                 .filter_map(|report| match report {
                     Report::RowUnreadableToOthers { table, repair, .. } => {
-                        let refused = *repair == jazz_e2ee_client::RepairState::Refused;
-                        assert!(refused || table == "tasks", "{table}: {repair:?}");
-                        refused.then(|| table.clone())
+                        Some((table.clone(), repair.as_str()))
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(refused, &["notes", "tasks"][..2 - tasks]);
+            told.sort();
+            let task = if repaired { "repaired" } else { "refused" };
+            let expected = [("notes", "refused"), ("tasks", task)];
+            assert_eq!(
+                told,
+                expected.map(|(table, repair)| (table.to_owned(), repair))
+            );
 
             let through = server.accepted_through();
             let second = pass();
@@ -11801,6 +11815,115 @@ fn a_repair_refused_in_one_table_still_repairs_the_others() {
                 through,
                 "nothing is written again"
             );
+        });
+    }
+}
+
+/// Contract: a long search for the refused rows of one table does not hold
+/// the others up: the smallest is repaired first, and one that comes later
+/// gets its turn after 64 halves of the first.
+///
+/// ```text
+/// bob: notes, none of which he may update; tasks, which he may
+/// alice ──root, delivery──► bob's repair: notes ✗ ✗ ✗ …, tasks ✓, notes ✗ …
+/// ```
+#[test]
+fn a_table_with_many_refused_rows_does_not_hold_the_others_up() {
+    for (notes, tasks, most) in [(150, 1, 3), (100, 101, 64 + 4)] {
+        within_for(std::time::Duration::from_secs(240), move || {
+            let schema = two_table_schema(allow_all());
+            let config = jazz::db::DbConfig::new(schema.clone(), identity(0));
+            let server = block_on(Db::open(config)).unwrap();
+            block_on(server.set_authority()).unwrap();
+            let alice = two_table_device(&server, &schema, account(0xa1), 1);
+            let bob = two_table_device_with_wire(&server, &schema, account(0xb0), 2);
+            let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+            let space = block_on(alice.db.insert(
+                "projects",
+                BTreeMap::from([
+                    ("name".to_owned(), text("plans")),
+                    ("ownerId".to_owned(), owner),
+                ]),
+                Default::default(),
+            ))
+            .unwrap()
+            .row_uuid()
+            .0;
+            pump(&server, &alice.db);
+            add_member(&server, &alice, space, &alice.id());
+            add_member(&server, &alice, space, &bob.0.id());
+            for table in ["notes", "tasks"] {
+                for device in [&alice, &bob.0] {
+                    let prepared = device.db.prepare_query(&Query::from(table)).unwrap();
+                    let stream =
+                        block_on(device.db.subscribe(&prepared, Default::default())).unwrap();
+                    device.live.borrow_mut().push(stream);
+                    pump(&server, &device.db);
+                }
+            }
+            bob.0.client.advance_settle_clock(std::time::Duration::ZERO);
+            let reports = observe_reports(&bob.0.client);
+            let host = QuietHost::new(bob);
+            host.settle(&server);
+            host.runtime.set_online(false);
+            let row = |body: &str| {
+                BTreeMap::from([
+                    ("projectId".to_owned(), Value::Uuid(space)),
+                    ("body".to_owned(), text(body)),
+                ])
+            };
+            let insert = |table: &str| {
+                block_on(host_write(&host.device, &host.db, async || {
+                    host.db.insert(table, row("bob"), Default::default()).await
+                }))
+                .map(|_| ())
+                .unwrap();
+            };
+            // The first is refused with the root.
+            (0..=notes).for_each(|_| insert("notes"));
+            (0..tasks).for_each(|_| insert("tasks"));
+            host.runtime.set_online(true);
+            host.settle(&server);
+            host.pass_time(&server);
+            drive(
+                &server,
+                &[&alice.db],
+                host_write(&alice.client, &alice.db, async || {
+                    alice
+                        .db
+                        .insert("notes", row("alice"), Default::default())
+                        .await
+                }),
+            )
+            .map(|_| ())
+            .unwrap();
+            pump(&server, &alice.db);
+            drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+            assert_eq!(deliver(&server, &alice, &[], space), 1);
+
+            let told = |of: &str, state: &str| {
+                let reports = reports.borrow();
+                let told = reports.iter().filter(|report| {
+                    matches!(report, Report::RowUnreadableToOthers { table, repair, .. }
+                        if table == of && repair.as_str() == state)
+                });
+                told.count()
+            };
+            host.device.take_work_for_test();
+            let mut begun = 0;
+            while told("tasks", "repaired") < tasks {
+                assert!(host.step(&server), "it rests after {begun}");
+                let work = host.device.take_work_for_test();
+                begun += work.iter().filter(|(kind, _)| *kind == "repair").count();
+            }
+            assert!(
+                begun <= most,
+                "{begun} transactions before the tasks were repaired"
+            );
+            host.pass_time(&server);
+            host.pass_time(&server);
+            assert_eq!(told("notes", "refused"), notes);
+            host.stop_at_rest();
         });
     }
 }
@@ -11832,6 +11955,7 @@ fn many_notes(watched: bool, count: usize, locked: &[usize]) -> OpenAndLocked {
     let policies = TablePolicies::new()
         .with_select(PolicyExpr::True)
         .with_insert(PolicyExpr::True)
+        .with_delete(PolicyExpr::True)
         .with_update(Some(open), PolicyExpr::True);
     let (server, alice, files, space) = bob_in_a_space_without_a_root(policies);
     let (host, reports) = files.host(&server, watched.then_some(space));
@@ -11900,15 +12024,17 @@ fn a_row_whose_repair_is_refused_does_not_keep_it_from_the_others() {
 
 /// Contract: the app is told `repaired` only for a row the authority
 /// accepted: not for one whose rewrite is on its way when the connection
-/// drops, at whichever step that is.
+/// drops, at whichever step that is. It is told so once the connection is
+/// back, and of the refused one if the rewrite is answered so then.
 #[test]
 fn a_row_is_told_repaired_only_once_others_can_read_it() {
     use jazz_e2ee_client::RepairState::Repaired;
     let mut early = 0;
-    for steps in 0..12 {
+    for (locked, steps) in (0..12).flat_map(|at| [(&[][..], at), (&[6][..], at)]) {
         let (told, repaired) = std::sync::mpsc::channel();
         within(move || {
-            let (server, alice, space, host, reports, _) = notes_open_and_locked(true, &[]);
+            let (server, alice, space, mut host, reports, rows) =
+                notes_open_and_locked(true, locked);
             host.device.take_work_for_test();
             write_and_deliver(&server, &alice, space);
             let begun = || {
@@ -11940,13 +12066,207 @@ fn a_row_is_told_repaired_only_once_others_can_read_it() {
                 "{read} of {told_repaired}, drop after {steps} steps"
             );
             told.send(told_repaired > 0).unwrap();
+            host.reconnect(&server, account(0xb0));
+            host.pass_time(&server);
+            let expected = told_open_and_locked(&rows);
+            assert_eq!(
+                told_unreadable(&reports),
+                expected,
+                "drop after {steps} steps"
+            );
         });
-        early += usize::from(!repaired.recv().unwrap());
+        let before = !repaired.recv().unwrap();
+        early += usize::from(before && locked.is_empty());
     }
     assert!(
         (1..12).contains(&early),
         "drops before and after the answer"
     );
+}
+
+/// Contract: a repair waits for the answer to what one stopped before it, for
+/// other work, had sent before it says that nothing is left: here the
+/// refusal, which it returns.
+///
+/// ```text
+/// bob's repair ──note──►│ stopped
+/// again: Pending … ──► ✗ refused (the row is not repaired)
+/// ```
+#[test]
+fn a_repair_waits_for_the_answer_to_one_that_was_stopped() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    within(|| {
+        let read_and_insert = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_insert(PolicyExpr::True);
+        let (server, alice, files, space, _) = a_note_only_bob_can_read(read_and_insert);
+        write_and_deliver(&server, &alice, space);
+        let (bob, _) = files.open(&server);
+        bob.activate(&server);
+        bob.follow_notes(&server);
+        let at = space_address(&bob, space);
+        bob.acquire(&server, &at).unwrap();
+        bob.client.hold_repair_of_for_test(Some("notes"));
+        drive(&server, &[&bob.db], bob.client.deliver_keys(&bob.db)).unwrap();
+        pump(&server, &bob.db);
+        bob.client.hold_repair_of_for_test(None);
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut repair = std::pin::pin!(bob.client.repair_space(&bob.db, &at));
+            for _ in 0..200 {
+                assert!(repair.as_mut().poll(&mut cx).is_pending());
+                if bob.db.pending_upload_count() > 0 {
+                    break;
+                }
+                pump(&server, &bob.db);
+            }
+            assert_eq!(bob.db.pending_upload_count(), 1);
+        }
+        let mut again = std::pin::pin!(bob.client.repair_space(&bob.db, &at));
+        for _ in 0..20 {
+            assert!(again.as_mut().poll(&mut cx).is_pending());
+        }
+        let refused = drive(&server, &[&bob.db], again);
+        assert!(
+            matches!(&refused, Err(ClientError::Database(error))
+                if error.reason == Some(jazz::db::Reason::AuthorizationDenied)),
+            "{refused:?}"
+        );
+    });
+}
+
+/// Contract: what the app writes to a row while a repair of it is on its way
+/// is kept whichever way the repair is answered: the row being tried with a
+/// locked one is no reason to refuse the app's own edit or deletion.
+///
+/// ```text
+/// bob's repair: open notes + a locked one ──► ✗
+/// bob edits one open note, deletes another ──► ✓ both, at any moment
+/// ```
+#[test]
+fn an_apps_write_over_a_repair_on_its_way_is_never_lost() {
+    for dropped in [false, true] {
+        for moment in 0..24 {
+            within(move || {
+                let (server, alice, space, mut host, _reports, rows) =
+                    notes_open_and_locked(true, &[6]);
+                write_and_deliver(&server, &alice, space);
+                host.device.take_work_for_test();
+                let begun = || {
+                    let work = host.device.take_work_for_test();
+                    work.iter().any(|(kind, _)| *kind == "repair")
+                };
+                while !begun() {
+                    assert!(host.step(&server));
+                }
+                // Turn by turn, through the first refusals and halves.
+                for _ in 0..moment {
+                    block_on(host.db.tick()).unwrap();
+                    host.runtime.drive();
+                    block_on(server.tick()).unwrap();
+                }
+                let edit = BTreeMap::from([("body".to_owned(), text("edited"))]);
+                let (edited, deleted) = (rows[0].0, rows[5].0);
+                block_on(host.db.update("notes", edited, edit, Default::default())).unwrap();
+                block_on(host.db.delete("notes", deleted, Default::default())).unwrap();
+                if dropped {
+                    host.reconnect(&server, account(0xb0));
+                }
+                host.pass_time(&server);
+                let case = format!("dropped: {dropped}, moment {moment}");
+                for db in [&host.db, &server] {
+                    let left = all(db, Query::from("notes")).unwrap();
+                    assert!(!left.iter().any(|row| row.row_uuid() == deleted), "{case}");
+                }
+                for (whose, client, db) in [
+                    ("alice", &alice.client, &alice.db),
+                    ("bob", &host.device, &host.db),
+                ] {
+                    pump(&server, db);
+                    let query = db.prepare_query(&Query::from("notes")).unwrap();
+                    let read = drive(
+                        &server,
+                        &[db],
+                        host_read(client, db, async || db.all(&query, local()).await),
+                    )
+                    .unwrap();
+                    let row = read.iter().find(|row| row.row_uuid() == edited);
+                    assert_eq!(
+                        row.and_then(|row| row.cell("body")),
+                        Some(text("edited")),
+                        "{whose}, {case}"
+                    );
+                }
+                host.stop_at_rest();
+            });
+        }
+    }
+}
+
+/// Contract: an app that starts with the rows repaired only now, and was not
+/// told of them since, is told that they are repaired.
+#[test]
+fn a_repair_after_a_restart_is_told() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    use jazz_e2ee_client::RepairState::Repaired;
+    within(|| {
+        let policies = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(PolicyExpr::True), PolicyExpr::True);
+        let (server, alice, files, space, stuck) = a_note_only_bob_can_read(policies);
+        write_and_deliver(&server, &alice, space);
+        let (host, reports) = files.host(&server, Some(space));
+        host.pass_time(&server);
+        assert_eq!(told_unreadable(&reports), [(stuck, Repaired)]);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: a repair that takes longer than a background step may is no
+/// failed delivery: the keys were delivered before it. It goes on.
+#[test]
+fn a_slow_repair_is_no_failed_delivery() {
+    within(|| {
+        let (server, alice, space, host, reports, rows) = notes_open_and_locked(false, &[6]);
+        host.device.hold_repair_of_for_test(Some("notes"));
+        write_and_deliver(&server, &alice, space);
+        host.pass_time(&server);
+        host.device.hold_repair_of_for_test(None);
+        host.device.take_work_for_test();
+        let (mut begun, mut slow) = (0, 0);
+        let mut rests = 0;
+        while rests < 20 {
+            if !host.step(&server) {
+                rests += 1;
+                let wait = std::time::Duration::from_secs(10);
+                host.device.advance_settle_clock(wait);
+                host.asked.set(true);
+            }
+            let work = host.device.take_work_for_test();
+            if work.iter().any(|(kind, _)| *kind == "repair") {
+                begun += 1;
+                if host.runtime.state()["stage"] == "background pass" {
+                    slow += 1;
+                    let wait = std::time::Duration::from_secs(16);
+                    host.device.advance_settle_clock(wait);
+                    host.asked.set(true);
+                }
+            }
+            assert!(begun < 200, "it never ends");
+        }
+        host.pass_time(&server);
+        assert!(slow > 0, "{begun} repairs, none in the background pass");
+        assert_eq!(told_unreadable(&reports), told_open_and_locked(&rows));
+        let failed: Vec<_> = reports
+            .borrow()
+            .iter()
+            .filter(|report| format!("{report:?}").contains("15 s bound"))
+            .cloned()
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    });
 }
 
 /// Contract: with more refused rows than one attempt can tell apart, the

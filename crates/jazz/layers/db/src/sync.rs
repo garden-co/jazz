@@ -93,6 +93,8 @@ mod conflicts;
 
 #[path = "sync_pending.rs"]
 mod pending;
+#[path = "sync_reseal.rs"]
+mod reseal;
 pub use crate::wire::TransportError;
 pub(crate) use conflicts::Built;
 pub use conflicts::CellRef;
@@ -100,6 +102,7 @@ pub use conflicts::CellRef;
 pub use conflicts::WriteConflict;
 pub use large_delta::{CellDelta, WireDelta};
 pub(crate) use pending::PENDING_DDL;
+pub(crate) use reseal::RESEALS;
 
 /// What [`Db::upload_status`] reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -3136,6 +3139,8 @@ pub(crate) struct Client {
     /// what it knows does not hold them yet, so a snapshot or a
     /// serializable transaction names them by tx.
     own_accepted: BTreeSet<(u64, u64)>,
+    /// The commits that only encrypt rows again.
+    reseals: reseal::Reseals,
     /// Per stored table, the newest accepted position of a version the
     /// upstream sent: a result reading no table past its position needs
     /// no cut.
@@ -12140,6 +12145,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 });
                 continue;
             }
+            client.reseals.note(&commit);
             client.port.queues.unsent.borrow_mut().push(commit);
         }
         // Its own later commits order after every pending one, as they did
@@ -12406,6 +12412,7 @@ impl Client {
             known: 0,
             persisted_known: 0,
             own_accepted: BTreeSet::new(),
+            reseals: Default::default(),
             newest_foreign: HashMap::new(),
             visibility_moved: false,
             answers: HashMap::new(),
@@ -13210,8 +13217,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         // A relayed commit is a session's, not this store's: its refusal is
         // that session's to report.
-        // Nor is a resolution the app's (`resolution_commit`).
-        let unreported = (relayed.is_none() && !resolution_commit(&ops)).then(|| writer(&ops));
+        // Nor is a resolution the app's (`resolution_commit`), nor a repair.
+        let unreported = (relayed.is_none() && !resolution_commit(&ops) && !reseal::is(&kind))
+            .then(|| writer(&ops));
         // A session's commit goes up under its own id, at its own clock;
         // this store's at the stamp its writes took.
         let (bases, id, clock) = match relayed {
@@ -13280,6 +13288,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 {
                     let client = &mut *inner.client_mut().expect("client");
                     client.baselines.extend(baselines);
+                    client.reseals.note(&commit);
                     client.port.queues.unsent.borrow_mut().push(commit.clone());
                     client.pending.borrow_mut().push(Pending {
                         tx: seq,
@@ -15359,11 +15368,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             result,
                             relayed,
                             resolution,
+                            repair,
                             refused_rows,
                         ) = {
                             let client = &mut *inner.client_mut().expect("client");
                             // From the pending commit, not what was sent: a
                             // commit refused before sending was never sent.
+                            // Nor is the refusal of a repair the app's: it is
+                            // told of its rows (E2EE §3.2).
+                            let repair = client.reseals.is_unanswered(&id);
                             let (serializable, settling_writer, resolution, refused_rows) = {
                                 let queue = client.pending.borrow();
                                 let settling = queue.get(tx);
@@ -15380,11 +15393,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 // The client runtime's resolution: its fate
                                 // is the runtime's alone (`resolution_commit`).
                                 let resolution =
-                                    settling.is_some_and(|p| resolution_commit(&p.ops));
+                                    repair || settling.is_some_and(|p| resolution_commit(&p.ops));
                                 // A resolution's refusal is the runtime's,
                                 // never reported to the app: `None` here.
                                 let settling_writer = match settling {
-                                    Some(p) if resolution_commit(&p.ops) => None,
+                                    Some(_) if resolution => None,
                                     Some(p) => Some(writer(&p.ops)),
                                     None => Some(None),
                                 };
@@ -15408,9 +15421,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 result,
                                 relayed,
                                 resolution,
+                                repair,
                                 refused_rows,
                             )
                         };
+                        if result.is_err() {
+                            inner.step_over_refused_reseal(&id, tx).await?;
+                        } else if let Some(client) = inner.client_mut().as_deref_mut() {
+                            client.reseals.accepted(&id);
+                        }
                         if let Err(error) = &result {
                             let origins = inner.relayed_origins(tx)?;
                             // The keys this store's own commit rested on are
@@ -15466,9 +15485,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 if origins.is_empty() && !resolution {
                                     rejections.push(rejection(me, tx));
                                 }
-                                rejections.extend(
-                                    origins.into_iter().map(|(node, t)| rejection(node, t)),
-                                );
+                                if !repair {
+                                    rejections.extend(
+                                        origins.into_iter().map(|(node, t)| rejection(node, t)),
+                                    );
+                                }
                             }
                         }
                         let (node, hashes) = {
@@ -15858,9 +15879,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             inner.client().expect("client").port.queues.unsent.take()
         };
         // Each commit's large-value nodes go ahead of it. A commit whose
-        // nodes must be fetched first waits, and so do those after it.
+        // nodes must be fetched first waits, and so do those after it. One
+        // made over an unanswered repair waits likewise, in the store that
+        // uploads to the authority (see `sync_reseal.rs`).
         let mut pushes = Vec::with_capacity(commits.len());
         for commit in &commits {
+            if !inner.non_durable.get() && inner.client().expect("client").reseals.holds(commit) {
+                break;
+            }
             match inner.pushes_for(commit).await? {
                 Some(push) => pushes.push(push),
                 None => break,
@@ -21649,6 +21675,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ops,
                 acting,
             } => {
+                let mut ops = ops;
+                // Its tab made it before it was told of a refused repair.
+                if let Some(client) = self.inner.without_overlay().client() {
+                    client.reseals.step_over_refused(&id, &mut ops);
+                }
                 let (node, tx) = (*id.node.as_bytes(), id.time.0);
                 // A commit keeps its writer's id at every hop: a link may
                 // send one only as a node its identity writes as. A

@@ -1033,6 +1033,7 @@ impl E2eeClient {
         step: &BackgroundSpace,
     ) -> Result<bool, ClientError> {
         let space = &step.space;
+        self.shared.keys.borrow_mut().repair_running = None;
         #[cfg(any(test, feature = "testing"))]
         self.shared
             .member_watch
