@@ -2992,6 +2992,12 @@ export class NativeRuntimeAdapter implements Runtime {
     writeContext?: string | null,
   ): boolean {
     if (this.closed || !this.db?.writeNeedsRow) return false;
+    // A trusted backend's store holds what the backend loads, not what a
+    // session it writes for does.
+    if (this.trustedBackend) {
+      const session = sessionFromWriteContext(writeContext);
+      if (session && !session.backendAuthority) return false;
+    }
     try {
       const branchView = branchViewFromWriteContext(writeContext);
       return this.db.writeNeedsRow(

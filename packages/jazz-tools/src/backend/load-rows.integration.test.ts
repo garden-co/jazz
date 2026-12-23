@@ -41,7 +41,7 @@ async function start() {
     writer.insert(app.notes, { title, body: "kept", text: "one" }).wait(GLOBAL);
   const byId = (id: string) => app.notes.where({ id });
   const stored = async (id: string) => (await (await empty()).all(byId(id), REMOTE))[0];
-  return { empty, writer, add, byId, stored };
+  return { jazz, empty, writer, add, byId, stored };
 }
 
 const source = (text: string) =>
@@ -162,4 +162,23 @@ it("a loaded deleted row stays out of live queries", async () => {
   expect(await db.all(app.notes)).toEqual([]);
   expect(seen.every((length) => length === 0)).toBe(true);
   stop();
+});
+
+it("a write for a user brings no row into the backend's own store", async () => {
+  const { jazz, add } = await start();
+  const [updated, restored] = [await add("a"), await add("b")];
+  await jazz.createAccountFor("alice");
+  const client = await jazz.createClient();
+  const db = await client.forUser({ userId: "alice" });
+  // Whether or not they go through.
+  const settled = (write: () => unknown) =>
+    Promise.resolve()
+      .then(write)
+      .catch(() => undefined);
+  for (const kind of ["transaction", "serializableTransaction"] as const)
+    await settled(() => db[kind]((tx) => tx.update(app.notes, updated.id, { title: "c" })));
+  const note = { title: "c", body: "c", text: "" };
+  await settled(() => db.restore(app.notes, restored.id, note).wait(GLOBAL));
+  const local = { tier: "local-first", firstLoadRemoteWaitMs: 0 } as const;
+  expect(await client.db.all(app.notes, local)).toEqual([]);
 });

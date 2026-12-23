@@ -29,8 +29,7 @@ async fn a_client_writes_rows_it_has_not_loaded() {
         .await
         .unwrap();
     let mut config = parse(&backend_config(&server, &app_id.to_string(), "alice"));
-    // The app's own rule looks the show up again, which a deleted one fails:
-    // whoever can't read a deleted row can't load it to restore it either.
+    // The app's own rule looks the show up again, which finds no deleted one.
     let mut permissions = parse(STAGE_PLAN_PERMISSIONS);
     permissions["tables"]["shows"]["read"] = json!("chiefAccount = session.user");
     config["permissions"] = json!(permissions.to_string());

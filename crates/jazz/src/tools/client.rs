@@ -2274,7 +2274,7 @@ impl JazzClient {
 
     /// Load row `object_id` of `table` from the server if `write`, made next
     /// through this client, needs it and this store doesn't have it. Waits
-    /// for the server at most [`LOAD_ROW_WAIT`], and not at all while the
+    /// for the server at most `LOAD_ROW_WAIT`, and not at all while the
     /// link is known to be down. It never fails for want of the row: the
     /// write that follows reports that.
     pub async fn load_row_to_write(
@@ -2305,12 +2305,17 @@ impl JazzClient {
     }
 
     /// Whether [`Self::load_row_to_write`] has a row to ask the server for.
+    /// Never for a session on a trusted client: its store holds what the
+    /// client itself loads, not what one session does.
     pub fn can_load_row_to_write(
         &self,
         write: crate::db::RowWrite<'_>,
         table: &str,
         object_id: ObjectId,
     ) -> Result<bool> {
+        if self.shared.trusted && self.read_session()?.is_some() {
+            return Ok(false);
+        }
         let transaction = self.open_transaction()?;
         let row = RowUuid(*object_id.uuid());
         let needs = crate::db::block_on(self.db()?.write_needs_row(

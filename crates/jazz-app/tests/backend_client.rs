@@ -8,9 +8,10 @@ mod relay;
 
 use std::time::Duration;
 
-use guarded::{NewNote, notes};
+use guarded::{NewNote, NoteUpdate, notes};
 use jazz_app_support::{
-    AppFiles, AppId, Auth, Backend, Config, Error, Jazz, ObjectId, ReadTier, TokenReason,
+    AppFiles, AppId, Auth, Backend, Config, DurabilityTier, Error, Jazz, ObjectId, ReadTier,
+    TokenReason,
 };
 use jazz_server::JazzServer;
 
@@ -122,6 +123,64 @@ async fn a_trusted_client_reads_as_each_user_by_the_apps_permissions() {
     job.close(jazz_app_support::CLOSE_TIMEOUT).await.unwrap();
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
+    backend.shutdown().await.unwrap();
+    server.shutdown().await;
+}
+
+/// The trusted client's own store holds what the client loads, whatever its
+/// users' handles write to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_for_a_user_brings_no_row_into_the_trusted_clients_store() {
+    let app_id = AppId::random();
+    let server = JazzServer::builder()
+        .with_app_id(app_id)
+        .start()
+        .await
+        .unwrap();
+    let config = || Config::new(app_id);
+    let backend = Backend::new(
+        server.backend_secret(),
+        server.admin_secret(),
+        "notes-service",
+    );
+    let backend = Jazz::open(files(), config().server(server.base_url()).backend(backend))
+        .await
+        .unwrap();
+    let relay = relay::start(
+        &server.base_url(),
+        app_id,
+        server.backend_secret(),
+        server.admin_secret(),
+        backend.bundle().unwrap(),
+    )
+    .await;
+    let served = || config().server(&relay.endpoint);
+    let a = Jazz::open(files(), served().user(Auth::bearer(token("token-a"))))
+        .await
+        .unwrap();
+    let owner = ObjectId::from_uuid(a.account().unwrap().0);
+    let durable = a.durable(DurabilityTier::GlobalServer);
+    let note = durable.insert(NewNote::new(owner, "one")).await.unwrap();
+
+    let job = Jazz::open(files(), served().credential(token("machine-trusted")))
+        .await
+        .unwrap();
+    let as_a = job.for_user("a", serde_json::Value::Null).await.unwrap();
+    let change = || NoteUpdate {
+        body: Some("two".to_owned()),
+        ..NoteUpdate::default()
+    };
+    // Whether or not they go through.
+    let id = note.id;
+    let update = move |tx: jazz_app_support::Transaction| async move { tx.update(id, change()) };
+    let _ = as_a.transaction(update).await;
+    let _ = as_a.serializable_transaction(update).await;
+    let _ = as_a.update(id, change()).await;
+    let held = job.all_with(notes::query(), ReadTier::LocalOnly).await;
+    assert_eq!(held.unwrap(), []);
+
+    job.close(jazz_app_support::CLOSE_TIMEOUT).await.unwrap();
+    a.shutdown().await.unwrap();
     backend.shutdown().await.unwrap();
     server.shutdown().await;
 }
