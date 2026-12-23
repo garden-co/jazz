@@ -459,6 +459,47 @@ pub(crate) async fn replace_bases<Driver: SqlConnection + Send>(
     Ok(())
 }
 
+/// Replaces the versions pending commit `tx`'s reads listed, and its list of
+/// its writer's own commits.
+pub(crate) async fn replace_reads<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: u64,
+    kind: &WireKind,
+) -> Result<(), Error> {
+    let WireKind::Serializable { reads, own, .. } = kind else {
+        return Ok(());
+    };
+    let own = to_json(own)?;
+    (async {
+        let mut statement =
+            conn.prepare("UPDATE _jazz_pending SET own = ?2 WHERE tx = ?1", true)?;
+        statement
+            .execute(crate::storage::params![tx as i64, own])
+            .await?;
+        for (n, read) in reads.iter().enumerate() {
+            for (i, (_, node, t)) in read.rows.iter().enumerate() {
+                let mut statement = conn.prepare(
+                    "UPDATE _jazz_pending_read_rows SET node = ?4, t = ?5 \
+                     WHERE tx = ?1 AND n = ?2 AND i = ?3",
+                    true,
+                )?;
+                statement
+                    .execute(crate::storage::params![
+                        tx as i64,
+                        n as i64,
+                        i as i64,
+                        node.as_ref().map(|node| node.as_slice()),
+                        *t as i64,
+                    ])
+                    .await?;
+            }
+        }
+        crate::storage::SqlResult::Ok(())
+    })
+    .await
+    .map_err(storage)
+}
+
 async fn write_op<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     tx: i64,

@@ -736,7 +736,7 @@ impl E2eeClient {
 
     /// Tells the app of the rows whose rewrite the authority has accepted,
     /// also of one that nobody waited for to the end.
-    pub(crate) fn tell_sent_repairs(&self, db: &Db) {
+    fn tell_sent_repairs(&self, db: &Db) {
         if self.shared.keys.borrow().repairs_sent.is_empty() {
             return;
         }

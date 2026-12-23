@@ -2405,7 +2405,6 @@ async fn main_loop(this: Rc<Encryption>) {
                         Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
                     }
                 }
-                client.tell_sent_repairs(&db);
                 // So do spaces with a refused repair, once the connection is
                 // under permissions it was not refused under (protocol
                 // §3.2): the watch serves only spaces that changed.

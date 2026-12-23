@@ -9,6 +9,11 @@
 //! the repair is refused, the write goes up as built on the version the
 //! repair was itself built on.
 //!
+//! A tab may have made such a write before it was told, however late the
+//! write arrives: a relay remembers what is beneath the repairs that were
+//! refused, by the authority or by the relay itself, also over its own
+//! restart.
+//!
 //! The mark is an entry of the commit's `own` list, 0, which no commit has:
 //! it is stored with the commit, a tab's relay reads it, and an authority
 //! passes over a commit it does not know.
@@ -19,14 +24,15 @@ use crate::storage::SqlConnection;
 /// The entry of a serializable commit's `own` list that marks it.
 pub(crate) const RESEALS: u64 = 0;
 
-/// Whether a commit of this kind is a repair.
-pub(super) fn is(kind: &Kind) -> bool {
-    matches!(kind, Kind::Serializable { own, .. } if own.contains(&RESEALS))
-}
-
 /// Refused repairs a store remembers: a tab may still send a write it made
 /// before it was told.
 const REFUSED_KEPT: usize = 256;
+
+/// Those repairs, oldest first, each with what is beneath it. Created by the
+/// first one, not on open, so that opening an existing store without writing
+/// leaves the file byte-identical.
+const REFUSED_DDL: &str = "CREATE TABLE IF NOT EXISTS _jazz_refused_repairs \
+     (n INTEGER PRIMARY KEY, node BLOB NOT NULL, tx INTEGER NOT NULL, beneath BLOB NOT NULL)";
 
 /// The bases a refused repair's rows had under it: none for a row it did
 /// not name one for.
@@ -57,16 +63,27 @@ impl Reseals {
         self.unanswered.contains(id)
     }
 
-    /// Whether `commit` was made over a repair that has no answer yet.
+    /// Whether `commit` was made over a repair that has no answer yet: it
+    /// writes a row the repair wrote, or it is serializable and read one.
     pub(super) fn holds(&self, commit: &SyncMessage) -> bool {
-        let SyncMessage::Commit { id, ops, .. } = commit else {
+        let SyncMessage::Commit { id, kind, ops, .. } = commit else {
             return false;
+        };
+        let reads = match kind {
+            WireKind::Serializable { reads, .. } => &reads[..],
+            WireKind::Mergeable => &[],
         };
         !self.unanswered.is_empty()
             && ops
                 .iter()
                 .flat_map(|op| &op.bases)
                 .filter_map(|base| named(id, base.on))
+                .chain(
+                    reads
+                        .iter()
+                        .flat_map(|read| &read.rows)
+                        .filter_map(|&(_, node, tx)| Some(tx_id(node?, tx))),
+                )
                 .any(|on| self.unanswered.contains(&on))
     }
 
@@ -82,17 +99,26 @@ impl Reseals {
         }
     }
 
-    /// Has each base of commit `id`'s `ops` that names a refused repair name
-    /// what is beneath it. The ops changed.
-    pub(super) fn step_over_refused(&self, id: &TxId, ops: &mut [WireOp]) -> Vec<usize> {
+    /// Has each base and each read of commit `id` that names a refused repair
+    /// name what is beneath it. The ops changed, and whether a read did.
+    pub(super) fn step_over_refused(
+        &self,
+        id: &TxId,
+        kind: &mut WireKind,
+        ops: &mut [WireOp],
+    ) -> (Vec<usize>, bool) {
         let mut changed = Vec::new();
         for (index, op) in ops.iter_mut().enumerate() {
             let (table, row) = (op.write.table().to_owned(), op.write.row());
             let mut moved = false;
             op.bases.retain_mut(|base| {
-                if let Some((_, beneath)) = named(id, base.on)
-                    .and_then(|on| self.refused.iter().find(|(refused, _)| *refused == on))
-                {
+                // One refused repair may be beneath another.
+                for _ in 0..REFUSED_KEPT {
+                    let Some((_, beneath)) = named(id, base.on)
+                        .and_then(|on| self.refused.iter().find(|(refused, _)| *refused == on))
+                    else {
+                        break;
+                    };
                     moved = true;
                     let at = (table.clone(), RowUuid::from_bytes(row), base.key.clone());
                     match beneath.get(&at) {
@@ -106,7 +132,47 @@ impl Reseals {
                 changed.push(index);
             }
         }
-        changed
+        (changed, self.reads_step_over_refused(id, kind))
+    }
+
+    /// The repair changed no value, so what a transaction read of a row under
+    /// it is what the version beneath it holds.
+    fn reads_step_over_refused(&self, id: &TxId, kind: &mut WireKind) -> bool {
+        let WireKind::Serializable { reads, own, .. } = kind else {
+            return false;
+        };
+        let mut moved = false;
+        for (row, node, tx) in reads.iter_mut().flat_map(|read| &mut read.rows) {
+            for _ in 0..REFUSED_KEPT {
+                let Some((_, beneath)) = node.and_then(|node| {
+                    let on = tx_id(node, *tx);
+                    self.refused.iter().find(|(refused, _)| *refused == on)
+                }) else {
+                    break;
+                };
+                // A read names a row without its branch: one the repair wrote
+                // on several is left as it is.
+                let mut beneath = beneath
+                    .iter()
+                    .filter(|((_, at, _), _)| at.0.as_bytes() == row)
+                    .map(|(_, on)| on);
+                let (Some(on), None) = (beneath.next(), beneath.next()) else {
+                    break;
+                };
+                (*node, *tx) = match *on {
+                    BuiltOn::Seq(seq) => (None, Pos::at(seq).t() as u64),
+                    BuiltOn::Commit { node, tx } => (Some(node), tx),
+                    // `beneath` names no commit this way.
+                    BuiltOn::Own { .. } => break,
+                };
+                moved = true;
+                // Its writer's own commits are found by this list.
+                if *node == Some(*id.node.as_bytes()) && !own.contains(tx) {
+                    own.push(*tx);
+                }
+            }
+        }
+        moved
     }
 }
 
@@ -120,7 +186,115 @@ fn named(id: &TxId, on: BuiltOn) -> Option<TxId> {
     Some(tx_id(node, tx))
 }
 
+/// What the rows of `commit` were built on, if it is a repair: the versions
+/// beneath it, each named as anyone may name it.
+pub(super) fn beneath(id: &TxId, kind: &WireKind, ops: &[WireOp]) -> Option<Beneath> {
+    if !matches!(kind, WireKind::Serializable { own, .. } if own.contains(&RESEALS)) {
+        return None;
+    }
+    let mut beneath = Beneath::new();
+    for op in ops {
+        for base in &op.bases {
+            let on = match named(id, base.on) {
+                Some(on) => BuiltOn::Commit {
+                    node: *on.node.as_bytes(),
+                    tx: on.time.0,
+                },
+                None => base.on,
+            };
+            let row = RowUuid::from_bytes(op.write.row());
+            beneath.insert((op.write.table().to_owned(), row, base.key.clone()), on);
+        }
+    }
+    Some(beneath)
+}
+
+/// Stores a refused repair with what is beneath it: `(table, row, branch
+/// key)` and version of each row, in that order.
+async fn write_refused<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    id: &TxId,
+    beneath: &Beneath,
+) -> crate::storage::SqlResult<()> {
+    let mut rows: Vec<_> = beneath.iter().collect();
+    rows.sort_unstable_by_key(|(row, _)| *row);
+    conn.execute(REFUSED_DDL, []).await?;
+    conn.execute(
+        "INSERT INTO _jazz_refused_repairs (node, tx, beneath) VALUES (?1, ?2, ?3)",
+        crate::storage::params![id.node.as_bytes().to_vec(), id.time.0 as i64, encode(&rows)],
+    )
+    .await?;
+    conn.execute(
+        "DELETE FROM _jazz_refused_repairs WHERE n <= \
+         (SELECT MAX(n) FROM _jazz_refused_repairs) - ?1",
+        [REFUSED_KEPT as i64],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The refused repairs stored, oldest first.
+async fn read_refused<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Vec<(TxId, Beneath)>, Error> {
+    if !crate::schema_objects::has_table(conn, "_jazz_refused_repairs").await? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn
+        .prepare(
+            "SELECT node, tx, beneath FROM _jazz_refused_repairs ORDER BY n",
+            true,
+        )
+        .map_err(storage)?;
+    let stored = statement
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .await
+        .map_err(storage)?
+        .collect::<Vec<_>>()
+        .await
+        .map_err(storage)?;
+    stored
+        .into_iter()
+        .map(|(node, tx, beneath)| {
+            let beneath: Vec<(RowKey, BuiltOn)> = decode_stored(&beneath)?;
+            let node = node
+                .try_into()
+                .map_err(|_| crate::format::unsupported("a refused repair's node"))?;
+            Ok((tx_id(node, tx as u64), beneath.into_iter().collect()))
+        })
+        .collect()
+}
+
 impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Remembers that repair `id` was refused, and what is beneath it.
+    pub(super) async fn note_refused_reseal(
+        &self,
+        id: TxId,
+        beneath: Beneath,
+    ) -> Result<(), Error> {
+        write_refused(&self.conn, &id, &beneath)
+            .await
+            .map_err(storage)?;
+        if let Some(mut client) = self.client_mut() {
+            client.reseals.refused(id, beneath);
+        }
+        Ok(())
+    }
+
+    /// The refused repairs remembered from before a restart.
+    pub(super) async fn load_refused_reseals(&self, reseals: &mut Reseals) -> Result<(), Error> {
+        for (id, beneath) in read_refused(&self.conn).await? {
+            reseals.refused(id, beneath);
+        }
+        Ok(())
+    }
+
     /// The authority refused commit `id` (local `tx`): if it is a repair,
     /// the unsent writes made over it are built on what it was built on.
     pub(super) async fn step_over_refused_reseal(&self, id: &TxId, tx: u64) -> Result<(), Error> {
@@ -131,40 +305,37 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(());
         }
         let commit = pending::read(&self.conn, tx).await?;
-        let mut beneath = Beneath::new();
-        if let SyncMessage::Commit { ops, .. } = &commit {
-            for op in ops {
-                for base in &op.bases {
-                    let on = match named(id, base.on) {
-                        Some(on) => BuiltOn::Commit {
-                            node: *on.node.as_bytes(),
-                            tx: on.time.0,
-                        },
-                        None => base.on,
-                    };
-                    let row = RowUuid::from_bytes(op.write.row());
-                    beneath.insert((op.write.table().to_owned(), row, base.key.clone()), on);
-                }
-            }
-        }
+        let SyncMessage::Commit { kind, ops, .. } = &commit else {
+            return Ok(());
+        };
+        let beneath = beneath(id, kind, ops).unwrap_or_default();
+        self.note_refused_reseal(*id, beneath).await?;
         let mut rebased = Vec::new();
+        let mut reread = Vec::new();
         {
             let client = &mut *self.client_mut().expect("client");
-            client.reseals.refused(*id, beneath);
             let queues = client.port.queues.clone();
             for commit in queues.unsent.borrow_mut().iter_mut() {
-                let SyncMessage::Commit { id, ops, .. } = commit else {
+                let SyncMessage::Commit { id, kind, ops, .. } = commit else {
                     continue;
                 };
-                for index in client.reseals.step_over_refused(id, ops) {
-                    if let Some(tx) = client.local_tx(id) {
-                        rebased.push((tx, index, ops[index].bases.clone()));
-                    }
+                let (changed, read) = client.reseals.step_over_refused(id, kind, ops);
+                let Some(tx) = client.local_tx(id) else {
+                    continue;
+                };
+                for index in changed {
+                    rebased.push((tx, index, ops[index].bases.clone()));
+                }
+                if read {
+                    reread.push((tx, kind.clone()));
                 }
             }
         }
         for (tx, index, bases) in rebased {
             pending::replace_bases(&self.conn, tx, index, &bases).await?;
+        }
+        for (tx, kind) in reread {
+            pending::replace_reads(&self.conn, tx, &kind).await?;
         }
         Ok(())
     }
@@ -173,6 +344,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::block_on;
 
     /// Contract: a repair is sent with entry 0 in its `own` list, at these
     /// bytes, and read back as one.
@@ -205,5 +377,61 @@ mod tests {
             reseals.note(&commit(own));
             assert_eq!(reseals.is_unanswered(&tx_id([1; 16], 2)), repair);
         }
+    }
+
+    /// Contract: a refused repair is stored at these bytes and read back, so
+    /// a store that holds one keeps what a tab writes over it. A failure here
+    /// means such an edit would be lost after an update.
+    #[test]
+    fn the_layout_of_a_refused_repair_is_pinned() {
+        let conn = Storage::open_in_memory().unwrap();
+        let row = |table: &str, byte, key: &[u8]| {
+            (
+                table.to_owned(),
+                RowUuid::from_bytes([byte; 16]),
+                key.to_vec(),
+            )
+        };
+        let on = BuiltOn::Commit {
+            node: [7; 16],
+            tx: 300,
+        };
+        let beneath = Beneath::from([
+            (row("notes", 2, &[9]), on),
+            (row("notes", 1, &[]), BuiltOn::Seq(5)),
+        ]);
+        assert!(block_on(read_refused(&conn)).unwrap().is_empty());
+        block_on(write_refused(&conn, &tx_id([3; 16], 4), &beneath)).unwrap();
+        let stored = block_on(read_refused(&conn)).unwrap();
+        assert_eq!(stored, [(tx_id([3; 16], 4), beneath.clone())]);
+
+        let bytes = "02056e6f746573".to_owned()
+            + "10"
+            + &"01".repeat(16)
+            + "00"
+            + "0005"
+            + "056e6f746573"
+            + "10"
+            + &"02".repeat(16)
+            + "0109"
+            + "02"
+            + &"07".repeat(16)
+            + "ac02";
+        let written: String = block_on(conn.query_row(
+            "SELECT lower(hex(beneath)) FROM _jazz_refused_repairs",
+            [],
+            |r| r.get(0),
+        ))
+        .unwrap();
+        assert_eq!(written, bytes);
+        let conn = Storage::open_in_memory().unwrap();
+        block_on(conn.execute_batch(&format!(
+            "CREATE TABLE _jazz_refused_repairs \
+             (n INTEGER PRIMARY KEY, node BLOB NOT NULL, tx INTEGER NOT NULL, beneath BLOB NOT NULL); \
+             INSERT INTO _jazz_refused_repairs VALUES (1, x'{}', 4, x'{bytes}');",
+            "03".repeat(16),
+        )))
+        .unwrap();
+        assert_eq!(block_on(read_refused(&conn)).unwrap(), stored);
     }
 }

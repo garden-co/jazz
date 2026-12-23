@@ -341,7 +341,16 @@ pub fn link_with_features(
     refusals: Option<ReadRefusals>,
     features: jazz::wire::WireFeatures,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
-    link_with(client, server, who, refusals, None, features)
+    let (link, _, wire) = link_with(client, server, who, refusals, None, features);
+    (link, wire)
+}
+
+/// [`link_as`], with the server's end of it: once that is disconnected, what
+/// the client sent and the server did not take yet is lost.
+pub fn link_to_lose(client: &Db, server: &Db, who: AuthorSubject) -> (Upstream, SubscriberId) {
+    let none = jazz::wire::FEATURE_NONE;
+    let (link, subscriber, _) = link_with(client, server, who, None, None, none);
+    (link, subscriber)
 }
 
 fn link_with(
@@ -351,7 +360,7 @@ fn link_with(
     refusals: Option<ReadRefusals>,
     rewrite: Option<Rewrite>,
     features: jazz::wire::WireFeatures,
-) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
+) -> (Upstream, SubscriberId, Rc<RefCell<Vec<u8>>>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let wire = Rc::new(RefCell::new(Vec::new()));
@@ -363,7 +372,7 @@ fn link_with(
         rewrite: None,
         features,
     })));
-    jazz::db::block_on(server.accept_subscriber(
+    let subscriber = jazz::db::block_on(server.accept_subscriber(
         Box::new(Recorded {
             out: down,
             inbound: up,
@@ -375,7 +384,7 @@ fn link_with(
         who,
     ))
     .unwrap();
-    (link, wire)
+    (link, subscriber, wire)
 }
 
 /// `client` connected to `server` as `who`'s session pinned to `bundle`:
@@ -966,7 +975,7 @@ fn session_on(
         Some(path) => block_on(Db::open_at(config, path, FileOptions::default())).unwrap(),
         None => block_on(Db::open(config)).unwrap(),
     };
-    let (link, wire) = link_with(&db, server, who, None, rewrite, features);
+    let (link, _, wire) = link_with(&db, server, who, None, rewrite, features);
     pump(server, &db);
     assert!(
         jazz::db::block_on(client.prepare(&db)).unwrap(),

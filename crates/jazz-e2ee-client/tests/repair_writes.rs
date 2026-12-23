@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use common::*;
-use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, RemoteLinkHint, Upstream, block_on};
+use jazz::db::{
+    Db, DbConfig, DbIdentity, FileOptions, ReadTier, RemoteLinkHint, Upstream, block_on,
+};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
 use jazz::records::Value;
@@ -282,6 +284,99 @@ fn a_tabs_writes_over_a_refused_repair_are_kept() {
     }
 }
 
+/// Contract: so are they if the worker refuses the repair itself, since it
+/// was made over the app's own write of a locked row, which the authority had
+/// refused before the tab knew.
+///
+/// ```text
+/// tab ──write of the locked row──► worker ──► authority ✗
+/// tab ──repair (over that write)──► worker ✗
+/// tab 1 or tab 2 ──edits, deletion──► worker ──► authority ✓
+/// ```
+#[test]
+fn a_tabs_writes_over_a_repair_its_worker_refuses_are_kept() {
+    for same in [true, false] {
+        for (before, after) in (0..6).flat_map(|before| (0..3).map(move |after| (before, after))) {
+            let alice = account(0xa1);
+            let (server, rows) = authority();
+            let worker = open(7, alice, None);
+            block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+            let _up = link_as(&worker, &server, alice);
+            let (first, _first) = tab(8, alice, &worker);
+            let (second, _second) = tab(9, alice, &worker);
+            let _open = (follow(&first), follow(&second));
+            let settle = |turns: usize| {
+                for _ in 0..turns {
+                    for db in [&first, &second, &worker, &server] {
+                        block_on(db.tick()).unwrap();
+                    }
+                }
+            };
+            settle(20);
+            block_on(first.update("items", rows[2], body("mine"), Default::default())).unwrap();
+            settle(before);
+            repair(&first, &rows);
+            settle(after);
+            write(if same { &first } else { &second }, &rows);
+            settle(30);
+            assert_kept(&[&first, &second, &worker, &server], &rows);
+        }
+    }
+}
+
+/// Contract: so are they if the worker starts again under its open tabs, at
+/// whatever moment around the refusal, before the tab was told of it.
+///
+/// ```text
+/// tab 1 ──repair──► worker ──► authority ✗
+///                   worker (told) ──✗ closed, started again
+/// tab 1 or tab 2 ──edits, deletion──► worker ──► authority ✓
+/// ```
+#[test]
+fn a_tabs_writes_over_a_refused_repair_survive_a_restart_of_its_worker() {
+    for same in [true, false] {
+        for (sent, answered) in (0..4).flat_map(|sent| (0..4).map(move |answer| (sent, answer))) {
+            let alice = account(0xa1);
+            let (server, rows) = authority();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("worker.db");
+            let start = || {
+                let worker = open(7, alice, Some(&path));
+                block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+                let up = link_as(&worker, &server, alice);
+                (up, worker)
+            };
+            let (up, worker) = start();
+            let (first, one) = tab(8, alice, &worker);
+            let (second, two) = tab(9, alice, &worker);
+            let _open = (follow(&first), follow(&second));
+            let settle = |worker: &Db, turns: usize| {
+                for _ in 0..turns {
+                    for db in [&first, &second, worker, &server] {
+                        block_on(db.tick()).unwrap();
+                    }
+                }
+            };
+            settle(&worker, 20);
+            repair(&first, &rows);
+            settle(&worker, sent);
+            // The tabs do nothing meanwhile.
+            for _ in 0..answered {
+                block_on(worker.tick()).unwrap();
+                block_on(server.tick()).unwrap();
+            }
+            write(if same { &first } else { &second }, &rows);
+            first.detach_connection(&one);
+            second.detach_connection(&two);
+            drop((up, worker));
+            let (_up, worker) = start();
+            let _links = [&first, &second].map(|tab| link_as(tab, &worker, alice));
+            settle(&worker, 40);
+            assert_kept(&[&first, &second, &worker, &server], &rows);
+        }
+    }
+}
+
 /// Contract: the app is told of no refused repair, through its refusals or
 /// its upload status, though it is told of its own write that is refused for
 /// its own sake, with a restart in between or not.
@@ -371,6 +466,181 @@ fn a_closed_tabs_refused_repair_is_not_told_as_a_write() {
         (false, rows[2])
     );
     assert_eq!(worker.pending_upload_count(), 0);
+}
+
+/// Contract: whatever a device does while its connection comes and goes, the
+/// app is told of a refused write once, and never of a refused repair.
+#[test]
+fn a_refusal_is_told_once_however_often_the_device_reconnects() {
+    for connections in 1..4 {
+        let alice = account(0xa1);
+        let (server, rows) = authority();
+        let db = open(1, alice, None);
+        db.track_upstream_rejections();
+        let mut link = link_as(&db, &server, alice);
+        let _open = follow(&db);
+        pump(&server, &db);
+        block_on(db.update("items", rows[2], body("mine"), Default::default())).unwrap();
+        repair(&db, &rows[1..2]);
+        repair(&db, &rows);
+        block_on(db.tick()).unwrap();
+        for _ in 0..connections {
+            drop(link);
+            link = link_as(&db, &server, alice);
+        }
+        pump(&server, &db);
+        pump(&server, &db);
+        let told: Vec<_> = db
+            .take_upstream_rejections()
+            .iter()
+            .map(|refusal| (refusal.serializable, refusal.rows.len()))
+            .collect();
+        assert_eq!(told, [(false, 1)], "{connections} connections");
+        assert_eq!(db.upload_status().rejected, 1);
+        assert_eq!(db.pending_upload_count(), 0);
+    }
+}
+
+/// The app's transaction: it reads every item, and writes to `row`.
+fn transact(db: &Db, row: RowUuid) {
+    let id = OpenTransactionId::new();
+    block_on(db.begin_serializable(id)).unwrap();
+    let items = db.prepare_query(&Query::from("items")).unwrap();
+    let tx = db.tx_ref(id);
+    let read = block_on(tx.all_prepared_at(&items, false, None, ReadTier::LocalOnly));
+    assert_eq!(read.unwrap().len(), 3);
+    block_on(tx.update("items", row, body("draft"), Default::default())).unwrap();
+    block_on(db.commit_serializable_handle(id)).unwrap();
+}
+
+/// Contract: a serializable transaction of the app that read a row over a
+/// repair which is then refused is judged as if it had read the version
+/// beneath the repair: it is accepted, and so are the edits built on it,
+/// whichever row it writes, with a restart at any step. What is beneath the
+/// repair may be an edit that was accepted since.
+///
+/// ```text
+/// db: repair ✗ ── tx: reads all, writes a row ── edit   ──► both accepted
+/// ```
+#[test]
+fn a_transaction_that_read_a_row_over_a_refused_repair_is_kept() {
+    // The rows of each repair: the second waits for the first, and the
+    // transaction for both.
+    let cases = (0..2).flat_map(|row| {
+        [
+            (row, vec![vec![0, 2]], false),
+            (row, vec![vec![0, 2], vec![0, 2]], false),
+            (row, vec![vec![0, 2], vec![2]], false),
+            (row, vec![vec![0, 2]], true),
+        ]
+    });
+    let restarts = [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(5)];
+    for ((written, repairs, edited), steps) in
+        cases.flat_map(|case| restarts.map(|steps| (case.clone(), steps)))
+    {
+        let alice = account(0xa1);
+        let (server, rows) = authority();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device.db");
+        let opened = || {
+            let db = open(1, alice, Some(&path));
+            let link = link_to_lose(&db, &server, alice);
+            let live = follow(&db);
+            (link, live, db)
+        };
+        let mut app = opened();
+        pump(&server, &app.2);
+        if edited {
+            block_on(
+                app.2
+                    .update("items", rows[0], body("first"), Default::default()),
+            )
+            .unwrap();
+            block_on(app.2.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        for repaired in &repairs {
+            let repaired: Vec<_> = repaired.iter().map(|at| rows[*at]).collect();
+            repair(&app.2, &repaired);
+        }
+        if edited {
+            block_on(app.2.tick()).unwrap();
+        }
+        let row = rows[written];
+        transact(&app.2, row);
+        block_on(
+            app.2
+                .update("items", row, body("edited"), Default::default()),
+        )
+        .unwrap();
+        if let Some(steps) = steps {
+            for step in 0..steps {
+                let next = if step % 2 == 0 { &app.2 } else { &server };
+                block_on(next.tick()).unwrap();
+            }
+            // What it sent last does not arrive.
+            server.disconnect_subscriber(app.0.1);
+            drop(app);
+            app = opened();
+        }
+        pump(&server, &app.2);
+        pump(&server, &app.2);
+        for db in [&app.2, &server] {
+            assert_eq!(
+                bodies(db)[&row],
+                text("edited"),
+                "row {written}, repairs of {repairs:?}, edited {edited}, a restart after {steps:?}"
+            );
+            assert_eq!(db.pending_upload_count(), 0);
+        }
+    }
+}
+
+/// Contract: a tab whose own write reached the worker after a newer one of
+/// another tab learns what became of the row once the server has both: it
+/// does not go on showing one it deleted.
+///
+/// ```text
+/// first:  repair ✗ ─ repair ✗ ── delete ──────►│
+/// second: ────────────────────────── edit ─►│  │
+///                    worker ──repair, edit──► server ──delete──► server
+/// ```
+#[test]
+fn a_tab_shows_no_row_it_deleted_before_another_tabs_edit() {
+    for repairs in 0..3 {
+        let alice = account(0xa1);
+        let (server, rows) = authority();
+        let worker = open(7, alice, None);
+        block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+        let up = link_as(&worker, &server, alice);
+        let (first, _first) = tab(8, alice, &worker);
+        let (second, _second) = tab(9, alice, &worker);
+        let _live = (follow(&first), follow(&second));
+        let turns = |dbs: &[&Db]| {
+            for _ in 0..20 {
+                for db in dbs {
+                    block_on(db.tick()).unwrap();
+                }
+            }
+        };
+        turns(&[&first, &second, &worker, &server]);
+        drop(up);
+        for _ in 0..repairs {
+            repair(&first, &rows);
+        }
+        turns(&[&first, &worker]);
+        block_on(first.delete("items", rows[1], Default::default())).unwrap();
+        block_on(second.update("items", rows[1], body("mine"), Default::default())).unwrap();
+        turns(&[&second, &worker]);
+        turns(&[&first, &worker]);
+        let _up = link_as(&worker, &server, alice);
+        turns(&[&first, &second, &worker, &server]);
+        let left = bodies(&server);
+        assert_eq!(left.len(), 2);
+        for db in [&first, &second, &worker] {
+            assert_eq!(bodies(db), left, "after {repairs} repairs");
+        }
+    }
 }
 
 /// Contract: what waits for a repair's answer arrives in the order the app

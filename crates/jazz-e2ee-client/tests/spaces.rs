@@ -11821,7 +11821,8 @@ fn a_repair_refused_in_one_table_still_repairs_the_others() {
 
 /// Contract: a long search for the refused rows of one table does not hold
 /// the others up: the smallest is repaired first, and one that comes later
-/// gets its turn after 64 halves of the first.
+/// gets its turn after 64 halves of the first. So it does in a repair the
+/// app asks for, which goes on until every row was tried.
 ///
 /// ```text
 /// bob: notes, none of which he may update; tasks, which he may
@@ -11829,7 +11830,11 @@ fn a_repair_refused_in_one_table_still_repairs_the_others() {
 /// ```
 #[test]
 fn a_table_with_many_refused_rows_does_not_hold_the_others_up() {
-    for (notes, tasks, most) in [(150, 1, 3), (100, 101, 64 + 4)] {
+    for (notes, tasks, most, asked) in [
+        (150, 1, 3, false),
+        (100, 101, 64 + 4, false),
+        (100, 101, 64 + 4, true),
+    ] {
         within_for(std::time::Duration::from_secs(240), move || {
             let schema = two_table_schema(allow_all());
             let config = jazz::db::DbConfig::new(schema.clone(), identity(0));
@@ -11910,15 +11915,33 @@ fn a_table_with_many_refused_rows_does_not_hold_the_others_up() {
                 told.count()
             };
             host.device.take_work_for_test();
-            let mut begun = 0;
-            while told("tasks", "repaired") < tasks {
-                assert!(host.step(&server), "it rests after {begun}");
+            let begun = std::cell::Cell::new(0);
+            let count = || {
                 let work = host.device.take_work_for_test();
-                begun += work.iter().filter(|(kind, _)| *kind == "repair").count();
+                let more = work.iter().filter(|(kind, _)| *kind == "repair").count();
+                begun.set(begun.get() + more);
+            };
+            if asked {
+                let at = space_address(&alice, space);
+                drive(&server, &[&host.db], host.device.acquire(&host.db, &at)).unwrap();
+                count();
+                assert_eq!(begun.get(), 0);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let mut repair = std::pin::pin!(host.device.repair_space(&host.db, &at));
+                while told("tasks", "repaired") < tasks {
+                    assert!(repair.as_mut().poll(&mut cx).is_pending());
+                    pump(&server, &host.db);
+                    count();
+                }
+            }
+            while told("tasks", "repaired") < tasks {
+                assert!(host.step(&server), "it rests after {}", begun.get());
+                count();
             }
             assert!(
-                begun <= most,
-                "{begun} transactions before the tasks were repaired"
+                begun.get() <= most,
+                "{} transactions before the tasks were repaired",
+                begun.get()
             );
             host.pass_time(&server);
             host.pass_time(&server);
