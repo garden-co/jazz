@@ -143,6 +143,9 @@ export type AuthUpdate =
       cookieSession?: Session;
     };
 
+/** @internal A write to a row that may already exist. */
+export type RowWriteKind = "update" | "upsert" | "delete" | "restore";
+
 /**
  * Common interface for the runtime backing `JazzClient`.
  */
@@ -269,6 +272,18 @@ export interface Runtime {
     write_context_json?: string | null,
   ): MutationResult;
   delete(table: string, object_id: string, write_context_json?: string | null): MutationResult;
+  /**
+   * @internal Whether a write to a row needs that row and this client
+   * doesn't have it, while the server may send it. `columns` are the ones an
+   * upsert gives. A runtime that writes elsewhere (a thin one) has none.
+   */
+  writeNeedsRow?(
+    kind: RowWriteKind,
+    table: string,
+    objectId: string,
+    columns: string[],
+    writeContextJson?: string | null,
+  ): boolean;
   canInsertLocally?(table: string, values: InsertValues, session?: Session): PermissionAdvice;
   canReadLocally?(table: string, objectId: string, session?: Session): PermissionAdvice;
   canUpdateLocally?(
@@ -1642,6 +1657,22 @@ export class JazzClient {
   /** @internal See {@link Runtime.retryAfterKey}. */
   retryAfterKey<T>(operation: () => T): T | Promise<T> {
     return this.runtime.retryAfterKey ? this.runtime.retryAfterKey(operation) : operation();
+  }
+
+  /** @internal See {@link Runtime.writeNeedsRow}. */
+  writeNeedsRow(
+    kind: RowWriteKind,
+    table: string,
+    objectId: string,
+    columns: string[],
+    branch?: BranchView | BranchSelector,
+    session?: Session,
+    attribution?: string,
+    openTransactionId?: OpenTransactionId,
+  ): boolean {
+    if (!this.runtime.writeNeedsRow) return false;
+    const context = this.writeContext(session, attribution, openTransactionId, { branch });
+    return this.runtime.writeNeedsRow(kind, table, objectId, columns, context);
   }
 
   /** @internal Shared across schema clients attached to one runtime owner. */

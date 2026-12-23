@@ -26,6 +26,15 @@ type NativeForegroundCommand =
       optionsJson: string;
     }
   | {
+      type: "writeNeedsRow";
+      transaction?: number;
+      kind: string;
+      table: string;
+      rowId: Uint8Array;
+      columns: string[];
+      optionsJson: string;
+    }
+  | {
       type: "all";
       query: Uint8Array;
       optionsJson: string;
@@ -344,6 +353,34 @@ it("encodes the append-only branch-view partial-value update as the Rust codec p
       ...ascii("{}"),
     ]),
   );
+});
+
+it("encodes and decodes the append-only writeNeedsRow as the Rust codec pins it", () => {
+  const relay = loadRelay({
+    getAbiVersion: () => NATIVE_RELAY_ABI_V1,
+    execute: jest.fn(),
+  });
+  const ascii = (text: string) => [...text].map((char) => char.charCodeAt(0));
+  const row = new Array<number>(16).fill(0xab);
+  const write = [6, ...ascii("upsert"), 1, ...ascii("t"), ...row, 2, 1, ...ascii("a"), 1];
+  const bytes = [...write, ...ascii("b"), 2, ...ascii("{}")];
+  const command = {
+    type: "writeNeedsRow" as const,
+    kind: "upsert",
+    table: "t",
+    rowId: Uint8Array.from(row),
+    columns: ["a", "b"],
+    optionsJson: "{}",
+  };
+  // Pinned by jazz-native-relay's `write_needs_row_has_pinned_bytes` test.
+  expect(relay.encodeNativeForegroundCommand(command)).toEqual(Uint8Array.from([48, 0, ...bytes]));
+  expect(relay.encodeNativeForegroundCommand({ ...command, transaction: 7 })).toEqual(
+    Uint8Array.from([48, 1, 7, ...bytes]),
+  );
+  expect(relay.decodeNativeForegroundResponse(Uint8Array.of(41, 1))).toEqual({
+    type: "writeNeedsRow",
+    needed: true,
+  });
 });
 
 it("uses the compact canonical byte vocabulary for the foreground NativeDb slice", () => {

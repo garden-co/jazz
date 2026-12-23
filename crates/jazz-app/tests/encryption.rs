@@ -1459,6 +1459,65 @@ async fn typed_bindings_add_and_list_a_spaces_members() {
     app.stop().await;
 }
 
+/// Bob changes encrypted tasks his device has not loaded. The row is loaded,
+/// the space's key is waited for, and the change is sealed with it.
+///
+/// ```text
+/// bob ──update a task he lacks──► row loaded ──► key missing
+/// alice ──keys.deliver──► key ──► bob's change sealed ──► alice reads it
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_changes_encrypted_rows_they_have_not_loaded() {
+    use bindings::{NewE2eeMember, Task, TaskUpdate, tasks};
+    let read = |file: &str| std::fs::read(format!("{DIR}/{file}")).unwrap();
+    let mut permissions: serde_json::Value =
+        serde_json::from_slice(&read("jazz.permissions.json")).unwrap();
+    permissions["tables"]["tasks"]["update"] = json!("allowedTo.read(project)");
+    let permissions = serde_json::to_vec(&permissions).unwrap();
+    let app = App::start_with(AppFiles::new(read("jazz.app.json"), Some(permissions))).await;
+    let (alice, bob) = (app.device().await, app.device().await);
+    for device in [&alice, &bob] {
+        ready(device).await;
+    }
+    let project = make_project(&alice, "plans").await;
+    for title in ["one", "two"] {
+        add_task(&alice, &project, title).await.unwrap();
+    }
+    let rows = alice.all(tasks::query()).await.unwrap();
+    let id = |title: &str| rows.iter().find(|row| row.title == title).unwrap().id;
+    let (one, two) = (id("one"), id("two"));
+    let space = json!({ "table": "projects", "id": project });
+    let at = alice.encryption().call("spaceRow", space).await.unwrap();
+    let at = |key: &str| ObjectId::from_uuid(at[key].as_str().unwrap().parse().unwrap());
+    let bob_account = ObjectId::from_uuid(bob.account().unwrap().0);
+    let member = NewE2eeMember::new(at("scopeId"), at("identifier"), bob_account);
+    let durable = alice.durable(jazz_app_support::DurabilityTier::GlobalServer);
+    durable.insert(member).await.unwrap();
+
+    let titled = |title: &str| TaskUpdate {
+        title: Some(title.to_owned()),
+        ..TaskUpdate::default()
+    };
+    let (first, second) = (titled("one, by bob"), titled("two, by bob"));
+    let bobs = bob.durable(jazz_app_support::DurabilityTier::GlobalServer);
+    let in_transaction = bobs.transaction(move |tx| async move {
+        tx.update(one, first)?;
+        Ok(tx.get::<Task>(one).await?.map(|row| row.title))
+    });
+    let (seen, plain, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(in_transaction, bobs.update(two, second), deliver(&alice))
+    })
+    .await
+    .expect("the key arrives");
+    assert_eq!(seen.unwrap().as_deref(), Some("one, by bob"));
+    plain.unwrap();
+    assert_eq!(titles(&alice, 2).await, ["one, by bob", "two, by bob"]);
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    app.stop().await;
+}
+
 /// Alice omits two encrypted fields. The native insert returns the logical
 /// default and null that she reads back from the stored row. The read keeps
 /// a plain column whose name looks like a token for the unindexed field.

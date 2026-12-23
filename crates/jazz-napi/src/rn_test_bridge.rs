@@ -495,6 +495,7 @@ pub fn foreground_response_corpus() -> Result<String> {
             rows: vec![9, 8],
             unreadable_json: "[]".into(),
         },
+        ForegroundDbCommandResponse::WriteNeedsRow { needed: true },
     ];
     let bytes = responses
         .iter()

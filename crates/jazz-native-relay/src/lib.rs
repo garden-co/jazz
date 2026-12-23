@@ -596,6 +596,19 @@ pub enum ForegroundDbCommandRequest {
         descriptors_json: String,
         options_json: String,
     },
+    /// Whether a write needs a row this foreground doesn't have and the
+    /// server may send: `kind` is `update`, `upsert`, `delete` or `restore`,
+    /// `columns` the ones it gives, `options_json` the write's `{ head?, base? }`.
+    /// Append-only: an older native build answers it with an error, and the
+    /// host then makes the write without loading the row.
+    WriteNeedsRow {
+        transaction: Option<u64>,
+        kind: String,
+        table: String,
+        row_id: [u8; 16],
+        columns: Vec<String>,
+        options_json: String,
+    },
 }
 
 /// One refusal of a scope's credential by its upstream. Every refusal gets a
@@ -858,6 +871,10 @@ pub enum ForegroundDbCommandResponse {
         answered_at: u64,
         rows: Vec<u8>,
         unreadable_json: String,
+    },
+    /// Answer to [`ForegroundDbCommandRequest::WriteNeedsRow`].
+    WriteNeedsRow {
+        needed: bool,
     },
 }
 

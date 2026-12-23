@@ -336,6 +336,15 @@ declare module "jazz-wasm" {
     /** This store's uploads; see `UploadStatus` in runtime/sync-status.ts. */
     uploadStatus(): import("../runtime/sync-status.js").UploadStatus;
     pendingUploadRows(table: string): string[];
+    /** @internal See `NativeDb.writeNeedsRow`. */
+    writeNeedsRow(
+      openTransactionId: string | undefined,
+      kind: string,
+      table: string,
+      rowId: Uint8Array,
+      columns: string[],
+      options?: DeleteOptions,
+    ): boolean;
     /** @internal Foreground node-lease handoff only. */
     foregroundTxTimeHighWater(): Promise<bigint>;
     /** @internal Foreground node-lease bootstrap only. */

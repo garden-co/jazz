@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 
 use futures_executor::block_on;
-use jazz_app_support::jazz::db::{AsOf, ReadOpts, shard::hlc_ms};
+use jazz_app_support::jazz::db::{AsOf, ReadOpts, RowWrite, shard::hlc_ms};
 use jazz_app_support::jazz::tools::{
     DurabilityTier, JazzClient, JazzTransaction, ReadTier, Schema, SubscriptionStreamItem,
     TableSchema, Value,
@@ -888,6 +888,10 @@ impl Core {
         let row = self.wait_answer(self.open_jazz()?.with_client(move |client| async move {
             let client = client_for(client, tx)?;
             let cells: std::collections::HashMap<_, _> = cells.into_iter().collect();
+            let given: Vec<&str> = cells.keys().map(String::as_str).collect();
+            client
+                .load_row_to_write(RowWrite::Upsert(&given), &name, id)
+                .await?;
             let committed = jazz_app_support::with_key_wait(&client, || {
                 client.upsert(&name, *id.uuid(), cells.clone())
             })
@@ -930,6 +934,9 @@ impl Core {
         let (tx, tier) = (self.tx_of(opts)?, opts.write_tier);
         let row = self.wait_answer(self.open_jazz()?.with_client(move |client| async move {
             let client = client_for(client, tx)?;
+            client
+                .load_row_to_write(RowWrite::Restore, &name, id)
+                .await?;
             let committed = jazz_app_support::with_key_wait(&client, || {
                 client.restore(&name, id, cells.clone())
             })
@@ -956,6 +963,9 @@ impl Core {
         let (tx, tier) = (self.tx_of(opts)?, opts.write_tier);
         self.wait_answer(self.open_jazz()?.with_client(move |client| async move {
             let client = client_for(client, tx)?;
+            client
+                .load_row_to_write(RowWrite::Update, &name, id)
+                .await?;
             let committed = jazz_app_support::with_key_wait(&client, || {
                 client.update(&name, id, cells.clone())
             })
@@ -995,6 +1005,9 @@ impl Core {
         let (tx, tier) = (self.tx_of(opts)?, opts.write_tier);
         self.wait_answer(self.open_jazz()?.with_client(move |client| async move {
             let client = client_for(client, tx)?;
+            client
+                .load_row_to_write(RowWrite::Update, &name, id)
+                .await?;
             let edits = whole_pages(&client, &name, id, edits).await?;
             let committed = client
                 .update_with_edits(&name, id, cells, edits)
@@ -1024,6 +1037,9 @@ impl Core {
         let (tx, tier) = (self.tx_of(opts)?, opts.write_tier);
         self.wait_answer(self.open_jazz()?.with_client(move |client| async move {
             let client = client_for(client, tx)?;
+            client
+                .load_row_to_write(RowWrite::Delete, &name, id)
+                .await?;
             let committed =
                 jazz_app_support::with_key_wait(&client, || client.delete(&name, id)).await?;
             mark_wrote(tx);

@@ -66,6 +66,7 @@ import type {
   OpenTransactionId,
   ExplainedRows,
   PermissionAdvice,
+  RowWriteKind,
   Runtime,
   RuntimeWriteWaitOptions,
   StreamingInsertResult,
@@ -398,6 +399,18 @@ type NativeDb = {
   uploadStatus?(): UploadStatus;
   /** Ids of `table`'s rows with an undecided write; `null` when the host cannot tell. */
   pendingUploadRows?(table: string): string[] | null;
+  /**
+   * Whether a write needs a row this client doesn't have and the server may
+   * send. `columns` are the ones an upsert gives.
+   */
+  writeNeedsRow?(
+    openTransactionId: OpenTransactionId | undefined,
+    kind: RowWriteKind,
+    table: string,
+    rowId: Uint8Array,
+    columns: string[],
+    options?: NativeDeleteOptions,
+  ): boolean;
   /**
    * A React Native foreground's scope store, deleted by its native relay
    * (see `NativeForegroundDb.deleteNativeStore`), with the writes it dropped.
@@ -2969,6 +2982,30 @@ export class NativeRuntimeAdapter implements Runtime {
       ),
     );
     return this.finishMutation(write);
+  }
+
+  writeNeedsRow(
+    kind: RowWriteKind,
+    table: string,
+    objectId: string,
+    columns: string[],
+    writeContext?: string | null,
+  ): boolean {
+    if (this.closed || !this.db?.writeNeedsRow) return false;
+    try {
+      const branchView = branchViewFromWriteContext(writeContext);
+      return this.db.writeNeedsRow(
+        txIdFromContext(writeContext),
+        kind,
+        table,
+        parseUuid(objectId),
+        columns,
+        { head: branchView?.head, base: branchView?.base },
+      );
+    } catch {
+      // The write fails with its own reason.
+      return false;
+    }
   }
 
   delete(table: string, objectId: string, writeContext?: string | null): MutationResult {

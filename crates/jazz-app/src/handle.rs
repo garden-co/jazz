@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use futures_util::FutureExt as _;
 use jazz::account_registry::AccountId;
-use jazz::db::ReadOpts;
+use jazz::db::{ReadOpts, RowWrite};
 use jazz::tools::{
     AppContext, ClientStorage, DurabilityTier, JazzClient, ObjectId, QueryResult, ReadTier,
     Session, TableName, TransactionId,
@@ -636,6 +636,9 @@ impl Jazz {
         let settle = self.settler()?;
         self.with_client(move |client| async move {
             let cells = update.into_cells(&implementations)?;
+            client
+                .load_row_to_write(RowWrite::Update, <U::Row as Table>::NAME, id)
+                .await?;
             let written = crate::encryption::with_key_wait(&client, || {
                 client.update(<U::Row as Table>::NAME, id, cells.clone())
             })
@@ -844,6 +847,18 @@ fn inserted<N: Insert>(
 ) -> Result<(N::Row, Option<TransactionId>)> {
     let fields = inserted_fields(client, <N::Row as Table>::NAME, values)?;
     Ok((table::decode(id, fields, implementations)?, written))
+}
+
+/// The row [`insert_waiting`] would return for `cells`, not inserted yet.
+pub(crate) fn insert_preview<N: Insert>(
+    client: &JazzClient,
+    id: ObjectId,
+    cells: &std::collections::HashMap<String, jazz::tools::Value>,
+    implementations: &Implementations,
+) -> Result<N::Row> {
+    let name = <N::Row as Table>::NAME;
+    let values = client.inserted_values(name, cells)?;
+    Ok(inserted::<N>(client, id, values, None, implementations)?.0)
 }
 
 /// Names an insert's returned values using the stored schema's column order,

@@ -17,7 +17,7 @@ pub use jazz::db::LargeValueUpdatePage as Page;
 /// replaced by `insert` (UTF-8 for text). [`Splice::text`] builds one from
 /// a `&str`.
 pub use jazz::db::LargeValueUpdateSplice as Splice;
-use jazz::db::{JsonSetEdit, LargeValueUpdate};
+use jazz::db::{JsonSetEdit, LargeValueUpdate, RowWrite};
 use jazz::tools::{ObjectId, StreamingUpload, Value};
 
 use crate::error::{Error, Result};
@@ -94,6 +94,9 @@ impl Jazz {
     async fn apply_edit<T: Table>(&self, id: ObjectId, edit: LargeValueUpdate) -> Result<()> {
         let settle = self.settler()?;
         self.with_client(move |client| async move {
+            client
+                .load_row_to_write(RowWrite::Update, T::NAME, id)
+                .await?;
             let written = client
                 .update_with_edits(T::NAME, id, Vec::new(), vec![edit])
                 .map_err(|error| crate::edit::not_found::<T>(error, id))?;
@@ -378,6 +381,7 @@ impl crate::transaction::Transaction {
         E: std::fmt::Display,
     {
         streamed_column::<T>(&mut cells, column)?;
+        self.stage_held().await?;
         let client = self.client();
         let (id, mut upload) = client
             .begin_streaming_upload_for(
@@ -402,6 +406,7 @@ impl crate::transaction::Transaction {
                 client.push_streaming_upload(&mut upload, piece).await?;
             }
         }
+        self.stage_held().await?;
         let (id, _) = client
             .finish_streaming_upload(upload, kind.core(), Some(id))
             .await?;
@@ -423,11 +428,7 @@ impl crate::transaction::Transaction {
             within,
             splices,
         };
-        self.client()
-            .update_with_edits(T::NAME, id, Vec::new(), vec![edit])
-            .map_err(|error| crate::edit::not_found::<T>(error, id))?;
-        self.wrote();
-        Ok(())
+        self.stage_edits::<T>(id, Vec::new(), vec![edit])
     }
 
     /// [`Jazz::json_set`] staged in the transaction.
@@ -444,11 +445,7 @@ impl crate::transaction::Transaction {
                 .map(|(at, value)| JsonSetEdit { at, value })
                 .collect(),
         };
-        self.client()
-            .update_with_edits(T::NAME, id, Vec::new(), vec![edit])
-            .map_err(|error| crate::edit::not_found::<T>(error, id))?;
-        self.wrote();
-        Ok(())
+        self.stage_edits::<T>(id, Vec::new(), vec![edit])
     }
 }
 

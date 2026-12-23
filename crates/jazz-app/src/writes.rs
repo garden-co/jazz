@@ -1,6 +1,7 @@
 //! Durability: how far a write has gone before the call returns, and
 //! waiting for the writes made so far to reach the server.
 
+use jazz::db::RowWrite;
 use jazz::tools::{DurabilityTier, JazzClient, ObjectId, TransactionId};
 
 use crate::error::{Error, Result};
@@ -165,6 +166,7 @@ impl Jazz {
         let settle = self.settler()?;
         self.with_client(move |client| async move {
             let cells = new.into_cells(&implementations)?;
+            load_for_upsert(&client, <N::Row as Table>::NAME, id, &cells).await?;
             let written = crate::encryption::with_key_wait(&client, || {
                 client.upsert(<N::Row as Table>::NAME, *id.uuid(), cells.clone())
             })
@@ -200,6 +202,9 @@ impl Jazz {
         let implementations = self.info.implementations.clone();
         let settle = self.settler()?;
         self.with_client(move |client| async move {
+            client
+                .load_row_to_write(RowWrite::Restore, T::NAME, id)
+                .await?;
             let written = crate::encryption::with_key_wait(&client, || {
                 client.restore(T::NAME, id, cells.clone())
             })
@@ -209,6 +214,19 @@ impl Jazz {
         })
         .await
     }
+}
+
+/// Loads the row an upsert of `cells` updates, if the upsert needs it.
+pub(crate) async fn load_for_upsert(
+    client: &JazzClient,
+    table: &str,
+    id: ObjectId,
+    cells: &std::collections::HashMap<String, jazz::tools::Value>,
+) -> Result<()> {
+    let given: Vec<&str> = cells.keys().map(String::as_str).collect();
+    Ok(client
+        .load_row_to_write(RowWrite::Upsert(&given), table, id)
+        .await?)
 }
 
 pub(crate) async fn read_back<T: Table>(

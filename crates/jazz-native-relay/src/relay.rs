@@ -2522,6 +2522,28 @@ fn foreground_command(
             ))
             .expect("an upload status serializes"),
         },
+        Request::WriteNeedsRow {
+            transaction,
+            kind,
+            table,
+            row_id,
+            columns,
+            options_json,
+        } => {
+            let transaction = transaction
+                .map(|handle| client.transaction(handle).map(|(id, _)| id.clone()))
+                .transpose()?;
+            Response::WriteNeedsRow {
+                needed: binding.write_needs_row(
+                    transaction.as_deref(),
+                    &kind,
+                    &table,
+                    &row_id,
+                    &columns,
+                    &mutation_options(&options_json, None)?,
+                )?,
+            }
+        }
         Request::PendingUploadRows { table } => {
             let mut rows = binding.pending_upload_rows(&table)?;
             // Each store resolves the app's name itself: a store opened

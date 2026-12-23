@@ -12918,6 +12918,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.wakes.wake_at(at);
     }
 
+    /// Whether the server may answer a request made now: this is a client,
+    /// and its link is up or on its way up, however long that takes.
+    pub(crate) fn server_may_answer(&self) -> bool {
+        self.inner.client().is_some_and(|client| {
+            let link = client.hint.get();
+            // A host may say that it connects before it reports the link.
+            link.connecting.is_some()
+                || match link.hint {
+                    RemoteLinkHint::Live => !link.detached,
+                    RemoteLinkHint::Attempting => true,
+                    RemoteLinkHint::Failed | RemoteLinkHint::NoServer => false,
+                }
+        })
+    }
+
     pub async fn set_remote_link_hint(&self, hint: RemoteLinkHint) {
         let _operation = self.write_operation().await;
         self.become_replica_under_lease().await;

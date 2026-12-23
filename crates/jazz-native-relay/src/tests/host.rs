@@ -1001,6 +1001,35 @@ fn pending_upload_rows_has_pinned_bytes() {
     );
 }
 
+/// The bytes `crates/jazz-rn`'s `index.test.tsx` encodes and decodes too.
+#[test]
+fn write_needs_row_has_pinned_bytes() {
+    let request = |transaction| {
+        postcard::to_allocvec(&ForegroundDbCommandRequest::WriteNeedsRow {
+            transaction,
+            kind: "upsert".to_owned(),
+            table: "t".to_owned(),
+            row_id: [0xab; 16],
+            columns: vec!["a".to_owned(), "b".to_owned()],
+            options_json: "{}".to_owned(),
+        })
+        .unwrap()
+    };
+    let write = [
+        b"\x06upsert\x01t".as_slice(),
+        &[0xab; 16],
+        b"\x02\x01a\x01b\x02{}",
+    ]
+    .concat();
+    assert_eq!(request(None), [&[48, 0], write.as_slice()].concat());
+    assert_eq!(request(Some(7)), [&[48, 1, 7], write.as_slice()].concat());
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::WriteNeedsRow { needed: true })
+            .unwrap(),
+        vec![41, 1]
+    );
+}
+
 fn upload_status(fixture: &Fixture, foreground: u64) -> serde_json::Value {
     let ForegroundDbCommandResponse::UploadStatus { status_json } =
         fixture.execute(foreground, ForegroundDbCommandRequest::UploadStatus)

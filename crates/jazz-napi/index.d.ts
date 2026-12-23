@@ -285,6 +285,11 @@ export declare class NapiDb {
    */
   uploadStatus(): JsonValue
   /**
+   * Whether a write needs a row this client doesn't have and the server
+   * may send (see `BindingHost::write_needs_row`).
+   */
+  writeNeedsRow(openTransactionId: string | undefined | null, kind: string, table: string, rowId: Uint8Array, columns: Array<string>, options?: DeleteOptions | undefined | null): boolean
+  /**
    * Ids of `table`'s rows with a write the server has neither accepted
    * nor refused yet (recovered ones included), sorted.
    */
