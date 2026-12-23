@@ -613,10 +613,7 @@ impl<'a> ProtocolCodecCursor<'a> {
             6 => LensOp::RejectSourceDelta {
                 reason: self.string()?,
             },
-            7 => LensOp::RequireColumn {
-                column: self.string()?,
-                default: self.value()?,
-            },
+            // 7 is reserved: it was `RequireColumn` (#6845), reverted before any release.
             _ => return Err("invalid migration lens op"),
         })
     }
@@ -667,11 +664,6 @@ fn put_lens_op(bytes: &mut Vec<u8>, op: &LensOp) {
         LensOp::RejectSourceDelta { reason } => {
             bytes.push(6);
             put_str(bytes, reason);
-        }
-        LensOp::RequireColumn { column, default } => {
-            bytes.push(7);
-            put_str(bytes, column);
-            put_value(bytes, default);
         }
     }
 }
@@ -858,14 +850,6 @@ pub enum LensOp {
         /// Human-readable rejection reason.
         reason: String,
     },
-    /// An optional source column the target requires. Its nulls stay stored,
-    /// and the target reads them as `default`.
-    RequireColumn {
-        /// The column, by its target name.
-        column: String,
-        /// What the target reads a null as.
-        default: Value,
-    },
 }
 
 #[cfg(test)]
@@ -1009,31 +993,6 @@ mod tests {
         let mut planted = exact.clone();
         planted[bool_offset + 1] = 2;
         assert!(decode_canonical_lens_bytes(&planted).is_err());
-    }
-
-    /// The bytes of the operation that makes a column required: tag, column,
-    /// default. Released once written; never changed.
-    #[test]
-    fn the_require_column_lens_op_is_pinned() {
-        let ops = vec![LensOp::RequireColumn {
-            column: "a".into(),
-            default: Value::I32(3),
-        }];
-        let lens = MigrationLens::new(
-            schema_id(1),
-            schema_id(2),
-            vec![TableLens {
-                source_table: "t".into(),
-                target_table: "t".into(),
-                ops,
-            }],
-        )
-        .unwrap();
-        let bytes = canonical_lens_bytes(&lens);
-        assert_eq!(decode_canonical_lens_bytes(&bytes).unwrap(), lens);
-        // After the marker, both versions, the table count and the names.
-        let ops = 4 + "jazz-migration-lens-v1".len() + 16 + 16 + 4 + (4 + 1) * 2;
-        assert_eq!(hex::encode(&bytes[ops..]), "010000000701000000610e03000000");
     }
 
     #[test]
