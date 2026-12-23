@@ -1,5 +1,6 @@
 //! Subscriptions: a `Send` [`Stream`] of typed deltas.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -14,8 +15,11 @@ use crate::handle::Jazz;
 use crate::include::Row;
 use crate::table::{self, Implementations, Table};
 
-/// A change to a subscribed query's rows. Apply its parts in order:
-/// `removed`, then `updated`, then `added` (see [`Rows::apply`]).
+/// A change to a subscribed query's rows, applied by [`Rows::apply`].
+/// Removed rows carry their index before the delta; updated and added ones
+/// their index after all of it. To apply it yourself, take out every removed
+/// and updated row, then insert the updated and added ones together by
+/// ascending index.
 ///
 /// Each part names the result it changes by its `key`. A row can be
 /// several results: a history read has one per version of a row, and a
@@ -97,39 +101,83 @@ impl<T> Default for Rows<T> {
 
 impl<T: Row> Rows<T> {
     pub fn apply(&mut self, delta: Delta<T>) {
+        // Every changed row leaves first; one that only moved arrives without
+        // its value, so the held one is kept for it.
+        let mut held: HashMap<ResultKey, Option<T>> = HashMap::new();
         for removed in delta.removed {
-            if let Some(at) = self.position(&removed.key) {
-                self.rows.remove(at);
-                self.keys.remove(at);
+            held.insert(removed.key, None);
+        }
+        for updated in &delta.updated {
+            held.insert(updated.key.clone(), None);
+        }
+        self.take_out(&mut held);
+
+        let mut placed: Vec<(usize, ResultKey, T)> = Vec::new();
+        for updated in delta.updated {
+            let before = held.get_mut(&updated.key).and_then(Option::take);
+            if let Some(row) = updated.row.or(before) {
+                placed.push((updated.new_index, updated.key, row));
             }
         }
-        for updated in delta.updated {
-            let row = match (self.position(&updated.key), updated.row) {
-                (Some(at), Some(row)) => {
-                    self.rows.remove(at);
-                    self.keys.remove(at);
-                    row
-                }
-                (Some(at), None) => {
-                    self.keys.remove(at);
-                    self.rows.remove(at)
-                }
-                (None, Some(row)) => row,
-                (None, None) => continue,
-            };
-            let at = updated.new_index.min(self.rows.len());
-            self.rows.insert(at, row);
-            self.keys.insert(at, updated.key);
-        }
         for added in delta.added {
-            let at = added.index.min(self.rows.len());
-            self.rows.insert(at, added.row);
-            self.keys.insert(at, added.key);
+            placed.push((added.index, added.key, added.row));
+        }
+        // Then the updated and added ones go in by ascending final index.
+        placed.sort_by_key(|(index, ..)| *index);
+        self.put_in(placed);
+    }
+
+    /// Moves the rows of `held`'s keys out of the list and into `held`.
+    fn take_out(&mut self, held: &mut HashMap<ResultKey, Option<T>>) {
+        if held.len() <= 1 {
+            // Compares keys instead of hashing each one.
+            for (key, slot) in held {
+                if let Some(at) = self.keys.iter().position(|kept| kept == key) {
+                    self.keys.remove(at);
+                    *slot = Some(self.rows.remove(at));
+                }
+            }
+            return;
+        }
+        let rows = std::mem::take(&mut self.rows);
+        let keys = std::mem::take(&mut self.keys);
+        for (key, row) in keys.into_iter().zip(rows) {
+            match held.get_mut(&key) {
+                Some(slot) => *slot = Some(row),
+                None => {
+                    self.keys.push(key);
+                    self.rows.push(row);
+                }
+            }
         }
     }
 
-    fn position(&self, key: &ResultKey) -> Option<usize> {
-        self.keys.iter().position(|held| held == key)
+    /// Puts `placed` in, sorted by the index each has in the final list.
+    fn put_in(&mut self, placed: Vec<(usize, ResultKey, T)>) {
+        if placed.len() <= 1 {
+            for (index, key, row) in placed {
+                let at = index.min(self.rows.len());
+                self.keys.insert(at, key);
+                self.rows.insert(at, row);
+            }
+            return;
+        }
+        let rows = std::mem::take(&mut self.rows);
+        let keys = std::mem::take(&mut self.keys);
+        let mut kept = keys.into_iter().zip(rows);
+        for (index, key, row) in placed {
+            let before = index.saturating_sub(self.rows.len());
+            for (key, row) in kept.by_ref().take(before) {
+                self.keys.push(key);
+                self.rows.push(row);
+            }
+            self.keys.push(key);
+            self.rows.push(row);
+        }
+        for (key, row) in kept {
+            self.keys.push(key);
+            self.rows.push(row);
+        }
     }
 
     pub fn as_slice(&self) -> &[T] {
