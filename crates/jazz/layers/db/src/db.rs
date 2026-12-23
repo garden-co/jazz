@@ -8153,37 +8153,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         key: &[u8],
         cut: &Cut,
     ) -> Result<Option<(Pos, Vec<u8>)>, Error> {
-        // Positions are integers and writers fixed-width bytes, so the
-        // named versions are inlined.
-        let extra: String = cut
-            .extra
-            .iter()
-            .map(|(at, writer)| match writer.filter(|_| !at.accepted()) {
-                None => format!(" OR _clock = {}", at.t()),
-                Some((node, tx)) => format!(
-                    " OR (_clock = {} AND _writer = X'{}')",
-                    at.t(),
-                    sync::writer_bytes(node, tx)
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                ),
-            })
-            .collect();
-        let sql = format!(
-            "SELECT _clock, _writer FROM {} WHERE id = ?1 AND _branch = ?2 AND (_state & {STATE_AS_SENT}) = 0 \
-             AND (_clock <= ?3{extra}) ORDER BY _clock DESC, _writer DESC LIMIT 1",
-            quote(&format!("{table}__h"))
-        );
-        self.conn
-            .cached_row(
-                &sql,
-                crate::storage::params![row.0.as_bytes().to_vec(), key, cut.seq.t()],
-                |r| Ok((Pos::from_t(r.get(0)?), r.get(1)?)),
-            )
-            .await
-            .optional()
-            .map_err(storage)
+        let sql = version_at_sql(table, !cut.extra.is_empty());
+        let row = row.0.as_bytes().to_vec();
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
+        let found = |r: &crate::storage::Row<'_, Driver>| Ok((Pos::from_t(r.get(0)?), r.get(1)?));
+        let version = if cut.extra.is_empty() {
+            statement
+                .query_row(crate::storage::params![row, key, cut.seq.t()], found)
+                .await
+        } else {
+            let named = crate::compile::NamedVersions::of(&cut.extra);
+            let params =
+                crate::storage::params![row, key, cut.seq.t(), named.accepted, named.pending];
+            statement.query_row(params, found).await
+        };
+        version.optional().map_err(storage)
     }
 
     /// Resolve which stored row a patch-style write addresses.
@@ -16975,6 +16959,147 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Bound the kept checks at `cap` keys.
     pub fn set_check_plan_cap_for_test(&self, cap: usize) {
         self.inner.check_plans.borrow_mut().cap = cap;
+    }
+}
+
+/// [`Store::version_at`]'s statement. A condition on `named` versions keeps
+/// SQLite from searching by position, so a cut that names none leaves it
+/// out: a row's history can be long, and the cut near its start.
+fn version_at_sql(table: &str, named: bool) -> String {
+    let named = match named {
+        false => String::new(),
+        true => format!(
+            " OR {}",
+            crate::compile::NamedVersions::condition("", "?4", "?5")
+        ),
+    };
+    format!(
+        "SELECT _clock, _writer FROM {} WHERE id = ?1 AND _branch = ?2 AND (_state & {STATE_AS_SENT}) = 0 \
+         AND (_clock <= ?3{named}) ORDER BY _clock DESC, _writer DESC LIMIT 1",
+        quote(&format!("{table}__h"))
+    )
+}
+
+#[cfg(test)]
+mod version_at_tests {
+    use super::*;
+    use jazz_model::model::public_schema::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+
+    /// The newest version of a row a cut sees, among accepted and pending
+    /// ones, however many the cut names; two writers' pending versions
+    /// share each position. Reached only through merges and branches at
+    /// chosen positions otherwise, so the versions are stored directly. A
+    /// cut that names none searches by position.
+    #[test]
+    fn a_cut_finds_the_newest_version_it_sees() {
+        block_on(async {
+            let schema = SchemaBuilder::new()
+                .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
+                .build();
+            let db = Db::open(DbConfig::new(
+                JazzSchema::new(&schema).unwrap(),
+                DbIdentity {
+                    node: crate::ids::NodeUuid::from_bytes([2; 16]),
+                    author: AuthorSubject::SYSTEM,
+                },
+            ))
+            .await
+            .unwrap();
+            let title = |text: &str| BTreeMap::from([("title".into(), Value::String(text.into()))]);
+            let row = RowUuid::from_bytes([3; 16]);
+            let at_row = InsertOptions {
+                row_id: Some(row),
+                ..Default::default()
+            };
+            db.insert("notes", title("old"), at_row).await.unwrap();
+            db.update("notes", row, title("new"), Default::default())
+                .await
+                .unwrap();
+            let store = db.inner.as_ref();
+            let table = store.owner().table("notes").unwrap().stored.clone();
+            let history = quote(&format!("{table}__h"));
+
+            // One superseded version is there: store it again at each rank.
+            let writers = [([5; 16], 7), ([6; 16], 9)];
+            let pending = |n: i64| Pos::from_t(sync::band_start(sync::PENDING) + n);
+            let mut stored: Vec<sync::Rank> =
+                (1..=60).map(|n| (Pos::from_t(10 * n), None)).collect();
+            for n in 1..=60 {
+                stored.extend(writers.map(|writer| (pending(n), Some(writer))));
+            }
+            let run = async |sql: String| store.exec(&sql, crate::storage::params![]).await;
+            run(format!("CREATE TEMP TABLE one AS SELECT * FROM {history}"))
+                .await
+                .unwrap();
+            run(format!("DELETE FROM {history}")).await.unwrap();
+            let bytes = |writer: Option<([u8; 16], u64)>| {
+                writer.map_or_else(Vec::new, |(node, tx)| sync::writer_bytes(node, tx))
+            };
+            for (at, writer) in &stored {
+                store
+                    .exec(
+                        "UPDATE one SET _clock = ?1, _writer = ?2",
+                        crate::storage::params![at.t(), bytes(*writer)],
+                    )
+                    .await
+                    .unwrap();
+                run(format!("INSERT INTO {history} SELECT * FROM one"))
+                    .await
+                    .unwrap();
+            }
+
+            let accepted = |n: i64| (Pos::from_t(10 * n), None);
+            let mine = |n: i64| (pending(n), Some(writers[0]));
+            let theirs = |n: i64| (pending(n), Some(writers[1]));
+            let cuts: Vec<Vec<sync::Rank>> = vec![
+                vec![],
+                vec![accepted(40)],
+                (21..=40).map(accepted).collect(),
+                (1..=30).map(mine).collect(),
+                (1..=30).map(theirs).collect(),
+                (21..=40).map(accepted).chain((1..=30).map(mine)).collect(),
+                // Named, but not among this row's versions.
+                (1..=30).map(|n| (Pos::from_t(10 * n + 5), None)).collect(),
+                (1..=30).map(|n| (pending(n), Some(([9; 16], 1)))).collect(),
+            ];
+            for extra in cuts {
+                let cut = Cut {
+                    extra,
+                    ..Cut::at(Pos::from_t(200))
+                };
+                let expected = stored
+                    .iter()
+                    .filter(|version| version.0 <= cut.seq || cut.extra.contains(version))
+                    .map(|(at, writer)| (*at, bytes(*writer)))
+                    .max_by_key(|(at, writer)| (at.t(), writer.clone()));
+                assert!(expected.is_some());
+                let found = store.version_at(&table, row, &[], &cut).await.unwrap();
+                assert_eq!(found, expected, "{:?}", cut.extra);
+            }
+
+            let plan: Vec<String> = store
+                .conn
+                .prepare(
+                    &format!("EXPLAIN QUERY PLAN {}", version_at_sql(&table, false)),
+                    true,
+                )
+                .unwrap()
+                .query_map(
+                    crate::storage::params![row.0.as_bytes().to_vec(), Vec::<u8>::new(), 200i64],
+                    |r| r.get(3),
+                )
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(
+                plan,
+                [format!(
+                    "SEARCH {table}__h USING PRIMARY KEY (id=? AND _branch=? AND _clock<?)"
+                )]
+            );
+        });
     }
 }
 
