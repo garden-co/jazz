@@ -1303,8 +1303,9 @@ optional reads null, and one that requires it reads its **null default**.
   `IFNULL(column, default)`: values, filters, order, groups, aggregates,
   joins, policies, history and time travel. What an authority sends and what
   wakes a live query compare stored images, so they consider a null under both
-  readings. A version's composite indexes on such a column have a twin over
-  the expression (`<table>__nx(…)`).
+  readings. A version's indexes on such a column have a twin over the
+  expression (`<table>__nx(…)`), which costs space and write time and stays
+  when the app goes back to an earlier version.
 - **Writes are as sent.** A version that requires the column can't write null,
   nor create a row without it.
   Editing another column of a row keeps its null; writing the default stores

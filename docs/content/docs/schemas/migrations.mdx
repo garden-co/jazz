@@ -361,6 +361,9 @@ the next makes it required.
 You can't change the default once the migration is deployed: `deploy` refuses it. Every later version
 that requires the column reads the same one.
 
+Each index that contains the column gets a second copy for the new schema. Writes that change it take
+longer and the store grows, also if you later go back to the older schema.
+
 <Callout type="warn">
   Once an `m.require` migration is deployed, don't roll the server back to a Jazz version without
   support for it (2.0.0-beta.11 or earlier): it won't start, and clients stop syncing. If that
