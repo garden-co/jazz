@@ -11413,21 +11413,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .names()
             .cells()
             .iter()
-            .map(|cell| {
-                let (source, default) = match &cell.rule {
-                    crate::names::LensCellRule::Copy(source) => (Some(source.clone()), Cell::Null),
-                    crate::names::LensCellRule::Dropped(default) => {
-                        (None, Cell::from(default.clone()))
-                    }
-                };
-                CatalogueCell {
-                    table: cell.table.clone(),
-                    column: cell.column.clone(),
-                    since: *cell.since.as_bytes(),
-                    source,
-                    default,
-                }
-            })
+            .map(CatalogueCell::from)
             .collect();
         let defaults = self
             .added_defaults(sent_schemas.iter().map(|(jazz, names)| (jazz, names)))
@@ -12583,6 +12569,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .into_iter()
             .filter(|(version, _)| inner.deployed(*version))
             .map(|(version, names)| (*version.as_bytes(), crate::names::names_digest(names)))
+            // One the store skipped is named as the app's history names it:
+            // the server sends it only if it names it otherwise.
+            .chain(
+                inner
+                    .names()
+                    .skipped_versions()
+                    .map(|(version, digest)| (*version.as_bytes(), digest)),
+            )
             .collect();
         // What the old session could not answer, the new one may.
         inner.clear_unavailable();
@@ -20887,6 +20881,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // Declares the version the client reads by, and owes the
             // `Welcome` with the catalogue the client lacks.
             SyncMessage::Join { version, known } => {
+                let joined = crate::ids::SchemaVersionId::from_bytes(version);
+                let skipped = self.inner.without_overlay().names().skipped(&joined);
+                if skipped.is_some() {
+                    self.admit_skipped().await?;
+                }
                 let inner = self.inner.without_overlay();
                 let session = &mut inner.sessions.borrow_mut()[index];
                 session.version = Some(crate::ids::SchemaVersionId::from_bytes(version));

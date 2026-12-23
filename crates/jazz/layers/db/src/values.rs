@@ -591,6 +591,18 @@ impl Column {
         }
     }
 
+    /// Whether a store keeps the column as `other`: its type, default,
+    /// variants and how its writes merge.
+    pub(crate) fn stored_alike(&self, other: &Column) -> bool {
+        self.ty == other.ty
+            && self.default == other.default
+            && self.json == other.json
+            && self.variants == other.variants
+            && self.merge == other.merge
+            && self.merge_fn == other.merge_fn
+            && self.counting == other.counting
+    }
+
     /// Whether the column holds a whole number.
     pub(crate) fn is_integer(&self) -> bool {
         let mut ty = &self.ty;
@@ -1617,7 +1629,7 @@ impl Schema {
     }
 
     /// Give each enum column its stored column's tags.
-    fn attach_tags(&mut self, tags: &TagRegistry) {
+    pub(crate) fn attach_tags(&mut self, tags: &TagRegistry) {
         for table in self.tables.values_mut() {
             for column in &mut table.columns {
                 if column.is_enum() {

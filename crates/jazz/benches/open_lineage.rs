@@ -82,6 +82,46 @@ fn main() {
             times[runs - 1].as_secs_f64() * 1e3,
         );
     }
+    // The current version alone, by what the app's tooling computed.
+    {
+        let (target, earlier) = schemas.split_last().unwrap();
+        let migrations = jazz::db::Migrations {
+            schemas: earlier.to_vec(),
+            lenses: lenses.clone(),
+        };
+        let started = Instant::now();
+        let current = block_on(jazz::db::current_version(target, &migrations)).unwrap();
+        println!(
+            "compute the current version: {:.1} ms, {} bytes of JSON",
+            started.elapsed().as_secs_f64() * 1e3,
+            serde_json::to_vec(&current).unwrap().len()
+        );
+        let mut times: Vec<Duration> = (0..runs)
+            .map(|_| {
+                let config = DbConfig::new(
+                    target.clone(),
+                    DbIdentity {
+                        node: NodeUuid::from_bytes([1; 16]),
+                        author: AuthorSubject::for_test_bytes([7; 16]),
+                    },
+                )
+                .with_migrations(earlier.to_vec(), lenses.to_vec())
+                .with_current_version(current.clone());
+                let started = Instant::now();
+                let db = block_on(Db::open(config)).expect("opens");
+                let took = started.elapsed();
+                drop(db);
+                took
+            })
+            .collect();
+        times.sort();
+        println!(
+            "open, the current version alone: median {:.1} ms (min {:.1}, max {:.1})",
+            times[runs / 2].as_secs_f64() * 1e3,
+            times[0].as_secs_f64() * 1e3,
+            times[runs - 1].as_secs_f64() * 1e3,
+        );
+    }
     // As a client opens: the app's schemas and migrations lowered from the
     // JSON it ships, then the open.
     let bytes = serde_json::to_vec(&bundle).unwrap();

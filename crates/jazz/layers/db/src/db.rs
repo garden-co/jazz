@@ -2250,8 +2250,29 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // A schema this store has not admitted is reached along the lenses
         // the app ships: from a version it admitted, else from the first
         // version, each admitted as the authority admits it.
-        let names = crate::names::Names::load(&conn).await?;
+        let mut names = crate::names::Names::load(&conn).await?;
+        if !names.stored_tables().is_empty() && opened_alone(&conn).await? {
+            complete_history(&conn, &mut names, &config).await?;
+        }
         let admitted = |version: &crate::ids::SchemaVersionId| names.get(version).is_some();
+        if names.stored_tables().is_empty() {
+            #[cfg(all(feature = "sqlite", any(test, feature = "testing")))]
+            if config.current.is_none()
+                && !config.migrations.schemas.is_empty()
+                && std::env::var_os("JAZZ_CURRENT_ONLY").is_some()
+                && !IN_SCRATCH.with(Cell::get)
+            {
+                config.current = current_version(&config.schema, &config.migrations).await.ok();
+            }
+            if config
+                .current
+                .as_ref()
+                .is_some_and(|current| current.fits(&config.schema))
+            {
+                return Self::open_named(config, conn, chunk_reader, reopenable, false).await;
+            }
+        }
+        config.current = None;
         let steps = migration_path(&config.migrations, &config.schema, admitted);
         let Some((first, _)) = steps.first() else {
             if let Some(error) = outside_migrations(&config.migrations, &config.schema, admitted) {
@@ -2319,6 +2340,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// they lead to it from a version it admitted or from the first one
     /// (SPEC 10.7); whether they did.
     async fn admit_along_migrations(&self, schema: &JazzSchema) -> Result<bool, Error> {
+        if schema.version_id() != self.inner.without_overlay().owner_version.get() {
+            self.admit_skipped().await?;
+        }
         let steps = {
             let inner = self.inner.without_overlay();
             migration_path(&self.inner.migrations.borrow(), schema, |version| {
@@ -2344,11 +2368,71 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(along)
     }
 
+    /// Tests: how many versions this store skipped.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn skipped_versions_for_test(&self) -> usize {
+        self.inner.names().skipped_versions().count()
+    }
+
+    /// Admit the versions this store skipped when it opened under the
+    /// current one alone (see [`crate::current`]): something needs one of
+    /// them (a client of an earlier build, another schema to admit). Their
+    /// columns are stored already, so no row changes.
+    pub(crate) async fn admit_skipped(&self) -> Result<(), Error> {
+        let inner = self.inner.without_overlay();
+        if inner.names().skipped_versions().next().is_none() {
+            return Ok(());
+        }
+        let current = inner.owner().jazz.clone();
+        let migrations = self.inner.migrations.borrow().clone();
+        let versions = history(&current, &migrations).await?;
+        let mut schemas = Vec::new();
+        for (version, jazz, names) in versions {
+            match inner.names().skipped(&version) {
+                Some(digest) if digest == crate::names::names_digest(&names) => {}
+                None if version == current.version_id() => continue,
+                _ => {
+                    return Err(schema_error(
+                        "the app's migrations are not the ones its current version was \
+                         generated from: run `npx jazz-tools generate`",
+                    ));
+                }
+            }
+            schemas.push(Schema::stored_as(&jazz, &names, inner.names().tags()));
+        }
+        let conn = inner.conn.clone();
+        let mut names = inner.names();
+        let mut physical = inner.physical();
+        conn.db_scope("jazz_skipped", async || {
+            for schema in &schemas {
+                names.mint(&conn, schema).await?;
+                let ddl = Rc::make_mut(&mut physical).union(schema)?;
+                execute_script(&conn, &ddl).await?;
+            }
+            Rc::make_mut(&mut names)
+                .admit_skipped(&conn, &schemas)
+                .await?;
+            forget_opened_alone(&conn).await
+        })
+        .await?;
+        inner.names.replace(names);
+        inner.physical.replace(physical);
+        {
+            let mut admitted = inner.admitted.borrow_mut();
+            let admitted = Rc::make_mut(&mut *admitted);
+            admitted.splice(0..0, schemas.into_iter().map(|s| (s.version, s.jazz)));
+        }
+        inner.admitted_types.take();
+        inner.retention_by_version.borrow_mut().clear();
+        inner.reset_everything().await;
+        Ok(())
+    }
+
     /// `defer`: a store without tables keeps their DDL (see
     /// [`crate::values::DeferredDdl`]) for [`Store::create_deferred_tables`]
     /// to run once the versions after this one are admitted.
     async fn open_named(
-        config: DbConfig,
+        mut config: DbConfig,
         conn: Rc<crate::storage::Storage<Driver>>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
@@ -2366,7 +2450,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Every version an earlier process admitted is admitted again, with
         // the names it was stored under.
         let mut admitted = crate::catalogue::admitted(&conn).await?;
-        let schema = names.resolve(&config.schema, &[], names.latest())?;
+        let current = config.current.take();
+        let schema = match &current {
+            Some(current) => {
+                Schema::stored_as(&config.schema, &current.stored_names(), names.tags())
+            }
+            None => names.resolve(&config.schema, &[], names.latest())?,
+        };
         names.check_branches(&schema)?;
         names.check_types(&schema)?;
         // A version new to this file without lenses is named against the
@@ -2387,6 +2477,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         // Variants are tagged before any DDL: an enum default is its tag.
         names.mint(&conn, &schema).await?;
+        // The stored tables the current version declares, and what only
+        // earlier ones do.
+        let alone = match &current {
+            Some(current) => {
+                let (created, mut added) = current.tables(&schema);
+                added.attach_tags(names.tags());
+                names.mint(&conn, &added).await?;
+                Some((created, added))
+            }
+            None => None,
+        };
         let chunks = crate::large::Chunks::new(
             chunk_reader.map(|c| {
                 Arc::new(futures::lock::Mutex::new(c)) as Arc<dyn crate::large::ChunkReader>
@@ -2429,7 +2530,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 bundle: None,
                 stored_names: false,
             };
-            if defer {
+            if let Some((created, added)) = &alone {
+                let mut ddl = crate::values::DeferredDdl::default();
+                physical.union_deferred(created, &mut ddl)?;
+                physical.union_deferred(added, &mut ddl)?;
+                execute_script(&conn, &ddl.script()).await?;
+            } else if defer {
                 let mut ddl = crate::values::DeferredDdl::default();
                 physical.union_deferred(&schema, &mut ddl)?;
                 #[cfg(any(test, feature = "testing"))]
@@ -2470,11 +2576,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             execute_script(&conn, &ddl).await?;
             physical
         };
-        names.admit(&conn, &schema).await?;
+        match (&current, &alone) {
+            (Some(current), Some((_, added))) => {
+                names.admit_current(&conn, &schema, added, current).await?;
+            }
+            _ => names.admit(&conn, &schema).await?,
+        }
         conn.execute_batch(sync::PENDING_DDL)
             .await
             .map_err(storage)?;
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
+        if alone.is_some() && names.skipped_versions().next().is_some() {
+            conn.execute(
+                "INSERT OR REPLACE INTO _jazz_meta (k, v) VALUES (?1, X'')",
+                [OPENED_ALONE],
+            )
+            .await
+            .map_err(storage)?;
+        }
         // beta.8 recorded truncated rows in `_jazz_row_history`; nothing
         // reads it since truncations write a version of their own.
         // A read worker opens after the writer, which dropped it already.
@@ -2899,6 +3018,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// cells, and an authority must store and serve them as they are.
     pub async fn set_authority(&self) -> Result<(), Error> {
         let _operation = self.write_operation().await;
+        self.admit_skipped().await?;
         let inner = self.inner.without_overlay();
         if inner.e2ee_hooks().is_some() {
             return Err(Error::new(
@@ -5659,26 +5779,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         cells: Vec<sync::CatalogueCell>,
         defaults: Vec<sync::CatalogueDefault>,
     ) -> Result<(), Error> {
-        use crate::names::{LensCell, LensCellRule};
+        use crate::names::LensCell;
         let defaults: BTreeMap<(&str, &str), &Value> = defaults
             .iter()
             .map(|d| ((d.table.as_str(), d.column.as_str()), &d.default))
             .collect();
-        // A dropped column's default is a stored value, never chunked: one
-        // that is is malformed, and refused.
         let cells: Vec<LensCell> = cells
             .into_iter()
-            .map(|cell| {
-                Ok(LensCell {
-                    rule: match cell.source {
-                        Some(source) => LensCellRule::Copy(source),
-                        None => LensCellRule::Dropped(Sql::try_from(&cell.default)?),
-                    },
-                    table: cell.table,
-                    column: cell.column,
-                    since: crate::ids::SchemaVersionId::from_bytes(cell.since),
-                })
-            })
+            .map(LensCell::try_from)
             .collect::<Result<_, Error>>()?;
         let entries: Vec<(
             crate::ids::SchemaVersionId,
@@ -5722,6 +5830,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                          see https://jazz.tools/docs/schemas/migrations), then reset this store",
                         uuid::Uuid::from_bytes(*version.as_bytes())
                     )));
+                }
+                // Skipped: the app's history names it otherwise.
+                None if self.names().skipped(version).is_some() => {
+                    return Err(store_opened_without_migrations(version));
                 }
                 None => {
                     fresh.insert(*version);
@@ -10862,6 +10974,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return set.clone();
         }
         let mut latest = (*self.retention_of(self.owner_version.get())).clone();
+        latest.extend(names.skipped_latest_only().iter().cloned());
         for (version, _) in self.admitted().iter() {
             latest.extend(self.retention_of(*version).iter().cloned());
         }
@@ -16605,6 +16718,142 @@ fn outside_migrations(
          (`jazz-tools validate`) and pass them to the client",
         uuid::Uuid::from_bytes(*version.as_bytes())
     )))
+}
+
+/// The `_jazz_meta` key a file keeps while it lacks the versions it skipped
+/// when it opened under its current version alone (see [`crate::current`]).
+const OPENED_ALONE: &str = "opened_alone";
+
+async fn opened_alone<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
+    if !crate::schema_objects::has_object(conn, "_jazz_meta").await? {
+        return Ok(false);
+    }
+    match conn
+        .cached_row(
+            "SELECT 1 FROM _jazz_meta WHERE k = ?1",
+            [OPENED_ALONE],
+            |r| r.get::<_, i64>(0),
+        )
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
+        Err(error) => Err(storage(error)),
+    }
+}
+
+async fn forget_opened_alone<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<(), Error> {
+    conn.execute("DELETE FROM _jazz_meta WHERE k = ?1", [OPENED_ALONE])
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
+/// Admit the versions a reopened file skipped, before anything reads it:
+/// from here on it is the file admitting the whole history made. Their
+/// columns are stored already; opening unions in their indexes.
+async fn complete_history<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    names: &mut crate::names::Names,
+    config: &DbConfig,
+) -> Result<(), Error> {
+    let held = crate::catalogue::admitted(conn).await?;
+    // The history of the version the file opened under, or (an earlier
+    // build that does not ship it) of this build's own.
+    let current = held
+        .iter()
+        .map(|(_, schema)| schema)
+        .find(|schema| {
+            let version = schema.version_id();
+            config.schema.version_id() == version
+                || config
+                    .migrations
+                    .schemas
+                    .iter()
+                    .any(|shipped| shipped.version_id() == version)
+        })
+        .unwrap_or(&config.schema);
+    let versions = history(current, &config.migrations).await?;
+    conn.db_scope("jazz_skipped", async || {
+        for (n, (version, jazz, stored)) in (1..).zip(&versions) {
+            if let Some(held) = names.get(version) {
+                if held != stored {
+                    return Err(store_opened_without_migrations(version));
+                }
+                continue;
+            }
+            let schema = Schema::stored_as(jazz, stored, names.tags());
+            names.mint(conn, &schema).await?;
+            names.admit_at(conn, &schema, n).await?;
+        }
+        forget_opened_alone(conn).await
+    })
+    .await
+}
+
+thread_local! {
+    /// Whether a scratch store admitting an app's whole history is opening.
+    static IN_SCRATCH: Cell<bool> = const { Cell::new(false) };
+}
+
+/// An in-memory store that admitted the app's whole history.
+#[cfg(feature = "sqlite")]
+async fn scratch(schema: &JazzSchema, migrations: &Migrations) -> Result<Db, Error> {
+    let identity = crate::options::DbIdentity {
+        node: crate::ids::NodeUuid::from_bytes([0; 16]),
+        author: crate::ids::AuthorSubject::system_at(crate::ids::NodeUuid::from_bytes([0; 16])),
+    };
+    let mut config = DbConfig::new(schema.clone(), identity);
+    config.migrations = migrations.clone();
+    let was = IN_SCRATCH.with(|scratch| scratch.replace(true));
+    let conn = Storage::open_in_memory().map_err(storage);
+    let db = match conn {
+        Ok(conn) => Box::pin(Db::open_storage(config, conn)).await,
+        Err(error) => Err(error),
+    };
+    IN_SCRATCH.with(|scratch| scratch.set(was));
+    db
+}
+
+/// What a store that admitted `migrations` keeps for `schema` (see
+/// [`crate::current`]), for [`DbConfig::with_current_version`].
+#[cfg(feature = "sqlite")]
+pub async fn current_version(
+    schema: &JazzSchema,
+    migrations: &Migrations,
+) -> Result<crate::current::CurrentVersion, Error> {
+    let db = scratch(schema, migrations).await?;
+    let inner = db.inner.without_overlay();
+    Ok(crate::current::CurrentVersion::of(
+        &inner.owner(),
+        &inner.names(),
+        &inner.physical(),
+        &inner.retention(),
+    ))
+}
+
+/// Every version of the app's history to `schema`, in admission order,
+/// with where each stores its tables and columns.
+async fn history(
+    schema: &JazzSchema,
+    migrations: &Migrations,
+) -> Result<Vec<(crate::ids::SchemaVersionId, JazzSchema, crate::values::StoredNames)>, Error> {
+    let db = scratch(schema, migrations).await?;
+    let inner = db.inner.without_overlay();
+    let admitted = inner.admitted();
+    Ok(inner
+        .names()
+        .in_order()
+        .into_iter()
+        .filter_map(|(version, names)| {
+            let (_, jazz) = admitted.iter().find(|(id, _)| *id == version)?;
+            Some((version, jazz.clone(), names.clone()))
+        })
+        .collect())
 }
 
 /// The versions to admit, each with the lens it is admitted along, to

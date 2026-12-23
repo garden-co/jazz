@@ -42,6 +42,9 @@ pub struct DbConfig {
     /// versions on a lens path to it first, so it stores each column where
     /// the authority does without asking (SPEC 10.7).
     pub migrations: Migrations,
+    /// What admitting `migrations` leaves for `schema`, computed by the
+    /// app's tooling: a store without tables opens under `schema` alone.
+    pub current: Option<crate::current::CurrentVersion>,
     /// The node SYSTEM provenance names, when it is not this replica's own:
     /// a backend that draws a fresh node per open keeps one stable subject.
     pub(crate) system_node: Option<NodeUuid>,
@@ -77,6 +80,7 @@ impl DbConfig {
             host_chunk_io: false,
             clock: None,
             migrations: Migrations::default(),
+            current: None,
             system_node: None,
             #[cfg(feature = "e2ee-client")]
             e2ee: None,
@@ -100,6 +104,15 @@ impl DbConfig {
     #[cfg(feature = "e2ee-client")]
     pub fn with_e2ee(mut self, hooks: std::rc::Rc<dyn crate::e2ee::E2eeHooks>) -> Self {
         self.e2ee = Some(hooks);
+        self
+    }
+
+    /// Open a store without tables under the schema alone, by what
+    /// admitting the app's migrations would leave for it
+    /// ([`crate::db::current_version`]). The migrations are still passed: a
+    /// store that needs an earlier version admits them then.
+    pub fn with_current_version(mut self, current: crate::current::CurrentVersion) -> Self {
+        self.current = Some(current);
         self
     }
 
