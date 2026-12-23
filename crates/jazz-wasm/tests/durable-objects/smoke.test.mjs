@@ -74,3 +74,25 @@ test("Jazz stores, reads and restarts on a Durable Object's SQL", async () => {
     rmSync(persist, { recursive: true, force: true });
   }
 });
+
+test(
+  "a replica stores, reads and restarts on a Durable Object's SQL",
+  { timeout: 60_000 },
+  async () => {
+    const persist = mkdtempSync(join(tmpdir(), "jazz-do-"));
+    try {
+      let mf = start(persist);
+      assert.deepEqual(await step(mf, "replicate"), { replica: true });
+      assert.deepEqual(await step(mf, "write"), { written: 2 });
+      assert.deepEqual(await step(mf, "read"), notes);
+      await mf.dispose();
+
+      mf = start(persist);
+      assert.deepEqual(await step(mf, "replicate"), { replica: true });
+      assert.deepEqual(await step(mf, "read"), notes);
+      await mf.dispose();
+    } finally {
+      rmSync(persist, { recursive: true, force: true });
+    }
+  },
+);

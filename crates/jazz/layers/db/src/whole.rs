@@ -19,7 +19,7 @@ use crate::storage::OptionalExtension as _;
 
 use crate::options::Error;
 use crate::schema_objects::has_table;
-use crate::storage::{SqlConnection, Storage};
+use crate::storage::{SqlConnection, SqlError, Storage};
 use crate::values::{quote, storage};
 
 /// What a connection of this build runs when it opens, so its inserts keep
@@ -28,6 +28,9 @@ use crate::values::{quote, storage};
 pub(crate) const GATE: &str = "PRAGMA legacy_alter_table = 1";
 
 const MARKS: &str = "_jazz_writer_1";
+
+/// SQLite's result code for what the host does not permit.
+const SQLITE_AUTH: i32 = 23;
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
@@ -87,16 +90,24 @@ pub(crate) async fn install<'a, Driver: SqlConnection + Send>(
 ) -> Result<(), Error> {
     // A connection that does not trust the schema refuses the triggers'
     // pragma read, and with it every insert: such a store keeps no marks,
-    // so no table of it is clean.
-    let trusted: i64 = conn
+    // so no table of it is clean. Nor does one whose host refuses to say (a
+    // Durable Object's).
+    let trusted = match conn
         .query_row(
             "SELECT trusted_schema FROM pragma_trusted_schema",
             [],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0),
         )
         .await
-        .map_err(storage)?;
-    if older_build() || trusted != 1 {
+    {
+        Ok(trusted) => trusted == 1,
+        Err(SqlError::Backend {
+            code: Some(SQLITE_AUTH),
+            ..
+        }) => false,
+        Err(error) => return Err(storage(error)),
+    };
+    if older_build() || !trusted {
         return Ok(());
     }
     let triggers = crate::schema_objects::triggers(conn).await?;
@@ -232,4 +243,41 @@ pub(crate) async fn seal<Driver: SqlConnection + Send>(
         .map_err(storage)?;
     }
     Ok(())
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    use super::*;
+
+    /// Whether `install` marks a table on a connection, whose host refuses
+    /// to say if it trusts the schema when `refused`.
+    fn marks(refused: bool) -> bool {
+        crate::db::block_on(async {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            conn.execute_batch("CREATE TABLE notes (id); CREATE TABLE notes__h (id)")
+                .unwrap();
+            conn.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Pragma {
+                    pragma_name: "trusted_schema",
+                    ..
+                } if refused => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+            let conn = Storage::from_connection(conn);
+            install(&conn, ["notes"]).await.unwrap();
+            conn.execute("INSERT INTO notes VALUES (1)", [])
+                .await
+                .unwrap();
+            installed(&conn).await.unwrap()
+        })
+    }
+
+    #[test]
+    fn a_host_that_refuses_the_trust_question_keeps_no_marks() {
+        assert!(marks(false));
+        assert!(!marks(true));
+    }
 }

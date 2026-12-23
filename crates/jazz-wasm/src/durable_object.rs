@@ -456,6 +456,7 @@ const SQLITE_ERROR: i32 = 1;
 const SQLITE_INTERRUPT: i32 = 9;
 const SQLITE_TOOBIG: i32 = 18;
 const SQLITE_CONSTRAINT: i32 = 19;
+const SQLITE_AUTH: i32 = 23;
 const SQLITE_CONSTRAINT_CHECK: i32 = 275;
 const SQLITE_CONSTRAINT_FOREIGNKEY: i32 = 787;
 const SQLITE_CONSTRAINT_NOTNULL: i32 = 1299;
@@ -557,6 +558,8 @@ fn error_code(message: &str) -> i32 {
         SQLITE_INTERRUPT
     } else if message.contains("SQLITE_TOOBIG") || message.contains("too big") {
         SQLITE_TOOBIG
+    } else if message.contains("SQLITE_AUTH") {
+        SQLITE_AUTH
     } else {
         SQLITE_ERROR
     }
@@ -1109,6 +1112,10 @@ mod smoke {
             ..Default::default()
         };
         match step {
+            "replicate" => {
+                block_on(db.become_replica());
+                Ok("{\"replica\":true}".to_owned())
+            }
             "write" => {
                 block_on(db.insert("notes", note("short", "hello"), row(1))).map_err(js)?;
                 block_on(db.insert("notes", note("large", &text(300 * 1024)), row(2)))
