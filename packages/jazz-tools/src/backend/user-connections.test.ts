@@ -117,6 +117,39 @@ describe("users' connections", () => {
     expect(log).toHaveLength(3);
   });
 
+  it("a user at their own limit in the queue leaves a free place to the next", async () => {
+    const log: string[] = [];
+    const users = pool({ max: 2, maxPerUser: 1 });
+    const [a1, a2] = ["a1", "a2"].map((name) => connection("a", log, name));
+    users.request(a1!, false);
+    a1!.state.used = true;
+    users.request(a2!, true);
+    expect(users.admission(connection("b", log))).toBeUndefined();
+    expect(log).toEqual(["open a1", "open b"]);
+  });
+
+  it("waits longer than a timer can, and closes only once its stores closed", async () => {
+    const users = pool({ max: 1, waitMs: Number.MAX_SAFE_INTEGER });
+    const a = connection("a");
+    let close!: () => void;
+    a.close = () => new Promise((resolve) => (close = resolve));
+    users.request(a, false);
+    a.state.used = true;
+    const cancel = new AbortController();
+    const wait = outcome(users.admission(connection("b"), { signal: cancel.signal }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    a.state.used = false;
+    await vi.advanceTimersByTimeAsync(100);
+    let ended = false;
+    void users.ended().then(() => (ended = true));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(ended).toBe(false);
+    close();
+    expect(await wait).toBe("open");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ended).toBe(true);
+  });
+
   it("serves those who wait in order, as places come free", async () => {
     const log: string[] = [];
     const users = pool({ max: 2 });
@@ -188,7 +221,7 @@ describe("users' connections", () => {
     expect(log).toEqual(["open a", "close a", "open b"]);
   });
 
-  it("reads that never pause hand their place over once a write has waited `waitMs`", async () => {
+  it("reads that never pause hand their place over once a write has waited half of `waitMs`", async () => {
     const log: string[] = [];
     const users = pool({ max: 2, waitMs: 1_000 });
     const [reader, live, writer] = ["reader", "live", "writer"].map((user) =>
@@ -200,7 +233,7 @@ describe("users' connections", () => {
     writer!.state.used = true;
     users.request(writer!, true);
     // Until then, and for its reads under way, the reader keeps its place.
-    await vi.advanceTimersByTimeAsync(980);
+    await vi.advanceTimersByTimeAsync(480);
     expect(users.admission(reader!)).toBeUndefined();
     await vi.advanceTimersByTimeAsync(40);
     const next = outcome(users.admission(reader!));

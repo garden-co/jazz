@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parseJwtPayload } from "../runtime/client-session.js";
 import type { Db } from "../runtime/db.js";
 import type { SyncStatus } from "../runtime/sync-status.js";
 import { testApp, testPermissions } from "../testing/index.js";
@@ -17,6 +18,8 @@ import {
   trustWorkload,
   type HostedClientConfig,
 } from "./index.js";
+import { requestSessionOf, sessionOfRequest } from "./jazz-client-host.js";
+import { deviceAccountSession, verifiedLocalFirstRequestProof } from "./request-auth.js";
 
 // `forUser` reads and writes over a connection of that user's own, into a
 // store of their own:
@@ -172,8 +175,8 @@ describe("a user's own connection", () => {
     expect(storeOf(db)).not.toBe(storeOf(client.db));
   });
 
-  it("serves a device account whose proof the backend checked, where the server refuses its key", async () => {
-    const { jazz, client, note } = await world({}, { deviceAccounts: { classicalKeys: "refuse" } });
+  /** Asks `jazz` for the session of a device account of its own. */
+  async function deviceOf(jazz: Awaited<ReturnType<typeof world>>["jazz"]) {
     const server = createServer((req, res) => jazz.nodeHandler(req, res));
     await jazz.attach(server);
     const origin = await listen(server);
@@ -186,10 +189,71 @@ describe("a user's own connection", () => {
     });
     cleanups.push(() => device.close());
     await device.db.all(app.notes);
-    const proof = device.db.getDeviceAccountProof();
-    const request = new Request(`${origin}/api`, { headers: { authorization: `Bearer ${proof}` } });
-    const session = await jazz.sessionFor(request, { deviceAccounts: true });
-    const db = await client.forUser(session!);
+    return async () => {
+      const headers = { authorization: `Bearer ${device.db.getDeviceAccountProof()}` };
+      const request = new Request(`${origin}/api`, { headers });
+      return (await jazz.sessionFor(request, { deviceAccounts: true }))!;
+    };
+  }
+
+  it("serves a device account until its proof expires, and again with a newer one", async () => {
+    const { jazz, client } = await world({ idleMs: LONG });
+    const session = await (await deviceOf(jazz))();
+    const inner = sessionOfRequest(session, "test", jazz.appId);
+    const proof = verifiedLocalFirstRequestProof(inner)!;
+    const claims = parseJwtPayload(proof.token) as { exp: number };
+    const { exp } = claims;
+    vi.useFakeTimers({ toFake: ["Date"], now: exp * 1000 - 1 });
+    cleanups.push(async () => vi.useRealTimers());
+    const db = await client.forUser(session);
+    const errors: Error[] = [];
+    // Not `expect.poll`, which moves the paused clock.
+    const [delivered, ended] = [gate(), gate()];
+    db.subscribe(app.notes, {
+      onUpdate: delivered.open,
+      onError: (error) => {
+        errors.push(error);
+        ended.open();
+      },
+    });
+    await delivered.opened;
+    await db.all(app.notes);
+    expect(errors).toEqual([]);
+    const store = storeOf(db);
+    vi.setSystemTime(exp * 1000);
+    const expired = /^token expired: /;
+    await ended.opened;
+    expect(errors).toEqual([expect.objectContaining({ message: expect.stringMatching(expired) })]);
+    await expect((async () => db.all(app.notes))()).rejects.toThrow(expired);
+    await expect((async () => db.all(app.notes, { tier: "local-first" }))()).rejects.toThrow(
+      expired,
+    );
+    expect(() => db.insert(app.topics, { title: "late" })).toThrow(expired);
+    await expect(
+      (async () => db.transaction((tx) => void tx.insert(app.topics, { title: "late" })))(),
+    ).rejects.toThrow(expired);
+    // A newer proof goes on, over the store that is still open. Only opening
+    // a store checks its signature.
+    const payload = Buffer.from(JSON.stringify({ ...claims, exp: exp + 60 })).toString("base64url");
+    const [header, , signature] = proof.token.split(".");
+    const newer = deviceAccountSession(
+      {
+        token: `${header}.${payload}.${signature}`,
+        subject: inner.user_id,
+        account: inner.account_id!,
+      },
+      proof.appId,
+      proof.audience ?? proof.appId,
+    );
+    const again = await client.forUser(requestSessionOf(proof.appId, newer));
+    await expect(again.all(app.notes)).resolves.toEqual([]);
+    expect(storeOf(again)).toBe(store);
+  });
+
+  it("serves a device account whose proof the backend checked, where the server refuses its key", async () => {
+    const { jazz, client, note } = await world({}, { deviceAccounts: { classicalKeys: "refuse" } });
+    const session = await (await deviceOf(jazz))();
+    const db = await client.forUser(session);
     await expect(db.all(app.notes)).resolves.toEqual([]);
     await expect(
       db.insert(app.notes, note(session!.user!, "no such claim")).wait(GLOBAL),
@@ -238,6 +302,70 @@ describe("a user's own connection", () => {
     expect(await store({ until: one.toJSON() })).toBe(stores[0]);
     expect(await store({ until: undefined })).toBe(stores.at(-1));
     await expect(store({ until: 1n })).rejects.toThrow(/bigint/);
+  });
+
+  it("doesn't report a write as saved once it forgot what the server refused", async () => {
+    const { bob, note, as } = await world({ idleMs: 1 });
+    const db = await as("alice");
+    const first = db.insert(app.notes, note(bob, "bob's"));
+    await expect(first.wait(GLOBAL)).rejects.toMatchObject({ code: "permission_denied" });
+    let last = first;
+    for (let refused = 0; refused < 1_024; refused++)
+      last = db.insert(app.notes, note(bob, "bob's"));
+    await closed(db);
+    await expect(first.wait(GLOBAL)).rejects.toThrow(/no longer known/);
+    await expect(last.wait(GLOBAL)).rejects.toMatchObject({ code: "permission_denied" });
+  });
+
+  it("a session from `sessionFor` keeps the time it was established", async () => {
+    const { jazz, client, alice, note, as } = await world({});
+    const headers = { "x-test-user": "alice", "x-test-claims": '{"room":"a"}' };
+    const request = () => new Request("http://app.example/api", { headers });
+    const older = await jazz.sessionFor(request());
+    const before = Date.now();
+    await expect.poll(() => Date.now(), { interval: 1 }).toBeGreaterThan(before);
+    const db = await as("alice");
+    await db.insert(app.notes, note(alice, "mine")).wait(GLOBAL);
+    // Of its own, which it shares with calls that pass the same session.
+    const own = [await client.forUser(older!), await client.forUser(older!)];
+    expect(storeOf(own[0]!)).not.toBe(storeOf(db));
+    expect(storeOf(own[1]!)).toBe(storeOf(own[0]!));
+    await jazz.revokeUser("alice");
+    const late = await client.forUser(older!);
+    // Later calls don't share what it opened.
+    const revoked = Date.now();
+    await expect.poll(() => Date.now(), { interval: 1 }).toBeGreaterThan(revoked);
+    const fresh = await client.forUser((await jazz.sessionFor(request()))!);
+    await fresh.insert(app.notes, note(alice, "more")).wait(GLOBAL);
+    expect(await titles(fresh)).toEqual(["mine", "more"]);
+    await expect(late.all(app.notes)).rejects.toThrow(/revokeUser/);
+  });
+
+  it("shares a connection only for the same login, account and permissions", async () => {
+    const { client, alice, bob, as } = await world({ idleMs: LONG });
+    const db = await as("alice");
+    const { session } = (db as any).coreSource.owner;
+    const root = (client.db as any).coreSource;
+    const share = (change: object) =>
+      root.forUser({ ...session, ...change }, Date.now()) === (db as any).coreSource;
+    expect(share({})).toBe(true);
+    expect(share({ account_id: bob })).toBe(false);
+    expect(share({ user_id: "bob" })).toBe(false);
+    expect(share({ issuer: "elsewhere" })).toBe(false);
+    expect(share({ claims: { room: "b" } })).toBe(false);
+    // The issuer decides what kind of login it is.
+    expect(share({ authMode: "device-account" })).toBe(true);
+    root.config.bundle = "another bundle";
+    expect(share({ account_id: alice })).toBe(false);
+  });
+
+  it("keeps the store open for a call that just got it", async () => {
+    const { as } = await world({ idleMs: LONG });
+    const { coreSource } = (await as("alice")) as any;
+    await expect.poll(() => coreSource.inUse()).toBe(false);
+    coreSource.userClient();
+    expect(coreSource.inUse()).toBe(true);
+    await expect.poll(() => coreSource.inUse()).toBe(false);
   });
 
   it("goes on for a `forUser` made after `revokeUser`, whatever older handles did", async () => {

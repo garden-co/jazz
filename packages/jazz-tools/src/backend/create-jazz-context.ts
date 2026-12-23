@@ -42,7 +42,8 @@ import {
   type SchemaSourceInput,
   type WasmSchemaSource,
 } from "../schema-source.js";
-import { verifiedLocalFirstRequestProof } from "./request-auth.js";
+import { establishedAt, proofExpiry, verifiedLocalFirstRequestProof } from "./request-auth.js";
+import { startTimer } from "./session-expiry.js";
 import {
   resolveUserConnectionOptions,
   UserConnections,
@@ -184,6 +185,19 @@ function addUploads(a: UploadStatus, b: UploadStatus): UploadStatus {
 /** Refused writes a user's source remembers for waits made after its store closed. */
 const MAX_REMEMBERED_REFUSALS = 1_024;
 
+const MAX_REMEMBERED_ENDED_LOGINS = 10_000;
+
+const loginOf = ({ issuer, user_id }: Pick<Session, "issuer" | "user_id">) =>
+  JSON.stringify([issuer, user_id]);
+
+/** What a device account's use fails with once `proof` expired, as native code says it. */
+function expiredProof(proof: ConnectionUser["proof"]): Error | undefined {
+  if (!proof) return undefined;
+  const exp = proofExpiry(proof);
+  const now = Math.floor(Date.now() / 1000);
+  return exp <= now ? new Error(`token expired: exp=${exp}, now=${now}`) : undefined;
+}
+
 /**
  * `session` as its user's own connection states it. The issuer decides
  * whether it is a device account's, whatever mode the caller gave: the two
@@ -264,6 +278,11 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
   private statusWatch?: AbortController;
   /** How many of the server's refusals this source heard of since its store opened. */
   private refusalsHeard = 0;
+  /** It refused more since its store opened than {@link refusals} holds. */
+  private refusalsForgotten = false;
+  private unwatchProof?: () => void;
+  /** When each login's sessions were last ended here (Unix ms). */
+  private readonly ended = new Map<string, number>();
 
   /** The source of `session`'s own store and connection, shared by callers with the same access. */
   forUser(from: Session, authenticatedAt: number): BackendRuntimeSource {
@@ -274,11 +293,17 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
       throw new Error("Device account request proof does not match the backend runtime");
     if (!proof && session.issuer === LOCAL_FIRST_JWT_ISSUER)
       throw new Error("forUser: a device account's session must come from jazz.sessionFor");
-    const key = userKey(session, this.config.bundle);
-    const open = this.shared.get(key);
+    let key = userKey(session, this.config.bundle);
+    let open = this.shared.get(key);
+    // A session from before the connection's, or from before its login's
+    // were ended, states its own time: only calls with that one share it.
+    const ended = this.ended.get(loginOf(session)) ?? -Infinity;
+    if (authenticatedAt <= ended || (open && authenticatedAt < open.owner!.authenticatedAt)) {
+      key = `${key} at ${authenticatedAt}`;
+      open = this.shared.get(key);
+    }
     if (open) {
-      // A device's newer proof opens the store after the older one expires.
-      open.owner!.proof = proof ?? open.owner!.proof;
+      if (proof) open.renewProof(proof);
       return open;
     }
     return this.userSource({ session, authenticatedAt, key, proof });
@@ -310,8 +335,34 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     return next;
   }
 
+  /** A device's newer proof lets its handles go on for longer. */
+  private renewProof(proof: NonNullable<ConnectionUser["proof"]>): void {
+    const held = this.owner!.proof;
+    if (held && proofExpiry(held) >= proofExpiry(proof)) return;
+    this.owner!.proof = proof;
+    if (this.client) this.watchProof();
+  }
+
+  /** End the live reads of a device account when its proof expires. */
+  private watchProof(): void {
+    this.unwatchProof?.();
+    const { proof } = this.owner!;
+    if (!proof) return;
+    this.unwatchProof = startTimer(
+      () => {
+        const expired = expiredProof(proof);
+        if (expired) this.client?.endSubscriptions(expired);
+        else this.watchProof();
+      },
+      proofExpiry(proof) * 1000 - Date.now(),
+    );
+  }
+
   /** @internal The next `forUser` for this login opens a connection of its own. */
   stopSharingUser({ issuer, subject }: { issuer: string; subject: string }): void {
+    if (this.ended.size >= MAX_REMEMBERED_ENDED_LOGINS)
+      this.ended.delete(this.ended.keys().next().value!);
+    this.ended.set(loginOf({ issuer, user_id: subject }), Date.now());
     for (const source of [...this.shared.values()]) {
       const { session } = source.owner!;
       if (session.issuer === issuer && session.user_id === subject) this.stopSharing(source);
@@ -325,8 +376,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
 
   /** @internal See {@link UserConnection}. */
   get user(): string {
-    const { issuer, user_id } = this.owner!.session;
-    return JSON.stringify([issuer, user_id]);
+    return loginOf(this.owner!.session);
   }
 
   /** @internal See {@link UserConnection}. */
@@ -359,13 +409,16 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
   close(): Promise<void> {
     this.parent!.forgetUser(this);
     this.settleStatus();
+    this.unwatchProof?.();
     const { client, refusals } = this;
     this.client = undefined;
     this.runtime = undefined;
     this.initializedSchemaJson = undefined;
     this.refusals = new Map();
     this.refusalsHeard = 0;
-    this.closing = client?.retire(refusals) ?? Promise.resolve();
+    const forgotten = this.refusalsForgotten;
+    this.refusalsForgotten = false;
+    this.closing = client?.retire(refusals, forgotten) ?? Promise.resolve();
     return this.closing;
   }
 
@@ -397,6 +450,9 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     const parent = this.parent!;
     parent.assertOpen();
     if (!this.reopen) throw new Error("a user's client was never opened");
+    // A device account acts only while its proof holds, open store or not.
+    const expired = expiredProof(this.owner!.proof);
+    if (expired) throw expired;
     this.handedOut = true;
     setTimeout(() => {
       this.handedOut = false;
@@ -412,6 +468,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
       throw error;
     }
     parent.users.add(this);
+    this.watchProof();
     const { key } = this.owner!;
     if (!this.opened && !this.refused && !parent.shared.has(key)) parent.shared.set(key, this);
     this.opened = true;
@@ -926,8 +983,10 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
       const refused = this.runtime?.uploadStatus?.().rejected ?? 0;
       this.refusalsHeard = Math.min(this.refusalsHeard + 1, refused);
       this.refusals.set(txId, new PersistedWriteRejectedError(txId, event.code, event.reason));
-      if (this.refusals.size > MAX_REMEMBERED_REFUSALS)
+      if (this.refusals.size > MAX_REMEMBERED_REFUSALS) {
         this.refusals.delete(this.refusals.keys().next().value!);
+        this.refusalsForgotten = true;
+      }
     }
     const listening = this.listeningSinks();
     // A rejection a wait reported goes only to listeners that asked for
@@ -998,11 +1057,13 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.rejectReconnectWaiters(this.shutdownError());
     this.connections.stop(this.shutdownError());
     if (this.parent && this.runtime) this.settleStatus();
+    this.unwatchProof?.();
     this.parent?.forgetUser(this);
     this.parent?.connections.forget(this);
     const client = this.client;
     const shutdown = this.enqueueTransportTransition(async () => {
       await Promise.all([...this.users].map((user) => user.shutdown()));
+      await this.connections.ended();
       await this.closing;
       const highWater =
         this.nodeClock && this.runtime instanceof NativeRuntimeAdapter
@@ -1638,7 +1699,11 @@ export class JazzContext {
    * Build a session-scoped `Db` for explicitly trusted server-side impersonation.
    * This bypasses public account admission; the backend owns every supplied claim.
    */
-  forSession(session: Session, source?: BackendSchemaInput, authenticatedAt = Date.now()): Db {
+  forSession(
+    session: Session,
+    source?: BackendSchemaInput,
+    authenticatedAt = establishedAt(session),
+  ): Db {
     // With a server, the core decides what the user reads and writes, over a
     // connection of theirs into a store of theirs. Without one, this runtime
     // is the authority and holds everything.

@@ -1,3 +1,5 @@
+import { MAX_TIMER_DELAY_MS } from "./session-expiry.js";
+
 /** How a backend client keeps the connections of the users it acts for (`forUser`). */
 export interface UserConnectionOptions {
   /**
@@ -129,7 +131,7 @@ interface Queued {
  * except that a user at their own limit never holds up another.
  *
  * Reads that overlap without a pause would keep a connection in use for good.
- * So once the first in the queue has waited `waitMs`, the least recently used
+ * So once the first in the queue has waited half of `waitMs`, the least recently used
  * connection that carries only one-shot reads finishes those, hands its place
  * over and queues for its next reads.
  */
@@ -149,7 +151,19 @@ export class UserConnections {
   private stopped = false;
   private draining = false;
 
-  constructor(readonly options: Required<UserConnectionOptions>) {}
+  readonly options: Required<UserConnectionOptions>;
+  /** Stores being closed. */
+  private readonly ending = new Set<Promise<void>>();
+
+  constructor(options: Required<UserConnectionOptions>) {
+    // A timer takes a longer delay for none at all.
+    this.options = { ...options, waitMs: Math.min(options.waitMs, MAX_TIMER_DELAY_MS) };
+  }
+
+  /** Once the stores closing now are closed. */
+  async ended(): Promise<void> {
+    await Promise.all(this.ending);
+  }
 
   /** How many are open. */
   get size(): number {
@@ -317,13 +331,12 @@ export class UserConnections {
     let coming = this.closing.size;
     const comingOf = new Map<string, number>();
     for (const { user } of this.closing) comingOf.set(user, (comingOf.get(user) ?? 0) + 1);
-    let ahead = 0;
     for (const [connection, queued] of [...this.queue]) {
       // Its own place is still being handed over.
       if (this.open.has(connection)) continue;
       const { user } = connection;
       const userFull = this.held(user) >= maxPerUser;
-      const full = this.held() + ahead >= max;
+      const full = this.held() >= max;
       if (!userFull && !full) {
         this.queue.delete(connection);
         this.open.add(connection);
@@ -342,11 +355,8 @@ export class UserConnections {
       if (idle) void this.close(idle);
       else {
         const within = userFull ? user : undefined;
-        if (this.draining ? queued.pinned : Date.now() - queued.since >= waitMs)
+        if (this.draining ? queued.pinned : Date.now() - queued.since >= waitMs / 2)
           this.askToYield(within);
-        // A place that comes free is this one's, not one behind it; a user
-        // at their own limit isn't waiting for one of the total.
-        if (!userFull) ahead++;
       }
     }
     // Nobody waits for their places any more: those handing one over keep it.
@@ -410,11 +420,14 @@ export class UserConnections {
     this.released.delete(connection);
     this.yielding.delete(connection);
     if (this.open.delete(connection)) this.closing.add(connection);
-    try {
-      await connection.close();
-    } catch (error) {
+    const ending = connection.close().catch((error: unknown) => {
       console.error("Closing a user's idle Jazz connection failed", error);
+    });
+    this.ending.add(ending);
+    try {
+      await ending;
     } finally {
+      this.ending.delete(ending);
       this.closing.delete(connection);
       this.serve();
     }

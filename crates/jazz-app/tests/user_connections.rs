@@ -647,3 +647,21 @@ async fn a_connection_an_older_handle_opens_again_is_its_own() {
     drop((live, newer_live));
     world.end(job).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_write_holds_up_no_read() {
+    let world = World::start().await;
+    // As long as the limit lets a read wait: only the write's own state counts.
+    let full = UserConnections::default().idle(LONG).max(1).wait(LONG);
+    let job = world.job(full).await;
+    let as_a = acting_for(&job, "a").await;
+    let as_b = acting_for(&job, "b").await;
+    let mut live = as_a.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    let queued = NewNote::new(owner(&world.b), "queued");
+    as_b.insert(queued).await.unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(30), bodies(&as_a)).await;
+    assert_eq!(read.expect("doesn't wait for it"), [""; 0]);
+    drop(live);
+    world.end(job).await;
+}

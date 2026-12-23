@@ -1439,6 +1439,14 @@ export class JazzClient {
   /** Facade-owned subscription releases, fenced against terminal reentrancy. */
   private activeSubscriptionReleases = new Map<number, () => void>();
 
+  /** Ends each live subscription with an error its app hears. */
+  private subscriptionEnds = new Map<number, (error: Error) => void>();
+
+  /** @internal End every live subscription with `error`. */
+  endSubscriptions(error: Error): void {
+    for (const end of [...this.subscriptionEnds.values()]) end(error);
+  }
+
   private registerSubscriptionRelease(handle: number, release: () => void): void {
     this.activeSubscriptionReleases.set(handle, release);
     this.serverDemanded();
@@ -1453,6 +1461,7 @@ export class JazzClient {
   private turn: ConnectionTurn | undefined;
   /** Set once the client closed with every write decided: what the server refused. */
   private refusedWrites: ReadonlyMap<TxId, Error> | undefined;
+  private refusalsForgotten = false;
   /** Writes committed once it was shutting down: the server never decided them. */
   private readonly lateWrites = new Set<TxId>();
 
@@ -1555,9 +1564,11 @@ export class JazzClient {
   /**
    * @internal Shut down a client whose every write the server decided:
    * waits on those writes still answer, with `refused` for those it refused.
+   * `forgotten`: it refused more, so one not among them has no known answer.
    */
-  async retire(refused: ReadonlyMap<TxId, Error>): Promise<void> {
+  async retire(refused: ReadonlyMap<TxId, Error>, forgotten = false): Promise<void> {
     this.refusedWrites = refused;
+    this.refusalsForgotten = forgotten;
     await this.shutdown();
   }
 
@@ -1616,6 +1627,7 @@ export class JazzClient {
   }
 
   private releaseSubscription(handle: number): void {
+    this.subscriptionEnds.delete(handle);
     const release = this.activeSubscriptionReleases.get(handle);
     // Subscription ids are opaque facade results. Once their owner is gone,
     // duplicate public calls are intentionally no-ops rather than raw native
@@ -2855,6 +2867,7 @@ export class JazzClient {
     const terminate = (error: Error, unsubscribe: boolean) => {
       if (terminal) return;
       terminal = true;
+      this.subscriptionEnds.delete(handle);
       if (unsubscribe) this.releaseSubscription(handle);
       if (!onError) {
         console.error("Unhandled Jazz subscription error", error);
@@ -2896,6 +2909,7 @@ export class JazzClient {
       turn?.catch((error) => terminate(toError(error), true));
     }
     begin();
+    if (!terminal) this.subscriptionEnds.set(handle, (error) => terminate(error, true));
 
     return handle;
   }
@@ -2956,6 +2970,8 @@ export class JazzClient {
       if (refused) throw refused;
       if (this.lateWrites.has(committed))
         throw new Error("The write didn't reach the server: its connection had closed");
+      if (this.refusalsForgotten)
+        throw new Error("Whether the server accepted this write is no longer known: wait sooner");
       await ready;
       return;
     }

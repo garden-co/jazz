@@ -115,6 +115,7 @@ import {
   deviceAccountSession,
   deviceProofOf,
   isAuthenticationUnavailableError,
+  noteEstablished,
   RequestAuthenticationError,
 } from "./request-auth.js";
 import { closeBeforeDeadline } from "./socket-deadline.js";
@@ -4476,8 +4477,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     createClient,
     linkIdentity,
     async sessionFor(request, options) {
+      const asked = Date.now();
       const session = await requestSession(request, options);
-      return session && requestSessionOf(appId, session);
+      if (!session) return null;
+      noteEstablished(session, asked);
+      return requestSessionOf(appId, session);
     },
     async createAccountFor(userId) {
       if (typeof userId !== "string" || userId === "")

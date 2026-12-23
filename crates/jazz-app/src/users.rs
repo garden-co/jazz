@@ -184,7 +184,7 @@ struct State<C> {
 /// user at their own limit never holds up another.
 ///
 /// Reads that overlap without a pause would keep a connection in use for
-/// good. So once the first in the queue has waited `wait`, the least recently
+/// good. So once the first in the queue has waited half of `wait`, the least recently
 /// used connection that carries only one-shot reads finishes those, hands its
 /// place over and queues for its next reads.
 pub(crate) struct Pool<C: Connection> {
@@ -302,19 +302,13 @@ impl<C: Connection> Pool<C> {
             .collect()
     }
 
-    /// Every open store but `other`'s, with its id.
-    fn others(&self, other: Option<u64>) -> Vec<(u64, Rc<C>)> {
+    /// Every open store but `other`'s.
+    fn others(&self, other: Option<u64>) -> Vec<Rc<C>> {
         let state = self.state.borrow();
         let others = state.stores.iter().filter(|(id, _)| Some(**id) != other);
         others
-            .map(|(id, store)| (*id, Rc::clone(&store.connection)))
+            .map(|(_, store)| Rc::clone(&store.connection))
             .collect()
-    }
-
-    /// Whether `id` holds a place now, online.
-    fn is_connected(&self, id: u64) -> bool {
-        let state = self.state.borrow();
-        !state.offline && state.open.contains(&id)
     }
 
     pub(crate) fn any(&self) -> bool {
@@ -504,7 +498,6 @@ impl<C: Connection> Pool<C> {
         for user in state.closing.values() {
             *coming_of.entry(user.clone()).or_default() += 1;
         }
-        let mut ahead = 0;
         let ids: Vec<u64> = state.queue.iter().map(|queued| queued.id).collect();
         for id in ids {
             // Its own place is still being handed over.
@@ -517,7 +510,7 @@ impl<C: Connection> Pool<C> {
             };
             let user = store.connection.user().to_owned();
             let user_full = state.held(Some(&user)) >= max_per_user;
-            let full = state.held(None) + ahead >= max;
+            let full = state.held(None) >= max;
             if !user_full && !full {
                 state.open.insert(id);
                 let store = state.stores.get_mut(&id).expect("open");
@@ -548,14 +541,9 @@ impl<C: Connection> Pool<C> {
             });
             if match state.draining {
                 true => pinned,
-                false => since.elapsed() >= wait,
+                false => since.elapsed() >= wait / 2,
             } {
                 state.ask_to_yield(within);
-            }
-            // A place that comes free is this one's, not one behind it; a
-            // user at their own limit isn't waiting for one of the total.
-            if !user_full {
-                ahead += 1;
             }
         }
         // Nobody waits for their places any more: those handing one over
@@ -901,13 +889,12 @@ fn writes_elsewhere(users: &Rc<Users>, reader: Option<u64>) -> WritesElsewhere {
             .pool
             .others(reader)
             .into_iter()
-            .map(|(id, user)| (id, user.client.unanswered_writes(), user))
-            .filter(|(_, writes, _)| !writes.is_empty())
+            .map(|user| (user.client.unanswered_writes(), user))
+            .filter(|(writes, _)| !writes.is_empty())
             .collect();
         if main.is_none() && others.is_empty() {
             return None;
         }
-        let pool = Rc::downgrade(&users.pool);
         let wait = users.pool.options.wait;
         let answered = async move {
             let main = async {
@@ -915,13 +902,9 @@ fn writes_elsewhere(users: &Rc<Users>, reader: Option<u64>) -> WritesElsewhere {
                     main.writes_answered(writes).await;
                 }
             };
-            let others = others.into_iter().map(|(id, writes, user)| {
-                let connected = pool.upgrade().is_some_and(|pool| pool.is_connected(id));
-                async move {
-                    if connected {
-                        user.client.writes_answered(writes).await;
-                    }
-                }
+            // At once for a connection that is down or still queued.
+            let others = others.into_iter().map(|(writes, user)| async move {
+                user.client.writes_answered(writes).await;
             });
             futures_util::future::join(main, futures_util::future::join_all(others)).await;
         };
@@ -1564,7 +1547,7 @@ mod tests {
                 users.pool.request(writer, true);
                 // Until then the reader keeps its place, and after that for
                 // the reads under way.
-                pass(980).await;
+                pass(480).await;
                 assert!(users.pool.admission(reader).is_ok());
                 pass(60).await;
                 let next = users.read(reader).await;
