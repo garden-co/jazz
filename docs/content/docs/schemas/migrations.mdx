@@ -108,8 +108,8 @@ Commit `schema.ts`, the `migrations/` directory (snapshots included), and the fi
 writes (`jazz.app.json`, `jazz.permissions.json` and `jazz.generated.ts`) together. Two branches
 that each added a migration from the same version add separate migration files, but both change
 the generated files: keep both branches' migration files and snapshots when you merge, take either
-side of the generated files, and run `npx jazz-tools generate` to write them again. Then see
-[Handling concurrent migrations](#handling-concurrent-migrations).
+side of the generated files, and run `npx jazz-tools generate` to write them again before you edit
+`schema.ts` further. Then see [Handling concurrent migrations](#handling-concurrent-migrations).
 
 ### Changes that keep every row
 
@@ -162,8 +162,9 @@ backend restarts with them. See [Declarative Permissions](/docs/schemas/policies
 
 To undo a schema change you deployed, put `schema.ts` back as it was, run
 `npx jazz-tools generate` and deploy. Keep the undone change's migration and snapshot:
-`migrations create` writes nothing new, and `generate` ships the migration, so clients still on the
-later version keep working.
+`generate` ships both, so clients still on the later version keep working. You need no new migration. If
+the change was only an index or the order of columns, `generate` can ask you to run
+`npx jazz-tools migrations create --name <name>` first, which records the version you go back from.
 
 What happens to data written while the later version was live, if you undo:
 
@@ -180,6 +181,9 @@ What happens to data written while the later version was live, if you undo:
 
 You can go on from there with a different change. It leads on from the earlier version, beside the
 undone one, so a new column doesn't take over the undone column's values, even with the same name.
+
+Undo first, and run `generate` before you make that change. In one edit with another change, putting a
+dropped column back adds a new, empty column instead of the old one with its values.
 
 Going back is refused in two cases, and `generate` says so:
 

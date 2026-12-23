@@ -1283,8 +1283,8 @@ export async function loadMigrationHistory(options: {
       ...(entry.migration.steps as Omit<ReadableMigration, "from" | "to">),
     });
   }
-  for (const to of await wentBackFrom(current, files, Object.keys(history), snapshots))
-    migrations.push({ to, migrate: {} });
+  for (const step of await unwrittenSteps(current, files, Object.keys(history), snapshots))
+    migrations.push({ ...step, migrate: {} });
   return {
     tables,
     history,
@@ -1297,47 +1297,82 @@ export async function loadMigrationHistory(options: {
 }
 
 /**
- * The later versions the app went back from that no migration joins to the
- * current one, as they have its rows: with an added index, say. They lead on
- * from the current one, as the server has it.
+ * The steps between versions of the history that no migration joins, as one
+ * has the other's rows: up to beta.11, `migrations create` wrote only a
+ * snapshot for an added index, say. Stores hold such a step from the earlier
+ * version to the later one. The loader finds them for an app that only ever
+ * went forward, as it leads every version on to the current one; for an app
+ * that went back it wouldn't find the same, so the file names them.
  */
-async function wentBackFrom(
+async function unwrittenSteps(
   current: { hash: string; schema: WasmSchema },
   migrations: readonly MigrationEdge[],
   history: readonly string[],
   snapshots: readonly SnapshotEntry[],
-): Promise<string[]> {
-  const own = snapshots.find(({ hash, timestamp }) => timestamp && hash === current.hash);
-  if (!own) return [];
-  /** The versions `migrations` join to `version`, with it. */
-  const joinedTo = (version: string) => {
+): Promise<{ from?: string; to: string }[]> {
+  const now = shortSchemaHash(current.hash);
+  const schemas = new Map([[now, current.schema]]);
+  // In the order they were made; a current one without a snapshot is new.
+  const made: string[] = [];
+  for (const { hash, timestamp, schema } of [...snapshots].sort((a, b) =>
+    a.file < b.file ? -1 : 1,
+  )) {
+    const version = shortSchemaHash(hash);
+    if (!timestamp || made.includes(version)) continue;
+    if (version !== now && !history.includes(version)) continue;
+    schemas.set(version, schema);
+    made.push(version);
+  }
+  if (!made.includes(now)) made.push(now);
+
+  type Step = { fromHash: string; toHash: string };
+  /** The versions `steps` join to `version`, in either direction, with it. */
+  const joinedTo = (version: string, steps: readonly Step[]) => {
     const joined = new Set([version]);
     for (const hash of joined)
-      for (const { fromHash, toHash } of migrations)
+      for (const { fromHash, toHash } of steps)
         if (fromHash === hash) joined.add(toHash);
         else if (toHash === hash) joined.add(fromHash);
     return joined;
   };
-  const joined = joinedTo(shortSchemaHash(current.hash));
-  const steps: string[] = [];
-  for (const { hash, timestamp, schema } of snapshots) {
-    const later = shortSchemaHash(hash);
-    if (!timestamp || timestamp <= own.timestamp! || !history.includes(later)) continue;
-    if (joined.has(later) || !(await rowsPassUnchanged(current.schema, schema))) continue;
-    const group = joinedTo(later);
-    // An earlier version with these rows leads to both already: `generate`
-    // joins it to the current one.
-    let follows = false;
-    for (const before of snapshots)
-      follows ||=
-        before.timestamp !== undefined &&
-        before.timestamp < own.timestamp! &&
-        group.has(shortSchemaHash(before.hash)) &&
-        (await rowsPassUnchanged(before.schema, current.schema));
-    if (!follows) steps.push(later);
-    for (const version of group) joined.add(version);
+  const keepsRows = (from: string, to: string) =>
+    rowsPassUnchanged(schemas.get(from)!, schemas.get(to)!);
+
+  const stored: Step[] = [];
+  for (const [index, toHash] of made.entries())
+    for (const fromHash of made.slice(0, index))
+      if (
+        !joinedTo(toHash, [...migrations, ...stored]).has(fromHash) &&
+        (await keepsRows(fromHash, toHash))
+      )
+        stored.push({ fromHash, toHash });
+
+  // What the loader finds: it leads each version the current one isn't joined
+  // to on to the next in the file that is (`check_history` in Rust).
+  const found: Step[] = [];
+  const file = [...history.filter((version) => schemas.has(version)), now];
+  const passed = new Set<string>();
+  for (;;) {
+    const reached = joinedTo(now, [...migrations, ...found]);
+    const fromHash = file.find((version) => !reached.has(version) && !passed.has(version));
+    if (!fromHash) break;
+    passed.add(fromHash);
+    for (const toHash of file.slice(file.indexOf(fromHash) + 1))
+      if (reached.has(toHash) && (await keepsRows(fromHash, toHash))) {
+        found.push({ fromHash, toHash });
+        break;
+      }
   }
-  return steps;
+  const finds = ({ fromHash, toHash }: Step) =>
+    found.some((step) => step.fromHash === fromHash && step.toHash === toHash);
+  if (found.length === stored.length && stored.every(finds)) return [];
+  // It finds those to the current version by itself.
+  return stored
+    .filter(({ toHash }) => toHash !== now)
+    .map(({ fromHash, toHash }) => ({
+      ...(fromHash === now ? {} : { from: fromHash }),
+      to: toHash,
+    }));
 }
 
 type MigrationEdge = Pick<LoadedMigrationFile, "file" | "fromHash" | "toHash">;
@@ -1419,23 +1454,37 @@ async function earlierVersion(
     if (encrypts || unfinished) throw new Error(text);
     return text;
   };
-  const removed = migrations.filter(
-    ({ fromHash, toHash }) => later.has(fromHash) || later.has(toHash),
-  );
+  // The app may have gone back from other edits before, which were deployed
+  // more likely than not: only the newest one's files are ever offered for
+  // deletion. For a refusal over encryption, the newest that has it.
+  const newest = timestamped
+    .filter(
+      (entry) =>
+        later.has(shortSchemaHash(entry.hash)) && (!encrypts || hasSystemTables(entry.schema)),
+    )
+    .at(-1);
+  const edit = new Set(newest ? [shortSchemaHash(newest.hash)] : later);
+  for (const hash of edit)
+    for (const { fromHash, toHash } of steps)
+      if (fromHash === hash && later.has(toHash)) edit.add(toHash);
+      else if (toHash === hash && later.has(fromHash)) edit.add(fromHash);
+  const led = migrations.filter(({ fromHash, toHash }) => later.has(fromHash) || later.has(toHash));
+  const removed = led.filter(({ fromHash, toHash }) => edit.has(fromHash) || edit.has(toHash));
+  const others = led.filter((migration) => !removed.includes(migration));
   const undone = `schema.ts is back at an earlier version of the schema (${current}), which these migrations lead away from:`;
   const list = (files: readonly string[]) => files.map((file) => `  migrations/${file}`).join("\n");
   // Another branch's versions lead into them too: deleting would strand those.
   const merged = removed.some(({ fromHash }) => fromHash !== current && !later.has(fromHash));
   if (merged)
     return said(
-      `${undone}\n${list(removed.map(({ file }) => file))}\n` +
+      `${undone}\n${list(led.map(({ file }) => file))}\n` +
         `Other versions lead to the same ones, so they can't simply be deleted. If the edit was deployed: ${deployed}`,
     );
   const kept = new Set(await listDir(join(migrationsDir, "snapshots")));
   const files = [
     ...removed.map(({ file }) => file),
     ...snapshots
-      .filter((snapshot) => later.has(shortSchemaHash(snapshot.hash)))
+      .filter((snapshot) => edit.has(shortSchemaHash(snapshot.hash)))
       .flatMap(({ file }) => [file, entriesFile(file)].filter((name) => kept.has(name)))
       .map((file) => `snapshots/${file}`),
     // A plain app has none: an undone edit that added encryption wrote it.
@@ -1444,8 +1493,13 @@ async function earlierVersion(
       : (await listDir(migrationsDir)).filter((file) => file === SYSTEM_POLICIES_FILE)),
   ];
   return said(
-    `${undone}\n${list(removed.map(({ file }) => file))}\n\n` +
+    `${undone}\n${list(led.map(({ file }) => file))}\n\n` +
+      (others.length > 0
+        ? "The app went back from more than one edit. The steps below are for the newest one alone. " +
+          `Keep the files of the others:\n${list(others.map(({ file }) => file))}\n\n`
+        : "") +
       "Only if this edit was never deployed, " +
+      (edit.size > 1 ? `nor any of its versions (${[...edit].join(", ")}), ` : "") +
       (encrypts || unfinished ? "undo it by hand" : "you can remove it by hand") +
       " (after a deploy, deleting these files breaks the history the server and clients rely on):\n" +
       "1. Delete these files:\n" +

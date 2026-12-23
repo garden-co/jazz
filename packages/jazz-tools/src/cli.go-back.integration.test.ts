@@ -4,7 +4,7 @@
  * still on v2, v2 again, and a different edit made from v1. No row or value
  * may be lost on the way.
  */
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createCliFixtures } from "../tests/cli/fixtures.js";
@@ -15,6 +15,8 @@ import { startTestJazz, testApp, type TestJazz } from "./testing/index.js";
 
 const { createWorkspace } = createCliFixtures(import.meta.url);
 const ALLOW = { read: "true", insert: "true", update: "true", delete: "true" };
+
+const GENERATED = ["jazz.app.json", "jazz.permissions.json", "jazz.generated.ts"];
 
 type Row = Record<string, unknown>;
 const parse = (text: string) => testApp(text);
@@ -77,6 +79,36 @@ export const schema = s.defineSchema({ ${tables} });
 
   async files(): Promise<string[]> {
     return (await readdir(join(this.root, "migrations"), { recursive: true })).sort();
+  }
+
+  /** The generated files, as version control keeps them. */
+  generated(): Promise<string[]> {
+    return Promise.all(GENERATED.map((file) => readFile(join(this.root, file), "utf8")));
+  }
+
+  async restore(files: string[]): Promise<void> {
+    for (const [index, file] of GENERATED.entries())
+      await writeFile(join(this.root, file), files[index]!);
+  }
+
+  /**
+   * `migrations create` records a version that keeps every row with a
+   * migration of its own, and leads the next one from the version before.
+   * Beta.11 recorded nothing, and led the next one from it.
+   */
+  async asBeta11Wrote(): Promise<void> {
+    const dir = join(this.root, "migrations");
+    const [, recorded, next] = (await this.files()).filter((file) => file.endsWith(".ts"));
+    const [, before, unwritten] = /-(\w{12})-(\w{12})\.ts$/.exec(recorded!)!;
+    const text = await readFile(join(dir, next!), "utf8");
+    expect(text).toContain(`fromHash: "${before}"`);
+    await rm(join(dir, recorded!));
+    await rm(join(dir, next!));
+    await writeFile(
+      join(dir, next!.replace(before!, unwritten!)),
+      text.replace(before!, unwritten!),
+    );
+    await this.generate();
   }
 
   text(): Promise<string> {
@@ -144,6 +176,8 @@ async function client(server: TestJazz, app: App, permissions: AppPermissionsFil
 
 const todos = (columns = "", after = "") =>
   `todos: s.table({ title: s.string()${columns} }, {})${after}`;
+const INDEX = '.compositeIndex(["n", "title"])';
+const OTHER_INDEX = '.compositeIndex(["title", "n"])';
 const TODO = /\/\/ TODO.*/;
 
 interface Case {
@@ -412,6 +446,48 @@ describe("an app that went back", () => {
     expect(await (await project.deploy(true)).rows()).toEqual([]);
   });
 
+  // Up to beta.11, `migrations create` wrote only a snapshot for a change that
+  // keeps every row, so no migration joins that version to the one before it.
+  // Stores hold the step between them, and going back must ship the same one.
+  it.each([
+    ["an index", (columns: string) => todos(`, m: s.int().optional()${columns}`, INDEX)],
+    [
+      "reordered columns",
+      (columns: string) =>
+        `todos: s.table({ m: s.int().optional()${columns}, title: s.string() }, {})`,
+    ],
+  ])(
+    "goes back past %s that beta.11 wrote no migration for",
+    async (_, changed) => {
+      const N = ", n: s.string().optional()";
+      const M = ", m: s.int().optional()";
+      const versions = [todos(M), todos(M + N), changed(N), changed(`${N}, o: s.int().optional()`)];
+      const project = await Project.create(versions[0]!);
+      await (await project.deploy()).insert("todos", { title: "0" });
+      for (const [index, tables] of versions.slice(1).entries()) {
+        await project.migrate(tables);
+        if (index === 2) await project.asBeta11Wrote();
+        await (await project.deploy()).insert("todos", { title: String(index + 1), n: "x" });
+      }
+
+      let count = versions.length;
+      for (const index of [1, 0, 3, 2, 0]) {
+        await project.goTo(versions[index]!);
+        const client = await project.deploy();
+        await client.insert("todos", { title: String(count) });
+        const rows = await client.rows();
+        expect(rows).toHaveLength(++count);
+        if (index > 0) expect(rows.slice(0, 4).map(({ n }) => n)).toEqual([null, "x", "x", "x"]);
+      }
+      // A new change of the same kind, from the version before the gap.
+      await project.goTo(versions[1]!);
+      await project.migrate(todos(M + N, OTHER_INDEX));
+      expect(await (await project.deploy()).rows()).toHaveLength(count);
+      expect(await (await project.deploy(true)).rows()).toEqual([]);
+    },
+    60_000,
+  );
+
   it("says so once, and that only an edit never deployed may be deleted", async () => {
     const project = await Project.create(todos());
     await project.migrate(todos(", n: s.int().optional()"));
@@ -423,4 +499,38 @@ describe("an app that went back", () => {
     expect(note).toContain("If it was deployed: keep its migration.");
     expect(said(await project.generate())).toEqual([]);
   });
+
+  it("never lists the files of an edit it went back from before", async () => {
+    const N = todos(", n: s.string().optional()");
+    const project = await Project.create(todos());
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(N);
+    const undone = await project.deploy();
+    await undone.insert("todos", { title: "2", n: "kept" });
+    const deployed = await project.files();
+    await project.goTo(todos());
+    await project.deploy();
+    const before = await project.generated();
+
+    // Two more versions, never deployed.
+    await project.migrate(todos(", z: s.int().optional()"));
+    await project.migrate(todos(", z: s.int().optional(), y: s.int().optional()"));
+    const [note] = (await project.goTo(todos())).filter((said) => said.includes("back at"));
+    expect(note).toContain("Keep the files of the others");
+    expect(note).toMatch(/never deployed, nor any of its versions \(\w{12}, \w{12}\)/);
+    const steps = note!.slice(note!.indexOf("1. Delete"), note!.indexOf("2. Restore"));
+    for (const [, file] of steps.matchAll(/^ {2}(migrations\/\S+)$/gm))
+      await rm(join(project.root, file!));
+    expect(await project.files()).toEqual(deployed);
+    await project.restore(before);
+    await project.generate();
+    expect(await project.generated()).toEqual(before);
+
+    // The first edit can still be made again.
+    await project.goTo(N);
+    expect(await (await project.deploy()).rows()).toEqual([
+      { title: "1", n: null },
+      { title: "2", n: "kept" },
+    ]);
+  }, 60_000);
 });
