@@ -20,6 +20,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use jazz::db::RowWrite;
 use jazz::protocol::{BranchSelector, BranchViewBase, SnapshotRef};
 use jazz::tools::{DurabilityTier, JazzClient, JazzError, ObjectId, ReadTier, Value};
 use tokio::sync::mpsc;
@@ -393,6 +394,9 @@ impl OnBranch {
         let settle = self.jazz.settler()?;
         self.with_branch(move |client| async move {
             let cells = update.into_cells(&implementations)?;
+            client
+                .load_row_to_write(RowWrite::Update, <U::Row as Table>::NAME, id)
+                .await?;
             let written = client.update(<U::Row as Table>::NAME, id, cells)?;
             settle.settle(&client, written).await
         })
@@ -409,6 +413,7 @@ impl OnBranch {
         let settle = self.jazz.settler()?;
         self.with_branch(move |client| async move {
             let cells = new.into_cells(&implementations)?;
+            crate::writes::load_for_upsert(&client, <N::Row as Table>::NAME, id, &cells).await?;
             let written = client.upsert(<N::Row as Table>::NAME, *id.uuid(), cells)?;
             settle.settle(&client, written).await?;
             read_back::<N::Row>(&client, id, &implementations).await
@@ -451,6 +456,9 @@ impl OnBranch {
         let implementations = self.jazz.info.implementations.clone();
         let settle = self.jazz.settler()?;
         self.with_branch(move |client| async move {
+            client
+                .load_row_to_write(RowWrite::Restore, T::NAME, id)
+                .await?;
             let written = client.restore(T::NAME, id, cells)?;
             settle.settle(&client, written).await?;
             read_back::<T>(&client, id, &implementations).await

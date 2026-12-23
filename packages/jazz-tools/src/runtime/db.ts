@@ -55,6 +55,7 @@ import {
   type TxId,
   type ExplainedRows,
   type PermissionAdvice,
+  type RowWriteKind,
   type StreamingMutationKind,
   type StreamingValueSource,
   validateWriteWaitTimeout,
@@ -752,6 +753,11 @@ function normalizeViewOptions<Options extends UpdateOptions | InternalDbQueryOpt
     branch: normalizeBranchView(schema, tableName, branch, base),
   };
 }
+
+function branchViewOf(branch: BranchSelector | undefined): BranchView | undefined {
+  return branch && { head: branch };
+}
+
 export function limitQueryToOne<T>(query: QueryBuilder<T>): QueryBuilder<T> {
   return {
     get _table() {
@@ -1603,6 +1609,61 @@ function transformInputColumns(
  */
 const LOAD_ROW_WAIT_MS = 10_000;
 
+type ViewBranch = NonNullable<ReturnType<typeof normalizeViewOptions>>["branch"];
+
+type LoadRowOptions = {
+  includeDeleted?: boolean;
+  /** Read at this serializable transaction's snapshot, joining what it read. */
+  openTransactionId?: OpenTransactionId;
+};
+
+/** A write to a row that may already exist, as it is about to be made. */
+type RowWrite = {
+  kind: RowWriteKind;
+  table: TableProxy<any, any, any, any, any>;
+  id: string;
+  /** The columns an upsert gives. */
+  columns?: string[];
+  branch: ViewBranch;
+  context: Pick<DbAccessContext, "readSession" | "writeSession" | "attribution"> | null | undefined;
+  transaction?: { id: OpenTransactionId; kind: TransactionKind };
+};
+
+/**
+ * Load the row `write` needs, if this client doesn't have it and the server
+ * may send it: `undefined` when there is nothing to load. The load itself
+ * never fails, as the write that follows says what is wrong.
+ */
+function loadRowToWrite(client: JazzClient, write: RowWrite): Promise<void> | undefined {
+  const { kind, table, id, columns = [], branch, context, transaction } = write;
+  // Test doubles have no such check.
+  const needed = client.writeNeedsRow?.(
+    kind,
+    table._table,
+    id,
+    columns,
+    branch,
+    context?.writeSession,
+    context?.attribution,
+    transaction?.id,
+  );
+  if (!needed) return undefined;
+  // A deleted row is loaded too: a restore needs it, and any other write to
+  // it is refused as one to a deleted row.
+  const options: LoadRowOptions = { includeDeleted: true };
+  if (transaction?.kind === "serializable") options.openTransactionId = transaction.id;
+  return loadRow(client, table, id, context?.readSession, branch, options).then(
+    () => undefined,
+    () => undefined,
+  );
+}
+
+/** The columns `data` gives a value. */
+function givenColumns(data: Record<string, unknown>, streamed?: string): string[] {
+  const given = Object.keys(data).filter((column) => data[column] !== undefined);
+  return streamed === undefined ? given : [...given, streamed];
+}
+
 /**
  * Read one row by id from the server through the caller's session, so this
  * replica holds it before a write stages against it. The read waits for the
@@ -1614,16 +1675,22 @@ function loadRow(
   table: TableProxy<any, any>,
   id: string,
   session: Session | undefined,
-  branch: NonNullable<ReturnType<typeof normalizeViewOptions>>["branch"],
+  branch: ViewBranch,
+  { includeDeleted = false, openTransactionId }: LoadRowOptions = {},
 ): Promise<unknown[]> {
   const built = JSON.stringify({
     table: table._table,
     conditions: [{ column: "id", op: "eq", value: id }],
     limit: 1,
+    ...(includeDeleted ? { includeDeleted } : {}),
   });
   const read = client.queryInternal(
     translateQuery(built, table._schema),
-    branch ? { tier: "remote", branch } : { tier: "remote" },
+    {
+      tier: "remote",
+      ...(branch ? { branch } : {}),
+      ...(openTransactionId ? { openTransactionId } : {}),
+    },
     session,
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1973,6 +2040,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
 
   private readonly pendingReads = new Set<Promise<unknown>>();
   private committing = false;
+  /** A write waited for its row to load (see {@link prepareRowWrite}). */
+  private heldForRow = false;
 
   constructor(
     readonly kind: TKind,
@@ -2104,6 +2173,17 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    * `"empty"` is returned. Anything else commits as {@link commit} does.
    */
   async commitUnlessEmpty(): Promise<TransactionCommitHandle<TKind> | "empty"> {
+    if (this.heldForRow) {
+      // A write that waited for its row fails the call itself, as one made
+      // at once does.
+      const { preparation } = this.requireBinding("commit");
+      this.committing = true;
+      try {
+        await preparation.drain();
+      } finally {
+        this.committing = false;
+      }
+    }
     if (this.kind !== "mergeable") return this.commit();
     const { ownerClient, openTransactionId, preparation } = this.requireBinding("commit");
     // Staged, or this runtime can't tell: commit at once, as `commit` does
@@ -2234,8 +2314,19 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       );
     };
     return Promise.resolve(
-      preparation.run(() =>
-        runAfterPreparation(client, () => (preparation.cancelled ? undefined : stage())),
+      this.prepareRowWrite(
+        client,
+        mutation === "insert"
+          ? undefined
+          : {
+              kind: mutation,
+              table,
+              id: id!,
+              columns: givenColumns(ordinaryData, column),
+              branch: normalizeViewOptions(table._schema, table._table, options as UpdateOptions)
+                ?.branch,
+            },
+        () => (preparation.cancelled ? undefined : stage()),
       ),
     ).then((staged) => {
       if (!staged) throw new Error("Transaction was rolled back before the stream was staged");
@@ -2309,12 +2400,13 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { values, value } = this.prepareCreation(table, data, id, "Restore");
     const client = this.resolveClient(table._schema);
     const { openTransactionId, session, attribution, preparation } = this.requireBinding("restore");
+    const normalizedOptions = normalizeSelectorOptions(table._schema, table._table, options);
     const stage = () => {
       client.restoreInternal(
         table._table,
         id,
         values,
-        normalizeSelectorOptions(table._schema, table._table, options),
+        normalizedOptions,
         session,
         attribution,
         openTransactionId,
@@ -2322,12 +2414,39 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
+      this.prepareRowWrite(
+        client,
+        { kind: "restore", table, id, branch: branchViewOf(normalizedOptions?.branch) },
+        () => {
           if (!preparation.cancelled) stage();
-        }),
+        },
       );
     return value!;
+  }
+
+  /**
+   * Stage a write in its turn, once the row it needs is loaded. Writes and
+   * reads made after it wait for it, so they keep their order; writes
+   * outside this transaction don't.
+   */
+  private prepareRowWrite<T>(
+    client: JazzClient,
+    write: Omit<RowWrite, "context" | "transaction"> | undefined,
+    stage: () => T | Promise<T>,
+  ): T | Promise<T> {
+    const { openTransactionId, preparation } = this.requireBinding("write");
+    const staged = () => runAfterPreparation(client, stage);
+    return preparation.run(() => {
+      if (!write || preparation.cancelled) return staged();
+      const loading = loadRowToWrite(client, {
+        ...write,
+        context: this.context,
+        transaction: { id: openTransactionId, kind: this.kind },
+      });
+      if (!loading) return staged();
+      this.heldForRow = true;
+      return loading.then(staged);
+    });
   }
 
   private prepareCreation<T, Init>(
@@ -2374,12 +2493,14 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const client = this.resolveClient(table._schema);
     const { openTransactionId, session, attribution } = this.requireBinding("upsert");
     this.noteWritten(table, id);
-    this.prepareMutation(table, data as Record<string, unknown>, "Upsert", (values) => {
+    const normalizedOptions = normalizeViewOptions(table._schema, table._table, options);
+    const branch = normalizedOptions?.branch;
+    this.prepareMutation(table, id, branch, data as Record<string, unknown>, "Upsert", (values) => {
       client.upsertInternal(
         table._table,
         id,
         values,
-        normalizeViewOptions(table._schema, table._table, options),
+        normalizedOptions,
         session,
         attribution,
         openTransactionId,
@@ -2428,7 +2549,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { openTransactionId, session, attribution } = this.requireBinding("update");
     this.noteWritten(table, id);
     const normalizedOptions = normalizeViewOptions(table._schema, table._table, options);
-    this.prepareMutation(table, replacements, "Update", (updates) => {
+    const branch = normalizedOptions?.branch;
+    this.prepareMutation(table, id, branch, replacements, "Update", (updates) => {
       if (descriptors.length > 0) {
         client.updateLargeValuesInternal(
           table._table,
@@ -2458,19 +2580,23 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
 
   private prepareMutation(
     table: TableProxy<any, any>,
+    id: string,
+    branch: ViewBranch,
     data: Record<string, unknown>,
     operation: "Update" | "Upsert",
     stage: (values: ReturnType<typeof toWriteRecord>) => void,
   ): void {
     const { ownerClient, preparation } = this.requireBinding(operation);
     rejectComputedWrites(table, data);
-    if (preparation.pending || getOwnerPreparation(ownerClient)?.pending) data = { ...data };
     if (preparation.cancelled) {
       stage({});
       return;
     }
-    preparation.run(() =>
-      runAfterPreparation(ownerClient, () => {
+    const kind = operation === "Update" ? "update" : "upsert";
+    const staged = this.prepareRowWrite(
+      ownerClient,
+      { kind, table, id, columns: givenColumns(data), branch },
+      () => {
         if (preparation.cancelled) return;
         let record: Record<string, unknown>;
         try {
@@ -2481,8 +2607,11 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
         }
         if (preparation.failed) throw preparation.failure;
         stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
-      }),
+      },
     );
+    // Staged later: a change the caller makes to its object meanwhile isn't
+    // part of the write.
+    if (staged instanceof Promise) data = { ...data };
   }
 
   /**
@@ -2510,10 +2639,12 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
+      this.prepareRowWrite(
+        client,
+        { kind: "delete", table, id, branch: normalizedOptions?.branch },
+        () => {
           if (!preparation.cancelled) stage();
-        }),
+        },
       );
   }
 
@@ -4264,13 +4395,16 @@ export class Db {
         table._schema,
         table._table,
       );
+      const normalized = normalizeViewOptions(table._schema, table._table, options);
+      const branch = normalized?.branch;
+      await loadRowToWrite(client, { kind: "update", table, id, branch, context });
       return client.updateStreaming(
         table._table,
         id,
         values,
         column,
         source,
-        normalizeViewOptions(table._schema, table._table, options),
+        normalized,
         context?.writeSession,
         context?.attribution,
       );
@@ -4297,13 +4431,22 @@ export class Db {
         table._schema,
         table._table,
       );
+      const normalized = normalizeViewOptions(table._schema, table._table, options);
+      await loadRowToWrite(client, {
+        kind: "upsert",
+        table,
+        id,
+        columns: givenColumns(ordinaryData, column),
+        branch: normalized?.branch,
+        context,
+      });
       return client.upsertStreaming(
         table._table,
         id,
         values,
         column,
         source,
-        normalizeViewOptions(table._schema, table._table, options),
+        normalized,
         context?.writeSession,
         context?.attribution,
       );
@@ -4338,18 +4481,21 @@ export class Db {
     const value = deferred ? immediateWriteRow(table, id, values) : undefined;
     const output = (row: WasmRow) =>
       transformOutputRow<T>(table, transformRow(row, table._schema, table._table));
-    const restored = this.runWrite(table._schema, (client, db) =>
-      db.readied(
+    const normalized = normalizeSelectorOptions(table._schema, table._table, options);
+    const restored = this.runWrite(table._schema, (client, db) => {
+      const restore = () =>
         client.restore(
           table._table,
           id,
           values,
-          normalizeSelectorOptions(table._schema, table._table, options),
+          normalized,
           context?.writeSession,
           context?.attribution,
-        ),
-      ),
-    );
+        );
+      const branch = branchViewOf(normalized?.branch);
+      const loading = loadRowToWrite(client, { kind: "restore", table, id, branch, context });
+      return db.readied(loading ? loading.then(() => client.retryAfterKey(restore)) : restore());
+    });
     return this.coverRootWrite(
       table,
       this.readied(
@@ -4423,7 +4569,19 @@ export class Db {
             );
       };
       const record = transformInputColumns(table, data);
-      if (operation !== "Update") return submit(record);
+      if (operation !== "Update") {
+        const loading = loadRowToWrite(client, {
+          kind: "upsert",
+          table,
+          id,
+          columns: givenColumns(data),
+          branch: normalized?.branch,
+          context,
+        });
+        return loading
+          ? loading.then(() => client.retryAfterKey(() => submit(record)))
+          : submit(record);
+      }
       try {
         return submit(record);
       } catch (error) {

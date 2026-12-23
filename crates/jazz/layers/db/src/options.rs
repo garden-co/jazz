@@ -486,6 +486,16 @@ pub struct UpsertOptions {
     pub updated_at_ms: Option<u64>,
 }
 
+/// A write to a row that may already exist, for `Db::write_needs_row`.
+#[derive(Clone, Copy, Debug)]
+pub enum RowWrite<'a> {
+    Update,
+    /// With the names of the columns it gives.
+    Upsert(&'a [&'a str]),
+    Delete,
+    Restore,
+}
+
 /// Options for deletes.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeleteOptions {

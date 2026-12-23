@@ -529,6 +529,13 @@ answers response 2, Rows, as before. Its bytes are pinned by
 `reported_rows_answer_has_pinned_bytes`, and the Rust response corpus carries
 it and event 4 to the TypeScript decoder.
 
+Request 48 is WriteNeedsRow: transaction option, kind string (`update`,
+`upsert`, `delete` or `restore`), table string, row id, column names,
+options_json string. Response 41, WriteNeedsRow, is one bool: whether that
+write needs a row the foreground doesn't have and the server may send, which
+the host then reads before it makes the write. An older native build answers
+the request with an error, and the host makes the write without loading.
+
 The unreleased ABI 7 also appends response 39, KeyRefusal, for operations
 that need an encrypted space's key or root. Its five postcard strings are
 the core error code, reason name, display text, scope ID and space identifier,

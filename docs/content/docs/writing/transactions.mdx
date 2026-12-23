@@ -147,9 +147,9 @@ See [Durability Tiers](/docs/reference/durability-tiers) for the meaning of `loc
 A transaction can fail at three points:
 
 1. While the callback runs, a write can throw immediately or an awaited read can reject, for
-   example because its input is invalid. An update inside a transaction needs its row read first
-   in this process (with `tx.one(...)`, say); otherwise it throws a `not_observed` error.
-2. The callback or local commit can fail. Jazz rolls back a callback transaction and rejects
+   example because its input is invalid, or because it needs
+   [a row that isn't loaded](#writes-to-rows-that-arent-loaded) and there is no connection.
+2. The callback or local commit can fail, for example because a row that a write needs doesn't exist. Jazz rolls back a callback transaction and rejects
    `db.transaction(...)` or `db.serializableTransaction(...)`.
 3. The authority can reject a committed transaction later. In TypeScript, `wait(...)` then rejects
    with `PersistedWriteRejectedError` and Jazz removes the rejected local changes.
@@ -193,6 +193,24 @@ A transaction can fail at three points:
 
 Use `db.onMutationError(...)` as a fallback for later rejections when your code does not keep and
 wait on the transaction result.
+
+### Writes to rows that aren't loaded
+
+Some writes need the row's current values: an `update`, a `restore`, an `upsert` that leaves out a
+required column and, in a serializable transaction, every write to an existing row. If the client
+hasn't loaded the row, it reads it from the server first, inside and outside transactions. Later
+reads and writes in the transaction wait for it, so they keep their order and see the change.
+
+- **The error comes later.** If the server sends no such row, the write fails with `not_observed`.
+  The call that made the write has returned by then, so the error comes from the transaction's next
+  read or its commit, and nothing in the transaction is written.
+- **It needs a connection.** While the client knows it is offline, a write in a transaction throws
+  at once. Otherwise it gives up when the server hasn't answered after 10 seconds.
+- **Many rows are faster in one query.** Rows load one after another, each taking a round trip.
+  When a transaction changes many rows, read them first: `await tx.all(app.todos.where(...))`.
+- **Restoring loads the deleted row** under the table's `read` rule, like any other read.
+- **A backend's `forUser` handles don't load rows** for a write. Read the row first, in the same
+  transaction if there is one.
 
 ## Know when permissions are checked
 

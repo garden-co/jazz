@@ -378,3 +378,25 @@ it("sends a branch-view partial-value update, and refuses it explicitly on an ol
     db.updateLargeValuesWithOptions("docs", rowId, Uint8Array.of(9), [], { head }),
   ).toThrow(/in branch views are not supported by this native build yet/);
 });
+
+it("asks whether a write needs its row, and makes it as before on an older native build", () => {
+  const id = new Uint8Array(16).fill(0xab);
+  const answers: unknown[] = [
+    { type: "writeNeedsRow", needed: true },
+    { type: "writeNeedsRow", needed: false },
+  ];
+  const execute = vi.fn((command: Uint8Array) => {
+    if (answers.length === 0) throw new Error("JazzNativeForeground runtime failed during execute");
+    return command;
+  });
+  const db = new NativeForegroundDb({ execute, tick: vi.fn(), close: () => true }, {
+    encodeNativeForegroundCommand: () => Uint8Array.of(48),
+    decodeNativeForegroundResponse: () => answers.shift(),
+  } as never);
+  const needs = () => db.writeNeedsRow(undefined, "update", "todos", id, ["title"]);
+
+  expect([needs(), needs()]).toEqual([true, false]);
+  // A native build without the command is asked once.
+  expect([needs(), needs()]).toEqual([false, false]);
+  expect(execute).toHaveBeenCalledTimes(3);
+});

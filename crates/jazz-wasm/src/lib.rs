@@ -2045,6 +2045,30 @@ impl WasmDb {
             .map_err(|error| JsValue::from_str(&error.to_string()))
     }
 
+    /// Whether a write needs a row this client doesn't have and the server
+    /// may send (see `BindingHost::write_needs_row`).
+    #[wasm_bindgen(js_name = writeNeedsRow)]
+    pub fn write_needs_row(
+        &self,
+        open_transaction_id: Option<String>,
+        kind: String,
+        table: String,
+        row_id: Vec<u8>,
+        columns: Vec<String>,
+        options: JsValue,
+    ) -> Result<bool, JsValue> {
+        self.binding()?
+            .write_needs_row(
+                open_transaction_id.as_deref(),
+                &kind,
+                &table,
+                &row_id,
+                &columns,
+                &self::options(options),
+            )
+            .map_err(host_error)
+    }
+
     /// Ids of `table`'s rows with a write the server has neither accepted
     /// nor refused yet, sorted.
     #[wasm_bindgen(js_name = pendingUploadRows)]

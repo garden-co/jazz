@@ -3,7 +3,7 @@
 //! its own ([`Jazz::edit_text`]) or with an update's other columns
 //! ([`Jazz::update_edited`], with [`Edits`]).
 
-use jazz::db::LargeValueUpdate;
+use jazz::db::{LargeValueUpdate, RowWrite};
 use jazz::tools::{ObjectId, Value};
 
 use crate::error::Result;
@@ -50,6 +50,9 @@ impl Jazz {
         let edit = text_edit(column, edited_from.into(), text.into());
         let settle = self.settler()?;
         self.with_client(move |client| async move {
+            client
+                .load_row_to_write(RowWrite::Update, T::NAME, id)
+                .await?;
             let written = client
                 .update_with_edits(T::NAME, id, Vec::new(), vec![edit])
                 .map_err(|error| not_found::<T>(error, id))?;
@@ -69,20 +72,17 @@ impl Transaction {
         text: impl Into<String>,
     ) -> Result<()> {
         let edit = text_edit(column, edited_from.into(), text.into());
-        self.client()
-            .update_with_edits(T::NAME, id, Vec::new(), vec![edit])
-            .map_err(|error| not_found::<T>(error, id))?;
-        self.wrote();
-        Ok(())
+        self.stage_edits::<T>(id, Vec::new(), vec![edit])
     }
 }
 
 /// The core reports an edit of a row it can't see as "not observed": to
 /// the caller, there is no such row.
 pub(crate) fn not_found<T: crate::Table>(
-    error: jazz::tools::JazzError,
+    error: impl Into<crate::Error>,
     id: ObjectId,
 ) -> crate::Error {
+    let error = error.into();
     let message = error.to_string();
     if row_not_observed(&message) {
         crate::Error::NotFound {
@@ -92,7 +92,7 @@ pub(crate) fn not_found<T: crate::Table>(
     } else if let Some(at) = message.find(jazz::db::NOT_CHAR_BOUNDARY) {
         crate::Error::TextOffset(message[at..].to_owned())
     } else {
-        error.into()
+        error
     }
 }
 
@@ -309,6 +309,9 @@ impl Jazz {
         let settle = self.settler()?;
         self.with_client(move |client| async move {
             let cells = update.into_cells(&implementations)?;
+            client
+                .load_row_to_write(RowWrite::Update, <U::Row as crate::Table>::NAME, id)
+                .await?;
             let written = if edits.is_empty() {
                 client.update(<U::Row as crate::Table>::NAME, id, cells)?
             } else {
@@ -333,11 +336,26 @@ impl Transaction {
     ) -> Result<()> {
         let cells = update.into_cells(self.implementations())?;
         let (cells, edits) = lower::<U::Row>(cells, edits)?;
-        self.client()
-            .update_with_edits(<U::Row as crate::Table>::NAME, id, cells, edits)
-            .map_err(|error| not_found::<U::Row>(error, id))?;
-        self.wrote();
-        Ok(())
+        self.stage_edits::<U::Row>(id, cells, edits)
+    }
+
+    pub(crate) fn stage_edits<T: crate::Table>(
+        &self,
+        id: ObjectId,
+        cells: Vec<(String, jazz::tools::Value)>,
+        edits: Vec<LargeValueUpdate>,
+    ) -> Result<()> {
+        self.stage(
+            RowWrite::Update,
+            T::NAME,
+            id,
+            Box::new(move |client| {
+                client
+                    .update_with_edits(T::NAME, id, cells.clone(), edits.clone())
+                    .map(drop)
+            }),
+            not_found::<T>,
+        )
     }
 }
 
@@ -349,7 +367,7 @@ impl crate::transaction::OpenTransaction {
         update: U,
         edits: Edits<U::Row>,
     ) -> Result<()> {
-        self.on(move |tx| async move { tx.update_edited(id, update, edits) })
+        self.on_staging(move |tx| tx.update_edited(id, update, edits))
             .await
     }
 }

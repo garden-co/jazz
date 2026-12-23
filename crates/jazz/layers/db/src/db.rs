@@ -15,7 +15,7 @@ use crate::ids::{AuthorSubject, GlobalPhysicalColumnId, GlobalPhysicalTableId, R
 use crate::protocol::{
     BranchSelector, BranchViewBase, LensOp, MigrationLens, ReadViewSourceSpec, ReadViewSpec,
 };
-use crate::query::Query;
+use crate::query::{Query, col, eq, lit};
 use crate::records::{Value, ValueType};
 use crate::schema::{JazzSchema, MergeStrategy};
 use crate::storage::Cell as ValueRef;
@@ -27,8 +27,9 @@ use crate::tx::DurabilityTier;
 
 pub use crate::options::{
     AsOf, DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, InsertOptions,
-    Migrations, ReadOpts, ReadTier, Reason, RestoreOptions, RowIdSource, SeededRowIdSource,
-    SessionClaims, UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget, block_on,
+    Migrations, ReadOpts, ReadTier, Reason, RestoreOptions, RowIdSource, RowWrite,
+    SeededRowIdSource, SessionClaims, UpdateOptions, UpsertOptions, WriteIdentity, WriteTarget,
+    block_on,
 };
 
 use crate::compile::{
@@ -4721,6 +4722,113 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let who = who(opts.identity.clone());
         let op = StagedOp::Restore(table.to_owned(), row, content, opts);
         self.write_with_fetch(op, who).await
+    }
+
+    /// Whether `write`, to `row` of `table` through `target`, needs a row
+    /// this client doesn't have and the server may send: the caller then
+    /// reads it ([`Self::load_row_to_write`]) before it makes the write.
+    /// While the link is known to be down it never does, so the write fails
+    /// at once. In the open transaction `id`, the store is taken as that
+    /// transaction sees it, its staged writes included.
+    ///
+    /// An update and a restore always need the row. An upsert needs it if it
+    /// leaves out a column a new row must have. In a serializable
+    /// transaction every write to an existing row does, as the authority
+    /// checks the version it was made against. A deleted row counts as had.
+    pub async fn write_needs_row(
+        &self,
+        id: Option<OpenTransactionId>,
+        write: RowWrite<'_>,
+        table: &str,
+        row: RowUuid,
+        target: WriteTarget,
+    ) -> Result<bool, Error> {
+        let serializable = id.is_some_and(|id| self.is_serializable(id));
+        let _operation = self.write_operation().await;
+        if !self.server_may_answer() {
+            return Ok(false);
+        }
+        // Prepared as a delete, which names a row and nothing else.
+        let options = DeleteOptions {
+            target,
+            ..Default::default()
+        };
+        let prepared = self.prepare_write(StagedOp::Delete(table.to_owned(), row, options))?;
+        let needed = match write {
+            RowWrite::Update | RowWrite::Restore => true,
+            RowWrite::Delete => serializable,
+            RowWrite::Upsert(given) => {
+                serializable
+                    || prepared.layout.source.columns.iter().any(|column| {
+                        column.default.is_none()
+                            && !column.nullable()
+                            && !given.contains(&column.name.as_str())
+                    })
+            }
+        };
+        if !needed {
+            return Ok(false);
+        }
+        let StagedOp::Delete(_, _, options) = &prepared.op else {
+            unreachable!("prepared as the delete it was given as");
+        };
+        let table = &prepared.layout.table;
+        let located = match id {
+            Some(id) => {
+                self.in_overlay(id, None, async |inner, _| {
+                    let target = Target::of(&options.target, inner).await?;
+                    inner.locate(table, row, &target).await
+                })
+                .await?
+            }
+            None => {
+                let inner = self.inner.without_overlay();
+                let target = Target::of(&options.target, inner).await?;
+                inner.locate(table, row, &target).await?
+            }
+        };
+        Ok(match located {
+            Located::Row { .. } => false,
+            // A restore brings back the branch's own row.
+            Located::Inherited { .. } => matches!(write, RowWrite::Restore),
+            Located::Absent { .. } => true,
+        })
+    }
+
+    fn is_serializable(&self, id: OpenTransactionId) -> bool {
+        self.inner
+            .batches
+            .borrow()
+            .get(&id)
+            .is_some_and(|batch| !matches!(batch.kind, BatchKind::Mergeable))
+    }
+
+    /// Read row `row` of `table` from the server, deleted or not, so this
+    /// client has it before it writes to it ([`Self::write_needs_row`]).
+    /// Succeeds whether or not the server sent the row. For a serializable
+    /// transaction `id` the row is read at its snapshot and joins its read
+    /// set; a mergeable one takes the current row, as a plain write does.
+    pub async fn load_row_to_write(
+        &self,
+        id: Option<OpenTransactionId>,
+        table: &str,
+        row: RowUuid,
+        view: ReadViewSourceSpec,
+        session: Option<(AuthorSubject, BTreeMap<String, Value>)>,
+    ) -> Result<(), Error> {
+        let query = Query::from(table).filter(eq(col("id"), lit(Value::Uuid(row.0))));
+        let query = postcard::to_allocvec(&query)
+            .map_err(|error| Error::new(ErrorCode::Query, format!("encode row read: {error}")))?;
+        let mut remote = ReadOpts {
+            tier: ReadTier::Remote,
+            ..ReadOpts::default()
+        };
+        remote.read_view.include_deleted = true;
+        remote.read_view.source = view;
+        let id = id.filter(|id| self.is_serializable(*id));
+        self.all_serialized_query(&query, remote, id, session, None)
+            .await
+            .map(drop)
     }
 
     async fn write_with_fetch(&self, op: StagedOp, who: Who) -> Result<WriteHandle, Error> {

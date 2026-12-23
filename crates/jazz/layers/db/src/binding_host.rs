@@ -38,7 +38,7 @@ use crate::binding_args;
 use crate::db::{
     Db, DbConfig, DbIdentity, DeleteOptions, Error, ErrorCode, ExactWriteTarget, FirstLoad,
     InsertOptions, LargeValueStagingPolicy, LargeValueUpdate, ReadOpts, ReadTier, RemoteLinkHint,
-    RestoreOptions, SeededRowIdSource, SerializedReadResult, StreamingMutationKind,
+    RestoreOptions, RowWrite, SeededRowIdSource, SerializedReadResult, StreamingMutationKind,
     StreamingValueUpload, SubscriberId, SubscriptionEvent, SubscriptionStream, TransportError,
     UnreadableRow, UpdateOptions, UpsertOptions, Upstream, WireTransport, WireTransportAdapter,
     WriteHandle, WriteIdentity, block_on,
@@ -1911,6 +1911,43 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         options.identity = self.staged_identity(id, options.identity)?;
         let staged = block_on(self.db.tx_ref(id).delete(table, row, options));
         self.staged(id, staged)
+    }
+
+    /// Whether a write needs a row the store doesn't have, in the open
+    /// transaction `id` if given (see [`Db::write_needs_row`]). `kind` is
+    /// `update`, `upsert`, `delete` or `restore`; `columns` name the ones it gives.
+    /// Of the write's `options`, only its branch view counts.
+    pub fn write_needs_row<O: HostObject>(
+        &self,
+        id: Option<&str>,
+        kind: &str,
+        table: &str,
+        row: &[u8],
+        columns: &[String],
+        options: &O,
+    ) -> HostResult<bool> {
+        let id = id.map(open_transaction).transpose()?;
+        let row = row_uuid(row)?;
+        let given: Vec<&str> = columns.iter().map(String::as_str).collect();
+        let write = match kind {
+            "update" => RowWrite::Update,
+            "upsert" => RowWrite::Upsert(&given),
+            "delete" => RowWrite::Delete,
+            "restore" => RowWrite::Restore,
+            other => {
+                return Err(HostError::Argument(format!("unknown write kind {other:?}")));
+            }
+        };
+        let options = delete_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
+        Ok(block_on(self.db.write_needs_row(
+            id,
+            write,
+            table,
+            row,
+            options.target,
+        ))?)
     }
 
     /// Stage partial large-value updates; they read the row with the

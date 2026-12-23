@@ -79,6 +79,7 @@ export class NativeForegroundDb {
   private pendingUploadCountUnsupported = false;
   private uploadStatusUnsupported = false;
   private pendingUploadRowsUnsupported = false;
+  private writeNeedsRowUnsupported = false;
   /**
    * A tick failure met while an encryption call waited. The call is not its
    * owner, so the next `tick()` (the core's own driver) throws it, or the
@@ -393,6 +394,44 @@ export class NativeForegroundDb {
       return null;
     }
     return response.rows.map(formatUuid);
+  }
+
+  /**
+   * Whether a write needs a row this foreground doesn't have and the server
+   * may send. An older native build can't tell: the write is then made
+   * without loading the row, as it was there.
+   */
+  writeNeedsRow(
+    openTransactionId: string | undefined,
+    kind: string,
+    table: string,
+    rowId: Uint8Array,
+    columns: string[],
+    options?: ForegroundMutationOptions,
+  ): boolean {
+    if (this.closed || this.writeNeedsRowUnsupported) return false;
+    const transaction =
+      openTransactionId === undefined
+        ? undefined
+        : this.openTransaction(openTransactionId, "write to").handle;
+    let response: ForegroundResponse;
+    try {
+      response = this.execute({
+        type: "writeNeedsRow",
+        transaction,
+        kind,
+        table,
+        rowId,
+        columns,
+        optionsJson: JSON.stringify({ head: options?.head, base: options?.base }),
+      });
+    } catch (error) {
+      if (!rejectsCommand(error)) throw error;
+      this.writeNeedsRowUnsupported = true;
+      return false;
+    }
+    if (response.type === "operationError") throw foregroundOperationError(response);
+    return response.type === "writeNeedsRow" && response.needed;
   }
 
   /**

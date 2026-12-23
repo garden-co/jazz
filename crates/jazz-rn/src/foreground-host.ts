@@ -231,6 +231,16 @@ export type NativeForegroundCommand =
       patch: Uint8Array;
       descriptorsJson: string;
       optionsJson: string;
+    }
+  | {
+      /** Append-only (tag 48): an older native build answers it with an error. */
+      type: "writeNeedsRow";
+      transaction?: number;
+      kind: string;
+      table: string;
+      rowId: Uint8Array;
+      columns: string[];
+      optionsJson: string;
     };
 /** The existing core transaction semantics selected by the foreground codec. */
 export type NativeForegroundTransactionKind = "mergeable" | "serializable";
@@ -326,6 +336,7 @@ export type NativeForegroundResponse =
   | { type: "storeDeleted"; pendingUploads: number }
   /** Row ids, 16 bytes each, sorted. */
   | { type: "pendingUploadRows"; rows: Uint8Array[] }
+  | { type: "writeNeedsRow"; needed: boolean }
   | { type: "encryptionOpen"; ready: boolean }
   | { type: "storeRequests"; requests: string[] }
   | { type: "storeReply"; accepted: boolean }
@@ -732,6 +743,20 @@ export function encodeNativeForegroundCommand(command: NativeForegroundCommand):
       encodeForegroundString(command.optionsJson),
     );
   }
+  if (command.type === "writeNeedsRow") {
+    return concatForegroundBytes(
+      Uint8Array.of(48),
+      command.transaction === undefined
+        ? Uint8Array.of(0)
+        : concatForegroundBytes(Uint8Array.of(1), encodeForegroundU64(command.transaction)),
+      encodeForegroundString(command.kind),
+      encodeForegroundString(command.table),
+      encodeForegroundId(command.rowId, "row id"),
+      encodeForegroundU64(command.columns.length),
+      ...command.columns.map(encodeForegroundString),
+      encodeForegroundString(command.optionsJson),
+    );
+  }
   throw new Error("Unsupported native foreground command");
 }
 /** Decode the first vertical-slice foreground NativeDb response vocabulary. */
@@ -1018,6 +1043,9 @@ export function decodeNativeForegroundResponse(bytes: Uint8Array): NativeForegro
     const unreadable = decodeForegroundString(bytes.subarray(rowsEnd), "unreadable rows");
     assertUnreadableJson(unreadable);
     return { type: "rows", rows: bytes.slice(lengthEnd + 1, rowsEnd), unreadable };
+  }
+  if (tag === 41 && bytes.length === 2 && (bytes[1] === 0 || bytes[1] === 1)) {
+    return { type: "writeNeedsRow", needed: bytes[1] === 1 };
   }
   if (tag === 40) {
     // PastRows: the position it was answered at, the rows, then the rows

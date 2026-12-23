@@ -79,6 +79,9 @@ const TICK_RETRY_MAX_DELAY: Duration = Duration::from_secs(2);
 /// transport absorbs it), so in practice the retries cover protocol and
 /// transaction-conflict failures.
 const TICK_RECOVERY_ATTEMPTS: u32 = 8;
+/// How long a write waits for the server to send a row this store doesn't
+/// have ([`JazzClient::load_row_to_write`]).
+pub const LOAD_ROW_WAIT: Duration = Duration::from_secs(10);
 /// The local store under `AppContext::data_dir`.
 const STORE_FILE: &str = "jazz.sqlite";
 /// The node id a persistent store's writes are uploaded under. It must
@@ -1868,6 +1871,19 @@ impl JazzClient {
         self.reject_updated_at_override("streaming uploads")?;
         let db = self.db()?;
         let row = object_id.map_or_else(|| db.next_row_id(), |id| RowUuid(*id.uuid()));
+        if let Some(id) = object_id {
+            let given: Vec<&str> = values.keys().map(String::as_str).chain([column]).collect();
+            let write = match kind {
+                crate::db::StreamingMutationKind::Insert => None,
+                crate::db::StreamingMutationKind::Update => Some(crate::db::RowWrite::Update),
+                crate::db::StreamingMutationKind::Upsert => {
+                    Some(crate::db::RowWrite::Upsert(&given))
+                }
+            };
+            if let Some(write) = write {
+                self.load_row_to_write(write, table, id).await?;
+            }
+        }
         let transaction = self.open_transaction()?;
         let cells = Cell::new(self.core_cells(table, values)?);
         let begin = || async {
@@ -2030,6 +2046,15 @@ impl JazzClient {
         values: HashMap<String, Value>,
     ) -> Result<(ObjectId, Vec<Value>, Option<TransactionId>)> {
         self.insert_with_id(table, Option::<Uuid>::None, values)
+    }
+
+    /// The values [`Self::insert`] returns for `values`, without inserting.
+    pub fn inserted_values(
+        &self,
+        table: &str,
+        values: &HashMap<String, Value>,
+    ) -> Result<Vec<Value>> {
+        self.ordered_values(table, values)
     }
 
     /// Create a new row in a table using a caller-supplied UUID.
@@ -2245,6 +2270,63 @@ impl JazzClient {
         )
         .map_err(write_error)?;
         Ok(Some(self.committed(write.mergeable_tx_id())))
+    }
+
+    /// Load row `object_id` of `table` from the server if `write`, made next
+    /// through this client, needs it and this store doesn't have it. Waits
+    /// for the server at most `LOAD_ROW_WAIT`, and not at all while the
+    /// link is known to be down. It never fails for want of the row: the
+    /// write that follows reports that.
+    pub async fn load_row_to_write(
+        &self,
+        write: crate::db::RowWrite<'_>,
+        table: &str,
+        object_id: ObjectId,
+    ) -> Result<()> {
+        if !self.can_load_row_to_write(write, table, object_id)? {
+            return Ok(());
+        }
+        let transaction = self.open_transaction()?;
+        let view = self.branch_opts(ReadOpts::default()).read_view.source;
+        let session = self.read_session()?;
+        let db = self.db()?;
+        let row = RowUuid(*object_id.uuid());
+        let read = self.shared.settle_upstream(db.load_row_to_write(
+            transaction,
+            table,
+            row,
+            view,
+            session,
+        ));
+        match tokio::time::timeout(LOAD_ROW_WAIT, self.unless_waits_end(read)).await {
+            Ok(Err(JazzError::ChannelClosed)) => Err(JazzError::ChannelClosed),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether [`Self::load_row_to_write`] has a row to ask the server for.
+    /// Never for a session on a trusted client: its store holds what the
+    /// client itself loads, not what one session does.
+    pub fn can_load_row_to_write(
+        &self,
+        write: crate::db::RowWrite<'_>,
+        table: &str,
+        object_id: ObjectId,
+    ) -> Result<bool> {
+        if self.shared.trusted && self.read_session()?.is_some() {
+            return Ok(false);
+        }
+        let transaction = self.open_transaction()?;
+        let row = RowUuid(*object_id.uuid());
+        let needs = crate::db::block_on(self.db()?.write_needs_row(
+            transaction,
+            write,
+            table,
+            row,
+            self.view_target(),
+        ));
+        // A write the store can't look up fails with its own reason.
+        Ok(needs.unwrap_or(false))
     }
 
     /// Delete a row in the named table.

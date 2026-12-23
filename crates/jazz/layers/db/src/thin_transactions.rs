@@ -28,9 +28,8 @@ use crate::storage::SqlConnection;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use jazz_model::model::transaction::OpenTransactionId;
-use jazz_model::query::{Query, col, eq, lit};
 use jazz_model::tx::DurabilityTier;
-use jazz_protocol::protocol::{BranchSelector, BranchViewBase};
+use jazz_protocol::protocol::{BranchSelector, BranchViewBase, ReadViewSourceSpec};
 use jazz_protocol::thin::{
     ThinAssembler, ThinBody, ThinOp, ThinRequest, ThinResponse, thin_wire_frames,
 };
@@ -195,17 +194,7 @@ impl<Driver: SqlConnection + Send> ThinTransactions<Driver> {
         table: &str,
         row: RowUuid,
     ) -> Result<(), ThinBody> {
-        let serializable = self.open.get(&open).is_some_and(|open| open.serializable);
-        let query = Query::from(table).filter(eq(col("id"), lit(Value::Uuid(row.0))));
-        let query = postcard::to_allocvec(&query)
-            .map_err(|error| argument(format!("encode row read: {error}")))?;
-        let mut remote = ReadOpts {
-            tier: ReadTier::Remote,
-            ..ReadOpts::default()
-        };
-        remote.read_view.include_deleted = true;
-        let in_transaction = serializable.then_some(open);
-        db.all_serialized_query(&query, remote, in_transaction, None, None)
+        db.load_row_to_write(Some(open), table, row, ReadViewSourceSpec::Current, None)
             .await
             .map_err(|error| error_body(&error))?;
         Ok(())

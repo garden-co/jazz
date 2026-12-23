@@ -1,19 +1,21 @@
 //! Transactions: writes that commit together, and reads that see the
 //! transaction's snapshot.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use jazz::db::RowWrite;
 use jazz::tools::public_schema::E2eeDeclarations;
-use jazz::tools::{JazzClient, ObjectId, OpenTransactionId, ReadTier};
+use jazz::tools::{JazzClient, JazzError, ObjectId, OpenTransactionId, ReadTier};
 
 use futures_util::FutureExt as _;
 
 use crate::AccountId;
 use crate::error::Result;
-use crate::handle::{Jazz, decode_result, insert};
+use crate::handle::{Jazz, decode_result, insert, insert_preview};
 use crate::include::Row;
 use crate::members::{NewSpaceMember, SpaceMember, member_rows, require_space};
 use crate::query::Query;
@@ -32,7 +34,39 @@ pub struct Transaction {
     wrote: Rc<Cell<bool>>,
     implementations: Implementations,
     declarations: Option<Arc<E2eeDeclarations>>,
+    held: Rc<HeldWrites>,
 }
+
+/// The writes a transaction hasn't staged yet: one to a row this client
+/// doesn't have, which is loaded first, and every write made after it, so
+/// they are staged in the order they were made. Its next read, or its
+/// commit, loads and stages them.
+#[derive(Default)]
+struct HeldWrites {
+    queue: RefCell<VecDeque<HeldWrite>>,
+    /// Held while one of the transaction's calls stages the queue.
+    staging: futures_util::lock::Mutex<()>,
+    /// Why a held write failed: nothing may be staged after it.
+    failed: RefCell<Option<String>>,
+}
+
+struct HeldWrite {
+    client: JazzClient,
+    /// The row it needs, unless it only waits its turn.
+    needs: Option<(RowWrite<'static>, &'static str, ObjectId)>,
+    stage: Stage,
+    explain: Explain,
+}
+
+/// The error a failed write of a row is reported as.
+pub(crate) type Explain = fn(crate::Error, ObjectId) -> crate::Error;
+
+fn as_it_is(error: crate::Error, _: ObjectId) -> crate::Error {
+    error
+}
+
+/// Stages one write; again after the key of an encrypted space arrived.
+pub(crate) type Stage = Box<dyn FnMut(&JazzClient) -> std::result::Result<(), JazzError>>;
 
 impl Transaction {
     pub(crate) fn client(&self) -> &JazzClient {
@@ -52,13 +86,116 @@ impl Transaction {
         &self.implementations
     }
 
+    /// Stages a write to row `id` of `table`: now if it can be, else once
+    /// the row is loaded and the writes before it are staged.
+    pub(crate) fn stage(
+        &self,
+        write: RowWrite<'static>,
+        table: &'static str,
+        id: ObjectId,
+        mut stage: Stage,
+        explain: Explain,
+    ) -> Result<()> {
+        self.ensure_staging()?;
+        let first = self.held.queue.borrow().is_empty();
+        if first && !self.client.can_load_row_to_write(write, table, id)? {
+            stage(&self.client).map_err(|error| explain(error.into(), id))?;
+        } else {
+            self.hold(Some((write, table, id)), stage, explain);
+        }
+        self.wrote.set(true);
+        Ok(())
+    }
+
+    fn hold(
+        &self,
+        needs: Option<(RowWrite<'static>, &'static str, ObjectId)>,
+        stage: Stage,
+        explain: Explain,
+    ) {
+        self.held.queue.borrow_mut().push_back(HeldWrite {
+            client: self.client.clone(),
+            needs,
+            stage,
+            explain,
+        });
+    }
+
+    fn ensure_staging(&self) -> Result<()> {
+        match &*self.held.failed.borrow() {
+            Some(failure) => Err(crate::Error::Config(format!(
+                "an earlier write of this transaction failed: {failure}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Stages the writes held back so far, loading the rows they need. The
+    /// first that fails ends the transaction: it can only roll back.
+    pub(crate) async fn stage_held(&self) -> Result<()> {
+        let _staging = self.held.staging.lock().await;
+        self.ensure_staging()?;
+        loop {
+            // It stays queued until it is staged, so writes made meanwhile
+            // queue behind it.
+            let Some((client, needs)) = self
+                .held
+                .queue
+                .borrow()
+                .front()
+                .map(|write| (write.client.clone(), write.needs))
+            else {
+                return Ok(());
+            };
+            let staged = async {
+                if let Some((write, table, id)) = needs {
+                    client.load_row_to_write(write, table, id).await?;
+                }
+                crate::encryption::with_key_wait(&client, || {
+                    let mut queue = self.held.queue.borrow_mut();
+                    let write = queue.front_mut().expect("only this call takes writes");
+                    (write.stage)(&client)
+                })
+                .await
+            }
+            .await;
+            let write = self.held.queue.borrow_mut().pop_front();
+            if let Err(mut error) = staged {
+                if let Some((write, (_, _, id))) = write.zip(needs) {
+                    error = (write.explain)(error, id);
+                }
+                self.held.queue.borrow_mut().clear();
+                *self.held.failed.borrow_mut() = Some(error.to_string());
+                return Err(error);
+            }
+        }
+    }
+
     /// Marks the transaction as having written, so it commits.
     pub(crate) fn wrote(&self) {
         self.wrote.set(true);
     }
 
     pub fn insert<N: Insert>(&self, new: N) -> Result<N::Row> {
-        let (row, _) = insert(&self.client, new, &self.implementations)?;
+        self.ensure_staging()?;
+        if self.held.queue.borrow().is_empty() {
+            let (row, _) = insert(&self.client, new, &self.implementations)?;
+            self.wrote.set(true);
+            return Ok(row);
+        }
+        let table = <N::Row as Table>::NAME;
+        let cells = new.into_cells(&self.implementations)?;
+        let id = ObjectId::new();
+        let row = insert_preview::<N>(&self.client, id, &cells, &self.implementations)?;
+        self.hold(
+            None,
+            Box::new(move |client| {
+                client
+                    .insert_with_id(table, *id.uuid(), cells.clone())
+                    .map(drop)
+            }),
+            as_it_is,
+        );
         self.wrote.set(true);
         Ok(row)
     }
@@ -88,10 +225,15 @@ impl Transaction {
     }
 
     pub fn update<U: Update>(&self, id: ObjectId, update: U) -> Result<()> {
+        let table = <U::Row as Table>::NAME;
         let cells = update.into_cells(&self.implementations)?;
-        self.client.update(<U::Row as Table>::NAME, id, cells)?;
-        self.wrote.set(true);
-        Ok(())
+        self.stage(
+            RowWrite::Update,
+            table,
+            id,
+            Box::new(move |client| client.update(table, id, cells.clone()).map(drop)),
+            as_it_is,
+        )
     }
 
     /// Writes the row with this id, as [`Jazz::upsert`]; returns it as the
@@ -100,24 +242,28 @@ impl Transaction {
     where
         N::Row: Updatable,
     {
+        let table = <N::Row as Table>::NAME;
         let cells = new.into_cells(&self.implementations)?;
-        self.client
-            .upsert(<N::Row as Table>::NAME, *id.uuid(), cells)?;
+        self.stage_held().await?;
+        crate::writes::load_for_upsert(&self.client, table, id, &cells).await?;
+        self.client.upsert(table, *id.uuid(), cells)?;
         self.wrote.set(true);
         self.read_back(id).await
     }
 
     pub fn delete<T: Table>(&self, id: ObjectId) -> Result<()> {
-        self.client.delete(T::NAME, id)?;
-        self.wrote.set(true);
-        Ok(())
+        self.stage(
+            RowWrite::Delete,
+            T::NAME,
+            id,
+            Box::new(move |client| client.delete(T::NAME, id).map(drop)),
+            as_it_is,
+        )
     }
 
     /// Brings back a deleted row, as [`Jazz::restore`].
     pub async fn restore<T: Updatable>(&self, id: ObjectId) -> Result<T> {
-        self.client.restore(T::NAME, id, None)?;
-        self.wrote.set(true);
-        self.read_back(id).await
+        self.restore_cells(id, None).await
     }
 
     /// Brings back a deleted row with `new`'s values, as
@@ -127,11 +273,20 @@ impl Transaction {
         N::Row: Updatable,
     {
         let cells = new.into_cells(&self.implementations)?;
-        self.client.restore(
-            <N::Row as Table>::NAME,
-            id,
-            Some(cells.into_iter().collect()),
-        )?;
+        self.restore_cells(id, Some(cells.into_iter().collect()))
+            .await
+    }
+
+    async fn restore_cells<T: Updatable>(
+        &self,
+        id: ObjectId,
+        cells: Option<Vec<(String, jazz::tools::Value)>>,
+    ) -> Result<T> {
+        self.stage_held().await?;
+        self.client
+            .load_row_to_write(RowWrite::Restore, T::NAME, id)
+            .await?;
+        self.client.restore(T::NAME, id, cells)?;
         self.wrote.set(true);
         self.read_back(id).await
     }
@@ -151,6 +306,7 @@ impl Transaction {
     }
 
     pub(crate) async fn all_with<T: Row>(&self, query: Query<T>, tier: ReadTier) -> Result<Vec<T>> {
+        self.stage_held().await?;
         let opts = crate::handle::read_opts(&query, tier);
         let rows = self
             .client
@@ -250,19 +406,24 @@ impl Jazz {
                 wrote: Rc::new(Cell::new(false)),
                 implementations,
                 declarations,
+                held: Rc::default(),
             };
             let wrote = transaction.wrote.clone();
             let scoped = transaction.client.clone();
             let id = transaction.id;
             // The body runs inside the guard, so a panic rolls back too.
-            let outcome = std::panic::AssertUnwindSafe(async move { body(transaction).await })
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|panic| {
-                    Err(crate::Error::Panicked(crate::handle::panic_message(
-                        &*panic,
-                    )))
-                });
+            let outcome = std::panic::AssertUnwindSafe(async move {
+                let result = body(transaction.clone()).await?;
+                transaction.stage_held().await?;
+                Ok(result)
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|panic| {
+                Err(crate::Error::Panicked(crate::handle::panic_message(
+                    &*panic,
+                )))
+            });
             match outcome {
                 Ok(result) if wrote.get() || commit_read_only => {
                     let committed = if commit_read_only {
@@ -361,6 +522,7 @@ impl Jazz {
                     wrote: Rc::new(Cell::new(false)),
                     implementations,
                     declarations,
+                    held: Rc::default(),
                 };
                 Ok(OPEN.with(|open| {
                     let mut open = open.borrow_mut();
@@ -410,6 +572,19 @@ impl OpenTransaction {
             .await
     }
 
+    /// Stages `write` before it returns, loading the row it needs: the
+    /// caller awaits it, so it learns of a failure here.
+    pub(crate) async fn on_staging<F>(&self, write: F) -> Result<()>
+    where
+        F: FnOnce(&Transaction) -> Result<()> + Send + 'static,
+    {
+        self.on(move |tx| async move {
+            write(&tx)?;
+            tx.stage_held().await
+        })
+        .await
+    }
+
     pub async fn insert<N: Insert>(&self, new: N) -> Result<N::Row> {
         self.on(move |tx| async move { tx.insert(new) }).await
     }
@@ -427,8 +602,7 @@ impl OpenTransaction {
     }
 
     pub async fn update<U: Update>(&self, id: ObjectId, update: U) -> Result<()> {
-        self.on(move |tx| async move { tx.update(id, update) })
-            .await
+        self.on_staging(move |tx| tx.update(id, update)).await
     }
 
     pub async fn upsert<N: Insert>(&self, id: ObjectId, new: N) -> Result<N::Row>
@@ -440,7 +614,7 @@ impl OpenTransaction {
     }
 
     pub async fn delete<T: Table>(&self, id: ObjectId) -> Result<()> {
-        self.on(move |tx| async move { tx.delete::<T>(id) }).await
+        self.on_staging(move |tx| tx.delete::<T>(id)).await
     }
 
     pub async fn restore<T: Updatable>(&self, id: ObjectId) -> Result<T> {
@@ -457,13 +631,8 @@ impl OpenTransaction {
     {
         self.on(move |tx| async move {
             let cells = new.into_cells(&tx.implementations)?;
-            tx.client.restore(
-                <N::Row as Table>::NAME,
-                id,
-                Some(cells.into_iter().collect()),
-            )?;
-            tx.wrote.set(true);
-            tx.read_back(id).await
+            tx.restore_cells(id, Some(cells.into_iter().collect()))
+                .await
         })
         .await
     }
@@ -477,7 +646,7 @@ impl OpenTransaction {
         text: impl Into<String>,
     ) -> Result<()> {
         let (edited_from, text) = (edited_from.into(), text.into());
-        self.on(move |tx| async move { tx.edit_text(id, column, edited_from, text) })
+        self.on_staging(move |tx| tx.edit_text(id, column, edited_from, text))
             .await
     }
 
@@ -490,7 +659,7 @@ impl OpenTransaction {
         within: crate::Page,
         splices: Vec<crate::Splice>,
     ) -> Result<()> {
-        self.on(move |tx| async move { tx.splice(id, column, within, splices) })
+        self.on_staging(move |tx| tx.splice(id, column, within, splices))
             .await
     }
 
@@ -502,7 +671,7 @@ impl OpenTransaction {
         edits: impl IntoIterator<Item = (String, serde_json::Value)>,
     ) -> Result<()> {
         let edits: Vec<_> = edits.into_iter().collect();
-        self.on(move |tx| async move { tx.json_set(id, column, edits) })
+        self.on_staging(move |tx| tx.json_set(id, column, edits))
             .await
     }
 
@@ -535,6 +704,10 @@ impl OpenTransaction {
                             "the transaction is already committed or rolled back".into(),
                         )
                     })?;
+                if let Err(error) = tx.stage_held().await {
+                    let _ = tx.client.rollback_transaction(tx.id);
+                    return Err(error);
+                }
                 if tx.wrote.get() {
                     let committed = tx.client.commit_transaction(tx.id)?;
                     settle.settle(&client, Some(committed)).await

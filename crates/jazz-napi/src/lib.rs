@@ -3474,6 +3474,31 @@ impl NapiDb {
             .map_err(|error| napi::Error::from_reason(error.to_string()).into())
     }
 
+    /// Whether a write needs a row this client doesn't have and the server
+    /// may send (see `BindingHost::write_needs_row`).
+    #[napi(js_name = "writeNeedsRow")]
+    pub fn write_needs_row(
+        &self,
+        open_transaction_id: Option<String>,
+        kind: String,
+        table: String,
+        row_id: Uint8Array,
+        columns: Vec<String>,
+        options: Option<DeleteOptions>,
+    ) -> js::Result<bool> {
+        Ok(self
+            .binding()?
+            .write_needs_row(
+                open_transaction_id.as_deref(),
+                &kind,
+                &table,
+                &row_id,
+                &columns,
+                &delete_options(options),
+            )
+            .map_err(host_error)?)
+    }
+
     /// Ids of `table`'s rows with a write the server has neither accepted
     /// nor refused yet (recovered ones included), sorted.
     #[napi(js_name = "pendingUploadRows")]
