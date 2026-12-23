@@ -11305,7 +11305,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if !past {
             return Cow::Borrowed(read);
         }
-        let mut cut = Cut::at(through);
+        let mut cut = Cut {
+            kind: CutKind::Settled,
+            ..Cut::at(through)
+        };
         cut.extra = client
             .own_accepted
             .iter()
