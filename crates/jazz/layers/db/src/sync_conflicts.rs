@@ -198,7 +198,7 @@ fn predecessor_rejected() -> Error {
     Error::with_reason(
         ErrorCode::WriteRejected,
         Reason::PredecessorRejected,
-        "the write was built on a write the authority rejected",
+        "the write was built on a write the authority rejected or does not know",
     )
 }
 

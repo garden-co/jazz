@@ -4,7 +4,9 @@
 
 Text columns that merge no longer lose another user's words when two tabs of one browser edit the same text. It happened when one tab typed on top of an edit the other tab had just made, while the server was merging that edit with someone else's change: the second tab's edit then removed that change, with no error. Plain columns, counters and sets were not affected, and neither was the thin client.
 
-The fix is in the client; servers need no update. Words already lost are not restored. They are still in the row's history if the table keeps it, but the history of encrypted text can't be read back yet.
+The fix is in the client, and works with servers that aren't updated. One case needs the server update too: if a guest signs up while such an edit is waiting to upload, an older server refuses the edit with `predecessor_rejected`.
+
+Words already lost are not restored. They are still in the row's history if the table keeps it, but the history of encrypted text can't be read back yet.
 
 **An edit is now refused, instead of accepted, when the server no longer knows the other tab's edit it was made on:**
 
