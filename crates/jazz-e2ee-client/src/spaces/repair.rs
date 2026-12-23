@@ -34,7 +34,7 @@ use jazz_e2ee::protocol::space::members::DELIVERY_BATCH;
 use super::{ATTEMPTS, protocol_address};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
-use crate::state::{Collector, Repairable};
+use crate::state::{Collector, RepairState, Repairable, Report, db_address};
 
 /// Rows one repair transaction reads and rewrites (protocol §3.2).
 const REPAIR_BATCH: usize = DELIVERY_BATCH;
@@ -74,13 +74,25 @@ impl Drop for Collecting<'_> {
 impl E2eeClient {
     /// Whether this device holds a key of `space` that is `refused`.
     pub(crate) fn holds_refused_key(&self, space: &SpaceAddress) -> bool {
+        self.holds_marked_key(space, |mark| *mark == KeyMark::Refused)
+    }
+
+    /// Whether this device holds a key of `space` that is `refused`, or may
+    /// be: one whose creation is not settled.
+    pub(crate) fn may_need_repair(&self, space: &SpaceAddress) -> bool {
+        self.holds_marked_key(space, |mark| {
+            matches!(mark, KeyMark::Refused | KeyMark::Unpublished { .. })
+        })
+    }
+
+    fn holds_marked_key(&self, space: &SpaceAddress, marked: impl Fn(&KeyMark) -> bool) -> bool {
         self.shared
             .keys
             .borrow()
             .held
             .roots_of(space)
             .iter()
-            .any(|held| held.held().any(|(_, mark)| *mark == KeyMark::Refused))
+            .any(|held| held.held().any(|(_, mark)| marked(mark)))
     }
 
     /// Rewrites, under the space's real key, the cells of `space` that this
@@ -120,7 +132,13 @@ impl E2eeClient {
                 let keys = self.shared.keys.borrow();
                 matches!(keys.held.write_key(space, false), WriteChoice::Key(_))
             };
-            if !ready || !self.shared.keys.borrow().online {
+            if !ready {
+                let tables = self.tables_of(space);
+                self.tell_unreadable_to_others(db, space, &tables, RepairState::WaitingForKey)
+                    .await;
+                return Ok(written);
+            }
+            if !self.shared.keys.borrow().online {
                 return Ok(written);
             }
             // A rewrite seals like any write: a space whose mark this runtime
@@ -169,6 +187,14 @@ impl E2eeClient {
                                 .borrow_mut()
                                 .repair_refused
                                 .insert(space.clone());
+                            // The refusal says nothing of other tables' rows.
+                            self.tell_unreadable_to_others(
+                                db,
+                                space,
+                                &[table],
+                                RepairState::Refused,
+                            )
+                            .await;
                             return Err(ClientError::Database(error));
                         }
                         Err(error) => return Err(error),
@@ -192,7 +218,44 @@ impl E2eeClient {
         if self.shared.keys.borrow().repair_refused.contains(space) {
             return Ok(0);
         }
+        // A creation refused since the last write is settled here: the app
+        // may not write to the space again.
+        self.settle_creations(db, space, None).await?;
         self.repair(db, space).await
+    }
+
+    /// Tells the app which rows of `tables` in `space` no other device can
+    /// read, once per row and `repair` while the client runs. A failed read
+    /// of the store tells nothing: the next natural moment reads it again.
+    async fn tell_unreadable_to_others(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        tables: &[String],
+        repair: RepairState,
+    ) {
+        let mut noted = Repairable::new();
+        for table in tables {
+            if let Ok(found) = self.noted_rows(db, space, table).await {
+                noted.extend(found);
+            }
+        }
+        for ((table, id), (_, columns)) in noted {
+            self.shared.event(
+                format!(
+                    "row-unreadable-to-others:{}:{table}:{}",
+                    repair.as_str(),
+                    id.0
+                ),
+                Report::RowUnreadableToOthers {
+                    table,
+                    id,
+                    columns: columns.into_iter().collect(),
+                    space: db_address(space),
+                    repair,
+                },
+            );
+        }
     }
 
     /// The query for the rows of `table` that belong to `space`.
@@ -219,24 +282,32 @@ impl E2eeClient {
     ) -> Result<BTreeMap<String, Vec<RowUuid>>, ClientError> {
         let mut found: BTreeMap<String, Vec<RowUuid>> = BTreeMap::new();
         for table in self.tables_of(space) {
-            let collector = Collecting::start(&self.shared);
-            let prepared = db.prepare_query(&self.rows_of_space(&table, space)?)?;
-            db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly))
-                .await?;
-            let noted = collector.take();
-            let mut rows: Vec<RowUuid> = noted
-                .into_iter()
-                .filter(|((noted_table, _), (noted_space, _))| {
-                    *noted_table == table && noted_space == space
-                })
-                .map(|((_, row), _)| row)
-                .collect();
-            rows.sort();
+            let noted = self.noted_rows(db, space, &table).await?;
+            let rows: Vec<RowUuid> = noted.into_keys().map(|(_, row)| row).collect();
             if !rows.is_empty() {
                 found.insert(table, rows);
             }
         }
         Ok(found)
+    }
+
+    /// The rows of `table` in `space` with a cell under a refused creation's
+    /// key, each with those columns, as this device's own store shows them.
+    async fn noted_rows(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        table: &str,
+    ) -> Result<Repairable, ClientError> {
+        let collector = Collecting::start(&self.shared);
+        let prepared = db.prepare_query(&self.rows_of_space(table, space)?)?;
+        db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly))
+            .await?;
+        let mut noted = collector.take();
+        noted.retain(|(noted_table, _), (noted_space, _)| {
+            noted_table == table && noted_space == space
+        });
+        Ok(noted)
     }
 
     async fn repair_step(

@@ -187,6 +187,17 @@ pub enum Report {
         space: DbSpaceAddress,
         reason: String,
     },
+    /// A row whose `columns` this device wrote under the key of a creation
+    /// that did not become the space's (protocol §3.2), so that no other
+    /// device can read them. Told once per row and [`RepairState`] while the
+    /// client runs, and again after a restart if it still holds.
+    RowUnreadableToOthers {
+        table: String,
+        id: RowUuid,
+        columns: Vec<String>,
+        space: DbSpaceAddress,
+        repair: RepairState,
+    },
     /// Compaction retained deliveries because a recipient's account history
     /// could not be evaluated. Reported once per space and protocol reason.
     CompactionSkipped {
@@ -271,6 +282,27 @@ pub enum Report {
         space: DbSpaceAddress,
         code: UnreadableCode,
     },
+}
+
+/// What the repair of a row only this device can read waits for (protocol
+/// §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairState {
+    /// The device holds no real key of the space yet: it rewrites the row
+    /// once it does.
+    WaitingForKey,
+    /// The authority refused the rewrite: the app's rules do not let this
+    /// account update the row. The device tries again after a restart.
+    Refused,
+}
+
+impl RepairState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitingForKey => "waiting-for-key",
+            Self::Refused => "refused",
+        }
+    }
 }
 
 /// A read left out a row because the version its cell names is not held:
