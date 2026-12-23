@@ -23,8 +23,8 @@ use jazz::query::Query;
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{
-    ColumnDescriptor, ColumnMergeStrategy, ColumnType, RowDescriptor, Schema, TableName,
-    TableSchema,
+    ColumnDescriptor, ColumnMergeStrategy, ColumnType, HistoryRetention, RowDescriptor, Schema,
+    TableName, TableSchema,
 };
 
 fn text(name: &str, merge: Option<ColumnMergeStrategy>) -> ColumnDescriptor {
@@ -151,8 +151,13 @@ fn config(schema: JazzSchema, node: NodeUuid) -> DbConfig {
 
 /// The authority's file, opened under its genesis as a server core opens it.
 fn core_at(path: &Path) -> Db {
+    core_on(&genesis(), path)
+}
+
+/// [`core_at`] for an app whose first version is `genesis`.
+fn core_on(genesis: &JazzSchema, path: &Path) -> Db {
     let core = block_on(Db::open_at(
-        config(genesis(), server_node(0xc0)),
+        config(genesis.clone(), server_node(0xc0)),
         path,
         FileOptions::default(),
     ))
@@ -570,4 +575,169 @@ fn a_restarted_core_still_takes_counter_inserts_and_g_set_updates() {
     pump(&[&core], &alice);
     let rejections = alice.take_upstream_rejections();
     assert!(rejections.is_empty(), "{rejections:?}");
+}
+
+/// A version of `notes(title, body)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notes {
+    /// Without `body`.
+    Titles,
+    /// `body` merges text, and the table keeps its history.
+    Merging,
+    /// `body` does not merge, and the table keeps its latest version only.
+    Latest,
+}
+
+fn notes(version: Notes) -> JazzSchema {
+    let mut columns = vec![text("title", None)];
+    match version {
+        Notes::Titles => {}
+        Notes::Merging => {
+            columns.push(text("body", Some(ColumnMergeStrategy::Markdown)).nullable());
+        }
+        Notes::Latest => columns.push(text("body", None).nullable()),
+    }
+    let (name, mut notes) = table("notes", columns);
+    if version == Notes::Latest {
+        notes.history = HistoryRetention::Latest;
+    }
+    compile_schema(&Schema::from([(name, notes)]))
+}
+
+/// A text merge does not reach a table some version keeps latest-only: such
+/// a table holds no chunked value, and a merging column chunks texts from
+/// 4 KB on, so the core would refuse texts its latest-only version takes.
+/// A 10 KB insert, an update to one, and edits of one stored in chunks
+/// before the table was latest-only are accepted and read back, whichever
+/// version came first, on a running core and after a restart. Where the
+/// genesis itself merges, the core refuses them, as it always did.
+///
+/// ```text
+/// core(genesis) ── admit merging, latest-only (either order) ── 10 KB texts ──► taken
+///                                                  restart  ── 10 KB texts ──► taken (was: refused)
+/// ```
+#[test]
+fn a_text_merge_leaves_a_latest_only_table_s_long_texts_alone() {
+    use Notes::{Latest, Merging, Titles};
+    let long = "word ".repeat(2_000);
+    for (declared, taken) in [
+        (&[Titles, Merging, Latest][..], true),
+        (&[Titles, Latest, Merging], true),
+        (&[Latest, Merging], true),
+        (&[Merging, Latest], false),
+    ] {
+        let versions: Vec<_> = declared.iter().map(|version| notes(*version)).collect();
+        let steps: Vec<_> = declared
+            .windows(2)
+            .zip(versions.windows(2))
+            .map(|(declared, pair)| {
+                let mut step = TableLens {
+                    source_table: "notes".into(),
+                    target_table: "notes".into(),
+                    ops: Vec::new(),
+                };
+                if declared[0] == Titles {
+                    step.ops.push(LensOp::AddColumn {
+                        column: "body".into(),
+                        default: Value::Nullable(None),
+                    });
+                }
+                let (from, to) = (pair[0].version_id(), pair[1].version_id());
+                MigrationLens::new(from, to, vec![step]).unwrap()
+            })
+            .collect();
+        let admit = |core: &Db, at: usize| {
+            let lens = std::slice::from_ref(&steps[at - 1]);
+            block_on(core.admit_schema_with_lenses(versions[at].clone(), lens)).unwrap();
+        };
+        let latest = declared.iter().position(|v| *v == Latest).unwrap();
+        let open = |core: &Db, at: usize| {
+            let node = next_node();
+            let config = config(versions[at].clone(), node)
+                .with_migrations(versions[..at].to_vec(), steps[..at].to_vec());
+            let db = block_on(Db::open(config)).unwrap();
+            db.track_upstream_rejections();
+            let up = connect_deployed(&db, core, &versions[at]);
+            pump(&[core], &db);
+            let all = db.prepare_query(&Query::from("notes")).unwrap();
+            let held = block_on(db.subscribe(&all, ReadOpts::default())).unwrap();
+            pump(&[core], &db);
+            Client {
+                db,
+                _up: up,
+                _held: vec![held],
+            }
+        };
+        // Whether the core took what `client` wrote last.
+        let settled = |core: &Db, client: &Client| {
+            pump(&[core], &client.db);
+            let rejections = client.db.take_upstream_rejections();
+            for rejection in &rejections {
+                let message = format!("{rejection:?}");
+                assert!(message.contains("latest-only table"), "{message}");
+            }
+            rejections.is_empty()
+        };
+        let insert = |client: &Client, body: &str| {
+            let title = Value::String("a".to_owned());
+            let row = BTreeMap::from([("title".to_owned(), title), cell("notes", "body", body)]);
+            block_on(client.db.insert("notes", row, InsertOptions::default()))
+                .unwrap()
+                .row_uuid()
+        };
+        let update = |client: &Client, row: RowUuid, body: &str| {
+            let cells = BTreeMap::from([cell("notes", "body", body)]);
+            block_on(client.db.update("notes", row, cells, Default::default())).unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut core = Some(core_on(&versions[0], &path));
+        // Stored in chunks where the version before latest-only merges.
+        let writer = match latest.checked_sub(1) {
+            Some(before) if declared[before] == Merging => before,
+            _ => latest,
+        };
+        let chunked = {
+            let core = core.as_ref().unwrap();
+            for at in 1..=writer {
+                admit(core, at);
+            }
+            let client = open(core, writer);
+            let rows = [(); 2].map(|()| insert(&client, &long));
+            assert!(settled(core, &client));
+            for at in writer + 1..versions.len() {
+                admit(core, at);
+            }
+            rows
+        };
+        for life in 0..2 {
+            let label = format!("{declared:?}, life {life}");
+            let core = core.take().unwrap_or_else(|| core_on(&versions[0], &path));
+            let client = open(&core, latest);
+            let edited = format!("{long}, edited");
+            for row in chunked {
+                let body = read(&client.db, "notes", "body", row);
+                assert!(body.starts_with(&long), "{label}: a chunked text reads");
+            }
+            update(&client, chunked[life], &edited);
+            assert_eq!(
+                settled(&core, &client),
+                taken,
+                "{label}: edits a chunked text"
+            );
+            let short = insert(&client, "short");
+            assert!(settled(&core, &client), "{label}: inserts a short text");
+            update(&client, short, &long);
+            assert_eq!(settled(&core, &client), taken, "{label}: updates to 10 KB");
+            let inserted = insert(&client, &long);
+            assert_eq!(settled(&core, &client), taken, "{label}: inserts 10 KB");
+            if taken {
+                let joined = open(&core, latest);
+                for (row, body) in [(chunked[life], &edited), (short, &long), (inserted, &long)] {
+                    assert_eq!(&read(&joined.db, "notes", "body", row), body, "{label}");
+                }
+            }
+        }
+    }
 }
