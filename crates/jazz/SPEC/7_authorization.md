@@ -436,11 +436,11 @@ deleted, as a no-op, if the writer's delete policy passes either
   delete a project together with its memberships, the second is accepted too.
 
 Otherwise it is denied like the delete of a missing row. The earlier state
-counts only while it cannot grant more than it did then. Truncation and erasure
-(ch. 4 §4.10, §4.11) leave rows out of past states, so the policy must be one
-that added rows can only turn from denied to allowed, and neither the row's
-table nor one the policy reads may be latest-only (`INV-HIST-27`). An erased row
-is refused as before.
+counts only while it cannot grant more than it did then. Neither the row's table
+nor one the policy reads may be latest-only (`INV-HIST-27`). A truncation or
+erasure (ch. 4 §4.10, §4.11) after the deletion leaves rows out of that state: if
+a table the policy reads had one, the state counts only for a policy that added
+rows can only turn from denied to allowed. An erased row is refused as before.
 
 **Rows on several branches.** A write that names no branch, to a row that exists
 on several, asks the writer for a branch only if the writer may read the row on

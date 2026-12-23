@@ -59,7 +59,18 @@ fn listed(table: &str, column: &str) -> PolicyExpr {
     }
 }
 
-/// A project's members delete it, its members and its tasks. `boards` are
+/// What the project a link names in `identifier` grants.
+fn inherits_from(operation: Operation) -> PolicyExpr {
+    PolicyExpr::InheritsFrom {
+        operation,
+        table_column: "scopeId".to_owned(),
+        id_column: "identifier".to_owned(),
+        tables: vec!["projects".to_owned()],
+        branch_column: None,
+    }
+}
+
+/// A project's members delete it, its members, tasks and links. `boards` are
 /// deleted by anyone who isn't in `bans`. `pages`, on branches, and `logs`
 /// are for whoever wrote them.
 fn schema() -> JazzSchema {
@@ -95,6 +106,17 @@ fn schema() -> JazzSchema {
                             .with_select(PolicyExpr::inherits(Operation::Select, "project"))
                             .with_insert(PolicyExpr::True)
                             .with_delete(PolicyExpr::inherits(Operation::Delete, "project")),
+                    ),
+            )
+            .table(
+                TableSchemaBuilder::new("links")
+                    .column("scopeId", ColumnType::Uuid)
+                    .fk_column("identifier", "projects")
+                    .policies(
+                        TablePolicies::new()
+                            .with_select(inherits_from(Operation::Select))
+                            .with_insert(PolicyExpr::True)
+                            .with_delete(inherits_from(Operation::Delete)),
                     ),
             )
             .table(
@@ -164,6 +186,7 @@ fn row(n: u8) -> RowUuid {
 
 const PROJECT: u8 = 0x10;
 const TASK: u8 = 0x20;
+const LINK: u8 = 0x21;
 const ALICE_IN: u8 = 0x31;
 const BOB_IN: u8 = 0x32;
 const MISSING: u8 = 0x99;
@@ -194,16 +217,30 @@ fn put<const N: usize>(db: &Db, table: &str, id: u8, values: [(&str, Value); N])
     block_on(db.insert(table, cells(values), at(row(id)))).unwrap();
 }
 
+fn set_account(db: &Db, table: &str, id: u8, who: AuthorSubject) {
+    let values = cells([("account", account(who))]);
+    block_on(db.update(table, row(id), values, Default::default())).unwrap();
+}
+
 fn remove(db: &Db, table: &str, id: u8) {
     block_on(db.delete(table, row(id), Default::default())).unwrap();
 }
 
-/// The authority with a project, its task, and Alice and Bob as members.
+/// The authority with a project, its task and link, and Alice and Bob as members.
 fn project() -> Db {
     let server = authority();
     put(&server, "projects", PROJECT, [("title", text("p"))]);
     let of = || Value::Uuid(row(PROJECT).0);
     put(&server, "tasks", TASK, [("project", of())]);
+    let scope = block_on(server.table_identity("projects"))
+        .unwrap()
+        .unwrap();
+    put(
+        &server,
+        "links",
+        LINK,
+        [("scopeId", Value::Uuid(scope.0)), ("identifier", of())],
+    );
     for (id, who) in [(ALICE_IN, alice()), (BOB_IN, bob())] {
         put(
             &server,
@@ -362,14 +399,15 @@ fn a_transaction_does_not_vouch_for_its_own_repeated_delete() {
     );
 }
 
-/// Alice and Bob each delete the project with its task and its members, in
-/// one transaction, offline: whichever arrives second finds its access
+/// Alice and Bob each delete the project with its task, link and members,
+/// in one transaction, offline: whichever arrives second finds its access
 /// deleted. Both apply, whatever the order of their deletes, with Bob's
 /// other write.
 #[test]
 fn two_members_delete_a_project_with_what_grants_them_access() {
     let forward = [
         ("tasks", TASK),
+        ("links", LINK),
         ("projects", PROJECT),
         ("members", ALICE_IN),
         ("members", BOB_IN),
@@ -394,7 +432,7 @@ fn two_members_delete_a_project_with_what_grants_them_access() {
         bob.connect(&server);
         bob.verdict(&server, tx).unwrap();
         assert_eq!(count(&server, "logs"), 1);
-        for table in ["projects", "tasks", "members"] {
+        for table in ["projects", "tasks", "links", "members"] {
             assert_eq!(count(&server, table), 0, "{table}");
         }
     }
@@ -474,24 +512,61 @@ fn truncated_history_grants_nothing() {
     }
 }
 
-/// Bob was banned from the board before it was deleted. Erasing the ban
-/// must not make him look allowed back then once he is banned again.
-#[test]
-fn a_past_state_with_rows_erased_grants_nothing() {
+/// The server with a deleted board, and Bob banned from it, before or after
+/// it was deleted.
+fn board(banned_before: bool) -> Db {
     let server = authority();
-    let ban = [
-        ("project", Value::Uuid(row(PROJECT).0)),
-        ("account", account(bob())),
-    ];
+    let ban = |server: &Db, id| {
+        put(
+            server,
+            "bans",
+            id,
+            [
+                ("project", Value::Uuid(row(PROJECT).0)),
+                ("account", account(bob())),
+            ],
+        );
+    };
     put(&server, "boards", PROJECT, [("title", text("b"))]);
-    put(&server, "bans", 1, ban.clone());
+    if banned_before {
+        ban(&server, 1);
+    }
     remove(&server, "boards", PROJECT);
-    put(&server, "bans", 2, ban);
+    ban(&server, 2);
     block_on(server.tick()).unwrap();
+    server
+}
+
+/// A policy that denies by what exists counts as it was then too.
+#[test]
+fn a_ban_counts_if_it_was_there_when_the_board_was_deleted() {
+    for banned_before in [false, true] {
+        let server = board(banned_before);
+        let bob = Device::new(1, bob(), &server);
+        let answer = bob.deletes(&server, &[("boards", PROJECT)]);
+        assert_eq!(answer.is_err(), banned_before, "{answer:?}");
+    }
+}
+
+/// Erasing Bob's ban, or truncating its history, since the board was
+/// deleted must not make him look allowed back then.
+#[test]
+fn a_past_state_with_rows_removed_grants_nothing() {
+    let server = board(true);
     block_on(server.erase_rows("bans", &[row(1)])).unwrap();
     block_on(server.tick()).unwrap();
-
     let bob = Device::new(1, bob(), &server);
+    let refused = bob.deletes(&server, &[("boards", PROJECT)]).unwrap_err();
+    assert!(refused.is_authorization_denied(), "{refused:?}");
+
+    let server = board(true);
+    for step in 0..2 {
+        set_account(&server, "bans", 1, if step == 0 { eve() } else { alice() });
+        block_on(server.tick()).unwrap();
+        block_on(server.truncate_history("bans", &[row(1)])).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    let bob = Device::new(1, bob.author, &server);
     let refused = bob.deletes(&server, &[("boards", PROJECT)]).unwrap_err();
     assert!(refused.is_authorization_denied(), "{refused:?}");
 }

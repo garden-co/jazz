@@ -8255,10 +8255,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// just before the row was deleted, so that of two transactions deleting
     /// a row with what grants access to it, the later one applies too.
     ///
-    /// The past state counts only if it can't grant more than it did then:
-    /// history may have been truncated or erased since, which leaves rows
-    /// out of it, so the policy must be monotone, and a latest-only table
-    /// answers no past read (`INV-HIST-27`).
+    /// The past state counts only if it can't grant more than it did then. A
+    /// truncation or erasure since leaves rows out of it, which only a
+    /// monotone policy survives, and a latest-only table answers no past
+    /// read (`INV-HIST-27`).
     async fn may_delete_again(
         &self,
         write: &WriteTable,
@@ -8274,11 +8274,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(true);
         }
-        if self.latest_only(&write.table.stored)
-            || !source.policy(Operation::Delete).is_none_or(|policy| {
-                policy_is_monotone(policies, source, policy, &mut BTreeSet::new())
-            })
-        {
+        if self.latest_only(&write.table.stored) {
             return Ok(false);
         }
         let history = quote(&format!("{}__h", write.table.stored));
@@ -8318,15 +8314,46 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         };
         let session = self.session_of(author);
         let before = Cut::at(Pos::from_t(deletion - 1));
-        let mut answers = true;
+        let mut read = BTreeSet::new();
         let held = self
             .holds_as_of(policies, source, row, key, Some(before), |ctx| {
                 let policy = ctx.operation_policy(source, Operation::Delete, "a", &session)?;
-                answers = !ctx.tables.iter().any(|table| self.latest_only(table));
+                read.clone_from(&ctx.tables);
                 Ok(policy)
             })
             .await?;
-        Ok(held && answers)
+        if !held || read.iter().any(|table| self.latest_only(table)) {
+            return Ok(false);
+        }
+        let monotone = source.policy(Operation::Delete).is_none_or(|policy| {
+            policy_is_monotone(policies, source, policy, &mut BTreeSet::new())
+        });
+        if monotone {
+            return Ok(true);
+        }
+        for table in &read {
+            if self.history_removed_since(table, deletion).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether a truncation or an erasure at `since` or later may have
+    /// removed versions of stored table `table`: each leaves its mark on the
+    /// row's current version (see [`row_history`]).
+    async fn history_removed_since(&self, table: &str, since: i64) -> Result<bool, Error> {
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE _clock >= ?1 \
+             AND (_state & {}) <> 0)",
+            quote(table),
+            STATE_HISTORY_DROPPED | STATE_PURGED
+        );
+        self.conn
+            .cached_row(&sql, crate::storage::params![since], |r| r.get::<_, i64>(0))
+            .await
+            .map(|found| found != 0)
+            .map_err(storage)
     }
 
     /// Resolve which stored row a patch-style write addresses.
