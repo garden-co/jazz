@@ -100,8 +100,8 @@ const DEFAULT_PAGE_SIZE = 25;
 // refuses to open an app that declares it without: no table opens, encrypted or not.
 const ENCRYPTED_APP_IN_OVERLAY =
   "This app has encrypted columns, so the Inspector can't show its rows inside the page, " +
-  "not even those of tables without encrypted columns. To browse the tables without encrypted " +
-  "columns, open your backend's Inspector page, by default at /jazz/inspect/.";
+  "not even those of tables without encrypted columns. Your backend's Inspector page, by default " +
+  "at /jazz/inspect/, shows every table, with encrypted values marked as encrypted.";
 const EMPTY_ROWS: DynamicTableRow[] = [];
 const CELL_UPDATE_ANIMATION_MS = 1_200;
 const ROW_ADDED_ANIMATION_MS = 2_000;
