@@ -253,11 +253,12 @@ class JazzSessionTest {
     fun a_sessions_client_leaves_signing_in_and_out_to_the_session(): Unit = runBlocking {
         val session = open(FakeSession())
         val client = session.client()
-        assertFailsWith<JazzException.Refused> { client.signOut() }
-        assertFailsWith<JazzException.Refused> { client.link("token") }
+        assertFailsWith<JazzException.NotSupported> { client.signOut() }
+        assertFailsWith<JazzException.NotSupported> { client.link("token") }
         assertFailsWith<JazzException.Refused> { client.deleteClientStorage() }
-        // Still usable.
+        // Both still usable.
         assertEquals(emptyList(), client.all(query))
+        assertEquals(SessionSnapshot.Status.Ready, session.snapshot().status)
         session.closeAndWait()
     }
 
