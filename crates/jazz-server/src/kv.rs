@@ -14,6 +14,8 @@
 use std::sync::{Arc, mpsc};
 
 use crate::portable::accounts::{self, RegistryError};
+use crate::portable::device_account_keys;
+use crate::portable::encryption_settings;
 use jazz::account_registry::{Assignment, Principal};
 use jazz::db::Error;
 use jazz::host::HostReader;
@@ -31,6 +33,22 @@ pub(crate) trait CommittedReader: Send + Sync {
         &self,
         principal: &Principal,
     ) -> Result<Result<Option<u64>, RegistryError>, Error>;
+    fn device_account_key(
+        &self,
+        subject: &str,
+    ) -> Result<Result<Option<device_account_keys::PublishedKey>, RegistryError>, Error>;
+    fn device_account_key_counts(
+        &self,
+    ) -> Result<Result<device_account_keys::KeyCounts, RegistryError>, Error>;
+    fn classical_keys(
+        &self,
+    ) -> Result<Result<device_account_keys::ClassicalKeys, RegistryError>, Error>;
+    fn encryption_settings(
+        &self,
+    ) -> Result<Result<encryption_settings::EncryptionSettings, RegistryError>, Error>;
+    fn device_account_stage(
+        &self,
+    ) -> Result<Result<device_account_keys::StageSummary, RegistryError>, Error>;
     #[cfg(test)]
     fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error>;
     #[cfg(test)]
@@ -57,6 +75,40 @@ impl<C: jazz::storage::SqlConnection + Send> CommittedReader for HostReader<C> {
                 s, principal,
             )))
         })
+    }
+    fn device_account_key(
+        &self,
+        subject: &str,
+    ) -> Result<Result<Option<device_account_keys::PublishedKey>, RegistryError>, Error> {
+        self.sql(|s| {
+            Ok(jazz::db::block_on(device_account_keys::published_key(
+                s, subject,
+            )))
+        })
+    }
+    fn device_account_key_counts(
+        &self,
+    ) -> Result<Result<device_account_keys::KeyCounts, RegistryError>, Error> {
+        self.sql(|s| Ok(jazz::db::block_on(device_account_keys::counts(s))))
+    }
+    fn classical_keys(
+        &self,
+    ) -> Result<Result<device_account_keys::ClassicalKeys, RegistryError>, Error> {
+        self.sql(|s| Ok(jazz::db::block_on(device_account_keys::classical_keys(s))))
+    }
+    fn encryption_settings(
+        &self,
+    ) -> Result<Result<encryption_settings::EncryptionSettings, RegistryError>, Error> {
+        self.sql(|s| {
+            Ok(jazz::db::block_on(
+                encryption_settings::encryption_settings(s),
+            ))
+        })
+    }
+    fn device_account_stage(
+        &self,
+    ) -> Result<Result<device_account_keys::StageSummary, RegistryError>, Error> {
+        self.sql(|s| Ok(jazz::db::block_on(device_account_keys::stage_summary(s))))
     }
     #[cfg(test)]
     fn get(&self, table: HostTable, key: &[u8]) -> Result<Option<Vec<u8>>, Error> {
@@ -143,11 +195,25 @@ impl HostKv {
     /// job. This waits for an open write rather than reading through a
     /// second connection, which can be locked out on a memory store.
     /// `queued` runs once the read is queued on the store's thread.
-    pub(crate) fn all_on_store(&self, queued: impl FnOnce()) -> KvResult<Vec<HostPair>> {
-        self.call_queued(
-            move |tables, table| jazz::db::block_on(tables.host_prefix(table, &[])),
-            queued,
-        )
+    ///
+    /// Awaited, not blocked on: callers run on the server's request
+    /// threads, and the store's thread can be busy for as long as its
+    /// slowest job (a cold query waiting on storage IO). Blocking a request
+    /// thread for that long holds back everything else it would serve, on a
+    /// one-vCPU core even WebSocket upgrades and `/health`.
+    pub(crate) async fn all_on_store(&self, queued: impl FnOnce()) -> KvResult<Vec<HostPair>> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let table = self.table;
+        self.store.send(Box::new(move |tables| {
+            let _ = reply.send(
+                jazz::db::block_on(tables.host_prefix(table, &[]))
+                    .map_err(|error| error.to_string()),
+            );
+        }))?;
+        queued();
+        answer
+            .await
+            .map_err(|_| "server store closed before answering".to_owned())?
     }
 
     /// Write `value` at `key` unless a value is there already: the value

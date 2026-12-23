@@ -9,7 +9,8 @@
 mod account_crypto;
 mod account_session;
 pub use account_crypto::{
-    jazz_native_relay_account_secret, jazz_native_relay_mint_local_first_token,
+    jazz_native_relay_account_secret, jazz_native_relay_mint_local_first_composite_token,
+    jazz_native_relay_mint_local_first_token,
 };
 pub use account_session::{
     jazz_native_relay_host_lease_attach_account_schema_json,
@@ -22,7 +23,10 @@ mod foreground_readiness;
 mod node_lease;
 mod relay;
 mod text_anchors;
-pub use relay::*;
+use relay::*;
+pub use relay::{
+    NativeRelay, NativeRelayClient, NativeRelayWire, RelayError, RelayOpenConfig, RelayScope,
+};
 pub use text_anchors::jazz_native_relay_text_anchors;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,7 +85,7 @@ const NATIVE_RELAY_ADMISSION_MAX_BYTES: usize = 1024 * 1024;
 /// JNI/Swift wrappers carry these postcard bytes unchanged; query, mutation,
 /// and row semantics remain absent.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
-pub enum RelayCommandRequest {
+enum RelayCommandRequest {
     Probe,
     Open {
         supported_abi_minimum: u16,
@@ -125,17 +129,28 @@ pub enum RelayCommandRequest {
     Diagnostics {
         relay: u64,
     },
+    /// Report the wire features the host negotiated with the server on the
+    /// upstream it carries. Until then they are unknown: the relay tells its
+    /// clients no encryption stage it has not heard from the server. Report
+    /// once frames have crossed the upstream ([`Self::SendRelayFrame`],
+    /// [`Self::ReceiveRelayFrames`]): it is refused while the relay has no
+    /// upstream its host carries. Last, so the earlier commands keep their
+    /// postcard tags.
+    SetRelayFeatures {
+        relay: u64,
+        features: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct RelayScopeRequest {
+struct RelayScopeRequest {
     pub app_namespace: String,
     pub storage_namespace: String,
     pub auth_scope: Option<String>,
 }
 
 /// Normalized configuration admitted internally after the strict trusted JSON
-/// boundary. It is deliberately not a [`RelayCommandRequest`] variant.
+/// boundary. It is deliberately not a `RelayCommandRequest` variant.
 #[derive(Clone, Debug, PartialEq)]
 struct RelayScopeAdmissionRequest {
     pub scope: RelayScopeRequest,
@@ -325,9 +340,9 @@ impl From<RelayScopeRequest> for RelayScope {
     }
 }
 
-/// Codec-owned response for [`RelayCommandRequest`].
+/// Codec-owned response for `RelayCommandRequest`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub enum RelayCommandResponse {
+enum RelayCommandResponse {
     Probe {
         abi_version: u16,
     },
@@ -353,7 +368,7 @@ pub enum RelayCommandResponse {
 
 /// Commands for one opaque in-memory foreground `Db`.
 ///
-/// This is intentionally a separate vocabulary from [`RelayCommandRequest`]:
+/// This is intentionally a separate vocabulary from `RelayCommandRequest`:
 /// relay commands own persistent-relay lifecycle and peer frames, while these
 /// commands own the existing byte-oriented `NativeDb` surface for one UI
 /// runtime. Both are postcard and are versioned by [`NATIVE_RELAY_ABI_V1`].
@@ -834,6 +849,15 @@ pub enum ForegroundDbCommandResponse {
         reason: String,
         scope_id: String,
         identifier: String,
+    },
+    /// [`Self::ReportedRows`] for a read as of a past time: the authority
+    /// position it was answered at (a hybrid-clock timestamp), then its rows
+    /// and the rows it left out (`"[]"` when none). Appended last so the
+    /// earlier responses keep their bytes.
+    PastRows {
+        answered_at: u64,
+        rows: Vec<u8>,
+        unreadable_json: String,
     },
 }
 
@@ -1655,6 +1679,15 @@ impl NativeRelayHost {
                     .relay
                     .wire()
                     .and_then(|wire| wire.push_inbound_encoded(&frame))
+                    .map_err(relay_status)?;
+                Ok(RelayCommandResponse::Pumped)
+            }
+            RelayCommandRequest::SetRelayFeatures { relay, features } => {
+                self.relays
+                    .get(&relay)
+                    .ok_or(JazzNativeRelayStatus::InvalidHandle)?
+                    .relay
+                    .set_upstream_features(features)
                     .map_err(relay_status)?;
                 Ok(RelayCommandResponse::Pumped)
             }
@@ -2797,8 +2830,8 @@ fn lock_host(
 
 /// Execute one codec-owned native relay command.
 ///
-/// `request` is a complete postcard [`RelayCommandRequest`]. On `Ok`, `out`
-/// receives Rust-owned postcard [`RelayCommandResponse`] bytes. On any error,
+/// `request` is a complete postcard `RelayCommandRequest`. On `Ok`, `out`
+/// receives Rust-owned postcard `RelayCommandResponse` bytes. On any error,
 /// `out` is reset to an empty buffer. This function has no storage side effects
 /// until a future command explicitly defines them. `out` must already be empty
 /// or freed before reuse; resetting an owned buffer would lose its allocation.
@@ -2969,7 +3002,7 @@ pub unsafe extern "C" fn jazz_native_relay_host_execute(
 
 /// Admit one complete trusted scope described as strict JSON by Kotlin or
 /// Swift/Objective-C. This is intentionally a separate platform-only entry
-/// point: generic JavaScript `execute` accepts only [`RelayCommandRequest`]
+/// point: generic JavaScript `execute` accepts only `RelayCommandRequest`
 /// and can never carry paths, schema, claims, or bearer credentials.
 ///
 /// The returned bytes are exactly one random 256-bit capability. They are
@@ -3086,7 +3119,7 @@ pub unsafe extern "C" fn jazz_native_relay_host_revoke_scope_capability(
 /// Open one actual memory-only foreground client from a trusted 32-byte
 /// admission capability.
 ///
-/// This is intentionally not expressible through [`RelayCommandRequest`]: a
+/// This is intentionally not expressible through `RelayCommandRequest`: a
 /// foreground factory may carry the opaque capability, but it must never be
 /// able to smuggle one into the generic JavaScript command channel. The output
 /// is an opaque host-local handle, not a Rust `Db` pointer. The foreground
@@ -3256,7 +3289,7 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_set_foreground_wake_callba
 /// This is the shared native database-command seam for RN, Swift, and Kotlin:
 /// the platform binding only copies bytes in/out, while Rust owns the handle,
 /// scheduling, and core operation. It is deliberately *not* reachable through
-/// [`RelayCommandRequest`] or the public relay TurboModule command API.
+/// `RelayCommandRequest` or the public relay TurboModule command API.
 ///
 /// # Safety
 /// `lease` must be live, `foreground` must be an opaque handle returned by an

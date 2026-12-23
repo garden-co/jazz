@@ -695,8 +695,29 @@ pub fn staleness(
         // A change of single-column indexes changes the schema's hash, not
         // its version or its rows (#5494): regenerating is enough.
         let to = app.compiled.current_schema();
-        if differs_only_in_indexes(&recorded.current_schema, to) {
+        if !needs_new_version(&recorded.current_schema, to) {
             check_index_transition(&recorded, to, app.compiled.current_entries())?;
+            return Ok(Some(Staleness::OutOfDate));
+        }
+        // The bindings' version is one of the history's but for single-column
+        // indexes, so the history leads on from it already (#6792).
+        let declared = |hash: &SchemaHash| {
+            let versions = app.compiled.encryption.as_ref();
+            versions
+                .and_then(|versions| versions.entries(&hash.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        if let Some((hash, schema)) = app.compiled.schemas.iter().find(|(hash, schema)| {
+            !needs_new_version(&recorded.current_schema, schema)
+                && declared(hash) == recorded.encryption
+        }) {
+            let known = Recorded {
+                current: *hash,
+                current_schema: schema.clone(),
+                ..recorded
+            };
+            check_recorded_transition(&known, &app.compiled)?;
             return Ok(Some(Staleness::OutOfDate));
         }
         return Ok(Some(Staleness::SchemaChanged));
@@ -714,7 +735,7 @@ pub fn staleness(
 /// not hashes). Single-column indexes keep the version; a composite index is
 /// part of it (`tests/composite_indexes.rs`), so a composite change still
 /// needs its (empty) migration.
-pub(crate) fn differs_only_in_indexes(from: &Schema, to: &Schema) -> bool {
+fn differs_only_in_indexes(from: &Schema, to: &Schema) -> bool {
     let version = |schema: &Schema| {
         jazz::schema::JazzSchema::new(schema)
             .ok()
@@ -723,6 +744,26 @@ pub(crate) fn differs_only_in_indexes(from: &Schema, to: &Schema) -> bool {
     without_indexes(from) == without_indexes(to)
         && version(from).is_some()
         && version(from) == version(to)
+}
+
+/// Whether an app going from `from` to `to` needs a new schema version: the
+/// one rule `generate` and `migrations create` share, so that one can't ask
+/// for a migration the other says isn't needed. Stricter than a
+/// deployment's `schemas_are_compatible`, which asks only whether rows pass
+/// unchanged: a composite index, history retention, a merge strategy, the
+/// column order or a default changes the version and keeps the rows.
+pub fn needs_new_version(from: &Schema, to: &Schema) -> bool {
+    SchemaHash::compute(from) != SchemaHash::compute(to) && !differs_only_in_indexes(from, to)
+}
+
+/// [`needs_new_version`] of two schemas in the engine's JSON form
+/// (`{ "tables": … }`).
+pub fn needs_new_version_json(from_json: &[u8], to_json: &[u8]) -> Result<bool, CodegenError> {
+    let read = |json: &[u8]| {
+        serde_json::from_slice::<Schema>(json)
+            .map_err(|error| CodegenError::new(format!("not an engine schema: {error}")))
+    };
+    Ok(needs_new_version(&read(from_json)?, &read(to_json)?))
 }
 
 /// `schema` with every table's indexes removed.

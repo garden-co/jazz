@@ -17,11 +17,17 @@ pub mod auth_admission;
 mod core;
 #[cfg(feature = "native")]
 mod host;
+#[cfg(feature = "native")]
+mod read_workers;
 mod thin;
 
 pub use core::ServerCore;
 #[cfg(feature = "native")]
 pub use host::*;
+#[cfg(feature = "native")]
+pub(crate) use read_workers::most_open_read_workers;
+#[cfg(feature = "native")]
+pub use read_workers::{ReadWorkers, ReadWorkersState, ReadWorkersUsage};
 pub use thin::{ThinRegistration, ThinRegistrationObserver};
 
 use std::cell::RefCell;
@@ -120,6 +126,16 @@ pub struct StorageConfig {
     blobs: Blobs,
     /// The store thread's stack, if not Rust's default for spawned threads.
     store_stack: Option<usize>,
+    /// The read workers a persistent store runs beside its store thread.
+    #[cfg(feature = "native")]
+    read_workers: ReadWorkers,
+    /// How they trade memory for reads.
+    #[cfg(feature = "native")]
+    read_tuning: read_workers::ReadWorkerTuning,
+    /// Whether a memory governor can shed its read workers (see
+    /// [`ReadWorkers::count_without_governor`]).
+    #[cfg(feature = "native")]
+    governed: bool,
 }
 
 /// Where the server and runtime open their row store.
@@ -185,6 +201,14 @@ impl StorageConfig {
             backend,
             blobs: Blobs::InFile,
             store_stack: None,
+            // `JAZZ_READ_WORKERS`, else none. Only a persistent store runs
+            // them.
+            #[cfg(feature = "native")]
+            read_workers: ReadWorkers::from_env().unwrap_or_default(),
+            #[cfg(feature = "native")]
+            read_tuning: read_workers::ReadWorkerTuning::default(),
+            #[cfg(feature = "native")]
+            governed: false,
         }
     }
 
@@ -223,6 +247,57 @@ impl StorageConfig {
     /// default or on `RUST_MIN_STACK`.
     pub fn with_store_stack(mut self, bytes: usize) -> Self {
         self.store_stack = Some(bytes);
+        self
+    }
+
+    /// Experimental. The same store, serving thin clients' one-shot queries
+    /// on `workers` read workers beside its store thread, so a slow query holds up
+    /// neither writes nor other sessions' reads. Only a persistent store
+    /// runs them (in memory and managed stores ignore it). Defaults to
+    /// `JAZZ_READ_WORKERS`, else [`ReadWorkers::Off`].
+    #[cfg(feature = "native")]
+    pub fn with_read_workers(mut self, workers: ReadWorkers) -> Self {
+        self.read_workers = workers;
+        self
+    }
+
+    /// The same store, in a server whose memory governor can shed its read
+    /// workers: Auto runs as many as suit the machine rather than one.
+    #[cfg(feature = "native")]
+    pub(crate) fn governed(mut self) -> Self {
+        self.governed = true;
+        self
+    }
+
+    /// The read workers this store runs.
+    #[cfg(feature = "native")]
+    pub(crate) fn read_worker_count(&self) -> usize {
+        if self.governed {
+            self.read_workers.count()
+        } else {
+            self.read_workers.count_without_governor()
+        }
+    }
+
+    /// Tests and benchmarks: read workers close their connection after
+    /// `idle` with nothing to read (60 s by default).
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    pub fn with_read_worker_idle_close(mut self, idle: std::time::Duration) -> Self {
+        self.read_tuning.idle_close = idle;
+        self
+    }
+
+    /// Tests and benchmarks: how many read workers may keep a connection
+    /// open, set through `allowance` instead of the process's memory
+    /// governor ([`crate::storage_cache::read_worker_allowance`]).
+    #[cfg(feature = "native")]
+    #[doc(hidden)]
+    pub fn with_read_worker_allowance(
+        mut self,
+        allowance: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        self.read_tuning.allowance = allowance;
         self
     }
 }
@@ -295,7 +370,7 @@ const READS_OUT_OF_TURN_PER_TICK: usize = 8;
 /// ticks cost no throughput: each message commits on its own either way.
 /// A session with nothing but reads queued does not wait for its turn: its
 /// reads are taken out of turn, up to [`READS_OUT_OF_TURN_PER_TICK`] a tick.
-const TICK_SLICE: Duration = Duration::from_millis(4);
+pub(crate) const TICK_SLICE: Duration = Duration::from_millis(4);
 
 /// Room for one thin request, in its session's and the server's ingress
 /// budgets, held from before its bytes are buffered until the owner has
@@ -315,14 +390,15 @@ pub struct WireIngress {
 type Outbound = (Result<Vec<AbiBytes>, jazz::wire::WireError>, usize);
 
 /// The error frame for a session the engine closed over a message it sent.
-/// Overload and storage failures are the server's state and can pass, so the
-/// client reconnects with backoff. Anything else fails the same way when the
-/// client reconnects and resends, so asking for that would loop.
+/// Overload, storage failures and a closing store are the server's state and
+/// can pass, so the client reconnects with backoff. Anything else fails the
+/// same way when the client reconnects and resends, so asking for that would
+/// loop.
 fn session_closed_error(error: &jazz::db::Error) -> jazz::wire::WireError {
     let (code, retry) = match error.code {
-        jazz::db::ErrorCode::Backpressure | jazz::db::ErrorCode::Storage => {
-            (WireErrorCode::Backpressure, WireRetry::Later)
-        }
+        jazz::db::ErrorCode::Backpressure
+        | jazz::db::ErrorCode::Storage
+        | jazz::db::ErrorCode::Closed => (WireErrorCode::Backpressure, WireRetry::Later),
         _ => (WireErrorCode::Internal, WireRetry::Never),
     };
     jazz::wire::WireError::new(code, retry, format!("sync session closed: {error}"))
@@ -366,6 +442,25 @@ pub enum SessionOpenError {
     /// ended a batch at a time (the reconnect pacer). Retrying later
     /// opens it.
     Busy(String),
+    /// The app's encryption stage is stricter than `accept` and the link
+    /// did not negotiate [`jazz::wire::FEATURE_ENCRYPTION_STAGE`]: the
+    /// client predates post-quantum keys and must update
+    /// ([`ENCRYPTION_UPDATE_REQUIRED`]).
+    UpdateRequired,
+}
+
+/// What a client too old for the app's encryption stage is told (E2EE
+/// §2.13): the device-account sign-in's `post_quantum_required` refusal, so
+/// that the client tells its user to update.
+pub const ENCRYPTION_UPDATE_REQUIRED: &str = "post_quantum_required: this app accepts only clients that support post-quantum encryption keys; update the app";
+
+/// Whether a sync link that negotiated `features` may be served while the
+/// app's settings refuse older clients or not (E2EE §2.13 "Older
+/// clients"): when they do, only a link that reads the stage. A client
+/// from before it would keep sealing space keys to an account key that a
+/// later-removed device holds.
+fn admits_link(refuses_older_clients: bool, features: jazz::wire::WireFeatures) -> bool {
+    !refuses_older_clients || features & jazz::wire::FEATURE_ENCRYPTION_STAGE != 0
 }
 
 impl std::fmt::Display for SessionOpenError {
@@ -373,6 +468,7 @@ impl std::fmt::Display for SessionOpenError {
         match self {
             Self::Refused(error) => write!(f, "{error}"),
             Self::Runtime(message) | Self::Busy(message) => f.write_str(message),
+            Self::UpdateRequired => f.write_str(ENCRYPTION_UPDATE_REQUIRED),
         }
     }
 }
@@ -389,24 +485,50 @@ impl SessionOpenError {
                 WireRetry::Later,
                 message.clone(),
             )),
-            Self::Refused(_) | Self::Runtime(_) => None,
+            Self::Refused(_) | Self::Runtime(_) | Self::UpdateRequired => None,
         }
     }
 
+    /// What every host tells a client too old for the app's encryption
+    /// stage ([`Self::UpdateRequired`]): its credential refused for
+    /// `post_quantum_required`, never retried. `None` for the other
+    /// refusals.
+    pub fn update_required(&self) -> Option<jazz::wire::WireError> {
+        matches!(self, Self::UpdateRequired).then(encryption_update_required)
+    }
+
     /// What a Durable Object host tells a client whose session was not
-    /// opened: retry later when paced ([`Self::retry_later`]), else not
-    /// ready and never retried (its refusals clear only with a new
-    /// deployment, which the app's reload picks up).
+    /// opened: retry later when paced ([`Self::retry_later`]), the update
+    /// refusal ([`Self::update_required`]), else not ready and never
+    /// retried (its refusals clear only with a new deployment, which the
+    /// app's reload picks up).
     pub fn durable_object_refusal(&self) -> jazz::wire::WireError {
-        self.retry_later().unwrap_or_else(|| {
-            jazz::wire::WireError::new(WireErrorCode::NotReady, WireRetry::Never, self.to_string())
-        })
+        self.retry_later()
+            .or_else(|| self.update_required())
+            .unwrap_or_else(|| {
+                jazz::wire::WireError::new(
+                    WireErrorCode::NotReady,
+                    WireRetry::Never,
+                    self.to_string(),
+                )
+            })
     }
 
     /// Whether `self` contains `needle` (as its message shows it).
     pub fn contains(&self, needle: &str) -> bool {
         self.to_string().contains(needle)
     }
+}
+
+/// The refusal of a client too old for the app's encryption stage
+/// ([`SessionOpenError::UpdateRequired`]).
+fn encryption_update_required() -> jazz::wire::WireError {
+    jazz::wire::WireError::new(
+        WireErrorCode::AuthFailed,
+        WireRetry::Never,
+        ENCRYPTION_UPDATE_REQUIRED,
+    )
+    .with_reason(jazz::wire::WireErrorReason::PostQuantumRequired)
 }
 
 /// Why a catalogue change was not applied. Either way nothing of it was.
@@ -427,7 +549,12 @@ impl From<String> for CatalogueApplyError {
 
 impl From<jazz::db::Error> for CatalogueApplyError {
     fn from(error: jazz::db::Error) -> Self {
-        if error.code == jazz::db::ErrorCode::Storage {
+        // A closing store fails the apply as a storage failure would: the
+        // catalogue itself was not refused.
+        if matches!(
+            error.code,
+            jazz::db::ErrorCode::Storage | jazz::db::ErrorCode::Closed
+        ) {
             Self::Failed(error.to_string())
         } else {
             Self::Rejected(error.to_string())
@@ -449,12 +576,55 @@ impl From<CatalogueApplyError> for String {
     }
 }
 
+/// The schema a runtime on `file` opens under: its current permissions
+/// revision's, or with none its genesis (if `any_stored_catalogue`), or
+/// `schema` when the store has no revision yet, or (unless
+/// `any_stored_catalogue`) none whose catalogue admits `schema`.
+fn current_schema<C: jazz::storage::SqlConnection + Send>(
+    file: &StoreFile<C>,
+    schema: JazzSchema,
+    any_stored_catalogue: bool,
+) -> Result<JazzSchema, CatalogueApplyError> {
+    let rows = block_on(file.catalogue()).map_err(|error| format!("read catalogue: {error}"))?;
+    let stored = any_stored_catalogue
+        || rows
+            .schemas
+            .iter()
+            .any(|stored| stored.version == Some(schema.version_id()));
+    let head = rows.head().filter(|_| stored);
+    let compile = |hash: &jazz::tools::public_schema::SchemaHash| {
+        let structural = rows
+            .schema(hash)
+            .ok_or("the current permissions revision's schema is missing")?;
+        JazzSchema::new(&structural.schema).map_err(|error| format!("catalogue schema: {error}"))
+    };
+    // Every activation records a revision: without one, the store's
+    // genesis is current.
+    Ok(
+        match (head, rows.genesis().filter(|_| any_stored_catalogue)) {
+            (Some(head), _) => with_permissions(
+                &compile(&head.schema)?,
+                &head.permissions.clone().into_iter().collect(),
+            )?,
+            (None, Some(genesis)) => compile(&genesis.hash)?,
+            (None, None) => schema,
+        },
+    )
+}
+
 // ---- owner thread -------------------------------------------------------------
 
 struct Owner<
     #[cfg(feature = "native")] C: jazz::storage::SqlConnection + Send = jazz::storage::DefaultConnection,
     #[cfg(not(feature = "native"))] C: jazz::storage::SqlConnection + Send,
 > {
+    /// What read workers open the store as, for a store that can run them.
+    #[cfg(feature = "native")]
+    reader_setup: Option<read_workers::ReaderSetup>,
+    /// The read workers serving thin one-shot queries, if any. Before
+    /// `db`: they close their connections before the writer's.
+    #[cfg(feature = "native")]
+    reads: Option<read_workers::Reads>,
     db: Db<C>,
     sessions: HashMap<ServerSession, OwnerSession>,
     /// The bounds on output held for clients (see [`EgressLimits`]).
@@ -476,9 +646,28 @@ struct Owner<
     chunk_io: Option<ChunkIoRunner>,
     /// Paces the reconnects of the sessions a schema change ended.
     reconnects: ReconnectPacer,
+    /// Whether the app's encryption settings refuse sync from clients that
+    /// cannot read the stage
+    /// ([`crate::portable::encryption_settings::EncryptionSettings::refuses_older_clients`]).
+    refuses_older_clients: std::cell::Cell<bool>,
+    /// The [`Db::encryption_stage_version`] whose settings the open
+    /// sessions were last checked against ([`admits_link`]).
+    encryption_stage_checked: u64,
+    /// The accepted position through which a provisional encryption stage
+    /// was last checked for the app's first E2EE row
+    /// ([`crate::portable::encryption_settings::lock_at_first_row`]); `None`
+    /// once a stage is stored.
+    stage_lock_checked: std::cell::Cell<Option<u64>>,
     /// Tests: the next catalogue reload after a commit fails.
     #[cfg(all(test, feature = "native"))]
     fail_next_reload: bool,
+    /// Whether the provisional stage's marker is stored (or the stage is
+    /// decided), checked before each tick while not
+    /// ([`crate::portable::encryption_settings::mark_provisional`]).
+    provisional_marked: std::cell::Cell<bool>,
+    /// Tests: every stage lock fails, as a failed write.
+    #[cfg(test)]
+    fail_stage_lock: bool,
 }
 
 /// How many sync sessions open per [`RECONNECT_WINDOW`] while the sessions
@@ -637,6 +826,13 @@ struct TickSlice {
     /// Where the next tick's out-of-turn grants start among the sessions
     /// that may have them, so the first sessions do not always get them.
     cursor: std::cell::Cell<usize>,
+    /// Tests: sessions served by ticks so far.
+    #[cfg(test)]
+    served: std::cell::Cell<u64>,
+    /// Tests: a fixed cost of serving one session, used instead of the
+    /// measured one, so tick sizes do not depend on the machine's speed.
+    #[cfg(test)]
+    fixed_cost: std::cell::Cell<Option<Duration>>,
 }
 
 impl Default for TickSlice {
@@ -647,6 +843,10 @@ impl Default for TickSlice {
             per_session: std::cell::Cell::new(None),
             early: std::cell::Cell::new(0),
             cursor: std::cell::Cell::new(0),
+            #[cfg(test)]
+            served: std::cell::Cell::new(0),
+            #[cfg(test)]
+            fixed_cost: std::cell::Cell::new(None),
         }
     }
 }
@@ -666,6 +866,13 @@ impl TickSlice {
         if taken == 0 {
             return;
         }
+        #[cfg(test)]
+        let elapsed = {
+            self.served.set(self.served.get() + taken as u64);
+            self.fixed_cost
+                .get()
+                .map_or(elapsed, |cost| cost * taken as u32)
+        };
         let sample = elapsed / taken as u32;
         let average = match self.per_session.get() {
             Some(average) => (average * 3 + sample) / 4,
@@ -783,15 +990,18 @@ impl SessionQueues {
 
     /// Queue `message` for the socket, encoded, counting it in the backlog.
     fn queue(&self, message: SyncMessage) -> Result<(), TransportError> {
-        let (frames, bytes) = encode_outbound(message)?;
+        let (frames, bytes) = encode_outbound(message, self.features.get())?;
         self.backlog.queued(bytes);
         self.outbound.borrow_mut().push_back((frames, bytes));
         Ok(())
     }
 }
 
-fn encode_outbound(message: SyncMessage) -> Result<(Vec<AbiBytes>, usize), TransportError> {
-    let frames = jazz::db::encode_frames(message).map_err(|error| {
+fn encode_outbound(
+    message: SyncMessage,
+    features: jazz::wire::WireFeatures,
+) -> Result<(Vec<AbiBytes>, usize), TransportError> {
+    let frames = jazz::db::encode_frames_for_peer(message, features).map_err(|error| {
         tracing::error!(%error, "encode outbound sync message");
         TransportError::Failed(format!("encode outbound sync message: {error}"))
     })?;
@@ -1152,6 +1362,10 @@ impl Transport for SessionTransport {
     fn features(&self) -> jazz::wire::WireFeatures {
         self.0.features.get()
     }
+
+    fn features_known(&self) -> bool {
+        true
+    }
 }
 
 /// What the store's catalogue admitted, read from its rows (see
@@ -1214,13 +1428,40 @@ impl Catalogue {
     }
 }
 
-fn config(schema: JazzSchema) -> DbConfig {
-    DbConfig::new(
+fn config(schema: JazzSchema) -> Result<DbConfig, String> {
+    Ok(DbConfig::new(
         schema,
         DbIdentity {
             node: NodeUuid::from_bytes([0x5e; 16]),
             author: AuthorSubject::SYSTEM,
         },
+    )
+    .with_purge_horizon_ms(purge_horizon_ms()?))
+}
+
+/// How long the server keeps a deleted row of a table whose deleted rows
+/// it purges, such as superseded space-key deliveries: `JAZZ_PURGE_HORIZON_MS`,
+/// else [`jazz::db::DEFAULT_PURGE_HORIZON_MS`] (30 days). A device offline
+/// for longer rereads those rows in full when it returns. A value that is
+/// not a whole number of milliseconds is refused: the server does not
+/// start rather than keep deleted rows for another time than was asked.
+pub(crate) fn purge_horizon_ms() -> Result<u64, String> {
+    match std::env::var("JAZZ_PURGE_HORIZON_MS") {
+        Err(std::env::VarError::NotPresent) => Ok(jazz::db::DEFAULT_PURGE_HORIZON_MS),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            Err(purge_horizon_refusal(&format!("{value:?}")))
+        }
+        Ok(value) => value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| purge_horizon_refusal(&format!("{value:?}"))),
+    }
+}
+
+fn purge_horizon_refusal(value: &str) -> String {
+    format!(
+        "JAZZ_PURGE_HORIZON_MS must be a whole number of milliseconds (30 days is {}), not {value}",
+        jazz::db::DEFAULT_PURGE_HORIZON_MS
     )
 }
 
@@ -1241,6 +1482,19 @@ fn with_permissions(
 }
 
 impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
+    /// Tests: sessions served by ticks so far.
+    #[cfg(all(test, feature = "native"))]
+    pub(super) fn sessions_served_for_test(&self) -> u64 {
+        self.slice.served.get()
+    }
+
+    /// Tests: size ticks as if serving one session cost `cost`, instead of
+    /// what it measured.
+    #[cfg(all(test, feature = "native"))]
+    pub(crate) fn fix_tick_cost_for_test(&self, cost: Duration) {
+        self.slice.fixed_cost.set(Some(cost));
+    }
+
     /// Tests: the core holds nothing open between the pieces of work it
     /// serves, so that it also runs where storage cannot keep a
     /// transaction open across calls (Durable Objects' `transactionSync`).
@@ -1304,6 +1558,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         app: Option<String>,
         registry_available: bool,
         initial: Option<InitialCatalogue>,
+        configured_encryption: Option<crate::portable::encryption_settings::ClassicalKeys>,
     ) -> Result<Self, CatalogueApplyError> {
         const REGISTRY_REQUIRED: &str = "this app encrypts columns, which needs the account registry \
             of an app's store: open the store for an app (`set_app`) with its host tables";
@@ -1323,6 +1578,9 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             }
             _ => None,
         };
+        #[allow(clippy::redundant_clone)]
+        let reader_schema = schema.clone();
+        let reader_chunk_store = chunk_store.clone();
         let mut owner = Self::open_on(
             schema,
             file,
@@ -1330,6 +1588,7 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             app,
             initial,
             false,
+            configured_encryption,
             |config| match &chunk_store {
                 Some(choice) if choice.network => config
                     .with_chunk_store(Arc::clone(&choice.store))
@@ -1351,6 +1610,13 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         // through an external login would count as founded by the app, so
         // an encrypted app is not served without one.
         owner.registry_installed = installed;
+        owner.reader_setup = Some(read_workers::ReaderSetup {
+            schema: reader_schema,
+            chunk_store: reader_chunk_store,
+            registry: owner.app.clone().filter(|_| installed),
+            #[cfg(test)]
+            fail_open: Default::default(),
+        });
         if owner.registry_missing() {
             return Err(CatalogueApplyError::Rejected(REGISTRY_REQUIRED.to_owned()));
         }
@@ -1366,7 +1632,10 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     /// store's configuration. With `registry_tables`, the account
     /// registry's tables are made in `initial`'s transaction, for a host
     /// whose registry lives in this store: the deployment and the registry
-    /// commit together or not at all.
+    /// commit together or not at all. `configured_encryption` is the stage
+    /// the app's backend configured for a core it opened itself
+    /// ([`crate::portable::encryption_settings::decide`]).
+    #[allow(clippy::too_many_arguments)]
     fn open_on(
         schema: JazzSchema,
         file: StoreFile<C>,
@@ -1374,34 +1643,11 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         app: Option<String>,
         initial: Option<InitialCatalogue>,
         registry_tables: bool,
+        configured_encryption: Option<crate::portable::encryption_settings::ClassicalKeys>,
         configure: impl FnOnce(jazz::db::DbConfig) -> jazz::db::DbConfig,
     ) -> Result<Self, CatalogueApplyError> {
-        let rows =
-            block_on(file.catalogue()).map_err(|error| format!("read catalogue: {error}"))?;
-        let stored = any_stored_catalogue
-            || rows
-                .schemas
-                .iter()
-                .any(|stored| stored.version == Some(schema.version_id()));
-        let head = rows.head().filter(|_| stored);
-        let compile = |hash: &jazz::tools::public_schema::SchemaHash| {
-            let structural = rows
-                .schema(hash)
-                .ok_or("the current permissions revision's schema is missing")?;
-            JazzSchema::new(&structural.schema)
-                .map_err(|error| format!("catalogue schema: {error}"))
-        };
-        // Every activation records a revision: without one, the store's
-        // genesis is current.
-        let current = match (head, rows.genesis().filter(|_| any_stored_catalogue)) {
-            (Some(head), _) => with_permissions(
-                &compile(&head.schema)?,
-                &head.permissions.clone().into_iter().collect(),
-            )?,
-            (None, Some(genesis)) => compile(&genesis.hash)?,
-            (None, None) => schema,
-        };
-        let config = configure(config(current));
+        let current = current_schema(&file, schema, any_stored_catalogue)?;
+        let config = configure(config(current)?);
         let db = match initial {
             Some((change, kept)) => block_on(Db::open_file_with_catalogue_checked(
                 config,
@@ -1420,6 +1666,30 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         }
         .map_err(CatalogueApplyError::from)?;
         block_on(db.set_authority())?;
+        // A core opened for an app on a registry that already holds device
+        // accounts (an existing app, upgraded) stores "accept" if no stage
+        // is stored, before it serves anyone, in its own store's
+        // transaction. A new app's stage is stored by its first
+        // device-account founding instead (see `store_new_app_stage`).
+        if app.is_some() {
+            block_on(
+                db.host_write("jazz_device_account_settings_decide", async |conn| {
+                    crate::portable::device_account_keys::decide(conn, None).await
+                }),
+            )?;
+        }
+        // The encryption stage the app's backend last set, or with none the
+        // one it configured for an in-process core, or `accept` for an app
+        // that already holds E2EE rows, which every session that negotiated
+        // it is told after its `Welcome`. With none of those it stays
+        // provisional (`accept`, no cuts) until the app's first E2EE row
+        // locks it in (see `lock_encryption_stage`).
+        let stored = crate::portable::encryption_settings::decide(&db, configured_encryption)?;
+        let stage_lock_checked =
+            std::cell::Cell::new(stored.is_none().then(|| db.accepted_through()));
+        let encryption = stored.unwrap_or_default();
+        db.set_encryption_stages(encryption.stages());
+        let refuses_older_clients = std::cell::Cell::new(encryption.refuses_older_clients());
         db.require_session_pins();
         db.track_closed_subscribers();
         db.set_slow_query_threshold(slow_query_threshold());
@@ -1437,9 +1707,19 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
             registry_installed: false,
             #[cfg(feature = "native")]
             chunk_io: None,
+            #[cfg(feature = "native")]
+            reader_setup: None,
+            #[cfg(feature = "native")]
+            reads: None,
             reconnects: ReconnectPacer::default(),
+            refuses_older_clients,
+            encryption_stage_checked: 0,
+            stage_lock_checked,
             #[cfg(all(test, feature = "native"))]
             fail_next_reload: false,
+            provisional_marked: std::cell::Cell::new(false),
+            #[cfg(test)]
+            fail_stage_lock: false,
         })
     }
 
@@ -1678,6 +1958,104 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         Ok(())
     }
 
+    /// Serve the clients under the app's encryption `settings`: tell them
+    /// its stage (see [`Db::set_encryption_stage`]) and refuse older
+    /// clients as it says. Sessions already open are checked on the next
+    /// tick.
+    pub(super) fn set_encryption_settings(
+        &self,
+        settings: crate::portable::encryption_settings::EncryptionSettings,
+    ) {
+        self.refuses_older_clients
+            .set(settings.refuses_older_clients());
+        self.stage_lock_checked.set(None);
+        self.db.set_encryption_stages(settings.stages());
+    }
+
+    /// While the encryption stage is provisional (none stored), store its
+    /// marker before the tick that could accept the app's first E2EE row,
+    /// so a lock that the core stops before writing is made when it reopens.
+    fn mark_provisional_stage(&self) {
+        if self.provisional_marked.get() || self.stage_lock_checked.get().is_none() {
+            return;
+        }
+        match crate::portable::encryption_settings::mark_provisional(&self.db) {
+            Ok(marked) => self.provisional_marked.set(marked),
+            Err(error) => {
+                tracing::warn!(%error, "marking the encryption stage provisional failed");
+            }
+        }
+    }
+
+    /// While the encryption stage is provisional (none stored), lock it in
+    /// once the app holds its first E2EE row, after a tick that accepted
+    /// rows ([`crate::portable::encryption_settings::lock_at_first_row`]):
+    /// clients are told it, and older ones refused, from the next tick.
+    fn lock_encryption_stage(&self) {
+        let Some(checked) = self.stage_lock_checked.get() else {
+            return;
+        };
+        let through = self.db.accepted_through();
+        if through == checked {
+            return;
+        }
+        self.stage_lock_checked.set(Some(through));
+        #[cfg(test)]
+        let locked = if self.fail_stage_lock {
+            Err(jazz::db::Error::new(
+                jazz::db::ErrorCode::Storage,
+                "the stage lock failed (test)",
+            ))
+        } else {
+            crate::portable::encryption_settings::lock_at_first_row(&self.db)
+        };
+        #[cfg(not(test))]
+        let locked = crate::portable::encryption_settings::lock_at_first_row(&self.db);
+        match locked {
+            Ok(Some(settings)) => self.set_encryption_settings(settings),
+            Ok(None) => {}
+            Err(error) => {
+                // Checked again at the next tick.
+                tracing::warn!(%error, "locking in the encryption stage failed");
+                self.stage_lock_checked.set(Some(checked));
+            }
+        }
+    }
+
+    /// Refuses to open a sync session over a link that negotiated
+    /// `features` when the app's encryption settings need a newer client
+    /// ([`admits_link`]).
+    pub(super) fn admit_encryption_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), SessionOpenError> {
+        if admits_link(self.refuses_older_clients.get(), features) {
+            Ok(())
+        } else {
+            Err(SessionOpenError::UpdateRequired)
+        }
+    }
+
+    /// Ends every sync session the app's encryption settings no longer
+    /// admit ([`admits_link`]), telling each peer to update: a stage that
+    /// became stricter applies to open sessions too. How many ended.
+    pub(super) fn end_sessions_too_old_for_encryption_stage(&mut self) -> usize {
+        let refuses = self.refuses_older_clients.get();
+        let ending: Vec<ServerSession> = self
+            .sessions
+            .iter()
+            .filter(|(_, session)| !admits_link(refuses, session.queues.features.get()))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ending {
+            let _ = self.sessions[id]
+                .output
+                .send((Err(encryption_update_required()), 0));
+            self.close_session(*id);
+        }
+        ending.len()
+    }
+
     /// The wire features `session`'s link negotiated: the engine serves it
     /// by them (an encrypted text write from a link without
     /// `FEATURE_ENCRYPTED_TEXT_MERGE` is refused, say). Set before the
@@ -1689,6 +2067,8 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     ) {
         if let Some(owner_session) = self.sessions.get(&session) {
             owner_session.queues.features.set(features);
+        } else if let Some(thin) = self.thin.get_mut(&session) {
+            thin.features = features;
         }
     }
 
@@ -1818,6 +2198,12 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     }
 
     fn tick(&mut self) {
+        let stage_version = self.db.encryption_stage_version();
+        if stage_version != self.encryption_stage_checked {
+            self.encryption_stage_checked = stage_version;
+            self.end_sessions_too_old_for_encryption_stage();
+        }
+        self.mark_provisional_stage();
         start_tick(self.sessions.values().map(|session| &*session.queues));
         let started = Instant::now();
         let ticked = block_on(self.db.tick());
@@ -1825,7 +2211,12 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         if let Err(error) = ticked {
             tracing::error!(%error, "server runtime tick failed");
         }
+        self.lock_encryption_stage();
         self.retry_parked_thin();
+        // After the retries: a read a worker finished behind a request that
+        // just ran is answered now.
+        #[cfg(feature = "native")]
+        self.collect_pooled_thin();
         #[cfg(feature = "native")]
         if let Some(runner) = &self.chunk_io {
             runner.pump(self);
@@ -1970,6 +2361,12 @@ mod tests {
     use super::*;
     use jazz::tools::public_schema::{ColumnType, SchemaBuilder, TableSchema};
 
+    #[path = "read_workers.rs"]
+    mod read_workers_tests;
+
+    #[path = "session_claims.rs"]
+    mod session_claims_tests;
+
     /// After `ended` sessions end, a batch opens per window for as long as
     /// they take at that pace, and on while a window still turns someone
     /// away; then nothing is paced.
@@ -2048,6 +2445,8 @@ mod tests {
         let closed = |code| session_closed_error(&jazz::db::Error::new(code, "closed"));
         assert!(closed(jazz::db::ErrorCode::Backpressure).asks_reconnect_later());
         assert!(closed(jazz::db::ErrorCode::Storage).asks_reconnect_later());
+        // A store closing under the session is the server's state too.
+        assert!(closed(jazz::db::ErrorCode::Closed).asks_reconnect_later());
         for code in [
             jazz::db::ErrorCode::Protocol,
             jazz::db::ErrorCode::Schema,
@@ -2075,6 +2474,7 @@ mod tests {
         HostSender {
             host: store.inner.host.clone(),
             wake: store.sender().unwrap(),
+            waits: store.inner.host_waits.clone(),
         }
     }
 
@@ -2464,7 +2864,10 @@ mod tests {
             wait: None,
             view: Box::new(jazz::protocol::ReadViewSourceSpec::Current),
             since: None,
-            span: jazz::db::ReadSpan::Once { at: None },
+            span: jazz::db::ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
         }
     }
 
@@ -3864,7 +4267,7 @@ mod tests {
                         cells,
                         InsertOptions {
                             row_id: Some(row),
-                            identity: WriteIdentity::Session(session),
+                            identity: WriteIdentity::session(session, BTreeMap::new()),
                             ..Default::default()
                         },
                     ));
@@ -3983,6 +4386,7 @@ mod tests {
             None,
             false,
             Some((change, Vec::new())),
+            None,
         );
         assert!(matches!(
             result,

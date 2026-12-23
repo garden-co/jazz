@@ -16,7 +16,14 @@ import {
   storedBytes,
   testApp,
 } from "../testing/index.js";
-import { acceptDeviceAccounts, createJazz, createJazzClient, sqlite } from "../backend/index.js";
+import {
+  acceptDeviceAccounts,
+  createJazz,
+  createJazzClient,
+  sqlite,
+  type Jazz,
+  type JazzClientConfig,
+} from "../backend/index.js";
 import { generateTs } from "../dev/codegen-napi.js";
 import type { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import type { AccountStore } from "../accounts/persistence.js";
@@ -24,6 +31,7 @@ import {
   EncryptionError,
   EncryptionNotDeclaredError,
   EncryptionStoreRequiredError,
+  KeyDeliveryPendingError,
   memoryPrivateStore,
   unreadableRows,
   type PrivateStore,
@@ -44,6 +52,16 @@ it("keeps the generated bindings for the shared encrypted fixture current", asyn
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(() => cleanUpTestApp(cleanups));
 
+/** The keyless backend's own database: a client of `jazz`, closed before it. */
+async function backendClient(
+  jazz: Jazz,
+  config: Pick<JazzClientConfig, "app" | "permissions"> = { app, permissions },
+) {
+  const client = await jazz.createClient({ ...config });
+  cleanups.push(() => client.close({ timeoutMs: 0 }));
+  return client;
+}
+
 async function serve(
   again?: { dir: string; port?: number },
   served = permissions,
@@ -53,7 +71,13 @@ async function serve(
     { app, permissions: served, storage, ...again },
     cleanups,
   );
-  return { ...host, permissions: served };
+  const client = await backendClient(host.jazz, { app, permissions: served });
+  // Its client closes first, so a test that stops the backend leaves none behind.
+  const stop = async () => {
+    await client.close({ timeoutMs: 0 }).catch(() => undefined);
+    await host.stop();
+  };
+  return { ...host, db: client.db, stop, permissions: served };
 }
 
 type Server_ = Awaited<ReturnType<typeof serve>>;
@@ -150,7 +174,7 @@ it("creates a space by upsert without adding its creator automatically", async (
   const project = { name: "Plans", ownerId: alice.account };
 
   await alice.db.upsert(app.projects, id, project).wait({ tier: "global" });
-  const server = host.jazz.db;
+  const server = host.db;
   expect(await server.all(app.projects.where({ id }))).toEqual([{ id, ...project }]);
   expect(await server.encryption.members.list(app.projects, id)).toEqual([]);
 
@@ -217,7 +241,7 @@ it("a streamed space insert honours the per-insert creator membership opt-out", 
   );
   await staged.wait({ tier: "global" });
 
-  const server = host.jazz.db.encryption.members;
+  const server = host.db.encryption.members;
   expect((await server.list(app.projects, added.value.id)).map((row) => row.accountId)).toEqual([
     alice.account,
   ]);
@@ -242,14 +266,14 @@ it("creates spaces and their memberships offline after receiving the catalogue",
       firstLoadRemoteWaitMs: 0,
     });
     expect(local.map((row) => row.accountId)).toEqual([alice.account]);
-    expect(await host.jazz.db.encryption.members.list(app.projects, id)).toEqual([]);
+    expect(await host.db.encryption.members.list(app.projects, id)).toEqual([]);
   }
 
   await alice.db.reconnect();
   for (const written of [first, second]) {
     const { id } = await written.wait({ tier: "global" });
     expect(
-      (await host.jazz.db.encryption.members.list(app.projects, id)).map((row) => row.accountId),
+      (await host.db.encryption.members.list(app.projects, id)).map((row) => row.accountId),
     ).toEqual([alice.account]);
   }
 });
@@ -659,7 +683,8 @@ describe("encryption on Node, end to end", () => {
       await expect(device.resetAccount()).rejects.toMatchObject({
         code: "account-reset-not-allowed",
       });
-      await expect(host.jazz.db.encryption.resetAccount()).rejects.toMatchObject({
+      const backend = await backendClient(host.jazz, { app: schema, permissions });
+      await expect(backend.db.encryption.resetAccount()).rejects.toMatchObject({
         code: "keyless",
       });
       expect(await waiting.resetAccount()).toBe("active");
@@ -709,22 +734,23 @@ describe("encryption on Node, end to end", () => {
       });
       cleanups.push(() => session.close());
       await session.db.encryption.ready();
+      const backend = (await backendClient(host.jazz, { app: tables, permissions: policy })).db;
       const ownerId = session.getSnapshot().user!.accountId;
-      const first = await host.jazz.db
+      const first = await backend
         .insert(tables.projects, { name: "First", ownerId })
         .wait({ tier: "global" });
-      const other = await host.jazz.db
+      const other = await backend
         .insert(tables.projects, { name: "Other", ownerId })
         .wait({ tier: "global" });
-      const member = await host.jazz.db.encryption.members.row(
+      const member = await backend.encryption.members.row(
         { table: "projects", id: first.id },
         ownerId,
       );
       // testApp adds the system tables to this schema at runtime.
       const members = (tables as typeof tables & Pick<typeof app, "__e2ee_members">).__e2ee_members;
-      await host.jazz.db.insert(members, member).wait({ tier: "global" });
+      await backend.insert(members, member).wait({ tier: "global" });
 
-      const db = writer === "device" ? session.db : host.jazz.db;
+      const db = writer === "device" ? session.db : backend;
       const link = await db.insert(tables.links, { projectId: first.id }).wait({ tier: "global" });
       await db.update(tables.links, link.id, { projectId: other.id }).wait({ tier: "global" });
       expect(await db.all(tables.links)).toMatchObject([{ projectId: other.id }]);
@@ -768,7 +794,7 @@ describe("encryption on Node, end to end", () => {
       ])
         await expect(operation()).rejects.toThrow(table);
     }
-    expect(await host.jazz.db.all(app.__e2ee_members)).toEqual([]);
+    expect(await host.db.all(app.__e2ee_members)).toEqual([]);
   });
 
   it("refuses a space whose catalogue has never reached this device", async () => {
@@ -807,7 +833,7 @@ describe("encryption on Node, end to end", () => {
     expect(filter).toEqual({ scopeId: expect.any(String), identifier: first.id });
     expect(await members.where(first, bob)).toEqual({ ...filter, accountId: bob });
     const list = async (space: typeof first) =>
-      (await host.jazz.db.all(app.__e2ee_members.where(await members.where(space))))
+      (await host.db.all(app.__e2ee_members.where(await members.where(space))))
         .map((row) => row.accountId)
         .sort();
     expect(await list(first)).toEqual([alice.account, bob, bob].sort());
@@ -833,12 +859,12 @@ describe("encryption on Node, end to end", () => {
     await expect(members.remove(space, carol)).rejects.toMatchObject({ code: "permission_denied" });
     expect(await bob.db.all(await matching(carol), { tier: "remote" })).toHaveLength(1);
     expect(await members.remove(space, bob.account)).toBe(1);
-    expect(await host.jazz.db.all(await matching(bob.account))).toEqual([]);
+    expect(await host.db.all(await matching(bob.account))).toEqual([]);
     // A fresh outsider sees no membership to delete. Carol remains entitled.
     const outsider = await device(host);
     expect(await outsider.db.all(await matching(carol), { tier: "remote" })).toEqual([]);
     expect(await outsider.db.encryption.members.remove(space, carol)).toBe(0);
-    expect(await host.jazz.db.all(await matching(carol))).toHaveLength(1);
+    expect(await host.db.all(await matching(carol))).toHaveLength(1);
   });
 
   it.each([
@@ -875,7 +901,7 @@ describe("encryption on Node, end to end", () => {
         expect(await removal).toBe(existing ? 2 : 1);
         expect(attempts).toHaveBeenCalledTimes(2);
         expect(
-          await host.jazz.db.all(
+          await host.db.all(
             app.__e2ee_members.where(await alice.db.encryption.members.where(space, bob)),
           ),
         ).toEqual([]);
@@ -956,7 +982,7 @@ describe("encryption on Node, end to end", () => {
       }
       const streamed = await alice.db.insertStreaming(app.files, { projectId, content: chunks() });
       await streamed.wait({ tier: "global" });
-      expect(await host.jazz.db.all(spacesTable)).toMatchObject([{ identifier: projectId }]);
+      expect(await host.db.all(spacesTable)).toMatchObject([{ identifier: projectId }]);
       if (key === "new") await ordinary();
       const rows = await alice.db.all(app.files.where({ projectId }), { tier: "remote" });
       expect(rows.map((row) => row.content)).toEqual([content, content]);
@@ -981,7 +1007,7 @@ describe("encryption on Node, end to end", () => {
     const runtime = alice.db.currentRuntime() as NativeRuntimeAdapter;
     runtime.setLargeValueStagingPolicy(Number.MAX_SAFE_INTEGER, 60_000, 0);
     expect(await runtime.evictExpiredStagedLargeValues()).toBe(0);
-    expect(await host.jazz.db.all(spacesTable)).toEqual([]);
+    expect(await host.db.all(spacesTable)).toEqual([]);
     expect(await alice.db.all(app.files.where({ projectId }), { tier: "remote" })).toEqual([]);
     async function* replacement() {
       yield Uint8Array.of(7);
@@ -991,7 +1017,7 @@ describe("encryption on Node, end to end", () => {
       content: replacement(),
     });
     await written.wait({ tier: "global" });
-    expect(await host.jazz.db.all(spacesTable)).toMatchObject([{ identifier: projectId }]);
+    expect(await host.db.all(spacesTable)).toMatchObject([{ identifier: projectId }]);
     expect(await alice.db.all(app.files.where({ projectId }), { tier: "remote" })).toMatchObject([
       { content: Uint8Array.of(7) },
     ]);
@@ -1022,7 +1048,7 @@ describe("encryption on Node, end to end", () => {
       await alice.db.delete(app.__e2ee_members, member.id).wait({ tier: "global" });
       async function* chunks() {
         const successors = (app as unknown as Record<string, never>)["__e2ee_space_successors"];
-        expect(await host.jazz.db.all(successors)).toMatchObject([{ identifier: projectId }]);
+        expect(await host.db.all(successors)).toMatchObject([{ identifier: projectId }]);
         yield Uint8Array.of(3, 4);
       }
       const streamed =
@@ -1111,7 +1137,7 @@ describe("encryption on Node, end to end", () => {
     // The only holder is offline when Bob joins, so no delivery can race his rotation.
     await alice.session.close();
     const row = await bob.db.encryption.members.row(space, bob.account);
-    await host.jazz.db.insert(app.__e2ee_members, row).wait({ tier: "global" });
+    await host.db.insert(app.__e2ee_members, row).wait({ tier: "global" });
     await expect(bob.db.encryption.keys.rotate(space)).rejects.toMatchObject({
       code: "rotation-needs-key",
       message: "This device does not hold the space's current key yet",
@@ -1180,9 +1206,9 @@ describe("encryption on Node, end to end", () => {
     }
     await verifying;
     const successors = (app as unknown as Record<string, never>)["__e2ee_space_successors"];
-    expect(await host.jazz.db.all(successors)).toHaveLength(0);
+    expect(await host.db.all(successors)).toHaveLength(0);
     await insert("after rotation");
-    expect(await host.jazz.db.all(successors)).toHaveLength(1);
+    expect(await host.db.all(successors)).toHaveLength(1);
     expect(await titles()).not.toContain("after rotation");
   }, 90_000);
 
@@ -1210,11 +1236,11 @@ describe("encryption on Node, end to end", () => {
     const bobRow = await alice.db.encryption.members.row(space, bob.account);
     const carolRow = await alice.db.encryption.members.row(space, carol.account);
     await alice.session.close();
-    await host.jazz.db
+    await host.db
       .delete(app.__e2ee_members, members.find((row) => row.accountId === alice.account)!.id)
       .wait({ tier: "global" });
-    await host.jazz.db.insert(app.__e2ee_members, bobRow).wait({ tier: "global" });
-    await host.jazz.db.insert(app.__e2ee_members, carolRow).wait({ tier: "global" });
+    await host.db.insert(app.__e2ee_members, bobRow).wait({ tier: "global" });
+    await host.db.insert(app.__e2ee_members, carolRow).wait({ tier: "global" });
     await expect(bob.db.encryption.keys.rotate(space)).rejects.toMatchObject({
       code: "rotation-needs-key",
     });
@@ -1412,10 +1438,10 @@ describe("encryption on Node, end to end", () => {
       .insert(app.tasks, { projectId: project, title: "ALICE-ONLY-PLAINTEXT", label: "plain" })
       .wait({ tier: "global" });
     // Plain tables and the plain columns of an encrypted table work for the backend.
-    const projects = await host.jazz.db.all(app.projects);
+    const projects = await host.db.all(app.projects);
     expect(projects.map((row) => row.name)).toEqual(["plans"]);
     const tasks = await until(async () => {
-      const rows = await host.jazz.db.all(app.tasks);
+      const rows = await host.db.all(app.tasks);
       return rows.length > 0 ? rows : undefined;
     }, "the backend to see the task");
     expect(tasks[0]!.label).toBe("plain");
@@ -1423,15 +1449,13 @@ describe("encryption on Node, end to end", () => {
     // It cannot write an encrypted column, and nothing plaintext is stored.
     await expect(
       Promise.resolve().then(() =>
-        host.jazz.db.insert(app.tasks, { projectId: project, title: "BACKEND-PLAINTEXT" }),
+        host.db.insert(app.tasks, { projectId: project, title: "BACKEND-PLAINTEXT" }),
       ),
     ).rejects.toThrow(/holds no encryption keys/);
     await expect(
-      Promise.resolve().then(() =>
-        host.jazz.db.all(app.tasks.where({ title: "ALICE-ONLY-PLAINTEXT" })),
-      ),
+      Promise.resolve().then(() => host.db.all(app.tasks.where({ title: "ALICE-ONLY-PLAINTEXT" }))),
     ).rejects.toThrow(/not supported/);
-    await host.jazz.close();
+    await host.stop();
     const stored = await storedBytes(host.storePath);
     expect(stored.includes(Buffer.from("BACKEND-PLAINTEXT"))).toBe(false);
     expect(stored.includes(Buffer.from("ALICE-ONLY-PLAINTEXT"))).toBe(false);
@@ -1498,9 +1522,10 @@ describe("encryption on Node, end to end", () => {
       authenticate: acceptDeviceAccounts,
     }).ready();
     cleanups.push(() => jazz.close());
-    await jazz.db.insert(plain.notes, { text: "hello" }).wait({ tier: "global" });
-    expect((await jazz.db.all(plain.notes)).map((row) => row.text)).toEqual(["hello"]);
-    expect(() => jazz.db.encryption.devices).toThrow(EncryptionNotDeclaredError);
+    const { db } = await backendClient(jazz, { app: plain, permissions: plainPermissions });
+    await db.insert(plain.notes, { text: "hello" }).wait({ tier: "global" });
+    expect((await db.all(plain.notes)).map((row) => row.text)).toEqual(["hello"]);
+    expect(() => db.encryption.devices).toThrow(EncryptionNotDeclaredError);
   }, 60_000);
 
   it("a device opened while the server is out of reach verifies once it is back", async () => {
@@ -1805,3 +1830,240 @@ it("writes the first row of a new space while offline", async () => {
   await alice.db.insert(app.tasks, { projectId: id, title: "first" }).wait({ tier: "local" });
   expect(Date.now() - started).toBeLessThan(2_000);
 }, 30_000);
+
+/**
+ * A loopback proxy in front of `target` that can drop its link: `cut()`
+ * destroys every proxied socket and refuses (drops on accept) every new
+ * connection until `restore()`. `refused` counts the connections it dropped
+ * meanwhile, which are the client's reconnect attempts.
+ */
+async function cuttableLink(target: number) {
+  const sockets = new Set<Socket>();
+  let cut = false;
+  let refused = 0;
+  const track = (socket: Socket) => {
+    sockets.add(socket);
+    socket.on("error", () => undefined);
+    socket.once("close", () => sockets.delete(socket));
+  };
+  const proxy = createNetServer((client) => {
+    track(client);
+    if (cut) {
+      refused += 1;
+      return void client.destroy();
+    }
+    const upstream = connect(target, "127.0.0.1");
+    track(upstream);
+    client.once("close", () => upstream.destroy());
+    upstream.once("close", () => client.destroy());
+    client.pipe(upstream).pipe(client);
+  });
+  await new Promise<void>((resolve, reject) => {
+    proxy.once("error", reject);
+    proxy.listen(0, "127.0.0.1", () => {
+      proxy.off("error", reject);
+      resolve();
+    });
+  });
+  cleanups.push(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => proxy.close(resolve));
+  });
+  const { port } = proxy.address() as AddressInfo;
+  return {
+    serverUrl: `http://127.0.0.1:${port}/jazz`,
+    cut() {
+      cut = true;
+      for (const socket of sockets) socket.destroy();
+    },
+    restore() {
+      cut = false;
+    },
+    get refused() {
+      return refused;
+    },
+  };
+}
+
+// Alice's link to the server drops for the first time (the socket closes,
+// and the server can't be reached again for a while) right after she adds
+// Bob to a new space. An explicit delivery pass she asks for then must not
+// wait for the link: it settles at once, naming each space it couldn't
+// serve because she is offline, as it does in the browser.
+it("an explicit delivery settles with offline failures when the link drops", async () => {
+  const step = stepsWithin(60_000);
+  const host = await step("serve", serve(undefined, permissions, "memory"));
+  const link = await cuttableLink(host.port);
+  const alice = await step("open alice", device({ ...host, serverUrl: link.serverUrl }));
+  const bob = await step("open bob", device(host));
+  const id = crypto.randomUUID();
+  const written = await alice.db.transaction(async (tx) => {
+    tx.insert(app.projects, { name: "plans", ownerId: alice.account }, { id });
+    await tx.encryption.members.add(app.projects, id, bob.account);
+  });
+  await step("create the space", written.wait({ tier: "global" }));
+  // This write creates the space's key. A global wait would also deliver it to Bob before the
+  // cut; the local tier leaves the delivery to the explicit one after the cut.
+  await step(
+    "write a task",
+    alice.db.insert(app.tasks, { projectId: id, title: "first" }).wait({ tier: "local" }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+
+  link.cut();
+  const started = Date.now();
+  const outcome = await step("deliver while offline", alice.db.encryption.keys.deliver());
+  const took = Date.now() - started;
+  expect(outcome.failed, JSON.stringify(outcome)).toBeGreaterThan(0);
+  expect(outcome.failures).toHaveLength(outcome.failed);
+  for (const failure of outcome.failures) expect(failure.reason).toMatch(/offline/);
+  // Far inside the 60 s the call may wait for the delivery pass to run.
+  expect(took).toBeLessThan(10_000);
+  // The closed socket was noticed: the client is trying to reconnect.
+  await expect.poll(() => link.refused, { timeout: 10_000 }).toBeGreaterThan(0);
+  link.restore();
+}, 90_000);
+
+/**
+ * Alice's link has dropped, and her client has reported it offline, when she
+ * adds Bob to a space that already has a key. On Node a read that names no
+ * tier is a remote read, and a remote read fails offline. The add's check for
+ * an existing membership reads this client's local data, so the add applies
+ * locally as it does in the browser. Its global wait settles as an offline
+ * add's does: it resolves once the link is back, or rejects with
+ * `KeyDeliveryPendingError`. Bob's row and key reach the server with the
+ * link, and Bob reads the space.
+ */
+async function addsWhileTheLinkIsDown(
+  add: (
+    alice: Device,
+    id: string,
+    bob: Device,
+  ) => Promise<{ id: string; global: Promise<unknown> }>,
+) {
+  const step = stepsWithin(100_000);
+  const host = await step("serve", serve(undefined, permissions, "memory"));
+  const link = await cuttableLink(host.port);
+  const alice = await step("open alice", device({ ...host, serverUrl: link.serverUrl }));
+  const bob = await step("open bob", device(host));
+  const project = await step(
+    "create the space",
+    alice.db
+      .insert(app.projects, { name: "plans", ownerId: alice.account })
+      .wait({ tier: "global" }),
+  );
+  // This write creates the space's key.
+  await step(
+    "write a task",
+    alice.db.insert(app.tasks, { projectId: project.id, title: "first" }).wait({ tier: "global" }),
+  );
+
+  link.cut();
+  await step(
+    "alice is offline",
+    expect.poll(() => alice.db.getSyncStatus().link.state, { timeout: 30_000 }).toBe("offline"),
+  );
+  const added = await step("add bob offline", add(alice, project.id, bob));
+  const global = added.global.then(
+    () => "added",
+    (error: unknown) => error,
+  );
+  const filter = await alice.db.encryption.members.where(
+    { table: "projects", id: project.id },
+    bob.account,
+  );
+  // Recorded on Alice's device while offline.
+  const local = await alice.db.all(app.__e2ee_members.where(filter), { tier: "local-first" });
+  expect(local.map((row) => row.id)).toEqual([added.id]);
+  // Alice's own member list reads her local data offline too.
+  const listed = await step(
+    "list members offline",
+    alice.db.encryption.members.list(app.projects, project.id),
+  );
+  expect(listed.map((row) => row.accountId).sort()).toEqual([alice.account, bob.account].sort());
+
+  link.restore();
+  const settled = await step("the global wait", global);
+  if (settled !== "added") expect(settled).toBeInstanceOf(KeyDeliveryPendingError);
+  await step(
+    "bob's row reaches the server",
+    until(async () => {
+      const rows = await host.db.all(app.__e2ee_members.where(filter), { tier: "remote" });
+      return rows.length > 0 ? rows : undefined;
+    }, "bob's member row on the server"),
+  );
+  expect(
+    (await alice.db.encryption.members.list(app.projects, project.id))
+      .map((row) => row.accountId)
+      .sort(),
+  ).toEqual([alice.account, bob.account].sort());
+  // Bob reads the encrypted task: his key was delivered.
+  await step(
+    "bob reads the space",
+    until(async () => {
+      const rows = await bob.db.all(app.tasks.where({ projectId: project.id }), {
+        tier: "remote",
+      });
+      return rows.length > 0 && unreadableRows(rows).length === 0 ? rows : undefined;
+    }, "bob's read of the space"),
+  );
+}
+
+it("adds a member to a space while the link is down", async () => {
+  await addsWhileTheLinkIsDown(async (alice, id, bob) => {
+    const write = alice.db.encryption.members.add(app.projects, id, bob.account);
+    const global = write.wait({ tier: "global" });
+    global.catch(() => undefined);
+    const row = await write.wait({ tier: "local" });
+    return { id: row.id, global };
+  });
+}, 150_000);
+
+it("adds a member in a transaction while the link is down", async () => {
+  await addsWhileTheLinkIsDown(async (alice, id, bob) => {
+    let row!: { id: string };
+    const written = await alice.db.transaction(async (tx) => {
+      row = await tx.encryption.members.add(app.projects, id, bob.account);
+    });
+    const global = written.wait({ tier: "global" });
+    global.catch(() => undefined);
+    await written.wait({ tier: "local" });
+    return { id: row.id, global };
+  });
+}, 150_000);
+
+// Alice adds Bob, then opens new devices of her account with fresh stores, and
+// each adds Bob again while online. The check for an existing membership waits
+// for the server on its first load, so each finds Bob's row and writes none.
+it("a device with a fresh store doesn't add an existing member again", async () => {
+  const host = await serve(undefined, permissions, "memory");
+  const alice = await device(host);
+  const bob = await device(host);
+  const project = await alice.db
+    .insert(app.projects, { name: "plans", ownerId: alice.account })
+    .wait({ tier: "global" });
+  const first = await alice.db.encryption.members
+    .add(app.projects, project.id, bob.account)
+    .wait({ tier: "global" });
+  const filter = await alice.db.encryption.members.where(
+    { table: "projects", id: project.id },
+    bob.account,
+  );
+
+  const second = await device(host, { key: alice.session.exportDeviceKey() });
+  const again = await second.db.encryption.members
+    .add(app.projects, project.id, bob.account)
+    .wait({ tier: "global" });
+  expect(again.id).toBe(first.id);
+
+  const third = await device(host, { key: alice.session.exportDeviceKey() });
+  let staged!: { id: string };
+  const written = await third.db.transaction(async (tx) => {
+    staged = await tx.encryption.members.add(app.projects, project.id, bob.account);
+  });
+  await written.wait({ tier: "global" });
+  expect(staged.id).toBe(first.id);
+
+  const onServer = await host.db.all(app.__e2ee_members.where(filter), { tier: "remote" });
+  expect(onServer.map((row) => row.id)).toEqual([first.id]);
+}, 90_000);

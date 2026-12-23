@@ -123,6 +123,7 @@ const FLAT_QUERY_KEYS = new Set([
   "include_deleted",
   "select_columns",
   "order_by",
+  "after",
   "limit",
   "offset",
 ]);
@@ -371,6 +372,13 @@ export class EncryptedGuard {
         if (touch) return touch;
       }
     }
+    if (query.after !== undefined) {
+      if (!isRecord(query.after)) return { table: named };
+      for (const column of Object.keys(query.after)) {
+        const touch = plain(column);
+        if (touch) return touch;
+      }
+    }
     const orderBy = query.order_by;
     if (orderBy !== undefined) {
       if (!Array.isArray(orderBy)) return { table: named };
@@ -605,6 +613,8 @@ function predicateTouches(
       return isRecord(body) && Object.keys(body).length === 1 ? ref(body.column) : { table };
     case "Cmp":
     case "Contains":
+    case "StartsWith":
+    case "EndsWith":
       if (!isRecord(body) || !only(body, ["left", "op", "right"])) return { table };
       return ref(body.left) ?? operand(body.right);
     case "In": {

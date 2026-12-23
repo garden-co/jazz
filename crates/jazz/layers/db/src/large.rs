@@ -26,7 +26,7 @@
 use crate::storage::DefaultConnection;
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::storage::Cell as ValueRef;
@@ -160,15 +160,7 @@ pub(crate) async fn open_offload<Driver: SqlConnection + Send>(
     conn: &crate::storage::Storage<Driver>,
     chunks: &Chunks,
 ) -> Result<(), Error> {
-    let exists: bool = conn
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' \
-             AND name = '_jazz_lv_offload')",
-            [],
-            |r| r.get(0),
-        )
-        .await
-        .map_err(storage)?;
+    let exists = crate::schema_objects::has_table(conn, "_jazz_lv_offload").await?;
     match (exists, chunks.offload_store().is_some()) {
         (true, false) => Err(unconfigured()),
         (false, false) | (true, true) => Ok(()),
@@ -421,42 +413,32 @@ pub(crate) fn triggers(table: &Table, columns: &[&Column], set: Option<&str>) ->
     sql
 }
 
-/// The stored columns of `table` that the refcount triggers of
+/// The stored columns of each of `tables` that the refcount triggers of
 /// [`triggers`] watch: its large-capable columns, under every schema
 /// version the store has held. Read from the `AFTER UPDATE OF` column
-/// list of each `__lv_upd` trigger.
-pub(crate) async fn stored_large_columns<Driver: SqlConnection + Send>(
-    conn: &Storage<Driver>,
-    table: &str,
-) -> Result<BTreeSet<String>, Error> {
-    let prefix = format!("{table}__lv_upd");
-    let sqls: Vec<(String, String)> = (async {
-        let mut statement = conn.prepare(
-            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ?1",
-            false,
-        )?;
-        {
-            statement
-                .query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))
-                .await?
-                .collect::<_>()
-                .await
-        }
-    })
-    .await
-    .map_err(storage)?;
-    let mut columns = BTreeSet::new();
-    for (name, sql) in sqls {
-        if !name.starts_with(&prefix) {
+/// list of each `__lv_upd` trigger among `triggers`, the store's triggers
+/// as one read of `sqlite_master` lists them
+/// ([`crate::schema_objects::triggers`]): it has no index, so a read per
+/// table would visit every schema object once per table. A table with none
+/// is left out.
+pub(crate) fn stored_large_columns(
+    triggers: &[crate::schema_objects::Trigger],
+    tables: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+    let mut columns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for trigger in triggers {
+        let (table, name) = (&trigger.table, &trigger.name);
+        let sql = trigger.sql.as_deref().unwrap_or_default();
+        if !tables.contains(table) || !name.starts_with(&format!("{table}__lv_upd")) {
             continue;
         }
-        let watched = update_of_columns(&sql).ok_or_else(|| {
+        let watched = update_of_columns(sql).ok_or_else(|| {
             Error::new(
                 ErrorCode::Storage,
                 format!("large value: unreadable refcount trigger {name}"),
             )
         })?;
-        columns.extend(watched);
+        columns.entry(table.clone()).or_default().extend(watched);
     }
     Ok(columns)
 }
@@ -507,7 +489,7 @@ pub(crate) fn chunked_sql(cell: &str) -> String {
 }
 
 /// SQL: a chunked cell's epoch; NULL for any other cell.
-pub(crate) fn epoch_sql(cell: &str) -> String {
+fn epoch_sql(cell: &str) -> String {
     format!("(CASE WHEN {} THEN {cell} / {SPAN} END)", chunked_sql(cell))
 }
 
@@ -690,10 +672,47 @@ struct State {
     /// The batch of chunk-store work that is out, if one is: one at a
     /// time, so a delete never overtakes the put it undoes.
     batch: Option<u64>,
+    /// Descriptors whose edit tail replayed here in full, so are valid:
+    /// by the digest of their tail base, then tail length, the digests of
+    /// base and tail ([`lv::edit_tail_digests`]). A later descriptor that
+    /// extends one replays only its own further edits
+    /// ([`Chunks::validated_prefix`]).
+    validated_tails: HashMap<[u8; 32], HashMap<usize, HashSet<[u8; 32]>>>,
+    /// How many digests `validated_tails` holds.
+    validated_count: usize,
     /// Counts fetches answered (installed or failed) and failures
     /// forgotten: a read that waited on offloaded nodes may answer now.
     answered: u64,
+    /// Nodes' logical hashes as reads computed them, by object hash, with
+    /// the format version and kind each was decoded as. A node's logical
+    /// hash is a function of its bytes, so each later read is handed it
+    /// ([`ChunkInputs::install_logical_hash`]) and still checks it against
+    /// what the node's parent expects, without hashing the node again.
+    logical: HashMap<[u8; 32], Vec<(u8, LargeValueKind, lv::ContentHash)>>,
+    /// Whole values assembled here lately, by descriptor, oldest first: a
+    /// value is a function of its descriptor, so a later read of the same
+    /// one copies it instead of assembling it from its nodes again
+    /// ([`Chunks::value_bytes`]). A text merge reads one value several
+    /// times (its base, the held value, the value it splices).
+    values: VecDeque<(LargeValueRef, Arc<[u8]>)>,
+    /// The bytes `values` holds.
+    values_bytes: usize,
 }
+
+/// The most bytes [`State::values`] holds: a few values of a megabyte.
+const VALUES_MAX_BYTES: usize = 4 << 20;
+
+/// The most values [`State::values`] holds.
+const VALUES_MAX: usize = 8;
+
+/// The most tail digests [`State::validated_tails`] keeps (32 bytes
+/// each); past it they are all dropped, and validations replay from their
+/// tail bases again until they refill.
+const VALIDATED_TAILS_MAX: usize = 1 << 16;
+
+/// The most nodes [`State::logical`] keeps logical hashes for (about 100
+/// bytes each); past it they are all dropped, and reads hash nodes again.
+const LOGICAL_HASHES_MAX: usize = 1 << 16;
 
 /// Where a node's verified bytes are.
 enum Local {
@@ -757,14 +776,121 @@ impl Chunks {
                 failed: BTreeMap::new(),
                 batch: None,
                 answered: 0,
+                validated_tails: HashMap::new(),
+                validated_count: 0,
+                logical: HashMap::new(),
+                values: VecDeque::new(),
+                values_bytes: 0,
             }),
             store,
             host_io,
         })
     }
 
+    /// How many leading edits of `value`'s tail need no replay: the longest
+    /// prefix that, with `value`'s tail base, was the whole tail of a
+    /// descriptor noted valid here ([`Self::note_validated_tail`]). 0 when
+    /// there is none. Digests are computed outside the cache's lock.
+    fn validated_prefix(&self, value: &LargeValueRef) -> usize {
+        let Ok((base, _)) = lv::edit_tail_digests(value, |_, _| false) else {
+            return 0;
+        };
+        let lengths: BTreeSet<usize> = {
+            let state = self.state.lock().expect("chunk cache");
+            match state.validated_tails.get(&base) {
+                Some(lengths) => lengths.keys().copied().collect(),
+                None => return 0,
+            }
+        };
+        let Ok((_, prefixes)) = lv::edit_tail_digests(value, |_, length| lengths.contains(&length))
+        else {
+            return 0;
+        };
+        let state = self.state.lock().expect("chunk cache");
+        let Some(known) = state.validated_tails.get(&base) else {
+            return 0;
+        };
+        prefixes
+            .iter()
+            .rev()
+            .find(|(length, digest)| known.get(length).is_some_and(|set| set.contains(digest)))
+            .map_or(0, |(length, _)| *length)
+    }
+
+    /// Note that `value` is valid: its tail replayed here over its
+    /// authenticated tree. Only the authority asks
+    /// [`Self::validated_prefix`].
+    fn note_validated_tail(&self, value: &LargeValueRef) {
+        let length = value.edit_tail.len();
+        if length == 0 {
+            return;
+        }
+        let Ok((base, prefixes)) = lv::edit_tail_digests(value, |_, at| at == length) else {
+            return;
+        };
+        let Some(&(_, digest)) = prefixes.last() else {
+            return;
+        };
+        let mut state = self.state.lock().expect("chunk cache");
+        if state.validated_count >= VALIDATED_TAILS_MAX {
+            state.validated_tails.clear();
+            state.validated_count = 0;
+        }
+        let new = state
+            .validated_tails
+            .entry(base)
+            .or_default()
+            .entry(length)
+            .or_default()
+            .insert(digest);
+        if new {
+            state.validated_count += 1;
+        }
+    }
+
+    /// Note `next`, made by replaying one edit over `held`, as valid only
+    /// when `held` itself was proven here: its tail is empty (its tree is
+    /// checked wherever it is stored) or was replayed here. A cell stored
+    /// without a replay so never vouches for an extension of it.
+    pub(crate) fn note_derived_tail(&self, held: &LargeValueRef, next: &LargeValueRef) {
+        if self.validated_prefix(held) == held.edit_tail.len() {
+            self.note_validated_tail(next);
+        }
+    }
+
+    /// Hand a read the logical hashes earlier reads computed for the node
+    /// it is about to install.
+    fn hand_in_logical_hashes(&self, request: &ChunkRequest, inputs: &mut ChunkInputs) {
+        let state = self.state.lock().expect("chunk cache");
+        for &(format, kind, hash) in state
+            .logical
+            .get(&request.object_hash)
+            .into_iter()
+            .flatten()
+        {
+            inputs.install_logical_hash((request.clone(), format, kind), hash);
+        }
+    }
+
+    /// Keep the logical hashes a read computed, for later reads.
+    fn keep_logical_hashes(&self, fresh: Vec<(lv::LogicalKey, lv::ContentHash)>) {
+        if fresh.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().expect("chunk cache");
+        for ((request, format, kind), hash) in fresh {
+            if state.logical.len() >= LOGICAL_HASHES_MAX {
+                state.logical.clear();
+            }
+            let known = state.logical.entry(request.object_hash).or_default();
+            if !known.iter().any(|&(f, k, _)| f == format && k == kind) {
+                known.push((format, kind, hash));
+            }
+        }
+    }
+
     /// Cache a node the open transaction wrote.
-    pub(crate) fn put(&self, request: &ChunkRequest, bytes: Bytes) {
+    fn put(&self, request: &ChunkRequest, bytes: Bytes) {
         let mut state = self.state.lock().expect("chunk cache");
         state.clock += 1;
         let used = state.clock;
@@ -989,7 +1115,7 @@ impl Chunks {
 
     /// Forget a reclaimed node, and the epochs over it (which were
     /// deleted before it could be).
-    pub(crate) fn forget(&self, hash: &[u8; 32]) {
+    fn forget(&self, hash: &[u8; 32]) {
         let mut state = self.state.lock().expect("chunk cache");
         if let Some(old) = state.nodes.remove(hash)
             && !old.pinned
@@ -997,6 +1123,17 @@ impl Chunks {
             state.bytes -= old.bytes.len();
         }
         state.epochs.retain(|_, epoch| epoch.root != *hash);
+        // A reclaimed value reads as absent again (its bytes, a deleted
+        // value's plaintext, leave memory with it).
+        let mut dropped = 0;
+        state.values.retain(|(value, bytes)| {
+            let gone = value.root.object_hash.0 == *hash;
+            if gone {
+                dropped += bytes.len();
+            }
+            !gone
+        });
+        state.values_bytes -= dropped;
     }
 
     /// Cache an epoch the open transaction wrote.
@@ -1114,7 +1251,7 @@ impl Chunks {
     }
 
     /// Whether the cache is the store's only readable copy of its nodes.
-    pub(crate) fn in_memory(&self) -> bool {
+    fn in_memory(&self) -> bool {
         self.state.lock().expect("chunk cache").budget.is_none()
     }
 
@@ -1277,7 +1414,10 @@ impl Chunks {
         let mut inputs = ChunkInputs::default();
         loop {
             match attempt(&mut inputs) {
-                Ok(value) => return Ok(value),
+                Ok(value) => {
+                    self.keep_logical_hashes(inputs.take_fresh_logical_hashes());
+                    return Ok(value);
+                }
                 Err(AttemptError::LargeValue(error)) => return Err(corrupt(error)),
                 Err(AttemptError::Blocked) => {
                     let mut absent = Vec::new();
@@ -1287,6 +1427,7 @@ impl Chunks {
                         match self.get(&request).await? {
                             Local::Found(bytes) => {
                                 read(bytes.len());
+                                self.hand_in_logical_hashes(&request, &mut inputs);
                                 inputs.install_verified_chunk(request, bytes)
                             }
                             Local::Absent if self.is_refused(&request) => any_refused = true,
@@ -1327,12 +1468,52 @@ impl Chunks {
 
     /// The whole logical value of a descriptor.
     pub(crate) async fn value_bytes(&self, value: &LargeValueRef) -> Result<Vec<u8>, Error> {
+        if let Some(bytes) = self.assembled(value) {
+            return Ok(bytes.to_vec());
+        }
         #[cfg(feature = "testing")]
         FULL_MATERIALIZATIONS.with(|count| count.set(count.get() + 1));
-        self.run_range(value, 0..value.byte_length, |inputs| {
-            lv::materialize_attempt(value, inputs)
-        })
-        .await
+        let bytes = self
+            .run_range(value, 0..value.byte_length, |inputs| {
+                lv::materialize_attempt(value, inputs)
+            })
+            .await?;
+        self.keep_assembled(value, &bytes);
+        Ok(bytes)
+    }
+
+    /// `value`'s bytes as a read here assembled them, if they are still
+    /// kept ([`State::values`]).
+    fn assembled(&self, value: &LargeValueRef) -> Option<Arc<[u8]>> {
+        let mut state = self.state.lock().expect("chunk cache");
+        let at = state.values.iter().position(|(kept, _)| kept == value)?;
+        let entry = state.values.remove(at).expect("found");
+        let bytes = entry.1.clone();
+        state.values.push_back(entry);
+        Some(bytes)
+    }
+
+    /// Keep `bytes`, `value`'s whole bytes (assembled here, or known to
+    /// be its bytes by how it was made), for later reads of it: the oldest
+    /// kept values make room.
+    pub(crate) fn keep_assembled(&self, value: &LargeValueRef, bytes: &[u8]) {
+        if bytes.len() > VALUES_MAX_BYTES {
+            return;
+        }
+        let mut state = self.state.lock().expect("chunk cache");
+        if state.values.iter().any(|(kept, _)| kept == value) {
+            return;
+        }
+        while state.values.len() >= VALUES_MAX
+            || state.values_bytes + bytes.len() > VALUES_MAX_BYTES
+        {
+            let Some((_, dropped)) = state.values.pop_front() else {
+                break;
+            };
+            state.values_bytes -= dropped.len();
+        }
+        state.values_bytes += bytes.len();
+        state.values.push_back((value.clone(), Arc::from(bytes)));
     }
 }
 
@@ -1438,6 +1619,60 @@ async fn record_base<Driver: SqlConnection + Send>(
     Ok(())
 }
 
+/// The epochs over `value`'s root and base (`encoded_base`): `(id,
+/// edits, count)`, oldest first.
+async fn epochs_over<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+    encoded_base: &[u8],
+) -> Result<Vec<(i64, Vec<u8>, i64)>, Error> {
+    let root = value.root.object_hash.as_bytes().as_slice();
+    (async {
+        let mut statement = conn.prepare(
+            "SELECT id, edits, count FROM _jazz_lv_epoch WHERE root = ?1 AND base = ?2 ORDER BY id",
+            true,
+        )?;
+        {
+            statement
+                .query_map(crate::storage::params![root, encoded_base], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)
+}
+
+/// Every cell this store holds `value` as, read only: one per epoch over
+/// its tree whose edits begin with its tail. Cells compare by identity
+/// (SPEC 19.5), so a row holds a value it is keyed or joined on as one of
+/// these, and no other value is among them: each names `value` itself
+/// (`INV-CONTENT-2`). Empty when no epoch here names it.
+pub(crate) async fn cells_of<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+) -> Result<Vec<i64>, Error> {
+    let base = lv::tail_base_descriptor(value).map_err(corrupt)?;
+    let encoded_base = lv::encode_large_value_ref(&base).map_err(corrupt)?;
+    let n = value.edit_tail.len();
+    let edits = epoch::encode_edits(
+        value.kind,
+        base.byte_length,
+        base.utf16_length,
+        &value.edit_tail,
+    )
+    .map_err(corrupt)?;
+    Ok(epochs_over(conn, value, &encoded_base)
+        .await?
+        .into_iter()
+        .filter(|(_, held, _)| held.starts_with(&edits))
+        .map(|(id, ..)| id * SPAN + n as i64)
+        .collect())
+}
+
 /// The chunked cell of `value`, whose tail fits one epoch: the epoch over
 /// its tree whose edits start with its tail, else one whose edits its tail
 /// extends (appended to), else a new epoch. An epoch only grows, so every
@@ -1464,23 +1699,7 @@ pub(crate) async fn intern<Driver: SqlConnection + Send>(
         ));
     }
     let root = value.root.object_hash.as_bytes().as_slice();
-    let candidates: Vec<(i64, Vec<u8>, i64)> = (async {
-        let mut statement = conn.prepare(
-            "SELECT id, edits, count FROM _jazz_lv_epoch WHERE root = ?1 AND base = ?2",
-            true,
-        )?;
-        {
-            statement
-                .query_map(crate::storage::params![root, encoded_base], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .await?
-                .collect::<_>()
-                .await
-        }
-    })
-    .await
-    .map_err(storage)?;
+    let candidates = epochs_over(conn, value, &encoded_base).await?;
     let mut extend: Option<(i64, i64)> = None;
     for (id, held, count) in &candidates {
         // Edits are self-delimiting and concatenated, so a byte prefix of
@@ -1799,7 +2018,7 @@ fn authenticate(request: &ChunkRequest, bytes: &[u8]) -> Result<ChunkNode, Error
 /// there; `None` if this store does not hold the node. A node the chunk
 /// store answers only asynchronously is demand for the next fetch, and
 /// fails the caller as missing.
-pub(crate) async fn stored_bytes<Driver: SqlConnection + Send>(
+async fn stored_bytes<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     chunks: &Chunks,
     request: &ChunkRequest,
@@ -2131,12 +2350,17 @@ pub(crate) async fn admit<Driver: SqlConnection + Send>(
         }
     }
     if !value.edit_tail.is_empty() {
+        // A tail extending one already replayed here replays only its
+        // further edits: an editor's write adds one edit to the value it
+        // read, which this store admitted or derived.
+        let from = chunks.validated_prefix(value);
         chunks
             .run_reading(
-                |inputs| lv::validate_edit_tail_attempt(value, inputs),
+                |inputs| lv::validate_edit_tail_from_attempt(value, from, inputs),
                 lv::record_finalize_validation_bytes,
             )
             .await?;
+        chunks.note_validated_tail(value);
     }
     Ok(())
 }
@@ -2718,6 +2942,55 @@ mod tests {
         (conn, chunks)
     }
 
+    /// Unit test, not black box: on an authority every stored large cell
+    /// passes `admit` or is derived from one, so no public path stores a
+    /// tail that was never replayed. The guard that keeps such a cell from
+    /// vouching for its extension is checked here directly.
+    ///
+    /// ```text
+    /// held (tail never replayed) ── one edit ──► next: not noted
+    /// held (tail replayed)       ── one edit ──► next: noted, extensions resume after it
+    /// ```
+    #[test]
+    fn a_derived_tail_is_noted_only_over_a_proven_one() {
+        let (_conn, cache) = chunks();
+        let text = text(7, 4096);
+        let prepared = lv::prepare(LargeValueKind::String, &text).unwrap();
+        let edit = |value: &LargeValueRef, at: u64| {
+            let mut inputs = ChunkInputs::default();
+            for chunk in &prepared.staged_chunks {
+                inputs.install_chunk(
+                    ChunkRequest {
+                        object_hash: chunk.node_ref.object_hash.0,
+                    },
+                    chunk.encoded.clone().into(),
+                );
+            }
+            match lv::replace_tail_attempt(value, at, 0, b"x".to_vec(), &mut inputs).unwrap() {
+                lv::TailOutcome::Updated(next) => next,
+                lv::TailOutcome::ConsolidationRequired(_) => panic!("the tail has room"),
+            }
+        };
+        let held = edit(&prepared.value_ref, 10);
+        let next = edit(&held, 20);
+        let extended = edit(&next, 30);
+
+        cache.note_derived_tail(&held, &next);
+        assert_eq!(cache.validated_prefix(&next), 0, "held was never proven");
+        assert_eq!(cache.validated_prefix(&extended), 0);
+
+        cache.note_validated_tail(&held);
+        cache.note_derived_tail(&held, &next);
+        assert_eq!(cache.validated_prefix(&next), 2);
+        assert_eq!(cache.validated_prefix(&extended), 2, "resumes after next");
+
+        // An empty tail is a checked tree.
+        let (_conn, fresh) = chunks();
+        let first = edit(&prepared.value_ref, 10);
+        fresh.note_derived_tail(&prepared.value_ref, &first);
+        assert_eq!(fresh.validated_prefix(&first), 1);
+    }
+
     /// A reopened store learns its large-capable columns from the
     /// refcount triggers, including a set a later schema added and names
     /// that need quoting, even names that read like the column list.
@@ -2748,18 +3021,21 @@ mod tests {
             &triggers(&table, &[&late[0]], Some("late")),
         ))
         .unwrap();
-        let expected: BTreeSet<String> = [names[0], names[1], names[3]].map(str::to_owned).into();
-        assert_eq!(
-            crate::options::block_on(stored_large_columns(&conn, docs)).unwrap(),
-            expected
-        );
-
         // A table without large-capable columns has no triggers.
         let plain = Table::stored_only("plain".to_owned(), vec!["count".to_owned()]);
         crate::options::block_on(crate::db::execute_script(&conn, &plain.ddl())).unwrap();
+        let expected: BTreeSet<String> = [names[0], names[1], names[3]].map(str::to_owned).into();
+        let tables: BTreeSet<String> = [docs.to_owned(), "plain".to_owned()].into();
+        crate::db::take_schema_reads_for_test();
+        let triggers = crate::options::block_on(crate::schema_objects::triggers(&conn)).unwrap();
         assert_eq!(
-            crate::options::block_on(stored_large_columns(&conn, "plain")).unwrap(),
-            BTreeSet::new()
+            stored_large_columns(&triggers, &tables).unwrap(),
+            BTreeMap::from([(docs.to_owned(), expected)])
+        );
+        assert_eq!(
+            crate::db::take_schema_reads_for_test().len(),
+            1,
+            "one read of sqlite_master answers every table"
         );
     }
 
@@ -2908,6 +3184,92 @@ mod tests {
         assert!(!empty.take_demand().is_empty());
     }
 
+    /// A stored value of `len` bytes and its descriptor.
+    fn stored(conn: &Storage, chunks: &Chunks, seed: u64, len: usize) -> LargeValueRef {
+        let Sql::Integer(cell) = chunked(conn, chunks, LargeValueKind::String, &text(seed, len))
+        else {
+            unreachable!()
+        };
+        crate::options::block_on(chunks.descriptor(cell)).unwrap()
+    }
+
+    fn kept(chunks: &Chunks) -> Vec<LargeValueRef> {
+        let state = chunks.state.lock().unwrap();
+        let held: usize = state.values.iter().map(|(_, bytes)| bytes.len()).sum();
+        assert_eq!(state.values_bytes, held, "values_bytes counts what is kept");
+        state
+            .values
+            .iter()
+            .map(|(value, _)| value.clone())
+            .collect()
+    }
+
+    /// A value read whole is kept and read again without its nodes, until
+    /// its tree is reclaimed: then it is absent again, a fetch demand.
+    #[test]
+    fn an_assembled_value_is_read_again_until_its_tree_is_forgotten() {
+        let (conn, chunks) = chunks();
+        let value = stored(&conn, &chunks, 1, 100_000);
+        let bytes = crate::options::block_on(chunks.value_bytes(&value)).unwrap();
+        assert_eq!(bytes, text(1, 100_000));
+        assert_eq!(kept(&chunks), vec![value.clone()]);
+
+        // Served from the kept bytes: the nodes are gone from memory and
+        // there is no reader to fetch them from.
+        let nodes = std::mem::take(&mut chunks.state.lock().unwrap().nodes);
+        assert_eq!(
+            crate::options::block_on(chunks.value_bytes(&value)).unwrap(),
+            bytes
+        );
+        chunks.state.lock().unwrap().nodes = nodes;
+
+        chunks.forget(&value.root.object_hash.0);
+        assert!(kept(&chunks).is_empty());
+        let error = crate::options::block_on(chunks.value_bytes(&value)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::NotObserved);
+        assert!(!chunks.take_demand().is_empty());
+    }
+
+    /// At most `VALUES_MAX` values and `VALUES_MAX_BYTES` bytes are kept,
+    /// least recently read first out; a value over the byte bound is not
+    /// kept and evicts nothing.
+    #[test]
+    fn assembled_values_are_bounded_by_count_and_bytes() {
+        let (conn, chunks) = chunks();
+        let read = |value: &LargeValueRef| {
+            crate::options::block_on(chunks.value_bytes(value)).unwrap();
+        };
+        let small: Vec<_> = (0..=VALUES_MAX as u64)
+            .map(|seed| stored(&conn, &chunks, seed, 10_000))
+            .collect();
+        for value in &small[..VALUES_MAX] {
+            read(value);
+        }
+        // Reading the first again makes the second the oldest.
+        read(&small[0]);
+        read(&small[VALUES_MAX]);
+        let held = kept(&chunks);
+        assert_eq!(held.len(), VALUES_MAX);
+        assert!(!held.contains(&small[1]), "the least recently read went");
+        assert!(held.contains(&small[0]) && held.contains(&small[VALUES_MAX]));
+
+        // Three values of 1.5 MiB: the fourth MiB of a third does not fit.
+        let big: Vec<_> = (100..103)
+            .map(|seed| stored(&conn, &chunks, seed, 3 << 19))
+            .collect();
+        for value in &big {
+            read(value);
+        }
+        let held = kept(&chunks);
+        assert_eq!(held, big[1..].to_vec(), "bytes bound the cache");
+        assert_eq!(chunks.state.lock().unwrap().values_bytes, 3 << 20);
+
+        // One over the bound is read, but kept bytes stay as they were.
+        let huge = stored(&conn, &chunks, 200, VALUES_MAX_BYTES + 1);
+        read(&huge);
+        assert_eq!(kept(&chunks), big[1..].to_vec());
+    }
+
     #[test]
     fn unreferenced_trees_are_reclaimed_whole() {
         let (conn, chunks) = chunks();
@@ -2928,6 +3290,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = Column {
             name: "body".to_owned(),
@@ -2940,6 +3303,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
         let count = |sql: &str| {
@@ -2993,6 +3357,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = |name: &str| Column {
             name: name.to_owned(),
@@ -3005,6 +3370,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         let (a, b, c) = (column("a"), column("b"), column("c"));
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&a, &b], None))).unwrap();
@@ -3364,6 +3730,7 @@ mod tests {
             provenance: Vec::new(),
             stored_provenance: Vec::new(),
             latest_only: false,
+            partition_key: None,
         };
         let column = Column {
             name: "body".to_owned(),
@@ -3376,6 +3743,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
         Offloading {

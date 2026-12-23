@@ -89,6 +89,10 @@ pub struct ServerBuilder {
     max_websocket_connections: usize,
     max_websocket_connections_per_user: usize,
     store_stack: Option<usize>,
+    read_workers: Option<crate::runtime::ReadWorkers>,
+    governed: bool,
+    classical_keys: Option<crate::portable::device_account_keys::ClassicalKeys>,
+    encryption_classical_keys: Option<crate::portable::encryption_settings::ClassicalKeys>,
 }
 
 impl ServerBuilder {
@@ -108,7 +112,38 @@ impl ServerBuilder {
             max_websocket_connections_per_user:
                 crate::server::DEFAULT_MAX_WEBSOCKET_CONNECTIONS_PER_IDENTITY,
             store_stack: None,
+            read_workers: None,
+            governed: false,
+            classical_keys: None,
+            encryption_classical_keys: None,
         }
+    }
+
+    /// The device-account stage the app's backend configured, for a core it
+    /// opens itself: stored when the store holds none yet, before the runtime
+    /// opens (so before any device-account founding could store the new
+    /// app's stage). A store that holds a stage
+    /// keeps it (a backend's setting then only raises it).
+    pub fn with_classical_keys(
+        mut self,
+        stage: crate::portable::device_account_keys::ClassicalKeys,
+    ) -> Self {
+        self.classical_keys = Some(stage);
+        self
+    }
+
+    /// The `encryption.classicalKeys` the app's backend configured, for a
+    /// core it opens itself: stored, with the core's accepted position as a
+    /// stricter stage's cut, when the runtime opens on a store that holds
+    /// none yet, in place of the one the core would decide (E2EE §2.13
+    /// "Default stage"). A store that holds a stage keeps it (a backend's
+    /// setting then only raises it).
+    pub fn with_encryption_classical_keys(
+        mut self,
+        stage: crate::portable::encryption_settings::ClassicalKeys,
+    ) -> Self {
+        self.encryption_classical_keys = Some(stage);
+        self
     }
 
     pub fn with_auth_config(mut self, auth_config: AuthConfig) -> Self {
@@ -150,6 +185,39 @@ impl ServerBuilder {
         self
     }
 
+    /// Experimental.
+    /// Serve thin clients' one-shot queries on `workers` read workers beside
+    /// the store thread, so a slow query holds up neither writes nor other
+    /// sessions' reads (see [`crate::runtime::StorageConfig::with_read_workers`]).
+    /// Only a persistent store runs them. Defaults to `JAZZ_READ_WORKERS`,
+    /// else [`crate::runtime::ReadWorkers::Off`].
+    pub fn with_read_workers(mut self, workers: crate::runtime::ReadWorkers) -> Self {
+        self.read_workers = Some(workers);
+        self
+    }
+
+    /// A server whose memory governor can shed its read workers
+    /// ([`crate::run_until`]'s): Auto runs as many as suit the machine.
+    /// Others run one on Auto (see
+    /// [`crate::runtime::ReadWorkers::count_without_governor`]).
+    #[cfg(feature = "native")]
+    pub(crate) fn with_memory_governor(mut self) -> Self {
+        self.governed = true;
+        self
+    }
+
+    /// Whether [`ServerBuilder::with_memory_governor`] was set.
+    #[cfg(test)]
+    pub(crate) fn is_governed(&self) -> bool {
+        self.governed
+    }
+
+    /// The read workers set with [`ServerBuilder::with_read_workers`].
+    #[cfg(test)]
+    pub(crate) fn read_workers_setting(&self) -> Option<crate::runtime::ReadWorkers> {
+        self.read_workers
+    }
+
     /// Where a persistent store keeps settled large-value bytes. Defaults to
     /// [`BlobStore::Sqlite`]. A data directory keeps the blob store it was
     /// started with, except that one whose blobs are in SQLite may move
@@ -186,6 +254,7 @@ impl ServerBuilder {
     /// A managed host can now durably pin its choice before the first chunk moves.
     pub async fn prepare_storage(self) -> Result<PreparedServer, String> {
         validate_server_config(&self.auth_config)?;
+        crate::runtime::purge_horizon_ms()?;
         if self.max_websocket_connections == 0 {
             return Err("max websocket connections must be at least 1".to_owned());
         }
@@ -293,6 +362,15 @@ impl ServerBuilder {
             }
         }
         store.set_app(self.app_id.to_string());
+        if let Some(stage) = self.encryption_classical_keys {
+            store.configure_encryption(stage);
+        }
+        if let Some(stage) = self.classical_keys {
+            store
+                .sql()?
+                .request(|reply| crate::runtime::HostJob::ConfigureClassicalKeys(stage, reply))
+                .map_err(|error| format!("store deviceAccounts.classicalKeys: {error}"))?;
+        }
         let (catalogue_store, latest_catalogue_schema) = self.build_catalogue_store(&store)?;
         let core_server_shell = self.build_core_server_shell(latest_catalogue_schema, &store)?;
 
@@ -321,6 +399,7 @@ impl ServerBuilder {
             #[cfg(any(test, feature = "test"))]
             deploy_hooks: Default::default(),
             shutdown: crate::server::ShutdownController::new(self.shutdown_timeout),
+            warmup: Default::default(),
         });
 
         let app = routes::create_router(state.clone()).merge(profiling::admin_router(
@@ -429,6 +508,11 @@ impl ServerBuilder {
             Some(bytes) => base.with_store_stack(bytes),
             None => base,
         };
+        let base = match self.read_workers {
+            Some(workers) => base.with_read_workers(workers),
+            None => base,
+        };
+        let base = if self.governed { base.governed() } else { base };
         blobs.open_on(base, &owner, plan)
     }
 
@@ -887,6 +971,39 @@ mod tests {
                     .column("body", jazz::tools::public_schema::ColumnType::Text),
             )
             .build()
+    }
+
+    /// The stage a new in-process core starts at: the one its backend
+    /// configured, or else none stored (read as `accept`) until its first
+    /// device-account founding stores the new app's stage.
+    #[tokio::test]
+    async fn a_configured_stage_is_stored_in_place_of_the_decided_one() {
+        use crate::portable::device_account_keys::ClassicalKeys;
+        for (configured, expected) in [
+            (None, ClassicalKeys::Accept),
+            (Some(ClassicalKeys::Accept), ClassicalKeys::Accept),
+            (
+                Some(ClassicalKeys::UnpublishedOnly),
+                ClassicalKeys::UnpublishedOnly,
+            ),
+        ] {
+            let mut builder = ServerBuilder::new(AppId::random())
+                .with_storage(StorageBackend::InMemory)
+                .with_schema(dynamic_bootstrap_schema());
+            if let Some(stage) = configured {
+                builder = builder.with_classical_keys(stage);
+            }
+            let built = builder.build().await.expect("build");
+            let stage = built
+                .state
+                .accounts
+                .as_ref()
+                .unwrap()
+                .classical_keys()
+                .await
+                .unwrap();
+            assert_eq!(stage, expected, "configured {configured:?}");
+        }
     }
 
     #[tokio::test]

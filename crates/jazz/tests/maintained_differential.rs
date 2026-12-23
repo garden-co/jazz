@@ -35,8 +35,7 @@
 use jazz_types::legacy_test_future::ResultFutureExt;
 mod common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -363,7 +362,10 @@ impl World {
         // its own user.
         let who = rng.next(USERS);
         let (db, identity) = if rng.next(2) == 0 {
-            (&self.server, WriteIdentity::Session(user(who)))
+            (
+                &self.server,
+                WriteIdentity::session(user(who), Default::default()),
+            )
         } else {
             (&self.clients[who], WriteIdentity::Database)
         };
@@ -479,7 +481,7 @@ impl World {
                 ]),
                 InsertOptions {
                     row_id: Some(row(3, self.messages)),
-                    identity: WriteIdentity::Session(user(n % USERS)),
+                    identity: WriteIdentity::session(user(n % USERS), Default::default()),
                     ..Default::default()
                 },
             ))

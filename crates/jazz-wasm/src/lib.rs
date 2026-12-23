@@ -629,23 +629,24 @@ impl WasmDbInner {
             }
         }));
         let reporter = Rc::clone(&host);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, claimed| {
-                // The event is handed over on the next task; a listener
-                // registered now takes it.
-                let listening = reporter.mutation_errors.borrow().is_some();
-                if listening {
-                    report_later(
-                        &reporter,
-                        &tx_id.to_string(),
-                        error,
-                        serializable,
-                        true,
-                        claimed,
-                    );
-                }
-                listening
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            // The event is handed over on the next task; a listener
+            // registered now takes it.
+            let listening = reporter.mutation_errors.borrow().is_some();
+            if listening {
+                report_later(
+                    &reporter,
+                    &report.tx_id.to_string(),
+                    report.error,
+                    report.serializable,
+                    true,
+                    report.rows,
+                    report.handled,
+                    report.claim.clone(),
+                );
+            }
+            listening
+        }));
         Self { binding, host }
     }
 
@@ -673,30 +674,38 @@ impl WasmDbInner {
             error,
             write.serializable,
             false,
+            &[],
+            false,
             Some(claimed),
         );
     }
 }
 
 /// Tell the mutation-error callback of transaction `tx`'s rejection (by
-/// the authority, if `upstream`) on a later task, unless a wait set
-/// `claimed` by then.
+/// the authority, if `upstream`) on a later task: as `handled` if a wait
+/// reported it already or set `claimed` by then.
+#[allow(clippy::too_many_arguments)]
 fn report_later(
     host: &Rc<Host>,
     tx: &str,
     error: &Error,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
+    handled: bool,
     claimed: Option<Rc<std::cell::Cell<bool>>>,
 ) {
     let host = Rc::clone(host);
-    let event = mutation_error_event(tx, error, serializable, upstream);
+    let event = mutation_error_event(tx, error, serializable, upstream, rows);
     let report = Closure::once_into_js(move || {
-        if claimed.is_some_and(|claimed| claimed.get()) {
-            return;
-        }
+        let handled = handled || claimed.is_some_and(|claimed| claimed.get());
         let callback = host.mutation_errors.borrow().clone();
         if let (Some(callback), Ok(event)) = (callback, event) {
+            let _ = js_sys::Reflect::set(
+                &event,
+                &JsValue::from_str("handled"),
+                &JsValue::from_bool(handled),
+            );
             let _ = callback.call1(&JsValue::NULL, &event);
         }
     });
@@ -715,8 +724,18 @@ fn mutation_error_event(
     error: &Error,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> Result<JsValue, JsValue> {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
+    let written = js_sys::Array::new();
+    for row in rows {
+        let entry = js_sys::Object::new();
+        set_prop(&entry, "table", JsValue::from_str(&row.table))?;
+        set_prop(&entry, "id", JsValue::from_str(&row.row.0.to_string()))?;
+        written.push(&entry);
+    }
+    let detail = binding_host::mutation_error_detail(error)
+        .map_or(JsValue::UNDEFINED, |detail| JsValue::from_str(&detail));
     let rejected = js_sys::Object::new();
     set_prop(&rejected, "kind", JsValue::from_str("rejected"))?;
     set_prop(&rejected, "transactionId", JsValue::from_str(tx))?;
@@ -734,6 +753,11 @@ fn mutation_error_event(
     let event = js_sys::Object::new();
     set_prop(&event, "code", JsValue::from_str(code))?;
     set_prop(&event, "reason", JsValue::from_str(&reason))?;
+    if !detail.is_undefined() {
+        set_prop(&event, "detail", detail)?;
+    }
+    set_prop(&event, "rows", written.into())?;
+    set_prop(&event, "handled", JsValue::FALSE)?;
     set_prop(&event, "transaction", transaction.into())?;
     Ok(event.into())
 }
@@ -790,6 +814,8 @@ pub struct WasmPendingNativeRead {
     done: RefCell<Option<Vec<u8>>>,
     /// The rows the read left out, as JSON, once it is done.
     unreadable: Rc<RefCell<Option<String>>>,
+    /// The position a read of the past was answered at, once it is done.
+    answered: Rc<std::cell::Cell<Option<u64>>>,
 }
 
 impl WasmPendingNativeRead {
@@ -798,6 +824,7 @@ impl WasmPendingNativeRead {
             future: Rc::new(RefCell::new(Some(future))),
             done: RefCell::default(),
             unreadable: Rc::default(),
+            answered: Rc::default(),
         }
     }
 
@@ -838,6 +865,13 @@ impl WasmPendingNativeRead {
     /// when it left none out.
     pub fn unreadable(&self) -> Option<String> {
         self.unreadable.borrow().clone()
+    }
+
+    /// Once a read with `as_of_ms` is done: the authority position it was
+    /// answered at (a hybrid-clock timestamp); `null` for other reads.
+    #[wasm_bindgen(js_name = answeredAt)]
+    pub fn answered_at(&self) -> Option<f64> {
+        self.answered.get().map(|at| at as f64)
     }
 }
 
@@ -1098,7 +1132,10 @@ impl WasmDb {
         self.inner
             .borrow()
             .clone()
-            .ok_or_else(|| JsValue::from_str("WasmDb is closed"))
+            // The core's `closed` code, as a wait the close ended reports it.
+            .ok_or_else(|| {
+                core_error_to_js(&Error::new(jazz::db::ErrorCode::Closed, "WasmDb is closed"))
+            })
     }
 
     fn binding(&self) -> Result<Binding, JsValue> {
@@ -1422,7 +1459,8 @@ impl WasmDb {
 
     /// Open with a verified Jazz self-signed client identity. This deliberately
     /// stays separate from `openMemory`: untrusted open config bytes can never
-    /// select a Jazz-reserved identity.
+    /// select a Jazz-reserved identity. A composite token is checked against
+    /// `published_key`, the account's published key (as NAPI's open does).
     #[wasm_bindgen(js_name = openMemoryWithSelfSignedProof)]
     pub fn open_memory_with_self_signed_proof(
         schema: Vec<u8>,
@@ -1431,6 +1469,7 @@ impl WasmDb {
         app_id: String,
         claimed_author: String,
         founding: Option<String>,
+        published_key: Option<Vec<u8>>,
     ) -> Result<WasmDb, JsValue> {
         Self::open_memory_as(
             &schema,
@@ -1440,6 +1479,7 @@ impl WasmDb {
                 app_id: &app_id,
                 founding: founding.as_deref(),
                 claimed_author: &claimed_author,
+                published_key: published_key.as_deref(),
             },
         )
     }
@@ -1506,11 +1546,14 @@ impl WasmDb {
         database: String,
         founding: Option<String>,
     ) -> Result<WasmDb, JsValue> {
+        // A browser opens with its token's Ed25519 author copy: no published
+        // key to check.
         let how = OpenAs::SelfSigned {
             token: &token,
             app_id: &app_id,
             founding: founding.as_deref(),
             claimed_author: &claimed_author,
+            published_key: None,
         };
         Self::open_browser_as(storage, schema, config, database, how, |db| db).await
     }
@@ -1605,6 +1648,27 @@ impl WasmDb {
             inner: Rc::new(RefCell::new(Some(WasmDbInner { binding, ..inner }))),
             owns_runtime: false,
         })
+    }
+
+    /// Admit another build of the app (`schema`, shipping `migrations`, its
+    /// bundle as JSON) into this open store beside its current schema, when
+    /// the two differ only in indexes: the store builds that build's indexes,
+    /// and its tabs' sessions are served. Refused otherwise, admitting
+    /// nothing.
+    #[wasm_bindgen(js_name = admitSiblingBuild)]
+    pub fn admit_sibling_build(
+        &self,
+        schema: Vec<u8>,
+        migrations: Option<Vec<u8>>,
+    ) -> Result<(), JsValue> {
+        let inner = self.open_inner()?;
+        let migrations =
+            jazz::tools::deployment::published::lowered_client_migrations(migrations.as_deref())
+                .map_err(|error| host_error(binding_host::HostError::Argument(error)))?;
+        inner
+            .binding
+            .admit_sibling_build(&schema, migrations)
+            .map_err(host_error)
     }
 
     /// Begin one owner-wide transaction.
@@ -2010,6 +2074,16 @@ impl WasmDb {
         block_on(self.binding()?.set_remote_link_hint(&state)).map_err(host_error)
     }
 
+    /// Tell the store that this host is connecting its server link, or no
+    /// longer is, for a host that reports no remote link hint (a backend).
+    /// Only local-first reads that wait for the server on first load wait
+    /// for the connection.
+    #[wasm_bindgen(js_name = setUpstreamConnecting)]
+    pub fn set_upstream_connecting(&self, connecting: bool) -> Result<(), JsValue> {
+        self.binding()?.set_upstream_connecting(connecting);
+        Ok(())
+    }
+
     /// A fresh upstream link machine for this runtime's server connection;
     /// `seed` drives its retry jitter.
     #[wasm_bindgen(js_name = createUpstreamLink)]
@@ -2062,10 +2136,19 @@ impl WasmDb {
     }
 
     /// Connect to the server over byte frames the host carries: each frame
-    /// is one postcard `SyncMessage`.
+    /// is one postcard `SyncMessage`. `features` are the optional wire
+    /// features the carrier negotiated in the peers' `Hello`s, when it has
+    /// no session context for [`Self::connect_upstream_with_session`] (a
+    /// server `Hello` that names no authority): they must be compiled in.
+    /// Without them the link takes none, so an app with an encrypted text
+    /// column refuses it (SPEC 8 §8.1.1).
     #[wasm_bindgen(js_name = connectUpstream)]
-    pub fn connect_upstream(&self) -> Result<js_sys::Promise, JsValue> {
+    pub fn connect_upstream(&self, features: Option<u32>) -> Result<js_sys::Promise, JsValue> {
+        let features = features.map(negotiated_features).transpose()?;
         let link = self.binding()?.connect_upstream();
+        if let Some(features) = features {
+            link.set_features(features);
+        }
         Ok(js_sys::Promise::resolve(&JsValue::from(
             WasmTransport::new(link),
         )))
@@ -2091,16 +2174,11 @@ impl WasmDb {
         let _: [u8; 16] = local_node
             .try_into()
             .map_err(|_| JsValue::from_str("local peer identity must be 16 bytes"))?;
-        let unsupported = u64::from(features) & !jazz::wire::current_wire_features();
-        if unsupported != 0 {
-            return Err(JsValue::from_str(&format!(
-                "server negotiated wire features {features:#x}, but this WASM binding was not compiled with {unsupported:#x}"
-            )));
-        }
+        let features = negotiated_features(features)?;
         // The link sends what the server negotiated it can take (a
         // serializable commit that read through a branch view, say).
         let link = self.binding()?.connect_upstream();
-        link.set_features(u64::from(features));
+        link.set_features(features);
         Ok(js_sys::Promise::resolve(&JsValue::from(
             WasmTransport::new(link),
         )))
@@ -2326,17 +2404,23 @@ fn wasm_read_or_pending(future: WasmReadFuture) -> Result<JsValue, JsValue> {
 /// such a read is answered as a [`WasmPendingNativeRead`] even when done at
 /// once, so the rows reach JS with it.
 fn wasm_reporting_read_or_pending(
-    future: binding_host::HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>)>,
+    future: binding_host::HostFuture<(Vec<u8>, Vec<jazz::db::UnreadableRow>, Option<u64>)>,
 ) -> Result<JsValue, JsValue> {
     let unreadable = Rc::<RefCell<Option<String>>>::default();
-    let future = binding_host::reporting_read(future, Rc::clone(&unreadable));
+    let answered = Rc::<std::cell::Cell<Option<u64>>>::default();
+    let future = binding_host::reporting_read(future, Rc::clone(&unreadable), Rc::clone(&answered));
     let future = Box::pin(async move { future.await.map_err(host_error) });
     let pending = WasmPendingNativeRead {
         unreadable,
+        answered,
         ..WasmPendingNativeRead::new(future)
     };
     match pending.poll_once()? {
-        Some(bytes) if pending.unreadable.borrow().is_none() => bytes_to_js(bytes),
+        Some(bytes)
+            if pending.unreadable.borrow().is_none() && pending.answered.get().is_none() =>
+        {
+            bytes_to_js(bytes)
+        }
         Some(bytes) => {
             *pending.done.borrow_mut() = Some(bytes);
             Ok(pending.into())
@@ -2582,6 +2666,18 @@ fn host_error(error: HostError) -> JsValue {
 
 fn bytes_to_js(bytes: Vec<u8>) -> Result<JsValue, JsValue> {
     Ok(js_sys::Uint8Array::from(bytes.as_slice()).into())
+}
+
+/// The wire features a carrier negotiated with the server, which this
+/// binding must have been compiled with.
+fn negotiated_features(features: u32) -> Result<jazz::wire::WireFeatures, JsValue> {
+    let unsupported = u64::from(features) & !jazz::wire::current_wire_features();
+    if unsupported != 0 {
+        return Err(JsValue::from_str(&format!(
+            "server negotiated wire features {features:#x}, but this WASM binding was not compiled with {unsupported:#x}"
+        )));
+    }
+    Ok(u64::from(features))
 }
 
 #[cfg(test)]

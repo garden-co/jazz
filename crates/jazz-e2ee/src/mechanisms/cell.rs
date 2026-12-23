@@ -18,6 +18,12 @@ pub const MECHANISM: Mechanism<'static> = Mechanism::new("jazz.sodium.cell", 1);
 const KEY_LABEL: &[u8] = b"jazz.e2ee.cell-key.v1\0";
 const MIN_PAYLOAD: usize = aead::NONCE_BYTES + aead::TAG_BYTES;
 
+/// `H || C`: the mechanism's header followed by the context, which is the
+/// header's envelope with the context as its payload, built in one buffer.
+fn aad(mechanism: Mechanism<'_>, context: &[u8]) -> Result<Vec<u8>> {
+    envelope::encode(mechanism, context)
+}
+
 fn derive(key: &[u8; 32], aad: &[u8]) -> Zeroizing<[u8; 32]> {
     hash::keyed_hash_parts(key, &[KEY_LABEL, aad])
 }
@@ -39,7 +45,7 @@ fn encrypt_as(
     plaintext: &[u8],
     rng: &mut (impl RandomSource + ?Sized),
 ) -> Result<Vec<u8>> {
-    let aad = concat(&[&mechanism.header()?, context]);
+    let aad = aad(mechanism, context)?;
     let derived = derive(key, &aad);
     let nonce = random_array::<{ aead::NONCE_BYTES }>(rng)?;
     let ciphertext = aead::encrypt(&derived, &nonce, &aad, plaintext)?;
@@ -62,7 +68,7 @@ fn decrypt_as(
     if payload.len() < MIN_PAYLOAD {
         return Err(Error::InvalidCiphertext);
     }
-    let aad = concat(&[&mechanism.header()?, context]);
+    let aad = aad(mechanism, context)?;
     let derived = derive(key, &aad);
     let (nonce, ciphertext) = payload.split_at(aead::NONCE_BYTES);
     aead::decrypt(

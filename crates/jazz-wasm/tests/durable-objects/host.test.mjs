@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -88,6 +89,30 @@ async function connect(mf, headers = {}) {
 const backend = { "X-Jazz-Backend-Credential": SECRET, "X-Jazz-Backend-Access": "backend" };
 const prelude = JSON.stringify({ peer_identity: fixture.testSystemIdentity(), auth: {} });
 
+/**
+ * The status answering a bundle POST whose body never ends: `send` gets the
+ * request once its headers are out. A connection error rejects, and so does
+ * no answer: a server that waits for the rest would otherwise hang the test.
+ */
+async function unfinishedPublish(mf, headers, send = () => {}) {
+  const url = new URL(`/apps/${APP}/admin/bundles`, await mf.ready);
+  return new Promise((resolve, reject) => {
+    const post = request(url, {
+      method: "POST",
+      agent: false,
+      headers: { "X-Jazz-Admin-Secret": SECRET, ...headers },
+      signal: AbortSignal.timeout(30_000),
+    });
+    post.on("error", reject);
+    post.on("response", (response) => {
+      resolve(response.statusCode);
+      post.destroy();
+    });
+    post.flushHeaders();
+    send(post);
+  });
+}
+
 test("a Durable Object core without a published schema answers health and admits its backend", async () => {
   const mf = new Miniflare({
     modules: true,
@@ -135,13 +160,9 @@ test("a Durable Object core without a published schema answers health and admits
       404,
     );
     // A body is read only once the route and secret hold, and at most 8 MiB.
-    const big = new Uint8Array(9 * 1024 * 1024);
-    const unread = await mf.dispatchFetch(`http://core/apps/${APP}/admin/bundles`, {
-      method: "POST",
-      headers: { "X-Jazz-Admin-Secret": SECRET },
-      body: big,
-    });
-    assert.equal(unread.status, 413);
+    // The announced length alone is refused: a client still sending the body
+    // could see its connection reset before it reads the answer.
+    assert.equal(await unfinishedPublish(mf, { "Content-Length": 9 * 1024 * 1024 }), 413);
     const graph = await mf.dispatchFetch(`http://core/apps/${APP}/admin/migrations/graph`);
     assert.equal(graph.status, 401, "admin routes need the admin secret");
 
@@ -150,6 +171,20 @@ test("a Durable Object core without a published schema answers health and admits
     early.send(prelude);
     early.send(fixture.testThinHello());
     assert.match((await early.next()).error, /no schema has been published/);
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test("a Durable Object core refuses a chunked body once it is over 8 MiB", async () => {
+  const mf = start();
+  try {
+    const status = await unfinishedPublish(mf, { "Transfer-Encoding": "chunked" }, (post) => {
+      // The byte over the limit goes last and alone, so the client has nothing
+      // left to send when the server refuses, whoever closes first.
+      post.write(new Uint8Array(8 * 1024 * 1024), () => post.write(new Uint8Array(1)));
+    });
+    assert.equal(status, 413);
   } finally {
     await mf.dispose();
   }
@@ -604,6 +639,150 @@ test("revoking a user's sessions ends their stated sessions and refuses older on
   }
 });
 
+// As native's `ws_a_vouched_device_account_is_admitted_at_every_stage`.
+test("a device account the backend vouches for is admitted under refuse, and nothing else is", async () => {
+  const mf = start(mkdtempSync(join(tmpdir(), "jazz-do-vouched-")));
+  try {
+    const published = await mf.dispatchFetch(`http://core/apps/${APP}/admin/bundles`, {
+      method: "POST",
+      headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
+      body: fixture.testDeployRequest(SCHEMA),
+    });
+    const { bundle } = await published.json();
+    const staged = await mf.dispatchFetch(
+      `http://core/apps/${APP}/admin/accounts/device-account-settings`,
+      {
+        method: "POST",
+        headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
+        body: JSON.stringify({ classicalKeys: "refuse" }),
+      },
+    );
+    assert.equal(staged.status, 200, await staged.clone().text());
+    const { appId } = await (
+      await mf.dispatchFetch("http://core/app", { headers: backend })
+    ).json();
+    const guest = JSON.parse(fixture.testGuest(9, appId, BigInt(Math.floor(Date.now() / 1000))));
+    const session = (extra) => ({
+      account_id: JSON.parse(guest.peer)[0],
+      issuer: guest.issuer,
+      user_id: guest.subject,
+      claims: {},
+      authMode: "device-account",
+      ...extra,
+    });
+    const vouched = session({ deviceAccountVouched: true });
+    const first = async (headers, auth, extra = {}) => {
+      const socket = await connect(mf, headers);
+      socket.send(JSON.stringify({ peer_identity: guest.peer, bundle, auth, ...extra }));
+      socket.send(fixture.testThinHello());
+      const answer = await socket.next();
+      return [answer, socket];
+    };
+
+    const admin = async (path, body) => {
+      const response = await mf.dispatchFetch(`http://core/apps/${APP}/admin/accounts/${path}`, {
+        method: "POST",
+        headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.ok(response.ok, `${path}: ${response.status} ${await response.clone().text()}`);
+    };
+    // The core doesn't know the account yet: `refuse` judges it.
+    const [early] = await first(backend, { backend_session: vouched });
+    assert.match(early.error ?? JSON.stringify(early), /post_quantum_required/);
+    const identity = { issuer: guest.issuer, subject: guest.subject };
+    await admin("device-account-settings", { classicalKeys: "accept", allowLowering: true });
+    await admin("found-local-first", { identity });
+    await admin("device-account-settings", { classicalKeys: "refuse" });
+
+    // By the upgrade's credential, or by the prelude's secret.
+    for (const [headers, auth] of [
+      [backend, { backend_session: vouched }],
+      [{}, { backend_secret: SECRET, backend_session: vouched }],
+    ]) {
+      const [hello, socket] = await first(headers, auth);
+      assert.deepEqual(hello, { hello: true, heartbeat: false });
+      socket.send(fixture.testThinSchema(1n, SCHEMA));
+      assert.deepEqual(await socket.next(), { id: 1, ok: true });
+      socket.close();
+    }
+
+    const postQuantum = /post_quantum_required/;
+    const relay = { "X-Jazz-Backend-Credential": SECRET };
+    const statement = { deviceAccountVouched: true };
+    for (const [name, headers, auth, refusal, extra] of [
+      ["no secret", {}, { backend_session: vouched }, /admits only its app's backend/],
+      [
+        "a wrong secret",
+        {},
+        { backend_secret: "x".repeat(40), backend_session: vouched },
+        /Invalid backend secret/,
+      ],
+      ["a relayed client", relay, { backend_session: vouched }, /Session required/],
+      ["no statement", backend, { backend_session: session() }, postQuantum],
+      [
+        "a statement that isn't true",
+        backend,
+        { backend_session: session({ deviceAccountVouched: "true" }) },
+        postQuantum,
+      ],
+      [
+        "a device's own Ed25519 proof",
+        relay,
+        { jwt_token: guest.proof, ...statement },
+        postQuantum,
+        { local_first_audience: appId, ...statement },
+      ],
+      [
+        "that proof beside a vouched session",
+        backend,
+        { jwt_token: guest.proof, backend_session: vouched },
+        postQuantum,
+      ],
+    ]) {
+      const [answer] = await first(headers, auth, extra);
+      assert.match(answer.error ?? JSON.stringify(answer), refusal, name);
+    }
+
+    // Once the app retires the device's key, its word is no longer enough:
+    // the open sessions end, and the next are refused, vouched for or not.
+    await admin("device-account-settings", { classicalKeys: "accept", allowLowering: true });
+    const { deviceAccountVouched: _, ...unvouched } = vouched;
+    const open = [];
+    for (const backend_session of [vouched, unvouched]) {
+      const headers = { ...backend, "X-Jazz-Socket-Lifecycle": "hibernate" };
+      const [hello, socket] = await first(headers, { backend_session });
+      assert.deepEqual(hello, { hello: true, heartbeat: false });
+      open.push(socket);
+    }
+    // What each socket would wake from hibernation with.
+    const saved = (await (await mf.dispatchFetch("http://core/test/saved")).json()).filter(
+      (bytes) => bytes.length > 0,
+    );
+    assert.equal(saved.length, open.length);
+    const restore = async (bytes) =>
+      (
+        await mf.dispatchFetch("http://core/test/restore", {
+          method: "POST",
+          body: Uint8Array.from(bytes),
+        })
+      ).text();
+    for (const bytes of saved) assert.equal(await restore(bytes), "restored");
+    await admin("revoke", { approver: identity, target: identity });
+    for (const socket of open) {
+      assert.match((await socket.next()).error ?? "", /account identity revoked/);
+      await eventually(() => socket.closed(), "the retired key's socket closes");
+    }
+    for (const bytes of saved) assert.equal(await restore(bytes), "session revoked");
+    for (const backend_session of [vouched, unvouched]) {
+      const [again] = await first(backend, { backend_session });
+      assert.match(again.error ?? JSON.stringify(again), /account identity revoked/);
+    }
+  } finally {
+    await mf.dispose();
+  }
+});
+
 test("a guest the backend relays syncs by its own proof, until its identity is revoked", async () => {
   const mf = start(mkdtempSync(join(tmpdir(), "jazz-do-guest-")));
   const audience = "https://my-app.example";
@@ -818,6 +997,18 @@ test("an encrypting app's system tables take a session's own writes over its soc
     });
     assert.equal(deployed.status, 200, await deployed.clone().text());
     const { bundle } = await deployed.json();
+    // These device accounts sign in with Ed25519 alone (their backend states
+    // them, publishing no key): keep accepting that, as an app keeping older
+    // clients does, before a first sign-in decides a new app's "refuse".
+    const staged = await mf.dispatchFetch(
+      `http://core/apps/${APP}/admin/accounts/device-account-settings`,
+      {
+        method: "POST",
+        headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
+        body: JSON.stringify({ classicalKeys: "accept" }),
+      },
+    );
+    assert.equal(staged.status, 200, await staged.clone().text());
     const { appId } = await (
       await mf.dispatchFetch("http://core/app", {
         headers: { "X-Jazz-Backend-Credential": SECRET, "X-Jazz-Backend-Access": "backend" },

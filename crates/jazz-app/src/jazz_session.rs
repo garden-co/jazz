@@ -35,6 +35,24 @@ use crate::session::{SessionState, User};
 /// The file a device account's key is kept in, in the session's directory.
 const DEVICE_KEY_FILE: &str = "device.key";
 
+/// How long a link waits for the device account's writes to reach the
+/// server before its in-memory client closes (nothing else keeps them).
+const UPLOAD_BEFORE_LINK: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a link does about an in-memory device account's writes that
+/// haven't reached the server once it has waited for them.
+#[derive(Clone, Copy)]
+enum Unsent {
+    /// Refuse the link (`link_device_account`): the app asked for it, and
+    /// can ask again once they have synced.
+    Refuse,
+    /// Link anyway, and say what was lost (`unsynced`): a sign-in's link of
+    /// its guest (`linkGuest`), which would otherwise take a refusal as
+    /// final and sign the user in on a new account, losing the guest's
+    /// account with its writes.
+    LinkAnyway,
+}
+
 /// What a session is doing, as TypeScript's `JazzSessionSnapshot.status`
 /// (and spelled as it: `signed-out`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -271,6 +289,9 @@ struct Current {
     /// that user (issuer, subject), never linked again.
     refused_link: Option<(Option<AccountId>, String, String)>,
     last_failed: Option<Op>,
+    /// What an operation that went through still has to report: the
+    /// snapshot's error once it is done.
+    outcome: Option<SessionError>,
 }
 
 struct Inner {
@@ -469,7 +490,20 @@ impl JazzSession {
 
     /// Keeps the signed-in device account and its data when its user signs
     /// up: the backend links it to the user the bearer names now, and the
-    /// session continues as that user, with the same [`Jazz`].
+    /// session continues as that user (same account, same store), with a
+    /// client of theirs: the device's handles fail with
+    /// [`Error::Replaced`], and new writes carry the linked login.
+    ///
+    /// In memory ([`Storage::Memory`]) nothing keeps what the device's
+    /// client hasn't uploaded once it closes, so linking first waits up to
+    /// 10 seconds for those writes to reach the server, and is
+    /// [`Error::Refused`] if they haven't: nothing is linked, and the device
+    /// account stays signed in with its client and its writes. Writes made
+    /// while the link request runs are waited for as long after it; the
+    /// link stands by then, so if some still haven't reached the server
+    /// they are lost with the device's client, and the session's snapshot
+    /// says so (`error` of kind `unsynced`, with how many). A persistent
+    /// store keeps them for the linked user's client to upload.
     pub async fn link_device_account(&self) -> Result<()> {
         self.run(Op::LinkDevice).await
     }
@@ -695,13 +729,18 @@ impl JazzSession {
             }
             match &result {
                 Ok(()) => {
-                    this.lock().last_failed = None;
+                    let outcome = {
+                        let mut current = this.lock();
+                        current.last_failed = None;
+                        current.outcome.take()
+                    };
                     this.set(|snapshot| {
-                        snapshot.error = None;
+                        snapshot.error = outcome;
                         snapshot.recovery = None;
                     });
                 }
                 Err(error) => {
+                    this.lock().outcome = None;
                     // A link that went through but whose reopen failed is
                     // retried by following the backend (the device account
                     // is the user's now), not by linking again.
@@ -842,7 +881,7 @@ impl JazzSession {
             );
             let refused_before = self.lock().refused_link.as_ref() == Some(&refusal);
             if !refused_before {
-                match self.link_with(&bearer, &token).await {
+                match self.link_with(&bearer, &token, Unsent::LinkAnyway).await {
                     Ok(()) => return Ok(()),
                     // Refused for good (a retired key, another app's guest,
                     // an account that appeared meanwhile): sign the user in
@@ -939,14 +978,14 @@ impl JazzSession {
             .await??
             .ok_or(Error::SignedOut)?;
         drop(jazz);
-        self.link_with(&bearer, &token).await
+        self.link_with(&bearer, &token, Unsent::Refuse).await
     }
 
     /// Links the signed-in device account to the user `token` names, then
     /// goes on as them: their account is the device's, and so is its store,
     /// reopened on the app's bearer (a backend may retire the device key on
     /// linking, `guestKeyAfterLink: "revoke"`).
-    async fn link_with(&self, bearer: &Bearer, token: &str) -> Result<()> {
+    async fn link_with(&self, bearer: &Bearer, token: &str, unsent: Unsent) -> Result<()> {
         let Some(jazz) = self.lock().jazz.clone() else {
             return Err(Error::Config(
                 "link_device_account needs a signed-in device account".into(),
@@ -955,11 +994,64 @@ impl JazzSession {
         let session = jazz
             .session()
             .ok_or_else(|| Error::Config("the device account's client has no session".into()))?;
+        // The device's client closes once linked. In memory, what it wrote
+        // and hasn't uploaded would go with it: upload first (TS's
+        // `waitForSync` on the way out), or don't link. A persistent store
+        // keeps such writes for the linked user's client to upload.
+        let in_memory = matches!(self.inner.config.storage, Storage::Memory);
+        let uploaded = match in_memory {
+            true => match (self.upload_before_link(&jazz).await, unsent) {
+                (Ok(()), _) => true,
+                // Not uploaded in time (closing while waiting still fails).
+                (Err(Error::Refused(_)), Unsent::LinkAnyway) => false,
+                (Err(error), _) => return Err(error),
+            },
+            false => true,
+        };
         self.unless_closing(session.link_account(token)).await??;
+        // Written while the link was asked for: the link stands either way,
+        // so this waits as long, and refuses nothing (a sign-in that already
+        // waited in vain doesn't wait again). What still hasn't reached the
+        // server is lost with the device's client: the session says so
+        // (`unsynced`) rather than nothing.
+        let lost = match in_memory && (!uploaded || self.upload_before_link(&jazz).await.is_err()) {
+            true => jazz.sync_status().pending_uploads,
+            false => 0,
+        };
         drop(jazz);
         self.transition();
         let config = self.user_config().user(Auth::Bearer(bearer.clone()));
-        self.switch_to(config, None).await
+        self.switch_to(config, None).await?;
+        if lost > 0 {
+            self.lock().outcome = Some(SessionError::from(&Error::Unsynced { pending: lost }));
+        }
+        Ok(())
+    }
+
+    /// Waits, up to [`UPLOAD_BEFORE_LINK`], until what `jazz` wrote reached
+    /// the server (or the server refused it: nothing is left to send).
+    /// Refused if it hasn't: the device account stays signed in, its
+    /// client open, its writes queued.
+    async fn upload_before_link(&self, jazz: &Jazz) -> Result<()> {
+        match self
+            .unless_closing(tokio::time::timeout(
+                UPLOAD_BEFORE_LINK,
+                jazz.wait_for_sync(),
+            ))
+            .await?
+        {
+            Ok(_) => Ok(()),
+            Err(_) => {
+                let pending = jazz.sync_status().pending_uploads;
+                Err(Error::Refused(format!(
+                    "not linked: {pending} write(s) of the device account haven't reached \
+                     the server after {}s, and its in-memory client would lose them on \
+                     linking; the device account stays signed in. Link again once they \
+                     have synced",
+                    UPLOAD_BEFORE_LINK.as_secs()
+                )))
+            }
+        }
     }
 
     fn transition(&self) {

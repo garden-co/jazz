@@ -11,7 +11,8 @@
 //! updater, lazily before an encrypted write to a space that needs it, or
 //! at once by [`E2eeClient::rotate`].
 
-use std::collections::BTreeSet;
+use jazz::ids::RowUuid;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jazz::db::{Db, Reason};
 use jazz::e2ee::SpaceAddress as DbSpaceAddress;
@@ -21,14 +22,14 @@ use jazz_e2ee::protocol::error::RefusalCode;
 use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz_e2ee::protocol::space::build::{Author, deliver, recover_rotation, rotate};
 use jazz_e2ee::protocol::space::members::{
-    DELIVERY_BATCH, DeliveryChain, lacking_held, rotation_mark, rotation_recipients,
+    DELIVERY_BATCH, DeliveryChain, lacking_held, rotation_mark, rotation_recipients_preferring,
 };
 
 use super::{ATTEMPTS, Replayed, SpaceReadPurpose, SpaceWatch, offline, protocol_address};
 use crate::account::has_removed_devices;
 use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
-use crate::state::{PendingRotation, Report, db_address};
+use crate::state::{ChainVersion, PendingRotation, Report, db_address};
 
 /// More member accounts than this in a space is beyond the first release's
 /// design (protocol §3.8): reported once per space, and the runtime goes on.
@@ -100,6 +101,39 @@ pub(crate) enum PassOutcome {
     Partial { lacking: usize },
 }
 
+/// The accounts a targeted pass delivers to (the ones member rows of this
+/// client's writes added), and what its last batch found of each.
+#[derive(Debug, Default)]
+pub(crate) struct Targets {
+    pub accounts: BTreeSet<String>,
+    /// The space's member accounts, as the last batch read them.
+    pub members: BTreeSet<String>,
+    /// Targets the last batch left to later, with why.
+    pub pending: BTreeMap<String, String>,
+}
+
+impl Targets {
+    fn left(&mut self, account: &str, reason: impl Into<String>) {
+        if self.accounts.contains(account) {
+            self.pending.insert(account.to_owned(), reason.into());
+        }
+    }
+}
+
+/// What a targeted pass over a space did (see
+/// [`E2eeClient::deliver_to_added`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TargetedOutcome {
+    /// Each target's delivery settled.
+    Settled(BTreeMap<String, crate::state::MemberDelivery>),
+    /// As [`PassOutcome::Premature`]: a later pass delivers.
+    Premature,
+    /// As [`PassOutcome::NotMember`].
+    NotMember,
+    /// It wrote its most batches with targets still lacking.
+    Partial,
+}
+
 /// Which rotation to make.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rotation {
@@ -145,7 +179,12 @@ impl E2eeClient {
         space: &SpaceAddress,
         previous: &mut Option<DeliveryChain<'a>>,
         resume: bool,
+        mut targets: Option<&mut Targets>,
     ) -> Result<(usize, PassOutcome, usize), ClientError> {
+        if let Some(targets) = targets.as_deref_mut() {
+            targets.members.clear();
+            targets.pending.clear();
+        }
         let mut read = self
             .read_space_of(db, tx, space, SpaceReadPurpose::Deliver(previous))
             .await?;
@@ -258,6 +297,21 @@ impl E2eeClient {
         }
         let lacking = lacking_held(&chain, &read.ledger, &directory, &acquisition.keys)?;
         self.tell_unevaluable(space, &lacking.unsupported, &lacking.broken);
+        if let Some(targets) = targets.as_deref_mut() {
+            targets.members.clone_from(&deps.members);
+            for member in &lacking.unsupported {
+                targets.left(
+                    &member.account_id,
+                    "unsupported: the member's account history needs a capability this client lacks",
+                );
+            }
+            for member in &lacking.broken {
+                targets.left(
+                    &member.account_id,
+                    "undeliverable: the member's account history contradicts itself",
+                );
+            }
+        }
         let due = lacking
             .lacking
             .iter()
@@ -270,6 +324,9 @@ impl E2eeClient {
             })
             .count();
         let suite = self.shared.registry.select(&self.shared.selected)?;
+        let preference = self
+            .classical_keys()
+            .sealing_preference(suite.key_seal.mechanism());
         let writer = self.space_writer(suite);
         let batch = self.delivery_batch();
         let mut written = 0;
@@ -277,16 +334,28 @@ impl E2eeClient {
             if member.account_id == self.shared.account_id {
                 continue;
             }
+            // A targeted pass delivers only to its targets.
+            if targets
+                .as_deref()
+                .is_some_and(|targets| !targets.accounts.contains(&member.account_id))
+            {
+                continue;
+            }
             if !member
                 .epoch_ids
                 .iter()
                 .any(|epoch| acquisition.keys.version(epoch).is_some())
             {
+                if let Some(targets) = targets.as_deref_mut() {
+                    targets.left(
+                        &member.account_id,
+                        "not-a-holder: this device holds none of the versions the member lacks",
+                    );
+                }
                 continue;
             }
             // A member with no sealing key yet waits for a later pass.
-            let Some(recipient) =
-                directory.recipient(&member.account_id, suite.key_seal.mechanism())?
+            let Some(recipient) = directory.preferred_recipient(&member.account_id, &preference)?
             else {
                 self.tell_if_unsealable(
                     space,
@@ -294,6 +363,12 @@ impl E2eeClient {
                     &member.account_id,
                     suite.key_seal.mechanism(),
                 )?;
+                if let Some(targets) = targets.as_deref_mut() {
+                    targets.left(
+                        &member.account_id,
+                        "no-sealing-key: the member has no sealing key this client can seal to yet",
+                    );
+                }
                 deps.waiting.insert(member.account_id.clone());
                 continue;
             };
@@ -315,6 +390,9 @@ impl E2eeClient {
                     Ok(delivery) => delivery,
                     Err(error) if error.is_recipient_key_failure() => {
                         self.tell_undeliverable(space, &member.account_id, &error.to_string());
+                        if let Some(targets) = targets.as_deref_mut() {
+                            targets.left(&member.account_id, format!("undeliverable: {error}"));
+                        }
                         deps.waiting.insert(member.account_id.clone());
                         continue 'members;
                     }
@@ -331,8 +409,13 @@ impl E2eeClient {
             let publish = !self.shared.member_watch.borrow().hide_pass_writes;
             #[cfg(not(any(test, feature = "testing")))]
             let publish = true;
-            if publish {
-                self.publish(db, tx).await?;
+            // Committed but not seen accepted before the client went
+            // offline: the pass fails as an offline one does, with its own
+            // reason. The commit reaches the authority with the next
+            // connection, and the next pass reads the authority again, so it
+            // delivers to no member twice.
+            if publish && !self.publish_unless_offline(db, tx).await? {
+                return Err(crate::account::unconfirmed().into());
             }
         } else if resume {
             self.resume_rotation(
@@ -343,7 +426,11 @@ impl E2eeClient {
                 &deps.members,
             )?;
         }
-        if let Some(watched) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
+        // A targeted pass saw only its targets' waiting: the full pass that
+        // follows it keeps what the watch needs.
+        if targets.is_none()
+            && let Some(watched) = self.shared.member_watch.borrow_mut().spaces.get_mut(space)
+        {
             *watched = deps;
         }
         Ok((written, PassOutcome::Served, due))
@@ -366,6 +453,7 @@ impl E2eeClient {
         members: &BTreeSet<String>,
     ) -> Result<(), ClientError> {
         let current = &chain.current()?.epoch_id;
+        let version = ChainVersion::current(chain)?;
         let device = self.shared.device()?.id.clone();
         let rotator = ledger
             .successors
@@ -396,6 +484,7 @@ impl E2eeClient {
                     epoch_id: current.clone(),
                     depth: chain.current_depth()?,
                     accounts,
+                    version: Some(version),
                     ..Default::default()
                 });
         }
@@ -509,13 +598,27 @@ impl E2eeClient {
         let mut previous = None;
         let mut first_lacking = None;
         for _ in 0..self.max_batches() {
-            let outcome = crate::account::serializable(db, ATTEMPTS, async |tx| {
-                self.deliver_step(db, tx, space, &mut previous, resume)
-                    .await
-            })
-            .await;
+            // Each batch reads the authority, which the core waits for
+            // across reconnects. Going offline ends the wait: the batch's
+            // transaction is abandoned, and the pass fails as one that
+            // started offline does, to be tried again online.
+            let outcome = self
+                .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                    // What the pass finds lacking is the authority's to
+                    // say: offline, it fails rather than answer from the
+                    // replica (see `Shared::authority_reads`).
+                    let _authority = crate::account::AuthorityReads::new(&self.shared, tx);
+                    self.deliver_step(db, tx, space, &mut previous, resume, None)
+                        .await
+                }))
+                .await;
             match outcome {
-                Ok((0, read, _)) => return Ok((total, read)),
+                Ok((0, read, _)) => {
+                    // Nothing left to deliver: the rotation's author removes
+                    // what the version it replaced no longer needs.
+                    self.compact_after_pass(db, space, previous.as_ref()).await;
+                    return Ok((total, read));
+                }
                 Ok((written, _, lacking)) => {
                     first_lacking.get_or_insert(lacking);
                     total += written;
@@ -531,6 +634,209 @@ impl E2eeClient {
                 lacking: first_lacking.unwrap_or_default(),
             },
         ))
+    }
+
+    /// The pass over `space` for the accounts member rows of this client's
+    /// writes added (`targets`), before the space's full pass: only they are
+    /// delivered to, at most [`DELIVERY_BATCH`] deliveries per transaction,
+    /// so whoever waits for those rows at the global tier waits for as many
+    /// batches as they need, whatever else the space lacks. Each batch's
+    /// read is the full pass's. Settled once a batch finds nothing more to
+    /// deliver to them: each target is then delivered to (the authority
+    /// accepted it), or left to later with why.
+    pub(crate) async fn deliver_to_added(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        accounts: BTreeSet<String>,
+    ) -> Result<TargetedOutcome, ClientError> {
+        use crate::state::MemberDelivery;
+        self.ensure_open()?;
+        if !self.shared.keys.borrow().online {
+            return Err(offline());
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut watch = self.shared.member_watch.borrow_mut();
+            if watch.fail_passes > 0 {
+                watch.fail_passes -= 1;
+                return Err(crate::StoreError::Failed("pass failed for the test".into()).into());
+            }
+        }
+        let mut targets = Targets {
+            accounts,
+            ..Default::default()
+        };
+        let mut previous = None;
+        for _ in 0..self.max_batches() {
+            let outcome = self
+                .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                    // What the pass finds lacking is the authority's to
+                    // say: offline, it fails rather than answer from the
+                    // replica (see `Shared::authority_reads`).
+                    let _authority = crate::account::AuthorityReads::new(&self.shared, tx);
+                    self.deliver_step(db, tx, space, &mut previous, false, Some(&mut targets))
+                        .await
+                }))
+                .await;
+            match outcome {
+                Ok((0, PassOutcome::Served, _)) => {
+                    #[cfg(any(test, feature = "testing"))]
+                    self.shared
+                        .member_watch
+                        .borrow_mut()
+                        .targeted_batches
+                        .push(0);
+                    #[cfg(any(test, feature = "testing"))]
+                    std::future::poll_fn(|_| {
+                        let mut watch = self.shared.member_watch.borrow_mut();
+                        watch.targeted_held = watch.hold_targeted_passes;
+                        if watch.targeted_held {
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(())
+                        }
+                    })
+                    .await;
+                    let settled = targets
+                        .accounts
+                        .iter()
+                        .map(|account| {
+                            let outcome = if let Some(reason) = targets.pending.get(account) {
+                                MemberDelivery::Pending(reason.clone())
+                            } else if !targets.members.contains(account) {
+                                MemberDelivery::Pending(
+                                    "not-member: the account is not a member of the space at the authority"
+                                        .to_owned(),
+                                )
+                            } else {
+                                MemberDelivery::Delivered
+                            };
+                            (account.clone(), outcome)
+                        })
+                        .collect();
+                    return Ok(TargetedOutcome::Settled(settled));
+                }
+                Ok((0, PassOutcome::Premature, _)) => return Ok(TargetedOutcome::Premature),
+                Ok((0, PassOutcome::NotMember, _)) => return Ok(TargetedOutcome::NotMember),
+                #[cfg(any(test, feature = "testing"))]
+                Ok((written, _, _)) => {
+                    self.shared
+                        .member_watch
+                        .borrow_mut()
+                        .targeted_batches
+                        .push(written);
+                }
+                #[cfg(not(any(test, feature = "testing")))]
+                Ok(_) => {}
+                Err(error) => return Err(self.forget_account_on(error)),
+            }
+        }
+        Ok(TargetedOutcome::Partial)
+    }
+
+    /// Settles the accounts member rows of this client's writes added to
+    /// `space` that a sync serves, given the space's key state: their
+    /// targeted pass when this device can deliver, else each is left to
+    /// later with why. Only the rows waited for when it begins are settled,
+    /// and returned; rows waited for meanwhile get a pass of their own. A
+    /// space with no root has nothing to deliver yet. A pass that ran
+    /// before the authority accepted the space's root leaves them waiting
+    /// for the space's retry. The targeted pass's error, if it failed: the
+    /// space's pass failed, and is retried as any failed pass is.
+    pub(crate) async fn serve_added(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        state: &Result<super::SpaceKeyState, ClientError>,
+        needs_pass: bool,
+    ) -> (Option<ClientError>, BTreeMap<RowUuid, String>) {
+        use crate::state::MemberDelivery;
+        // The rows waited for when the pass begins: only they are settled
+        // by it. Rows waited for meanwhile get a pass of their own.
+        let rows = {
+            let mut added = self.shared.added_members.borrow_mut();
+            added.tried(space);
+            added.targets(space)
+        };
+        let settle = |outcome: &dyn Fn(&str) -> MemberDelivery| {
+            self.shared
+                .added_members
+                .borrow_mut()
+                .settle_rows(&rows, outcome);
+        };
+        let leave = |reason: String| settle(&|_| MemberDelivery::Pending(reason.clone()));
+        match state {
+            Err(error) => {
+                leave(error.describe());
+                return (None, rows);
+            }
+            // No root: the space has no key yet, so there is nothing to
+            // deliver until a write creates one.
+            Ok(super::SpaceKeyState::NoRoot) => {
+                settle(&|_| MemberDelivery::NothingToDeliverYet);
+                return (None, rows);
+            }
+            Ok(super::SpaceKeyState::Incomplete) => {
+                leave(
+                    "unsupported-format: the space holds rows this client cannot decode, so it serves no deliveries"
+                        .to_owned(),
+                );
+                return (None, rows);
+            }
+            Ok(_) if !needs_pass => {
+                leave(
+                    "not-a-holder: this device holds no key of the space; another holder delivers"
+                        .to_owned(),
+                );
+                return (None, rows);
+            }
+            Ok(_) => {}
+        }
+        let accounts = rows.values().cloned().collect();
+        match self.deliver_to_added(db, space, accounts).await {
+            Ok(TargetedOutcome::Settled(outcomes)) => settle(&|account| {
+                outcomes.get(account).cloned().unwrap_or_else(|| {
+                    MemberDelivery::Pending(
+                        "database: the delivery pass did not reach the member".to_owned(),
+                    )
+                })
+            }),
+            // Too early: the space's retry runs the next.
+            Ok(TargetedOutcome::Premature) => {}
+            Ok(TargetedOutcome::NotMember) => leave(
+                "not-member: this account is not a member of the space at the authority".to_owned(),
+            ),
+            Ok(TargetedOutcome::Partial) => leave(
+                "database: the delivery pass wrote its most batches with members left".to_owned(),
+            ),
+            Err(error) => {
+                leave(error.describe());
+                return (Some(error), rows);
+            }
+        }
+        (None, rows)
+    }
+
+    /// A pass over `space` is owed now, for rows the app waits for: due
+    /// at once, the runtime woken for it.
+    pub(crate) fn owe_member_pass(&self, space: &SpaceAddress) {
+        let mut watch = self.shared.member_watch.borrow_mut();
+        if !watch.member_passes.contains_key(space) {
+            watch.member_pass_seq += 1;
+            let queued = watch.member_pass_seq;
+            watch.member_passes.insert(
+                space.clone(),
+                crate::state::PendingPass {
+                    queued,
+                    ..Default::default()
+                },
+            );
+        }
+        let pending = watch.member_passes.get_mut(space).expect("inserted above");
+        pending.retry_at = None;
+        pending.wake = true;
+        pending.hurried = true;
     }
 
     /// The most batches one pass writes: [`MAX_BATCHES`], or fewer in a
@@ -626,13 +932,14 @@ impl E2eeClient {
                 .pending_deliveries
                 .contains_key(space)
         {
-            outcome = self
-                .finish_rotation(db, space)
-                .await
-                .map(|rest| written + rest);
+            outcome = self.finish_rotation(db, space).await.map(|rest| {
+                // The pass ran before the rest was sent.
+                self.queue_author_step(space, rest);
+                written + rest
+            });
         }
         if outcome.is_ok()
-            && self.holds_refused_key(space)
+            && self.may_need_repair(space)
             && let Err(error) = self.repair_auto(db, space).await
         {
             outcome = Err(error);
@@ -659,13 +966,9 @@ impl E2eeClient {
                 return Err(crate::StoreError::Failed("listing failed for the test".into()).into());
             }
         }
-        let account = crate::account::rows::account_id_cell(&self.shared.account_id)?;
-        let query = jazz::query::Query::from(crate::account::rows::SPACE_DELIVERIES).filter(
-            jazz::query::eq(
-                jazz::query::col("recipientAccountId"),
-                jazz::query::lit(account),
-            ),
-        );
+        // Deliveries of settled versions are of held versions, which mark
+        // no space as newer: they are not read.
+        let query = self.own_deliveries()?;
         let stored = db
             .all(
                 &db.prepare_query(&query)?,
@@ -848,10 +1151,13 @@ impl E2eeClient {
             .rotation_pending
             .get(space)
             .copied();
-        let rotated = crate::account::serializable(db, ATTEMPTS, async |tx| {
-            self.rotate_step(db, tx, space, kind, deadline).await
-        })
-        .await;
+        // Going offline ends the rotation's wait for the authority, as in a
+        // delivery pass.
+        let rotated = self
+            .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                self.rotate_step(db, tx, space, kind, deadline).await
+            }))
+            .await;
         let (first, rest) = match rotated {
             Ok(Some(done)) => done,
             Ok(None) => return Ok(0),
@@ -873,17 +1179,21 @@ impl E2eeClient {
             // this device replaces an older one's rest. A newer rotation
             // may have committed and stored its rest while this one waited
             // for its commit: that rest is kept, as it owes every member
-            // the newer version, and this one's is dropped. So is this
-            // one's when a background pass found it again meanwhile: that
-            // rest is the same, less the members it served, and a batch
-            // of it may be in flight.
+            // the newer version, and its author's step covers this one's;
+            // this one's is dropped. So is this one's when a background pass
+            // found it again meanwhile: that rest is the same, less the
+            // members it served, and a batch of it may be in flight. A
+            // rotation that delivered to every member at once is queued with
+            // no rest: the next sync runs only the author's step. An app
+            // whose system policies don't compact has no step to run, so
+            // such a rotation queues nothing.
             let mut watch = self.shared.member_watch.borrow_mut();
             let kept = watch
                 .pending_deliveries
                 .get(space)
                 .is_some_and(|queued| queued.depth >= rest.depth);
             if !kept {
-                if rest.accounts.is_empty() {
+                if rest.accounts.is_empty() && !self.compaction_allowed() {
                     watch.pending_deliveries.remove(space);
                 } else {
                     watch.pending_deliveries.insert(space.clone(), rest.clone());
@@ -896,6 +1206,10 @@ impl E2eeClient {
         // removed member holds. Only the mark this rotation began with is
         // cleared: one a pass set meanwhile (after a removal it read) may
         // be about this rotation's version, so the next write rotates again.
+        // Offline before the new version is held, the mark stays (fail
+        // closed). Coming back online invalidates every space's evaluation,
+        // so the next write reads the space again before rotating: finding
+        // this rotation landed, it clears the mark instead.
         self.acquire_full(db, space).await?;
         {
             let mut keys = self.shared.keys.borrow_mut();
@@ -914,10 +1228,11 @@ impl E2eeClient {
         }
         let mut written = first;
         for batch in rest.accounts.chunks(DELIVERY_BATCH) {
-            let Some(count) = crate::account::serializable(db, ATTEMPTS, async |tx| {
-                self.batch_step(db, tx, space, batch).await
-            })
-            .await?
+            let Some(count) = self
+                .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                    self.batch_step(db, tx, space, batch).await
+                }))
+                .await?
             else {
                 break;
             };
@@ -944,15 +1259,22 @@ impl E2eeClient {
         self.ensure_open()?;
         let mut written = 0;
         loop {
-            let (epoch_id, batch, claim): (String, Vec<String>, RestClaim<'_>) = {
+            let (epoch_id, batch, version, claim): (
+                String,
+                Vec<String>,
+                Option<ChainVersion>,
+                RestClaim<'_>,
+            ) = {
                 let mut watch = self.shared.member_watch.borrow_mut();
                 watch.rest_claims += 1;
                 let claim = watch.rest_claims;
                 let Some(pending) = watch.pending_deliveries.get_mut(space) else {
                     return Ok(written);
                 };
+                // Every delivery is sent: the entry is left with only the
+                // author's step, for the caller to queue at the rotation's
+                // version.
                 if pending.accounts.is_empty() {
-                    watch.pending_deliveries.remove(space);
                     return Ok(written);
                 }
                 // Another finisher's batch of this rest is in flight (the
@@ -971,6 +1293,7 @@ impl E2eeClient {
                         .take(DELIVERY_BATCH)
                         .cloned()
                         .collect(),
+                    pending.version.clone(),
                     RestClaim {
                         client: self,
                         space,
@@ -979,9 +1302,9 @@ impl E2eeClient {
                 )
             };
             let outcome = if self.shared.keys.borrow().online {
-                crate::account::serializable(db, ATTEMPTS, async |tx| {
+                self.while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
                     self.batch_step(db, tx, space, &batch).await
-                })
+                }))
                 .await
             } else {
                 Err(offline())
@@ -1029,6 +1352,17 @@ impl E2eeClient {
                     }
                     pending.failures = 0;
                     pending.retry_at = None;
+                    // Deliveries of this rotation committed: a step that
+                    // completed at its version before them no longer
+                    // counts, and one running now records nothing. Only
+                    // this rotation's own batches do so: a newer rotation's
+                    // rest is passed over above.
+                    if count > 0 {
+                        self.shared
+                            .keys
+                            .borrow_mut()
+                            .reset_author_step(space, version.as_ref());
+                    }
                 }
                 Ok(None) => {
                     watch.pending_deliveries.remove(space);
@@ -1095,6 +1429,42 @@ impl E2eeClient {
         }
     }
 
+    /// Leaves the author's step of this device's rotation of `space` for
+    /// the next sync, once every delivery of it is sent, after a rest that
+    /// sent `sent` deliveries; a newer rotation's rest is kept. A step that
+    /// completed before is forgotten by each batch of the rotation as it
+    /// commits (see [`E2eeClient::finish_rotation`]), never by this total,
+    /// which may count an older rotation's batches: the queued step is
+    /// done only once a step completes after them at the rotation's
+    /// version or a later one of the same chain, whether a pass or the
+    /// sync runs it. A rest that sent none (an entry left with only the
+    /// step, or a batch whose members were all skipped) changes nothing:
+    /// what a completed step could delete is the same.
+    pub(crate) fn queue_author_step(&self, space: &SpaceAddress, sent: usize) {
+        if sent == 0 || !self.compaction_allowed() {
+            return;
+        }
+        self.shared
+            .member_watch
+            .borrow_mut()
+            .pending_deliveries
+            .entry(space.clone())
+            .or_default();
+    }
+
+    /// Whether the next sync has an author's step to run, which the
+    /// runtime runs without waiting for another trigger.
+    pub(crate) fn author_step_due(&self) -> bool {
+        self.shared.keys.borrow().online
+            && self
+                .shared
+                .member_watch
+                .borrow()
+                .pending_deliveries
+                .values()
+                .any(|pending| pending.accounts.is_empty() && pending.retry_at.is_none())
+    }
+
     /// Whether a pass left work for the runtime's background pass that it
     /// has not taken yet: a space whose pass outside the watch stopped at
     /// its most batches, or one a failed attempt left unserved.
@@ -1130,11 +1500,31 @@ impl E2eeClient {
         let Some(pending) = watch.member_passes.get_mut(space) else {
             return;
         };
+        // The app waits for this space's added members, whose rows have
+        // reached the authority since this pass began: the next pass runs at
+        // once, and this one is not counted.
+        if std::mem::take(&mut pending.hurried)
+            && online
+            && self.shared.added_members.borrow().has_targets(space)
+        {
+            pending.retry_at = None;
+            pending.wake = true;
+            return;
+        }
         match attempt_failed(&mut pending.failures, online) {
             Some(wait) => pending.retry_at = Some(now + wait),
             None => {
                 watch.member_passes.remove(space);
                 watch.background_requests.insert(space.clone());
+                // Whoever waits for the space's added members is told: the
+                // background pass goes on with them.
+                self.shared.added_members.borrow_mut().settle_space(
+                    space,
+                    crate::state::MemberDelivery::Pending(
+                        "delivery-failed: the passes after the member change gave up; the background pass retries"
+                            .to_owned(),
+                    ),
+                );
             }
         }
         drop(watch);
@@ -1416,12 +1806,14 @@ impl E2eeClient {
             return Err(ProtocolError::Refused(RefusalCode::RotationNeedsKey).into());
         };
         let suite = self.shared.registry.select(&self.shared.selected)?;
-        let recipients = rotation_recipients(
+        let recipients = rotation_recipients_preferring(
             &chain,
             &read.ledger,
             &directory,
             &self.shared.account_id,
-            suite.key_seal.mechanism(),
+            &self
+                .classical_keys()
+                .sealing_preference(suite.key_seal.mechanism()),
             &mut SharedRandom(&self.shared.random),
         )?;
         #[cfg(any(test, feature = "testing"))]
@@ -1481,13 +1873,19 @@ impl E2eeClient {
         if past {
             return Err(ClientError::RotationTimedOut);
         }
-        self.publish(db, tx).await?;
+        let mut version = ChainVersion::current(&chain)?;
+        version.epochs.push(records.successor.epoch_id.clone());
+        // A rotation committed but not seen accepted before the client went
+        // offline counts as made: it reaches the authority with the next
+        // connection, and its rest is kept for it.
+        self.publish_unless_offline(db, tx).await?;
         Ok(Some((
             records.deliveries.len(),
             PendingRotation {
                 epoch_id: records.successor.epoch_id.clone(),
                 depth: chain.versions.len(),
                 accounts: recipients.rest,
+                version: Some(version),
                 ..Default::default()
             },
         )))
@@ -1563,7 +1961,10 @@ impl E2eeClient {
             // mechanism, or a contradiction) is skipped and reported, as the
             // pass and the rotation's own batch skip it: one such member
             // never fails the batch for the others (§3.4).
-            let recipient = match directory.recipient(account, suite.key_seal.mechanism()) {
+            let preference = self
+                .classical_keys()
+                .sealing_preference(suite.key_seal.mechanism());
+            let recipient = match directory.preferred_recipient(account, &preference) {
                 Ok(Some(recipient)) => recipient,
                 Ok(None) => {
                     self.tell_if_unsealable(
@@ -1597,8 +1998,14 @@ impl E2eeClient {
             self.stage(db, tx, &delivery).await?;
             written += 1;
         }
+        // A batch committed but not seen accepted before the client went
+        // offline counts as sent: it reaches the authority with the next
+        // connection, and its members leave the rest, so they are not sent
+        // a second delivery. Should the authority refuse it then, the
+        // background pass, which reads who still lacks the version, serves
+        // them.
         if written > 0 {
-            self.publish(db, tx).await?;
+            self.publish_unless_offline(db, tx).await?;
         }
         Ok(Some(written))
     }

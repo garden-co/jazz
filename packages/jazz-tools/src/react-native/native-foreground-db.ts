@@ -4,6 +4,7 @@ import { UnsupportedSnapshotError } from "../runtime/snapshot-ref.js";
 import { NO_UPLOADS, uploadStatusFromCount, type UploadStatus } from "../runtime/sync-status.js";
 import { formatUuid } from "../runtime/hex.js";
 import { REACT_NATIVE_UNSUPPORTED_ERROR } from "./errors.js";
+import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
 
 // The foreground command vocabulary is owned by jazz-rn. This module is
 // internal: no public declaration of jazz-tools reaches it, so applications
@@ -181,11 +182,18 @@ export class NativeForegroundDb {
       transaction,
     });
     if (response.type === "rows") {
-      if (response.unreadable === undefined) return response.rows;
-      // Answered as a done read, so the rows it left out reach the runtime
-      // (as a pending napi read carries them).
-      const { rows, unreadable } = response;
-      return { poll: () => rows, cancel: () => {}, unreadable: () => unreadable };
+      if (response.unreadable === undefined && response.answeredAt === undefined)
+        return response.rows;
+      // Answered as a done read, so the rows it left out, and where a read of
+      // the past was answered, reach the runtime (as a pending napi read
+      // carries them).
+      const { rows, unreadable, answeredAt } = response;
+      return {
+        poll: () => rows,
+        cancel: () => {},
+        unreadable: () => unreadable ?? null,
+        answeredAt: () => answeredAt ?? null,
+      };
     }
     if (response.type === "operationError") throw foregroundOperationError(response);
     if (response.type === "pending") return this.pendingRows(response.operation);
@@ -394,7 +402,7 @@ export class NativeForegroundDb {
    * had not confirmed it dropped.
    */
   deleteNativeStore(): { pendingUploads: number } {
-    if (this.closed) throw new Error("React Native native foreground runtime is closed");
+    if (this.closed) throw runtimeClosedError("React Native native foreground runtime is closed");
     const response = this.execute({ type: "deleteStore" });
     if (response.type !== "storeDeleted") return unexpected("deleteStore", response.type);
     this.phase = "storeDeleted";
@@ -726,8 +734,10 @@ export class NativeForegroundDb {
     const since = this.tickFailures;
     let completed = false;
     let unreadable: string | null = null;
+    let answeredAt: number | null = null;
     return {
       unreadable: () => unreadable,
+      answeredAt: () => answeredAt,
       poll: () => {
         if (completed) throw new Error("Native foreground read is already complete");
         this.tickSince(since);
@@ -742,6 +752,7 @@ export class NativeForegroundDb {
         }
         if (response.type !== "rows") return unexpected("poll", response.type);
         unreadable = response.unreadable ?? null;
+        answeredAt = response.answeredAt ?? null;
         return response.rows;
       },
       cancel: () => {
@@ -760,7 +771,7 @@ export class NativeForegroundDb {
   }
 
   private assertOpen(): void {
-    if (this.closed) throw new Error("React Native native foreground runtime is closed");
+    if (this.closed) throw runtimeClosedError("React Native native foreground runtime is closed");
   }
 
   // The admitted native host already owns and validates the schema. A schema
@@ -1378,4 +1389,6 @@ type PendingForegroundRows = {
   poll(): Uint8Array | null;
   cancel(): void;
   unreadable(): string | null;
+  /** The position a read of the past was answered at; null for a read of the present. */
+  answeredAt(): number | null;
 };

@@ -23,6 +23,15 @@ struct JazzCoreOpenOptions {
     admin_secret: String,
     telemetry_collector_url: Option<String>,
     storage: CoreStorage,
+    /// The backend's `deviceAccounts.classicalKeys`: stored when the store
+    /// holds no stage yet, in place of the one the core would decide.
+    classical_keys: Option<jazz_server::portable::device_account_keys::ClassicalKeys>,
+    /// The backend's `encryption.classicalKeys`: stored when the store holds
+    /// no stage yet, in place of the one the core would decide.
+    encryption_classical_keys: Option<jazz_server::portable::encryption_settings::ClassicalKeys>,
+    /// Read workers beside a SQLite store's thread: `"auto"`, `"off"` (the
+    /// default) or a count.
+    read_workers: Option<crate::serve_core::ReadWorkersOption>,
 }
 
 #[derive(Deserialize)]
@@ -75,7 +84,7 @@ impl JazzCore {
     /// Open the core's storage and serve it in this process.
     #[napi(
         factory,
-        ts_args_type = r#"options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }"#,
+        ts_args_type = r#"options: { backendSecret: string; adminSecret: string; telemetryCollectorUrl?: string; classicalKeys?: "accept" | "unpublished-only" | "refuse"; encryptionClassicalKeys?: "accept" | "unpublished-only" | "refuse"; readWorkers?: "auto" | "off" | number; storage: { kind: "memory"; appId: string } | { kind: "sqlite"; path: string; appId?: string; blobs: { kind: "sqlite" } | { kind: "files"; dir?: string } | { kind: "s3"; bucket?: string; region?: string; endpoint?: string; prefix?: string; credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string } } | { kind: "vercel-blob"; storeId?: string; prefix?: string; credentials?: { readWriteToken: string } } } }"#,
         ts_return_type = "Promise<JazzCore>"
     )]
     pub async fn open(options: serde_json::Value) -> napi::Result<Self> {
@@ -111,13 +120,22 @@ impl JazzCore {
             }
         };
         let app_id = AppId::from_text(&app_id_text);
-        let built = ServerBuilder::new(app_id)
+        let mut builder = ServerBuilder::new(app_id)
             .with_auth_config(auth_config)
             .with_storage(storage)
-            .with_blob_store(blobs)
-            .build()
-            .await
-            .map_err(napi::Error::from_reason)?;
+            .with_blob_store(blobs);
+        if let Some(stage) = opts.classical_keys {
+            builder = builder.with_classical_keys(stage);
+        }
+        if let Some(stage) = opts.encryption_classical_keys {
+            builder = builder.with_encryption_classical_keys(stage);
+        }
+        // No memory governor here: Auto runs one worker (see
+        // `ReadWorkers::count_without_governor`).
+        if let Some(workers) = opts.read_workers {
+            builder = builder.with_read_workers(workers.into_workers());
+        }
+        let built = builder.build().await.map_err(napi::Error::from_reason)?;
         Ok(Self {
             server: Arc::new(EmbeddedServer::new(built)),
             dir_lock: Mutex::new(dir_lock),
@@ -348,6 +366,13 @@ fn pairs(headers: &[Vec<String>]) -> Vec<(String, String)> {
 /// a copy of a store (a staging copy of a backup) opened next to the
 /// original. It keeps the app id: the copy serves the same app.
 #[napi(js_name = "detachStore")]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "a JS export: napi registers it only outside test builds"
+    )
+)]
 pub fn detach_store(data_dir: String) -> napi::Result<()> {
     let path = std::path::Path::new(&data_dir);
     if !path.join("jazz.sqlite").exists() {
@@ -363,6 +388,13 @@ pub fn detach_store(data_dir: String) -> napi::Result<()> {
 /// store refuses any app but the one it was first opened for; this is the
 /// way to change it (a wrong first `--app-id`, or a renamed app).
 #[napi(js_name = "setStoreAppId")]
+#[cfg_attr(
+    test,
+    allow(
+        dead_code,
+        reason = "a JS export: napi registers it only outside test builds"
+    )
+)]
 pub fn set_store_app_id(data_dir: String, app_id: String) -> napi::Result<()> {
     let path = std::path::Path::new(&data_dir);
     if !path.join("jazz.sqlite").exists() {
@@ -372,4 +404,27 @@ pub fn set_store_app_id(data_dir: String, app_id: String) -> napi::Result<()> {
     }
     let _lock = lock_data_dir(path)?;
     jazz_server::set_store_app_id(path, &app_id).map_err(napi::Error::from_reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::JazzCoreOpenOptions;
+
+    /// `JazzCore.open` takes `readWorkers` beside the store.
+    #[test]
+    fn open_options_take_read_workers() {
+        let options: JazzCoreOpenOptions = serde_json::from_value(serde_json::json!({
+            "backendSecret": "b",
+            "adminSecret": "a",
+            "storage": { "kind": "memory", "appId": "x" },
+            "readWorkers": 2,
+        }))
+        .unwrap();
+        assert_eq!(
+            options
+                .read_workers
+                .map(crate::serve_core::ReadWorkersOption::into_workers),
+            Some(jazz_server::runtime::ReadWorkers::Count(2))
+        );
+    }
 }

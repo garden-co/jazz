@@ -23,7 +23,11 @@ export type NativeCoreErrorCode =
   | "historical_read_requires_server"
   | "unsupported_storage_codecs"
   | "authority_changed"
-  | "store_opened_without_migrations";
+  | "store_opened_without_migrations"
+  // The database (or the runtime the call went through) is closing or
+  // closed: the call was refused, or a wait still pending was ended by the
+  // close. Writes already made are kept and sync on the next open.
+  | "closed";
 
 /** Read the string `code` of a thrown value, or `undefined` when it has none. */
 export function nativeErrorCode(error: unknown): string | undefined {
@@ -45,6 +49,7 @@ const NATIVE_CORE_ERROR_CODES: ReadonlySet<string> = new Set<NativeCoreErrorCode
   "unsupported_storage_codecs",
   "authority_changed",
   "store_opened_without_migrations",
+  "closed",
 ]);
 
 /** The core `ErrorCode` a thrown value carries, or `undefined` for any other value. */
@@ -53,6 +58,15 @@ export function nativeCoreErrorCode(error: unknown): NativeCoreErrorCode | undef
   return code !== undefined && NATIVE_CORE_ERROR_CODES.has(code)
     ? (code as NativeCoreErrorCode)
     : undefined;
+}
+
+/**
+ * The error a TypeScript runtime throws for a call it refuses, or a wait it
+ * ends, because it closed: code `"closed"`, as a native binding reports a
+ * closed database, so callers classify both alike.
+ */
+export function runtimeClosedError(message: string): Error & { code: "closed" } {
+  return Object.assign(new Error(message), { code: "closed" as const });
 }
 
 /**
@@ -90,12 +104,21 @@ export type NativeCoreErrorReason =
   // A strict read of an encrypted text cell whose merge inputs this device
   // does not hold yet (E2EE §4.4, §5.7).
   | "merge-pending"
-  // Encrypted text merges (builds with `e2ee-text-merge`): the authority
-  // refused a resolution row (E2EE protocol R20).
+  // Encrypted text merges: the authority refused a resolution row (E2EE
+  // protocol R20).
   | "no-such-pending"
   | "already-resolved"
   | "stale-inputs"
-  | "malformed";
+  | "malformed"
+  // A text-merge or chunked write built on a version a history truncation
+  // removed (`jazz.truncateHistory`): it has no base to merge over.
+  | "base_truncated"
+  // A write, restore or re-insert of a row `jazz.eraseRows` erased: it is
+  // never written again.
+  | "row_erased"
+  // This client or its relay refused to send a write again and doesn't know
+  // whether the server applied it before: read the row before writing again.
+  | "outcome_unknown";
 
 /** Every reason this build knows; a test checks it against the engine's `Reason::ALL`. */
 export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCoreErrorReason>([
@@ -121,6 +144,9 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "already-resolved",
   "stale-inputs",
   "malformed",
+  "base_truncated",
+  "row_erased",
+  "outcome_unknown",
 ]);
 
 /** The core `Reason` a thrown value carries, or `undefined` when it has none this build knows. */
@@ -130,6 +156,21 @@ export function nativeCoreErrorReason(error: unknown): NativeCoreErrorReason | u
   return typeof reason === "string" && NATIVE_CORE_ERROR_REASONS.has(reason)
     ? (reason as NativeCoreErrorReason)
     : undefined;
+}
+
+/**
+ * Whether an update failed because this replica does not hold the row. The
+ * core gives other `not_observed` failures the same code (a missing space
+ * key, a merge whose inputs are pending, catalogue identities not synced
+ * yet), and a synchronous NAPI throw carries no reason to tell most of them
+ * apart, so this reads the core's own message.
+ */
+export function isRowNotHeld(error: unknown): boolean {
+  if (nativeCoreErrorCode(error) !== "not_observed" || !(error instanceof Error)) return false;
+  return (
+    /needs the current row, but row \S+ is not loaded locally/.test(error.message) ||
+    /(?:large-value cell|the edited row) is not observed/.test(error.message)
+  );
 }
 
 /**

@@ -112,6 +112,7 @@ impl Body {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: allow_all_policies(),
+                sharding: None,
                 branch_by: vec!["branch_id".into()],
                 history: Default::default(),
             },
@@ -349,7 +350,7 @@ impl Net {
                     ..
                 } => Some(as_written.len()),
                 // A fate that settles marks travels with them (SPEC 8 §8.3).
-                SyncMessage::MergeRows { fates, .. } => {
+                SyncMessage::Rows { fates, .. } => {
                     fates.iter().find_map(|(_, outcome, _)| match outcome {
                         Outcome::Accepted { as_written, .. } => Some(as_written.len()),
                         _ => None,
@@ -688,7 +689,10 @@ impl Net {
                 ("value".to_owned(), some(framed(&seal(merged.as_deref())))),
             ]),
             InsertOptions {
-                identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([0x50; 16])),
+                identity: WriteIdentity::session(
+                    AuthorSubject::for_test_bytes([0x50; 16]),
+                    Default::default(),
+                ),
                 ..Default::default()
             },
         ))
@@ -1589,7 +1593,7 @@ fn an_inherited_cell_ships_with_its_copy_row_and_the_base_mark() {
     let merges = net.core.stored_column_for_test(MERGE_RESOLUTIONS, "id").0;
     let received = net.logs[0].1.borrow();
     let carried = received.iter().any(|message| {
-        let SyncMessage::MergeRows {
+        let SyncMessage::Rows {
             images,
             merges: annotations,
             ..

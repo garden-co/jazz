@@ -15,6 +15,8 @@ include = ["src/**", "build.rs", "README.md"]
 # over a private store the app supplies) and keyless backends. Off, an app
 # that declares encryption is refused.
 e2ee-client = ["dep:jazz-e2ee-client", "jazz/e2ee-client"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 # Unstable, not part of a release yet: the app's Jazz endpoint (`endpoint`),
 # a native main server for an app's users. Run main backends with TS
 # `createJazz`.

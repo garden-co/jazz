@@ -178,9 +178,52 @@ declaration order. `min`, `max` and range filters such as `gt` follow the same o
 
 ## Pagination
 
-`limit(n)` caps the number of rows returned; `offset(n)` skips that many rows. Combine them with a
-deterministic order. If the first sort column is not unique, add `orderBy("id")` as the final
-tie-breaker so page boundaries are stable.
+Jazz supports both **cursor-based** and **offset-based** pagination. Use cursor pagination for sequential browsing through large or frequently changing results. Use offset pagination when you need numbered pages or direct page jumps.
+
+### Cursor-based pagination
+
+Use `limit(n)` to set the page size. To fetch the next page, pass the last row of the previous page to `.after(lastRow)` (`.After(lastRow)` in Go). These examples read 20 todos at a time in title order.
+
+<Tabs
+  groupId="jazz-environment"
+  items={["TypeScript", "Swift", "Kotlin", "Go"]}
+  persist
+  updateAnchor
+>
+  <Tab value="TypeScript">
+    <include cwd lang="ts">
+      ../examples/docs/todo-client-localfirst-ts/src/docs-snippets.ts#reading-cursor-pagination-ts
+    </include>
+  </Tab>
+  <Tab value="Swift">
+    <include cwd lang="swift">
+      ../examples/docs/todo-client-swift/Sources/TodoDocs/DocsSnippets.swift#reading-cursor-pagination-swift
+    </include>
+  </Tab>
+  <Tab value="Kotlin">
+    <include cwd lang="kotlin">
+      ../examples/docs/todo-client-kotlin/src/main/kotlin/todoclient/DocsSnippets.kt#reading-cursor-pagination-kotlin
+    </include>
+  </Tab>
+  <Tab value="Go">
+    <include cwd lang="go">
+      ../examples/docs/todo-client-go/snippets_test.go#reading-cursor-pagination-go
+    </include>
+  </Tab>
+</Tabs>
+
+The cursor uses the selected sort values and the row ID. Jazz breaks ties by ID
+in the final sort column's direction, so todos with the same title can span
+pages. The next page starts just after the last row you saw, even if that row has since been deleted.
+Each page reads the current data, so edits to a sort value can move a row across the boundary.
+
+Call `.orderBy()` before `.after()` and include every sort column. With no explicit order, Jazz pages by ascending ID.
+
+### Offset-based pagination
+
+You can use `offset(n)` instead of `after(lastRow)` to skip rows in the query's sort order.
+For example, `offset(50).limit(25)` returns up to 25 rows starting with the 51st.
+`offset` still reads every skipped row: the previous example scans 75 rows. For long lists, page by a cursor instead.
 
 <Tabs groupId="jazz-environment" items={["TypeScript", "Effect", "Rust", "Swift", "Kotlin", "Go"]} persist updateAnchor>
   <Tab value="TypeScript">
@@ -218,21 +261,6 @@ tie-breaker so page boundaries are stable.
 
   </Tab>
 </Tabs>
-
-A deep `offset` still reads every skipped row: page 100 of 50 rows scans 5,050. For long lists, page
-by a cursor instead, the last value of the sort column you showed:
-
-```ts
-const page = await db.all(
-  app.messages
-    .where({ sentAt: { lt: lastSentAt } })
-    .orderBy("sentAt", "desc")
-    .limit(50),
-);
-```
-
-Each page then reads only the rows it returns. For now, also prefer a cursor on the backend: a large
-`offset` with `orderBy` can fail on `jazz.db`.
 
 ## Values over 64 KB
 

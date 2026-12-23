@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { testApp } from "../testing/index.js";
 import { boundApp } from "../typed-app.js";
-import { deployApp } from "./catalogue.js";
+import { deploy as deployApp } from "./catalogue.js";
 import type { SchemaSourceInput } from "../schema-source.js";
 import { fetchMigrationGraph } from "./migration-graph.js";
 import { startLocalJazzServer, type LocalJazzServerHandle } from "./dev-server.js";

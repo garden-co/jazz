@@ -198,6 +198,24 @@ compatibility id leaves retention out, as it leaves out merge strategies: it
 does not change how a row is stored, so such versions share stored names and
 join by an empty lens. The public structural `SchemaHash` covers `history`
 only when a table is latest-only, likewise.
+
+When at least one table declares sharding, both the public schema hash input
+and the runtime version bytes begin with the same `jazz-sharding-v1` prefix.
+Encode the tag as a string, then a count of declared tables. For each table
+in UTF-8 name order, encode its name and one byte. A root uses byte 0.
+A routed table uses byte 1 followed by its column name and root table name.
+Counts and string byte lengths are big-endian u64 values. Strings use UTF-8.
+The previous encoding follows unchanged. The compatibility ID also includes
+this prefix in its schema bytes, so routing changes require a migration even
+when the row columns stay the same.
+
+Without declarations the prefix and JSON field are absent. Existing unsharded
+schemas retain their exact bytes and identities. Each version stores its rule
+under `tables.<name>.sharding`, including in snapshots and deployment schemas.
+Regenerate experimental apps with top-level sharding declarations from their
+schema source before deploying with updated tools and cores. A migration
+records the routing change but does not move data between shards.
+
 The canonical bytes deliberately do **not** include read/write
 policies: policies are runtime/catalogue metadata attached to a storage schema
 version, so publishing permissions for the same tables can refresh authorization

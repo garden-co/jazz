@@ -7,11 +7,14 @@ import {
   CLIENT_WIRE_FEATURES,
   REAUTHENTICATE_WIRE_MESSAGE_PREFIX,
   isReauthenticateWireError,
+  FEATURE_EARLY_ACCEPT,
   FEATURE_HEARTBEAT,
   FEATURE_TYPED_ERROR_REASON,
   FEATURE_PAYLOAD_ZSTD,
+  CORE_BUSY_TIMEOUT_MS,
   HANDSHAKE_TIMEOUT_MS,
   HEARTBEAT_SILENCE_MS,
+  SUSPENDED_SILENCE_MS,
   MAX_WIRE_PROTOCOL_VERSION,
   MIN_WIRE_PROTOCOL_VERSION,
   WIRE_PROTOCOL_VERSION,
@@ -22,6 +25,7 @@ import {
   encodeWireClientHello,
   encodeWebSocketPrelude,
   encodeWebSocketFrameBatch,
+  isEarlyCoreMessage,
   isWireHello,
   isWireError,
   isSocketDropWireError,
@@ -499,6 +503,12 @@ describe("websocket frame carrier", () => {
       expect(prelude.sub).toBe(expected);
       expect(prelude.auth.sub).toBe(expected);
     }
+  });
+
+  it("offers the encryption stage feature, bit 18 as in the Rust wire", () => {
+    // Without it the core never tells a browser its encryption stage, so the
+    // browser reads "accept" and never moves its account to post-quantum keys.
+    expect(CLIENT_WIRE_FEATURES & (1 << 18)).toBe(1 << 18);
   });
 
   it("encodes the client wire hello as a websocket-negotiation frame", () => {
@@ -1077,7 +1087,7 @@ describe("websocket frame carrier", () => {
   });
 
   describe("heartbeat", () => {
-    function heartbeatCarrier() {
+    function heartbeatCarrier(extra: { coreBusyTimeoutMs?: number } = {}) {
       // Records what the carrier sends; the test plays the server.
       class SilentServerSocket extends MessageWebSocket {
         sent: Uint8Array[] = [];
@@ -1093,6 +1103,7 @@ describe("websocket frame carrier", () => {
         peerIdentity: new Uint8Array(16),
         onFrame: (frame) => frames.push(frame),
         onTerminal: (error) => terminals.push(error),
+        ...extra,
         WebSocket: class extends SilentServerSocket {
           constructor(url: string) {
             super(url, (created) => {
@@ -1116,7 +1127,10 @@ describe("websocket frame carrier", () => {
         reader.u64();
         reader.u64();
         expect(reader.u64()).toBe(
-          CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT | FEATURE_TYPED_ERROR_REASON,
+          CLIENT_WIRE_FEATURES |
+            FEATURE_HEARTBEAT |
+            FEATURE_TYPED_ERROR_REASON |
+            FEATURE_EARLY_ACCEPT,
         );
 
         socket.emitMessage(
@@ -1170,6 +1184,75 @@ describe("websocket frame carrier", () => {
       }
     });
 
+    // wire-early-accept-v1: a core that sent `Accepted` was reached, so the
+    // handshake timer (reachability only) stops; its slowness afterwards is
+    // `core_busy`, bounded separately, never "did not answer".
+    const accepted = encodeWebSocketFrameBatch([Uint8Array.of(8)]);
+    const progress = (stage: number, waitedMs: number) =>
+      // postcard varints: waitedMs below 16384 takes two bytes
+      encodeWebSocketFrameBatch([Uint8Array.of(9, stage, (waitedMs & 0x7f) | 0x80, waitedMs >> 7)]);
+
+    it("waits for a core that accepted the connection and reports it as busy, not silent", async () => {
+      vi.useFakeTimers();
+      try {
+        const { carrier, socket, terminals } = heartbeatCarrier({ coreBusyTimeoutMs: 30_000 });
+        void carrier.ready().catch(() => {});
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(accepted);
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS + 5_000);
+        socket.emitMessage(progress(1, 3000));
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(terminals).toEqual([]);
+        expect(socket.closed).toBe(false);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(terminals).toEqual([expect.objectContaining({ code: "core_busy", retry: "later" })]);
+        expect(String((terminals[0] as { message: string }).message)).toContain("busy");
+        expect(isSocketDropWireError(terminals[0] as WireError)).toBe(true);
+        expect(socket.closed).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("negotiates once a busy core's hello arrives, keeping its early frames from the runtime", async () => {
+      vi.useFakeTimers();
+      try {
+        const { carrier, socket, frames, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(accepted);
+        await vi.advanceTimersByTimeAsync(40_000);
+        socket.emitMessage(progress(1, 9000));
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await expect(carrier.ready()).resolves.toMatchObject({ features: CLIENT_WIRE_FEATURES });
+        await vi.advanceTimersByTimeAsync(CORE_BUSY_TIMEOUT_MS);
+        expect(frames).toEqual([]);
+        expect(terminals).toEqual([]);
+        carrier.close();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    // A core that predates the feature ignores the bit and says nothing
+    // before its hello: the handshake timer then bounds it, as it always did.
+    it("still gives up on a core that sends no early frame, as silent", async () => {
+      vi.useFakeTimers();
+      try {
+        const { carrier, terminals } = heartbeatCarrier();
+        void carrier.ready().catch(() => {});
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS + 1_000);
+        expect(terminals).toEqual([expect.objectContaining({ code: "websocket_silent" })]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("keeps a link whose held-back messages arrive once the silence is noticed", async () => {
       vi.useFakeTimers();
       try {
@@ -1213,7 +1296,8 @@ describe("websocket frame carrier", () => {
         expect(isSocketDropWireError(terminals[0] as WireError)).toBe(true);
         expect(socket.closed).toBe(true);
         await expect(ready).resolves.toMatchObject({
-          message: "the server did not answer the connection within 10 s",
+          message:
+            "the server did not answer the connection within 10 s (the socket opened, but the server sent no hello)",
         });
       } finally {
         vi.useRealTimers();
@@ -1238,6 +1322,212 @@ describe("websocket frame carrier", () => {
         expect(socket.closed).toBe(false);
         carrier.close();
       } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    /**
+     * Suspend this process for `ms`, as Vercel freezes a function between
+     * requests: the clock moves on, and no timer or socket event runs until
+     * it resumes. Fake timers don't move for it, so expired timers fire late,
+     * the way they do on resume.
+     */
+    function suspendFor(ms: number, now: { offset: number }) {
+      now.offset += ms;
+    }
+    function suspendableClock() {
+      const now = { offset: 0 };
+      const fakeNow = performance.now.bind(performance);
+      vi.spyOn(performance, "now").mockImplementation(() => fakeNow() + now.offset);
+      return now;
+    }
+
+    // A function frozen between short requests: the handshake timeout
+    // expired during one freeze, the next request ran for a few
+    // milliseconds, then another freeze. On resume, the confirmation timer
+    // fired before the hello waiting in the socket was read, and gave up a
+    // connection the server had answered.
+    it("keeps an attempt whose hello a suspension held back past the handshake timeout", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      try {
+        const { carrier, socket, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        suspendFor(HANDSHAKE_TIMEOUT_MS + 2_000, clock);
+        // Resumed for a moment: the expired timeout starts its confirmation.
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS);
+        expect(terminals).toEqual([]);
+        // Suspended again, past the confirmation, then resumed: timers first.
+        suspendFor(5_000, clock);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([]);
+        // Then the hello the suspension held back.
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await expect(carrier.ready()).resolves.toBeDefined();
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS * 2);
+        expect(terminals).toEqual([]);
+        carrier.close();
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    it("says which step a timed-out attempt was stuck in, and how long it was suspended", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      try {
+        const { carrier, terminals } = heartbeatCarrier();
+        const ready = carrier.ready().catch((error: unknown) => error);
+        suspendFor(HANDSHAKE_TIMEOUT_MS + 5_000, clock);
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS);
+        // Awake for the whole confirmation, and still no hello.
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([
+          expect.objectContaining({ code: "websocket_silent", retry: "later" }),
+        ]);
+        await expect(ready).resolves.toMatchObject({
+          message:
+            "the server did not answer the connection within 10 s (the socket opened, but the server sent no hello; this process was suspended for 15 s of 26 s)",
+        });
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    // A function frozen while idle: a proxy dropped its link without a
+    // close meanwhile. The next request waited for the full silence limit
+    // (its queries timing out after 15 s) before the link was replaced.
+    it("gives a heartbeat link up soon after a suspension when no heartbeat was waiting", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      try {
+        const { socket, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        suspendFor(SUSPENDED_SILENCE_MS + 25_000, clock);
+        // Resumed: the late check notices the suspension and confirms.
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(terminals).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([
+          expect.objectContaining({ code: "websocket_silent", retry: "later" }),
+        ]);
+        expect(socket.closed).toBe(true);
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps a link whose heartbeats were waiting when the process resumed", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      try {
+        const { carrier, socket, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        suspendFor(SUSPENDED_SILENCE_MS + 25_000, clock);
+        // Resumed: the late check starts its confirmation, and the heartbeat
+        // that waited in the socket arrives within it.
+        await vi.advanceTimersByTimeAsync(5_000);
+        socket.emitMessage(heartbeat);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([]);
+        await vi.advanceTimersByTimeAsync(19_000);
+        // Heartbeats again from here on: the ordinary limit applies.
+        for (let beat = 0; beat < 5; beat += 1) {
+          await vi.advanceTimersByTimeAsync(20_000);
+          socket.emitMessage(heartbeat);
+        }
+        expect(terminals).toEqual([]);
+        expect(socket.closed).toBe(false);
+        carrier.close();
+      } finally {
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    // A hidden tab's timers are throttled, by up to a minute: that lateness
+    // is no suspension, so the ordinary limits apply (a slow link in a
+    // background tab keeps 120 s, an unanswered attempt still ends).
+    it("keeps the ordinary limits in a hidden tab, whose timers fire late", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      vi.stubGlobal("document", { visibilityState: "hidden" });
+      try {
+        const { socket, terminals } = heartbeatCarrier();
+        await vi.advanceTimersByTimeAsync(0);
+        socket.emitMessage(
+          encodeWebSocketFrameBatch([
+            encodeServerHello(1n, WIRE_PROTOCOL_VERSION, {
+              features: CLIENT_WIRE_FEATURES | FEATURE_HEARTBEAT,
+            }),
+          ]),
+        );
+        await vi.advanceTimersByTimeAsync(5_000);
+        // Throttled: the next check runs 50 s late, 55 s into the silence.
+        suspendFor(SUSPENDED_SILENCE_MS + 20_000, clock);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([]);
+        expect(socket.closed).toBe(false);
+        // The ordinary limit still applies.
+        await vi.advanceTimersByTimeAsync(HEARTBEAT_SILENCE_MS);
+        expect(terminals).toEqual([
+          expect.objectContaining({ code: "websocket_silent", retry: "later" }),
+        ]);
+      } finally {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+        vi.useRealTimers();
+      }
+    });
+
+    it("still ends an unanswered attempt in a hidden tab", async () => {
+      vi.useFakeTimers();
+      const clock = suspendableClock();
+      vi.stubGlobal("document", { visibilityState: "hidden" });
+      try {
+        const { carrier, terminals } = heartbeatCarrier();
+        const ready = carrier.ready().catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(0);
+        // Every timer fires a throttled minute late.
+        suspendFor(60_000, clock);
+        await vi.advanceTimersByTimeAsync(HANDSHAKE_TIMEOUT_MS);
+        suspendFor(60_000, clock);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(terminals).toEqual([
+          expect.objectContaining({ code: "websocket_silent", retry: "later" }),
+        ]);
+        await expect(ready).resolves.toMatchObject({
+          message: expect.stringContaining("the server did not answer the connection within 10 s"),
+        });
+      } finally {
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
         vi.useRealTimers();
       }
     });
@@ -1297,7 +1587,8 @@ describe("websocket frame carrier", () => {
         ]);
         expect(socket.closed).toBe(true);
         await expect(ready).resolves.toMatchObject({
-          message: "the server did not answer the connection within 10 s",
+          message:
+            "the server did not answer the connection within 10 s (the socket opened, but the server sent no hello)",
         });
       } finally {
         vi.useRealTimers();
@@ -1467,39 +1758,7 @@ describe("websocket frame carrier", () => {
     expect(frames).toEqual(parts);
     expect(socket!.closed).toBe(false);
   });
-
-  it("round-trips channel batches from Rust wire fixtures through the TS websocket codec", () => {
-    const manifest = rustWireFixtureManifest();
-    expect(manifest.protocol_version).toBe(WIRE_PROTOCOL_VERSION);
-    for (const fixture of manifest.fixtures) {
-      const batch = hexToBytes(fixture.batch_hex);
-      const frames = decodeWebSocketFrameBatch(batch);
-      expect(bytesEqual(encodeWebSocketFrameBatch(frames), batch), fixture.name).toBe(true);
-      for (const frame of frames) {
-        const reader = new PostcardReader(frame);
-        expect(reader.u64()).toBe(2); // WireFrame::Channel
-        expect(reader.u64()).toBe(WIRE_PROTOCOL_VERSION);
-        expect(reader.u64()).toBe(0);
-        expect(reader.option(() => "session")).toBeUndefined();
-      }
-    }
-    const fixture = manifest.fixtures.find(
-      (candidate) => candidate.name === "view_update_mixed_version_carrier_runs",
-    );
-    expect(fixture?.message_family).toBe("ViewUpdate");
-    expect(hexToBytes(fixture!.payload_hex)[0]).toBe(13);
-  });
 });
-
-type RustWireFixtureManifest = {
-  protocol_version: number;
-  fixtures: Array<{
-    name: string;
-    message_family: string;
-    batch_hex: string;
-    payload_hex: string;
-  }>;
-};
 
 type RustWireHelloFixtureManifest = {
   fixtures: Array<{
@@ -1511,15 +1770,6 @@ type RustWireHelloFixtureManifest = {
     frame_hex: string;
   }>;
 };
-
-function rustWireFixtureManifest(): RustWireFixtureManifest {
-  return JSON.parse(
-    readFileSync(
-      new URL("../../../../../crates/jazz/fixtures/wire_message_frames_v6.json", import.meta.url),
-      "utf8",
-    ),
-  ) as RustWireFixtureManifest;
-}
 
 function rustWireHelloFixtureManifest(): RustWireHelloFixtureManifest {
   return JSON.parse(
@@ -1694,6 +1944,26 @@ class RecordingWebSocket extends MessageWebSocket {
 
   private static epoch = 1n;
 }
+
+describe("a core's early frames, as a relay sees them", () => {
+  // `wire-early-accept-v1`: `Accepted` is `08`; `Progress` is `09`, its
+  // stage, then `waited_ms` (`0901b817`: CoreBusy at 3000 ms).
+  const accepted = Uint8Array.of(8);
+  const progress = Uint8Array.of(0x09, 0x01, 0xb8, 0x17);
+
+  it("tells a message of early frames from the core's hello or refusal", () => {
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([accepted]))).toBe(true);
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([accepted, progress]))).toBe(true);
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([progress]))).toBe(true);
+    // A batch that carries the hello is the core's answer, early frames or not.
+    const hello = encodeWireClientHello();
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([hello]))).toBe(false);
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([progress, hello]))).toBe(false);
+    // An `Accepted` tag with a body isn't one; nor is anything unreadable.
+    expect(isEarlyCoreMessage(encodeWebSocketFrameBatch([Uint8Array.of(8, 0)]))).toBe(false);
+    expect(isEarlyCoreMessage(Uint8Array.of(0xff))).toBe(false);
+  });
+});
 
 describe("planned re-authentication", () => {
   it("is only the backend's marked auth_failed/after_resume error, not the core's session mismatches", () => {

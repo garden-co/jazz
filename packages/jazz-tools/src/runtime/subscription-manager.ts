@@ -23,7 +23,6 @@ export const RowChangeKind = {
   Updated: 2 as const,
 } as const;
 export type RowChangeKind = typeof RowChangeKind;
-export type RowChangeKindValue = (typeof RowChangeKind)[keyof typeof RowChangeKind];
 
 /**
  * Per column, the sequential splices that turn a row's previous value into its
@@ -31,6 +30,12 @@ export type RowChangeKindValue = (typeof RowChangeKind)[keyof typeof RowChangeKi
  */
 export type ValueSplices = Readonly<Record<string, readonly RuntimeValueSplice[]>>;
 
+/**
+ * One row's change. A removal's `index` is the row's position before the
+ * delta; an addition's or update's is its position after the whole delta.
+ * To maintain a list, use `applySubscriptionDelta`, or take out every changed
+ * row first and then insert the added and updated ones by ascending `index`.
+ */
 export type RowDelta<T> =
   | { kind: RowChangeKind["Added"]; id: string; index: number; item: T }
   | { kind: RowChangeKind["Removed"]; id: string; index: number }
@@ -144,6 +149,11 @@ type SubscriptionManagerTransaction<T> = {
  * Canonical reducer for subscription streams. Consumers own the materialized
  * result set; the stream only guarantees that reducing deltas in order yields
  * the current view. Fresh subscriptions start with a reset delta.
+ *
+ * A removal's index is the row's position before the delta; an addition's or
+ * update's is its position after the whole delta. So every changed row is
+ * taken out first, then the added and updated ones are put in by ascending
+ * index. Applying the changes one at a time instead misplaces rows.
  */
 export function applySubscriptionDelta<T extends { id: string }>(
   current: T[],
@@ -158,100 +168,33 @@ export function applySubscriptionDelta<T extends { id: string }>(
     return current;
   }
 
-  if (shouldApplyDeltaInBulk(delta.delta)) {
-    return applyBulkSubscriptionDelta(current, delta.delta);
+  const placements = new Map<string, { index: number; item: T }>();
+  const changedIds = new Set<string>();
+  let existingById: Map<string, T> | undefined;
+  for (const change of normalizeRowDelta(delta.delta)) {
+    changedIds.add(change.id);
+    if (change.kind === RowChangeKind.Removed) continue;
+    let item = change.item ?? placements.get(change.id)?.item;
+    if (item === undefined) {
+      existingById ??= new Map(current.map((row) => [resultIdentity(row), row]));
+      item = existingById.get(change.id);
+    }
+    if (item !== undefined) placements.set(change.id, { index: change.index, item });
   }
 
-  return applySubscriptionDeltaSequentially(current, delta.delta);
-}
-
-function applySubscriptionDeltaSequentially<T extends { id: string }>(
-  current: T[],
-  delta: RowDelta<T>[],
-): T[] {
-  const changes = normalizeRowDelta(delta);
-  for (let position = 0; position < changes.length; position++) {
-    const change = changes[position]!;
-    if (change.kind === RowChangeKind.Removed) {
-      // Removals by id commute, so a run of them is applied in one pass.
-      const end = removedRunEnd(changes, position);
-      if (end - position > 1) {
-        removeIdsOnce(current, changes, position, end);
-        position = end - 1;
-        continue;
-      }
-    }
-    switch (change.kind) {
-      case RowChangeKind.Added:
-        removeById(current, change.id);
-        current.splice(Math.max(0, Math.min(change.index, current.length)), 0, change.item);
-        break;
-      case RowChangeKind.Removed:
-        removeById(current, change.id);
-        break;
-      case RowChangeKind.Updated: {
-        const existing = current.find((item) => resultIdentity(item) === change.id);
-        removeById(current, change.id);
-        const next = change.item ?? existing;
-        if (next) {
-          current.splice(Math.max(0, Math.min(change.index, current.length)), 0, next);
-        }
-        break;
-      }
-    }
-  }
-
-  return current;
-}
-
-function applyBulkSubscriptionDelta<T extends { id: string }>(
-  current: T[],
-  delta: RowDelta<T>[],
-): T[] {
-  delta = normalizeRowDelta(delta);
-  const changedIds = new Set(delta.map((change) => change.id));
-  const existingById = new Map(current.map((item) => [resultIdentity(item), item]));
-  const base = current.filter((item) => !changedIds.has(resultIdentity(item)));
-  const placements: Array<{ id: string; index: number; item: T }> = [];
-
-  for (const change of delta) {
-    switch (change.kind) {
-      case RowChangeKind.Added:
-        placements.push({ id: change.id, index: change.index, item: change.item });
-        break;
-      case RowChangeKind.Removed:
-        break;
-      case RowChangeKind.Updated: {
-        const item = change.item ?? existingById.get(change.id);
-        if (item) placements.push({ id: change.id, index: change.index, item });
-        break;
-      }
-    }
-  }
-
-  const ordered = mergeIndexedPlacements(base, placements);
-  current.length = ordered.length;
-  for (let index = 0; index < ordered.length; index++) {
-    current[index] = ordered[index]!;
+  const next = mergeIndexedPlacements(
+    current.filter((item) => !changedIds.has(resultIdentity(item))),
+    [...placements.values()].sort((a, b) => a.index - b.index),
+  );
+  current.length = next.length;
+  for (let index = 0; index < next.length; index++) {
+    current[index] = next[index]!;
   }
   return current;
 }
 
-function shouldApplyDeltaInBulk<T extends { id: string }>(delta: RowDelta<T>[]): boolean {
-  if (delta.length < 32) return false;
-  const ids = new Set<string>();
-  const indexes = new Set<number>();
-  let previousIndex = -Infinity;
-  for (const change of delta) {
-    if (ids.has(change.id) || indexes.has(change.index) || change.index < previousIndex) {
-      return false;
-    }
-    ids.add(change.id);
-    indexes.add(change.index);
-    previousIndex = change.index;
-  }
-  return true;
-}
+/** From this many changes on, one merge pass beats a splice per change. */
+const BULK_DELTA_CHANGES = 32;
 
 /**
  * Drop removals of ids that the same delta adds or updates; those rows stay in
@@ -271,71 +214,23 @@ export function normalizeRowDelta<T extends { id: string }>(delta: RowDelta<T>[]
   );
 }
 
-function mergeIndexedPlacements<T>(base: T[], placements: Array<{ index: number; item: T }>): T[] {
-  if (placements.length === 0) return base;
-  const byIndex = new Map<number, T>();
-  let inserted = 0;
-  for (const placement of placements) {
-    const index = Math.max(0, Math.min(placement.index, base.length + inserted));
-    byIndex.set(index, placement.item);
-    inserted += 1;
-  }
-
-  const next: T[] = [];
-  next.length = base.length + placements.length;
-  let baseIndex = 0;
-  let nextIndex = 0;
-  while (nextIndex < next.length) {
-    const placed = byIndex.get(nextIndex);
-    if (placed !== undefined) {
-      next[nextIndex++] = placed;
-    } else {
-      next[nextIndex++] = base[baseIndex++]!;
-    }
-  }
-  return next;
-}
-
-/** Index just past the run of consecutive removals starting at `start`. */
-function removedRunEnd(changes: readonly RowDelta<unknown>[], start: number): number {
-  let end = start;
-  while (end < changes.length && changes[end]!.kind === RowChangeKind.Removed) end++;
-  return end;
-}
-
 /**
- * Apply `removeById` for each removal in `changes[start, end)` in one pass:
- * each removal drops the first remaining item with its identity.
+ * Place changed rows at their final indexes, in ascending order, among the
+ * rows the delta left alone (`base`, which keeps its relative order).
  */
-function removeIdsOnce<T extends { id: string }>(
-  current: T[],
-  changes: readonly RowDelta<T>[],
-  start: number,
-  end: number,
-): void {
-  const pending = new Map<string, number>();
-  for (let index = start; index < end; index++) {
-    const id = changes[index]!.id;
-    pending.set(id, (pending.get(id) ?? 0) + 1);
+function mergeIndexedPlacements<T>(
+  base: T[],
+  placements: ReadonlyArray<{ index: number; item: T }>,
+): T[] {
+  if (placements.length === 0) return base;
+  const next: T[] = [];
+  let baseIndex = 0;
+  for (const { index, item } of placements) {
+    while (next.length < index && baseIndex < base.length) next.push(base[baseIndex++]!);
+    next.push(item);
   }
-  let write = 0;
-  for (let read = 0; read < current.length; read++) {
-    const item = current[read]!;
-    const id = resultIdentity(item);
-    const remaining = pending.get(id);
-    if (remaining !== undefined && remaining > 0) {
-      pending.set(id, remaining - 1);
-      continue;
-    }
-    if (write !== read) current[write] = item;
-    write++;
-  }
-  if (write !== current.length) current.splice(write);
-}
-
-function removeById<T extends { id: string }>(current: T[], id: string): void {
-  const index = current.findIndex((item) => resultIdentity(item) === id);
-  if (index !== -1) current.splice(index, 1);
+  while (baseIndex < base.length) next.push(base[baseIndex++]!);
+  return next;
 }
 
 const RESULT_KEY_PROPERTY = "__jazzResultKey";
@@ -437,20 +332,10 @@ export class SubscriptionManager<T extends { id: string }> {
     this.reindexOrderedIds(start);
   }
 
-  private removeId(id: string): void {
-    const index = this.positionOf(id);
-    if (index === undefined) return;
-    this.writableOrderedIds().splice(index, 1);
-    this.orderedIdIndex.delete(id);
-    this.markStaleFrom(index);
-  }
-
-  /** Remove every id in `changes[start, end)` from the result in one pass. */
-  private removeIds(changes: readonly RowDelta<T>[], start: number, end: number): void {
+  /** Take every changed row out of the order in one pass; its value stays. */
+  private takeOutOfOrder(changes: readonly RowDelta<T>[]): void {
     let first = this.orderedIds.length;
-    for (let index = start; index < end; index++) {
-      const id = changes[index]!.id;
-      this.currentResults.delete(id);
+    for (const { id } of changes) {
       const position = this.positionOf(id);
       if (position === undefined) continue;
       this.orderedIdIndex.delete(id);
@@ -846,49 +731,39 @@ export class SubscriptionManager<T extends { id: string }> {
       return this.replaceWithResetDelta(delta);
     }
 
-    if (shouldApplyDeltaInBulk(delta)) {
+    if (
+      delta.every(
+        (change) =>
+          change.kind === RowChangeKind.Updated && this.staysInPlace(change.id, change.index),
+      )
+    ) {
+      for (const change of delta) {
+        if (change.kind === RowChangeKind.Updated && change.item !== undefined) {
+          this.currentResults.set(change.id, change.item);
+        }
+      }
+      return { delta, all: this.all() } as SubscriptionDelta<T>;
+    }
+
+    if (delta.length >= BULK_DELTA_CHANGES) {
       this.applyBulkTypedDelta(delta);
       return { delta, all: this.all() } as SubscriptionDelta<T>;
     }
 
-    // Positions are looked up through `positionOf` and the index is rebuilt
-    // once at the end, instead of after every splice.
-    for (let position = 0; position < delta.length; position++) {
-      const change = delta[position]!;
+    // Added and updated rows carry their index in the final result, removed
+    // ones their index before it. So all changed rows leave first, then the
+    // added and updated ones go in by ascending index (`delta` is sorted).
+    this.takeOutOfOrder(delta);
+    for (const change of delta) {
       if (change.kind === RowChangeKind.Removed) {
-        // Removals by id commute, so a run of them is applied in one pass.
-        const end = removedRunEnd(delta, position);
-        if (end - position > 1) {
-          this.removeIds(delta, position, end);
-          position = end - 1;
-          continue;
-        }
+        this.currentResults.delete(change.id);
+        continue;
       }
-      switch (change.kind) {
-        case RowChangeKind.Added: {
-          const alreadyPresent = this.currentResults.has(change.id);
-          this.currentResults.set(change.id, change.item);
-          if (alreadyPresent && this.staysInPlace(change.id, change.index)) break;
-          if (alreadyPresent) {
-            this.removeId(change.id);
-          }
-          this.insertIdAt(change.id, change.index);
-          break;
-        }
-        case RowChangeKind.Removed:
-          this.currentResults.delete(change.id);
-          this.removeId(change.id);
-          break;
-        case RowChangeKind.Updated:
-          if (!this.staysInPlace(change.id, change.index)) {
-            this.removeId(change.id);
-            this.insertIdAt(change.id, change.index);
-          }
-          if (change.item !== undefined) {
-            this.currentResults.set(change.id, change.item);
-          }
-          break;
-      }
+      if (change.item !== undefined) this.currentResults.set(change.id, change.item);
+      if (!this.currentResults.has(change.id)) continue;
+      // A delta names a row once; should it repeat one, the last change wins.
+      if (this.orderedIdIndex.has(change.id)) this.takeOutOfOrder([change]);
+      this.insertIdAt(change.id, change.index);
     }
     this.refreshOrderedIdIndex();
 
@@ -924,13 +799,13 @@ export class SubscriptionManager<T extends { id: string }> {
   private applyBulkTypedDelta(delta: RowDelta<T>[]): void {
     const changedIds = new Set(delta.map((change) => change.id));
     const baseIds = this.orderedIds.filter((id) => !changedIds.has(id));
-    const placements: Array<{ id: string; index: number }> = [];
+    const placements = new Map<string, number>();
 
     for (const change of delta) {
       switch (change.kind) {
         case RowChangeKind.Added:
           this.currentResults.set(change.id, change.item);
-          placements.push({ id: change.id, index: change.index });
+          placements.set(change.id, change.index);
           break;
         case RowChangeKind.Removed:
           this.currentResults.delete(change.id);
@@ -940,7 +815,7 @@ export class SubscriptionManager<T extends { id: string }> {
             this.currentResults.set(change.id, change.item);
           }
           if (this.currentResults.has(change.id)) {
-            placements.push({ id: change.id, index: change.index });
+            placements.set(change.id, change.index);
           }
           break;
       }
@@ -948,7 +823,9 @@ export class SubscriptionManager<T extends { id: string }> {
 
     this.orderedIds = mergeIndexedPlacements(
       baseIds,
-      placements.map((placement) => ({ index: placement.index, item: placement.id })),
+      [...placements]
+        .map(([item, index]) => ({ index, item }))
+        .sort((left, right) => left.index - right.index),
     );
     this.orderedIdIndex = new JournaledMap();
     this.reindexOrderedIds();

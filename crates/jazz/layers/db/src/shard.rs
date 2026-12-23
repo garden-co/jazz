@@ -163,6 +163,9 @@ pub(crate) struct ShardState {
     waiters: Vec<Waker>,
     /// Whether [`SHARD_OBSERVED`] is set.
     observed: bool,
+    /// The log host assigns this role on each open. Only a leader can
+    /// close a snapshot by advancing the clock.
+    following: bool,
     /// On a replica applying its leader's log, the position the next thing
     /// it numbers takes ([`ShardRole::number_at`]), while above `seq`.
     pinned: Option<u64>,
@@ -259,7 +262,7 @@ impl ShardState {
 
     /// Whether a commit `by` writing `rows` waits: another part holds one
     /// of them.
-    pub(crate) fn blocks(&self, by: CommitRef, rows: &[HeldRow]) -> bool {
+    fn blocks(&self, by: CommitRef, rows: &[HeldRow]) -> bool {
         !self.rows.is_empty()
             && rows
                 .iter()
@@ -307,7 +310,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// While a reopened shard waits out its offset bound: the clock reading
     /// (ms) it waits to pass.
-    pub(crate) fn waits_out(&self) -> Option<u64> {
+    fn waits_out(&self) -> Option<u64> {
         let clock = &self.clock;
         self.resumes_after.get().filter(|&after| clock() <= after)
     }
@@ -357,14 +360,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             self.resumes_after
                 .set(Some(clock().saturating_add(HLC_MAX_OFFSET_MS)));
         }
-        let kept: bool = self
-            .conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_shard_holds'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let kept = crate::schema_objects::has_table(&self.conn, "_jazz_shard_holds").await?;
         if !kept {
             return Ok(());
         }
@@ -591,7 +587,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// `commit`'s recorded fate here, as a decision.
-    pub(crate) async fn resolution(&self, commit: CommitRef) -> Result<Option<Resolution>, Error> {
+    async fn resolution(&self, commit: CommitRef) -> Result<Option<Resolution>, Error> {
         let Some(fate) = self.applied_fate(commit.node, commit.tx).await? else {
             return Ok(None);
         };
@@ -642,14 +638,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(());
         }
-        let kept: bool = self
-            .conn
-            .query_row(
-                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_shard_holds'",
-                [],
-                |r| r.get(0),
-            )
-            .await.map_err(storage)?;
+        let kept = crate::schema_objects::has_table(&self.conn, "_jazz_shard_holds").await?;
         if !kept {
             return Ok(());
         }
@@ -733,6 +722,39 @@ impl<Driver: SqlConnection + Send> ShardRole<'_, Driver> {
         let observed = position.min(hlc((inner.clock)().saturating_add(HLC_MAX_OFFSET_MS)));
         observe(inner, observed).await?;
         Ok(observed)
+    }
+
+    /// Close through a completed clock tick or refuse an unavailable cut.
+    /// A caller may retry after a pending hold has been resolved.
+    pub async fn close_snapshot(&self, at: u64) -> Result<(), Error> {
+        let _operation = self.db.write_operation().await;
+        self.close_snapshot_locked(at).await
+    }
+
+    /// Used by the sync pump and begin while they hold the store operation.
+    pub(super) async fn close_snapshot_locked(&self, at: u64) -> Result<(), Error> {
+        let inner = self.db.inner.without_overlay();
+        self.require(inner)?;
+        if at > inner.seq.get() {
+            if inner.shard.borrow().following {
+                return Err(super::sync::snapshot_unavailable(
+                    "the follower has not reached this position",
+                ));
+            }
+            // Never let an untrusted reader push the clock into the future.
+            if at >= hlc((inner.clock)()) {
+                return Err(super::sync::snapshot_unavailable(
+                    "the position is ahead of the authority clock",
+                ));
+            }
+            observe(inner, at).await?;
+        }
+        if inner.served_through() < at {
+            return Err(super::sync::snapshot_unavailable(
+                "a transaction is still pending at this position",
+            ));
+        }
+        Ok(())
     }
 
     /// The position the store serves its sessions as settled: its newest,
@@ -982,7 +1004,9 @@ impl<Driver: SqlConnection + Send> ShardRole<'_, Driver> {
                 ),
             ));
         }
-        inner.shard.borrow_mut().pinned = Some(position);
+        let mut shard = inner.shard.borrow_mut();
+        shard.following = true;
+        shard.pinned = Some(position);
         inner.resumes_after.set(None);
         Ok(())
     }
@@ -1006,6 +1030,10 @@ impl<Driver: SqlConnection + Send> ShardRole<'_, Driver> {
     /// it numbers later lands at or below `position`. Unlike
     /// [`Self::observe`] it is not capped by the replica's clock: its
     /// leader checked it against its own.
+    ///
+    /// On opening or reopening a follower, call this with the last applied
+    /// position (zero for an empty log) before serving requests. Until
+    /// [`Self::lead`], snapshots beyond the applied position are refused.
     pub async fn follow(&self, position: u64) -> Result<(), Error> {
         let _operation = self.db.write_operation().await;
         let inner = self.db.inner.without_overlay();
@@ -1014,6 +1042,7 @@ impl<Driver: SqlConnection + Send> ShardRole<'_, Driver> {
             inner.persist_meta(SHARD_OBSERVED, 1).await?;
             inner.shard.borrow_mut().observed = true;
         }
+        inner.shard.borrow_mut().following = true;
         inner.seq.set(inner.seq.get().max(position));
         inner.resumes_after.set(None);
         Ok(())
@@ -1037,6 +1066,7 @@ impl<Driver: SqlConnection + Send> ShardRole<'_, Driver> {
             inner.persist_meta(SHARD_OBSERVED, 1).await?;
             inner.shard.borrow_mut().observed = true;
         }
+        inner.shard.borrow_mut().following = false;
         Ok(())
     }
 

@@ -108,6 +108,11 @@ reach the local store before the editor shows it; a keystroke in between is then
 locally instead of undoing it. When the merged value comes back, `applyMarkdown` turns it into the
 smallest ProseMirror change, so the local cursor and undo history stay where they were.
 
+`markdownSync` expects the local-first client, which shows each write as soon as it is made. On a
+[thin client](/docs/setup/web-client/thin-client), subscriptions deliver your own writes a round
+trip late, and the editor would apply those older values as changes, removing what was typed
+since.
+
 <include cwd lang="tsx" meta='title="SongSheet.tsx"'>
   ../examples/band-book/apps/nextjs-betterauth/src/components/SongSheet.tsx#rich-text-editor
 </include>

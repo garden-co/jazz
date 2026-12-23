@@ -155,7 +155,9 @@ the shard ownership above are outside this repository and stay exploratory
   checked, over the shard's own trusted link, attributed to its writer.
   Not supported yet: holding the rows the part's policies only read (a
   membership, say). A change to one of those between the check and the
-  fix can still refuse the part after its commit was decided.
+  fix can still refuse the part after its commit was decided. So can a schema
+  version deployed in between that makes versions disagree on whether a number
+  the part updates is a counter: a part names no version (§4.3).
 - **Parts and decisions.** A hold keeps its part's data (`part`,
   `INV-SHARD-22`), so a shard lands its part without its gateway once it
   learns the decision. One participant of a cross-shard commit decides it
@@ -191,7 +193,11 @@ the shard ownership above are outside this repository and stay exploratory
   its leader's entries at the leader's positions (`number_at`), takes the
   leader's fixed and observed positions uncapped by its own clock
   (`follow`), and stamps the leader's writes with the leader's time
-  (`stamp_of` / `stamp`). A follower that takes over (`lead`) waits until
+  (`stamp_of` / `stamp`). Before serving requests on a new or reopened
+  follower, the host calls `follow` with the last applied position (zero
+  for an empty log). A follower refuses exact snapshots beyond its
+  applied position, even when its local clock is ahead.
+  A follower that takes over (`lead`) waits until
   its clock passes the highest position it applied plus
   `HLC_MAX_OFFSET_MS` before it numbers, and a restart during that wait
   waits again (`INV-SHARD-21`), so it never numbers below a position its

@@ -51,7 +51,9 @@ pub struct AppFile {
     /// The top-level `encryption` settings.
     pub settings: Option<EncryptionSettings>,
     /// Migrations, with `from`/`to` still as version names (`None` = current).
-    pub migrations: Vec<(String, Option<String>, Vec<PublishTableLens>)>,
+    /// One from the current version leads to a later one the app went back
+    /// from.
+    pub migrations: Vec<(Option<String>, Option<String>, Vec<PublishTableLens>)>,
     pub codegen: Codegen,
     /// What loads but is ignored (a .63 file's `slices` and `tsOnly`).
     pub warnings: Vec<String>,
@@ -78,6 +80,7 @@ pub const TABLE_KEYS: &[&str] = &[
     "relations",
     "indexes",
     "branchBy",
+    "sharding",
     "history",
     "computed",
     "tsOnly",
@@ -107,7 +110,7 @@ pub const MIGRATION_KEYS: &[&str] = &[
 pub const TRANSFORM_KEYS: &[&str] = &["stored", "view"];
 pub const COMPUTED_KEYS: &[&str] = &["type", "from"];
 pub const VERSION_KEYS: &[&str] = &["tables", "systemTablesVersion"];
-pub const SETTINGS_KEYS: &[&str] = &["allowAccountReset", "mechanisms"];
+pub const SETTINGS_KEYS: &[&str] = &["allowAccountReset", "mechanisms", "systemPolicies"];
 pub const ENCRYPTION_KEYS: &[&str] = &["space", "scope", "columns", "equality"];
 pub const ENCRYPTED_COLUMN_KEYS: &[&str] = &["type", "sealedType", "default"];
 
@@ -227,6 +230,10 @@ pub fn read(root: &Json) -> Result<AppFile, Refusal> {
         .map(|value| read_settings(value, "encryption"))
         .transpose()?;
     refuse_current_enum_cases(&current)?;
+    codegen.sharding = current
+        .iter()
+        .filter_map(|(name, table)| Some((name.as_str().to_owned(), table.sharding.clone()?)))
+        .collect();
     if let Some(transforms) = root.get("transforms") {
         for (name, spec) in object(transforms, "transforms")? {
             let path = format!("transforms.{name}");
@@ -738,6 +745,13 @@ fn read_tables(
                     .map(|index| index.iter().map(|c| c.as_str().into()).collect())
                     .collect(),
                 policies: TablePolicies::default(),
+                sharding: table
+                    .get("sharding")
+                    .map(|value| {
+                        serde_json::from_str(&super::json::print(value))
+                            .map_err(|error| refuse(format!("{path}.sharding"), error.to_string()))
+                    })
+                    .transpose()?,
                 branch_by: branch_by.iter().map(|c| c.as_str().into()).collect(),
                 history,
             },
@@ -765,6 +779,8 @@ fn read_tables(
             descriptor.references = Some(TableName::from(target.as_str()));
         }
     }
+    crate::tools::public_schema_convert::validate_sharding(&schema, path)
+        .map_err(|error| refuse(path, error.to_string()))?;
     super::encryption::copy_text_merges(&schema, &mut entries);
     for (table, entry) in &entries {
         super::encryption::check_version_entry(table, entry, &schema, codegen.is_some())
@@ -803,12 +819,27 @@ fn read_settings(value: &Json, path: &str) -> Result<EncryptionSettings, Refusal
             ));
         }
     };
+    let system_policies = match value.get("systemPolicies") {
+        None => EncryptionSettings::default().system_policies,
+        Some(value) => {
+            let path = format!("{path}.systemPolicies");
+            let version = match value {
+                Json::Number(number) => number.parse::<u32>().ok().filter(|n| *n > 0),
+                _ => None,
+            }
+            .ok_or_else(|| refuse(&path, "expected a positive integer"))?;
+            // A version newer than this loader's is refused as unsupported
+            // once the file is read (`read_app`), not as a malformed file.
+            version
+        }
+    };
     Ok(EncryptionSettings {
         allow_account_reset,
         mechanisms: value
             .get("mechanisms")
             .map(|value| to_serde(value, &format!("{path}.mechanisms")))
             .transpose()?,
+        system_policies,
     })
 }
 
@@ -1197,7 +1228,7 @@ fn read_migration(
     path: &str,
     history: &[(String, Schema)],
     current: &Schema,
-) -> Result<(String, Option<String>, Vec<PublishTableLens>), Refusal> {
+) -> Result<(Option<String>, Option<String>, Vec<PublishTableLens>), Refusal> {
     let fields = object(item, path)?;
     only_keys(fields, MIGRATION_KEYS, path)?;
     let version = |key: &str| -> Result<Option<String>, Refusal> {
@@ -1219,14 +1250,21 @@ fn read_migration(
     if let Some(name) = item.get("name") {
         string(name, &format!("{path}.name"))?;
     }
-    let from = version("from")?
-        .ok_or_else(|| refuse(path, "a migration needs `from`, a version of `history`"))?;
+    let from = version("from")?;
     let to = version("to")?;
-    let source = &history.iter().find(|(n, _)| *n == from).expect("checked").1;
-    let target = match &to {
+    if from.is_none() && to.is_none() {
+        return Err(refuse(
+            path,
+            "a migration needs `from`, a version of `history` (or `to`, if it leads from the \
+             current version to one the app went back from)",
+        ));
+    }
+    let schema_of = |name: &Option<String>| match name {
         Some(name) => &history.iter().find(|(n, _)| n == name).expect("checked").1,
         None => current,
     };
+    let source = schema_of(&from);
+    let target = schema_of(&to);
     let mut lenses: BTreeMap<String, PublishTableLens> = BTreeMap::new();
     let lens = |lenses: &mut BTreeMap<String, PublishTableLens>, table: &str| -> PublishTableLens {
         lenses.remove(table).unwrap_or(PublishTableLens {
@@ -1446,6 +1484,12 @@ pub fn write(
         if let Some(mechanisms) = &settings.mechanisms {
             fields.push(("mechanisms".to_string(), from_serde(mechanisms)));
         }
+        if settings.system_policies != EncryptionSettings::default().system_policies {
+            fields.push((
+                "systemPolicies".to_string(),
+                Json::Number(settings.system_policies.to_string()),
+            ));
+        }
         top.push(("encryption".into(), Json::Object(fields)));
     }
     if let Some(version) = codegen.default_merge_fn.filter(|version| *version != 1) {
@@ -1574,6 +1618,13 @@ pub(super) fn write_tables(
         }
         if !indexes.is_empty() {
             fields.push(("indexes".into(), Json::Array(indexes)));
+        }
+        if let Some(rule) = &table.sharding {
+            let bytes = serde_json::to_vec(rule).map_err(|error| error.to_string())?;
+            fields.push((
+                "sharding".into(),
+                super::json::parse(&bytes).map_err(|error| error.to_string())?,
+            ));
         }
         if !table.branch_by.is_empty() {
             fields.push((
@@ -1858,9 +1909,10 @@ fn write_migration(
     to: Option<&str>,
     migration: &PublishMigrationRequest,
 ) -> Result<Json, String> {
-    let from =
-        from.ok_or_else(|| super::expr::unsupported("a migration from the current version"))?;
-    let mut fields = vec![("from".to_string(), Json::string(from))];
+    let mut fields = Vec::new();
+    if let Some(from) = from {
+        fields.push(("from".to_string(), Json::string(from)));
+    }
     if let Some(to) = to {
         fields.push(("to".into(), Json::string(to)));
     }

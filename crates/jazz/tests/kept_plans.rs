@@ -615,7 +615,7 @@ fn differential(seed: u64) {
                 present.insert(n);
                 format!("insert d{n} {status}")
             }
-            0 | 1 | 2 => {
+            0..=2 => {
                 if !present.contains(&n) {
                     continue;
                 }

@@ -165,6 +165,103 @@ func TestAnUploadCancelledBeforeFinishAborts(t *testing.T) {
 	uploadEnded(t, db, begun.Upload)
 }
 
+// A local app has no server, so a finish that requests global durability
+// is refused before the native call takes ownership of the upload.
+func localUploads(t *testing.T) *DB {
+	t.Helper()
+	db, err := Open(context.Background(), Config{App: filesApp, Storage: StorageMemory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func startedUpload(t *testing.T, got <-chan string) string {
+	t.Helper()
+	var begun struct{ Upload string }
+	if err := json.Unmarshal([]byte(<-got), &begun); err != nil || begun.Upload == "" {
+		t.Fatalf("uploadBegin: %+v, %v", begun, err)
+	}
+	return begun.Upload
+}
+
+func TestARefusedUploadFinishAborts(t *testing.T) {
+	db := localUploads(t)
+	defer db.Close()
+	_, release, got := holdCall(t, "uploadBegin", true)
+	close(release)
+	_, err := upload(context.Background(), db, uploadBegin(), strings.NewReader("x"), []WriteOption{WaitFor(WriteGlobal)})
+	if err == nil || !strings.Contains(err.Error(), "global durability is unreachable") {
+		t.Fatalf("upload: %v", err)
+	}
+	uploadEnded(t, db, startedUpload(t, got))
+}
+
+func TestAnUploadCancelledAsFinishIsPreparedAborts(t *testing.T) {
+	db := localUploads(t)
+	defer db.Close()
+	_, release, got := holdCall(t, "uploadBegin", true)
+	close(release)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Cancel after the read-to-end check but before starting the finish call.
+	_, err := upload(ctx, db, uploadBegin(), strings.NewReader("x"), []WriteOption{func(map[string]any) { cancel() }})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("upload: %v", err)
+	}
+	uploadEnded(t, db, startedUpload(t, got))
+}
+
+func TestAnUploadCancelledWhileFinishing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tier     WriteTier
+		wantRows int
+	}{
+		{"success", WriteLocal, 1},
+		{"refused", WriteGlobal, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := localUploads(t)
+			defer db.Close()
+			_, beginRelease, begun := holdCall(t, "uploadBegin", true)
+			close(beginRelease)
+			entered, release, got := holdCall(t, "uploadFinish", false)
+			released := false
+			defer func() {
+				if !released {
+					close(release)
+				}
+			}()
+			ctx := cancelOnEntry(entered)
+			err := returnsWithin(t, "cancelled upload finish", closeBudget, func() error {
+				_, err := upload(ctx, db, uploadBegin(), strings.NewReader("x"), []WriteOption{WaitFor(tc.tier)})
+				return err
+			})
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("upload: %v", err)
+			}
+			id := startedUpload(t, begun)
+			// Finish still owns its outcome. It must be able to run without
+			// racing the caller's cancellation cleanup.
+			if err := db.call(context.Background(), "uploadPush", map[string]any{"upload": id, "bytes": ""}, nil); err != nil {
+				t.Fatalf("upload ended before finish returned: %v", err)
+			}
+			close(release)
+			released = true
+			<-got
+			uploadEnded(t, db, id)
+			rows, err := NewQuery[fileRow]("files").All(context.Background(), db)
+			if err != nil || len(rows) != tc.wantRows {
+				t.Fatalf("rows: %+v, %v; want %d", rows, err, tc.wantRows)
+			}
+			if tc.wantRows > 0 && string(rows[0].Content) != "x" {
+				t.Fatalf("content: %q", rows[0].Content)
+			}
+		})
+	}
+}
+
 func TestACancelledOpenFreesItsStoreAndProvider(t *testing.T) {
 	cfg := offlineConfig(t)
 	asked, ended := make(chan struct{}, 8), make(chan struct{}, 8)

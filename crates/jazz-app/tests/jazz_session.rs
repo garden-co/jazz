@@ -828,7 +828,6 @@ async fn a_controlled_session_operation_is_cut_short() {
     app.stop().await;
 }
 
-#[allow(dead_code)]
 fn _assert_send_sync()
 where
     JazzSession: Send + Sync + Clone,
