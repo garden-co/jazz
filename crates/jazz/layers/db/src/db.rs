@@ -96,6 +96,8 @@ mod purge;
 #[path = "waiting_read.rs"]
 mod waiting_read;
 pub use waiting_read::{OpeningHold, WaitingAnswer, WaitingReader, WaitingRun};
+#[path = "replica_history.rs"]
+mod replica_history;
 #[path = "row_history.rs"]
 pub(crate) mod row_history;
 #[path = "shard.rs"]
@@ -2568,6 +2570,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 purged: RefCell::default(),
                 purge_horizon_ms: config.purge_horizon_ms,
                 purge_failures: Cell::default(),
+                tidy: RefCell::default(),
                 purge_retry_at: Cell::default(),
                 #[cfg(any(test, feature = "testing"))]
                 failing_purges: Cell::default(),
@@ -3226,6 +3229,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // failed pass is logged and backs off, and never fails the tick
             // or holds up the rest of it.
             self.inner.without_overlay().purge_step().await;
+            if self.inner.without_overlay().tidy_step().await {
+                self.inner.wakes.wake_now();
+            }
         }
         let pumped = self.pump_chunk_store().await;
         // Last, and never failing the tick: a creator index is an
@@ -13441,6 +13447,8 @@ struct Store<
     /// store's clock, ms): [`Store::purge_step`] backs off after a failure.
     purge_failures: Cell<u32>,
     purge_retry_at: Cell<Option<u64>>,
+    /// What a replica has left to store fresh ([`replica_history`]).
+    tidy: RefCell<replica_history::Tidy>,
     /// Purge passes that fail next, for tests of the backoff.
     #[cfg(any(test, feature = "testing"))]
     failing_purges: Cell<usize>,

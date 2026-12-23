@@ -411,6 +411,8 @@ mod transaction_policy_exists;
 mod transaction_read_tiers;
 #[path = "../truncated_long_values.rs"]
 mod truncated_long_values;
+#[path = "../truncated_long_values_on_replicas.rs"]
+mod truncated_long_values_on_replicas;
 #[path = "../union_queries.rs"]
 mod union_queries;
 #[path = "../unit_using_evidence.rs"]

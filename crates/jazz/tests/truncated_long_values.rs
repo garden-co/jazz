@@ -31,25 +31,30 @@ use crate::common::{
 };
 
 /// A mark some versions have, to look for in the file.
-const MARK: &str = "#REPLACED#";
+pub(crate) const MARK: &str = "#REPLACED#";
 /// Above the size from which values are stored in chunks.
-const LONG: usize = 100 * 1024;
+pub(crate) const LONG: usize = 100 * 1024;
 
 /// How `notes.body` is stored.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Body {
+pub(crate) enum Body {
     Text,
     MergedText,
     Bytes,
 }
-const BODIES: [Body; 3] = [Body::Text, Body::MergedText, Body::Bytes];
+pub(crate) const BODIES: [Body; 3] = [Body::Text, Body::MergedText, Body::Bytes];
 
 /// `notes(body, n)` and `copies(body, n)`, full history.
 fn config(node: u8, author: AuthorSubject, kind: Body) -> DbConfig {
     config_with(node, author, kind, allow_all_policies())
 }
 
-fn config_with(node: u8, author: AuthorSubject, kind: Body, policies: TablePolicies) -> DbConfig {
+pub(crate) fn config_with(
+    node: u8,
+    author: AuthorSubject,
+    kind: Body,
+    policies: TablePolicies,
+) -> DbConfig {
     let table = |name: &str| {
         let ty = match kind {
             Body::Bytes => ColumnType::Bytea,
@@ -84,7 +89,7 @@ fn open(node: u8, author: AuthorSubject, kind: Body) -> Db {
     db
 }
 
-fn server(kind: Body) -> Db {
+pub(crate) fn server(kind: Body) -> Db {
     let db = open(0, AuthorSubject::SYSTEM, kind);
     block_on(db.set_authority()).unwrap();
     db
@@ -102,11 +107,11 @@ fn server_at(path: &Path) -> Db {
     db
 }
 
-fn user(n: u8) -> AuthorSubject {
+pub(crate) fn user(n: u8) -> AuthorSubject {
     AuthorSubject::for_test_bytes([n; 16])
 }
 
-fn row(n: u32) -> RowUuid {
+pub(crate) fn row(n: u32) -> RowUuid {
     let mut id = [0; 16];
     id[..4].copy_from_slice(&n.to_be_bytes());
     RowUuid::from_bytes(id)
@@ -119,7 +124,7 @@ fn value(kind: Body, text: &str) -> Value {
     }
 }
 
-fn insert_into(db: &Db, table: &str, kind: Body, n: u32, text: &str) {
+pub(crate) fn insert_into(db: &Db, table: &str, kind: Body, n: u32, text: &str) {
     block_on(db.insert(
         table,
         BTreeMap::from([
@@ -134,7 +139,7 @@ fn insert_into(db: &Db, table: &str, kind: Body, n: u32, text: &str) {
     .unwrap();
 }
 
-fn set_in(db: &Db, table: &str, kind: Body, n: u32, text: &str) {
+pub(crate) fn set_in(db: &Db, table: &str, kind: Body, n: u32, text: &str) {
     block_on(db.update(
         table,
         row(n),
@@ -145,7 +150,7 @@ fn set_in(db: &Db, table: &str, kind: Body, n: u32, text: &str) {
 }
 
 /// The body of row `n` as this store holds it; `None` without the row.
-fn read_from(db: &Db, table: &str, n: u32) -> Option<String> {
+pub(crate) fn read_from(db: &Db, table: &str, n: u32) -> Option<String> {
     let query = Query::from(table).filter(eq(col("id"), lit(Value::Uuid(row(n).0))));
     let rows = block_on(db.all(
         &db.prepare_query(&query).unwrap(),
@@ -162,7 +167,7 @@ fn read_from(db: &Db, table: &str, n: u32) -> Option<String> {
     })
 }
 
-fn subscribe(db: &Db) -> SubscriptionStream {
+pub(crate) fn subscribe(db: &Db) -> SubscriptionStream {
     let query = db.prepare_query(&Query::from("notes")).unwrap();
     block_on(db.subscribe(&query, ReadOpts::default())).unwrap()
 }
@@ -175,7 +180,7 @@ fn join(server: &Db, client: &Db, who: AuthorSubject) {
     server.accept_subscriber(down, who).unwrap();
 }
 
-fn pump(server: &Db, clients: &[&Db]) {
+pub(crate) fn pump(server: &Db, clients: &[&Db]) {
     for _ in 0..24 {
         for client in clients {
             block_on(client.tick()).unwrap();
@@ -187,19 +192,19 @@ fn pump(server: &Db, clients: &[&Db]) {
     }
 }
 
-fn settle(db: &Db) {
+pub(crate) fn settle(db: &Db) {
     for _ in 0..3 {
         block_on(db.tick()).unwrap();
     }
 }
 
-fn truncate(server: &Db, n: u32) {
+pub(crate) fn truncate(server: &Db, n: u32) {
     block_on(server.truncate_history("notes", &[row(n)])).unwrap();
     settle(server);
 }
 
 /// Deterministic text without repeats.
-fn text(seed: u64, len: usize) -> String {
+pub(crate) fn text(seed: u64, len: usize) -> String {
     let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..len)
         .map(|_| {
@@ -212,7 +217,7 @@ fn text(seed: u64, len: usize) -> String {
 }
 
 /// `text` with `insertion` at byte `at`, or at the character it is in.
-fn with(text: &str, at: usize, insertion: &str) -> String {
+pub(crate) fn with(text: &str, at: usize, insertion: &str) -> String {
     let at = boundary(text, at);
     format!("{}{insertion}{}", &text[..at], &text[at..])
 }
@@ -225,7 +230,7 @@ fn boundary(text: &str, mut at: usize) -> usize {
 }
 
 /// The tables of the store at `path` that hold [`MARK`] somewhere.
-fn tables_with_mark(path: &Path) -> Vec<String> {
+pub(crate) fn tables_with_mark(path: &Path) -> Vec<String> {
     let conn = rusqlite::Connection::open(path).unwrap();
     let mut tables = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -1343,11 +1348,12 @@ impl Random {
 #[test]
 fn random_offline_edits_apply_over_a_truncated_value() {
     for seed in (0..24).chain([21033]) {
-        random_round(seed);
+        random_round(seed, join);
     }
 }
 
-fn random_round(seed: u64) {
+/// One round, with clients that connect through `join`.
+pub(crate) fn random_round(seed: u64, join: fn(&Db, &Db, AuthorSubject)) {
     let mut random = Random((seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let kind = BODIES[random.below(3)];
     let len = [20, 70, 150, 600][random.below(4)] * 1024;

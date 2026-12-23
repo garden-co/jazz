@@ -161,3 +161,11 @@ units (`last16`). `truncated_long_values.rs` pins them. An older version
 ignores the table: it reads, writes and truncates the store, but refuses
 replicas' edits over such an earlier form. After it changed a value the rows
 no longer name that value's tree, and this version ignores them.
+
+A replica that receives such a truncation added two tables in the same way,
+created by the first one that needs them: `_jazz_lv_tidy_row` names the rows
+(`tbl`, `id`, `key`) whose values it has yet to store fresh, and
+`_jazz_lv_tidy_epoch` the shared epochs (`id`) it has yet to trim, each with a
+row that named it (`tbl`, `row`). Both are empty once that is done.
+`truncated_long_values_on_replicas.rs` pins them. An older version ignores
+them, and a newer one goes on with them.

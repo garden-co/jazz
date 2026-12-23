@@ -29,6 +29,8 @@ use jazz_types::large_values::{
     ConsolidationContinuation, LargeValueRef, NodeRef, epoch::EPOCH_CELL_SPAN,
 };
 
+pub(crate) const CELL_SPAN: i64 = EPOCH_CELL_SPAN;
+
 /// The most earlier forms of a value kept for replicas' next edits: one is
 /// added by each truncation whose value was edited since the one before.
 const EARLIER_FORMS: usize = 16;
@@ -78,6 +80,8 @@ pub struct RowRemoval {
     counted: BTreeMap<i64, (i64, i64)>,
     /// Every write since the search began has a position above this one.
     since: i64,
+    /// The connection's count of changed rows then.
+    changes: Option<u64>,
     /// Where the search is: the table it reads next, after which row.
     search: Option<(usize, After)>,
     searches: u32,
@@ -183,7 +187,7 @@ pub(crate) fn row_erased(table: &str, row: RowUuid) -> Error {
 
 /// Which of the two operations a call makes.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Removal {
+pub(crate) enum Removal {
     Truncate,
     Erase,
 }
@@ -218,7 +222,7 @@ impl From<Removed> for RowErasure {
 }
 
 impl RowRemoval {
-    fn new(removal: Removal, table: &str, ids: &[RowUuid]) -> Self {
+    pub(crate) fn new(removal: Removal, table: &str, ids: &[RowUuid]) -> Self {
         RowRemoval {
             removal,
             table: table.to_owned(),
@@ -231,9 +235,39 @@ impl RowRemoval {
             holders: BTreeSet::new(),
             counted: BTreeMap::new(),
             since: 0,
+            changes: None,
             search: None,
             searches: 0,
         }
+    }
+
+    /// Row `row` of stored table `table` may name an epoch to trim.
+    pub(crate) fn found(&mut self, table: String, row: RowUuid) {
+        self.holders.insert((table, row));
+    }
+
+    /// Whether the search found too many rows to read again.
+    pub(crate) fn counts_only(&self) -> bool {
+        self.holders.len() > HOLDERS
+    }
+
+    pub(crate) fn found_rows(&self) -> impl Iterator<Item = &(String, RowUuid)> {
+        self.holders.iter()
+    }
+
+    /// Look for the rows that name one of `epochs`.
+    pub(crate) fn search_for(&mut self, epochs: &BTreeSet<i64>) {
+        self.shared.extend(epochs);
+    }
+
+    pub(crate) fn searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// Whether rows changed since the search began, at `now` as the
+    /// connection counts them.
+    pub(crate) fn disturbed(&self, now: Option<u64>) -> bool {
+        self.changes != now
     }
 
     /// Whether this removes the same rows the same way as `other`.
@@ -344,7 +378,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .db_scope("w", async || {
                                 let mut bytes = 0;
                                 for key in inner.branch_keys(&declared.stored, id).await? {
-                                    bytes += inner.consolidate_cells(&declared, id, &key).await?;
+                                    bytes +=
+                                        inner.consolidate_cells(&declared, id, &key, None).await?;
                                 }
                                 Ok::<_, Error>(bytes)
                             })
@@ -385,7 +420,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             }
             if !work.shared.is_empty() {
-                inner.begin_search(work);
+                inner.begin_search(work).await;
                 return Ok(None);
             }
         }
@@ -410,7 +445,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     ),
                 ));
             }
-            inner.begin_search(work);
+            inner.begin_search(work).await;
         }
         Ok(removed)
     }
@@ -578,6 +613,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 }
 
+/// The table that holds a row's current version, or its history if `past`
+/// is the `_clock` of an accepted version there, and the condition that
+/// picks the version.
+fn version_at(table: &Table, past: Option<i64>) -> (String, String) {
+    match past {
+        None => (quote(&table.stored), String::new()),
+        Some(clock) => (
+            quote(&format!("{}__h", table.stored)),
+            format!(" AND _writer = X'' AND _clock = {clock}"),
+        ),
+    }
+}
+
 impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The branch keys stored table `stored` holds row `row` on.
     async fn branch_keys(&self, stored: &str, row: RowUuid) -> Result<Vec<Vec<u8>>, Error> {
@@ -614,7 +662,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// The columns of stored table `stored` that may hold chunked values.
-    fn chunked_columns(&self, stored: &str) -> Vec<String> {
+    pub(crate) fn chunked_columns(&self, stored: &str) -> Vec<String> {
         self.physical()
             .tables
             .get(stored)
@@ -627,15 +675,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             })
     }
 
-    /// The chunked cells of row `row`'s current version on `key` that apply
-    /// edits: each one's stored column and cell. Edits later in their epochs
+    /// The chunked cells of row `row`'s current version on `key`, or of the
+    /// accepted version at `_clock` `past` in its history, that apply edits:
+    /// each one's stored column and cell. Edits later in their epochs
     /// are dropped by [`Self::trim_epochs`].
     async fn edited_cells(
         &self,
         table: &Table,
         row: RowUuid,
         key: &[u8],
+        past: Option<i64>,
     ) -> Result<Vec<(String, i64)>, Error> {
+        let (from, at) = version_at(table, past);
         let mut edited = Vec::new();
         for column in self.chunked_columns(&table.stored) {
             let name = quote(&column);
@@ -646,8 +697,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         "SELECT CASE typeof({name}) WHEN 'integer' THEN \
                          nullif({name} % {EPOCH_CELL_SPAN}, 0) + \
                          {name} / {EPOCH_CELL_SPAN} * {EPOCH_CELL_SPAN} END \
-                         FROM {} WHERE id = ?1 AND _branch = ?2",
-                        quote(&table.stored)
+                         FROM {from} WHERE id = ?1 AND _branch = ?2{at}"
                     ),
                     crate::storage::params![row.0.as_bytes().to_vec(), key],
                     |r| r.get(0),
@@ -691,16 +741,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Work the edits of row `row`'s chunked values on `key` into their
     /// trees, and note the forms replicas hold them in: their next edits
-    /// still apply ([`Self::earlier_forms`]). Returns the size of the values rewritten.
-    async fn consolidate_cells(
+    /// still apply ([`Self::earlier_forms`]). `past` as for
+    /// [`Self::edited_cells`]. Returns the size of the values rewritten.
+    pub(crate) async fn consolidate_cells(
         &self,
         table: &Table,
         row: RowUuid,
         key: &[u8],
+        past: Option<i64>,
     ) -> Result<u64, Error> {
         let id = row.0.as_bytes().to_vec();
+        let (from, at) = version_at(table, past);
         let mut bytes = 0;
-        for (column, cell) in self.edited_cells(table, row, key).await? {
+        for (column, cell) in self.edited_cells(table, row, key, past).await? {
             let value = self.chunks.descriptor(cell).await?;
             bytes += value.byte_length;
             let count = value.edit_tail.len();
@@ -721,8 +774,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let (fresh, root) = self.consolidated_cell(&value).await?;
             self.exec(
                 &format!(
-                    "UPDATE {} SET {} = ?1 WHERE id = ?2 AND _branch = ?3",
-                    quote(&table.stored),
+                    "UPDATE {from} SET {} = ?1 WHERE id = ?2 AND _branch = ?3{at}",
                     quote(&column)
                 ),
                 crate::storage::params![fresh, id.clone(), key],
@@ -763,7 +815,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// The references to epoch `id` and its edits, if both are above zero.
-    async fn epoch_state(&self, id: i64) -> Result<Option<(i64, i64)>, Error> {
+    pub(crate) async fn epoch_state(&self, id: i64) -> Result<Option<(i64, i64)>, Error> {
         self.conn
             .cached_row(
                 "SELECT refs, count FROM _jazz_lv_epoch \
@@ -817,7 +869,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The epochs that row `row`'s versions in stored table `stored` name,
     /// on any branch: how many of its cells name each, and the most edits
     /// one of them applies.
-    async fn epochs_of(
+    pub(crate) async fn epochs_of(
         &self,
         stored: &str,
         row: RowUuid,
@@ -856,7 +908,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(epochs)
     }
 
-    fn begin_search(&self, work: &mut RowRemoval) {
+    pub(crate) async fn begin_search(&self, work: &mut RowRemoval) {
+        work.changes = self.conn.total_changes().await.ok();
         work.search = Some((0, After::Start));
         work.holders.clear();
         work.counted.clear();
@@ -867,7 +920,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Look through the next [`SEARCH_ROWS`] rows for ones that name an
     /// epoch of `work.shared`.
-    async fn search_holders(&self, work: &mut RowRemoval) -> Result<(), Error> {
+    pub(crate) async fn search_holders(&self, work: &mut RowRemoval) -> Result<(), Error> {
         let Some((at, after)) = work.search.take() else {
             return Ok(());
         };
@@ -1007,7 +1060,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// which the caller reports ([`crate::large::Chunks::trimmed`])
     /// once the transaction committed. Fails, `unaccounted` set, unless the
     /// search found every cell that names one.
-    async fn trim_epochs(
+    pub(crate) async fn trim_epochs(
         &self,
         epochs: BTreeSet<i64>,
         work: &mut RowRemoval,
@@ -1028,10 +1081,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .iter()
             .map(|row| (work.stored.clone(), *row))
             .collect();
-        if work.holders.len() > HOLDERS {
+        if work.counts_only() {
             // A row that names one and was written since may have been
             // counted as it was. A cell that went leaves the count too high.
-            for row in self.written_since(work.since).await? {
+            // A replica takes in versions below its position: there no write
+            // at all may have come in between.
+            if !self.authority.get()
+                && (work.changes.is_none() || work.disturbed(self.conn.total_changes().await.ok()))
+            {
+                *unaccounted = true;
+            }
+            let written = if self.authority.get() {
+                self.written_since(work.since).await?
+            } else {
+                Vec::new()
+            };
+            for row in written {
                 if !read.contains(&row)
                     && self
                         .epochs_of(&row.0, row.1)
@@ -1121,6 +1186,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await
             .map_err(storage)
+    }
+
+    /// Row `row` on `key` keeps no content: nor the forms of its values.
+    pub(crate) async fn forget_forms(
+        &self,
+        stored: &str,
+        row: RowUuid,
+        key: &[u8],
+    ) -> Result<(), Error> {
+        if crate::large::has_forms(&self.conn).await? {
+            self.exec(
+                "DELETE FROM _jazz_lv_form WHERE tbl = ?1 AND id = ?2 AND key = ?3",
+                crate::storage::params![stored.to_owned(), row.0.as_bytes().to_vec(), key],
+            )
+            .await
+            .map_err(storage)?;
+        }
+        Ok(())
     }
 
     /// The forms replicas may hold `value`'s tree in, from before a
@@ -1280,11 +1363,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 )
                 .await
                 .map_err(storage)?;
-            if more == 0 && self.edited_cells(table, row, key).await?.is_empty() {
+            if more == 0 && self.edited_cells(table, row, key, None).await?.is_empty() {
                 return Ok(Some(0));
             }
         }
-        self.consolidate_cells(table, row, key).await?;
+        self.consolidate_cells(table, row, key, None).await?;
         // The version superseded stays in history, as the base of writes
         // made over it: it holds what the row holds now, as does what stays
         // below it.
@@ -1423,14 +1506,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         .await
         .map_err(storage)?;
         self.forget_current(&table.stored, row, key);
-        if crate::large::has_forms(&self.conn).await? {
-            self.exec(
-                "DELETE FROM _jazz_lv_form WHERE tbl = ?1 AND id = ?2 AND key = ?3",
-                crate::storage::params![table.stored.clone(), id.clone(), key],
-            )
-            .await
-            .map_err(storage)?;
-        }
+        self.forget_forms(&table.stored, row, key).await?;
         let deleted = self
             .exec(
                 &format!(

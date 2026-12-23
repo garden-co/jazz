@@ -2295,6 +2295,23 @@ pub(crate) async fn install_fetched<Driver: SqlConnection + Send>(
     .await
 }
 
+/// Queue node `hash`, just fetched, for reclaiming if nothing names it any
+/// more: the value it was asked for went while it was on its way.
+pub(crate) async fn reclaim_unnamed<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hash: &[u8; 32],
+) -> Result<(), Error> {
+    conn.execute(
+        "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) SELECT ?1 \
+         WHERE NOT EXISTS (SELECT 1 FROM _jazz_lv_root WHERE root = ?1 AND refs > 0) \
+         AND NOT EXISTS (SELECT 1 FROM _jazz_lv_edge WHERE child = ?1)",
+        crate::storage::params![hash.as_slice()],
+    )
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
 /// Store a node a session (`author`) pushed ahead of its commit, held by
 /// the session's receipt until `expires`.
 pub(crate) async fn receive_pushed<Driver: SqlConnection + Send>(
