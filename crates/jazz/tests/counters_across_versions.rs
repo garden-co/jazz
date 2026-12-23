@@ -575,6 +575,97 @@ fn the_core_records_where_later_counters_hold_totals() {
     assert_eq!(totals(&path), None);
 }
 
+/// `counter_totals.v1` as a store holds it: the table's definition, and a
+/// range written by hand, which a later open keeps and adds its own after.
+#[test]
+fn the_counter_totals_table_is_pinned() {
+    let app = App::new(ColumnType::BigInt, &[N::Absent, N::Counter]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let count = |core: &Db| assert_eq!(concurrent(&app, &[core], 1, "later"), 18);
+    {
+        let core = app.core(&path);
+        app.admit_into(&core);
+        count(&core);
+    }
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = '_jazz_counter_totals_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            sql,
+            "CREATE TABLE _jazz_counter_totals_v1 (first INTEGER PRIMARY KEY, last INTEGER NOT \
+             NULL)"
+        );
+        conn.execute_batch(
+            "DELETE FROM _jazz_counter_totals_v1; \
+             INSERT INTO _jazz_counter_totals_v1 (first, last) VALUES (3, 7);",
+        )
+        .unwrap();
+    }
+    count(&app.core(&path));
+    let ranges = totals(&path).unwrap();
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    assert_eq!(ranges[0], (3, 7));
+}
+
+/// `pending_versions.v1` as a client's store holds it: one row of
+/// `_jazz_meta`, a blob of the pending commit's tx and its version's id. One
+/// written by hand decides whether the commit is sent.
+#[test]
+fn the_pending_versions_row_is_pinned() {
+    let app = App::new(ColumnType::BigInt, &[N::Plain, N::Counter]);
+    let dir = tempfile::tempdir().unwrap();
+    let core = app.core(&dir.path().join("core.sqlite"));
+    app.admit_into(&core);
+    let servers = [&core];
+    for (by_hand, refused) in [(0, 1), (1, 0)] {
+        let row = app.insert(&servers, 0, "docs", 100);
+        let path = dir.path().join(format!("client-{by_hand}.sqlite"));
+        let node = next_node();
+        let open = |at| {
+            let config = app.config(at, node);
+            block_on(Db::open_at(config, &path, FileOptions::default())).unwrap()
+        };
+        {
+            let client = app.attach(open(0), &servers, 0);
+            app.set(&client, "docs", row, 101);
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let stored: Vec<u8> = conn
+                .query_row(
+                    "SELECT v FROM _jazz_meta WHERE k = 'pending_versions.v1' \
+                     AND typeof(v) = 'blob'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let (tx, version) = stored.split_at(8);
+            assert_ne!(tx, [0; 8]);
+            assert_eq!(version, app.versions[0].version_id().as_bytes());
+            let mut written = tx.to_vec();
+            written.extend(app.versions[by_hand].version_id().as_bytes());
+            conn.execute(
+                "UPDATE _jazz_meta SET v = ?1 WHERE k = 'pending_versions.v1'",
+                [written],
+            )
+            .unwrap();
+        }
+        let db = open(1);
+        db.track_upstream_rejections();
+        for _ in 0..4 {
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(rejections(&db).len(), refused, "made under {by_hand}");
+    }
+}
+
 /// A client's link that keeps the commits it sent.
 struct Tapped {
     inner: Box<dyn Transport>,
