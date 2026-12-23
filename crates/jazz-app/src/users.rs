@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use futures_util::future::LocalBoxFuture;
+use jazz::db::UploadStatus;
 use jazz::tools::{
     ConnectionTurn, JazzClient, JazzError, MutationError, ReadGuard, Session, UserConnectionLimit,
     UserConnectionLimitKind,
@@ -215,6 +216,7 @@ impl<C: Connection> Pool<C> {
     /// Closes what is idle and serves the queue, until the pool stops or is
     /// gone. Often while one waits.
     async fn run(pool: Weak<Self>) {
+        let mut looked = Instant::now();
         loop {
             let Some(this) = pool.upgrade() else { return };
             let delay = {
@@ -225,14 +227,15 @@ impl<C: Connection> Pool<C> {
                 if !state.queue.is_empty() {
                     QUEUE_CHECK
                 } else {
-                    (this.options.idle / 10)
-                        .clamp(Duration::from_millis(1), Duration::from_secs(1))
+                    (this.options.idle / 10).clamp(Duration::from_millis(1), Duration::from_secs(1))
                 }
             };
             tokio::select! {
-                () = tokio::time::sleep(delay) => {}
+                () = tokio::time::sleep_until(looked + delay) => {}
+                // Sooner, maybe, but never later.
                 () = this.changed.notified() => continue,
             }
+            looked = Instant::now();
             this.look();
         }
     }
@@ -295,6 +298,10 @@ impl<C: Connection> Pool<C> {
             .values()
             .map(|store| Rc::clone(&store.connection))
             .collect()
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        !self.state.borrow().stores.is_empty()
     }
 
     /// How many are granted a place.
@@ -377,10 +384,9 @@ impl<C: Connection> Pool<C> {
                 return granted;
             }
             let state = pool.state.borrow();
-            let per_user = state
-                .stores
-                .get(&leaves.id)
-                .is_some_and(|store| state.held(Some(store.connection.user())) >= options.max_per_user);
+            let per_user = state.stores.get(&leaves.id).is_some_and(|store| {
+                state.held(Some(store.connection.user())) >= options.max_per_user
+            });
             let (limit, max) = match per_user {
                 true => (UserConnectionLimitKind::PerUser, options.max_per_user),
                 false => (UserConnectionLimitKind::Total, options.max),
@@ -401,7 +407,7 @@ impl<C: Connection> Pool<C> {
     /// Leaves the server with every connection, or lets them back.
     pub(crate) fn set_offline(self: &Rc<Self>, offline: bool) {
         {
-            let mut state = self.state.borrow_mut();
+            let state = &mut *self.state.borrow_mut();
             if std::mem::replace(&mut state.offline, offline) == offline {
                 return;
             }
@@ -415,7 +421,8 @@ impl<C: Connection> Pool<C> {
                 for queued in &mut state.queue {
                     let reads = state.stores.get(&queued.id).map(|store| &store.reads);
                     for (_, waiter) in std::mem::take(&mut queued.waiters) {
-                        let _ = waiter.send(reads.map(Reading::guard).ok_or(JazzError::ChannelClosed));
+                        let _ =
+                            waiter.send(reads.map(Reading::guard).ok_or(JazzError::ChannelClosed));
                     }
                 }
                 state.queue.retain(|queued| queued.pinned);
@@ -560,9 +567,7 @@ impl<C: Connection> Pool<C> {
         };
         state.yielding.remove(&id);
         if state.open.remove(&id) {
-            state
-                .closing
-                .insert(id, store.connection.user().to_owned());
+            state.closing.insert(id, store.connection.user().to_owned());
         }
         let pool = Rc::downgrade(self);
         let closing = store.connection.close();
@@ -759,7 +764,15 @@ impl Connection for UserClient {
 
     fn close(self: Rc<Self>) -> LocalBoxFuture<'static, ()> {
         // From here on the user's handles open another.
-        with(|users| users.forget(&self));
+        with(|users| {
+            users.forget(&self);
+            let last = self.client.upload_status();
+            let mut settled = users.settled.borrow_mut();
+            *settled = Some(match settled.take() {
+                Some(before) => add_uploads(before, last),
+                None => last,
+            });
+        });
         async move {
             // Nothing is pending: what the server refused goes to whoever
             // still asks for it.
@@ -808,6 +821,8 @@ pub(crate) struct Users {
     main: JazzClient,
     pool: Rc<Pool<UserClient>>,
     clients: RefCell<HashMap<String, (u64, Opening)>>,
+    /// The uploads of the clients that closed: what the server refused.
+    settled: RefCell<Option<UploadStatus>>,
     /// Refusals of clients that closed which no `wait_for_sync` reported,
     /// by user, oldest first.
     refused_writes: RefCell<VecDeque<(String, Vec<JazzError>)>>,
@@ -838,6 +853,7 @@ pub(crate) fn start(main: &JazzClient, options: UserConnections, renew: Box<dyn 
         main: main.clone(),
         pool: Pool::new(options),
         clients: RefCell::default(),
+        settled: RefCell::default(),
         refused_writes: RefCell::default(),
         refused: RefCell::default(),
         renew,
@@ -860,11 +876,14 @@ pub(crate) async fn client_of(main: &JazzClient, user: &Arc<ActsFor>) -> Result<
     users.open(user).await
 }
 
-/// Connects `user`'s client if there is a place for it now.
-pub(crate) async fn warm(main: &JazzClient, user: &Arc<ActsFor>) -> Result<()> {
-    let _client = client_of(main, user).await?;
+/// Connects `user`'s open client if there is a place for it now.
+fn warm(user: &ActsFor) -> Result<()> {
     with(|users| {
-        let id = users.clients.borrow().get(&users.key(user)).map(|(id, _)| *id);
+        let id = users
+            .clients
+            .borrow()
+            .get(&users.key(user))
+            .map(|(id, _)| *id);
         if let Some(id) = id {
             users.pool.request(id, false);
         }
@@ -885,9 +904,67 @@ pub(crate) fn pending_uploads() -> usize {
     each(JazzClient::pending_uploads).into_iter().sum()
 }
 
+/// Whether this client's thread has a user's client open.
+pub(crate) fn any() -> bool {
+    with(|users| users.settled.borrow().is_some() || users.pool.any()).unwrap_or(false)
+}
+
+/// The trusted client's uploads, and those of its users.
+pub(crate) fn with_uploads(main: UploadStatus) -> UploadStatus {
+    let settled = with(|users| users.settled.borrow().clone()).flatten();
+    each(JazzClient::upload_status)
+        .into_iter()
+        .chain(settled)
+        .fold(main, add_uploads)
+}
+
+fn add_uploads(mut a: UploadStatus, b: UploadStatus) -> UploadStatus {
+    a.pending += b.pending;
+    a.oldest_pending_at = match (a.oldest_pending_at, b.oldest_pending_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    a.rejected += b.rejected;
+    a.pending_revision += b.pending_revision;
+    if b.last_rejection.as_ref().map(|refusal| refusal.at)
+        > a.last_rejection.as_ref().map(|refusal| refusal.at)
+    {
+        a.last_rejection = b.last_rejection;
+    }
+    a
+}
+
 /// How many users' connections are open.
 pub(crate) fn open_connections() -> usize {
     with(|users| users.pool.size()).unwrap_or(0)
+}
+
+impl crate::Jazz {
+    /// How many users' connections this client has open now. Not public API.
+    #[doc(hidden)]
+    pub async fn open_user_connections(&self) -> Result<usize> {
+        self.own_handle()
+            .with_client(|_| async { Ok(open_connections()) })
+            .await
+    }
+
+    /// This client's own handle, whoever this one acts for.
+    fn own_handle(&self) -> Self {
+        Self {
+            scope: None,
+            ..self.clone()
+        }
+    }
+
+    /// This user's handle, its connection opening if there is a place for
+    /// it now: the first read needn't wait for it.
+    pub(crate) async fn warmed(self) -> Result<Self> {
+        if let Some(user) = self.scope.clone() {
+            self.with_client(move |_| async move { warm(&user) })
+                .await?;
+        }
+        Ok(self)
+    }
 }
 
 /// The trusted client's bearer was renewed.
@@ -1040,7 +1117,7 @@ impl Users {
             let Some(status) = user.client.upstream_status() else {
                 continue;
             };
-            use jazz::db::link::LinkPhase;
+            use jazz::link::LinkPhase;
             let refusals = user.client.auth_refusals();
             let refused_now = refusals > user.refusals.replace(refusals);
             match &status.phase {

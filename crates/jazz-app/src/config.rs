@@ -53,6 +53,9 @@ pub struct Config {
     /// one; none ships). A backend takes none: it holds no keys.
     #[cfg(feature = "e2ee-client")]
     pub encryption: Option<crate::EncryptionConfig>,
+    /// How a client that acts for the app's users (`for_user`) keeps their
+    /// connections.
+    pub user_connections: crate::UserConnections,
 }
 
 impl Config {
@@ -67,6 +70,7 @@ impl Config {
             allow_insecure_http: false,
             #[cfg(feature = "e2ee-client")]
             encryption: None,
+            user_connections: crate::UserConnections::default(),
         }
     }
 
@@ -111,6 +115,14 @@ impl Config {
     #[cfg(feature = "e2ee-client")]
     pub fn encryption(mut self, encryption: crate::EncryptionConfig) -> Self {
         self.encryption = Some(encryption);
+        self
+    }
+
+    /// How a client that acts for the app's users ([`crate::Jazz::for_user`],
+    /// or `Endpoint::for_user`) keeps their connections: how long an unused
+    /// one stays open, and how many there may be.
+    pub fn user_connections(mut self, connections: crate::UserConnections) -> Self {
+        self.user_connections = connections;
         self
     }
 

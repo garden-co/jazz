@@ -134,6 +134,7 @@ impl From<&Error> for SessionError {
             Error::StillQueued { .. } => "stillQueued",
             Error::BundleMismatch { .. } => "bundleMismatch",
             Error::WriteRejected { .. } => "writeRejected",
+            Error::UserConnectionLimit(_) => "userConnectionLimit",
             Error::Jazz(_) => "jazz",
         };
         Self {

@@ -32,6 +32,7 @@ use crate::session::{
 };
 use crate::subscription::{self, Subscription};
 use crate::table::{self, Implementations, Insert, Table, Update};
+use crate::users::ActsFor;
 
 type Job = Box<dyn FnOnce(JazzClient) -> Pin<Box<dyn Future<Output = ()>>> + Send>;
 
@@ -64,10 +65,10 @@ const BACKEND_ISSUER: &str = "jazz:backend";
 pub struct Jazz {
     pub(crate) commands: mpsc::UnboundedSender<Command>,
     pub(crate) info: Arc<Info>,
-    /// The user one of the endpoint's handles acts for
-    /// (`Endpoint::for_user`): its reads and writes run as their
-    /// session, under their permissions, on the endpoint's trusted link.
-    pub(crate) scope: Option<Arc<Session>>,
+    /// The user this handle acts for ([`Jazz::for_user`],
+    /// `Endpoint::for_user`): its reads and writes run on that user's own
+    /// client.
+    pub(crate) scope: Option<Arc<ActsFor>>,
     /// Whether this handle acts for one of the backend's users.
     pub(crate) for_user: bool,
     /// The tier this handle's writes wait for ([`Jazz::durable`]); `None`
@@ -250,6 +251,7 @@ impl Jazz {
                     .into(),
             ));
         }
+        config.user_connections.check()?;
         let serverless = config.server_url.is_none();
         let default_read = DefaultRead::of(&config);
         let storage_dir = match &config.storage {
@@ -330,19 +332,19 @@ impl Jazz {
     /// signed in.
     pub fn account(&self) -> Option<AccountId> {
         match &self.scope {
-            Some(session) => session.account_id,
+            Some(user) => user.session.account_id,
             None => self.info.account,
         }
     }
 
-    /// This backend's handle, acting as `session`'s user: the same client,
-    /// with every read and write run as them and their permissions.
+    /// This backend's handle, acting as `session`'s user: every read and
+    /// write runs on a client of that user's own.
     #[cfg_attr(not(feature = "unstable-endpoint"), allow(dead_code))]
     pub(crate) fn scoped(&self, session: Session) -> Self {
         Self {
             commands: self.commands.clone(),
             info: self.info.clone(),
-            scope: Some(Arc::new(session)),
+            scope: Some(Arc::new(ActsFor::new(session))),
             for_user: true,
             durability: self.durability,
             waits_end: self.waits_end.clone(),
@@ -388,13 +390,6 @@ impl Jazz {
         waits_end.extend(control.as_ref().map(crate::CallControl::signal));
         let timer = control.clone();
         let job: Job = Box::new(move |client| {
-            let client = match scope {
-                Some(session) => client.for_session((*session).clone()),
-                None => client,
-            };
-            let client = waits_end
-                .into_iter()
-                .fold(client, |client, ends| client.ending_waits_with(ends));
             Box::pin(async move {
                 // The control's deadline, kept on this thread.
                 let timer = timer.map(|control| tokio::task::spawn_local(control.time_out()));
@@ -405,8 +400,17 @@ impl Jazz {
                 let refusals = crate::writes::Heard::default();
                 let result = refusals
                     .collect(
-                        std::panic::AssertUnwindSafe(async move { job(client).await })
-                            .catch_unwind(),
+                        std::panic::AssertUnwindSafe(async move {
+                            let client = match &scope {
+                                Some(user) => crate::users::client_of(&client, user).await?,
+                                None => client,
+                            };
+                            let client = waits_end
+                                .into_iter()
+                                .fold(client, |client, ends| client.ending_waits_with(ends));
+                            job(client).await
+                        })
+                        .catch_unwind(),
                     )
                     .await
                     .unwrap_or_else(|panic| Err(Error::Panicked(panic_message(&*panic))));
@@ -477,17 +481,14 @@ impl Jazz {
     /// public API.
     #[doc(hidden)]
     pub fn unsynced_here(&self, timeout: std::time::Duration) -> Option<usize> {
-        if self.for_user
-            || !self.on_client_thread()
-            || timeout.is_zero()
-            || !self.info.memory
-            || self.info.serverless
-        {
+        if self.for_user || !self.on_client_thread() || timeout.is_zero() || self.info.serverless {
             return None;
         }
-        CLIENT_HERE
-            .with(|here| here.borrow().as_ref().map(JazzClient::pending_uploads))
-            .filter(|pending| *pending > 0)
+        let own =
+            CLIENT_HERE.with(|here| here.borrow().as_ref().map(JazzClient::pending_uploads))?;
+        // Its users' are in memory whatever its own storage.
+        let lost = if self.info.memory { own } else { 0 } + crate::users::pending_uploads();
+        (lost > 0).then_some(lost)
     }
 
     /// This handle with its calls' waits on the server ended once `ends`
@@ -526,7 +527,18 @@ impl Jazz {
         F: FnOnce(JazzClient) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + 'static,
     {
-        let job: Job = Box::new(move |client| Box::pin(job(client)));
+        let scope = self.scope.clone();
+        let job: Job = Box::new(move |client| {
+            Box::pin(async move {
+                let client = match &scope {
+                    Some(user) => crate::users::client_of(&client, user).await,
+                    None => Ok(client),
+                };
+                if let Ok(client) = client {
+                    job(client).await;
+                }
+            })
+        });
         let _ = self.commands.send(Command::Run(job));
     }
 
@@ -925,6 +937,7 @@ fn run(
     let life = stopper.life.clone();
     CLIENT_THREAD.set(Arc::as_ptr(&life) as usize);
     let client_serverless = config.server_url.is_none();
+    let user_connections = config.user_connections;
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -981,6 +994,11 @@ fn run(
             Err(error) => return End::Failed(ready, error),
         };
         CLIENT_HERE.with(|here| *here.borrow_mut() = Some(client.clone()));
+        let renew: Box<dyn Fn()> = match &opened.session {
+            Some(session) => Box::new(session.renewer()),
+            None => Box::new(|| {}),
+        };
+        crate::users::start(&client, user_connections, renew);
         #[cfg(feature = "e2ee-client")]
         if opened.encryption == crate::encryption::Participation::Device {
             crate::encryption::spawn_start();
@@ -1022,6 +1040,7 @@ fn run(
         // thread, so each wait's own bookkeeping runs; what is left to
         // drain is local work.
         client.end_waits();
+        crate::users::end_waits();
         // Nothing new starts: a call made from here on (even by a job that
         // is draining) fails with `Stopped` instead of waiting on a job
         // that never runs.
@@ -1056,6 +1075,7 @@ fn run(
         crate::transaction::roll_back_parked();
         crate::lifecycle::run_before_stop(&client).await;
         CLIENT_HERE.with(|here| here.borrow_mut().take());
+        crate::users::shutdown().await;
         let result = client.shutdown().await;
         endpoint_connector.settle(session_end).await;
         End::Stopped(result, stopped)

@@ -1436,7 +1436,13 @@ impl Core {
         }
         self.wait_answer(self.open_jazz()?.with_client(|client| async move {
             // Taken first, so a refusal is reported by one call only.
-            let writes = UNSYNCED.with(|unsynced| std::mem::take(&mut *unsynced.borrow_mut()));
+            // Only this handle's client's: each user it acts for has their own.
+            let (writes, others) = UNSYNCED
+                .with(|unsynced| std::mem::take(&mut *unsynced.borrow_mut()))
+                .into_iter()
+                .partition(|&write| client.committed_here(write));
+            let writes: std::collections::VecDeque<_> = writes;
+            unchecked(others);
             let checked = async {
                 // Every pending write reaches the server (or is refused)...
                 client.wait_for_sync().await?;
@@ -1958,7 +1964,7 @@ async fn read_back(
         q::lit(jazz_app_support::jazz::records::Value::Uuid(*id.uuid())),
     ));
     let row = client
-        .query(query, ReadTier::LocalFirst)
+        .query_local_first(query, std::time::Duration::ZERO)
         .await?
         .into_iter()
         .next()

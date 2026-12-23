@@ -120,26 +120,33 @@ pub(crate) fn heard(client: &JazzClient, written: TransactionId) {
 pub(crate) async fn report_mutation_errors(client: JazzClient) {
     loop {
         tokio::time::sleep(POLL).await;
-        let errors = client.take_mutation_errors();
-        if errors.is_empty() {
-            continue;
-        }
-        REPORTS.with(|reports| {
-            let mut reports = reports.borrow_mut();
-            for error in errors {
-                match reports.claimed.get_mut(&error.transaction) {
-                    // Its wait's, unless its caller turns out to be gone.
-                    Some(claim @ Claim::Waiting) => *claim = Claim::Taken(error),
-                    Some(Claim::Heard) => {
-                        reports.claimed.remove(&error.transaction);
-                    }
-                    // Taken twice: reported once.
-                    Some(Claim::Taken(_)) => {}
-                    None => reports.deliver(error),
-                }
-            }
-        });
+        report(client.take_mutation_errors());
+        // Those of the users it acts for, too.
+        report(crate::users::take_mutation_errors());
+        crate::users::check_refusals();
     }
+}
+
+/// Hands refused writes to the waits that claimed them, or the listeners.
+pub(crate) fn report(errors: Vec<MutationError>) {
+    if errors.is_empty() {
+        return;
+    }
+    REPORTS.with(|reports| {
+        let mut reports = reports.borrow_mut();
+        for error in errors {
+            match reports.claimed.get_mut(&error.transaction) {
+                // Its wait's, unless its caller turns out to be gone.
+                Some(claim @ Claim::Waiting) => *claim = Claim::Taken(error),
+                Some(Claim::Heard) => {
+                    reports.claimed.remove(&error.transaction);
+                }
+                // Taken twice: reported once.
+                Some(Claim::Taken(_)) => {}
+                None => reports.deliver(error),
+            }
+        }
+    });
 }
 
 /// Refused writes nothing waited on, as they arrive: see
@@ -241,6 +248,7 @@ impl Jazz {
         self.refuse_for_user("disconnect")?;
         self.with_client(|client| async move {
             client.disconnect();
+            crate::users::set_offline(true);
             Ok(())
         })
         .await
@@ -254,6 +262,7 @@ impl Jazz {
     pub async fn reconnect(&self) -> Result<()> {
         self.refuse_for_user("reconnect")?;
         self.with_client(|client| async move {
+            crate::users::set_offline(false);
             client.reconnect().await?;
             Ok(())
         })

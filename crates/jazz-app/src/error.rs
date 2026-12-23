@@ -126,6 +126,14 @@ pub enum Error {
     #[error("the local store is held: {0}")]
     StoreHeld(String),
 
+    /// Every connection a user's read could have used stayed in use, by
+    /// subscriptions, open transactions or pending uploads, for as long as a
+    /// read waits ([`crate::UserConnections::wait`]). It says which limit was
+    /// reached, and [`crate::UserConnectionLimit::setting`] which option
+    /// raises it. TS's `UserConnectionLimitError`.
+    #[error(transparent)]
+    UserConnectionLimit(crate::UserConnectionLimit),
+
     /// The client's worker thread stopped.
     #[error("the Jazz client stopped")]
     Stopped,
@@ -152,6 +160,7 @@ impl From<JazzError> for Error {
     fn from(error: JazzError) -> Self {
         match error.into_original() {
             JazzError::WriteRejected { code, reason, .. } => Error::WriteRejected { code, reason },
+            JazzError::UserConnectionLimit(limit) => Error::UserConnectionLimit(limit),
             error => Error::Jazz(error),
         }
     }

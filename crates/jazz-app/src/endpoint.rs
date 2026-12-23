@@ -1324,7 +1324,7 @@ impl Endpoint {
             .users
             .get_or_try_init(|| self.inner.jazz.open_for_users())
             .await?;
-        Ok(users.scoped(session))
+        users.scoped(session).warmed().await
     }
 
     /// Stops the client users' handles share, if it was opened; the

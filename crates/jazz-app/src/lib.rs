@@ -91,6 +91,7 @@ mod subscription;
 mod table;
 mod transaction;
 pub mod untyped;
+mod users;
 mod value;
 mod writes;
 
@@ -146,12 +147,16 @@ pub use session::{
 pub use subscription::{Added, Delta, Removed, Rows, Subscription, Updated, ValueSplice};
 pub use table::{Fields, Implementations, Insert, NoUpdate, Table, Updatable, Update};
 pub use transaction::{OpenTransaction, Transaction};
+pub use users::UserConnections;
 pub use value::{ColumnValue, Json, Timestamp};
 #[doc(hidden)]
 pub use writes::note_committed;
 
 pub use jazz::account_registry::AccountId;
-pub use jazz::tools::{AppId, DurabilityTier, ObjectId, ReadTier, ResultKey, TransactionId};
+pub use jazz::tools::{
+    AppId, DurabilityTier, ObjectId, ReadTier, ResultKey, TransactionId, UserConnectionLimit,
+    UserConnectionLimitKind,
+};
 
 /// Stateless anchors and ranges into text values (cursors, selections,
 /// comments), captured from one value and found again in later ones, as
