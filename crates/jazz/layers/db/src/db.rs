@@ -65,6 +65,7 @@ pub use large_ops::{
 pub mod read_pool;
 #[path = "sync.rs"]
 pub(crate) mod sync;
+pub use crate::current::CurrentVersion;
 #[path = "text_marks.rs"]
 mod text_marks;
 #[path = "text_resolutions.rs"]
@@ -2252,6 +2253,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // version, each admitted as the authority admits it.
         let mut names = crate::names::Names::load(&conn).await?;
         if !names.stored_tables().is_empty() && opened_alone(&conn).await? {
+            config.lower_migrations()?;
             complete_history(&conn, &mut names, &config).await?;
         }
         let admitted = |version: &crate::ids::SchemaVersionId| names.get(version).is_some();
@@ -2262,7 +2264,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 && std::env::var_os("JAZZ_CURRENT_ONLY").is_some()
                 && !IN_SCRATCH.with(Cell::get)
             {
-                config.current = current_version(&config.schema, &config.migrations).await.ok();
+                config.current = current_version(&config.schema, &config.migrations)
+                    .await
+                    .ok();
             }
             if config
                 .current
@@ -2273,6 +2277,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
         }
         config.current = None;
+        if names.get(&config.schema.version_id()).is_none() {
+            config.lower_migrations()?;
+        }
         let steps = migration_path(&config.migrations, &config.schema, admitted);
         let Some((first, _)) = steps.first() else {
             if let Some(error) = outside_migrations(&config.migrations, &config.schema, admitted) {
@@ -2340,6 +2347,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// they lead to it from a version it admitted or from the first one
     /// (SPEC 10.7); whether they did.
     async fn admit_along_migrations(&self, schema: &JazzSchema) -> Result<bool, Error> {
+        self.lower_migrations()?;
         if schema.version_id() != self.inner.without_overlay().owner_version.get() {
             self.admit_skipped().await?;
         }
@@ -2383,6 +2391,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if inner.names().skipped_versions().next().is_none() {
             return Ok(());
         }
+        self.lower_migrations()?;
         let current = inner.owner().jazz.clone();
         let migrations = self.inner.migrations.borrow().clone();
         let versions = history(&current, &migrations).await?;
@@ -2674,6 +2683,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 transports: RefCell::default(),
                 session_controls: RefCell::default(),
                 migrations: RefCell::new(config.migrations),
+                later: RefCell::new(config.later),
                 backlog_limit,
                 fanout_stats,
                 coalesced,
@@ -12985,6 +12995,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }))
     }
 
+    /// Lower the app's migrations if they were left for later.
+    fn lower_migrations(&self) -> Result<(), Error> {
+        let later = self.inner.later.borrow().clone();
+        if let Some(lower) = later {
+            let migrations = lower().map_err(schema_error)?;
+            self.inner.later.take();
+            self.add_migrations(migrations);
+        }
+        Ok(())
+    }
+
     /// Ship more of the app's versions and lenses (see
     /// [`DbConfig::with_migrations`]): a client learns an app's migrations
     /// when it first sees the app, not only when it opens.
@@ -13599,6 +13620,8 @@ struct Store<
     transports: RefCell<HashMap<sync::SubscriberId, Rc<sync::SessionPort>>>,
     session_controls: RefCell<Vec<sync::SessionControl>>,
     migrations: RefCell<Migrations>,
+    /// The app's migrations while nothing needed them.
+    later: RefCell<Option<crate::options::LaterMigrations>>,
     backlog_limit: Rc<Cell<Option<std::num::NonZeroUsize>>>,
     pending_revision_base: Cell<u64>,
     pending: RefCell<Option<Rc<RefCell<sync::PendingQueue>>>>,
@@ -16724,9 +16747,7 @@ fn outside_migrations(
 /// when it opened under its current version alone (see [`crate::current`]).
 const OPENED_ALONE: &str = "opened_alone";
 
-async fn opened_alone<Driver: SqlConnection + Send>(
-    conn: &Storage<Driver>,
-) -> Result<bool, Error> {
+async fn opened_alone<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> Result<bool, Error> {
     if !crate::schema_objects::has_object(conn, "_jazz_meta").await? {
         return Ok(false);
     }
@@ -16841,7 +16862,14 @@ pub async fn current_version(
 async fn history(
     schema: &JazzSchema,
     migrations: &Migrations,
-) -> Result<Vec<(crate::ids::SchemaVersionId, JazzSchema, crate::values::StoredNames)>, Error> {
+) -> Result<
+    Vec<(
+        crate::ids::SchemaVersionId,
+        JazzSchema,
+        crate::values::StoredNames,
+    )>,
+    Error,
+> {
     let db = scratch(schema, migrations).await?;
     let inner = db.inner.without_overlay();
     let admitted = inner.admitted();

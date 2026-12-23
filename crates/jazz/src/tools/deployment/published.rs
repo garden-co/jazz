@@ -355,8 +355,22 @@ pub fn with_client_migrations(
     match migrations {
         None => Ok(config),
         Some(json) => {
-            let (schemas, lenses) = client_migrations(json)?;
-            Ok(config.with_migrations(schemas, lenses))
+            /// What the tooling computed beside the migrations.
+            #[derive(Deserialize)]
+            struct Shipped {
+                #[serde(default)]
+                current: Option<crate::db::CurrentVersion>,
+            }
+            let shipped: Shipped = serde_json::from_slice(json)
+                .map_err(|error| format!("decode migrations: {error}"))?;
+            let Some(current) = shipped.current else {
+                let (schemas, lenses) = client_migrations(json)?;
+                return Ok(config.with_migrations(schemas, lenses));
+            };
+            let json = json.to_vec();
+            Ok(config
+                .with_current_version(current)
+                .with_later_migrations(move || lowered_client_migrations(Some(&json))))
         }
     }
 }

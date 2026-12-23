@@ -10,8 +10,8 @@ use std::path::Path;
 use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
 use jazz::db::{
-    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, Migrations, ReadOpts, SubscriptionStream,
-    Upstream, block_on, current_version,
+    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, Migrations, ReadOpts, RemoteLinkHint,
+    SubscriptionStream, Upstream, block_on, current_version,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -155,6 +155,13 @@ fn file(at: usize, node: u8, alone: bool, path: &Path) -> Db {
     let config = config(at, node, alone);
     let db = block_on(Db::open_at(config, path, FileOptions::default())).unwrap();
     block_on(db.become_replica());
+    db
+}
+
+/// `db` as a browser's tab, whose worker keeps its writes.
+fn tab(db: Db) -> Db {
+    block_on(db.set_non_durable_client());
+    block_on(db.set_remote_link_hint(RemoteLinkHint::Live));
     db
 }
 
@@ -328,6 +335,31 @@ fn a_worker_opened_alone_serves_a_tab_of_an_older_build() {
     let carol = memory(2, 3);
     let _carol = attach(&carol, &[&core]);
     assert_eq!(read(&carol, old, &["name", "label"]), ["a", "a"]);
+}
+
+/// alice's tab of the first build inserts through a worker opened alone and
+/// now offline: bob's current tab reads the later columns her insert left
+/// out by their defaults and copies, from the worker's own rows.
+#[test]
+fn a_worker_opened_alone_fills_the_columns_an_older_tab_leaves_out() {
+    for alone in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = file(3, 9, alone, &dir.path().join("worker.sqlite"));
+        let core = core(4);
+        let link = attach(&worker, &[&core]);
+        assert!(worker.detach_connection(&link._up));
+        block_on(worker.set_remote_link_hint(RemoteLinkHint::Failed));
+        let alice = tab(whole(0, 1));
+        let _alice = attach(&alice, &[&worker]);
+        let row = insert(&alice, &[("title", "a"), ("old", "x")]);
+        pump(&alice, &[&worker]);
+        let columns = ["name", "label", "rank", "note"];
+        let expected = ["a", "a", "7", "null"];
+        assert_eq!(read(&worker, row, &columns), expected, "worker, {alone}");
+        let bob = tab(memory(3, 2));
+        let _bob = attach(&bob, &[&worker]);
+        assert_eq!(read(&bob, row, &columns), expected, "bob, {alone}");
+    }
 }
 
 /// alice writes offline into a file, opened alone or not, under version

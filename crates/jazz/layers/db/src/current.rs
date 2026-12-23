@@ -12,12 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use crate::db::sync::{CatalogueCell, Cell};
 use crate::ids::SchemaVersionId;
 use crate::names::{LensCell, Names, names_digest};
 use crate::options::Error;
 use crate::records::{Value, ValueType};
 use crate::schema::{JazzSchema, MergeStrategy};
-use crate::db::sync::{CatalogueCell, Cell};
 use crate::values::{Column, Counting, Schema, StoredNames, Table};
 
 /// See the module documentation.
@@ -188,7 +188,9 @@ impl CurrentVersion {
 
     /// The store's tables as `(created, added)`: unioned in that order they
     /// are the tables admitting the history leaves. A column kept otherwise
-    /// than the current version declares it is left out of the first.
+    /// than the current version declares it is left out of the first, and so
+    /// is one with a default: a version before it leaves it out of the rows
+    /// it inserts, which the stored default then fills.
     pub(crate) fn tables(&self, current: &Schema) -> (Schema, Schema) {
         let mut created = current.clone();
         let mut added = Schema {
@@ -199,14 +201,32 @@ impl CurrentVersion {
             bundle: None,
             stored_names: false,
         };
-        for kept in &self.stored {
-            let columns: Vec<Column> = kept.columns.iter().map(StoredColumn::column).collect();
+        let mut stored: BTreeMap<&str, (&[String], Vec<Column>)> = self
+            .stored
+            .iter()
+            .map(|kept| {
+                let columns = kept.columns.iter().map(StoredColumn::column).collect();
+                (kept.stored.as_str(), (&kept.branch_by[..], columns))
+            })
+            .collect();
+        for table in current.tables.values() {
+            for column in table.physical().columns {
+                if column.default.is_none() {
+                    continue;
+                }
+                let (_, columns) = stored.entry(&table.stored).or_default();
+                if columns.iter().all(|kept| kept.stored != column.stored) {
+                    columns.push(column);
+                }
+            }
+        }
+        for (stored, (branch_by, columns)) in stored {
             let name = created
                 .tables
                 .iter()
-                .find(|(_, table)| table.stored == kept.stored)
+                .find(|(_, table)| table.stored == stored)
                 .map(|(name, _)| name.clone());
-            let mut table = Table::stored_only(kept.stored.clone(), Vec::new());
+            let mut table = Table::stored_only(stored.to_owned(), Vec::new());
             match name.and_then(|name| created.tables.get_mut(&name)) {
                 Some(declared) => {
                     // Its indexes name these columns: made once they exist.
@@ -225,10 +245,10 @@ impl CurrentVersion {
                     declared.indexes = now.into_iter().map(|(index, _)| index).collect();
                     table.indexes = later.into_iter().map(|(_, stored)| stored).collect();
                 }
-                None => table.branch_by = kept.branch_by.clone(),
+                None => table.branch_by = branch_by.to_vec(),
             }
             table.columns = columns;
-            added.tables.insert(kept.stored.clone(), table);
+            added.tables.insert(stored.to_owned(), table);
         }
         (created, added)
     }

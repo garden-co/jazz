@@ -614,7 +614,10 @@ impl Names {
 
     /// The digest of the names `version` has, if this store skipped it.
     pub(crate) fn skipped(&self, version: &SchemaVersionId) -> Option<[u8; 16]> {
-        self.skipped.versions.get(version).map(|(_, digest)| *digest)
+        self.skipped
+            .versions
+            .get(version)
+            .map(|(_, digest)| *digest)
     }
 
     pub(crate) fn skipped_versions(

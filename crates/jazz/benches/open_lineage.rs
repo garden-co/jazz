@@ -52,8 +52,38 @@ fn main() {
         .unwrap_or(5);
     let (schema, bundle) = client_bundle();
     if let Ok(path) = std::env::var("CLIENT_MIGRATIONS") {
-        let json = serde_json::json!({ "schema": schema, "migrations": bundle });
+        let (schemas, lenses) = common::long_lineage::lineage();
+        let (target, earlier) = schemas.split_last().unwrap();
+        let migrations = jazz::db::Migrations {
+            schemas: earlier.to_vec(),
+            lenses,
+        };
+        let current = block_on(jazz::db::current_version(target, &migrations)).unwrap();
+        let mut shipped = serde_json::to_value(&bundle).unwrap();
+        shipped["current"] = serde_json::to_value(current).unwrap();
+        let json = serde_json::json!({ "schema": schema, "migrations": bundle, "alone": shipped });
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        // Each open as the WASM binding takes it.
+        std::fs::write(format!("{path}.schema"), json["schema"].to_string()).unwrap();
+        for (name, migrations) in [
+            ("whole", Some(&json["migrations"])),
+            ("alone", Some(&json["alone"])),
+            ("none", None),
+        ] {
+            let config = jazz::binding_host::OpenConfig {
+                identity: jazz::binding_host::OpenIdentity {
+                    node: NodeUuid::from_bytes([1; 16]),
+                    author: AuthorSubject::for_test_bytes([7; 16]),
+                },
+                row_id_seed: None,
+                history_complete: false,
+                initial_sync_flush_every: None,
+                migrations: migrations.map(|json| json.to_string().into_bytes()),
+                system_node: None,
+            };
+            let bytes = postcard::to_allocvec(&config).unwrap();
+            std::fs::write(format!("{path}.{name}"), bytes).unwrap();
+        }
         println!("wrote {path}");
     }
     let (schemas, lenses) = common::long_lineage::lineage();
