@@ -593,6 +593,7 @@ impl Column {
 
     /// Whether a store keeps the column as `other`: its type, default,
     /// variants and how its writes merge.
+    #[cfg(feature = "sqlite")]
     pub(crate) fn stored_alike(&self, other: &Column) -> bool {
         self.ty == other.ty
             && self.default == other.default

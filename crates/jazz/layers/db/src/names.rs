@@ -666,6 +666,7 @@ impl Names {
 
     /// Admit the versions skipped, each named as `full` (a store that
     /// admitted the app's whole history) names it.
+    #[cfg(feature = "sqlite")]
     pub(crate) async fn admit_skipped<Driver: SqlConnection + Send>(
         &mut self,
         conn: &crate::storage::Storage<Driver>,

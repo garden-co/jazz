@@ -9,12 +9,16 @@
 //! of its names, by which the store tells its upstream it needs none of
 //! them. The app's tooling computes it once, when it generates migrations.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "sqlite")]
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::db::sync::{CatalogueCell, Cell};
 use crate::ids::SchemaVersionId;
-use crate::names::{LensCell, Names, names_digest};
+use crate::names::LensCell;
+#[cfg(feature = "sqlite")]
+use crate::names::{Names, names_digest};
 use crate::options::Error;
 use crate::records::{Value, ValueType};
 use crate::schema::{JazzSchema, MergeStrategy};
@@ -67,6 +71,7 @@ struct StoredColumn {
 }
 
 impl StoredColumn {
+    #[cfg(feature = "sqlite")]
     fn of(column: &Column) -> Self {
         Self {
             stored: column.stored.clone(),
@@ -108,6 +113,7 @@ impl StoredColumn {
 impl CurrentVersion {
     /// What a store that admitted the app's whole history keeps for
     /// `current`, the version it opened under.
+    #[cfg(feature = "sqlite")]
     pub(crate) fn of(
         current: &Schema,
         names: &Names,

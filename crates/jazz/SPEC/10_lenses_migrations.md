@@ -691,6 +691,18 @@ schema version.
   else it admitted and in whatever order, so a replica stores a version's
   columns where its authority does without asking, and the authority's
   `Catalogue.confirmed` digest only checks it.
+- A fresh in-memory store (a browser tab's) opened with the app's
+  `currentVersion` (see §10.10) admits the current version alone, under the
+  names, stored columns, lens cells and admission order that admitting the
+  whole history would leave it. Each other version it _skips_: it keeps that
+  version's place and names digest, and lists it among the versions its
+  `Join` says it knows, so its upstream does not send it. Before it serves a
+  session, a schema view or a migration of a skipped version, or becomes an
+  authority, it admits all of them from the app's migrations, checking each
+  one's names against its digest. The data is used only if it was computed
+  from the very migrations it ships beside, for the version being opened, by
+  a build that means the same by it (its `format`); otherwise the store
+  opens along the migrations. A store kept in a file never skips a version.
 - A version admitted without a lens (a store's first version, or one
   opened without the app's lenses into it) is named against the store's
   current version: a table or column of a name an admitted version stored
@@ -1252,7 +1264,10 @@ the file's `source`, `sha256:` and the hex SHA-256 of its canonical text
 (the parsed file printed canonically, so reformatting the file leaves it
 alone; `artifact::source_hash`), and the compiled app a runtime opens
 along: `{current, schemas: [{hash, schema}], migrations}`, the bundle
-`load_client` lowers, so no runtime parses the readable file. Their second
+`load_client` lowers, so no runtime parses the readable file. An app with
+migrations also embeds `currentVersion`: what admitting them leaves that the
+current version needs, for a fresh in-memory store (§10.7), with a digest
+(`of`) of the versions and migrations it was computed from. Their second
 line names the bindings format. Bindings are stale when their `source` or
 format differs; reformatting them doesn't make them stale, and bindings
 that can't be read are regenerated (`--check` refuses them). A backend with

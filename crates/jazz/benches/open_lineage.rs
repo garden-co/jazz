@@ -144,6 +144,29 @@ fn main() {
             })
             .collect();
         times.sort();
+        // What reaching an earlier version costs a store opened alone.
+        let mut fills: Vec<Duration> = (0..runs)
+            .map(|_| {
+                let config = DbConfig::new(
+                    target.clone(),
+                    DbIdentity {
+                        node: NodeUuid::from_bytes([1; 16]),
+                        author: AuthorSubject::for_test_bytes([7; 16]),
+                    },
+                )
+                .with_migrations(earlier.to_vec(), lenses.to_vec())
+                .with_current_version(current.clone());
+                let db = block_on(Db::open(config)).expect("opens");
+                let started = Instant::now();
+                block_on(db.register_schema_view(earlier[0].clone())).expect("views");
+                started.elapsed()
+            })
+            .collect();
+        fills.sort();
+        println!(
+            "then an earlier version's view: median {:.1} ms",
+            fills[runs / 2].as_secs_f64() * 1e3
+        );
         println!(
             "open, the current version alone: median {:.1} ms (min {:.1}, max {:.1})",
             times[runs / 2].as_secs_f64() * 1e3,
