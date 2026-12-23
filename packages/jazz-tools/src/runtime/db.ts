@@ -646,11 +646,15 @@ export interface DeleteOptions extends TimestampOverrideOptions {
   base?: BranchBase;
 }
 
+/**
+ * The branch column `name`, which has one type in every table that branches
+ * by it. Any other table may have a column of that name with another type,
+ * also one of the tables Jazz adds to apps with encryption.
+ */
 function branchColumn(schema: WasmSchema, name: string): ColumnDescriptor {
-  const matches = Object.values(schema)
-    .flatMap((table) => table.columns)
-    .filter((column) => column.name === name);
-  const column = matches[0];
+  const column = Object.values(schema)
+    .find((table) => table.branchBy?.includes(name))
+    ?.columns.find((candidate) => candidate.name === name);
   if (!column) throw new Error(`Unknown branch column "${name}".`);
   return column;
 }
