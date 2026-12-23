@@ -250,8 +250,8 @@ impl StorageConfig {
         self
     }
 
-    /// The same store, serving thin clients' one-shot queries on `workers`
-    /// read workers beside its store thread, so a slow query holds up
+    /// Experimental. The same store, serving thin clients' one-shot queries
+    /// on `workers` read workers beside its store thread, so a slow query holds up
     /// neither writes nor other sessions' reads. Only a persistent store
     /// runs them (in memory and managed stores ignore it). Defaults to
     /// `JAZZ_READ_WORKERS`, else [`ReadWorkers::Off`].

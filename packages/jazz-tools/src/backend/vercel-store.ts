@@ -115,6 +115,7 @@ export interface VercelStoreOptions {
   /** vCPUs for the core (2 GB of memory each). Defaults to 1. Fixed at creation. */
   vcpus?: number;
   /**
+   * Experimental.
    * Read workers beside the core's store thread, so a slow query holds up
    * neither writes nor other users' reads (see {@link ReadWorkers}).
    * Unset, `"off"`. `"auto"` runs one per vCPU, at least 2 and at most 4; the

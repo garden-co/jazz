@@ -54,6 +54,7 @@ impl PartialEq for ReadWorkerTuning {
 
 impl Eq for ReadWorkerTuning {}
 
+/// Experimental.
 /// How many read workers a native file store's runtime runs beside its
 /// store thread. In-memory, managed and Durable Object stores run none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
