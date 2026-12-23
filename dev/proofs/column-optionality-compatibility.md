@@ -21,10 +21,20 @@ operation can build an app of that version.
   would read wrongly.
 - **Newer client, older server.** The older server refuses the app's deploy
   (an operation it doesn't know), so no such pair serves the new version.
-- **Server rolled back to an earlier Jazz.** It opens the store under the
-  optional version, reads and writes it, and a later upgrade reads what it
-  wrote. It refuses the new version.
+- **Server rolled back to an earlier Jazz: not supported.** Once a migration
+  with the operation is deployed, an earlier server doesn't start on the store:
+  it can't read the lens in `_jazz_lenses` (tried with beta.11: ``unknown
+  variant `RequireColumn` ``). Clients of every version stop syncing and keep
+  their writes. Updating the server again brings them back: a beta.11 client's
+  write made meanwhile then arrived. The engine alone, which doesn't read
+  lenses, opens the store under the optional version and loses nothing, but
+  tells clients of the new version without its default, and those on the
+  optional version refuse the link.
+  Keeping only the lens out of the earlier server's sight doesn't help: it then
+  refuses to deploy the app, as nothing connects its two versions. It would
+  have to miss the version's schema and permissions too, and those of every
+  later version, which would cut off the clients on them.
 - **Clients without a store.** Their queries run on the server under their
   version, so they read the default whatever their Jazz.
 
-Rolling back the app alone, on the same Jazz, works too.
+Rolling back the app alone, on the same Jazz, works.
