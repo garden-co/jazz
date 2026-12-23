@@ -2665,6 +2665,10 @@ impl SentCommits {
         }
     }
 
+    fn holds(&self, id: &TxId) -> bool {
+        self.order_of.contains_key(id)
+    }
+
     /// The commits still owed a fate, in the order they went.
     fn in_order(&self) -> Vec<SyncMessage> {
         self.by_order.values().cloned().collect()
@@ -12094,6 +12098,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             };
             let (id, clock) = (*id, *clock);
+            client.reseals.note(&commit);
             // Its versions sit at its commit clock: the rows below are
             // looked up there.
             self.own_order
@@ -12150,7 +12155,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 });
                 continue;
             }
-            client.reseals.note(&commit);
             client.port.queues.unsent.borrow_mut().push(commit);
         }
         // Its own later commits order after every pending one, as they did
@@ -12668,8 +12672,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let (connection, refused) = {
             let client = &mut *inner.client_mut().expect("client");
             // Sent-but-unsettled commits go first, in their original order.
+            // They are among the unsent already if the last link went before
+            // this store's turn: each goes once, and has one fate to tell.
             let mut resend = client.sent.in_order();
-            resend.append(&mut client.port.queues.unsent.borrow_mut());
+            let mut unsent = client.port.queues.unsent.take();
+            unsent.retain(
+                |commit| !matches!(commit, SyncMessage::Commit { id, .. } if client.sent.holds(id)),
+            );
+            resend.append(&mut unsent);
             client.port.queues.unsent.replace(resend);
             client.port.queues.behind_reseal.set(false);
             // A new session answers nothing the old one was asked.
@@ -13223,9 +13233,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         // A relayed commit is a session's, not this store's: its refusal is
         // that session's to report.
-        // Nor is a resolution the app's (`resolution_commit`), nor a repair.
-        let unreported = (relayed.is_none() && !resolution_commit(&ops) && !reseal::is(&kind))
-            .then(|| writer(&ops));
+        // Nor is a resolution the app's (`resolution_commit`).
+        let unreported = (relayed.is_none() && !resolution_commit(&ops)).then(|| writer(&ops));
         // A session's commit goes up under its own id, at its own clock;
         // this store's at the stamp its writes took.
         let (bases, id, clock) = match relayed {
@@ -21688,10 +21697,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ops,
                 acting,
             } => {
-                let mut ops = ops;
+                let (mut kind, mut ops) = (kind, ops);
                 // Its tab made it before it was told of a refused repair.
                 if let Some(client) = self.inner.without_overlay().client() {
-                    client.reseals.step_over_refused(&id, &mut ops);
+                    client.reseals.step_over_refused(&id, &mut kind, &mut ops);
                 }
                 let (node, tx) = (*id.node.as_bytes(), id.time.0);
                 // A commit keeps its writer's id at every hop: a link may
@@ -21986,13 +21995,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     });
                 if let Some(local) = upload {
                     let client = &mut *inner.client_mut().expect("client");
-                    client
-                        .pending
-                        .borrow_mut()
+                    let mut queue = client.pending.borrow_mut();
+                    // All it wrote, also a row whose newer unsettled version
+                    // was here first: nothing else tells the writer what its
+                    // own write made of that one.
+                    let mut rows = rows;
+                    if let Some(commit) = queue.get(local) {
+                        for row in &commit.rows {
+                            if !rows.contains(row) {
+                                rows.push(row.clone());
+                            }
+                        }
+                    }
+                    queue
                         .relayed_fates
                         .entry(local)
                         .or_default()
                         .push((index, id, rows));
+                    drop(queue);
                     inner.push_durability_ack(index, SyncMessage::Stored { id });
                 } else {
                     // A replica's own last word (it has no server) orders
