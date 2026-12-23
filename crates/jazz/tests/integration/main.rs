@@ -299,6 +299,8 @@ mod session_claims_served;
 mod session_policy_values;
 #[path = "../session_read_claims.rs"]
 mod session_read_claims;
+#[path = "../session_reopened_reads.rs"]
+mod session_reopened_reads;
 #[path = "../session_write_checks.rs"]
 mod session_write_checks;
 #[path = "../session_write_claims.rs"]
