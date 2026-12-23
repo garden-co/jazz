@@ -71,10 +71,13 @@ export function standalone(lockfile, manifest, packageManager) {
   const lock = parse(lockfile);
   // The copy's manifest names versions, not catalogs.
   delete lock.catalogs;
-  return {
-    lockfile: stringify(lock),
-    manifest: `${JSON.stringify({ ...JSON.parse(manifest), packageManager }, null, 2)}\n`,
-  };
+  const app = JSON.parse(manifest);
+  app.packageManager = packageManager;
+  // No dependency may run an install script. This stands in for
+  // --ignore-scripts, with which pnpm looks for GitHub-hosted packages in a
+  // store entry that the workspace's own install doesn't make.
+  app.pnpm = { ...app.pnpm, onlyBuiltDependencies: [] };
+  return { lockfile: stringify(lock), manifest: `${JSON.stringify(app, null, 2)}\n` };
 }
 
 /** The registry packages of `copied` that `root` doesn't lock with the same content. */
@@ -116,9 +119,7 @@ async function installCopy(dir, appDir, rootLock) {
     return { ok: false, output: `not locked in pnpm-lock.yaml: ${unlocked.join(", ")}` };
   writeFileSync(lockPath, files.lockfile);
   writeFileSync(manifestPath, files.manifest);
-  const installed = await pnpm(["install", "--frozen-lockfile", "--offline", "--ignore-scripts"], {
-    cwd: appDir,
-  });
+  const installed = await pnpm(["install", "--frozen-lockfile", "--offline"], { cwd: appDir });
   if (!installed.ok) return installed;
   patchInstalledJazzNapi(appDir);
   return installed;
