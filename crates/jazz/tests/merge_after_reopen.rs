@@ -577,6 +577,147 @@ fn a_restarted_core_still_takes_counter_inserts_and_g_set_updates() {
     assert!(rejections.is_empty(), "{rejections:?}");
 }
 
+/// The step between two [`titled`] versions.
+fn notes_step(source: &JazzSchema, target: &JazzSchema) -> MigrationLens {
+    let notes = TableLens {
+        source_table: "notes".into(),
+        target_table: "notes".into(),
+        ops: Vec::new(),
+    };
+    MigrationLens::new(source.version_id(), target.version_id(), vec![notes]).unwrap()
+}
+
+/// `notes(title)`, its text merging by `merge`.
+fn titled(merge: Option<ColumnMergeStrategy>) -> JazzSchema {
+    compile_schema(&Schema::from([table("notes", vec![text("title", merge)])]))
+}
+
+/// A client on `versions[at]`, subscribed to the notes.
+fn titled_client(core: &Db, versions: &[JazzSchema], at: usize) -> Client {
+    let node = next_node();
+    let lenses = versions[..=at]
+        .windows(2)
+        .map(|pair| notes_step(&pair[0], &pair[1]))
+        .collect();
+    let db = block_on(Db::open(
+        config(versions[at].clone(), node).with_migrations(versions[..at].to_vec(), lenses),
+    ))
+    .unwrap();
+    db.track_upstream_rejections();
+    let up = connect_deployed(&db, core, &versions[at]);
+    pump(&[core], &db);
+    let all = db.prepare_query(&Query::from("notes")).unwrap();
+    let held = block_on(db.subscribe(&all, ReadOpts::default())).unwrap();
+    pump(&[core], &db);
+    Client {
+        db,
+        _up: up,
+        _held: vec![held],
+    }
+}
+
+fn titled_row(core: &Db, versions: &[JazzSchema], at: usize, text: &str) -> RowUuid {
+    let writer = titled_client(core, versions, at);
+    let row = BTreeMap::from([cell("notes", "title", text)]);
+    let row = block_on(writer.db.insert("notes", row, InsertOptions::default()))
+        .unwrap()
+        .row_uuid();
+    pump(&[core], &writer.db);
+    assert!(writer.db.take_upstream_rejections().is_empty());
+    row
+}
+
+/// Alice, on version `a`, and bob, on version `b`, edit a row's title from
+/// the same base; what both and a client joining afterwards hold.
+fn titled_edits(
+    core: &Db,
+    versions: &[JazzSchema],
+    (a, b): (usize, usize),
+    row: RowUuid,
+    prefix: &str,
+) -> String {
+    let (alice, bob) = (
+        titled_client(core, versions, a),
+        titled_client(core, versions, b),
+    );
+    for (client, text) in [(&alice, ALICE), (&bob, BOB)] {
+        let base = read(&client.db, "notes", "title", row);
+        assert_eq!(base, format!("{prefix}{BASE}"));
+        let cells = BTreeMap::from([cell("notes", "title", &format!("{prefix}{text}"))]);
+        block_on(client.db.update("notes", row, cells, Default::default())).unwrap();
+    }
+    for client in [&alice, &bob, &alice] {
+        pump(&[core], &client.db);
+        let rejections = client.db.take_upstream_rejections();
+        assert!(rejections.is_empty(), "{rejections:?}");
+    }
+    let joined = titled_client(core, versions, 0);
+    let held = read(&joined.db, "notes", "title", row);
+    for client in [&alice, &bob] {
+        assert_eq!(read(&client.db, "notes", "title", row), held);
+    }
+    held.strip_prefix(prefix).unwrap().to_owned()
+}
+
+/// A text merge a later version gives a column of the genesis takes effect:
+/// on a running core and after a restart, whichever version came first,
+/// for rows written before it at any length, and for clients still on a
+/// version that does not merge.
+///
+/// ```text
+/// core(genesis: title) ── rows ── admit title markdown ──► edits ── restart ──► edits
+///                                  alice, bob on either version: both kept (was: bob's only)
+/// ```
+#[test]
+fn a_text_merge_added_to_a_genesis_column_takes_effect() {
+    use ColumnMergeStrategy::{Html, Markdown, Text};
+    let prefixes = [0, 1_000, 40_000].map(|words| "word ".repeat(words));
+    for (settings, expected) in [
+        (vec![None, Some(Markdown)], Markdown),
+        (vec![Some(Markdown), None], Markdown),
+        (vec![None, Some(Html), Some(Text)], Html),
+        (vec![None, Some(Text), Some(Html)], Html),
+    ] {
+        let versions: Vec<_> = settings.iter().map(|merge| titled(*merge)).collect();
+        let last = versions.len() - 1;
+        let writers = [(last, last), (0, 0), (0, last), (last, 0)];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        let mut core = Some(core_on(&versions[0], &path));
+        let rows: Vec<_> = prefixes
+            .iter()
+            .flat_map(|prefix| writers.map(|writers| (prefix, writers)))
+            .map(|(prefix, writers)| {
+                let rows = [(); 2].map(|()| {
+                    titled_row(
+                        core.as_ref().unwrap(),
+                        &versions,
+                        0,
+                        &format!("{prefix}{BASE}"),
+                    )
+                });
+                (prefix, writers, rows)
+            })
+            .collect();
+        for pair in versions.windows(2) {
+            let lens = notes_step(&pair[0], &pair[1]);
+            let core = core.as_ref().unwrap();
+            block_on(core.admit_schema_with_lenses(pair[1].clone(), &[lens])).unwrap();
+        }
+        for life in 0..2 {
+            let core = core.take().unwrap_or_else(|| core_on(&versions[0], &path));
+            for (prefix, writers, rows) in &rows {
+                assert_eq!(
+                    titled_edits(&core, &versions, *writers, rows[life], prefix),
+                    merged_as(expected),
+                    "{settings:?}, writers {writers:?}, prefix {}, life {life}",
+                    prefix.len()
+                );
+            }
+        }
+    }
+}
+
 /// A version of `notes(title, body)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Notes {
@@ -737,6 +878,66 @@ fn a_text_merge_leaves_a_latest_only_table_s_long_texts_alone() {
                 for (row, body) in [(chunked[life], &edited), (short, &long), (inserted, &long)] {
                     assert_eq!(&read(&joined.db, "notes", "body", row), body, "{label}");
                 }
+            }
+        }
+    }
+}
+
+/// A thin client keeps no store: its write runs on the core through its own
+/// version's view, so the text merge of another version never reaches it. On
+/// the latest-only version it inserts a 10 KB text and updates to one,
+/// whichever version came first, before and after a restart.
+#[test]
+fn a_thin_client_writes_long_texts_to_a_latest_only_table() {
+    use Notes::{Latest, Merging, Titles};
+    let long = "word ".repeat(2_000);
+    for declared in [
+        &[Titles, Merging, Latest][..],
+        &[Latest, Merging],
+        &[Merging, Latest],
+    ] {
+        let versions: Vec<_> = declared.iter().map(|version| notes(*version)).collect();
+        let latest = declared.iter().position(|v| *v == Latest).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        for life in 0..2 {
+            let core = core_on(&versions[0], &path);
+            if life == 0 {
+                for (at, pair) in versions.windows(2).enumerate() {
+                    let mut step = TableLens {
+                        source_table: "notes".into(),
+                        target_table: "notes".into(),
+                        ops: Vec::new(),
+                    };
+                    if declared[at] == Titles {
+                        step.ops.push(LensOp::AddColumn {
+                            column: "body".into(),
+                            default: Value::Nullable(None),
+                        });
+                    }
+                    let (from, to) = (pair[0].version_id(), pair[1].version_id());
+                    let lens = MigrationLens::new(from, to, vec![step]).unwrap();
+                    block_on(core.admit_schema_with_lenses(pair[1].clone(), &[lens])).unwrap();
+                }
+            }
+            let bundle = block_on(core.publish_bundle(versions[latest].public_schema())).unwrap();
+            let thin = block_on(core.pinned_view(versions[latest].version_id(), Some(&bundle)))
+                .unwrap()
+                .expect("an admitted version");
+            let insert = |body: &str| {
+                let title = Value::String("a".to_owned());
+                let row =
+                    BTreeMap::from([("title".to_owned(), title), cell("notes", "body", body)]);
+                block_on(thin.insert("notes", row, InsertOptions::default()))
+                    .unwrap_or_else(|error| panic!("{declared:?}, life {life}: {error:?}"))
+                    .row_uuid()
+            };
+            let (inserted, updated) = (insert(&long), insert("short"));
+            let cells = BTreeMap::from([cell("notes", "body", &long)]);
+            block_on(thin.update("notes", updated, cells, Default::default()))
+                .unwrap_or_else(|error| panic!("{declared:?}, life {life}: {error:?}"));
+            for row in [inserted, updated] {
+                assert_eq!(read(&thin, "notes", "body", row), long);
             }
         }
     }
