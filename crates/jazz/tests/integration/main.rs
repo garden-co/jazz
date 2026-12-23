@@ -397,6 +397,8 @@ mod text_affix_predicates;
 mod text_merge;
 #[path = "../text_merge_fn_pinning.rs"]
 mod text_merge_fn_pinning;
+#[path = "../text_merge_two_tabs.rs"]
+mod text_merge_two_tabs;
 #[path = "../text_splices.rs"]
 mod text_splices;
 #[path = "../thin_origin_entry_ages.rs"]

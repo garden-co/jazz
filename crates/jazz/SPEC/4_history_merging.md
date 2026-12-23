@@ -677,9 +677,11 @@ session's own id, and renames every base into names its upstream knows
 before it does: an upstream seq, the session's `Own` predecessor and the
 session's own `Commit` stay (Core knows the session's commits by their
 ids); its own unsettled version becomes `Commit { node, tx }` of the commit
-that wrote it (its own, or another session's it carries), or the upstream
-seq that commit already landed at, so Core never sees a relay's own
-positions. A pending version of the relay's that is no commit of
+that wrote it (its own, or another session's it carries), so Core never sees
+a relay's own positions. It stays that `Commit` once it has landed: the
+writer saw what the commit wrote, not what Core accepted before it, and the
+seq it landed at would claim both (another user's concurrent words would
+then read as deleted by the writer). A pending version of the relay's that is no commit of
 its own (one from before the relay's store was reset) cannot be named
 upstream: the write counts as built
 on the newest version of the row the relay holds accepted upstream, so it may
