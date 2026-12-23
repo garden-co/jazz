@@ -28,23 +28,23 @@ import { installWithRetry, tarballFor, tarballOverrides } from "./verify-backend
 const MIB = 1024 * 1024;
 export const CLOUDFLARE_LIMIT_BYTES = 64 * MIB;
 // This Worker has almost no code of its own, so what is left below 64 MiB is
-// all an app gets. Lower it when the bundle shrinks; don't raise it.
-export const MAX_UPLOAD_BYTES = 63 * MIB;
+// all an app gets. It measured 27.3 MiB when this was set.
+export const MAX_UPLOAD_BYTES = 40 * MIB;
 // Exact pin: this runs in the release checks, on registry code.
 const WRANGLER_VERSION = "4.177.0";
 const REQUIRED_WASM = ["jazz_wasm_do_bg.wasm", "jazz_wasm_backend_bg.wasm"];
 
 // The Worker from docs/content/docs/setup/deployment/cloudflare-durable-objects.mdx,
-// without routes of its own.
-const WORKER = `import { schema as s } from "jazz-tools";
+// with an empty app (a generated one calls bindApp too) and no routes of its
+// own: it is bundled, never run.
+const WORKER = `import { bindApp } from "jazz-tools";
 import { createJazz } from "jazz-tools/backend";
 import { durableObjects, jazzWorker, r2 } from "jazz-tools/cloudflare";
 
-const app = s.defineApp({ todos: s.table({ title: s.string() }) });
 const worker = jazzWorker(
   (env) => ({
     jazz: createJazz({
-      app,
+      app: bindApp({}),
       permissions: {},
       store: durableObjects({ binding: env.JAZZ }),
       authenticate: async () => null,
