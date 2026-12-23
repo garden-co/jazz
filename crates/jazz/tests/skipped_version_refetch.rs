@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use jazz::db::{
-    CatalogueSchema, CatalogueUpdate, Db, DbConfig, DbIdentity, FileOptions, InsertOptions,
-    ReadOpts, ReadSpan, ReadTier, SyncCell, SyncMessage, Transport, TransportError, block_on,
-    decode_message, encode_frames,
+    CatalogueSchema, CatalogueUpdate, Db, DbConfig, DbIdentity, FileOptions, FrameJoiner,
+    InsertOptions, ReadOpts, ReadSpan, ReadTier, SyncCell, SyncMessage, Transport, TransportError,
+    block_on, encode_frames,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -111,8 +111,11 @@ impl Transport for OlderBuild {
                 };
             }
         }
-        let frames = encode_frames(message).unwrap();
-        Some(decode_message(&frames[0]).unwrap())
+        let mut joiner = FrameJoiner::default();
+        encode_frames(message)
+            .unwrap()
+            .iter()
+            .find_map(|frame| joiner.push(frame).unwrap())
     }
 
     fn features(&self) -> jazz::wire::WireFeatures {
@@ -863,4 +866,98 @@ fn a_store_is_not_sealed_while_a_version_was_kept_from_older_builds() {
     drop(bob);
     let bob = open_at(&path, rating_required(1));
     assert_eq!(synced(&bob, &server, None, false), notes(&server));
+}
+
+/// A link that dies after the first ten rows it delivers: what bob holds of
+/// an answer sent in parts, of which only the first arrived.
+struct Dying {
+    inner: Box<dyn Transport>,
+    dead: bool,
+}
+
+impl Transport for Dying {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        if self.dead {
+            return None;
+        }
+        let mut message = self.inner.try_recv()?;
+        if let SyncMessage::Rows { images, .. } = &mut message
+            && !images.is_empty()
+        {
+            images.truncate(10);
+            self.dead = true;
+        }
+        Some(message)
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        self.inner.features()
+    }
+}
+
+/// Bob's link dies when only some of his notes' shapes are refetched. The
+/// rest stay recorded unknown, and the next link brings them, whether he
+/// stayed open or restarted in between.
+///
+/// ```
+/// server ──30 rows{title, shape}──► bob (older build)  keeps the titles
+/// server ──first rows──✕ bob (v2)                       some shapes unknown
+/// bob ──syncs again──►                                  every shape
+/// ```
+#[test]
+fn an_interrupted_refetch_finishes_over_the_next_link() {
+    for restarts in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bob.sqlite");
+        let server = authority();
+        for n in 2..=30 {
+            block_on(server.insert(
+                "notes",
+                BTreeMap::from([
+                    ("title".to_owned(), Value::String(format!("note {n}"))),
+                    (
+                        "shape".to_owned(),
+                        Value::Nullable(Some(Box::new(Value::Bytes(vec![n; 8])))),
+                    ),
+                ]),
+                InsertOptions {
+                    row_id: Some(RowUuid::from_bytes([n; 16])),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+        }
+        jazz::db::set_older_build_for_test(true);
+        let bob = open_at(&path, config(1, v1()));
+        assert_eq!(synced(&bob, &server, None, true).len(), 30);
+        drop(bob);
+        jazz::db::set_older_build_for_test(false);
+
+        let mut bob = open_at(&path, deployed_at_v2(1));
+        let (up, down) = jazz::db::duplex();
+        let link = block_on(bob.connect_upstream(Box::new(Dying {
+            inner: up,
+            dead: false,
+        })));
+        block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
+        let all = bob.prepare_query(&Query::from("notes")).unwrap();
+        let sub = block_on(bob.subscribe(&all, ReadOpts::default())).unwrap();
+        for _ in 0..16 {
+            block_on(bob.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        bob.detach_connection(&link);
+        assert_eq!(unknown_cells(&path), 20, "ten of thirty arrived");
+        drop(sub);
+        if restarts {
+            drop(bob);
+            bob = open_at(&path, deployed_at_v2(1));
+        }
+        assert_eq!(synced(&bob, &server, None, false), notes(&server));
+        assert_eq!(unknown_cells(&path), 0, "restarts: {restarts}");
+    }
 }

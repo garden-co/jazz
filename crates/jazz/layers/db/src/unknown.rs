@@ -240,6 +240,21 @@ pub(crate) async fn of_version<Driver: SqlConnection + Send>(
         .map_err(storage)
 }
 
+/// Run `sql` from the statement cache: a refetch fills every row by the
+/// same few statements.
+async fn run<Driver: SqlConnection + Send, P: crate::storage::Params>(
+    conn: &Storage<Driver>,
+    sql: &str,
+    params: P,
+) -> Result<(), Error> {
+    conn.prepare(sql, true)
+        .map_err(storage)?
+        .execute(params)
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
 /// Give the accepted version `image` is of its `values`, each of a column
 /// recorded unknown in it. No other version, and no other cell, is written.
 pub(crate) async fn fill<Driver: SqlConnection + Send>(
@@ -250,7 +265,8 @@ pub(crate) async fn fill<Driver: SqlConnection + Send>(
     conn.scope("jazz_unknown_fill", async |conn| {
         for (column, value) in values {
             for held in [image.table.clone(), format!("{}__h", image.table)] {
-                conn.execute(
+                run(
+                    conn,
                     &format!(
                         "UPDATE {} SET {} = ?1 \
                          WHERE id = ?2 AND _branch = ?3 AND _clock = ?4 AND _writer = X''",
@@ -259,10 +275,10 @@ pub(crate) async fn fill<Driver: SqlConnection + Send>(
                     ),
                     crate::storage::params![value, image.id.to_vec(), image.key, image.at.t()],
                 )
-                .await
-                .map_err(storage)?;
+                .await?;
             }
-            conn.execute(
+            run(
+                conn,
                 "DELETE FROM _jazz_unknown_cells_1 WHERE tbl = ?1 AND col = ?2 AND id = ?3 \
                  AND _branch = ?4 AND _clock = ?5 AND _writer = X''",
                 crate::storage::params![
@@ -273,8 +289,7 @@ pub(crate) async fn fill<Driver: SqlConnection + Send>(
                     image.at.t()
                 ],
             )
-            .await
-            .map_err(storage)?;
+            .await?;
         }
         Ok(())
     })
