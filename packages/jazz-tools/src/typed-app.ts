@@ -1516,6 +1516,8 @@ export interface CompiledAppSchema {
   /** Every version the app ships, oldest first, the current one last. */
   readonly schemas: ClientMigrations["schemas"];
   readonly migrations: ClientMigrations["migrations"];
+  /** See {@link ClientMigrations.currentVersion}. */
+  readonly currentVersion?: unknown;
   /** Computed fields: table → field → the columns it is computed from. */
   readonly computed?: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>;
   /** Transformed columns: table → column → transform name. */
@@ -1677,7 +1679,12 @@ export function bindApp<TTypes extends SchemaLike, TTransforms extends Transform
     throw new TypeError(`bindApp: \`source\` must be "sha256:<hex>"; ${REGENERATE}.`);
   }
   const wasmSchema = currentTables(schema, options.relations);
-  shipMigrations(wasmSchema, { schemas: schema.schemas, migrations: schema.migrations });
+  const { schemas, migrations, currentVersion } = schema;
+  shipMigrations(wasmSchema, {
+    schemas,
+    migrations,
+    ...(currentVersion === undefined ? {} : { currentVersion }),
+  });
   const bound: BoundApp = Object.freeze({ source, schema, relations: options.relations });
   Object.defineProperty(wasmSchema, BOUND, { value: bound, enumerable: false });
   const transforms = columnTransforms(

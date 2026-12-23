@@ -2390,6 +2390,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// current one alone (see [`crate::current`]): something needs one of
     /// them (a client of an earlier build, another schema to admit). Their
     /// columns are stored already, so no row changes.
+    #[cfg(feature = "sqlite")]
     pub(crate) async fn admit_skipped(&self) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
         if inner.names().skipped_versions().next().is_none() {
@@ -2437,6 +2438,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         inner.admitted_types.take();
         inner.retention_by_version.borrow_mut().clear();
         inner.reset_everything().await;
+        Ok(())
+    }
+
+    /// Only a store [`Db::open`] opens in memory skips versions.
+    #[cfg(not(feature = "sqlite"))]
+    pub(crate) async fn admit_skipped(&self) -> Result<(), Error> {
         Ok(())
     }
 
@@ -16738,6 +16745,7 @@ fn outside_migrations(
     )))
 }
 
+#[cfg(feature = "sqlite")]
 thread_local! {
     /// Whether a scratch store admitting an app's whole history is opening.
     static IN_SCRATCH: Cell<bool> = const { Cell::new(false) };
@@ -16779,6 +16787,7 @@ pub async fn current_version(
     ))
 }
 
+#[cfg(feature = "sqlite")]
 /// Every version of the app's history to `schema`, in admission order,
 /// with where each stores its tables and columns.
 async fn history(

@@ -13,6 +13,12 @@ import type { WasmSchema } from "../drivers/types.js";
 export interface ClientMigrations {
   schemas: Array<{ hash: string; schema: unknown }>;
   migrations: Array<{ fromHash: string; toHash: string; forward: unknown[] }>;
+  /**
+   * What a store that took the whole history keeps for the current version,
+   * computed by `jazz-tools generate`: a store in memory opens by it alone.
+   * Jazz's Rust reads it, and ignores one computed from other migrations.
+   */
+  currentVersion?: unknown;
 }
 
 /**

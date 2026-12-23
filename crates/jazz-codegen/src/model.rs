@@ -10,7 +10,9 @@ use jazz::tools::deployment::artifact::{
     json::Json,
     system_tables::{is_members_table, is_system_table},
 };
-use jazz::tools::deployment::published::{PublishMigrationRequest, PublishedSchema};
+use jazz::tools::deployment::published::{
+    self, ClientMigrations, PublishMigrationRequest, PublishedSchema,
+};
 use jazz::tools::public_schema::EncryptionEntry;
 use jazz::tools::public_schema::{
     ColumnMergeStrategy, ColumnType, Schema, SchemaHash, TableSchema, Value,
@@ -148,6 +150,18 @@ impl Compiled {
             ("schemas".into(), serde(&schemas)),
             ("migrations".into(), serde(&self.migrations)),
         ];
+        // What a client's fresh store keeps of the history: it opens by
+        // this alone. A history no store can take is left for the client to
+        // refuse, as it opens along the migrations.
+        if !self.migrations.is_empty() {
+            let bundle = ClientMigrations {
+                schemas,
+                migrations: self.migrations.clone(),
+            };
+            if let Ok(version) = published::current_version(&bundle, &self.current.to_string()) {
+                fields.push(("currentVersion".into(), from_serde(&version)));
+            }
+        }
         if let Some(encryption) = &self.encryption {
             fields.push(("encryption".into(), serde(encryption)));
         }
