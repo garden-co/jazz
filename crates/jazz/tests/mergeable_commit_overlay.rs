@@ -680,3 +680,500 @@ fn a_latest_only_delete_leaves_no_history_on_the_overlay() {
         assert_eq!(kept, [rows[2].as_bytes().to_vec()], "replays: {replays}");
     }
 }
+
+/// The two stores a batch commits on: a core, and a replica that owes its
+/// commits to one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kept {
+    Core,
+    Replica,
+}
+
+const KEPT: [Kept; 2] = [Kept::Core, Kept::Replica];
+
+/// A store in a file, so a second connection can reach it. Its page cache is
+/// small, so a large batch is written to the file while it is staged.
+fn stored(dir: &std::path::Path, kept: Kept) -> Db {
+    let path = dir.join("store.sqlite");
+    let options = FileOptions {
+        cache_kib: 1024,
+        ..FileOptions::default()
+    };
+    match kept {
+        Kept::Core => {
+            let db = block_on(Db::open_at(
+                DbConfig::new(schema(), identity(0xee, AuthorSubject::SYSTEM)),
+                &path,
+                options,
+            ))
+            .unwrap();
+            block_on(db.set_authority()).unwrap();
+            db
+        }
+        Kept::Replica => {
+            let db = block_on(Db::open_at(
+                DbConfig::new(schema(), identity(0x0a, alice())),
+                &path,
+                options,
+            ))
+            .unwrap();
+            block_on(db.become_replica());
+            db
+        }
+    }
+}
+
+fn try_stage_board(
+    db: &Db,
+    open: OpenTransactionId,
+    state: &str,
+) -> Result<RowUuid, jazz::db::Error> {
+    block_on(db.tx_ref(open).insert(
+        "boards",
+        BTreeMap::from([("state".to_owned(), Value::String(state.to_owned()))]),
+        InsertOptions::default(),
+    ))
+    .map(|written| written.row_uuid())
+}
+
+fn states(db: &Db) -> Vec<String> {
+    let prepared = db.prepare_query(&Query::from("boards")).unwrap();
+    let mut states: Vec<String> = block_on(db.all(&prepared, ReadOpts::default()))
+        .unwrap()
+        .iter()
+        .map(|row| match row.cell("state") {
+            Some(Value::String(state)) => state,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    states.sort();
+    states
+}
+
+/// What reaches a core that `replica` now syncs with: every upload it holds.
+fn uploaded(replica: &Db) -> Vec<String> {
+    let core = authority();
+    let (client_side, server_side) = common::duplex_transport::duplex();
+    let _upstream = block_on(replica.connect_upstream(client_side));
+    core.accept_subscriber(server_side, alice()).unwrap();
+    for _ in 0..50 {
+        block_on(replica.tick()).unwrap();
+        block_on(core.tick()).unwrap();
+    }
+    states(&core)
+}
+
+/// `db` holds exactly `expected`, with no transaction left open, now and
+/// after a reopen, and a replica's core gets exactly that from either.
+fn assert_holds(db: Db, dir: &std::path::Path, kept: Kept, expected: &[&str], case: &str) {
+    assert_eq!(states(&db), expected, "{kept:?}, {case}");
+    assert!(db.held_for_test().is_nothing(), "{kept:?}, {case}");
+    // The file as it is before the live handle uploads.
+    let copy = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(dir).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), copy.path().join(file.file_name())).unwrap();
+        }
+    }
+    if kept == Kept::Replica {
+        assert_eq!(uploaded(&db), expected, "{case}, at the core");
+    }
+    drop(db);
+    let db = stored(copy.path(), kept);
+    assert_eq!(states(&db), expected, "{kept:?}, {case}, reopened");
+    if kept == Kept::Replica {
+        assert_eq!(uploaded(&db), expected, "{case}, reopened, at the core");
+    }
+}
+
+fn end_overlay(db: &Db) {
+    block_on(db.rollback_sqlite_transaction_for_test());
+}
+
+/// A commit whose overlay has ended replays the batch, and leaves the state it
+/// would leave on the overlay.
+///
+/// ```text
+/// alice ──stage──stage──(overlay ends)──commit──► replayed, once
+/// ```
+#[test]
+fn a_commit_replays_once_its_overlay_has_ended() {
+    for kept in KEPT {
+        let dir = tempfile::tempdir().unwrap();
+        let db = stored(dir.path(), kept);
+        let open = begin(&db);
+        for state in ["a", "b", "c"] {
+            try_stage_board(&db, open, state).unwrap();
+        }
+        end_overlay(&db);
+        block_on(db.commit_mergeable_handle(open)).unwrap();
+        assert_eq!(db.commit_replays_for_test(), 3, "{kept:?}");
+        assert_holds(db, dir.path(), kept, &["a", "b", "c"], "committed");
+    }
+}
+
+/// A write staged after the batch's overlay ended joins the batch: it lands
+/// once with the commit, and not at all when the batch is dropped.
+///
+/// ```text
+/// alice ──stage a──(overlay ends)──stage b──┬─commit──► a, b
+///                                           └─drop────► nothing
+/// ```
+#[test]
+fn a_write_staged_after_its_overlay_ended_stays_in_its_batch() {
+    for kept in KEPT {
+        for commit in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = stored(dir.path(), kept);
+            let open = begin(&db);
+            try_stage_board(&db, open, "a").unwrap();
+            end_overlay(&db);
+            try_stage_board(&db, open, "b").unwrap();
+            if commit {
+                block_on(db.commit_mergeable_handle(open)).unwrap();
+                assert_holds(db, dir.path(), kept, &["a", "b"], "committed");
+            } else {
+                db.abandon_transaction_handle(open).unwrap();
+                assert_holds(db, dir.path(), kept, &[], "dropped");
+            }
+        }
+    }
+}
+
+/// Refuse a row matching `when` inserted into `table`, with an error that ends
+/// the transaction it is in.
+fn refuse_inserts(dir: &std::path::Path, table: &str, when: &str) {
+    rusqlite::Connection::open(dir.join("store.sqlite"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER refuses BEFORE INSERT ON \"{table}\" WHEN {when} \
+             BEGIN SELECT RAISE(ROLLBACK, 'refused by the test'); END"
+        ))
+        .unwrap();
+}
+
+/// The table `boards`' current rows are stored in.
+fn stored_boards(dir: &std::path::Path) -> String {
+    rusqlite::Connection::open(dir.join("store.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c \
+             WHERE m.type = 'table' AND c.name LIKE 'state~%' AND m.name LIKE '%boards%' \
+             ORDER BY length(m.name) LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// A refused staged write that ends the overlay is the only one refused: what
+/// the app staged before and after it lands once on commit, and not at all when
+/// it gives up.
+///
+/// ```text
+/// alice ──stage a──stage bad (refused)──stage b──┬─commit──► a, b
+///                                                └─drop────► nothing
+/// ```
+#[test]
+fn a_refused_staged_write_takes_no_other_with_it() {
+    for kept in KEPT {
+        for (after, commit) in [(true, true), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = stored(dir.path(), kept);
+            block_on(db.tick()).unwrap();
+            let table = stored_boards(dir.path());
+            let column: String = rusqlite::Connection::open(dir.path().join("store.sqlite"))
+                .unwrap()
+                .query_row(
+                    "SELECT name FROM pragma_table_info(?1) WHERE name LIKE 'state~%'",
+                    [&table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            refuse_inserts(dir.path(), &table, &format!("NEW.\"{column}\" = 'bad'"));
+
+            let open = begin(&db);
+            try_stage_board(&db, open, "a").unwrap();
+            let refused = try_stage_board(&db, open, "bad").expect_err("the trigger refuses it");
+            assert!(
+                refused.message.contains("refused by the test"),
+                "{}",
+                refused.message
+            );
+            if after {
+                try_stage_board(&db, open, "b").unwrap();
+            }
+            let expected: &[&str] = match (after, commit) {
+                (_, false) => &[],
+                (true, true) => &["a", "b"],
+                (false, true) => &["a"],
+            };
+            if commit {
+                block_on(db.commit_mergeable_handle(open)).unwrap();
+            } else {
+                db.abandon_transaction_handle(open).unwrap();
+            }
+            let case = format!("staged after: {after}, committed: {commit}");
+            assert_holds(db, dir.path(), kept, expected, &case);
+        }
+    }
+}
+
+/// A commit refused as it records its upload, on the overlay it kept, leaves
+/// neither its rows nor a part of its upload. The app's retry lands once.
+#[test]
+fn a_commit_refused_as_it_records_its_upload_leaves_the_store_as_it_was() {
+    for table in ["_jazz_pending", "_jazz_pending_ops", "_jazz_pending_rows"] {
+        for retry in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = stored(dir.path(), Kept::Replica);
+            refuse_inserts(dir.path(), table, "1");
+            let open = begin(&db);
+            try_stage_board(&db, open, "a").unwrap();
+            try_stage_board(&db, open, "b").unwrap();
+            let failed =
+                block_on(db.commit_mergeable_handle(open)).expect_err("the trigger refuses it");
+            assert_eq!(db.commit_replays_for_test(), 0, "it kept the overlay");
+            assert!(
+                failed.message.contains("refused by the test"),
+                "{table}: {}",
+                failed.message
+            );
+            assert!(states(&db).is_empty(), "{table}");
+            rusqlite::Connection::open(dir.path().join("store.sqlite"))
+                .unwrap()
+                .execute_batch("DROP TRIGGER refuses")
+                .unwrap();
+            if retry {
+                let open = begin(&db);
+                try_stage_board(&db, open, "a").unwrap();
+                block_on(db.commit_mergeable_handle(open)).unwrap();
+            }
+            let expected: &[&str] = if retry { &["a"] } else { &[] };
+            assert_holds(db, dir.path(), Kept::Replica, expected, table);
+        }
+    }
+}
+
+/// Run `case` on each store in a child process of its own, as the test
+/// `name`: a file size limit is the whole process's.
+#[cfg(target_os = "linux")]
+fn in_a_child_with_file_limits(name: &str, stores: &[Kept], case: fn(Kept)) {
+    const CHILD: &str = "JAZZ_TEST_OVERLAY_FILE_LIMIT";
+    if let Ok(kept) = std::env::var(CHILD) {
+        // A write past the limit then answers with an error.
+        unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+        return case(KEPT.into_iter().find(|k| format!("{k:?}") == kept).unwrap());
+    }
+    let name = format!("mergeable_commit_overlay::{name}");
+    for kept in stores {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(CHILD, format!("{kept:?}"))
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&child.stdout).into_owned()
+            + &String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{kept:?}: {output}");
+        assert!(output.contains("1 passed"), "{kept:?} ran: {output}");
+    }
+}
+
+/// Let this process write no file past `bytes`.
+#[cfg(target_os = "linux")]
+fn limit_files(bytes: libc::rlim_t) {
+    unsafe {
+        let mut now = std::mem::zeroed::<libc::rlimit>();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_FSIZE, &mut now), 0);
+        now.rlim_cur = bytes.min(now.rlim_max);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &now), 0);
+    }
+}
+
+/// A large batch is written to the file while it is staged. One write the file
+/// refuses ends the overlay; the commit lands every other, once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_commit_after_a_refused_large_write_lands_each_staged_write_once() {
+    in_a_child_with_file_limits(
+        "a_commit_after_a_refused_large_write_lands_each_staged_write_once",
+        &KEPT,
+        |kept| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = stored(dir.path(), kept);
+            let open = begin(&db);
+            limit_files(2 << 20);
+            let mut staged = Vec::new();
+            let mut failed = 0;
+            for n in 0..160 {
+                let state = format!("{n:04}{}", "x".repeat(50_000));
+                match try_stage_board(&db, open, &state) {
+                    Ok(_) => staged.push(state),
+                    Err(_) => {
+                        failed += 1;
+                        limit_files(libc::RLIM_INFINITY);
+                    }
+                }
+            }
+            assert_eq!(failed, 1, "one write met the limit");
+            block_on(db.commit_mergeable_handle(open)).unwrap();
+            let expected: Vec<&str> = staged.iter().map(String::as_str).collect();
+            assert_holds(db, dir.path(), kept, &expected, "committed");
+        },
+    );
+}
+
+/// The file refuses a kept overlay as its commit reaches it: the store is as it
+/// was, and the app's retry lands once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_commit_refused_at_its_last_write_leaves_the_store_as_it_was() {
+    in_a_child_with_file_limits(
+        "a_commit_refused_at_its_last_write_leaves_the_store_as_it_was",
+        &[Kept::Core],
+        |kept| {
+            for retry in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = stored(dir.path(), kept);
+                let open = begin(&db);
+                try_stage_board(&db, open, "a").unwrap();
+                try_stage_board(&db, open, "b").unwrap();
+                limit_files(0);
+                let failed = block_on(db.commit_mergeable_handle(open));
+                limit_files(libc::RLIM_INFINITY);
+                failed.expect_err("the file took no write");
+                assert_eq!(db.commit_replays_for_test(), 0, "it kept the overlay");
+                assert!(states(&db).is_empty(), "{kept:?}");
+                if retry {
+                    let open = begin(&db);
+                    try_stage_board(&db, open, "a").unwrap();
+                    block_on(db.commit_mergeable_handle(open)).unwrap();
+                }
+                let expected: &[&str] = if retry { &["a"] } else { &[] };
+                assert_holds(db, dir.path(), kept, expected, "refused at its last write");
+            }
+        },
+    );
+}
+
+/// How many triggers keep the store's commit position as it is written, and
+/// whether an open has to scan for it.
+fn position_kept(dir: &std::path::Path, db: Db, kept: Kept) -> (i64, usize) {
+    drop(db);
+    let triggers = rusqlite::Connection::open(dir.join("store.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name GLOB '*__seq_v1_*'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let scans = stored(dir, kept).seq_scans_for_test().len();
+    (triggers, scans)
+}
+
+/// A write of its own, which keeps the store's commit position from here on.
+fn insert_next(db: &Db) -> Result<(), jazz::db::Error> {
+    block_on(db.insert(
+        "boards",
+        BTreeMap::from([("state".to_owned(), Value::String("next".to_owned()))]),
+        InsertOptions::default(),
+    ))
+    .map(|_| ())
+}
+
+/// A new store's first commit starts to keep its commit position in the file.
+/// Refused, it leaves that to the next one, whichever way it commits.
+///
+/// ```text
+/// first commit ──refused──► next commit ──► the position is in the file
+/// ```
+#[test]
+fn a_refused_first_commit_leaves_the_commit_position_to_the_next() {
+    for replays in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = stored(dir.path(), Kept::Core);
+        let open = begin(&db);
+        // The member's board is gone at the commit.
+        let board = stage_board(&db, open, "open");
+        stage_member(&db, open, board);
+        block_on(
+            db.tx_ref(open)
+                .delete("boards", board, DeleteOptions::default()),
+        )
+        .unwrap();
+        if replays {
+            states(&db);
+        }
+        block_on(db.commit_mergeable_handle(open)).expect_err("the member has no board");
+        assert_eq!(db.commit_replays_for_test() > 0, replays);
+        insert_next(&db).unwrap();
+        let (triggers, scans) = position_kept(dir.path(), db, Kept::Core);
+        assert!(triggers > 0, "replays: {replays}");
+        assert_eq!(scans, 0, "replays: {replays}");
+    }
+}
+
+/// The same on a replica, whose first commit is refused as it records its
+/// upload: on its overlay, by replay, and as a write of its own.
+#[test]
+fn a_replica_s_refused_first_commit_leaves_the_commit_position_to_the_next() {
+    for first in ["on the overlay", "by replay", "on its own"] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = stored(dir.path(), Kept::Replica);
+        let raw = rusqlite::Connection::open(dir.path().join("store.sqlite")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER refuses BEFORE INSERT ON _jazz_pending \
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+        )
+        .unwrap();
+        let refused = if first == "on its own" {
+            insert_next(&db)
+        } else {
+            let open = begin(&db);
+            stage_board(&db, open, "open");
+            if first == "by replay" {
+                states(&db);
+            }
+            let refused = block_on(db.commit_mergeable_handle(open)).map(|_| ());
+            assert_eq!(db.commit_replays_for_test() > 0, first == "by replay");
+            refused
+        };
+        let refused = refused.expect_err("the trigger refuses it");
+        assert!(refused.message.contains("refused by the test"), "{first}");
+        raw.execute_batch("DROP TRIGGER refuses").unwrap();
+        drop(raw);
+        insert_next(&db).unwrap();
+        let (triggers, scans) = position_kept(dir.path(), db, Kept::Replica);
+        assert!(triggers > 0, "{first}");
+        assert_eq!(scans, 0, "{first}");
+    }
+}
+
+/// And when the first commit is dropped before it ends.
+#[test]
+fn a_dropped_first_commit_leaves_the_commit_position_to_the_next() {
+    for kept in KEPT {
+        for replays in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = stored(dir.path(), kept);
+            let open = begin(&db);
+            stage_board(&db, open, "open");
+            if replays {
+                states(&db);
+            }
+            db.pause_after_seq_cover_for_test();
+            {
+                let mut commit = Box::pin(db.commit_mergeable_handle(open));
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(commit.as_mut().poll(&mut context).is_pending());
+            }
+            insert_next(&db).unwrap();
+            assert_eq!(states(&db), ["next"], "{kept:?}, replays: {replays}");
+            let (triggers, scans) = position_kept(dir.path(), db, kept);
+            assert!(triggers > 0, "{kept:?}, replays: {replays}");
+            assert_eq!(scans, 0, "{kept:?}, replays: {replays}");
+        }
+    }
+}

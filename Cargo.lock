@@ -2476,6 +2476,7 @@ dependencies = [
  "jazz-text",
  "jazz-types",
  "jsonschema",
+ "libc",
  "postcard",
  "rand 0.8.5",
  "rusqlite",

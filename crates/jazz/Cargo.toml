@@ -99,6 +99,10 @@ tokio = { version = "1", features = [
   "time",
 ] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# A test sets the process's file size limit.
+libc = "0.2"
+
 [[bench]]
 name = "fanout"
 harness = false

@@ -2528,6 +2528,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 #[cfg(any(test, feature = "testing"))]
                 abort_in_seq_cover: Cell::default(),
                 #[cfg(any(test, feature = "testing"))]
+                pause_after_seq_cover: Cell::default(),
+                #[cfg(any(test, feature = "testing"))]
                 fail_after_withhold: Cell::default(),
                 seq_uncovered: Cell::new(seq_uncovered),
                 creator_missing: RefCell::default(),
@@ -4902,8 +4904,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if !wrap {
             return f().await;
         }
-        let conn = self.inner.without_overlay().conn.clone();
-        conn.db_scope("upload_local", async || f().await).await
+        let inner = self.inner.without_overlay();
+        let cover = SeqCoverScope::new(inner);
+        let conn = inner.conn.clone();
+        let done = conn.db_scope("upload_local", async || f().await).await?;
+        cover.keep();
+        Ok(done)
     }
 
     /// Run one write atomically. Returns whether it committed a change;
@@ -5892,7 +5898,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let conn = self.conn.clone();
         conn.db_scope("jazz_seq_cover", async || self.cover_commit_seq_now().await)
-            .await
+            .await?;
+        #[cfg(any(test, feature = "testing"))]
+        std::future::poll_fn(|_| match self.pause_after_seq_cover.take() {
+            true => std::task::Poll::Pending,
+            false => std::task::Poll::Ready(()),
+        })
+        .await;
+        Ok(())
     }
 
     /// [`Store::cover_commit_seq`] inside the caller's write transaction.
@@ -13022,6 +13035,7 @@ impl UnitChecks {
 /// the commit is dropped before it ends the overlay's savepoint.
 struct OverlayCommit<'a, Driver: SqlConnection + Send> {
     inner: &'a Store<Driver>,
+    cover: SeqCoverScope<'a, Driver>,
     /// `changed` before the overlay.
     mark: usize,
     open: bool,
@@ -13032,6 +13046,36 @@ impl<Driver: SqlConnection + Send> Drop for OverlayCommit<'_, Driver> {
         if self.open {
             self.inner.changed.borrow_mut().truncate(self.mark);
             let _ = self.inner.conn.end_savepoint("overlay", false);
+        }
+    }
+}
+
+/// Around a scope that may cover the commit seq ([`Store::cover_commit_seq`]):
+/// unless the scope is kept, its cover goes with it, so the next write covers
+/// again.
+struct SeqCoverScope<'a, Driver: SqlConnection + Send> {
+    inner: &'a Store<Driver>,
+    uncovered: bool,
+}
+
+impl<'a, Driver: SqlConnection + Send> SeqCoverScope<'a, Driver> {
+    fn new(inner: &'a Store<Driver>) -> Self {
+        Self {
+            inner,
+            uncovered: inner.seq_uncovered.get(),
+        }
+    }
+
+    /// The scope was kept, and what it covered with it.
+    fn keep(mut self) {
+        self.uncovered = false;
+    }
+}
+
+impl<Driver: SqlConnection + Send> Drop for SeqCoverScope<'_, Driver> {
+    fn drop(&mut self) {
+        if self.uncovered {
+            self.inner.seq_uncovered.set(true);
         }
     }
 }
@@ -13449,6 +13493,10 @@ struct Store<
     /// and before its scope commits (see `Db::abort_in_seq_cover_for_test`).
     #[cfg(any(test, feature = "testing"))]
     abort_in_seq_cover: Cell<bool>,
+    /// Suspend the next write once its commit seq cover is in (see
+    /// `Db::pause_after_seq_cover_for_test`).
+    #[cfg(any(test, feature = "testing"))]
+    pause_after_seq_cover: Cell<bool>,
     /// Fail the next withheld marker's write after it wrote, so the scope
     /// around it rolls back (see `Db::fail_after_next_withhold_for_test`).
     #[cfg(any(test, feature = "testing"))]
@@ -15033,6 +15081,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let inner = self.inner.as_ref();
         let mut open = OverlayCommit {
             inner,
+            cover: SeqCoverScope::new(inner),
             mark: overlay.mark,
             open: true,
         };
@@ -15052,6 +15101,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 return Err(error);
             }
         };
+        open.cover.uncovered = false;
+        drop(open);
         self.notify().await;
         batch.companions.committed();
         Ok(receipt)
@@ -15065,7 +15116,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// which would have undone it), and the commit adds nothing to it (no
     /// creator memberships, no upload leases to renew). A replica's overlay
     /// writes are at the HLC its first write stamped: that must still be
-    /// after every HLC the store gave or saw. A store whose commit seq is
+    /// after every HLC the store gave or saw. Its savepoint must still be
+    /// open. A store whose commit seq is
     /// not covered yet covers it inside the overlay's savepoint, so the cover
     /// lands or rolls back with the commit, as it does inside a replica's
     /// upload scope ([`Store::cover_commit_seq`]).
@@ -15090,6 +15142,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 && overlay.own > inner.seq.get()
                 && batch.uploads.is_empty()
                 && !inner.add_creator_as_member
+                && !inner.conn.is_autocommit()
                 && (inner.me.get() == sync::ACCEPTED
                     || inner
                         .own_order
@@ -15265,7 +15318,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .overlay
                 .borrow()
                 .as_ref()
-                .is_some_and(|overlay| overlay.batch == id && overlay.applied == staged);
+                .is_some_and(|overlay| overlay.batch == id && overlay.applied == staged)
+                // Its savepoint is still open.
+                && !inner.conn.is_autocommit();
             let ops = (!live).then(|| batch.ops.clone());
             let edits = LargeEdits {
                 derived: batch.edits.derived.clone(),
