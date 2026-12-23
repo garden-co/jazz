@@ -370,6 +370,9 @@ const assertEntryCacheTrustBoundary = (source) => {
     "sccache-write":
       "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-group/')) }}",
     scope: ciScope,
+    // Only merge groups pay for the split Rust suites.
+    "split-rust":
+      "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/merge-group/') }}",
     "trusted-cache":
       "${{ github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-group/') }}",
   });
@@ -823,7 +826,10 @@ test("Rust CI keeps the bounded real differential oracle in its shared command p
   const aggregate = job("test-rust");
   const localCi = fs.readFileSync(path.join(root, "dev/gates/local-ci-equivalent.mjs"), "utf8");
 
-  assert.match(workspace, /partition:\n\s+- rust-workspace-1\n\s+- rust-workspace-2\n/);
+  assert.match(
+    workspace,
+    /'\["rust-workspace-1", "rust-workspace-2"\]' \|\| '\["rust-workspace"\]'/,
+  );
   assert.match(workspace, /local-ci-equivalent\.mjs --ci-partition \$\{\{ matrix\.partition \}\}/);
   assert.match(storageCompat, /local-ci-equivalent\.mjs --ci-partition storage-compat/);
   // The oracle links the jazz library the native corpus just built, and it
@@ -1523,7 +1529,10 @@ test("benchmark correctness stays on ordinary CI while API compilation runs nigh
     "jazz-sim::scenario_smoke=s8_branch_views_smoke",
     "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
   ];
-  assert.match(workspace, /partition:\n\s+- rust-workspace-1\n\s+- rust-workspace-2\n/);
+  assert.match(
+    workspace,
+    /'\["rust-workspace-1", "rust-workspace-2"\]' \|\| '\["rust-workspace"\]'/,
+  );
   assert.match(workspace, /local-ci-equivalent\.mjs --ci-partition \$\{\{ matrix\.partition \}\}/);
   assert.deepEqual(
     [...localCi.matchAll(/"jazz-sim::(?:core_benchmark_smoke|scenario_smoke)=[^"]+"/g)].map(

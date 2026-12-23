@@ -20,6 +20,14 @@ on:
         required: false
         type: string
         default: full
+      split-rust:
+        # Merge groups only: people wait for them, and splitting costs extra
+        # runner minutes. Either way the same tests run
+        # (dev/gates/test/local-ci-equivalent.test.mjs).
+        description: Run the workspace and Durable Object limits Rust suites as two jobs each.
+        required: false
+        type: boolean
+        default: false
 
 env:
   CACHE_SCOPE_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
@@ -87,9 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition:
-          - rust-workspace-1
-          - rust-workspace-2
+        partition: ${{ fromJSON(inputs.split-rust && '["rust-workspace-1", "rust-workspace-2"]' || '["rust-workspace"]') }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
@@ -212,9 +218,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        partition:
-          - durable-object-limits-1
-          - durable-object-limits-2
+        partition: ${{ fromJSON(inputs.split-rust && '["durable-object-limits-1", "durable-object-limits-2"]' || '["durable-object-limits"]') }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     container:

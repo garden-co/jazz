@@ -15,6 +15,7 @@ import {
   assertReactNativeBridgeBoundary,
   ciPartitionJobs,
   RUST_SHARDS,
+  rustSuiteShards,
   ciPartitions,
   commandEnvironment,
   exactCiEnvironment,
@@ -77,6 +78,16 @@ const isKnownAdminStep = (step) =>
   isExactStep(step, turboExportStep) ||
   isExactStep(step, sccacheStatsStep);
 
+/** The two partition lists the suite's split-rust input picks from, if `matrix` is that choice. */
+function rustLayouts(matrix) {
+  const lists =
+    typeof matrix === "string" &&
+    matrix.match(
+      /^\$\{\{ fromJSON\(inputs\.split-rust && '(\[[^']*\])' \|\| '(\[[^']*\])'\) \}\}$/,
+    );
+  return lists ? { split: JSON.parse(lists[1]), whole: JSON.parse(lists[2]) } : undefined;
+}
+
 // A job with a `partition` matrix (test-ts) runs its run steps once per
 // matrix value; expand them so each value counts as its own invocation. The
 // matrix may hold nothing but that list, so no include/exclude entry can add
@@ -90,13 +101,12 @@ function runStepsOf(jobName, job) {
     ["partition"],
     `${jobName}'s matrix may only list partitions`,
   );
-  assert.ok(Array.isArray(matrix.partition), `${jobName}'s partition matrix must be a list`);
-  assert.equal(
-    new Set(matrix.partition).size,
-    matrix.partition.length,
-    `${jobName} lists a partition twice`,
-  );
-  return matrix.partition.flatMap((value) =>
+  // A split Rust suite's matrix holds both of its layouts; count each partition of either.
+  const layouts = rustLayouts(matrix.partition);
+  const partitions = layouts ? [...layouts.whole, ...layouts.split] : matrix.partition;
+  assert.ok(Array.isArray(partitions), `${jobName}'s partition matrix must be a list`);
+  assert.equal(new Set(partitions).size, partitions.length, `${jobName} lists a partition twice`);
+  return partitions.flatMap((value) =>
     steps.map((step) => ({
       ...step,
       run: step.run.replaceAll("${{ matrix.partition }}", value),
@@ -209,7 +219,10 @@ test("CI invokes only shared partitions and rejects a direct correctness bypass"
 
   assert.deepEqual(
     planFor({ mode: "ci-equivalent" }),
-    Object.values(ciPartitions).flat(),
+    // The numbered shards repeat their suite's own partition.
+    Object.entries(ciPartitions)
+      .filter(([name]) => !Object.values(rustSuiteShards).flat().includes(name))
+      .flatMap(([, commands]) => commands),
     "local CI-equivalent must not quietly replace a CI partition with an approximation",
   );
 });
@@ -348,45 +361,89 @@ test("CI-equivalent partitions cannot silently substitute their Rust or TypeScri
   );
 });
 
-test("the sharded Rust suites run every share of one selection", () => {
-  for (const [name, label, share] of [
-    [
-      "rust-workspace",
-      "workspace Rust tests",
-      (args) => {
-        const at = args.indexOf("--shard-index");
-        assert.equal(args[at + 2], "--shard-count");
-        return [`${args[at + 1]}/${args[at + 3]}`, args.toSpliced(at, 4)];
-      },
-    ],
-    [
-      "durable-object-limits",
-      "Durable Object SQLite limits",
-      (args) => {
-        const at = args.indexOf("--partition");
-        return [args[at + 1].replace(/^hash:/, ""), args.toSpliced(at, 2)];
-      },
-    ],
-  ]) {
-    const shards = Array.from({ length: RUST_SHARDS }, (_, i) =>
-      planFor({ partition: `${name}-${i + 1}` }).find((item) => item.label === label),
-    );
-    const parsed = shards.map((shard) => share(shard.args));
-    // Shares 1/n to n/n of one selection: Nextest puts each test in one of them.
-    assert.deepEqual(
-      parsed.map(([part]) => part),
-      shards.map((_, i) => `${i + 1}/${RUST_SHARDS}`),
-    );
-    for (const [i, [, args]] of parsed.entries()) {
-      assert.deepEqual(args, parsed[0][1], `${name} shards must share one selection`);
-      assert.deepEqual(shards[i].env, shards[0].env);
+/** How each split Rust suite names a shard: its test command's label, and the share in its arguments. */
+const rustShares = {
+  "rust-workspace": {
+    label: "workspace Rust tests",
+    share(args) {
+      const at = args.indexOf("--shard-index");
+      if (at < 0) return [undefined, args];
+      assert.equal(args[at + 2], "--shard-count");
+      return [`${args[at + 1]}/${args[at + 3]}`, args.toSpliced(at, 4)];
+    },
+  },
+  "durable-object-limits": {
+    label: "Durable Object SQLite limits",
+    share(args) {
+      const at = args.indexOf("--partition");
+      if (at < 0) return [undefined, args];
+      return [args[at + 1].replace(/^hash:/, ""), args.toSpliced(at, 2)];
+    },
+  },
+};
+
+/** Fail unless a suite's shards together run exactly what its single job runs, each test once. */
+function assertSameRustTests(name, partitions) {
+  const { label, share } = rustShares[name];
+  const split = (partition) => {
+    const tests = partition.filter((item) => item.label === label);
+    assert.equal(tests.length, 1, `${name} must run "${label}" once per job`);
+    const [part, args] = share(tests[0].args);
+    return {
+      part,
+      // Everything but the share: command, arguments, environment and checks.
+      tests: { ...tests[0], args },
+      others: partition.filter((item) => item !== tests[0]),
+    };
+  };
+  const whole = split(partitions[name]);
+  const shards = rustSuiteShards[name].map((shard) => split(partitions[shard]));
+  assert.equal(whole.part, undefined, `${name} in one job must run every test`);
+  // Shares 1/n to n/n of one selection: Nextest puts each test in one of them.
+  assert.deepEqual(
+    shards.map(({ part }) => part),
+    shards.map((_, i) => `${i + 1}/${shards.length}`),
+  );
+  for (const { tests } of shards)
+    assert.deepEqual(tests, whole.tests, `${name} must select the same tests in both layouts`);
+  assert.deepEqual(
+    shards.flatMap(({ others }) => others),
+    whole.others,
+    `${name}'s shards must run its other commands once each`,
+  );
+}
+
+test("both layouts of a Rust suite run the same tests", () => {
+  assert.deepEqual(Object.keys(rustSuiteShards), Object.keys(rustShares));
+  for (const [name, shards] of Object.entries(rustSuiteShards)) {
+    assert.equal(shards.length, RUST_SHARDS);
+    assertSameRustTests(name, ciPartitions);
+
+    // The suite's job runs one layout or the other, each complete.
+    const { matrix } = workflowModel.jobs[ciPartitionJobs[name]].strategy;
+    assert.deepEqual(rustLayouts(matrix.partition), { split: shards, whole: [name] });
+
+    // It catches a command or a test selection that only one layout has.
+    const extra = { ...ciPartitions[name][0], label: "planted", args: ["planted"] };
+    for (const partition of [name, ...shards]) {
+      const [tests, ...others] = ciPartitions[partition];
+      for (const planted of [
+        [tests, ...others, extra],
+        [{ ...tests, args: [...tests.args, "--exclude", "jazz-text"] }, ...others],
+        [{ ...tests, env: { PLANTED: "1" } }, ...others],
+        others,
+      ])
+        assert.throws(
+          () => assertSameRustTests(name, { ...ciPartitions, [partition]: planted }),
+          assert.AssertionError,
+          `${partition} drifted unnoticed`,
+        );
     }
-    // CI has exactly these shards, and no further one.
-    assert.deepEqual(
-      Object.keys(ciPartitionJobs).filter((partition) => partition.startsWith(`${name}-`)),
-      shards.map((_, i) => `${name}-${i + 1}`),
-    );
   }
+  // Running everything locally runs each suite once, not once per layout.
+  const all = planFor({ mode: "ci-equivalent" });
+  for (const { label } of Object.values(rustShares))
+    assert.equal(all.filter((item) => item.label === label).length, 1);
 });
 
 test("Rust partition runs the NAPI and wasm encryption tests", () => {

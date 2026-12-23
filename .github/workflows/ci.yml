@@ -102,6 +102,7 @@ jobs:
       # Keep ordinary GitHub caches without attempting credentialed cross-ref reads.
       trusted-cache: ${{ github.event_name != 'push' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-group/') }}
       sccache-write: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/merge-group/')) }}
+      split-rust: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/merge-group/') }}
       # Ready PRs get lint and typecheck only; the Review Loop proves them with
       # the full suite on a merge-group/* push. Drafts run nothing.
       scope: ${{ github.event_name != 'pull_request' && 'full' || github.base_ref == 'release' && 'full' || github.event.pull_request.draft && 'none' || 'fast' }}
