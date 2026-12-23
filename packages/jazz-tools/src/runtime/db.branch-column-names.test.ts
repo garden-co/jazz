@@ -20,7 +20,7 @@ afterEach(() => cleanUpTestApp(cleanups));
 /** Write a row on `main` and edit it on `draft`, and read both. */
 async function branch(db: Db, docs: any, column: string) {
   const row = { [column]: "main", body: "a" };
-  const { id } = await db.insert(docs, row, { branch: "main" }).wait(GLOBAL);
+  const { id }: any = await db.insert(docs, row, { branch: "main" }).wait(GLOBAL);
   const draft = { branch: "draft", base: "main" } as const;
   await db.update(docs, id, { body: "b" }, draft).wait(GLOBAL);
   expect(await db.all(docs, { branch: "main" })).toMatchObject([row]);
