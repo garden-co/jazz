@@ -1685,13 +1685,21 @@ impl Schema {
                 })
                 .collect();
             if let Some(stored) = physical.tables.get(&table.stored) {
-                // A column a lens added keeps the lens's default in the
-                // store (its DDL default), though the schema declares none.
                 for column in &mut view.columns {
+                    let Some(stored) = stored.column(&column.stored) else {
+                        continue;
+                    };
+                    // A text merge any admitted version declares applies,
+                    // though the current one, a server core's genesis say,
+                    // was made before it.
+                    if !latest_only.contains(&table.stored) {
+                        column.join_text_merge(stored);
+                    }
+                    // A column a lens added keeps the lens's default in the
+                    // store (its DDL default), though the schema declares
+                    // none.
                     if column.default.is_none() {
-                        column.default = stored
-                            .column(&column.stored)
-                            .and_then(|stored| stored.default.clone());
+                        column.default = stored.default.clone();
                     }
                 }
                 for column in &stored.columns {

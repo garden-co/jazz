@@ -106,7 +106,9 @@ pub trait E2eeHooks {
         let _ = rows;
     }
 
-    /// Called before the host releases this client's refused transaction.
+    /// Called when the authority's refusal of this client's transaction is
+    /// applied, before another write is sealed, and again before the host
+    /// releases the refused transaction.
     fn transaction_refused(&self, _ops: &[crate::db::WireOp], _error: &Error) {}
 
     /// Open the rows of one read in place: decrypt each encrypted cell,

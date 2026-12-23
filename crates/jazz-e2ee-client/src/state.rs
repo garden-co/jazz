@@ -783,6 +783,9 @@ pub(crate) struct WatchedRows<K> {
     opening: Option<Vec<jazz::db::CurrentRow>>,
     /// The stream ended (rejected or closed).
     ended: bool,
+    /// What [`Self::take_in`] took off the stream and [`Self::changes`]
+    /// has not returned yet.
+    taken: (BTreeSet<K>, bool),
 }
 
 impl<K: Ord + Clone> WatchedRows<K> {
@@ -794,6 +797,7 @@ impl<K: Ord + Clone> WatchedRows<K> {
             keep_opening: false,
             opening: None,
             ended: false,
+            taken: (BTreeSet::new(), false),
         }
     }
 
@@ -839,9 +843,15 @@ impl<K: Ord + Clone> WatchedRows<K> {
         &mut self,
         owner: impl Fn(&jazz::db::CurrentRow) -> Option<K>,
     ) -> (BTreeSet<K>, bool) {
+        self.take_in(owner);
+        std::mem::take(&mut self.taken)
+    }
+
+    /// Takes in what the stream has now, for the next [`Self::changes`].
+    /// Whether that has something to return.
+    pub fn take_in(&mut self, owner: impl Fn(&jazz::db::CurrentRow) -> Option<K>) -> bool {
         use jazz::db::SubscriptionEvent;
-        let mut changed = BTreeSet::new();
-        let mut closed = false;
+        let (mut changed, mut closed) = std::mem::take(&mut self.taken);
         while let Some(event) = self.stream.try_next_event() {
             match event {
                 SubscriptionEvent::Delta {
@@ -902,7 +912,9 @@ impl<K: Ord + Clone> WatchedRows<K> {
                 }
             }
         }
-        (changed, closed)
+        let any = closed || !changed.is_empty();
+        self.taken = (changed, closed);
+        any
     }
 }
 
@@ -1269,7 +1281,8 @@ pub(crate) struct Creations {
     /// Roots staged in this run whose transaction may not have committed
     /// yet: a root absent from the store is not yet known to be lost.
     pub(crate) staged: BTreeSet<String>,
-    /// Refusals collected by the host before the unpublished key was settled.
+    /// Refusals of transactions that carried a root whose key is not settled
+    /// yet: no write is sealed under that key.
     pub(crate) refused: BTreeMap<String, jazz::db::Error>,
     /// Staged roots the database dropped (their write or transaction
     /// failed): the next write abandons them before anything seals under

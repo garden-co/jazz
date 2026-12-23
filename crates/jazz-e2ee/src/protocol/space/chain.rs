@@ -406,6 +406,11 @@ impl SpaceChain {
         if signers != prefix.signers || *accounts.stage_history() != prefix.stage {
             return Ok(None);
         }
+        // `accounts` names the creators of the roots ordered before the
+        // prefix's root only: without that root, no other can be checked.
+        if !ledger.address_roots().any(|root| *root == prefix.root) {
+            return Ok(None);
+        }
         let mut roots: Vec<_> = ledger.address_roots().collect();
         super::by_position_then_id(&mut roots);
         let mut pinned = false;
@@ -426,7 +431,7 @@ impl SpaceChain {
             .successors
             .last()
             .is_none_or(|tip| ledger.address_successors().any(|read| read == tip));
-        if !pinned || !tip_read {
+        if !tip_read {
             return Ok(None);
         }
         let mut chain = Self {

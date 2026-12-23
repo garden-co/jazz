@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use jazz::db::{CurrentRow, Error, ErrorCode, WireOp, WireWrite};
+use jazz::db::{CurrentRow, Error, ErrorCode, Reason, WireOp, WireWrite};
 use jazz::e2ee::{
     E2eeDeclarations, E2eeHooks, E2eeRefusal, EpochSetId, MergeCell, OpenOutcome, QueryPlan,
     ReadSite, Residual, ResidualPred, SealError, StreamSealer, StreamTarget, Unreadable,
@@ -313,11 +313,12 @@ pub(crate) fn waits_for_rotation(shared: &Shared, keys: &KeyState, address: &Spa
 }
 
 /// The key a write to `address` seals under, or the reason it cannot yet
-/// (protocol §3.2, §5.1). The key of a root whose staging was `dropped` is
-/// not used: the runtime abandons that creation first.
+/// (protocol §3.2, §5.1). The key of a root whose staging was `dropped`, or
+/// whose transaction was `refused`, is not used: the runtime abandons or
+/// settles that creation first.
 pub(crate) fn write_key<'k>(
     keys: &'k KeyState,
-    dropped: &BTreeSet<String>,
+    creations: &crate::state::Creations,
     address: &SpaceAddress,
 ) -> Result<WriteKey<'k>, SealError> {
     let space = || db_address(address);
@@ -327,9 +328,24 @@ pub(crate) fn write_key<'k>(
     {
         WriteChoice::Key(key)
             if matches!(key.mark(), KeyMark::Unpublished { .. })
-                && dropped.contains(key.root_id()) =>
+                && creations.dropped.contains(key.root_id()) =>
         {
             Err(SealError::Pending(E2eeRefusal::NeedsKey { space: space() }))
+        }
+        // The transaction that carried the root was refused, and the
+        // runtime settles the creation before the next attempt. Only a
+        // refusal of the root itself stops automatic creation.
+        WriteChoice::Key(key)
+            if matches!(key.mark(), KeyMark::Unpublished { .. })
+                && let Some(error) = creations.refused.get(key.root_id()) =>
+        {
+            Err(SealError::Pending(
+                if error.reason == Some(Reason::AuthorizationDenied) {
+                    E2eeRefusal::SpacePending { space: space() }
+                } else {
+                    E2eeRefusal::NeedsKey { space: space() }
+                },
+            ))
         }
         WriteChoice::Key(key) => Ok(key),
         WriteChoice::NeedsKey => Err(SealError::Pending(E2eeRefusal::NeedsKey { space: space() })),
@@ -523,7 +539,7 @@ impl E2eeHooks for Hooks {
             self.check_rotation(&address)?;
         }
         let keys = self.shared.keys.borrow();
-        let key = write_key(&keys, &self.shared.creations.borrow().dropped, &address)?;
+        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
         let catalogue = keys
             .catalogue
             .as_ref()
@@ -639,7 +655,7 @@ impl E2eeHooks for Hooks {
             .ok_or_else(|| SealError::Refused(rejected("an encrypted write names its space")))?;
         let address = Self::address(&keys, self.plan(table).expect("sealed table"), &id)
             .map_err(SealError::Refused)?;
-        let key = write_key(&keys, &self.shared.creations.borrow().dropped, &address)?;
+        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
         if key.root_id() != root {
             return Err(SealError::Refused(rejected(
                 "the space root changed during the upload",
@@ -1208,7 +1224,7 @@ impl E2eeHooks for Hooks {
             .map_err(SealError::Refused)?;
         self.check_rotation(&address)?;
         let keys = self.shared.keys.borrow();
-        let key = write_key(&keys, &self.shared.creations.borrow().dropped, &address)?;
+        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
         let catalogue = keys
             .catalogue
             .as_ref()
