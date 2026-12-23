@@ -705,11 +705,16 @@ pub enum Reason {
     /// updated, deleted, restored or re-created (code `WriteRejected`,
     /// SPEC 4 §4.11).
     RowErased,
+    /// This store refused to send a write again, or to pass it on, and does
+    /// not know whether its server applied it before (code `WriteRejected`,
+    /// SPEC 4 §4.3). Unlike after any other rejection, the write may be in
+    /// place: read the row before making it again.
+    OutcomeUnknown,
 }
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 24] = [
+    pub const ALL: [Reason; 25] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -734,6 +739,7 @@ impl Reason {
         Reason::Malformed,
         Reason::BaseTruncated,
         Reason::RowErased,
+        Reason::OutcomeUnknown,
     ];
 
     /// The stable name of this reason: snake_case, except the E2EE
@@ -771,6 +777,7 @@ impl Reason {
             Reason::Malformed => "malformed",
             Reason::BaseTruncated => "base_truncated",
             Reason::RowErased => "row_erased",
+            Reason::OutcomeUnknown => "outcome_unknown",
         }
     }
 

@@ -3353,7 +3353,7 @@ pub struct MutationError {
     pub message: String,
     /// TS's code (`MutationErrorEvent.code`): `permission_denied`,
     /// `serialization_conflict`, `transaction_conflict`,
-    /// `client_clock_too_far_ahead` or `write_rejected`.
+    /// `client_clock_too_far_ahead`, `outcome_unknown` or `write_rejected`.
     pub code: String,
     /// TS's readable reason (`MutationErrorEvent.reason`).
     pub reason: String,
