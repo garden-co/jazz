@@ -26,7 +26,7 @@ const run = (cmd, args) => execFileSync(cmd, args, { cwd: root, env, stdio: "inh
 /**
  * `--wasm-opt-level O1` swaps only the final wasm-opt level, for merge-group
  * CI's Durable Object tests: -Oz is two serial whole-module passes and ~3.5
- * minutes there (-O1: ~16 s). Same Rust, same fat LTO. Everything that ships
+ * minutes there with binaryen 117 (-O1: ~16 s). Same Rust, same fat LTO. Everything that ships
  * or gates a release is the default -Oz build: build-jazz-packages.yml and
  * nightly run the full Durable Object suite on it. The level is recorded in
  * pkg/build.json (not in the npm tarball), which the release smoke test
