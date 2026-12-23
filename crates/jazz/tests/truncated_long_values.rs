@@ -21,9 +21,14 @@ use jazz::db::{
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
-use jazz::tools::{ColumnMergeStrategy, ColumnType, SchemaBuilder, TableName, TableSchemaBuilder};
+use jazz::tools::{
+    CmpOp, ColumnMergeStrategy, ColumnType, PolicyExpr, PolicyValue, SchemaBuilder, TableName,
+    TablePolicies, TableSchemaBuilder,
+};
 
-use crate::common::{allow_all_policies, compile_schema, duplex_transport::duplex};
+use crate::common::{
+    allow_all_policies, compile_schema, duplex_transport::duplex, read_and_allow_all_writes,
+};
 
 /// A mark some versions have, to look for in the file.
 const MARK: &str = "#REPLACED#";
@@ -41,6 +46,10 @@ const BODIES: [Body; 3] = [Body::Text, Body::MergedText, Body::Bytes];
 
 /// `notes(body, n)` and `copies(body, n)`, full history.
 fn config(node: u8, author: AuthorSubject, kind: Body) -> DbConfig {
+    config_with(node, author, kind, allow_all_policies())
+}
+
+fn config_with(node: u8, author: AuthorSubject, kind: Body, policies: TablePolicies) -> DbConfig {
     let table = |name: &str| {
         let ty = match kind {
             Body::Bytes => ColumnType::Bytea,
@@ -49,7 +58,7 @@ fn config(node: u8, author: AuthorSubject, kind: Body) -> DbConfig {
         TableSchemaBuilder::new(name)
             .column("body", ty)
             .column("n", ColumnType::BigInt)
-            .policies(allow_all_policies())
+            .policies(policies.clone())
     };
     let mut schema = SchemaBuilder::new()
         .table(table("notes"))
@@ -1055,8 +1064,8 @@ fn a_read_worker_of_a_reopened_store_reads_new_notes() {
 
 /// A note's history is truncated; then an edit takes a passage out, which
 /// the text had from the start or got by an edit; then the history is
-/// truncated again. Only the note as it reads now is left: the passage is
-/// nowhere in the store, and a read worker answers without it.
+/// truncated again. The note reads as it does now, from the store and
+/// through a read worker.
 #[test]
 fn a_truncation_after_an_edit_keeps_only_the_current_text() {
     for from_the_start in [true, false] {
@@ -1088,6 +1097,88 @@ fn a_truncation_after_an_edit_keeps_only_the_current_text() {
         drop((pool, db));
         assert!(read_from(&server_at(&path), "notes", 1) == Some(note));
     }
+}
+
+/// Alice builds an edit on a version offline, which a truncation removes.
+/// She is told so if she may read the note; otherwise the refusal has no
+/// reason, as without a truncation.
+#[test]
+fn a_refused_edit_gives_its_reason_to_a_writer_who_reads_the_row() {
+    for (n, reason) in [(0, Some(Reason::BaseTruncated)), (1, None)] {
+        let rules = read_and_allow_all_writes(PolicyExpr::Cmp {
+            column: "n".to_owned(),
+            op: CmpOp::Eq,
+            value: PolicyValue::Literal(jazz::tools::Value::BigInt(0)),
+        });
+        let open = |node, who| {
+            let config = config_with(node, who, Body::Text, rules.clone());
+            block_on(Db::open(config)).unwrap()
+        };
+        let server = open(0, AuthorSubject::SYSTEM);
+        block_on(server.set_authority()).unwrap();
+        let alice = open(1, user(1));
+        alice.track_upstream_rejections();
+        join(&server, &alice, user(1));
+        let _view = subscribe(&alice);
+        let note = text(29, LONG);
+        insert_into(&alice, "notes", Body::Text, 1, &note);
+        pump(&server, &[&alice]);
+        set_in(
+            &alice,
+            "notes",
+            Body::Text,
+            1,
+            &with(&note, 500, "(offline)"),
+        );
+
+        set_in(&server, "notes", Body::Text, 1, &with(&note, 90, "(bob)"));
+        block_on(server.update(
+            "notes",
+            row(1),
+            BTreeMap::from([("n".to_owned(), Value::I64(n))]),
+            Default::default(),
+        ))
+        .unwrap();
+        settle(&server);
+        truncate(&server, 1);
+        join(&server, &alice, user(1));
+        pump(&server, &[&alice]);
+        let refused = alice.take_upstream_rejections();
+        assert_eq!(refused.len(), 1);
+        assert_eq!(refused[0].error.code, ErrorCode::WriteRejected);
+        assert_eq!(refused[0].error.reason, reason);
+    }
+}
+
+/// A note is truncated, deleted and truncated again, then restored and
+/// truncated again. Each truncation after a deletion or a restoration keeps
+/// one version besides its own.
+#[test]
+fn a_truncation_after_a_deletion_or_a_restoration_keeps_one_other_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("jazz.sqlite");
+    let db = server_at(&path);
+    let note = text(32, LONG);
+    insert_into(&db, "notes", Body::Text, 1, &note);
+    set_in(&db, "notes", Body::Text, 1, &with(&note, 90, "(edit)"));
+    settle(&db);
+    let kept = || -> i64 {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM notes__h", [], |row| row.get(0))
+            .unwrap()
+    };
+    truncate(&db, 1);
+    assert_eq!(kept(), 1);
+    block_on(db.delete("notes", row(1), Default::default())).unwrap();
+    settle(&db);
+    truncate(&db, 1);
+    assert_eq!(kept(), 1);
+    block_on(db.restore("notes", row(1), None, Default::default())).unwrap();
+    settle(&db);
+    truncate(&db, 1);
+    assert_eq!(kept(), 1);
+    assert!(read_from(&db, "notes", 1) == Some(with(&note, 90, "(edit)")));
 }
 
 /// A row is given the shared text and an edit the truncated row had, after

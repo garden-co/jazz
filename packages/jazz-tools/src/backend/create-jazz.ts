@@ -655,9 +655,8 @@ function streamCredentials(request: Request): string {
 }
 
 /**
- * How many parts a truncation or erasure may take. One is about 2 MB of
- * values or 10,000 rows looked at, so this is more than a Durable Object's
- * storage holds.
+ * The most parts a truncation or erasure may take. One is about 2 MB of
+ * values or 10,000 rows looked at.
  */
 const MAX_REMOVAL_PARTS = 10_000;
 
@@ -4474,7 +4473,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         if (++parts > MAX_REMOVAL_PARTS) {
           throw Object.assign(
             new Error(
-              `${name} failed (503): it isn't finished after ${MAX_REMOVAL_PARTS} requests to the core, and nothing is removed. Pass fewer ids, or try again later.`,
+              `${name} failed (503): it isn't finished after ${MAX_REMOVAL_PARTS} requests to the core, and nothing is removed. There is too much data to go through in one call.`,
             ),
             { status: 503 },
           );
