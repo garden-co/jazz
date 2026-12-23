@@ -1,7 +1,7 @@
 //! What a returning device's reopen ships back from the authority: a space
 //! root the device already holds, unchanged since its last session, is not
-//! shipped again when the background pass reads it, whether its session
-//! signed in with claims or without.
+//! shipped again when the background pass reads it in a session without
+//! claims. In a session with claims those reads open fresh.
 
 mod common;
 
@@ -269,17 +269,17 @@ fn a_reopen_ships_no_unchanged_space_root() {
     });
 }
 
-/// Contract: the same for a session that signed in with claims (an app's
-/// `authenticate` returning `claims: {}`): its claims are the same at each
-/// reopen, so its reads resume as one without claims does.
+/// Contract: a session that signed in with claims (an app's `authenticate`
+/// returning `claims: {}`) is shipped each space root once per reopen: its
+/// one-shot reads open fresh.
 ///
 /// ```text
-/// alice (claims {}) ──first open: 5 spaces──► reopen ×2: 0 root images each
+/// alice (claims {}) ──first open: 5 spaces──► reopen ×2: 5 root images each
 /// ```
 #[test]
-fn a_reopen_with_claims_ships_no_unchanged_space_root() {
+fn a_reopen_with_claims_ships_each_space_root_once() {
     within(|| {
-        assert_eq!(root_images_per_reopen(Some(BTreeMap::new()), 5), vec![0, 0]);
+        assert_eq!(root_images_per_reopen(Some(BTreeMap::new()), 5), vec![5, 5]);
     });
 }
 

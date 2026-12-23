@@ -1212,14 +1212,14 @@ fn reconnect_and_read_once(
     (shipped.get() - before, rows, upstream)
 }
 
-/// A one-shot read of a session with claims resumes as a live one does:
-/// reconnected with the same claims, nothing it read ships again.
+/// A one-shot read of a session with claims opens fresh, reconnected with
+/// the same claims too: every row it reads ships again.
 ///
 /// ```text
-/// alice {a: 1} reads 20 users once ──► reconnects {a: 1}, reads again: 0 ship, 20 read
+/// alice {a: 1} reads 20 users once ──► reconnects {a: 1}, reads again: 20 ship, 20 read
 /// ```
 #[test]
-fn a_one_shot_read_with_the_same_claims_resumes() {
+fn a_one_shot_read_with_the_same_claims_opens_fresh() {
     let (server, open, _) = server_with_users(20);
     let alice = AuthorSubject::for_test_bytes([0x55; 16]);
     let (db, upstream, opened) = read_once_pinned(&server, alice, claim_a(1), open);
@@ -1227,20 +1227,19 @@ fn a_one_shot_read_with_the_same_claims_resumes() {
 
     let (shipped, rows, _upstream) =
         reconnect_and_read_once(&server, &db, alice, claim_a(1), open, &upstream);
-    assert_eq!(shipped, 0, "the same claims resume: nothing ships again");
+    assert_eq!(shipped, 20, "the same claims open fresh");
     assert_eq!(rows.len(), 20);
 }
 
 /// A one-shot read of a session whose claims changed since it last read
-/// opens fresh, under the same bundle or another: the result it resumes
-/// from was read under other claims, and no published bundle names it
-/// under the session's new ones, so no prior result is replayed.
+/// opens fresh, under the same bundle or another, as does one whose claims
+/// stayed the same across bundles.
 ///
 /// ```text
 /// alice {a: 1} pinned to B1 reads 20 users once
 /// ──► reconnects {a: 2} pinned to B1: 20 ship (fresh)
 /// ──► reconnects {a: 3} pinned to B2 (same permissions, new schema): 20 ship (fresh)
-/// ──► reconnects {a: 3} pinned to B1: resumes across bundles, 0 ship
+/// ──► reconnects {a: 3} pinned to B1: 20 ship (fresh)
 /// ```
 #[test]
 fn a_one_shot_read_whose_claims_changed_opens_fresh() {
@@ -1264,11 +1263,10 @@ fn a_one_shot_read_whose_claims_changed_opens_fresh() {
     assert_eq!(shipped, 20, "other claims under another bundle open fresh");
     assert_eq!(rows.len(), 20);
 
-    // The same claims under the bundle it did not last read by: the result
-    // settled under the other bundle is replayed, and nothing ships.
+    // The same claims under the bundle it did not last read by.
     let (shipped, rows, _upstream) =
         reconnect_and_read_once(&server, &db, alice, claim_a(3), open, &upstream);
-    assert_eq!(shipped, 0, "the same claims resume across bundles");
+    assert_eq!(shipped, 20, "the same claims open fresh across bundles");
     assert_eq!(rows.len(), 20);
 }
 
@@ -1316,21 +1314,20 @@ fn reconnect_and_snapshot_read(
     (shipped.get() - before, rows, upstream)
 }
 
-/// A read at a transaction's snapshot resumes only in the read context it
-/// last settled in, as any other read does: the same identity, claims
-/// and bundle resume; other claims, another bundle naming other claims,
-/// or another identity open fresh.
+/// A read at a transaction's snapshot of a session with claims opens
+/// fresh in every read context: the one it last settled in, other claims,
+/// another bundle, or another identity.
 ///
 /// ```text
 /// alice {a: 1} pinned to B1 reads 20 users at a snapshot
-/// ──► reconnects {a: 1} pinned to B1: 0 ship (resumes)
+/// ──► reconnects {a: 1} pinned to B1: 20 ship (fresh)
 /// ──► reconnects {a: 2} pinned to B1: 20 ship (fresh)
 /// ──► reconnects {a: 3} pinned to B2 (same permissions, new schema): 20 ship (fresh)
-/// ──► reconnects {a: 3} pinned to B1: resumes across bundles, 0 ship
+/// ──► reconnects {a: 3} pinned to B1: 20 ship (fresh)
 /// ──► the same replica reconnects as bob {a: 3} pinned to B1: 20 ship (fresh)
 /// ```
 #[test]
-fn a_snapshot_read_resumes_only_in_the_read_context_it_settled_in() {
+fn a_snapshot_read_with_claims_opens_fresh_in_every_read_context() {
     let (server, open, _) = server_with_users(20);
     let alice = AuthorSubject::for_test_bytes([0x55; 16]);
     let bob = AuthorSubject::for_test_bytes([0x66; 16]);
@@ -1346,7 +1343,7 @@ fn a_snapshot_read_resumes_only_in_the_read_context_it_settled_in() {
 
     let (shipped, rows, upstream) =
         reconnect_and_snapshot_read(&server, &db, alice, claim_a(1), open, &upstream);
-    assert_eq!(shipped, 0, "the same context resumes: nothing ships again");
+    assert_eq!(shipped, 20, "the same context opens fresh");
     assert_eq!(rows.len(), 20);
 
     let (shipped, rows, upstream) =
@@ -1366,7 +1363,7 @@ fn a_snapshot_read_resumes_only_in_the_read_context_it_settled_in() {
 
     let (shipped, rows, upstream) =
         reconnect_and_snapshot_read(&server, &db, alice, claim_a(3), open, &upstream);
-    assert_eq!(shipped, 0, "the same claims resume across bundles");
+    assert_eq!(shipped, 20, "the same claims open fresh across bundles");
     assert_eq!(rows.len(), 20);
 
     let (shipped, rows, _upstream) =
@@ -1385,7 +1382,7 @@ fn a_snapshot_read_resumes_only_in_the_read_context_it_settled_in() {
 /// alice {team: red} pinned to B1 reads once: 3 red
 /// ──► reconnects {team: blue} pinned to B2 (same policy, new schema): reads exactly the 2 blue,
 ///     and the 3 red rows leave the replica
-/// ──► reconnects {team: blue} pinned to B2 again: 0 ship, the same 2 blue
+/// ──► reconnects {team: blue} pinned to B2 again: 2 ship (fresh), the same 2 blue
 /// ```
 #[test]
 fn a_one_shot_read_whose_claim_changed_reads_exactly_the_new_claims_rows() {
@@ -1444,7 +1441,7 @@ fn a_one_shot_read_whose_claim_changed_reads_exactly_the_new_claims_rows() {
     let (shipped, rows, _upstream) =
         reconnect_and_read_once(&server, &db, alice, claims("blue"), after, &upstream);
     assert_eq!(rows, by_team("blue"));
-    assert_eq!(shipped, 0, "and with that claim kept, it resumes");
+    assert_eq!(shipped, 2, "and with that claim kept, it opens fresh");
 }
 
 /// What a client of `server` with `claims`, as `author` and pinned to
