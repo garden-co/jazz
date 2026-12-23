@@ -273,6 +273,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         });
     }
     // Every version reads its current row's deletion (see
@@ -289,6 +290,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         });
     }
     versions
