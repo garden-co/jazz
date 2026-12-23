@@ -13,8 +13,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use jazz::db::{
-    Db, FileOptions, FrameJoiner, ReadOpts, ReadTier, SyncMessage, Transport, TransportError,
-    block_on, encode_frames_for_peer,
+    Db, FileOptions, FrameJoiner, ReadOpts, ReadTier, Reason, SyncMessage, Transport,
+    TransportError, block_on, encode_frames_for_peer,
 };
 use jazz::ids::AuthorSubject;
 use jazz::query::Query;
@@ -221,6 +221,237 @@ fn edits_made_offline_apply_through_an_edge_that_stored_the_value_fresh() {
                 assert!(read_from(db, "notes", 1).as_ref() == Some(&note), "{case}");
             }
         }
+    }
+}
+
+/// A tab has an edit it has not sent when the backend truncates the note's
+/// history: over the note as it is, or over a version that the truncation
+/// removes, so that the edit is refused. Once it settles, the tab and its
+/// edge have the note stored fresh, also when the tab closes in between, and when another
+/// note was given the same text.
+///
+/// ```
+/// tab ──► edge ──► server (truncate)
+/// ```
+#[test]
+fn a_replica_with_an_unsent_edit_stores_the_value_fresh_once_it_settles() {
+    for kind in BODIES {
+        for (shared, reopened, theirs) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let case = format!("{kind:?}, shared {shared}, reopened {reopened}, theirs {theirs}");
+            let dir = tempfile::tempdir().unwrap();
+            let paths = ["edge", "tab"].map(|name| dir.path().join(name));
+            let server = server(kind);
+            let edge = replica(&paths[0], 5, AuthorSubject::SYSTEM, kind);
+            let mut tab = replica(&paths[1], 6, user(1), kind);
+            join(&server, &edge, AuthorSubject::SYSTEM);
+            join(&edge, &tab, user(1));
+            let mut view = subscribe(&tab);
+            let sync = |tab: &Db| {
+                for _ in 0..3 {
+                    pump(&edge, &[tab]);
+                    pump(&server, &[&edge]);
+                }
+                pump(&edge, &[tab]);
+            };
+            let note = text(24, LONG);
+            let notes: &[u32] = if shared { &[1, 2] } else { &[1] };
+            for n in notes {
+                insert_into(&tab, "notes", kind, *n, &note);
+            }
+            sync(&tab);
+            for body in [with(&note, 500, MARK), note.clone()] {
+                for n in notes {
+                    set_in(&tab, "notes", kind, *n, &body);
+                }
+                sync(&tab);
+            }
+
+            let own = with(&note, 4000, "(own)");
+            set_in(&tab, "notes", kind, 1, &own);
+            if theirs {
+                set_in(&server, "notes", kind, 1, &with(&note, 90, "(theirs)"));
+                settle(&server);
+            }
+            for n in notes {
+                truncate(&server, *n);
+            }
+            if reopened {
+                drop(view);
+                drop(tab);
+                tab = replica(&paths[1], 6, user(1), kind);
+                join(&edge, &tab, user(1));
+                view = subscribe(&tab);
+            }
+            sync(&tab);
+            sync(&tab);
+            for path in &paths {
+                assert_eq!(tables_with_mark(path), Vec::<String>::new(), "{case}");
+            }
+            let expected = read_from(&server, "notes", 1).unwrap();
+            assert!(theirs || expected == own, "{case}");
+            for db in [&edge, &tab] {
+                assert!(
+                    read_from(db, "notes", 1).as_ref() == Some(&expected),
+                    "{case}"
+                );
+            }
+            let after = with(&expected, 60_000, "(after)");
+            set_in(&tab, "notes", kind, 1, &after);
+            sync(&tab);
+            // With a later version on the server, the truncation removed the
+            // one the tab's edit was built on.
+            let refused = tab.take_upstream_rejections().len();
+            assert_eq!(refused, usize::from(theirs), "{case}");
+            assert!(
+                read_from(&server, "notes", 1).as_ref() == Some(&after),
+                "{case}"
+            );
+            drop(view);
+        }
+    }
+}
+
+/// Bob edits a note offline that has no edits yet, while the server edits
+/// it too. All arrive, and then the history is truncated: his replica has
+/// the note stored fresh, without the edits only it held.
+#[test]
+fn a_replica_with_edits_made_at_the_same_time_stores_the_value_fresh() {
+    for kind in BODIES {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bob.sqlite");
+        let server = server(kind);
+        let bob = replica(&path, 2, user(2), kind);
+        join(&server, &bob, user(2));
+        let _view = subscribe(&bob);
+        let note = text(27, LONG);
+        for n in [1, 2] {
+            insert_into(&server, "notes", kind, n, &note);
+        }
+        pump(&server, &[&bob]);
+        for body in [with(&note, 500, MARK), note.clone()] {
+            set_in(&bob, "notes", kind, 1, &body);
+        }
+        set_in(&server, "notes", kind, 1, &with(&note, 90, "(server)"));
+        pump(&server, &[&bob]);
+        truncate(&server, 1);
+        pump(&server, &[&bob]);
+        assert_eq!(tables_with_mark(&path), Vec::<String>::new(), "{kind:?}");
+        for n in [1, 2] {
+            assert!(read_from(&bob, "notes", n) == read_from(&server, "notes", n));
+        }
+        assert!(read_from(&bob, "notes", 2) == Some(note), "{kind:?}");
+    }
+}
+
+/// The server refuses an edit Bob made to a note, and then its history is
+/// truncated: his replica has the note stored fresh. So it does when the
+/// note had no edits before, and another note has the same text.
+#[test]
+fn a_replica_with_a_refused_edit_stores_the_value_fresh() {
+    let kind = Body::Text;
+    for edited_before in [true, false] {
+        let rules = allow_all_policies().with_update(
+            Some(PolicyExpr::Cmp {
+                column: "n".to_owned(),
+                op: CmpOp::Eq,
+                value: PolicyValue::Literal(jazz::tools::Value::BigInt(0)),
+            }),
+            PolicyExpr::True,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bob.sqlite");
+        let server = config_with(0, AuthorSubject::SYSTEM, kind, rules);
+        let server = block_on(Db::open(server)).unwrap();
+        block_on(server.set_authority()).unwrap();
+        let bob = replica(&path, 2, user(2), kind);
+        join(&server, &bob, user(2));
+        let _view = subscribe(&bob);
+        let note = text(25, LONG);
+        for n in [1, 2] {
+            insert_into(&server, "notes", kind, n, &note);
+        }
+        pump(&server, &[&bob]);
+        if edited_before {
+            edit_twice(&server, &[&bob], kind, 1, &note);
+        }
+        let closed = BTreeMap::from([("n".to_owned(), Value::I64(1))]);
+        block_on(server.update("notes", row(1), closed, Default::default())).unwrap();
+        pump(&server, &[&bob]);
+
+        set_in(&bob, "notes", kind, 1, &with(&note, 4000, MARK));
+        pump(&server, &[&bob]);
+        assert_eq!(bob.take_upstream_rejections().len(), 1);
+        truncate(&server, 1);
+        pump(&server, &[&bob]);
+        // Bob's app can still look at the refused edit itself.
+        assert_eq!(
+            tables_with_mark(&path),
+            ["_jazz_rejected_deltas"],
+            "edited before: {edited_before}"
+        );
+        for n in [1, 2] {
+            assert!(read_from(&bob, "notes", n).as_ref() == Some(&note));
+        }
+    }
+}
+
+/// A tab puts a note's earlier text back offline, while the backend
+/// truncates the note's history and the edge takes that in. The edit reuses
+/// content of a version that is gone: it is refused with a reason, as on
+/// the server, and tab and edge have the note as the server does. Another
+/// edit then applies.
+#[test]
+fn an_edit_reusing_a_removed_version_is_refused_through_an_edge() {
+    for kind in BODIES {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["edge", "tab"].map(|name| dir.path().join(name));
+        let server = server(kind);
+        let edge = replica(&paths[0], 5, AuthorSubject::SYSTEM, kind);
+        let tab = replica(&paths[1], 6, user(1), kind);
+        join(&server, &edge, AuthorSubject::SYSTEM);
+        join(&edge, &tab, user(1));
+        let _views = (subscribe(&edge), subscribe(&tab));
+        let sync = || {
+            for _ in 0..3 {
+                pump(&edge, &[&tab]);
+                pump(&server, &[&edge]);
+            }
+            pump(&edge, &[&tab]);
+        };
+        let first = text(26, LONG);
+        insert_into(&server, "notes", kind, 1, &first);
+        sync();
+        let mut note = first.clone();
+        for at in [500, 60_000] {
+            note = with(&note, at, "(typed)");
+            set_in(&server, "notes", kind, 1, &note);
+            sync();
+        }
+
+        set_in(&tab, "notes", kind, 1, &first);
+        truncate(&server, 1);
+        pump(&server, &[&edge]);
+        join(&edge, &tab, user(1));
+        sync();
+        let refused = tab.take_upstream_rejections();
+        assert_eq!(refused.len(), 1, "{kind:?}");
+        assert_eq!(refused[0].error.reason, Some(Reason::BaseTruncated));
+        for db in [&server, &edge, &tab] {
+            assert!(
+                read_from(db, "notes", 1).as_ref() == Some(&note),
+                "{kind:?}"
+            );
+        }
+        note = with(&note, 9_000, "(after)");
+        set_in(&tab, "notes", kind, 1, &note);
+        sync();
+        assert!(read_from(&server, "notes", 1) == Some(note), "{kind:?}");
     }
 }
 

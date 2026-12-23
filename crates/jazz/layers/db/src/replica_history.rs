@@ -51,38 +51,66 @@ pub(crate) struct Tidy {
     /// The connection's count of changed rows when other writes had come in
     /// between a search: the next one starts once a tick finds no more.
     disturbed: Option<u64>,
+    /// Epochs trimmed as far as a row's unsent edits allow, with that row:
+    /// they stay queued until these settle.
+    held: BTreeMap<i64, (String, RowUuid)>,
     /// Ticks spent waiting for a row's chunks.
     waited: HashMap<Key, u32>,
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
-    /// Row `row` is about to lose versions: note the epochs whose last edit
-    /// one of them applies: no other has edits to trim.
+    /// Row `row` is about to lose versions: note the epochs they name.
     pub(crate) async fn note_epochs(&self, table: &str, row: RowUuid) -> Result<(), Error> {
         if self.authority.get() {
             return Ok(());
         }
-        for epoch in self.ending_in(table, row).await? {
-            self.tidy
-                .borrow_mut()
-                .epochs
-                .insert(epoch, (table.to_owned(), row));
+        let named = self.epochs_of(table, row).await?;
+        let mut tidy = self.tidy.borrow_mut();
+        for epoch in named.into_keys() {
+            tidy.epochs.insert(epoch, (table.to_owned(), row));
         }
         Ok(())
     }
 
-    /// The epochs whose last edit a version of row `row` applies.
-    async fn ending_in(&self, table: &str, row: RowUuid) -> Result<Vec<i64>, Error> {
-        let mut ending = Vec::new();
-        for (epoch, (_, most)) in self.epochs_of(table, row).await? {
-            if most > 0
-                && let Some((_, count)) = self.epoch_state(epoch).await?
-                && most >= count
-            {
-                ending.push(epoch);
+    /// Whether row `row` applies the last edit of `epoch`: then the epoch
+    /// has none to trim.
+    async fn ends_in(&self, epoch: i64, (table, row): &(String, RowUuid)) -> Result<bool, Error> {
+        let Some((_, count)) = self.epoch_state(epoch).await? else {
+            return Ok(false);
+        };
+        let named = self.epochs_of(table, *row).await?;
+        Ok(named.get(&epoch).is_some_and(|(_, most)| *most >= count))
+    }
+
+    fn has_unsent(&self, (table, row): &(String, RowUuid)) -> bool {
+        self.pending_on_row(&(table.clone(), *row, Vec::new()))
+    }
+
+    /// Which of `epochs` a row with unsent edits names, each with one of
+    /// those rows: once these settle, the epoch can have edits to trim
+    /// again. `work` found the rows that name them.
+    async fn named_by_unsent(
+        &self,
+        epochs: &BTreeSet<i64>,
+        work: &RowRemoval,
+    ) -> Result<BTreeMap<i64, (String, RowUuid)>, Error> {
+        let rows: Vec<(String, RowUuid)> = if work.counts_only() {
+            self.client()
+                .map(|client| client.pending.borrow().rows().cloned().collect())
+                .unwrap_or_default()
+        } else {
+            let unsent = work.found_rows().filter(|row| self.has_unsent(row));
+            unsent.cloned().collect()
+        };
+        let mut named = BTreeMap::new();
+        for row in rows {
+            for epoch in self.epochs_of(&row.0, row.1).await?.into_keys() {
+                if epochs.contains(&epoch) {
+                    named.insert(epoch, row.clone());
+                }
             }
         }
-        Ok(ending)
+        Ok(named)
     }
 
     /// Row `row` arrived with a history floor: note it.
@@ -117,7 +145,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let mut shared = Vec::new();
         for (epoch, from) in epochs {
-            if self.epoch_state(epoch).await?.is_some() {
+            // With its last edit in an accepted version that stays as it is,
+            // it has nothing to trim until the row loses that version, and
+            // is noted then.
+            let rewritten = queue
+                .iter()
+                .any(|(table, row, _)| (table, row) == (&from.0, &from.1));
+            if self.epoch_state(epoch).await?.is_some()
+                && (rewritten || self.has_unsent(&from) || !self.ends_in(epoch, &from).await?)
+            {
                 shared.push((epoch, from));
             }
         }
@@ -396,13 +432,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             self.tidy.borrow_mut().queued = Some(false);
             return Ok(false);
         }
+        let mut held = std::mem::take(&mut self.tidy.borrow_mut().held);
+        held.retain(|_, row| self.has_unsent(row));
         let mut work = RowRemoval::new(Removal::Truncate, "", &[]);
         let mut epochs = BTreeSet::new();
         for (epoch, table, row) in queued {
-            epochs.insert(epoch);
-            if let Ok(row) = <[u8; 16]>::try_from(row.as_slice()) {
-                work.found(table, RowUuid::from_bytes(row));
+            let Ok(row) = <[u8; 16]>::try_from(row.as_slice()) else {
+                continue;
+            };
+            let from = (table, RowUuid::from_bytes(row));
+            if held.contains_key(&epoch) {
+                continue;
             }
+            if self.has_unsent(&from) && self.ends_in(epoch, &from).await? {
+                held.insert(epoch, from);
+                continue;
+            }
+            epochs.insert(epoch);
+            work.found(from.0, from.1);
+        }
+        self.tidy.borrow_mut().held = held;
+        if epochs.is_empty() {
+            return Ok(false);
         }
         // Often no other row names them.
         self.trim_queued(epochs, work, false).await
@@ -427,7 +478,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let trimmed = self
                     .trim_epochs(epochs.clone(), &mut work, &mut unaccounted)
                     .await?;
-                for epoch in &epochs {
+                let held = self.named_by_unsent(&epochs, &work).await?;
+                for epoch in epochs.iter().filter(|epoch| !held.contains_key(*epoch)) {
                     self.exec(
                         "DELETE FROM _jazz_lv_tidy_epoch WHERE id = ?1",
                         crate::storage::params![*epoch],
@@ -435,12 +487,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .await
                     .map_err(storage)?;
                 }
-                Ok::<_, Error>(trimmed)
+                Ok::<_, Error>((trimmed, held))
             })
             .await;
         match trimmed {
-            Ok(trimmed) => {
+            Ok((trimmed, held)) => {
                 self.chunks.trimmed(&trimmed);
+                self.tidy.borrow_mut().held.extend(held);
                 Ok(true)
             }
             Err(error) if unaccounted => {

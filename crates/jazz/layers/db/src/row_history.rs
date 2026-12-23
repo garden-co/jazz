@@ -246,6 +246,15 @@ impl RowRemoval {
         self.holders.insert((table, row));
     }
 
+    /// Whether the search found too many rows to read again.
+    pub(crate) fn counts_only(&self) -> bool {
+        self.holders.len() > HOLDERS
+    }
+
+    pub(crate) fn found_rows(&self) -> impl Iterator<Item = &(String, RowUuid)> {
+        self.holders.iter()
+    }
+
     /// Look for the rows that name one of `epochs`.
     pub(crate) fn search_for(&mut self, epochs: &BTreeSet<i64>) {
         self.shared.extend(epochs);
@@ -1072,7 +1081,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .iter()
             .map(|row| (work.stored.clone(), *row))
             .collect();
-        if work.holders.len() > HOLDERS {
+        if work.counts_only() {
             // A row that names one and was written since may have been
             // counted as it was. A cell that went leaves the count too high.
             // A replica takes in versions below its position: there no write

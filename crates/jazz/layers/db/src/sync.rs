@@ -2557,6 +2557,14 @@ impl PendingQueue {
             .flatten()
     }
 
+    /// The rows (by stored table and id) that pending commits write.
+    pub(crate) fn rows(&self) -> impl Iterator<Item = &(String, RowUuid)> {
+        self.by_id
+            .iter()
+            .filter(|(_, txs)| !txs.is_empty())
+            .map(|(row, _)| row)
+    }
+
     fn get_mut(&mut self, tx: u64) -> Option<&mut Pending> {
         self.commits.get_mut(&tx)
     }
@@ -9847,6 +9855,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             if requested || crate::large::has_parent(&self.conn, &request.object_hash).await? {
                 crate::large::install_fetched(&self.conn, &self.chunks, &request, node.bytes)
                     .await?;
+                crate::large::reclaim_unnamed(&self.conn, &request.object_hash).await?;
             }
         }
         let parked = self
