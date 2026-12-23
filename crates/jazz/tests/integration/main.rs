@@ -409,6 +409,8 @@ mod transaction_handles;
 mod transaction_policy_exists;
 #[path = "../transaction_read_tiers.rs"]
 mod transaction_read_tiers;
+#[path = "../truncated_long_values.rs"]
+mod truncated_long_values;
 #[path = "../union_queries.rs"]
 mod union_queries;
 #[path = "../unit_using_evidence.rs"]

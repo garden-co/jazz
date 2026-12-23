@@ -116,7 +116,7 @@ pub use purge::DEFAULT_PURGE_HORIZON_MS;
 #[cfg(any(test, feature = "testing"))]
 pub use purge::purge_rows_walked_for_test;
 use row_history::row_erased;
-pub use row_history::{HistoryTruncation, RowErasure};
+pub use row_history::{HistoryTruncation, Removed, RowErasure, RowRemoval};
 pub use sync::{
     AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner,
@@ -2398,6 +2398,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         crate::large::open_offload(&conn, &chunks).await?;
+        chunks.note_epoch_ids(&conn).await?;
         // Nodes a transaction writes stay cached until it ends: until then
         // the reader connection cannot see them.
         let committed = chunks.clone();
@@ -9951,6 +9952,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         } else if let Some(possession) = &possession
             && !crate::large::possessed(&self.conn, &self.chunks, large, possession).await?
         {
+            if possession.rewritten {
+                return Err(row_history::chunk_truncated(&column.name));
+            }
             // Answered as for absent nodes: no oracle for what this store
             // holds for others (SPEC 19.9).
             return Err(rejected(format!(
@@ -10035,6 +10039,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if large.byte_length <= inline_max as u64 {
             let bytes = self.chunks.value_bytes(large).await?;
             return Ok(crate::large::inline_cell(large.kind, bytes));
+        }
+        // Edits made over an earlier form of the value can take a few bytes
+        // more over the form held here.
+        let base =
+            jazz_types::large_values::tail_base_lengths(large).map_err(crate::large::corrupt)?;
+        if !jazz_types::large_values::epoch::fits_epoch(
+            large.kind,
+            base.0,
+            base.1,
+            &large.edit_tail,
+        )
+        .map_err(crate::large::corrupt)?
+        {
+            return Ok(Sql::Integer(self.consolidated_cell(large).await?.0));
         }
         Ok(Sql::Integer(
             crate::large::intern(&self.conn, &self.chunks, large).await?,
@@ -12777,6 +12795,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     pub fn deferring_chunk_fetches(mut self) -> Db<Driver> {
         self.defer_fetches = true;
         self
+    }
+
+    /// Another handle on this store, reading by the same view, that defers
+    /// its fetches ([`Self::deferring_chunk_fetches`]).
+    pub fn deferring_handle(&self) -> Db<Driver> {
+        Db {
+            inner: self.inner.clone(),
+            view: self.view.clone(),
+            defer_fetches: true,
+            origin: None,
+        }
     }
 
     /// [`Self::governed_view`] for a session pinned to published bundle

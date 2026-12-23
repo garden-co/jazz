@@ -4104,6 +4104,31 @@ describe("createJazz", () => {
     });
   }, 60_000);
 
+  it("gives up on a truncation or erasure that a core never finishes", async () => {
+    let requests = 0;
+    const open: JazzProvider["open"] = async (context) => {
+      const core = await memory().open(context);
+      const handle: typeof core.handle = async (method, path, ...rest) => {
+        if (!/\/admin\/(history\/truncate|rows\/erase)$/.test(path))
+          return core.handle(method, path, ...rest);
+        requests++;
+        const body = JSON.stringify({ error: "part of the work is done", unfinished: true });
+        return { status: 503, headers: [], body: new TextEncoder().encode(body) };
+      };
+      return Object.assign(Object.create(core) as typeof core, { handle });
+    };
+    const jazz = createJazz({ app, permissions, store: { open } });
+    cleanups.push(() => jazz.close());
+    for (const call of ["truncateHistory", "eraseRows"] as const) {
+      requests = 0;
+      await expect(jazz[call](app.todos, [randomUUID()])).rejects.toMatchObject({
+        status: 503,
+        message: expect.stringMatching(/isn't finished after \d+ requests.*nothing is removed/),
+      });
+      expect(requests).toBeGreaterThan(1_000);
+    }
+  }, 60_000);
+
   it("erases a row and refuses every later write of it", async () => {
     const appId = randomUUID();
     const core = await startLocalJazzServer({ appId, inMemory: true });
