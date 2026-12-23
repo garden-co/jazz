@@ -955,6 +955,75 @@ async fn account_admission_current(
     account_still_admitted(state, identity).await
 }
 
+/// What a live connection hears of changes to who it serves.
+struct ConnectionWatches {
+    /// The account of a connection that signed in itself.
+    account: Option<AuthorSubject>,
+    account_changes: AccountWatch,
+    /// A user session the backend stated: it watches session revocations
+    /// alone, and a device account's key too, which can be retired meanwhile.
+    session: Option<SessionRevocation>,
+    revocations: RevocationWatch,
+    stated_key_changes: AccountWatch,
+}
+
+impl ConnectionWatches {
+    /// Subscribe *before* the connection's admission checks.
+    fn subscribe(
+        account: Option<AuthorSubject>,
+        session: Option<SessionRevocation>,
+        state: &ServerState,
+    ) -> Self {
+        let stated_key_changes = match &state.accounts {
+            Some(registry)
+                if session
+                    .as_ref()
+                    .is_some_and(SessionRevocation::is_device_account) =>
+            {
+                AccountWatch::Registry(registry.subscribe())
+            }
+            _ => AccountWatch::Unaccounted,
+        };
+        Self {
+            account,
+            account_changes: AccountWatch::subscribe(account, state.accounts.as_ref()),
+            revocations: RevocationWatch::subscribe(session.clone(), state.accounts.as_ref()),
+            session,
+            stated_key_changes,
+        }
+    }
+
+    /// Whether the connection is still admitted: checked for each message.
+    async fn current(
+        &mut self,
+        state: &ServerState,
+    ) -> Result<(), super::accounts::AdmissionError> {
+        account_admission_current(state, self.account, &mut self.account_changes).await?;
+        stated_admission_current(
+            state,
+            self.session.as_ref(),
+            &mut self.revocations,
+            &mut self.stated_key_changes,
+        )
+        .await
+    }
+
+    /// The messages `frames` go out in, while the connection is still
+    /// admitted.
+    async fn outgoing(
+        &mut self,
+        state: &ServerState,
+        frames: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>, WireError> {
+        self.current(state)
+            .await
+            .map_err(|error| error.into_wire())?;
+        encode_ws_frame_batches(frames).map_err(|error| {
+            WireError::new(WireErrorCode::Internal, WireRetry::Never, error.to_string())
+        })
+    }
+}
+
 /// How long a new connection's peer may take to send its prelude and Hello.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Handshake {
@@ -1252,30 +1321,16 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
         "websocket negotiated"
     );
 
-    let account_identity =
-        matches!(admission.credential, WebSocketCredential::Session).then_some(admission.identity);
-    let mut account_changes = AccountWatch::subscribe(account_identity, state.accounts.as_ref());
+    // Subscribed before the checks below: a revocation concurrent with them
+    // must remain visible even if no application traffic arrives afterward.
+    let mut watches = ConnectionWatches::subscribe(
+        matches!(admission.credential, WebSocketCredential::Session).then_some(admission.identity),
+        admission.revocation.clone(),
+        &state,
+    );
     let mut activity_rx = core_server_shell.subscribe_activity();
-    // Subscribe before checking: a revocation concurrent with this check must
-    // remain visible even if no application traffic arrives afterward.
-    // A user session the backend stated watches session revocations alone,
-    // subscribed before its first check for the same reason.
-    let session_revocation = admission.revocation.clone();
-    let mut revocations =
-        RevocationWatch::subscribe(session_revocation.clone(), state.accounts.as_ref());
-    // A stated device account's key can be retired meanwhile.
-    let mut stated_key_changes = match &state.accounts {
-        Some(registry)
-            if session_revocation
-                .as_ref()
-                .is_some_and(SessionRevocation::is_device_account) =>
-        {
-            AccountWatch::Registry(registry.subscribe())
-        }
-        _ => AccountWatch::Unaccounted,
-    };
-    let admitted = match account_still_admitted(&state, account_identity).await {
-        Ok(()) => session_not_revoked(&state, session_revocation.as_ref()).await,
+    let admitted = match account_still_admitted(&state, watches.account).await {
+        Ok(()) => session_not_revoked(&state, watches.session.as_ref()).await,
         refused => refused,
     };
     if let Err(error) = admitted {
@@ -1354,8 +1409,8 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
             _ = &mut writer_terminal => break,
             // `jazz.revokeUser`, from any backend instance: an idle session
             // ends at once too, not on its next message.
-            wake = revocations.wake() => {
-                if let Err(error) = session_goes_on(&state, session_revocation.as_ref(), wake).await {
+            wake = watches.revocations.wake() => {
+                if let Err(error) = session_goes_on(&state, watches.session.as_ref(), wake).await {
                     queue_ws_error(&writer_tx, client_features, error.into_wire());
                     break;
                 }
@@ -1385,10 +1440,10 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
                 // browser) asked for a heartbeat frame it can see instead.
                 let _ = writer_tx.try_send(keepalive_beat(heartbeat).into());
             }
-            wake = stated_key_changes.wake() => {
+            wake = watches.stated_key_changes.wake() => {
                 let admitted = match wake {
                     AccountWake::Recheck => {
-                        stated_key_not_revoked(&state, session_revocation.as_ref()).await
+                        stated_key_not_revoked(&state, watches.session.as_ref()).await
                     }
                     AccountWake::RegistryGone => Err(super::accounts::AdmissionError::Unavailable),
                 };
@@ -1397,9 +1452,9 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
                     break;
                 }
             }
-            wake = account_changes.wake() => {
+            wake = watches.account_changes.wake() => {
                 let admitted = match wake {
-                    AccountWake::Recheck => account_still_admitted(&state, account_identity).await,
+                    AccountWake::Recheck => account_still_admitted(&state, watches.account).await,
                     AccountWake::RegistryGone => Err(super::accounts::AdmissionError::Unavailable),
                 };
                 if let Err(error) = admitted {
@@ -1450,17 +1505,7 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
                         break;
                     }
                 };
-                let admitted = match account_admission_current(&state, account_identity, &mut account_changes).await {
-                    Ok(()) => stated_admission_current(&state, session_revocation.as_ref(), &mut revocations, &mut stated_key_changes).await,
-                    refused => refused,
-                };
-                if let Err(error) = admitted {
-                    drop(permit);
-                    output.egress_release().release(held_bytes);
-                    queue_ws_error(&writer_tx, client_features, error.into_wire());
-                    break;
-                }
-                match encode_ws_frame_batches(&outgoing) {
+                match watches.outgoing(&state, &outgoing).await {
                     Ok(batches) => {
                         if batches.is_empty() {
                             output.egress_release().release(held_bytes);
@@ -1470,7 +1515,7 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
                     Err(error) => {
                         drop(permit);
                         output.egress_release().release(held_bytes);
-                        queue_ws_error(&writer_tx, client_features, WireError::new(WireErrorCode::Internal, WireRetry::Never, error.to_string()));
+                        queue_ws_error(&writer_tx, client_features, error);
                         break;
                     }
                 }
@@ -1511,11 +1556,7 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
                 admission_registration.heard();
                 match msg {
                 Some(Ok(Message::Binary(bytes))) => {
-                    let admitted = match account_admission_current(&state, account_identity, &mut account_changes).await {
-                        Ok(()) => stated_admission_current(&state, session_revocation.as_ref(), &mut revocations, &mut stated_key_changes).await,
-                        refused => refused,
-                    };
-                    if let Err(error) = admitted {
+                    if let Err(error) = watches.current(&state).await {
                         queue_ws_error(&writer_tx, client_features, error.into_wire());
                         break;
                     }
@@ -6074,6 +6115,89 @@ mod tests {
             assert_eq!(error.code, expected.0, "{name}: {error:?}");
             assert!(error.message.contains(expected.1), "{name}: {error:?}");
         }
+        core.shutdown().await;
+    }
+
+    /// Nothing goes out to a connection once a revocation that concerns it
+    /// completed: a session's of a user the backend stated, a device
+    /// account's key, or the connection's own account. (The connection may
+    /// have the message in hand before it hears of the revocation, so this
+    /// calls the step that sends it.)
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn nothing_goes_out_after_a_revocation() {
+        use crate::server::testing::{JazzServer, TEST_JWT_ISSUER};
+        use jazz::account_registry::{AccountCommand, Principal, device_account_id};
+        use jazz::tools::identity::{DEVICE_ACCOUNT_ISSUER, derive_user_id};
+
+        let core = JazzServer::start().await.expect("start test server");
+        let state = core.server_state();
+        let registry = state.accounts.as_ref().expect("account registry");
+        let alice = AuthorSubject::authenticated(TEST_JWT_ISSUER, "alice")
+            .expect("principal")
+            .with_account(enroll(&core, "alice").await);
+        let principal = |issuer: &str, subject: &str| Principal {
+            issuer: issuer.to_owned(),
+            subject: subject.to_owned(),
+        };
+        let devices = [0x75, 0x76].map(|seed| derive_user_id(&[seed; 32]).to_string());
+        for device in &devices {
+            registry
+                .execute(AccountCommand::FoundDeviceAccount {
+                    principal: principal(DEVICE_ACCOUNT_ISSUER, device),
+                    app: *state.app_id.uuid(),
+                })
+                .await
+                .expect("found the account");
+        }
+        let guest = AuthorSubject::reserved(DEVICE_ACCOUNT_ISSUER, &devices[1])
+            .expect("principal")
+            .with_account(device_account_id(*state.app_id.uuid(), &devices[1]));
+        let stated = |principal: Principal| {
+            let session = SessionRevocation {
+                principal,
+                authenticated_at_ms: 1_000,
+            };
+            ConnectionWatches::subscribe(None, Some(session), &state)
+        };
+        let mut user = stated(principal(TEST_JWT_ISSUER, "alice"));
+        let mut device = stated(principal(DEVICE_ACCOUNT_ISSUER, &devices[0]));
+        let mut guest = ConnectionWatches::subscribe(Some(guest), None, &state);
+        let mut other = ConnectionWatches::subscribe(Some(alice), None, &state);
+        let frames = [vec![1, 2, 3]];
+        for watches in [&mut user, &mut device, &mut guest, &mut other] {
+            assert_eq!(
+                watches.outgoing(&state, &frames).await.expect("admitted"),
+                encode_ws_frame_batches(&frames).unwrap()
+            );
+        }
+
+        registry
+            .revoke_sessions(principal(TEST_JWT_ISSUER, "alice"), 2_000)
+            .await
+            .expect("revoked");
+        for device in &devices {
+            let device = principal(DEVICE_ACCOUNT_ISSUER, device);
+            registry
+                .execute(AccountCommand::Revoke {
+                    approver: device.clone(),
+                    target: device,
+                })
+                .await
+                .expect("revoked");
+        }
+        for (name, watches) in [
+            ("a user's sessions", &mut user),
+            ("a stated device account's key", &mut device),
+            ("a connection's own account", &mut guest),
+        ] {
+            let error = watches.outgoing(&state, &frames).await.expect_err(name);
+            assert_eq!(error.code, WireErrorCode::AuthFailed, "{name}: {error:?}");
+        }
+        other
+            .outgoing(&state, &frames)
+            .await
+            .expect("an account nobody revoked goes on");
         core.shutdown().await;
     }
 
