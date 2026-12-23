@@ -892,6 +892,16 @@ test("Blacksmith setup can exclude nondeterministic jobs from the Rust artifact 
   );
 });
 
+test("Blacksmith setup turns incremental builds off for sccache", () => {
+  // rust-cache used to export this as a side effect. sccache hashes it into its
+  // keys, so dropping it makes every shared entry miss.
+  const sccache = parse(setupBlacksmithAction).runs.steps.find(
+    ({ name }) => name === "Start isolated sccache daemon",
+  );
+  assert.equal(sccache.if, undefined);
+  assert.match(sccache.run, /^echo "CARGO_INCREMENTAL=0" >> "\$\{GITHUB_ENV\}"$/m);
+});
+
 test("the CI suite leaves the Rust artifact cache off", () => {
   // Main almost never runs the full suite, so its entries expired before a
   // merge group could restore one, and restoring them made no build faster.

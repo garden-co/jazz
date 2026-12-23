@@ -77,6 +77,9 @@ runs:
         cache_dir="${RUNNER_TEMP}/sccache-local"
         mkdir -p "${cache_dir}"
         echo "RUSTC_WRAPPER=sccache" >> "${GITHUB_ENV}"
+        # sccache can't cache incremental builds, and it hashes this variable into
+        # its keys: jobs that share entries must all set the same value.
+        echo "CARGO_INCREMENTAL=0" >> "${GITHUB_ENV}"
         echo "SCCACHE_BASEDIRS=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
         echo "SCCACHE_DIR=${cache_dir}" >> "${GITHUB_ENV}"
         echo "SCCACHE_SERVER_UDS=${socket}" >> "${GITHUB_ENV}"
