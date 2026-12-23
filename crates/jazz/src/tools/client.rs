@@ -156,6 +156,56 @@ pub struct ClientEncryption {
     _none: std::convert::Infallible,
 }
 
+/// What a read holds while it uses its client's connection.
+#[doc(hidden)]
+pub type ReadGuard = Box<dyn std::any::Any>;
+
+/// How the client of one user a trusted client acts for
+/// ([`JazzClient::open_user`]) gets its connection, which its host grants
+/// and takes back. Owned by `jazz-app-support`: not public API.
+#[doc(hidden)]
+pub trait ConnectionTurn {
+    /// Before a read that waits for the server: the guard it holds until it
+    /// is done, at once when the client may connect already, otherwise once
+    /// it may. Dropping the wait gives its turn up.
+    fn admission(
+        &self,
+    ) -> std::result::Result<ReadGuard, futures::future::LocalBoxFuture<'static, Result<ReadGuard>>>;
+    /// The client has work for the server that nothing waits for. `keep`: it
+    /// keeps its turn until it is connected (a write, or a subscription that
+    /// opened on local data); otherwise it takes a connection only if one
+    /// can be had now.
+    fn request(&self, keep: bool);
+}
+
+/// What a client's connection carries: see [`JazzClient::activity`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClientActivity {
+    /// Commits the server hasn't answered, open transactions or uploads.
+    pub writes: bool,
+    /// Open subscriptions.
+    pub subscriptions: bool,
+}
+
+/// How a trusted client opened, to open its users' clients the same way.
+struct OpenedWith {
+    context: AppContext,
+    connector: Arc<dyn NativeTransportConnector>,
+}
+
+/// The user a trusted client acts for, for [`JazzClient::connect_inner`].
+struct ActingFor {
+    /// When the backend learnt who the user is, in ms since the epoch: the
+    /// server refuses a session older than the user's revocation.
+    authenticated_at_ms: u64,
+    turn: Rc<dyn ConnectionTurn>,
+    first_load: Duration,
+    /// Refusals of an earlier client of the same user no
+    /// [`JazzClient::wait_for_sync`] reported.
+    unreported: Vec<JazzError>,
+}
+
 /// Jazz client for building applications.
 ///
 /// Combines local storage with server sync.
@@ -217,6 +267,18 @@ struct Shared {
     credentials: watch::Sender<Credentials>,
     /// No server is configured, so nothing can confirm a write past Local.
     serverless: bool,
+    /// On a trusted client: how it opens its users' ([`JazzClient::open_user`]).
+    opened_with: Option<OpenedWith>,
+    /// On such a user's client: who grants its connection.
+    turn: Option<Rc<dyn ConnectionTurn>>,
+    /// How long a local-first read that names no wait waits for the server
+    /// before its first answer; `None` answers at once.
+    first_load: Option<Duration>,
+    /// Refusals of an earlier client of the same user, oldest first, for
+    /// [`JazzClient::wait_for_sync`].
+    unreported: RefCell<std::collections::VecDeque<JazzError>>,
+    /// Held by each open [`StreamingUpload`].
+    uploads_open: Arc<()>,
     /// The upstream link is a trusted backend or admin link, which may
     /// attribute writes to other authors.
     trusted: bool,
@@ -1013,7 +1075,7 @@ impl JazzClient {
     /// use [`Self::connect_with_native_transport`] from their process or
     /// binding composition crate.
     pub async fn connect(context: AppContext) -> Result<Self> {
-        Self::connect_inner(context, None, None, None, false).await
+        Self::connect_inner(context, None, None, None, false, None).await
     }
 
     /// Connect using a transport selected at a native composition point.
@@ -1021,7 +1083,7 @@ impl JazzClient {
         context: AppContext,
         connector: Arc<dyn NativeTransportConnector>,
     ) -> Result<Self> {
-        Self::connect_inner(context, Some(connector), None, None, false).await
+        Self::connect_inner(context, Some(connector), None, None, false, None).await
     }
 
     /// Connect as a user of an app whose backend (`createJazz`) signs its
@@ -1067,7 +1129,7 @@ impl JazzClient {
         encryption: Option<ClientEncryption>,
     ) -> Result<Self> {
         let Some(bearer) = bearer else {
-            return Self::connect_inner(context, connector, None, encryption, false).await;
+            return Self::connect_inner(context, connector, None, encryption, false, None).await;
         };
         let Some(connector) = connector else {
             return Err(JazzError::Connection(
@@ -1112,6 +1174,7 @@ impl JazzClient {
             Some(format!("Bearer {bearer}")),
             encryption,
             held,
+            None,
         )
         .await
     }
@@ -1122,6 +1185,7 @@ impl JazzClient {
         authorization: Option<String>,
         encryption: Option<ClientEncryption>,
         held: bool,
+        acting_for: Option<ActingFor>,
     ) -> Result<Self> {
         let has_server = !context.server_url.is_empty();
         let connector = match (has_server, connector) {
@@ -1211,6 +1275,26 @@ impl JazzClient {
         #[cfg(not(feature = "e2ee-client"))]
         let runtime: Option<Rc<dyn EncryptionRuntime>> = None;
         let (progress, _) = watch::channel(0);
+        let trusted = context.admin_secret.is_some()
+            || (context.backend_secret.is_some()
+                && context.backend_session.is_none()
+                && context.jwt_token.is_none());
+        let opened_with = match &connector {
+            Some(connector) if trusted && context.admin_secret.is_none() => Some(OpenedWith {
+                context: context.clone(),
+                connector: Arc::clone(connector),
+            }),
+            _ => None,
+        };
+        let mut session = stated_session(&context, authorization.is_some(), acting_for.is_some())?;
+        if let (Some(serde_json::Value::Object(session)), Some(user)) = (&mut session, &acting_for)
+        {
+            session.insert("authenticatedAt".into(), user.authenticated_at_ms.into());
+        }
+        let (turn, first_load, unreported) = match acting_for {
+            Some(user) => (Some(user.turn), Some(user.first_load), user.unreported),
+            None => (None, None, Vec::new()),
+        };
         let shared = Rc::new(Shared {
             db,
             encryption: runtime,
@@ -1234,7 +1318,7 @@ impl JazzClient {
                     },
                     backend_secret: context.backend_secret.clone(),
                     admin_secret: context.admin_secret.clone(),
-                    backend_session: stated_session(&context, authorization.is_some())?,
+                    backend_session: session,
                     // A native client signs its proof for the app id it
                     // founds under.
                     local_first_founding: None,
@@ -1244,10 +1328,12 @@ impl JazzClient {
             })
             .0,
             serverless: connector.is_none(),
-            trusted: context.admin_secret.is_some()
-                || (context.backend_secret.is_some()
-                    && context.backend_session.is_none()
-                    && context.jwt_token.is_none()),
+            opened_with,
+            turn,
+            first_load,
+            unreported: RefCell::new(unreported.into()),
+            uploads_open: Arc::new(()),
+            trusted,
             state: RefCell::new(State {
                 held,
                 ..State::default()
@@ -1483,6 +1569,9 @@ impl JazzClient {
         });
         self.shared.state().writes.insert(id, seq);
         self.shared.tick_soon();
+        if let Some(turn) = &self.shared.turn {
+            turn.request(true);
+        }
         id
     }
 
@@ -1555,7 +1644,7 @@ impl JazzClient {
         query: Query,
         first_load_remote_wait: Duration,
     ) -> Result<Vec<QueryResult>> {
-        if first_load_remote_wait.is_zero() || self.transaction_id().is_some() {
+        if self.transaction_id().is_some() {
             return self.query(query, ReadTier::LocalFirst).await;
         }
         self.query_with_opts(query, local_first_opts(first_load_remote_wait))
@@ -1583,7 +1672,14 @@ impl JazzClient {
                 "subscriptions in a transaction are not supported".to_owned(),
             ));
         }
+        let opts = self.first_load_opts(opts);
         let unsettleable = self.shared.serverless && opts.tier != ReadTier::LocalOnly;
+        let _turn = if waits_for_server(&opts) {
+            self.turn().await?
+        } else {
+            None
+        };
+        let tier = opts.tier;
         let stream = self.open_core_subscription(&with_history_identity(&query), opts)?;
         let (sender, receiver) = mpsc::channel(SUBSCRIPTION_STREAM_ITEMS);
         let (cancel, cancellation) = oneshot::channel();
@@ -1597,6 +1693,12 @@ impl JazzClient {
             rows: Vec::new(),
             unsettleable,
         });
+        // One that opens on local data still goes on to the server's.
+        if tier != ReadTier::LocalOnly
+            && let Some(turn) = &self.shared.turn
+        {
+            turn.request(true);
+        }
         self.shared.ensure_driven();
         self.shared.tick_soon();
         let shared = Rc::downgrade(&self.shared);
@@ -1670,8 +1772,16 @@ impl JazzClient {
 
     async fn read_query(&self, query: Query, opts: ReadOpts) -> Result<Vec<QueryResult>> {
         let read = with_history_identity(&query);
-        let opts = self.branch_opts(opts);
+        let opts = self.first_load_opts(self.branch_opts(opts));
         let rows = if let Some(transaction_id) = self.open_transaction()? {
+            let hydrates = opts.tier == ReadTier::Remote
+                || !self
+                    .shared
+                    .state
+                    .borrow()
+                    .mergeable_transactions
+                    .contains(&transaction_id);
+            let _turn = if hydrates { self.turn().await? } else { None };
             // A transaction opened for a session reads as that session.
             let (prepared, session) = self.prepare_read(&read)?;
             let db = self.db()?;
@@ -1697,9 +1807,8 @@ impl JazzClient {
                     JazzError::Query(error.to_string())
                 }
             })?
-        } else if opts.tier == ReadTier::Remote
-            || matches!(opts.first_load, FirstLoad::WaitForRemote { timeout_ms } if timeout_ms > 0)
-        {
+        } else if waits_for_server(&opts) {
+            let _turn = self.turn().await?;
             let mut stream = self.open_core_subscription(&read, opts)?;
             let answer = self
                 .unless_waits_end(self.shared.until(|| stream.try_next_event()))
@@ -1715,6 +1824,9 @@ impl JazzClient {
                 }
             }
         } else {
+            if let Some(turn) = &self.shared.turn {
+                turn.request(false);
+            }
             let (prepared, session) = self.prepare_read(&read)?;
             let db = self.db()?;
             // Array relations nest in their parents' cells, as a
@@ -1760,6 +1872,7 @@ impl JazzClient {
         let bytes =
             postcard::to_allocvec(&read).map_err(|error| JazzError::Query(error.to_string()))?;
         let scope = self.read_session()?;
+        let _turn = self.turn().await?;
         let db = self.db()?;
         let (result, _, at) =
             self.unless_waits_end(self.shared.settle_upstream(
@@ -1800,6 +1913,7 @@ impl JazzClient {
                 ));
             }
         }
+        let _turn = self.turn().await?;
         let db = self.db()?;
         self.unless_waits_end(async {
             db.read_value_range(table, RowUuid(*object_id.uuid()), column, range)
@@ -1916,6 +2030,7 @@ impl JazzClient {
                 column: column.to_owned(),
                 cells: cells.into_inner(),
                 transaction,
+                _open: Arc::clone(&self.shared.uploads_open),
             },
         ))
     }
@@ -1947,6 +2062,7 @@ impl JazzClient {
             column: column.to_owned(),
             cells,
             transaction,
+            _open: Arc::clone(&self.shared.uploads_open),
         })
     }
 
@@ -2203,6 +2319,7 @@ impl JazzClient {
                 }
             }
         };
+        let _turn = self.turn().await?;
         let db = self.db()?;
         let id = db.request_permission_advice(action, None);
         self.shared.tick_soon();
@@ -2514,7 +2631,11 @@ impl JazzClient {
                     "a write was rejected before reaching the server: {error}"
                 ))
             })
-        })
+        })?;
+        match self.shared.unreported.borrow_mut().pop_front() {
+            Some(refused) => Err(refused),
+            None => Ok(()),
+        }
     }
 
     /// Wait until a commit of this client reaches `tier`, failing if the
@@ -2903,6 +3024,176 @@ impl JazzClient {
         self.with_write_context(WriteContext::from_session(session))
     }
 
+    /// Whether [`Self::open_user`] opens clients for users: this one is a
+    /// trusted client of a server.
+    #[doc(hidden)]
+    pub fn opens_users(&self) -> bool {
+        self.shared.opened_with.is_some()
+    }
+
+    /// Opens a client for `session`'s user, whom this trusted client acts
+    /// for: a store of its own, in memory, and a connection of its own that
+    /// the server admits as that user, so the server decides what it reads
+    /// and writes. It connects only once `turn`'s owner says so
+    /// ([`Self::connect_link`]). A local-first read that names no wait waits
+    /// up to `first_load` for the server. `unreported` are refusals of an
+    /// earlier client of this user, for [`Self::wait_for_sync`]. Owned by
+    /// `jazz-app-support`: not public API.
+    #[doc(hidden)]
+    pub async fn open_user(
+        &self,
+        session: Session,
+        authenticated_at_ms: u64,
+        turn: Rc<dyn ConnectionTurn>,
+        first_load: Duration,
+        unreported: Vec<JazzError>,
+    ) -> Result<JazzClient> {
+        self.shared.ensure_open()?;
+        let Some(OpenedWith { context, connector }) = &self.shared.opened_with else {
+            return Err(JazzError::Connection(
+                "only a trusted client of a server opens clients for its users".to_owned(),
+            ));
+        };
+        let mut context = AppContext {
+            client_id: None,
+            storage: ClientStorage::Memory,
+            account_id: session.account_id,
+            backend_session: Some(session),
+            ..context.clone()
+        };
+        // The server applies them; this store holds what it answered.
+        for table in context.schema.values_mut() {
+            table.policies = Default::default();
+        }
+        let authorization = self.shared.credentials.borrow().authorization.clone();
+        Box::pin(Self::connect_inner(
+            context,
+            Some(Arc::clone(connector)),
+            authorization,
+            None,
+            true,
+            Some(ActingFor {
+                authenticated_at_ms,
+                turn,
+                first_load,
+                unreported,
+            }),
+        ))
+        .await
+    }
+
+    /// Lets a client [`Self::open_user`] opened connect, the first time or
+    /// after [`Self::disconnect`], without waiting for it. Not public API.
+    #[doc(hidden)]
+    pub fn connect_link(&self) {
+        {
+            let mut state = self.shared.state();
+            state.held = false;
+            state.disconnected_while_held = false;
+        }
+        self.shared
+            .upstream_paused
+            .send_if_modified(|paused| std::mem::replace(paused, false));
+    }
+
+    /// What needs this client's connection now. Not public API.
+    #[doc(hidden)]
+    pub fn activity(&self) -> ClientActivity {
+        let state = self.shared.state.borrow();
+        ClientActivity {
+            writes: self.shared.db.pending_upload_count() > 0
+                || !state.transactions.is_empty()
+                || Arc::strong_count(&self.shared.uploads_open) > 1,
+            subscriptions: state
+                .forwarders
+                .iter()
+                .any(|forwarder| !forwarder.sender.is_closed()),
+        }
+    }
+
+    /// Whether anything holds this client beside the caller (a clone, a call
+    /// in progress). Not public API.
+    #[doc(hidden)]
+    pub fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.shared) > 1
+    }
+
+    /// Whether this client committed `transaction_id`. Not public API.
+    #[doc(hidden)]
+    pub fn committed_here(&self, transaction_id: TransactionId) -> bool {
+        self.shared
+            .state
+            .borrow()
+            .writes
+            .contains_key(&transaction_id)
+    }
+
+    /// Takes the refusals no [`Self::wait_for_sync`] reported yet, once
+    /// nothing is pending: for the next client of the same user. Not public
+    /// API.
+    #[doc(hidden)]
+    pub async fn take_unreported_refusals(&self) -> Vec<JazzError> {
+        let mut refusals = Vec::new();
+        while let Err(error) = self.wait_for_sync().await {
+            if !error.is_transaction_rejection() {
+                break;
+            }
+            refusals.push(error);
+        }
+        refusals
+    }
+
+    /// `opts` with this client's wait for the server on a local-first read
+    /// that names none.
+    fn first_load_opts(&self, mut opts: ReadOpts) -> ReadOpts {
+        if let Some(wait) = self.shared.first_load
+            && opts.tier == ReadTier::LocalFirst
+            && opts.first_load == FirstLoad::Deliver
+        {
+            opts.first_load = local_first_opts(wait).first_load;
+        }
+        opts
+    }
+
+    /// Before work that waits for the server: on a client whose connection
+    /// its host grants, waits for it. The guard is held until the work is
+    /// done.
+    async fn turn(&self) -> Result<Option<ReadGuard>> {
+        let Some(turn) = &self.shared.turn else {
+            return Ok(None);
+        };
+        self.shared.ensure_open()?;
+        let guard = match turn.admission() {
+            Ok(guard) => guard,
+            Err(granted) => self.unless_waits_end(granted).await?,
+        };
+        // Just let go online, the link still reads as disconnected until its
+        // keeper runs: a read that waits for the server would take that for
+        // an outage.
+        let mut progress = self.shared.progress.subscribe();
+        self.unless_waits_end(async {
+            loop {
+                self.shared.ensure_open()?;
+                let resuming = !*self.shared.upstream_paused.borrow()
+                    && self
+                        .shared
+                        .state
+                        .borrow()
+                        .link_status
+                        .as_ref()
+                        .is_some_and(|status| status.phase == crate::link::LinkPhase::Offline);
+                if !resuming {
+                    return Ok(());
+                }
+                if progress.changed().await.is_err() {
+                    return Err(JazzError::ChannelClosed);
+                }
+            }
+        })
+        .await?;
+        Ok(Some(guard))
+    }
+
     /// Shutdown this shared client context and release its resources.
     ///
     /// Every [`JazzClient`] clone for this context becomes unusable.
@@ -3257,6 +3548,8 @@ pub struct StreamingUpload {
     cells: BTreeMap<String, CoreValue>,
     /// The transaction it was begun in, which its finish stages into.
     transaction: Option<OpenTransactionId>,
+    /// Says that it is open ([`JazzClient::activity`]).
+    _open: Arc<()>,
 }
 
 /// A write of this client the server refused: see
@@ -3369,6 +3662,12 @@ fn write_failure(error: CoreError) -> JazzError {
     JazzError::WriteRejected { code, reason }
 }
 
+/// Whether a read with `opts` waits for the server before it answers.
+fn waits_for_server(opts: &ReadOpts) -> bool {
+    opts.tier == ReadTier::Remote
+        || matches!(opts.first_load, FirstLoad::WaitForRemote { timeout_ms } if timeout_ms > 0)
+}
+
 fn local_first_opts(first_load_remote_wait: Duration) -> ReadOpts {
     let mut opts = ReadOpts::for_read_tier(ReadTier::LocalFirst);
     opts.first_load = FirstLoad::WaitForRemote {
@@ -3470,12 +3769,19 @@ fn session_from_unverified_jwt(token: &str) -> Option<Session> {
 /// The session the prelude states for the client's user, as the core reads
 /// it: on the backend secret, or (`bearer`) on the word of the app's bearer,
 /// which the app's backend checks it against.
-fn stated_session(context: &AppContext, bearer: bool) -> Result<Option<serde_json::Value>> {
+///
+/// `trusted`: a trusted client states it for a user it acts for, on its own
+/// authority, so a backend client's stand-in secret goes with its bearer.
+fn stated_session(
+    context: &AppContext,
+    bearer: bool,
+    trusted: bool,
+) -> Result<Option<serde_json::Value>> {
     let Some(session) = context.backend_session.as_ref() else {
         return Ok(None);
     };
     if bearer {
-        if context.backend_secret.is_some() || context.admin_secret.is_some() {
+        if (context.backend_secret.is_some() && !trusted) || context.admin_secret.is_some() {
             return Err(JazzError::Connection(
                 "a session stated on a bearer carries no backend or admin secret".to_owned(),
             ));

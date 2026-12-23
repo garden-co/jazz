@@ -44,8 +44,9 @@ pub use transaction::OpenTransactionId;
 
 #[cfg(feature = "runtime")]
 pub use client::{
-    ClientEncryption, EncryptionRuntime, JazzClient, JazzTransaction, MutationError,
-    PermissionAdviceRequest, StartEncryption, StreamingUpload,
+    ClientActivity, ClientEncryption, ConnectionTurn, EncryptionRuntime, JazzClient,
+    JazzTransaction, MutationError, PermissionAdviceRequest, ReadGuard, StartEncryption,
+    StreamingUpload,
 };
 
 pub use crate::object::{BranchName, ObjectId, ResultKey};
@@ -176,6 +177,11 @@ pub enum JazzError {
     #[non_exhaustive]
     WriteRejected { code: String, reason: String },
 
+    /// Every connection a read as a user could have used stayed in use for
+    /// as long as it may wait for one.
+    #[error(transparent)]
+    UserConnectionLimit(#[from] UserConnectionLimit),
+
     #[error("Storage error: {0}")]
     Storage(String),
 
@@ -196,6 +202,58 @@ pub enum JazzError {
 
     #[error("Channel closed")]
     ChannelClosed,
+}
+
+/// Why a read as a user a backend acts for got no connection: every one it
+/// could have used stayed in use, by live reads, open transactions or
+/// pending uploads.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+#[error(
+    "for_user: all {max} connections {whose} stayed in use for {waited:?}. End subscriptions and \
+     transactions you no longer need, or raise {setting}.",
+    whose = match limit {
+        UserConnectionLimitKind::Total => "of this backend client",
+        UserConnectionLimitKind::PerUser => "this user may have on this backend client",
+    },
+    setting = self.setting()
+)]
+pub struct UserConnectionLimit {
+    /// Whose limit was reached.
+    pub limit: UserConnectionLimitKind,
+    /// The limit.
+    pub max: usize,
+    /// How long the read waited for a connection.
+    pub waited: std::time::Duration,
+}
+
+/// The limits on users' connections: see [`UserConnectionLimit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserConnectionLimitKind {
+    /// Of all users together.
+    Total,
+    /// Of one user.
+    PerUser,
+}
+
+impl UserConnectionLimit {
+    #[doc(hidden)]
+    pub fn new(limit: UserConnectionLimitKind, max: usize, waited: std::time::Duration) -> Self {
+        Self { limit, max, waited }
+    }
+
+    /// `user_connection_limit`, as TypeScript's `UserConnectionLimitError`.
+    pub fn code(&self) -> &'static str {
+        "user_connection_limit"
+    }
+
+    /// The setting that raises the limit.
+    pub fn setting(&self) -> &'static str {
+        match self.limit {
+            UserConnectionLimitKind::Total => "UserConnections::max",
+            UserConnectionLimitKind::PerUser => "UserConnections::max_per_user",
+        }
+    }
 }
 
 /// How a durable wait's error for a refused transaction begins.
