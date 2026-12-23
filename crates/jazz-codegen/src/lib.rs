@@ -212,6 +212,7 @@ pub fn generate_app(lang: Lang, app: &App) -> Result<String, CodegenError> {
     refuse_stranded(app)?;
     refuse_loop(app)?;
     refuse_second_start(app)?;
+    refuse_undone_encryption(app)?;
     match lang {
         Lang::TypeScript => ts::generate(app),
         Lang::Rust => rust::generate(app),
@@ -284,11 +285,10 @@ fn refuse_loop(app: &App) -> Result<(), CodegenError> {
         return Err(CodegenError::new(format!(
             "{}: version {} stores its rows as version {} does, but migrations lead from one to \
              the other through a version that doesn't. The server refuses such a history as a \
-             cycle and wouldn't start. An edit undone together with a change of column order, \
-             default, index, merge strategy or history retention does this; see \
-             https://github.com/garden-co/jazz/issues/6777. If `npx jazz-tools migrations create` \
-             just wrote the migration to version {}, delete that migration and its snapshot (the \
-             files in `migrations/` whose names end with {}), then run `npx jazz-tools generate`",
+             cycle and wouldn't start. If `npx jazz-tools migrations create` wrote the migration to \
+             version {}, delete that migration and its snapshot (the files in `migrations/` whose \
+             names end with {}), then run `npx jazz-tools migrations create` again: it now leads on \
+             from the version whose rows the schema has",
             jazz::tools::deployment::artifact::APP_FILE,
             name(last),
             name(first),
@@ -297,6 +297,39 @@ fn refuse_loop(app: &App) -> Result<(), CodegenError> {
         )));
     }
     Ok(())
+}
+
+/// Refuse going back to a version from before encryption was added, as the
+/// deploy does: that version can't serve encrypted data.
+fn refuse_undone_encryption(app: &App) -> Result<(), CodegenError> {
+    use jazz::tools::deployment::artifact::{APP_FILE, has_system_tables};
+    if has_system_tables(app.compiled.current_schema()) {
+        return Ok(());
+    }
+    let mut later = vec![app.compiled.current.to_string()];
+    let mut at = 0;
+    while at < later.len() {
+        for migration in &app.compiled.migrations {
+            if migration.from_hash == later[at] && !later.contains(&migration.to_hash) {
+                later.push(migration.to_hash.clone());
+            }
+        }
+        at += 1;
+    }
+    let encrypted = app
+        .compiled
+        .schemas
+        .iter()
+        .find(|(hash, schema)| has_system_tables(schema) && later.contains(&hash.to_string()));
+    match encrypted {
+        None => Ok(()),
+        Some((hash, _)) => Err(CodegenError::new(format!(
+            "{APP_FILE}: the current version leads on to version {}, which has encryption. An app \
+             can't go back to a version from before encryption: the server refuses it, as that \
+             version can't serve encrypted data",
+            &hash.to_string()[..12]
+        ))),
+    }
 }
 
 /// Refuse a history with more than one version no migration leads to: the

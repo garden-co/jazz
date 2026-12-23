@@ -532,7 +532,9 @@ export interface ReadableVersion {
 /** A `migrations` entry of `jazz.app.json` (SPEC §10.10). */
 export interface ReadableMigration {
   name?: string;
-  from: string;
+  /** Absent: the current version, which the app went back to from `to`. */
+  from?: string;
+  /** Absent: the current version. */
   to?: string;
   createTables?: string[];
   dropTables?: string[];
@@ -1093,6 +1095,8 @@ export interface MigrationHistory {
   systemPolicies: number;
   /** The current version's `systemTablesVersion`: its newest snapshot's. */
   systemTablesVersion: number;
+  /** What to say when the current version is an earlier one again. */
+  back?: string;
 }
 
 /**
@@ -1124,16 +1128,16 @@ export async function loadMigrationHistory(options: {
   try {
     files = await loadMigrationFiles(options.migrationsDir, options.loadModule);
   } catch (error) {
-    // The undone edit's migration may still have TODOs: don't ask for them.
-    await refuseEarlierVersion(
-      options.migrationsDir,
+    // The undone edit's migration may still have TODOs.
+    await earlierVersion(
       current,
       await namedMigrations(options.migrationsDir),
       snapshots,
+      (error as Error).message,
     );
     throw error;
   }
-  await refuseEarlierVersion(options.migrationsDir, current, files, snapshots);
+  const back = await earlierVersion(current, files, snapshots);
   // The current version's snapshot must declare what schema.ts declares:
   // the hash doesn't cover a plaintext type.
   const currentSnapshot = snapshots.filter((snapshot) => snapshot.hash === current.hash).at(-1);
@@ -1273,11 +1277,13 @@ export async function loadMigrationHistory(options: {
     }
     checkWitnessTextMerges(entry, versions);
     migrations.push({
-      from: entry.fromHash,
+      ...(entry.fromHash === currentShort ? {} : { from: entry.fromHash }),
       ...(entry.toHash === currentShort ? {} : { to: entry.toHash }),
       ...(entry.migration.steps as Omit<ReadableMigration, "from" | "to">),
     });
   }
+  for (const step of await unwrittenSteps(current, files, Object.keys(history), snapshots))
+    migrations.push({ ...step, migrate: {} });
   return {
     tables,
     history,
@@ -1285,7 +1291,87 @@ export async function loadMigrationHistory(options: {
     current: current.hash,
     systemPolicies,
     systemTablesVersion,
+    ...(back ? { back } : {}),
   };
+}
+
+/**
+ * The steps between versions of the history that no migration joins, as one
+ * has the other's rows: up to beta.11, `migrations create` wrote only a
+ * snapshot for an added index, say. Stores hold such a step from the earlier
+ * version to the later one. The loader finds them for an app that only ever
+ * went forward, as it leads every version on to the current one; for an app
+ * that went back it wouldn't find the same, so the file names them.
+ */
+async function unwrittenSteps(
+  current: { hash: string; schema: WasmSchema },
+  migrations: readonly MigrationEdge[],
+  history: readonly string[],
+  snapshots: readonly SnapshotEntry[],
+): Promise<{ from?: string; to: string }[]> {
+  const now = shortSchemaHash(current.hash);
+  const schemas = new Map([[now, current.schema]]);
+  // In the order they were made; a current one without a snapshot is new.
+  const made: string[] = [];
+  for (const { hash, timestamp, schema } of [...snapshots].sort((a, b) =>
+    a.file < b.file ? -1 : 1,
+  )) {
+    const version = shortSchemaHash(hash);
+    if (!timestamp || made.includes(version)) continue;
+    if (version !== now && !history.includes(version)) continue;
+    schemas.set(version, schema);
+    made.push(version);
+  }
+  if (!made.includes(now)) made.push(now);
+
+  type Step = { fromHash: string; toHash: string };
+  /** The versions `steps` join to `version`, in either direction, with it. */
+  const joinedTo = (version: string, steps: readonly Step[]) => {
+    const joined = new Set([version]);
+    for (const hash of joined)
+      for (const { fromHash, toHash } of steps)
+        if (fromHash === hash) joined.add(toHash);
+        else if (toHash === hash) joined.add(fromHash);
+    return joined;
+  };
+  const keepsRows = (from: string, to: string) =>
+    rowsPassUnchanged(schemas.get(from)!, schemas.get(to)!);
+
+  const stored: Step[] = [];
+  for (const [index, toHash] of made.entries())
+    for (const fromHash of made.slice(0, index))
+      if (
+        !joinedTo(toHash, [...migrations, ...stored]).has(fromHash) &&
+        (await keepsRows(fromHash, toHash))
+      )
+        stored.push({ fromHash, toHash });
+
+  // What the loader finds: it leads each version the current one isn't joined
+  // to on to the next in the file that is (`check_history` in Rust).
+  const found: Step[] = [];
+  const file = [...history.filter((version) => schemas.has(version)), now];
+  const passed = new Set<string>();
+  for (;;) {
+    const reached = joinedTo(now, [...migrations, ...found]);
+    const fromHash = file.find((version) => !reached.has(version) && !passed.has(version));
+    if (!fromHash) break;
+    passed.add(fromHash);
+    for (const toHash of file.slice(file.indexOf(fromHash) + 1))
+      if (reached.has(toHash) && (await keepsRows(fromHash, toHash))) {
+        found.push({ fromHash, toHash });
+        break;
+      }
+  }
+  const finds = ({ fromHash, toHash }: Step) =>
+    found.some((step) => step.fromHash === fromHash && step.toHash === toHash);
+  if (found.length === stored.length && stored.every(finds)) return [];
+  // It finds those to the current version by itself.
+  return stored
+    .filter(({ toHash }) => toHash !== now)
+    .map(({ fromHash, toHash }) => ({
+      ...(fromHash === now ? {} : { from: fromHash }),
+      to: toHash,
+    }));
 }
 
 type MigrationEdge = Pick<LoadedMigrationFile, "file" | "fromHash" | "toHash">;
@@ -1300,85 +1386,61 @@ async function namedMigrations(migrationsDir: string): Promise<MigrationEdge[]> 
   });
 }
 
-const UNDO_UNSUPPORTED =
-  "undoing a deployed edit isn't supported yet: keep its migration, put the edit back in schema.ts, " +
-  "and see https://github.com/garden-co/jazz/issues/6776.";
-
 /**
- * Refuses a schema that is an earlier version again: one a migration leads
- * away from. A version is named by its content, so undoing an edit gives the
- * old version back, and a migration to it would close a loop (#6776). Says
- * how to undo an edit that was never deployed; nothing here can tell
- * whether it was, so the condition comes first.
+ * What to say when the schema is an earlier version again: one a migration
+ * leads away from, as a version is named by its content (#6776). Refuses it
+ * where that can't work: before the version that added encryption, or while
+ * the undone edit's migrations don't load (`unloaded` says why).
+ *
+ * It names no files to delete: nothing here can tell which versions were
+ * deployed, and without one's files the app loses its place in the history.
  */
-async function refuseEarlierVersion(
-  migrationsDir: string,
+async function earlierVersion(
   { hash, schema }: { hash: string; schema: WasmSchema },
   migrations: readonly MigrationEdge[],
   snapshots: readonly SnapshotEntry[],
-): Promise<void> {
+  unloaded?: string,
+): Promise<string | undefined> {
   const current = shortSchemaHash(hash);
-  if (!migrations.some((migration) => migration.fromHash === current)) return;
-  // A version `migrations create` wrote only a snapshot for follows the one
-  // before it whose rows it keeps.
-  const steps = migrations.map(({ fromHash, toHash }) => ({ fromHash, toHash }));
-  const reached = new Set(migrations.map(({ toHash }) => toHash));
-  const timestamped = snapshots
-    .filter((snapshot) => snapshot.timestamp)
-    .sort((a, b) => (a.file < b.file ? -1 : 1));
-  const last = timestamped.map((entry) => shortSchemaHash(entry.hash)).lastIndexOf(current);
-  for (const [index, snapshot] of timestamped.entries()) {
-    const hash = shortSchemaHash(snapshot.hash);
-    if (hash === current || reached.has(hash)) continue;
-    for (const before of timestamped.slice(0, index).reverse()) {
-      if (!(await rowsPassUnchanged(before.schema, snapshot.schema))) continue;
-      const fromHash = shortSchemaHash(before.hash);
-      // One older than the current version's last snapshot came before the
-      // undone edit, and may have been deployed.
-      if (fromHash !== current || index > last) steps.push({ fromHash, toHash: hash });
-      break;
-    }
-  }
-  // The versions made from the current one.
+  // The versions migrations made from the current one.
   const later = new Set<string>();
   for (let size = -1; size !== later.size;) {
     size = later.size;
-    for (const { fromHash, toHash } of steps)
+    for (const { fromHash, toHash } of migrations)
       if (toHash !== current && (fromHash === current || later.has(fromHash))) later.add(toHash);
   }
-  const removed = migrations.filter(
-    ({ fromHash, toHash }) => later.has(fromHash) || later.has(toHash),
-  );
-  const undone = `schema.ts is back at an earlier version of the schema (${current}), which these migrations lead away from:`;
-  const list = (files: readonly string[]) => files.map((file) => `  migrations/${file}`).join("\n");
-  // Another branch's versions lead into them too: deleting would strand those.
-  const merged = removed.some(({ fromHash }) => fromHash !== current && !later.has(fromHash));
-  if (merged)
-    throw new Error(
-      `${undone}\n${list(removed.map(({ file }) => file))}\n` +
-        `Other versions lead to the same ones, so they can't simply be deleted. In general, ${UNDO_UNSUPPORTED}`,
+  if (later.size === 0) return undefined;
+  const files = migrations
+    .filter(({ fromHash, toHash }) => later.has(fromHash) || later.has(toHash))
+    .map(({ file }) => `  migrations/${file}\n`)
+    .join("");
+  const undone = `schema.ts is back at an earlier version of the schema (${current}), which these migrations lead away from:\n${files}\n`;
+  const restore = (otherwise: string) =>
+    "\n\nOnly if this edit was never deployed anywhere, also not by a teammate or to a test server, you can " +
+    "remove it completely instead: restore migrations/ and the generated files (jazz.app.json, " +
+    "jazz.permissions.json, jazz.generated.ts) from version control, as they were before the edit in a commit " +
+    "that has every version deployed so far. Remove the files added to migrations/ since, then run " +
+    `\`npx jazz-tools generate\`. Without version control, ${otherwise}.`;
+  const encrypts =
+    !hasSystemTables(schema) &&
+    snapshots.some(
+      (entry) => later.has(shortSchemaHash(entry.hash)) && hasSystemTables(entry.schema),
     );
-  const kept = new Set(await listDir(join(migrationsDir, "snapshots")));
-  const files = [
-    ...removed.map(({ file }) => file),
-    ...snapshots
-      .filter((snapshot) => later.has(shortSchemaHash(snapshot.hash)))
-      .flatMap(({ file }) => [file, entriesFile(file)].filter((name) => kept.has(name)))
-      .map((file) => `snapshots/${file}`),
-    // A plain app has none: an undone edit that added encryption wrote it.
-    ...(hasSystemTables(schema)
-      ? []
-      : (await listDir(migrationsDir)).filter((file) => file === SYSTEM_POLICIES_FILE)),
-  ];
-  throw new Error(
-    `${undone}\n${list(removed.map(({ file }) => file))}\n\n` +
-      "Only if this edit was never deployed, undo it by hand:\n" +
-      "1. Delete these files:\n" +
-      `${list(files)}\n` +
-      "2. Restore the generated files (jazz.app.json, jazz.permissions.json, jazz.generated.ts) as they were " +
-      "before the edit, from version control.\n" +
-      "3. Run `npx jazz-tools generate`.\n\n" +
-      `If it was deployed: ${UNDO_UNSUPPORTED}`,
+  if (encrypts)
+    throw new Error(
+      `${undone}An app can't go back to a version from before it had encryption: the server refuses it, as that ` +
+        "version can't serve encrypted data. Put the edit back in schema.ts, and keep every file in migrations/." +
+        restore("put the edit back"),
+    );
+  if (unloaded !== undefined)
+    throw new Error(
+      `${undone}Keep every file in migrations/: \`generate\` ships them, so that clients on the later versions keep ` +
+        `working. First finish the one that can't be shipped yet:\n  ${unloaded}${restore("finish the migration")}`,
+    );
+  return (
+    `${undone}Keep every file in migrations/, and deploy: nothing else is needed. \`generate\` ships them, so ` +
+    "clients on the later versions keep working, and what they wrote is kept: it shows again when schema.ts is at " +
+    `that version again.${restore("keep the files: that is always fine")}`
   );
 }
 
@@ -1505,6 +1567,40 @@ async function keepsRowsOfMigrated(
   return false;
 }
 
+/** The oldest version the migrations name whose rows `schema` keeps: the one `generate` joins it to. */
+async function migratedWithRowsOf(
+  schema: WasmSchema,
+  snapshots: readonly SnapshotEntry[],
+  known: () => Promise<ReadonlySet<string>>,
+): Promise<SnapshotEntry | undefined> {
+  for (const name of await known()) {
+    const snapshot = snapshots.find(({ hash }) => shortSchemaHash(hash) === name);
+    if (snapshot && (await rowsPassUnchanged(snapshot.schema, schema))) return snapshot;
+  }
+  return undefined;
+}
+
+/**
+ * The version of the migrations that the version `generate` last took went
+ * back to, if it did: migrations lead away from it, and `generate` knew the
+ * latest one. (A file kept from before a merge doesn't know what the other
+ * branch added, and the next edit must follow that.)
+ */
+async function wentBackTo(
+  version: { hash: string; schema: WasmSchema },
+  generated: GeneratedVersion,
+  latest: SnapshotEntry,
+  snapshots: readonly SnapshotEntry[],
+  known: () => Promise<ReadonlySet<string>>,
+): Promise<SnapshotEntry | undefined> {
+  if (
+    !generated.history.includes(shortSchemaHash(latest.hash)) ||
+    (await rowsPassUnchanged(version.schema, latest.schema))
+  )
+    return undefined;
+  return migratedWithRowsOf(version.schema, snapshots, known);
+}
+
 /** Rust's `schemasAreCompatible`: the rule a deployment connects versions without a migration by. */
 async function rowsPassUnchanged(from: WasmSchema, to: WasmSchema): Promise<boolean> {
   return (await jazzNapi()).schemasAreCompatible(
@@ -1534,6 +1630,8 @@ export interface CreateMigrationResult {
   todos?: string[];
   /** That the app moved to newer system tables or system policies. */
   note?: string;
+  /** What to say when the schema is an earlier version again. */
+  back?: string;
 }
 
 /** The timestamp for a snapshot written now: after every one there is. */
@@ -1683,54 +1781,6 @@ async function versionsBeside(
 }
 
 /**
- * Refuses to go back from the version `generate` last took to one before it
- * with the same rows: removing a composite index again, say. No migration
- * leads away from the earlier version, so {@link refuseEarlierVersion} doesn't
- * see it, but a store that has both refuses a step back as a cycle (#6776).
- */
-async function refuseStepBack(
-  generated: GeneratedVersion,
-  version: { hash: string; schema: WasmSchema },
-  current: { hash: string; schema: WasmSchema },
-  snapshots: readonly SnapshotEntry[],
-  migrated: ReadonlySet<string>,
-): Promise<void> {
-  const short = shortSchemaHash(current.hash);
-  if (
-    !(await rowsPassUnchanged(version.schema, current.schema)) ||
-    (await sameVersion(version.schema, current.schema))
-  )
-    return;
-  if (!generated.history.includes(short)) return;
-  // The migrations have the later one: they say what leads where.
-  for (const snapshot of snapshots)
-    if (
-      migrated.has(shortSchemaHash(snapshot.hash)) &&
-      (await sameVersion(snapshot.schema, version.schema))
-    )
-      return;
-  const later = shortSchemaHash(version.hash);
-  const files = snapshots
-    .filter(({ hash }) => hash === version.hash)
-    .map(({ file }) => `  migrations/snapshots/${file}`);
-  const steps = [
-    ...(files.length > 0
-      ? [`Delete ${files.length === 1 ? "this file" : "these files"}:\n${files.join("\n")}`]
-      : []),
-    "Restore the generated files (jazz.app.json, jazz.permissions.json, jazz.generated.ts) as they were " +
-      "before the edit, from version control.",
-    "Run `npx jazz-tools generate`.",
-  ];
-  throw new Error(
-    `schema.ts is back at an earlier version of the schema (${short}): jazz.app.json is at a later one (${later}) ` +
-      "that stores the same rows, with a composite index, say, that schema.ts no longer has.\n\n" +
-      "Only if this edit was never deployed, undo it by hand:\n" +
-      `${steps.map((step, index) => `${index + 1}. ${step}`).join("\n")}\n\n` +
-      `If it was deployed: ${UNDO_UNSUPPORTED}`,
-  );
-}
-
-/**
  * `jazz-tools migrations create`: diff the current schema against the
  * latest snapshot and, when `generate` needs a migration, write the snapshot
  * of the current schema and a migration stub (.64's shape) to fill in.
@@ -1786,12 +1836,7 @@ export async function createMigration(options: {
     options.currentTables,
     baseline ? await systemTablesVersionOf(baseline.schema) : 1,
   );
-  await refuseEarlierVersion(
-    migrationsDir,
-    current,
-    await namedMigrations(migrationsDir),
-    snapshots,
-  );
+  const earlier = await earlierVersion(current, await namedMigrations(migrationsDir), snapshots);
   let knownVersions: Promise<ReadonlySet<string>> | undefined;
   const known = () => (knownVersions ??= versionsWithMigrations(migrationsDir, options.loadModule));
   let loadedMigrations: Promise<LoadedMigrationFile[]> | undefined;
@@ -1801,8 +1846,6 @@ export async function createMigration(options: {
   const version =
     options.generated &&
     (await snapshotFromVersion(options.generated.tables, options.generated.systemTablesVersion));
-  if (options.generated && version)
-    await refuseStepBack(options.generated, version, current, snapshots, await known());
   const { aside, record, unrelated } = await versionsBeside(
     migrationsDir,
     snapshots,
@@ -1843,14 +1886,30 @@ export async function createMigration(options: {
       )
         baseline = snapshot;
   }
-  // Back at a version the migrations have, but for single-column indexes: it
-  // needs no step, and one from the latest version would close a loop. Not if
-  // it came before that one itself: a store may hold the step on (#6776).
-  let back = false;
-  if (baseline && !(await rowsPassUnchanged(baseline.schema, current.schema)))
-    for (const { hash, file, schema } of snapshots)
-      if ((await known()).has(shortSchemaHash(hash)) && (await sameVersion(schema, current.schema)))
-        back ||= !snapshots.some((other) => other.hash === current.hash && other.file < file);
+  // Back at a version the migrations have: `generate` names it as the current
+  // one, and a migration to it would close a loop (#6776).
+  let back: SnapshotEntry | string | undefined;
+  if (baseline && baseline.hash !== current.hash) {
+    const short = shortSchemaHash(current.hash);
+    if ((await known()).has(short))
+      back = timestamped.filter(({ hash }) => hash === current.hash).at(-1) ?? short;
+    else if (!(await rowsPassUnchanged(baseline.schema, current.schema)))
+      for (const snapshot of snapshots)
+        if (
+          (await known()).has(shortSchemaHash(snapshot.hash)) &&
+          (await sameVersion(snapshot.schema, current.schema))
+        )
+          back = snapshot;
+  }
+  // The app went back before: the next edit leads on from the version it is
+  // at, beside the one it went back from.
+  if (baseline && version && !back)
+    baseline =
+      (await wentBackTo(version, options.generated!, baseline, snapshots, known)) ?? baseline;
+  // An edit undone together with one that keeps every row, reordered columns,
+  // say: it leads on from the version it goes back to (#6777).
+  if (baseline && !back && !(await rowsPassUnchanged(baseline.schema, current.schema)))
+    baseline = (await migratedWithRowsOf(current.schema, snapshots, known)) ?? baseline;
   // Up to beta.11, `migrations create` left only a snapshot for a change
   // `generate` then refused (#6773). Migrate from the version before it.
   const previous = timestamped.at(-2);
@@ -1926,6 +1985,20 @@ export async function createMigration(options: {
       ...(note ? { note } : {}),
     };
   }
+  if (back) {
+    // Its encryption must be that version's: nothing leads from the latest.
+    const entries = await snapshotEntries(migrationsDir, back, snapshots, await migrations());
+    if (entries && typeof back !== "string") {
+      pinEncryptedEnums(currentEntries, entries, back.hash === current.hash);
+      await checkSnapshotEncryption(
+        back,
+        entries,
+        withEntries(options.currentTables, currentEntries, shortSchemaHash(current.hash)),
+        currentEntries,
+      );
+    }
+    return { ...(await withoutSnapshot()), ...(earlier ? { back: earlier } : {}) };
+  }
   // Renames are suggested for tables that match exactly, indexes included, so
   // compare with the last version that has the baseline's rows.
   let compared = baseline.schema;
@@ -1967,7 +2040,6 @@ export async function createMigration(options: {
       return withoutSnapshot(await policiesNote(latestTables));
     }
   }
-  if (!movingTables && back) return withoutSnapshot();
   if (!movingTables && !(await requiresMigration(baseline, current, known))) {
     const note = await policiesNote(await systemTablesVersionOf(current.schema));
     return {
