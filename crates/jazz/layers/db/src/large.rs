@@ -3436,6 +3436,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
         let count = |sql: &str| {
@@ -3502,6 +3503,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         let (a, b, c) = (column("a"), column("b"), column("c"));
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&a, &b], None))).unwrap();
@@ -3874,6 +3876,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         };
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
         Offloading {

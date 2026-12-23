@@ -155,7 +155,9 @@ the shard ownership above are outside this repository and stay exploratory
   checked, over the shard's own trusted link, attributed to its writer.
   Not supported yet: holding the rows the part's policies only read (a
   membership, say). A change to one of those between the check and the
-  fix can still refuse the part after its commit was decided.
+  fix can still refuse the part after its commit was decided. So can a schema
+  version deployed in between that makes versions disagree on whether a number
+  the part updates is a counter: a part names no version (§4.3).
 - **Parts and decisions.** A hold keeps its part's data (`part`,
   `INV-SHARD-22`), so a shard lands its part without its gateway once it
   learns the decision. One participant of a cross-shard commit decides it
