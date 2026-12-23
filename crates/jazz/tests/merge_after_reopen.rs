@@ -501,10 +501,9 @@ fn clients_of_a_reopened_relay_hold_the_core_s_merge() {
 }
 
 /// A restarted core takes inserts into a table a later version gave a
-/// counter, and updates of a g-set in a table added later. Restoring those
-/// settings as text merges are would refuse both, since their merges take no
-/// column that only other versions name, and the clients would roll the
-/// writes back.
+/// counter, and updates of a g-set in a table added later: restoring a merge
+/// setting must not refuse a write, which its client would roll back. (What
+/// those writes make of the values: `counters_across_versions.rs`.)
 #[test]
 fn a_restarted_core_still_takes_counter_inserts_and_g_set_updates() {
     let counter = ColumnDescriptor::new("count", ColumnType::Integer)

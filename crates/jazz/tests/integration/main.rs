@@ -183,6 +183,8 @@ mod local_first_server_wait;
 mod managed_storage;
 #[path = "../maybe_conflicting.rs"]
 mod maybe_conflicting;
+#[path = "../counters_across_versions.rs"]
+mod counters_across_versions;
 #[path = "../merge_after_reopen.rs"]
 mod merge_after_reopen;
 #[path = "../mirrored_lens_defaults.rs"]
