@@ -212,7 +212,9 @@ prepared into nodes before the write (streaming for `insert_streaming_value`
 and the binding upload APIs). Those nodes are held by an upload lease
 (`_jazz_lv_upload`) or, when pushed by a client, by a receipt
 (`_jazz_lv_receipt`) until the commit referencing them lands or the staging
-maximum age passes. A streamed value staged in an open transaction keeps its
+maximum age passes. A relay keeps every receipt while it has a commit left to
+upload: one it has not applied (SPEC 8 §8.2) holds its nodes by nothing else.
+A streamed value staged in an open transaction keeps its
 upload lease in the transaction until the transaction commits or is
 abandoned; a commit whose lease expired meanwhile is refused, since its nodes
 may be gone.
@@ -431,7 +433,10 @@ preceded
 by every node of its tree not under that version's trees, pushed under the
 writer's receipt (§19.4). Nodes the authority holds for others are pushed
 anyway: deduplication is silent. A node the client lacks (a value copied
-from a row it holds only partly) is fetched first, and the commit waits.
+from a row it holds only partly) is fetched first, and the commit waits. A
+session's commit never waits at its relay, which may lack the version the
+commit names or hold only part of its trees: the relay pushes the nodes the
+session pushed, and the authority rejects the commit if it lacks another.
 
 **Relays.** A relay resolves its sessions' deltas against its own store and
 re-encodes against what its upstream link knows, per direction, as above. A

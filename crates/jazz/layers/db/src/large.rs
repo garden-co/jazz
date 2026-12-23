@@ -2067,11 +2067,17 @@ async fn held_bytes<Driver: SqlConnection + Send>(
 /// source), which the upstream counts as the writer's (SPEC 19.4). A
 /// node held by the upstream for others proves nothing, so nothing else
 /// is skipped. `Err` lists the nodes this replica must fetch first.
+///
+/// `relayed`: the commit is a session's. Its writer pushed here every node
+/// not under the version it names, which this relay may lack or hold only
+/// partly: a node missing here is one the upstream has, or refuses the
+/// commit for.
 pub(crate) async fn to_push<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     chunks: &Chunks,
     value: &LargeValueRef,
     named: &BTreeSet<[u8; 32]>,
+    relayed: bool,
 ) -> Result<Result<Vec<(ChunkRequest, Vec<u8>)>, Vec<ChunkRequest>>, Error> {
     let covered = named_nodes(conn, named).await?;
     let mut out = Vec::new();
@@ -2084,6 +2090,7 @@ pub(crate) async fn to_push<Driver: SqlConnection + Send>(
         }
         let bytes = match stored_bytes(conn, chunks, &request).await {
             Ok(Some(bytes)) => bytes,
+            Ok(None) if relayed => continue,
             Ok(None) => {
                 absent.push(request);
                 continue;
@@ -2212,24 +2219,27 @@ pub(crate) async fn settle_receipts<Driver: SqlConnection + Send>(
     Ok(())
 }
 
+/// Whether a receipt expired by `now`. Servers ask every tick: a cached
+/// probe.
+pub(crate) async fn receipts_expired<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    now: i64,
+) -> Result<bool, Error> {
+    conn.cached_row(
+        "SELECT EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE expires <= ?1)",
+        [now],
+        |r| r.get(0),
+    )
+    .await
+    .map_err(storage)
+}
+
 /// Drop receipts that expired by `now`; their nodes are reclaimed unless a
-/// commit referenced them meanwhile. Servers run this every tick: a cached
-/// probe, and the writes only once a receipt expired.
+/// commit referenced them meanwhile.
 pub(crate) async fn expire_receipts<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     now: i64,
 ) -> Result<(), Error> {
-    let expired: bool = conn
-        .cached_row(
-            "SELECT EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE expires <= ?1)",
-            [now],
-            |r| r.get(0),
-        )
-        .await
-        .map_err(storage)?;
-    if !expired {
-        return Ok(());
-    }
     (async {
         let mut statement = conn.prepare(
             "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) \

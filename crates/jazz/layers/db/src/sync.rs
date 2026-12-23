@@ -2353,7 +2353,8 @@ struct Pending {
     /// The rows the commit wrote as stored here: the server may name them
     /// `as_written` instead of shipping them. `None` once this store cannot
     /// name them as the upstream does: the commit was written under an
-    /// older schema version, or the upstream's catalogue changed since.
+    /// older schema version, or the upstream's catalogue changed since. Nor
+    /// where it has not applied the commit (see [`Unapplied`]).
     expected: Option<Vec<Expected>>,
 }
 
@@ -9369,12 +9370,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     )));
                 };
                 let entry = match &pending.expected {
-                    // No entry: this store held no version of the row the
-                    // write builds on, so it never made the image.
-                    Some(expected) => expected
-                        .iter()
-                        .find(|e| e.op == written.op && e.key == written.key)
-                        .filter(|entry| echo_digest(&entry.image) == written.digest),
+                    Some(expected) => {
+                        let Some(entry) = expected
+                            .iter()
+                            .find(|e| e.op == written.op && e.key == written.key)
+                        else {
+                            return Err(unsupported(format!(
+                                "fate of commit {tx} holds a row of op {} it did not expect",
+                                written.op
+                            )));
+                        };
+                        let same = echo_digest(&entry.image) == written.digest;
+                        same.then_some(entry)
+                    }
                     None => None,
                 };
                 let needs_created = entry.is_some_and(|entry| entry.created == Created::Beneath);
@@ -9869,19 +9877,34 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// Drop the receipts of pushed nodes that expired by `now`
+    /// ([`crate::large::expire_receipts`]). A relay with anything left to
+    /// upload keeps them all: only its receipts hold the nodes of a commit it
+    /// has not applied (see [`Unapplied`]).
+    pub(crate) async fn expire_receipts(&self, now: i64) -> Result<(), Error> {
+        if crate::large::receipts_expired(&self.conn, now).await?
+            && pending::txs(&self.conn).await?.is_empty()
+        {
+            crate::large::expire_receipts(&self.conn, now).await?;
+        }
+        Ok(())
+    }
+
     /// The nodes a commit's large values need pushed first: (their
     /// hashes, the batches carrying them). Every node goes but those under
     /// the trees of the settled version each op names as its access proof
     /// (SPEC 19.4). `None` when this replica must first fetch nodes it
     /// lacks (a value copied from a row it holds only partly): they are
-    /// asked for, and the commit waits.
+    /// asked for, and the commit waits. A session's commit a relay uploads
+    /// never waits: its writer pushed here every node it did not name.
     async fn pushes_for(
         &self,
         commit: &SyncMessage,
     ) -> Result<Option<(Vec<jazz_types::large_values::ContentHash>, Vec<SyncMessage>)>, Error> {
-        let SyncMessage::Commit { ops, .. } = commit else {
+        let SyncMessage::Commit { id, ops, .. } = commit else {
             return Ok(Some((Vec::new(), Vec::new())));
         };
+        let relayed = id.node != self.identity.node;
         fn large(value: &Value, out: &mut Vec<jazz_types::large_values::LargeValueRef>) {
             match value {
                 Value::Large(value) => out.push((**value).clone()),
@@ -9931,7 +9954,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             for value in &values {
                 let nodes =
-                    match crate::large::to_push(&self.conn, &self.chunks, value, &named).await? {
+                    match crate::large::to_push(&self.conn, &self.chunks, value, &named, relayed)
+                        .await?
+                    {
                         Ok(nodes) => nodes,
                         Err(missing) => {
                             absent.extend(missing);
@@ -12191,7 +12216,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     over.insert(row_key.clone());
                 }
             }
-            let expected = Some(self.expected_rows(tx, &ops, &rows, &over).await?);
+            // A commit this store has not applied expects none (it made no
+            // image of a row it lacked): see [`Unapplied`].
+            let expected = self.expected_rows(tx, &ops, &rows, &over).await?;
+            let expected = (expected.len() == rows.len()).then_some(expected);
             // Refused here, connected or not, as a rejected fate.
             let misread = self.misread_pending(&client.pending_versions.entries, tx, &ops);
             client.pending.borrow_mut().push(Pending {
@@ -13314,6 +13342,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 (bases, tx_id(node, tx), inner.commit_hlc(seq))
             }
         };
+        let applied = unapplied.is_none();
         let mut wire: Result<Vec<WireOp>, Error> = ops.iter().map(to_wire).collect();
         if let Ok(wire) = &mut wire {
             for (op, base) in bases {
@@ -13340,7 +13369,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Each written row as this replica now holds it: the authority
         // does not echo a row it infers is exactly this, and names it
         // `as_written` instead.
-        let expected = inner.expected_rows(seq, &ops, &rows, &over).await?;
+        // A commit this store has not applied expects none: it made no image.
+        let expected = if applied {
+            Some(inner.expected_rows(seq, &ops, &rows, &over).await?)
+        } else {
+            None
+        };
         let serializable = matches!(kind, Kind::Serializable { .. });
         match wire {
             Ok(wire) => {
@@ -13378,7 +13412,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         serializable,
                         ops,
                         rows: rows.clone(),
-                        expected: Some(expected),
+                        expected,
                     });
                     // A commit that orders before one already pending on a row
                 }
@@ -18407,7 +18441,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if sessions == 0 {
             return Ok(());
         }
-        crate::large::expire_receipts(&self.inner.without_overlay().conn, now_ms()).await?;
+        self.inner
+            .without_overlay()
+            .expire_receipts(now_ms())
+            .await?;
         self.inner
             .without_overlay()
             .retry_store_failed_pulls_when_due();

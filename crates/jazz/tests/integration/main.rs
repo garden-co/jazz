@@ -431,6 +431,9 @@ mod listed_view_required_relations;
 #[path = "../relay_missing_rows.rs"]
 mod relay_missing_rows;
 
+#[path = "../relay_missing_rows_long_values.rs"]
+mod relay_missing_rows_long_values;
+
 #[path = "../relay_missing_rows_settle.rs"]
 mod relay_missing_rows_settle;
 
