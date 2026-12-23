@@ -27,13 +27,3 @@ path = "junit.xml"
 
 [profile.jazz-ci.junit]
 path = "junit.xml"
-
-# Known flakes, retried by name only. A test that fails every attempt still
-# fails the run. Remove an entry once its race is fixed.
-#
-# The plain insert's refusal can reach the client before the transaction
-# reads the row, which removes it locally: the update then fails NotObserved
-# instead of WriteRejected.
-[[profile.default.overrides]]
-filter = 'package(todo-server-docs) & binary(snippets) & test(=error_snippets_report_rejections)'
-retries = 2

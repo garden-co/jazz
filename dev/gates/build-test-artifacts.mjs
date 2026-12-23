@@ -480,6 +480,11 @@ export async function buildTestArtifacts(
   );
   await guardedRun(
     "node",
+    ["dev/artifacts/provenance.mjs", "verify", "wasm-plain", "fast"],
+    "verify fast plain WASM provenance",
+  );
+  await guardedRun(
+    "node",
     ["dev/artifacts/provenance.mjs", "write", "napi", "release"],
     "seal release NAPI provenance",
   );

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   assertNoBackendExports,
+  assertNoEncryptionExports,
   assertNoOmittedSqliteExtensions,
   functionNames,
   stripSymbolHashes,
@@ -60,6 +61,27 @@ test("drops only the legacy mangling hash from function names", () => {
     "core::ptr::drop_in_place<jazz_types::ids::RowUuid>",
     "__wbindgen_malloc",
     "not_a_hash::h12345",
+  ]);
+  assert.deepEqual(stripSymbolHashes(before), after);
+  assert.ok(WebAssembly.validate(stripSymbolHashes(before)));
+});
+
+test("drops v0 crate disambiguators and keeps repeat markers", () => {
+  const before = moduleWithNames([
+    "<jazz_db[405d24ad9e1d6810]::db::Db>::insert::{closure#0}",
+    "<rusqlite[b6695afde5fe1697]::Connection as jazz_db[5d24ad9e1d68100]::Conn>::run[1]",
+    "core::ptr::drop_in_place::<[u8; 32usize]>",
+    "not_a_crate[abc]::f",
+    "one_digit[7]::g",
+    "leading_zero[0]::h",
+  ]);
+  const after = moduleWithNames([
+    "<jazz_db::db::Db>::insert::{closure#0}",
+    "<rusqlite::Connection as jazz_db::Conn>::run[1]",
+    "core::ptr::drop_in_place::<[u8; 32usize]>",
+    "not_a_crate::f",
+    "one_digit::g",
+    "leading_zero[0]::h",
   ]);
   assert.deepEqual(stripSymbolHashes(before), after);
   assert.ok(WebAssembly.validate(stripSymbolHashes(before)));
@@ -162,6 +184,30 @@ test("rejects a browser module exporting what only the backend build has", () =>
     assert.throws(
       () => assertNoBackendExports(moduleExporting(["wasmdb_open", name])),
       /exports the backend's/,
+      name,
+    );
+  }
+});
+
+test("accepts a plain browser module without the encryption runtime's exports", () => {
+  const module = moduleExporting(["wasmdb_open", "wasmdb_waitForWrite", "wasmdb_tick"]);
+  assert.doesNotThrow(() => assertNoEncryptionExports(module));
+});
+
+test("rejects a plain browser module exporting the encryption runtime", () => {
+  for (const name of [
+    "__wbg_encryptionruntime_free",
+    "encryptionruntime_fromBindings",
+    "wasmdb_openMemoryEncrypted",
+    "wasmdb_openMemoryKeyless",
+    "wasmdb_openMemoryAsBackendKeyless",
+    "wasmdb_encryptionCall",
+    "wasmdb_takeEncryptionReports",
+    "wasmdb_encryptionState",
+  ]) {
+    assert.throws(
+      () => assertNoEncryptionExports(moduleExporting(["wasmdb_open", name])),
+      /plain browser WASM exports the encryption runtime's/,
       name,
     );
   }

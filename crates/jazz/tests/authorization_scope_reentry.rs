@@ -82,7 +82,8 @@ fn schema() -> JazzSchema {
 
 fn open_db() -> Db {
     let schema = schema();
-    let db = block_on(Db::open(
+
+    block_on(Db::open(
         DbConfig::new(
             schema,
             DbIdentity {
@@ -92,8 +93,7 @@ fn open_db() -> Db {
         )
         .with_id_source(SeededRowIdSource::new(0x8100)),
     ))
-    .expect("open authorization scope re-entry db");
-    db
+    .expect("open authorization scope re-entry db")
 }
 
 fn opts() -> ReadOpts {
@@ -154,7 +154,7 @@ fn upsert_applies_insert_policy_only_to_a_genuinely_absent_target() {
         document,
         cells.clone(),
         UpsertOptions {
-            identity: WriteIdentity::Session(reader()),
+            identity: WriteIdentity::session(reader(), Default::default()),
             ..Default::default()
         },
     ))
@@ -164,7 +164,7 @@ fn upsert_applies_insert_policy_only_to_a_genuinely_absent_target() {
         document,
         cells,
         UpsertOptions {
-            identity: WriteIdentity::Session(reader()),
+            identity: WriteIdentity::session(reader(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -303,7 +303,7 @@ fn write_only_updates_and_upserts_are_denied_without_disclosing_the_target() {
             ("rank".to_owned(), Value::U64(5)),
         ]),
         UpdateOptions {
-            identity: WriteIdentity::Session(writer()),
+            identity: WriteIdentity::session(writer(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -325,7 +325,7 @@ fn write_only_updates_and_upserts_are_denied_without_disclosing_the_target() {
         winner,
         BTreeMap::from([("rank".to_owned(), Value::U64(40))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(writer()),
+            identity: WriteIdentity::session(writer(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -378,7 +378,7 @@ fn write_only_updates_and_upserts_are_denied_without_disclosing_the_target() {
             ("rank".to_owned(), Value::U64(40)),
         ]),
         UpsertOptions {
-            identity: WriteIdentity::Session(writer()),
+            identity: WriteIdentity::session(writer(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -475,7 +475,7 @@ fn maintained_authorization_restores_an_ordered_page_after_scope_reentry() {
         winner,
         BTreeMap::from([("team".to_owned(), Value::Uuid(unauthorized_team.0))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(writer()),
+            identity: WriteIdentity::session(writer(), Default::default()),
             ..Default::default()
         },
     )) {
@@ -498,7 +498,7 @@ fn maintained_authorization_restores_an_ordered_page_after_scope_reentry() {
         winner,
         BTreeMap::from([("team".to_owned(), Value::Uuid(unauthorized_team.0))]),
         UpdateOptions {
-            identity: WriteIdentity::Session(maintainer()),
+            identity: WriteIdentity::session(maintainer(), Default::default()),
             ..Default::default()
         },
     ))

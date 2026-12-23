@@ -8,7 +8,7 @@
 //! byte-for-byte as it was:
 //!
 //! - a file without Jazz metadata is new, even if it holds unrelated tables;
-//! - a file stamped with [`STORAGE_FORMAT`] opens;
+//! - a file stamped with `STORAGE_FORMAT` opens;
 //! - any other stamp, unstamped Jazz metadata, or a recognized legacy Groove
 //!   store is refused with
 //!   [`ErrorCode::UnsupportedStorageCodecs`].
@@ -19,17 +19,16 @@
 //!
 //! The pinned corpus in `crates/jazz/tests/storage_corpus.rs` holds a file
 //! of each released format; a change to the layout that an older file would
-//! not read bumps [`STORAGE_FORMAT`] and adds its corpus.
+//! not read bumps `STORAGE_FORMAT` and adds its corpus.
 
-use crate::storage::Storage;
-use rusqlite::OptionalExtension;
+use crate::storage::{SqlConnection, Storage};
 use std::path::Path;
 
 use crate::options::{Error, ErrorCode};
 use crate::values::storage;
 
 /// The storage format this build writes and reads.
-pub const STORAGE_FORMAT: i64 = 1;
+const STORAGE_FORMAT: i64 = 1;
 
 const STAMP_TABLE: &str = "_jazz_format";
 
@@ -45,31 +44,29 @@ pub(crate) fn unsupported(detail: impl std::fmt::Display) -> Error {
 }
 
 /// Stamp a new store inside its caller's initialization/write transaction.
-pub(crate) fn admit(conn: &Storage) -> Result<(), Error> {
-    if !check(conn)? {
-        conn.scope("jazz_format", |conn| {
+pub(crate) async fn admit(conn: &Storage<impl SqlConnection>) -> Result<(), Error> {
+    if !check(conn).await? {
+        conn.scope("jazz_format", async |conn| {
             conn.execute_batch(&format!(
                 "CREATE TABLE {STAMP_TABLE} (version INTEGER NOT NULL); INSERT INTO {STAMP_TABLE} (version) VALUES ({STORAGE_FORMAT});"
-            )).map_err(storage)
-        })?;
+            )).await.map_err(storage)
+        }).await?;
     }
     Ok(())
 }
 
 /// Validate without writing. Whether the store already has a valid stamp.
-pub(crate) fn check(conn: &Storage) -> Result<bool, Error> {
+pub(crate) async fn check(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
     // Only Jazz owns this namespace; other tables may share the file.
-    let stamp: Option<String> = conn
-        .query_row(
-            "SELECT type FROM sqlite_master WHERE name = ?1 COLLATE NOCASE",
-            [STAMP_TABLE],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(storage)?;
+    // Asked through pragmas, which read no stored row: a Durable Object
+    // core checks this on every open.
+    // An index or trigger with the stamp's name is not seen here; the
+    // unstamped check below finds it among the `_jazz_*` objects.
+    let stamp = crate::schema_objects::table_kind(conn, STAMP_TABLE).await?;
     if stamp.is_none() {
         // Durable Object hosts can create their own tables before the core opens.
         // Their indexes also belong to the host, not to the core storage format.
+        // Only a store without its stamp (a new one) reads every object.
         let unstamped: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE lower(name) GLOB '_jazz_*'
@@ -77,8 +74,9 @@ pub(crate) fn check(conn: &Storage) -> Result<bool, Error> {
                 [],
                 |row| row.get(0),
             )
+            .await
             .map_err(storage)?;
-        if unstamped || is_groove_sqlite(conn)? {
+        if unstamped || is_groove_sqlite(conn).await? {
             return Err(unsupported(
                 "Jazz storage metadata exists without its format stamp, or the file contains a legacy Groove store",
             ));
@@ -88,17 +86,21 @@ pub(crate) fn check(conn: &Storage) -> Result<bool, Error> {
     if stamp.as_deref() != Some("table") {
         return Err(unsupported("Jazz format stamp is not a table"));
     }
-    let versions: Vec<rusqlite::types::Value> = conn
-        .prepare(&format!("SELECT version FROM {STAMP_TABLE}"))
-        .and_then(|mut statement| {
+    let versions: Vec<crate::storage::Value> = (async {
+        let mut statement = conn.prepare(&format!("SELECT version FROM {STAMP_TABLE}"), false)?;
+        {
             statement
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()
-        })
-        .map_err(storage)?;
+                .query_map([], |row| row.get(0))
+                .await?
+                .collect::<_>()
+                .await
+        }
+    })
+    .await
+    .map_err(storage)?;
     match versions.as_slice() {
-        [rusqlite::types::Value::Integer(STORAGE_FORMAT)] => Ok(true),
-        [rusqlite::types::Value::Integer(version)] => Err(unsupported(format!(
+        [crate::storage::Value::Integer(STORAGE_FORMAT)] => Ok(true),
+        [crate::storage::Value::Integer(version)] => Err(unsupported(format!(
             "this store was written in Jazz SQLite storage format {version}"
         ))),
         other => Err(Error::new(
@@ -109,22 +111,23 @@ pub(crate) fn check(conn: &Storage) -> Result<bool, Error> {
 }
 
 /// Recognize the legacy format by indexed metadata, not by the spelling of DDL.
-fn is_groove_sqlite(conn: &Storage) -> Result<bool, Error> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta' COLLATE NOCASE)",
-        [], |row| row.get(0),
-    ).map_err(storage)?;
+async fn is_groove_sqlite(conn: &Storage<impl SqlConnection>) -> Result<bool, Error> {
+    let exists = crate::schema_objects::has_table(conn, "meta").await?;
     if !exists {
         return Ok(false);
     }
-    let columns: Vec<(String, i64)> = conn
-        .prepare("PRAGMA table_info('meta')")
-        .and_then(|mut statement| {
+    let columns: Vec<(String, i64)> = (async {
+        let mut statement = conn.prepare("PRAGMA table_info('meta')", false)?;
+        {
             statement
-                .query_map([], |row| Ok((row.get(1)?, row.get(5)?)))?
+                .query_map([], |row| Ok((row.get(1)?, row.get(5)?)))
+                .await?
                 .collect()
-        })
-        .map_err(storage)?;
+                .await
+        }
+    })
+    .await
+    .map_err(storage)?;
     let primary: Vec<_> = columns.iter().filter(|(_, pk)| *pk != 0).collect();
     // Avoid scanning another application's unindexed metadata.
     if primary.len() != 1
@@ -140,6 +143,7 @@ fn is_groove_sqlite(conn: &Storage) -> Result<bool, Error> {
         [b"jazz-groove-ordered-kv".as_slice()],
         |row| row.get(0),
     )
+    .await
     .map_err(storage)
 }
 

@@ -11,4 +11,7 @@ export default {
   allowedDevOrigins: ["127.0.0.1"],
   // jazz-napi is a native addon: Node loads it at runtime, the bundler leaves it alone.
   serverExternalPackages: ["jazz-napi", "jazz-tools/backend"],
+  // Bench only (dev/app-comparisons): define NEXT_PUBLIC_JAZZ_LOCAL_FIRST even when unset, so a plain
+  // build inlines "" and drops the local-first client chunk instead of keeping a runtime check.
+  env: { NEXT_PUBLIC_JAZZ_LOCAL_FIRST: process.env.NEXT_PUBLIC_JAZZ_LOCAL_FIRST ?? "" },
 } satisfies NextConfig;

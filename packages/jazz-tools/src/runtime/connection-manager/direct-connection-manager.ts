@@ -77,6 +77,9 @@ export class DirectConnectionManager extends ConnectionManager {
     if (!config.serverUrl) return;
     const auth = {
       jwt_token: credentials.jwtToken,
+      ...(credentials.jwtToken && config.localFirstFounding
+        ? { local_first_founding: config.localFirstFounding }
+        : {}),
       admin_secret: config.adminSecret,
       backend_session: credentials.cookieSession,
     };

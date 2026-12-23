@@ -5,6 +5,7 @@
 //! the row or in the same transaction.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::BTreeMap;
 
@@ -20,8 +21,7 @@ use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
 
 use common::{compile_schema, exists, outer_eq, read_and_allow_all_writes, session_eq};
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 const ME: [&str; 2] = ["identity", "subject"];
 

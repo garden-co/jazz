@@ -294,8 +294,42 @@ write is valid only if the data you just read has not changed in a conflicting t
 In TypeScript, `wait()` takes no durability tier for a serializable transaction. It resolves if the
 authority accepts the transaction and rejects if the authority rejects it.
 
+Only what the transaction reads through `tx` is checked. A value your app read earlier through
+`db`, such as a row it renders, is not: a local-first read can return the copy the device holds
+while a newer version syncs in. If a write depends on a row's current value, read the row with
+`tx.one(...)` inside the transaction. A write made over an older version of a row than the authority
+holds is rejected as a conflict. But once the newer version has reached the device, a write builds
+on it and commits, even if your app computed the written value from the older one.
+
 Keep transactions small. Their cost grows faster than their size for now, so split a bulk import
 into transactions of 10 to 50 rows.
+
+A transaction can also fail while reading. When the server fetches more rows for the
+transaction's snapshot, it checks every table the query reads, including joined and
+included tables (not the tables only your permissions consult). If a version you could read
+when the transaction began is now hidden, the server refuses the fetch with
+`transaction_conflict` (`TransactionConflict` in Rust). Retry the whole transaction: the
+retry starts from a fresh snapshot.
+
+The server also refuses the fetch this way, without checking, when the check would be too
+costly:
+
+- The transaction took its snapshot (with its first read) more than 60 seconds ago, and
+  anything, in any table, has been written since. On a busy database something always has,
+  so a transaction that fetches more than a minute after its first read always conflicts:
+  keep transactions short. A snapshot nothing has been written after never
+  expires.
+- The check would cover more than 10,000 rows that changed since the snapshot: rows written
+  to the tables the query reads or their `read` permissions consult, plus rows a change to
+  those permission tables can have made readable or hidden.
+
+So heavy write traffic can force retries, as with any optimistic concurrency.
+
+For example, with `readHistory: false`, an edit to another row you could read in the same
+table can cause a conflict even if your filter excludes that row. A restrictive history
+rule can have the same effect. With the default rule, an unrelated edit does not cause
+this conflict if you can still read the older version. Unchanged rows remain readable
+as long as you still have access.
 
 A conflict rejects with code `serialization_conflict` or `transaction_conflict`; treat both as "read
 again and retry". A rejection is different from a transport error, such as "websocket transport

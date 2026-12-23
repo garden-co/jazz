@@ -3,7 +3,12 @@
  * it. A table is only a description: `defineSchema` turns the tables into
  * `jazz.app.json`'s readable form (`readable-app.ts`).
  */
-import type { AnyColumnDefinition, ColumnBuilderSqlType, ComputedColumn } from "../dsl.js";
+import type {
+  AnyColumnDefinition,
+  AnyTypedColumnBuilder,
+  ColumnBuilderSqlType,
+  ComputedColumn,
+} from "../dsl.js";
 import { isComputedColumn } from "../dsl.js";
 import {
   assertRelationshipDeclaration,
@@ -28,6 +33,8 @@ export type StoredColumnKeys<C> = {
 const PROVENANCE_INDEX_COLUMNS = ["$createdAt", "$updatedAt"] as const;
 type ProvenanceIndexColumn = (typeof PROVENANCE_INDEX_COLUMNS)[number];
 type CompositeIndexColumn<C> = StoredColumnKeys<C> | ProvenanceIndexColumn;
+
+export const TABLE_SHARDING: unique symbol = Symbol.for("jazz.table.sharding") as never;
 
 /** The stored columns whose type is `Sql`. */
 type ColumnsTyped<C, Sql> = {
@@ -72,6 +79,36 @@ interface TableOptions<TColumns> {
   readonly compositeIndexes?: readonly (readonly string[])[];
   readonly specialisedIndexes?: readonly SpecialisedIndex[];
   readonly historyRetention?: "latest";
+  readonly [TABLE_SHARDING]?:
+    | { readonly kind: "root" }
+    | {
+        readonly kind: "routed";
+        readonly column: StoredColumnKeys<TColumns>;
+      };
+  readonly space?: string;
+}
+
+/** The forward relations over a single `uuid` column: the ones that can name a row's space. */
+type SpaceRelations<C, R> = {
+  [K in keyof R & string]: R[K] extends ForwardRelationship<string, infer Col>
+    ? Col extends keyof C
+      ? C[Col] extends AnyTypedColumnBuilder
+        ? ColumnBuilderSqlType<C[Col]> extends "UUID"
+          ? K
+          : never
+        : never
+      : never
+    : never;
+}[keyof R & string];
+
+/**
+ * A table's encryption options (`s.table(columns, relations, { space })`).
+ * `space` names the space whose key encrypts the row's encrypted columns
+ * and whose members may read it: `"id"` when each row is its own space, or
+ * a forward relation over a `uuid` column, whose target row is the space.
+ */
+export interface TableEncryptionOptions<C = TableDefinition, R = Relationships> {
+  readonly space: "id" | SpaceRelations<C, R>;
 }
 
 /** A table: its columns (computed fields included), its relations and its options. */
@@ -85,6 +122,9 @@ export class DefinedTable<
   public readonly compositeIndexes?: readonly (readonly string[])[];
   public readonly specialisedIndexes?: readonly SpecialisedIndex[];
   public readonly historyRetention?: "latest";
+  public readonly [TABLE_SHARDING]?: TableOptions<TColumns>[typeof TABLE_SHARDING];
+  /** The relation whose target row is this table's space, or `"id"`; see `TableEncryptionOptions`. */
+  public readonly space?: string;
 
   constructor(
     public readonly columns: TColumns,
@@ -101,6 +141,8 @@ export class DefinedTable<
       compositeIndexes: this.compositeIndexes,
       specialisedIndexes: this.specialisedIndexes,
       historyRetention: this.historyRetention,
+      [TABLE_SHARDING]: this[TABLE_SHARDING],
+      space: this.space,
     };
   }
 
@@ -109,7 +151,33 @@ export class DefinedTable<
       throw new Error(`table.${method}(...) references unknown column "${column}".`);
   }
 
-  /** Index only these columns (by default every column has a single-column index). */
+  /** Declare each row of this table as the root of a partition, keyed by its ID. */
+  root(): DefinedTable<TColumns, TRelations> {
+    if (this[TABLE_SHARDING]) throw new Error("A table may declare sharding only once.");
+    return new DefinedTable(this.columns, this.relations, {
+      ...this.options(),
+      [TABLE_SHARDING]: { kind: "root" },
+    });
+  }
+
+  /** Place rows with the root referenced by a stored UUID column. */
+  routedBy<const TColumn extends StoredColumnKeys<TColumns>>(
+    column: TColumn,
+  ): DefinedTable<TColumns, TRelations> {
+    if (this[TABLE_SHARDING]) throw new Error("A table may declare sharding only once.");
+    this.storedColumn("routedBy", column);
+    return new DefinedTable(this.columns, this.relations, {
+      ...this.options(),
+      [TABLE_SHARDING]: { kind: "routed", column },
+    });
+  }
+
+  /**
+   * Give each of these columns a single-column index. Without it, a table has
+   * no single-column indexes beyond its reference columns, which are always
+   * indexed. Declare an index on a column that filters or policies match on
+   * (an `exists` check, say), or each check scans the table.
+   */
   indexOnly<
     const TColumnsForIndex extends readonly [
       StoredColumnKeys<TColumns>,
@@ -170,6 +238,11 @@ export class DefinedTable<
   /**
    * Word search over string columns, each with a weight, searched by `name`.
    *
+   * A one-shot `"local-first"` search that does not wait for the server covers
+   * only the rows the device holds, and so does one made offline or whose wait
+   * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
+   * Searches at `"remote"`, a backend's default tier, are not supported yet.
+   *
    * @example
    * ```ts
    * .textIndex("search", { title: 4, body: { weight: 1, length: 256 } }, { analyzer: "jazz-text/1:en" })
@@ -187,6 +260,11 @@ export class DefinedTable<
   /**
    * Nearest-neighbour search over a vector column, searched by `name`.
    *
+   * A one-shot `"local-first"` search that does not wait for the server covers
+   * only the rows the device holds, and so does one made offline or whose wait
+   * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
+   * Searches at `"remote"`, a backend's default tier, are not supported yet.
+   *
    * @example
    * ```ts
    * .vectorIndex("similar", "embedding", { metric: "cosine" })
@@ -202,6 +280,11 @@ export class DefinedTable<
 
   /**
    * Radius and box search over a point column, searched by `name`.
+   *
+   * A one-shot `"local-first"` search that does not wait for the server covers
+   * only the rows the device holds, and so does one made offline or whose wait
+   * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
+   * Searches at `"remote"`, a backend's default tier, are not supported yet.
    *
    * @example
    * ```ts
@@ -297,7 +380,8 @@ type ValidateComputed<C> = {
 
 /**
  * Define a table: its columns (`s.string()`, …, and `s.computed(...)`
- * fields) and its relations (`s.rel`, `s.reverse`).
+ * fields), its relations (`s.rel`, `s.reverse`) and, for a table in
+ * encrypted spaces, its `space` (see `TableEncryptionOptions`).
  *
  * @example
  * ```ts
@@ -313,6 +397,7 @@ export function defineTable<
 >(
   columns: TColumns & ValidateComputed<TColumns>,
   relations?: TRelations & ValidateRelations<TColumns, TRelations>,
+  encryption?: TableEncryptionOptions<TColumns, TRelations>,
 ): DefinedTable<TColumns, TRelations> {
   if (!columns || typeof columns !== "object" || Array.isArray(columns))
     throw new Error("s.table(columns, relations) requires an object of columns.");
@@ -362,7 +447,22 @@ export function defineTable<
         `Relation "${name}" requires a uuid or uuid-array column; "${relation.column}" is not one.`,
       );
   }
-  return new DefinedTable(columns as TColumns, rels as TRelations);
+  if (encryption === undefined) return new DefinedTable(columns as TColumns, rels as TRelations);
+  if (
+    !encryption ||
+    typeof encryption !== "object" ||
+    Array.isArray(encryption) ||
+    Object.keys(encryption).some((key) => key !== "space")
+  )
+    throw new Error(
+      's.table(columns, relations, options): options are { space: "id" | "<relation>" }.',
+    );
+  const space = (encryption as { space?: unknown }).space;
+  if (typeof space !== "string" || !space)
+    throw new Error(
+      's.table(columns, relations, { space }): `space` is "id" or the name of a forward relation.',
+    );
+  return new DefinedTable(columns as TColumns, rels as TRelations, { space });
 }
 
 export function isDefinedTable(value: unknown): value is DefinedTable {

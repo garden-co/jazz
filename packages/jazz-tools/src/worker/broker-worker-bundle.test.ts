@@ -39,7 +39,9 @@ describe("broker worker packaging", () => {
       expect(source).toMatch(/onconnect/);
       // Next.js/Turbopack serves this file byte for byte, so it ships
       // minified: 114 KB gzip when this budget was set, 174 KB unminified.
-      expect(gzipSync(source, { level: 9 }).length).toBeLessThan(130 * 1024);
+      // The worker carries both the plain and the full WASM build's glue
+      // (about 10 KB gzip for the second), so the budget is 140 KB.
+      expect(gzipSync(source, { level: 9 }).length).toBeLessThan(140 * 1024);
       // The cancellation-race scheduler belongs to the browser test entry,
       // not a same-origin client-visible production worker protocol.
       expect(source).not.toContain("foreground-node-lease-test-allocated");

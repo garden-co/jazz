@@ -1,5 +1,6 @@
 //! Old sync and settlement reports rechecked against the SQLite engine:
 //! each test pins the behaviour its issue asked for.
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
@@ -7,8 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 use crate::common;
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint, SubscriptionEvent,
@@ -85,7 +85,7 @@ fn connect(db: &Db, server: &Db, author: AuthorSubject) -> Upstream {
     let (client_side, server_side) = duplex_transport::duplex();
     let upstream = block_on(db.connect_upstream(client_side));
     server.accept_subscriber(server_side, author).unwrap();
-    db.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(db.set_remote_link_hint(RemoteLinkHint::Live));
     upstream
 }
 
@@ -458,7 +458,7 @@ fn an_offline_filtered_read_keeps_a_row_updated_in_place() {
     assert_eq!(ids(&client, of_order(), ReadTier::LocalOnly).len(), 10);
 
     assert!(client.detach_connection(&upstream));
-    client.set_remote_link_hint(RemoteLinkHint::Failed);
+    jazz::db::block_on(client.set_remote_link_hint(RemoteLinkHint::Failed));
     block_on(client.update(
         "items",
         row(2, 3),
@@ -533,7 +533,7 @@ fn a_subscription_survives_a_server_restart_and_receives_the_pending_write() {
             jazz::db::FileOptions::default(),
         ))
         .unwrap();
-        db.set_authority();
+        jazz::db::block_on(db.set_authority()).unwrap();
         db
     };
     let server = start();
@@ -614,7 +614,7 @@ fn writes_complete_in_one_poll_while_another_operation_waits() {
             Poll::Pending => panic!("a write waited on a suspended operation"),
         }
     }
-    let as_alice = jazz::db::WriteIdentity::Session(alice());
+    let as_alice = jazz::db::WriteIdentity::session(alice(), Default::default());
     once(client.insert(
         "notes",
         cells(vec![("title", text("second"))]),

@@ -4,8 +4,8 @@
 //! their own (between the accepted versions and the tab's), so the two
 //! numberings never collide in a tab's history.
 
-#[path = "common/duplex_transport.rs"]
-mod duplex_transport;
+use crate::common::duplex_transport;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use duplex_transport::duplex;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ErrorCode, Image, ReadOpts, RemoteLinkHint, SyncCell, SyncMessage,
-    Transport, TransportError, Upstream, block_on,
+    BuiltOn, Db, DbConfig, DbIdentity, ErrorCode, Image, ReadOpts, RemoteLinkHint, SyncCell,
+    SyncMessage, Transport, TransportError, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
@@ -90,10 +90,12 @@ fn body(text: &str) -> BTreeMap<String, Value> {
     BTreeMap::from([("body".to_owned(), Value::String(text.to_owned()))])
 }
 
-/// Records what one side sends.
+/// Records what one side sends; renames, as `rename` says, the bases of
+/// the commits it receives.
 struct Tap {
     inner: Box<dyn Transport>,
     sent: Rc<RefCell<VecDeque<SyncMessage>>>,
+    rename: Rc<RefCell<Option<BuiltOn>>>,
 }
 
 impl Transport for Tap {
@@ -103,7 +105,13 @@ impl Transport for Tap {
     }
 
     fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inner.try_recv()
+        let mut message = self.inner.try_recv()?;
+        if let (SyncMessage::Commit { ops, .. }, Some(on)) = (&mut message, *self.rename.borrow()) {
+            for base in ops.iter_mut().flat_map(|op| op.bases.iter_mut()) {
+                base.on = on;
+            }
+        }
+        Some(message)
     }
 }
 
@@ -118,6 +126,8 @@ struct Net {
     tabs: Vec<Db>,
     /// What the worker sent each tab.
     to_tabs: Vec<Rc<RefCell<VecDeque<SyncMessage>>>>,
+    /// What the worker takes the bases of the tabs' commits to name.
+    rename: Rc<RefCell<Option<BuiltOn>>>,
 }
 
 impl Net {
@@ -142,12 +152,13 @@ impl Net {
             worker_as: worker_author,
             tabs: Vec::new(),
             to_tabs: Vec::new(),
+            rename: Rc::default(),
         };
         net.worker_online();
         for i in 0..tabs {
-            let tab = open_in(schema(), WORKER + 1 + i as u8, tab_author.clone());
-            tab.set_non_durable_client();
-            tab.set_remote_link_hint(RemoteLinkHint::Live);
+            let tab = open_in(schema(), WORKER + 1 + i as u8, tab_author);
+            jazz::db::block_on(tab.set_non_durable_client());
+            jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
             let (client_side, server_side) = duplex();
             block_on(tab.connect_upstream(client_side));
             let sent = Rc::default();
@@ -156,8 +167,9 @@ impl Net {
                     Box::new(Tap {
                         inner: server_side,
                         sent: Rc::clone(&sent),
+                        rename: Rc::clone(&net.rename),
                     }),
-                    tab_author.clone(),
+                    tab_author,
                 )
                 .unwrap();
             net.to_tabs.push(sent);
@@ -170,15 +182,15 @@ impl Net {
         let (client_side, server_side) = duplex();
         self.worker_up = Some(block_on(self.worker.connect_upstream(client_side)));
         self.core
-            .accept_subscriber(server_side, self.worker_as.clone())
+            .accept_subscriber(server_side, self.worker_as)
             .unwrap();
-        self.worker.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(self.worker.set_remote_link_hint(RemoteLinkHint::Live));
     }
 
     fn worker_offline(&mut self) {
         let upstream = self.worker_up.take().expect("online");
         assert!(self.worker.detach_connection(&upstream));
-        self.worker.set_remote_link_hint(RemoteLinkHint::Failed);
+        jazz::db::block_on(self.worker.set_remote_link_hint(RemoteLinkHint::Failed));
     }
 
     fn tab(&self, i: usize) -> &Db {
@@ -344,14 +356,16 @@ fn a_tabs_unsettled_insert_stays_its_own_once_its_worker_stored_it() {
 #[test]
 fn a_tab_refuses_an_unsettled_version_with_no_writer() {
     let tab = open(WORKER + 1, author(WORKER));
-    tab.set_non_durable_client();
-    tab.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(tab.set_non_durable_client());
+    jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
     let (client_side, mut server_side) = duplex();
     block_on(tab.connect_upstream(client_side));
     server_side
         .send(SyncMessage::Rows {
             images: vec![Image {
                 written: None,
+                floor: None,
+                purged: false,
                 table: "notes".to_owned(),
                 id: [7; 16],
                 key: Vec::new(),
@@ -361,6 +375,8 @@ fn a_tab_refuses_an_unsettled_version_with_no_writer() {
                 cells: Vec::new(),
             }],
             tx_ids: Vec::new(),
+            merges: Vec::new(),
+            fates: Vec::new(),
         })
         .unwrap();
     let error = block_on(tab.tick()).expect_err("the tab refuses the version");
@@ -377,10 +393,10 @@ fn a_tab_refuses_an_unsettled_version_with_no_writer() {
 #[test]
 fn a_tabs_transaction_over_its_own_commit_held_by_a_worker_without_a_server_commits() {
     let worker = open(WORKER, author(WORKER));
-    worker.set_remote_link_hint(RemoteLinkHint::NoServer);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::NoServer));
     let tab = open(WORKER + 1, author(WORKER));
-    tab.set_non_durable_client();
-    tab.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(tab.set_non_durable_client());
+    jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
     let (client_side, server_side) = duplex();
     block_on(tab.connect_upstream(client_side));
     worker
@@ -426,8 +442,8 @@ fn a_tabs_high_water_moves_only_when_it_writes() {
     let floor = 2;
     let tab = open(WORKER + 1, author(WORKER));
     tab.seed_seq_floor(floor);
-    tab.set_non_durable_client();
-    tab.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(tab.set_non_durable_client());
+    jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
     assert_eq!(tab.seq_high_water(), floor);
     let tx = block_on(tab.insert("notes", body("first"), Default::default()))
         .unwrap()
@@ -545,8 +561,8 @@ fn a_closed_tabs_pending_commit_uploads_after_its_worker_restarts() {
     };
     let attach_tab = |worker: &Db, node: u8| {
         let tab = open(node, author(WORKER));
-        tab.set_non_durable_client();
-        tab.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(tab.set_non_durable_client());
+        jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
         let (client_side, server_side) = duplex();
         block_on(tab.connect_upstream(client_side));
         worker
@@ -585,9 +601,10 @@ fn a_closed_tabs_pending_commit_uploads_after_its_worker_restarts() {
         let up = block_on(worker.connect_upstream(Box::new(Tap {
             inner: client_side,
             sent: Rc::clone(&uploads),
+            rename: Rc::default(),
         })));
         core.accept_subscriber(server_side, author(WORKER)).unwrap();
-        worker.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
         up
     };
 
@@ -597,7 +614,7 @@ fn a_closed_tabs_pending_commit_uploads_after_its_worker_restarts() {
     let up = connect(&worker);
     pump(&[&worker, &core]);
     assert!(worker.detach_connection(&up));
-    worker.set_remote_link_hint(RemoteLinkHint::Failed);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::Failed));
     let tab = attach_tab(&worker, WORKER + 1);
     insert(&tab, "first");
     pump(&[&tab, &worker]);
@@ -649,11 +666,11 @@ fn a_closed_tabs_pending_commit_uploads_after_its_worker_restarts() {
 #[test]
 fn a_serverless_workers_tab_commits_stay_pending_until_a_server_is_added() {
     let worker = open(WORKER, author(WORKER));
-    worker.set_remote_link_hint(RemoteLinkHint::NoServer);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::NoServer));
     let attach_tab = |node: u8| {
         let tab = open(node, author(WORKER));
-        tab.set_non_durable_client();
-        tab.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(tab.set_non_durable_client());
+        jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
         let (client_side, server_side) = duplex();
         block_on(tab.connect_upstream(client_side));
         worker
@@ -712,7 +729,7 @@ fn a_serverless_workers_tab_commits_stay_pending_until_a_server_is_added() {
     let (client_side, server_side) = duplex();
     let _up = block_on(worker.connect_upstream(client_side));
     core.accept_subscriber(server_side, author(WORKER)).unwrap();
-    worker.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
     assert!(
         matches!(global(&writer, tab_tx), Some(Ok(_))),
         "the tab's lands"
@@ -733,11 +750,11 @@ fn a_serverless_workers_tab_commits_stay_pending_until_a_server_is_added() {
 fn tabs_converge_on_the_later_write_whatever_order_their_worker_gets_them() {
     let worker = open(WORKER, author(WORKER));
     worker.set_clock_for_test(Some(CLOCK));
-    worker.set_remote_link_hint(RemoteLinkHint::NoServer);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::NoServer));
     let attach_tab = |node: u8| {
         let tab = open(node, author(WORKER));
-        tab.set_non_durable_client();
-        tab.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(tab.set_non_durable_client());
+        jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
         let (client_side, server_side) = duplex();
         block_on(tab.connect_upstream(client_side));
         worker
@@ -905,7 +922,7 @@ fn a_relayed_refusal_counts_for_the_tab_that_wrote_it() {
 fn a_tab_drops_its_old_workers_unsettled_versions_when_its_upstream_changes() {
     for (same_node, same_store) in [(false, false), (true, false), (true, true)] {
         let worker = open(WORKER, author(WORKER));
-        worker.set_remote_link_hint(RemoteLinkHint::NoServer);
+        jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::NoServer));
         let attach = |worker: &Db, tab: &Db| {
             let (client_side, server_side) = duplex();
             let up = block_on(tab.connect_upstream(client_side));
@@ -916,8 +933,8 @@ fn a_tab_drops_its_old_workers_unsettled_versions_when_its_upstream_changes() {
         };
         let new_tab = |node: u8| {
             let tab = open(node, author(WORKER));
-            tab.set_non_durable_client();
-            tab.set_remote_link_hint(RemoteLinkHint::Live);
+            jazz::db::block_on(tab.set_non_durable_client());
+            jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
             tab
         };
         let writer = new_tab(WORKER + 1);
@@ -959,7 +976,7 @@ fn a_tab_drops_its_old_workers_unsettled_versions_when_its_upstream_changes() {
             if same_node { WORKER } else { WORKER + 0x10 },
             author(WORKER),
         );
-        fresh.set_remote_link_hint(RemoteLinkHint::NoServer);
+        jazz::db::block_on(fresh.set_remote_link_hint(RemoteLinkHint::NoServer));
         block_on(fresh.insert("notes", body("new worker's"), Default::default())).unwrap();
         let _up = attach(&fresh, &reader);
         pump(&[&fresh, &reader]);
@@ -980,14 +997,14 @@ fn serverless(
 ) -> (Db, Vec<Db>, Vec<jazz::db::SubscriptionStream>) {
     let worker = open_in(schema(), WORKER, author(WORKER));
     worker.set_clock_for_test(Some(CLOCK));
-    worker.set_remote_link_hint(RemoteLinkHint::NoServer);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::NoServer));
     let mut tabs = Vec::new();
     let mut watches = Vec::new();
     for &node in nodes {
         let tab = open_in(schema(), node, author(WORKER));
         tab.set_clock_for_test(Some(CLOCK));
-        tab.set_non_durable_client();
-        tab.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(tab.set_non_durable_client());
+        jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
         let (client_side, server_side) = duplex();
         block_on(tab.connect_upstream(client_side));
         worker
@@ -1257,14 +1274,14 @@ fn a_workers_pending_commits_keep_their_order_across_a_restart() {
         ))
         .unwrap();
         worker.set_clock_for_test(Some(CLOCK));
-        worker.set_remote_link_hint(RemoteLinkHint::NoServer);
+        jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::NoServer));
         worker
     };
     let attach = |worker: &Db, node: u8, clock: i64| {
         let tab = open(node, author(WORKER));
         tab.set_clock_for_test(Some(clock));
-        tab.set_non_durable_client();
-        tab.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(tab.set_non_durable_client());
+        jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
         let (client_side, server_side) = duplex();
         block_on(tab.connect_upstream(client_side));
         worker
@@ -1323,7 +1340,7 @@ fn a_tab_clock_far_ahead_orders_no_further_than_the_bound_across_a_restart() {
         ))
         .unwrap();
         worker.set_clock_for_test(Some(clock));
-        worker.set_remote_link_hint(RemoteLinkHint::NoServer);
+        jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::NoServer));
         worker
     };
     let worker = open_worker(CLOCK);
@@ -1332,8 +1349,8 @@ fn a_tab_clock_far_ahead_orders_no_further_than_the_bound_across_a_restart() {
         .row_uuid();
     let tab = open(WORKER + 1, author(WORKER));
     tab.set_clock_for_test(Some(CLOCK + 24 * 60 * 60 * 1000));
-    tab.set_non_durable_client();
-    tab.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(tab.set_non_durable_client());
+    jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
     let (client_side, server_side) = duplex();
     block_on(tab.connect_upstream(client_side));
     worker
@@ -1406,7 +1423,7 @@ fn a_row_shows_the_authoritys_order_once_its_versions_settle() {
     let (client_side, server_side) = duplex();
     let _up = block_on(worker.connect_upstream(client_side));
     core.accept_subscriber(server_side, author(WORKER)).unwrap();
-    worker.set_remote_link_hint(RemoteLinkHint::Live);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
     let all = [early, late, &worker, &core];
     for (db, tx) in [(early, early_tx), (late, late_tx)] {
         let mut wait = std::pin::pin!(db.wait_for_transaction(tx, DurabilityTier::Global));
@@ -1462,14 +1479,14 @@ fn an_upstreams_later_version_on_one_branch_leaves_a_tabs_write_on_another() {
     let todos = Query::from("todos");
     let worker = open_in(branched_schema(), WORKER, author(WORKER));
     worker.set_clock_for_test(Some(CLOCK));
-    worker.set_remote_link_hint(RemoteLinkHint::NoServer);
+    jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::NoServer));
     let mut tabs = Vec::new();
     let mut watches = Vec::new();
     for node in [WORKER + 1, WORKER + 2] {
         let tab = open_in(branched_schema(), node, author(WORKER));
         tab.set_clock_for_test(Some(CLOCK));
-        tab.set_non_durable_client();
-        tab.set_remote_link_hint(RemoteLinkHint::Live);
+        jazz::db::block_on(tab.set_non_durable_client());
+        jazz::db::block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
         let (client_side, server_side) = duplex();
         block_on(tab.connect_upstream(client_side));
         worker
@@ -1528,4 +1545,268 @@ fn an_upstreams_later_version_on_one_branch_leaves_a_tabs_write_on_another() {
         assert_eq!(titles(db, &k2), ["writer's on 2"], "the only write on 2");
     }
     drop(watches);
+}
+
+/// Holds back the `ConnectionSettled` messages it receives while `hold`,
+/// then lets them through in order.
+struct HoldSettled {
+    inner: Box<dyn Transport>,
+    hold: Rc<std::cell::Cell<bool>>,
+    held: VecDeque<SyncMessage>,
+}
+
+impl Transport for HoldSettled {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        if !self.hold.get()
+            && let Some(message) = self.held.pop_front()
+        {
+            return Some(message);
+        }
+        loop {
+            let message = self.inner.try_recv()?;
+            if self.hold.get() && matches!(message, SyncMessage::ConnectionSettled { .. }) {
+                self.held.push_back(message);
+                continue;
+            }
+            return Some(message);
+        }
+    }
+}
+
+/// A tab's Global means a read through its worker sees the write: a
+/// serializable ledger read the tab begins once its insert is Global finds
+/// the row accepted at its cut. The authority's position reaching the
+/// worker after the insert's fate (a sharded gateway's, or a slow socket's
+/// next read) used to let the tab hear Global first; the worker then
+/// answered the read at its older position, below the tab's own accepted
+/// row, and the read failed `NotObserved` ("found a row not accepted at
+/// its cut"), as an E2EE delivery pass did in the React Native app-id test.
+/// Now the worker holds the tab's fate until its position covers it.
+///
+/// ```text
+/// tab ──insert──► worker ──upload──► authority
+/// authority ──Fate──► worker ──(held)       ConnectionSettled held back
+///   ... Global still pending at the tab ...
+/// authority ──ConnectionSettled──► worker ──Fate──► tab: Global
+/// tab ──ledger read──► worker answers at a cut holding the row
+/// ```
+#[test]
+#[cfg(feature = "e2ee-client")]
+fn a_tabs_global_insert_is_at_its_workers_cut_for_a_ledger_read() {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+    // With and without the tab subscribed to the table it writes.
+    for watch in [false, true] {
+        let core = open_in(schema(), 0xc0, AuthorSubject::SYSTEM);
+        let worker = open_in(schema(), WORKER, author(WORKER));
+        let hold = Rc::new(std::cell::Cell::new(false));
+        let (client_side, server_side) = duplex();
+        let _up = block_on(worker.connect_upstream(Box::new(HoldSettled {
+            inner: client_side,
+            hold: Rc::clone(&hold),
+            held: VecDeque::new(),
+        })));
+        core.accept_subscriber(server_side, author(WORKER)).unwrap();
+        block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
+        let tab = open_in(schema(), WORKER + 1, author(WORKER));
+        block_on(tab.set_non_durable_client());
+        block_on(tab.set_remote_link_hint(RemoteLinkHint::Live));
+        let (client_side, server_side) = duplex();
+        block_on(tab.connect_upstream(client_side));
+        worker
+            .accept_subscriber(server_side, author(WORKER))
+            .unwrap();
+        let pump = || {
+            for _ in 0..4 {
+                block_on(tab.tick()).unwrap();
+                block_on(worker.tick()).unwrap();
+                block_on(core.tick()).unwrap();
+                block_on(worker.tick()).unwrap();
+                block_on(tab.tick()).unwrap();
+            }
+        };
+        let _stream = watch.then(|| {
+            let prepared = tab.prepare_query(&Query::from("notes")).unwrap();
+            block_on(tab.subscribe(&prepared, ReadOpts::default())).unwrap()
+        });
+        pump();
+
+        hold.set(true);
+        let tx = block_on(tab.insert("notes", body("own"), Default::default()))
+            .unwrap()
+            .mergeable_tx_id();
+        let mut context = Context::from_waker(Waker::noop());
+        let mut wait = pin!(tab.wait_for_transaction(tx, DurabilityTier::Global));
+        // The position stays held for ten rounds; the read below runs as
+        // soon as the insert is Global, whenever that is.
+        let mut released = false;
+        for round in 0..12 {
+            if round == 10 {
+                hold.set(false);
+                released = true;
+            }
+            pump();
+            if let Poll::Ready(result) = wait.as_mut().poll(&mut context) {
+                result.unwrap();
+                break;
+            }
+            // Held, the tab holds its write once, as it wrote it: the
+            // worker's accepted version does not stand in for it.
+            let prepared = tab.prepare_query(&Query::from("notes")).unwrap();
+            let rows = block_on(tab.all(
+                &prepared,
+                ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly),
+            ))
+            .unwrap();
+            assert_eq!(rows.len(), 1, "watch={watch}: round {round}");
+        }
+
+        let open = jazz::tools::OpenTransactionId::new();
+        block_on(tab.begin_serializable(open)).unwrap();
+        let prepared = tab.prepare_query(&Query::from("notes")).unwrap();
+        let read_tx = tab.tx_ref(open);
+        let mut read = pin!(read_tx.ledger_read(&prepared));
+        let read = loop {
+            if let Poll::Ready(result) = read.as_mut().poll(&mut context) {
+                break result;
+            }
+            pump();
+        };
+        let read = read.unwrap_or_else(|error| panic!("watch={watch}: {error}"));
+        assert_eq!(read.rows.len(), 1, "watch={watch}: the tab's own row");
+        assert!(read.rows.iter().all(|(_, at)| *at <= read.through));
+        assert!(
+            released,
+            "watch={watch}: Global only once the worker's position covers it"
+        );
+
+        // The provisional read's contract holds with it: every accepted
+        // row at or below the position the tab holds accepted rows through.
+        let provisional = block_on(tab.provisional_read(&prepared)).unwrap();
+        for (_, mark) in &provisional.rows {
+            match mark {
+                jazz::e2ee::Provisional::Accepted(at) => assert!(
+                    *at <= provisional.accepted_through,
+                    "watch={watch}: accepted at {at}, through {}",
+                    provisional.accepted_through
+                ),
+                jazz::e2ee::Provisional::Own(_) => panic!("watch={watch}: the write is Global"),
+            }
+        }
+    }
+}
+
+/// Two tabs of one worker both write one row. Tab 1 holds tab 0's write
+/// as the worker shipped it, unsettled, and writes the row again on it
+/// only once the worker has settled that commit upstream, before tab 1
+/// hears so. The worker resolves tab 1's base where tab 0's commit landed,
+/// and the write commits, for a latest-only table (a presence beat, which
+/// two tabs write in turn) as for a full-history one.
+///
+/// ```text
+/// tab0 ──"a1"──► worker ──► tab1 (unsettled)
+///                  └──► core ✓ (tabs not told yet)
+/// tab1 ──"b1", base: tab0's commit──► worker ──► core ✓
+/// ```
+#[test]
+fn a_tab_writes_over_another_tabs_commit_its_worker_has_settled() {
+    for (name, schema) in [
+        ("latest-only", latest_only_schema as fn() -> JazzSchema),
+        ("full history", schema),
+    ] {
+        let net = tab_writes_over_another_tabs_settled_commit(schema);
+        let tx = net.update(net.tab(1), net.row, "b1");
+        net.settle(net.tab(1), tx);
+        let status = net.tab(1).upload_status();
+        assert_eq!((status.pending, status.rejected), (0, 0), "{name}");
+        assert_eq!(net.bodies(&net.core), ["b1"], "{name}");
+        for db in [&net.worker, net.tab(0), net.tab(1)] {
+            assert_eq!(net.bodies(db), ["b1"], "{name}: replicas converge");
+        }
+    }
+}
+
+/// A tab's write whose base names another node's commit the worker never
+/// carried is still refused, for a latest-only table as for any other:
+/// only a commit the worker settled resolves.
+#[test]
+fn a_base_on_a_commit_the_worker_never_carried_is_refused() {
+    for (name, schema) in [
+        ("latest-only", latest_only_schema as fn() -> JazzSchema),
+        ("full history", schema),
+    ] {
+        let net = tab_writes_over_another_tabs_settled_commit(schema);
+        *net.rename.borrow_mut() = Some(BuiltOn::Commit {
+            node: [0x77; 16],
+            tx: 1,
+        });
+        let tx = net.update(net.tab(1), net.row, "b1");
+        for _ in 0..4 {
+            net.pump();
+        }
+        let error =
+            block_on(net.tab(1).wait_for_transaction(tx, DurabilityTier::Global)).expect_err(name);
+        assert!(
+            error.to_string().contains("cannot resolve"),
+            "{name}: {error}"
+        );
+        assert_eq!(net.bodies(&net.core), ["a1"], "{name}");
+    }
+}
+
+/// `notes(body)`, latest-only (SPEC 4 §4.9).
+fn latest_only_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("body", ColumnType::Text)
+                    .policies(allow_all_policies())
+                    .latest_only(),
+            )
+            .build(),
+    )
+}
+
+/// Two tabs over one note: tab 0 writes "a1", which tab 1 receives from
+/// the worker unsettled; the worker then settles it, neither tab told.
+fn tab_writes_over_another_tabs_settled_commit(schema: fn() -> JazzSchema) -> SettledNet {
+    let mut net = Net::with_schema(2, schema, author(WORKER), author(WORKER));
+    let row = net.insert(net.tab(0), "seed");
+    let watch = [net.watch(net.tab(0)), net.watch(net.tab(1))];
+    net.pump();
+    net.worker_offline();
+    net.update(net.tab(0), row, "a1");
+    net.pump();
+    assert_eq!(net.bodies(net.tab(1)), ["a1"]);
+
+    net.worker_online();
+    for _ in 0..4 {
+        block_on(net.worker.tick()).unwrap();
+        block_on(net.core.tick()).unwrap();
+    }
+    block_on(net.worker.tick()).unwrap();
+    assert_eq!(net.bodies(&net.core), ["a1"]);
+    SettledNet {
+        net,
+        row,
+        _watch: watch,
+    }
+}
+
+struct SettledNet {
+    net: Net,
+    row: RowUuid,
+    _watch: [jazz::db::SubscriptionStream; 2],
+}
+
+impl std::ops::Deref for SettledNet {
+    type Target = Net;
+    fn deref(&self) -> &Net {
+        &self.net
+    }
 }

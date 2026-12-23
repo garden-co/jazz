@@ -775,6 +775,7 @@ fn node(id: u64) -> NodeUuid {
     NodeUuid::from_bytes(id.to_be_bytes().repeat(2).try_into().unwrap())
 }
 
+#[derive(Clone, Copy)]
 struct Config {
     scale: f64,
     max_ticks: usize,
@@ -960,17 +961,15 @@ fn run_cold(
             bytes: Rc::new(RefCell::new(0)),
         }))),
     );
-    let subscriber = seeded
-        .core
-        .accept_subscriber(
-            Box::new(WireTransportAdapter::current(ZstdFrames {
-                outbound: down,
-                inbound: up,
-                bytes: Rc::clone(&bytes),
-            })),
-            author,
-        )
-        .unwrap();
+    let subscriber = block_on(seeded.core.accept_subscriber(
+        Box::new(WireTransportAdapter::current(ZstdFrames {
+            outbound: down,
+            inbound: up,
+            bytes: Rc::clone(&bytes),
+        })),
+        author,
+    ))
+    .unwrap();
     let connect_ms = start.elapsed().as_millis();
 
     let subscribe_start = Instant::now();
@@ -1137,40 +1136,38 @@ fn run_cold_via_relay(
     let start = Instant::now();
     let author = config.client_author(seeded);
     let dir = tempfile::tempdir().expect("create relay directory");
-    let relay = NativeRelay::spawn(RelayOpenConfig {
-        supported_abi: NativeRelayAbiRange {
+    let relay = NativeRelay::spawn(RelayOpenConfig::new(
+        NativeRelayAbiRange {
             minimum: NATIVE_RELAY_ABI_V1,
             maximum: NATIVE_RELAY_ABI_V1,
         },
-        scope: RelayScope {
+        RelayScope {
             app_namespace: "permissioned-resources".to_owned(),
             storage_namespace: "benchmark".to_owned(),
             auth_scope: Some("benchmark-reader".to_owned()),
         },
-        sqlite_path: dir.path().join("relay.sqlite"),
-        schema: schema.clone(),
-        migrations: Default::default(),
-        identity: DbIdentity {
+        dir.path().join("relay.sqlite"),
+        schema.clone(),
+        Default::default(),
+        DbIdentity {
             node: node(2),
             author,
         },
-    })
+    ))
     .expect("open relay");
     let wire = relay.wire().expect("relay upstream");
     let pending = Rc::new(RefCell::new(VecDeque::new()));
     let bytes = Rc::new(RefCell::new(0));
-    let subscriber = seeded
-        .core
-        .accept_subscriber(
-            Box::new(WireTransportAdapter::current(CoreToRelay {
-                pending: Rc::clone(&pending),
-                received: VecDeque::new(),
-                wire: wire.clone(),
-                bytes: Rc::clone(&bytes),
-            })),
-            author,
-        )
-        .unwrap();
+    let subscriber = block_on(seeded.core.accept_subscriber(
+        Box::new(WireTransportAdapter::current(CoreToRelay {
+            pending: Rc::clone(&pending),
+            received: VecDeque::new(),
+            wire: wire.clone(),
+            bytes: Rc::clone(&bytes),
+        })),
+        author,
+    ))
+    .unwrap();
     let client = relay
         .attach_client(
             DbIdentity {
@@ -1399,6 +1396,97 @@ impl Fixture {
             run_cold_via_relay(&self.schema, &self.seeded, &self.expected, &self.config);
         result.expected_rows_by_table = Some(Rc::clone(&self.expected_rows_by_table));
         CompletedSync(result)
+    }
+}
+
+/// A [`Fixture`]'s Core, seeded and checked once and then closed, so that
+/// each sample can open a Core of its own on a copy of its files.
+pub struct SeededCoreFiles {
+    dir: TempDir,
+    ordinary_user: RowUuid,
+    visible_groups: BTreeSet<RowUuid>,
+    table_rows: BTreeMap<String, Vec<RowUuid>>,
+    access: BTreeMap<String, Vec<(RowUuid, RowUuid)>>,
+    child_parent: BTreeMap<String, Vec<(RowUuid, RowUuid)>>,
+    expected_rows_by_table: Rc<VisibleRows>,
+    schema: JazzSchema,
+    expected: BTreeMap<String, usize>,
+    config: Config,
+}
+
+impl SeededCoreFiles {
+    /// Seeds and checks Core exactly as [`Fixture::new`] does, then closes it.
+    pub fn new(scale: f64) -> Self {
+        let Fixture {
+            expected_rows_by_table,
+            schema,
+            seeded,
+            expected,
+            config,
+        } = Fixture::new(scale);
+        let Seeded {
+            _core_dir: dir,
+            core,
+            ordinary_user,
+            visible_groups,
+            table_rows,
+            access,
+            child_parent,
+        } = seeded;
+        block_on(core.close()).expect("settle seeded core");
+        drop(core);
+        Self {
+            dir,
+            ordinary_user,
+            visible_groups,
+            table_rows,
+            access,
+            child_parent,
+            expected_rows_by_table,
+            schema,
+            expected,
+            config,
+        }
+    }
+
+    /// Copies Core's files into a new directory and opens a [`Fixture`]
+    /// whose Core runs on the copy.
+    pub fn open_copy(&self) -> Fixture {
+        let dir = tempfile::tempdir().expect("create core copy directory");
+        for entry in std::fs::read_dir(self.dir.path()).expect("list core files") {
+            let entry = entry.expect("read core file entry");
+            if entry.file_type().expect("core file type").is_file() {
+                std::fs::copy(entry.path(), dir.path().join(entry.file_name()))
+                    .expect("copy core file");
+            }
+        }
+        let core = block_on(Db::open_at(
+            DbConfig::new(
+                self.schema.clone(),
+                DbIdentity {
+                    node: node(1),
+                    author: AuthorSubject::SYSTEM,
+                },
+            ),
+            &dir.path().join("core.sqlite"),
+            FileOptions::default(),
+        ))
+        .expect("open core copy");
+        Fixture {
+            expected_rows_by_table: Rc::clone(&self.expected_rows_by_table),
+            schema: self.schema.clone(),
+            seeded: Seeded {
+                _core_dir: dir,
+                core,
+                ordinary_user: self.ordinary_user,
+                visible_groups: self.visible_groups.clone(),
+                table_rows: self.table_rows.clone(),
+                access: self.access.clone(),
+                child_parent: self.child_parent.clone(),
+            },
+            expected: self.expected.clone(),
+            config: self.config,
+        }
     }
 }
 

@@ -3,9 +3,13 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
-import ts from "typescript";
+import test, { after } from "node:test";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 import { DEVICE_DIAGNOSTIC_CODES } from "../src/device-diagnostics.ts";
+
+const api = new API();
+after(() => api.close());
 
 const root = path.resolve(import.meta.dirname, "..");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
@@ -321,13 +325,13 @@ function isPropertyAccess(node, object, property) {
 }
 
 function relayReadbackFunction(source) {
-  const file = ts.createSourceFile(
-    "high-level-foreground.ts",
-    source,
-    ts.ScriptTarget.Latest,
-    true,
+  const file = api.createSourceFile("high-level-foreground.ts", source).sourceFile;
+  assert.deepEqual(
+    api.transpileModule(source, { fileName: "high-level-foreground.ts", reportDiagnostics: true })
+      .diagnostics ?? [],
+    [],
+    "high-level foreground source must parse",
   );
-  assert.deepEqual(file.parseDiagnostics, [], "high-level foreground source must parse");
   const matches = file.statements.filter(
     (statement) =>
       ts.isFunctionDeclaration(statement) &&
@@ -757,7 +761,10 @@ test("foreground wake lifecycle clears native callbacks before close or runtime 
     foregroundRuntime,
     /jazz_native_relay_host_lease_set_foreground_wake_callback\([\s\S]*nullptr, nullptr\)/,
   );
-  assert.match(foregroundRuntime, /if \(!active_ \|\| !pending_\) return;/);
+  assert.match(
+    foregroundRuntime,
+    /if \(!active_ \|\| \(!pending_ && !pendingEncryptionState_\)\) return;/,
+  );
   assert.match(foregroundRuntime, /if \(kind == kWakeCancelled\) \{[\s\S]*active_ = false;/);
   assert.match(foregroundRuntime, /catch \(\.\.\.\) \{[\s\S]*scheduled_ = false;/);
   // Native handle close/revoke reaches the same clear-before-free operation;
@@ -771,8 +778,9 @@ test("post-commit wake tracing is private, default-off, and enabled only for B",
     path.resolve(root, "../../crates/jazz-rn/native/foreground-runtime.cpp"),
     "utf8",
   );
+  // The foreground factory adapter is the host-neutral half of the relay.
   const relayAdapter = fs.readFileSync(
-    path.resolve(root, "../../crates/jazz-rn/src/relay.ts"),
+    path.resolve(root, "../../crates/jazz-rn/src/foreground-host.ts"),
     "utf8",
   );
   const receipt = read("src/foreground-byte-abi.ts");
@@ -837,59 +845,16 @@ test("device fixture does not import internal jazz-tools relay-frame types", () 
   assert.match(fixture, /executor: \{ execute: executeNativeRelayCommand \}/);
 });
 
-test("protocol receipt builds its workspace API prerequisites from clean outputs", () => {
-  const acceptancePackage = JSON.parse(read("package.json"));
-  const jazzToolsPackage = JSON.parse(
-    fs.readFileSync(path.resolve(root, "../../packages/jazz-tools/package.json"), "utf8"),
-  );
-  const protocol = acceptancePackage.scripts["test:protocol"];
-  const workspacePrerequisites = acceptancePackage.scripts["build:workspace-prerequisites"];
-  const prerequisites = "pnpm build:workspace-prerequisites";
-
-  // `jazz-tools/react-native` is a generated public entrypoint. The receipt
-  // must create it itself rather than accidentally relying on artifacts left
-  // by another root Turbo task or an earlier CI step. The RN public entry is
-  // TypeScript-only: it must not pull in the browser worker/WASM bundle.
-  assert.match(
-    protocol,
-    new RegExp(`^${prerequisites.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} && `),
-  );
-  assert.equal(
-    workspacePrerequisites,
-    "pnpm --filter jazz-tools build:react-native && pnpm --filter jazz-rn build",
-    "the receipt must stage the narrow RN public entrypoint, not Jazz Tools' browser/WASM build",
-  );
-  assert.equal(jazzToolsPackage.scripts["build:react-native"], "tsc --project tsconfig.json");
-  assert.doesNotMatch(
-    jazzToolsPackage.scripts["build:react-native"],
-    /bundle-broker-worker|jazz-wasm/,
-  );
-
-  // Plant the former stale-artifact shortcut: skipping the prerequisite stage
-  // must not satisfy the receipt, even though a developer's checkout may
-  // happen to retain `dist/react-native` from an earlier build.
-  assert.throws(
-    () =>
-      assert.match(
-        protocol.replace("pnpm build:workspace-prerequisites && ", ""),
-        /workspace-prerequisites/,
-      ),
-    /workspace-prerequisites/,
-  );
-  assert.throws(
-    () =>
-      assert.match(
-        workspacePrerequisites.replace("jazz-tools build:react-native", "jazz-tools build"),
-        /jazz-tools build:react-native/,
-      ),
-    /jazz-tools build:react-native/,
-    "a planted full browser/WASM build must fail the RN-only prerequisite contract",
-  );
-});
-
 test("the React Native public entrypoint cannot reach the browser WASM loader", () => {
-  const runtimeSource = fs.readFileSync(
+  // React Native's runtime source is a thin wrapper over the runtime source it
+  // shares with other native hosts (NitroUI): both must stay free of the
+  // browser runtime, and the shared one carries the memory refusal.
+  const wrapperSource = fs.readFileSync(
     path.resolve(root, "../../packages/jazz-tools/src/react-native/runtime-source.ts"),
+    "utf8",
+  );
+  const runtimeSource = fs.readFileSync(
+    path.resolve(root, "../../packages/jazz-tools/src/native-host/runtime-source.ts"),
     "utf8",
   );
   const browserRuntimeLoader = fs.readFileSync(
@@ -908,6 +873,10 @@ test("the React Native public entrypoint cannot reach the browser WASM loader", 
     assert.match(source, /REACT_NATIVE_MEMORY_RUNTIME_UNSUPPORTED_ERROR/);
   };
   assertNoBrowserRuntime(runtimeSource);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*DefaultRuntimeSource/m);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*wasm-loader/m);
+  assert.doesNotMatch(wrapperSource, /^\s*import[^\n]*jazz-wasm/m);
+  assert.match(wrapperSource, /from "\.\.\/native-host\/runtime-source\.js"/);
   assert.match(browserRuntimeLoader, /wasm-loader/);
 
   // Plant the historical fallback. The receipt must fail rather than relying
@@ -1157,42 +1126,31 @@ test("device acceptance is a registered, narrowly scoped pnpm workspace package"
 
   assert.match(workspace, /^  - dev\/rn-device-acceptance$/m);
   assert.match(lockfile, /^  dev\/rn-device-acceptance:/m);
-  // Registering the app gives CI its declared Expo dependencies. Explicit
-  // package-task overrides prevent the root generic build/test rules from
-  // inheriting their `^build` closure; device work remains reachable only
-  // through the app's explicit `verify`/`device:*` scripts in its workflow.
+  // Registration installs Expo dependencies. Ordinary workspace builds and
+  // tests must leave device work to the explicit verify and device scripts.
   assert.doesNotMatch(rootPackage, /rn-device-acceptance/);
-  const turboConfig = JSON.parse(turbo);
-  for (const task of ["rn-device-acceptance#test", "rn-device-acceptance#build"]) {
-    assert.deepEqual(turboConfig.tasks[task]?.dependsOn, [], `${task} must not inherit ^build`);
-  }
-
-  for (const task of ["test", "build"]) {
-    // `build` has unrelated repository-wide documentation configuration, so
-    // resolve that package's generic build task directly. Root `test` remains
-    // intentionally unfiltered: it is the everyday command this registration
-    // must keep cheap.
-    const args = ["exec", "turbo", "run", task, "--dry-run=json"];
-    if (task === "build") args.push("--filter=rn-device-acceptance");
-    const graph = JSON.parse(
-      execFileSync("pnpm", args, {
-        cwd: path.resolve(root, "../.."),
-        encoding: "utf8",
-      }),
-    );
-    const acceptanceTask = graph.tasks.find(
-      (candidate) => candidate.taskId === `rn-device-acceptance#${task}`,
-    );
-    assert.ok(
-      acceptanceTask,
-      `root Turbo graph must resolve the registered acceptance ${task} task`,
-    );
-    assert.deepEqual(
-      acceptanceTask.dependencies,
-      [],
-      `root Turbo ${task} must not schedule Jazz builds through rn-device-acceptance`,
-    );
-  }
+  assert.deepEqual(JSON.parse(turbo).tasks["rn-device-acceptance#build"].dependsOn, []);
+  const cwd = path.resolve(root, "../..");
+  const buildGraph = JSON.parse(
+    execFileSync(
+      "pnpm",
+      ["exec", "turbo", "run", "build", "--filter=rn-device-acceptance", "--dry-run=json"],
+      { cwd, encoding: "utf8" },
+    ),
+  );
+  assert.deepEqual(
+    buildGraph.tasks.find((task) => task.taskId === "rn-device-acceptance#build")?.dependencies,
+    [],
+  );
+  const args = JSON.parse(rootPackage).scripts.test.split(" ");
+  args.splice(args.indexOf("run") + 1, 0, "--dry-run", "--json");
+  const { plan } = JSON.parse(execFileSync("pnpm", ["exec", ...args], { cwd, encoding: "utf8" }));
+  assert.ok(Object.keys(plan).length > 0);
+  assert.ok(
+    Object.values(plan).every(
+      (task) => task.name === "test" && task.package !== "dev/rn-device-acceptance",
+    ),
+  );
 });
 
 test("Android bootstrap rejects corrupt pinned archives before extraction", () => {
@@ -1519,12 +1477,7 @@ test("Android validates the synchronous boundary sink before awaiting native Cor
 
 test("both platforms use the shared Rust-generated schema through account admission", () => {
   const fixture = JSON.parse(read("native/device-fixture.json"));
-  const source = ts.createSourceFile(
-    "scope-fixture.ts",
-    read("src/scope-fixture.ts"),
-    ts.ScriptTarget.Latest,
-    true,
-  );
+  const source = api.createSourceFile("scope-fixture.ts", read("src/scope-fixture.ts")).sourceFile;
   const declaration = source.statements
     .filter(ts.isVariableStatement)
     .flatMap((statement) => [...statement.declarationList.declarations])

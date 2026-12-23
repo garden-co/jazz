@@ -13,6 +13,7 @@ import {
   fromJWT,
   memory,
   remote,
+  files,
   sqlite,
   type Db,
   type JazzStore,
@@ -134,7 +135,8 @@ export async function createServer(
     }
     store = remote({ url: serverUrl, appId, secret });
   } else {
-    store = storage.type === "persistent" ? sqlite({ path: storage.dataPath }) : memory();
+    store =
+      storage.type === "persistent" ? sqlite({ path: storage.dataPath, blobs: files() }) : memory();
   }
 
   // Who a request is, this API decides: here, the subject of a JWT that
@@ -142,9 +144,14 @@ export async function createServer(
   const authenticate = fromJWT({ jwksUrl, issuer: jwtIssuer, audience: jwtAudience ?? false });
 
   const jazz = createJazz({ app: schemaApp, permissions, store, authenticate });
-  // Preserve the programmatic administrative handle for embedding and tests.
-  // Network routes below exclusively use request-scoped databases.
-  const db = jazz.db;
+  // The server's one client of its Jazz. Its `db` (backend authority) is the
+  // programmatic administrative handle for embedding and tests; network
+  // routes below only use the request's user's database (`client.forUser`).
+  const client = await jazz.createClient().catch(async (error: unknown) => {
+    await jazz.close();
+    throw error;
+  });
+  const db = client.db;
 
   const app = express();
 
@@ -228,14 +235,13 @@ export async function createServer(
   // Authenticate every todo request before selecting a session-scoped database.
   app.use("/todos", async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const request = toRequest(req);
-      const account = await jazz.accountFor(request);
-      if (!account) {
+      const session = await jazz.sessionFor(toRequest(req));
+      if (!session?.user) {
         res.status(401).json({ error: "Unauthorized" });
         return;
       }
-      res.locals.requestDb = await jazz.forReqUser(request);
-      res.locals.userId = account;
+      res.locals.requestDb = await client.forUser(session);
+      res.locals.userId = session.user;
       next();
     } catch (e) {
       next(e);
@@ -389,12 +395,7 @@ export async function createServer(
 
   serverLifecycles.set(app, lifecycle);
 
-  let shutdownPromise: Promise<void> | undefined;
-  const shutdown = async () => {
-    shutdownPromise ??= jazz.close();
-    await shutdownPromise;
-  };
-
+  const shutdown = () => jazz.close();
   return { app, db, shutdown };
 }
 

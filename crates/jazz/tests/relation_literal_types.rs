@@ -95,7 +95,7 @@ fn policy(case: &Case) -> PolicyExpr {
                     scope: Some("members".to_owned()),
                     column: case.column.to_owned(),
                 },
-                op: case.op.clone(),
+                op: case.op,
                 right: RelationValueRef::Literal(case.literal.clone()),
             },
         },
@@ -157,7 +157,7 @@ fn a_relation_literal_compares_as_its_columns_type() {
     let cases = cases();
     let db = open(&cases);
     let bob = AuthorSubject::for_test_bytes([0x60; 16]);
-    db.set_identity_claims(bob, BTreeMap::new());
+    jazz::db::block_on(db.set_identity_claims(bob, BTreeMap::new()));
     let mut wrong = Vec::new();
     for (index, case) in cases.iter().enumerate() {
         let table = table(index);
@@ -169,7 +169,7 @@ fn a_relation_literal_compares_as_its_columns_type() {
             &table,
             doc(),
             InsertOptions {
-                identity: WriteIdentity::Session(bob),
+                identity: WriteIdentity::session(bob, Default::default()),
                 ..Default::default()
             },
         )) {

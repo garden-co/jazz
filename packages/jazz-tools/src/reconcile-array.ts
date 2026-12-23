@@ -1,4 +1,5 @@
 import {
+  applySubscriptionDelta,
   normalizeRowDelta,
   resultIdentity,
   RowChangeKind,
@@ -32,10 +33,10 @@ export function applyDeltaToRows<T extends { id: string }>(
  * A non-reset delta is applied change by change, so a one-row change costs
  * O(1) row merges instead of reconciling every row. Matched rows keep their
  * identity and are deep-merged, exactly as {@link reconcileArray} would
- * leave them. When the delta carries `all`, that is the authority for row
- * content: each changed row is merged from its entry in `all`, and if the
- * length or any changed row's position disagrees with `all`, the target is
- * reconciled against `all` in full instead.
+ * leave them. The delta's `all` (worked out from the changes when it carries
+ * none) is the authority: each changed row is merged from its entry in `all`,
+ * and if the length or any changed row's position disagrees with `all`, the
+ * target is reconciled against `all` in full instead.
  */
 export function applyDelta<T extends { id: string }>(
   target: T[],
@@ -47,22 +48,17 @@ export function applyDelta<T extends { id: string }>(
   }
 
   const changes = normalizeRowDelta(delta.delta);
-  const all = delta.all;
-  if (all !== undefined && exceedsStructuralSplices(target, changes)) {
-    // Each insert, removal or move is one splice, and a splice on a reactive
-    // array (Vue, Svelte) rewrites every later index, so many of them in one
-    // frame cost far more than one full reconcile.
-    reconcileArray(target, all);
-    return;
-  }
-  const maxSplices = all === undefined ? Infinity : MAX_STRUCTURAL_SPLICES;
-  if (!applyRowChanges(target, changes, all === undefined, maxSplices)) {
-    // The pre-check under-counted (moves hide behind in-place hints), so
-    // finish with one reconcile instead of more splices.
-    reconcileArray(target, all!);
-    return;
-  }
-  if (all !== undefined && !mergeChangedRowsFrom(target, all, changes)) {
+  const all = delta.all ?? applySubscriptionDelta([...target], delta);
+  // Each insert, removal or move is one splice, and a splice on a reactive
+  // array (Vue, Svelte) rewrites every later index, so many of them in one
+  // frame cost far more than one full reconcile. The pre-check can
+  // under-count (moves hide behind in-place hints), and splicing change by
+  // change can misplace rows when several move; both end in one reconcile.
+  if (
+    exceedsStructuralSplices(target, changes) ||
+    !applyRowChanges(target, changes) ||
+    !mergeChangedRowsFrom(target, all, changes)
+  ) {
     reconcileArray(target, all);
   }
 }
@@ -97,16 +93,11 @@ function exceedsStructuralSplices<T extends { id: string }>(
 
 /**
  * Apply the changes' structure (inserts, removals, moves) in delta order.
- * Rows that are already present keep their identity; their content is
- * merged here only when `mergeItems` is set. Returns false, part way
- * through, as soon as it would make more than `maxSplices` splices.
+ * Rows that are already present keep their identity and content. Returns
+ * false, part way through, as soon as it would make more than
+ * {@link MAX_STRUCTURAL_SPLICES} splices.
  */
-function applyRowChanges<T extends { id: string }>(
-  target: T[],
-  changes: RowDelta<T>[],
-  mergeItems: boolean,
-  maxSplices: number,
-): boolean {
+function applyRowChanges<T extends { id: string }>(target: T[], changes: RowDelta<T>[]): boolean {
   let splices = 0;
   for (const change of changes) {
     const position = locate(target, change.id, change.index);
@@ -116,17 +107,14 @@ function applyRowChanges<T extends { id: string }>(
         const previous = position === -1 ? undefined : target[position];
         const next = previous ?? change.item;
         if (next === undefined) break;
-        if (mergeItems && previous !== undefined && change.item !== undefined) {
-          deepMerge(previous as Record<string, unknown>, change.item as Record<string, unknown>);
-        }
         if (position === -1) {
-          if (++splices > maxSplices) return false;
+          if (++splices > MAX_STRUCTURAL_SPLICES) return false;
           target.splice(clampIndex(change.index, target.length), 0, next);
           break;
         }
         const index = clampIndex(change.index, target.length - 1);
         if (index !== position) {
-          if (++splices > maxSplices) return false;
+          if (++splices > MAX_STRUCTURAL_SPLICES) return false;
           target.splice(position, 1);
           target.splice(index, 0, next);
         }
@@ -134,7 +122,7 @@ function applyRowChanges<T extends { id: string }>(
       }
       case RowChangeKind.Removed:
         if (position === -1) break;
-        if (++splices > maxSplices) return false;
+        if (++splices > MAX_STRUCTURAL_SPLICES) return false;
         target.splice(position, 1);
         break;
     }
@@ -181,7 +169,8 @@ function clampIndex(index: number, length: number): number {
 
 /**
  * Reconcile a target array in-place to match a source array,
- * preserving object identity for items with matching `id` fields.
+ * preserving object identity for items with matching result keys (or `id`
+ * fields when no occurrence key is present).
  *
  * Designed for reactive proxy systems (Svelte 5 $state, Vue ref) where
  * minimising property writes avoids unnecessary signal triggers.
@@ -199,12 +188,12 @@ function clampIndex(index: number, length: number): number {
 export function reconcileArray<T extends { id: string }>(target: T[], source: T[]): void {
   const existing = new Map<string, T>();
   for (const item of target) {
-    existing.set(item.id, item);
+    existing.set(resultIdentity(item), item);
   }
 
   const result: T[] = [];
   for (const srcItem of source) {
-    const prev = existing.get(srcItem.id);
+    const prev = existing.get(resultIdentity(srcItem));
     if (prev) {
       deepMerge(prev as Record<string, unknown>, srcItem as Record<string, unknown>);
       result.push(prev);

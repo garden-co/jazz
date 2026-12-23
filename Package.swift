@@ -26,6 +26,6 @@ let package = Package(
         .systemLibrary(
             name: "jazz_ffiFFI", path: "packages/jazz-swift/Sources/jazz_ffiFFI", pkgConfig: "jazz_ffi"),
         .testTarget(
-            name: "JazzTests", dependencies: ["Jazz"], path: "packages/jazz-swift/Tests/JazzTests"),
+            name: "JazzTests", dependencies: ["Jazz", "JazzFFI"], path: "packages/jazz-swift/Tests/JazzTests"),
     ]
 )

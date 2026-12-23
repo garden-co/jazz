@@ -20,7 +20,8 @@ impl ValidatedQuery {
     }
 
     /// Schema version this query was authored and validated against.
-    pub fn schema_version(&self) -> SchemaVersionId {
+    #[cfg(test)]
+    fn schema_version(&self) -> SchemaVersionId {
         self.schema_version
     }
 
@@ -30,7 +31,8 @@ impl ValidatedQuery {
     }
 
     /// Original AST normalized into canonical order.
-    pub fn query(&self) -> &Query {
+    #[cfg(test)]
+    fn query(&self) -> &Query {
         &self.query
     }
 
@@ -71,30 +73,18 @@ pub struct Binding {
     canonical: Vec<u8>,
 }
 
+#[cfg(test)]
 impl Binding {
     /// Binding id derived from canonical binding bytes.
-    pub fn binding_id(&self) -> BindingId {
+    fn binding_id(&self) -> BindingId {
         BindingId(uuid::Uuid::new_v5(&QUERY_NAMESPACE, &self.canonical))
     }
 
     /// Canonical binding bytes.
-    pub fn canonical_bytes(&self) -> &[u8] {
+    fn canonical_bytes(&self) -> &[u8] {
         &self.canonical
     }
 
-    /// Bound values by parameter name.
-    pub fn values(&self) -> &BTreeMap<String, Value> {
-        &self.values
-    }
-}
-
-/// Canonical `jazz-binding-v0` bytes for binding values: the exact preimage of
-/// their [`BindingId`].
-#[doc(hidden)]
-pub fn canonical_binding_bytes_for_values(
-    values: &BTreeMap<String, Value>,
-) -> Result<Vec<u8>, QueryError> {
-    canonical_binding_bytes(values)
 }
 
 /// Decode canonical `jazz-binding-v0` bytes back into binding values.
@@ -105,7 +95,8 @@ pub fn canonical_binding_bytes_for_values(
 /// re-encoding reproduces the input exactly, so a successful decode is
 /// canonical and yields the same [`BindingId`].
 #[doc(hidden)]
-pub fn binding_values_from_canonical_bytes(
+#[cfg(test)]
+fn binding_values_from_canonical_bytes(
     bytes: &[u8],
 ) -> Result<BTreeMap<String, Value>, QueryError> {
     fn invalid() -> QueryError {
@@ -210,14 +201,6 @@ pub fn binding_values_from_canonical_bytes(
     Ok(values)
 }
 
-#[doc(hidden)]
-pub fn binding_id_for_values(values: &BTreeMap<String, Value>) -> Result<BindingId, QueryError> {
-    Ok(BindingId(uuid::Uuid::new_v5(
-        &QUERY_NAMESPACE,
-        &canonical_binding_bytes(values)?,
-    )))
-}
-
 /// Query validation error.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum QueryError {
@@ -262,6 +245,9 @@ pub enum QueryError {
     /// `$score` orders a search's rows only.
     #[error("ordering by $score needs an index search")]
     ScoreWithoutSearch,
+    /// A cursor does not match the requested row order.
+    #[error("invalid cursor: {0}")]
+    InvalidCursor(String),
     /// Aggregate aliases cannot occupy compiler-owned output names.
     #[error("aggregate alias {0} uses a reserved compiler namespace")]
     ReservedAggregateAlias(String),
@@ -399,46 +385,10 @@ fn validate_query_with_schema_version(
     schema: &RuntimeSchema,
     schema_version: SchemaVersionId,
 ) -> Result<ValidatedQuery, QueryError> {
-    validate_query_with_schema_version_as(
-        query,
-        schema,
-        schema_version,
-        RelationProjectionRole::Result,
-    )
-}
-
-/// Validate one arm of a retained relation UNION. An arm always keeps its
-/// explicit projection: the UNION terminal selects each member's arm-local
-/// projection, so an identity arm must not fall back to the ordinary shape.
-pub fn validate_union_arm_with_schema_version(
-    query: &Query,
-    schema: &RuntimeSchema,
-    schema_version: SchemaVersionId,
-) -> Result<ValidatedQuery, QueryError> {
-    validate_query_with_schema_version_as(
-        query,
-        schema,
-        schema_version,
-        RelationProjectionRole::UnionArm,
-    )
-}
-
-/// Where a single relation's output projection is being validated.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RelationProjectionRole {
-    /// The query's own result shape.
-    Result,
-    /// An arm of a retained relation UNION.
-    UnionArm,
-}
-
-fn validate_query_with_schema_version_as(
-    query: &Query,
-    schema: &RuntimeSchema,
-    schema_version: SchemaVersionId,
-    role: RelationProjectionRole,
-) -> Result<ValidatedQuery, QueryError> {
-    let (normalized, params, canonical) = validate_query_canonical_parts_as(query, schema, role)?;
+    let (normalized, params, canonical) = validate_query_canonical_parts(query, &mut ValidationSchema {
+        runtime: schema,
+        referenced: None,
+    })?;
     let mut shape_identity = canonical.clone();
     shape_identity.extend_from_slice(schema_version.as_bytes());
     let shape_id = ShapeId(uuid::Uuid::new_v5(&QUERY_NAMESPACE, &shape_identity));
@@ -451,12 +401,21 @@ fn validate_query_with_schema_version_as(
     })
 }
 
+/// Where a single relation's output projection is being validated.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelationProjectionRole {
+    /// The query's own result shape.
+    Result,
+    /// An arm of a retained relation UNION.
+    UnionArm,
+}
+
 type ValidatedQueryCanonicalParts = (Query, BTreeMap<String, ColumnType>, Vec<u8>);
 
 impl Query {
     /// Whether any flat-join source reads retained history.
     #[doc(hidden)]
-    pub fn uses_history(&self) -> bool {
+    fn uses_history(&self) -> bool {
         std::iter::once(&self.table)
             .chain(
                 self.flat_join
@@ -468,7 +427,7 @@ impl Query {
 
     /// A conjunctive finite row constraint bounds a primary-key source.
     #[doc(hidden)]
-    pub fn primary_key_operands(&self) -> Option<Vec<&Operand>> {
+    fn primary_key_operands(&self) -> Option<Vec<&Operand>> {
         fn bounded_id(predicate: &Predicate) -> Option<Vec<&Operand>> {
             let supplied =
                 |value: &Operand| matches!(value, Operand::Literal(_) | Operand::Param(_));
@@ -507,14 +466,42 @@ fn supplied_transaction_id(predicate: &Predicate) -> bool {
     }
 }
 
+// All validation paths resolve tables here. Only callers requesting the
+// source set pay for collecting names, including during recursive validation.
+struct ValidationSchema<'a, 'b> {
+    runtime: &'a RuntimeSchema,
+    referenced: Option<&'b mut BTreeSet<String>>,
+}
+
+impl<'a> ValidationSchema<'a, '_> {
+    fn table(&mut self, name: &str) -> Result<&'a TableSchema, QueryError> {
+        let table = schema_table(self.runtime, name)?;
+        self.record(name);
+        Ok(table)
+    }
+
+    fn record(&mut self, name: &str) {
+        if let Some(tables) = &mut self.referenced {
+            let name = crate::schema::history::history_source_table(name).unwrap_or(name);
+            if !tables.contains(name) {
+                tables.insert(name.to_owned());
+            }
+        }
+    }
+
+    fn with_runtime<'s>(&mut self, runtime: &'s RuntimeSchema) -> ValidationSchema<'s, '_> {
+        ValidationSchema { runtime, referenced: self.referenced.as_deref_mut() }
+    }
+}
+
 fn validate_history_query(
     query: &Query,
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     role: RelationProjectionRole,
 ) -> Result<ValidatedQueryCanonicalParts, QueryError> {
     let source_name = crate::schema::history::history_source_table(&query.table)
         .ok_or_else(|| QueryError::UnknownTable(query.table.clone()))?;
-    let source = schema_table(schema, source_name)
+    let source = schema.table(source_name)
         .map_err(|_| QueryError::UnknownTable(query.table.clone()))?;
     let history = crate::schema::history::HistoryRelationSchema::new(source);
     let unsupported = |pattern: &str| {
@@ -563,14 +550,14 @@ fn validate_history_query(
     }
     // This is a query-local descriptor, never a writable catalogue table.
     let table = history.table_schema();
-    let mut schema = schema.clone();
-    schema.tables.push(table);
-    validate_query_canonical_parts_as(query, &schema, role)
+    let mut runtime = schema.runtime.clone();
+    runtime.tables.push(table);
+    validate_query_canonical_parts_as(query, &mut schema.with_runtime(&runtime), role)
 }
 
 fn validate_query_canonical_parts(
     query: &Query,
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
 ) -> Result<ValidatedQueryCanonicalParts, QueryError> {
     validate_query_canonical_parts_as(query, schema, RelationProjectionRole::Result)
 }
@@ -692,6 +679,7 @@ impl ParameterDomain {
                 Some(ty) => self.known(ty),
                 None => ParameterTerm::Dynamic,
             },
+            Operand::TableIdentity(_) => self.known(ColumnType::Uuid),
         })
     }
 
@@ -1113,7 +1101,7 @@ impl ParameterDomain {
 
 fn validate_parameter_contexts(
     query: &mut Query,
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     root: &TableSchema,
     filter_schema: &TableSchema,
     phase: &mut ParameterPhase<'_>,
@@ -1153,7 +1141,7 @@ fn validate_parameter_contexts(
 
 fn prepare_parameter_domain(
     query: &mut Query,
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     root: &TableSchema,
     filter_schema: &TableSchema,
     initial: BTreeMap<String, ColumnType>,
@@ -1193,9 +1181,10 @@ fn prepare_parameter_domain(
 
 fn validate_query_canonical_parts_as(
     query: &Query,
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     role: RelationProjectionRole,
 ) -> Result<ValidatedQueryCanonicalParts, QueryError> {
+    query.validate_cursor_shape()?;
     if query.uses_history() && query.filters.iter().any(supplied_transaction_id) {
         return Err(QueryError::UnsupportedRelationQuery(
             "Reading user-provided $transactionId predicates is not supported in history queries yet".into()));
@@ -1209,27 +1198,27 @@ fn validate_query_canonical_parts_as(
         )
         .filter(|name| {
             crate::schema::history::is_history_table(&name)
-                && !schema.tables.iter().any(|table| &table.name == *name)
+                && !schema.runtime.tables.iter().any(|table| &table.name == *name)
         })
         .cloned()
         .collect::<BTreeSet<_>>();
     if !history_names.is_empty() {
-        let mut virtual_schema = schema.clone();
+        let mut virtual_schema = schema.runtime.clone();
         for name in &history_names {
             let base = crate::schema::history::history_source_table(&name).unwrap();
             let source =
-                schema_table(schema, base).map_err(|_| QueryError::UnknownTable(name.clone()))?;
+                schema.table(base).map_err(|_| QueryError::UnknownTable(name.clone()))?;
             if name != &query.table {
                 let history = crate::schema::history::HistoryRelationSchema::new(source);
                 virtual_schema.tables.push(history.table_schema());
             }
         }
         if history_names.contains(&query.table) {
-            return validate_history_query(query, &virtual_schema, role);
+            return validate_history_query(query, &mut schema.with_runtime(&virtual_schema), role);
         }
-        return validate_query_canonical_parts_as(query, &virtual_schema, role);
+        return validate_query_canonical_parts_as(query, &mut schema.with_runtime(&virtual_schema), role);
     }
-    let root = schema_table(schema, &query.table)?;
+    let root = schema.table(&query.table)?;
     let mut resolved_query = query.clone();
     let mut params = BTreeMap::new();
     if let Some(relation) = &query.relation {
@@ -1279,7 +1268,7 @@ fn validate_query_canonical_parts_as(
             if retain_relation {
                 normalized.relation = Some(relation.clone());
             }
-            let canonical = canonical_query_bytes_for_schema(&normalized, schema)?;
+            let canonical = canonical_query_bytes_for_schema(&normalized, schema.runtime)?;
             return Ok((normalized, params, canonical));
         }
         validate_retained_relation_outer_query(query)?;
@@ -1292,7 +1281,7 @@ fn validate_query_canonical_parts_as(
             }
         }
         let normalized = normalize_query(&resolved_query);
-        let canonical = canonical_query_bytes_for_schema(&normalized, schema)?;
+        let canonical = canonical_query_bytes_for_schema(&normalized, schema.runtime)?;
         return Ok((normalized, params, canonical));
     }
     let flat_filter_schema = if let Some(flat_join) = &query.flat_join {
@@ -1327,6 +1316,21 @@ fn validate_query_canonical_parts_as(
     } else {
         None
     };
+    if let Some(cursor) = &query.after {
+        for name in query.cursor_columns(&root.branch_by) {
+            let value = cursor.get(name)
+                .ok_or_else(|| QueryError::InvalidCursor(format!("missing column `{name}`")))?;
+            let ty = planner_column_type(root, name)?;
+            // Clients send present sort values in their scalar representation.
+            let ty = match (ty, value) {
+                (ColumnType::Nullable(inner), value) if !matches!(value, Value::Nullable(_)) => inner,
+                _ => ty,
+            };
+            if !value_matches_type(value, ty) {
+                return Err(QueryError::InvalidCursor(format!("wrong type for `{name}`")));
+            }
+        }
+    }
     let params = prepare_parameter_domain(
         &mut resolved_query,
         schema,
@@ -1335,11 +1339,11 @@ fn validate_query_canonical_parts_as(
         params,
     )?;
     for inherits in &query.inherits {
-        validate_inherits(root, inherits)?;
+        validate_inherits(schema, root, inherits)?;
     }
     for branch in &mut resolved_query.policy_branches {
         for inherits in &branch.inherits {
-            validate_inherits(root, inherits)?;
+            validate_inherits(schema, root, inherits)?;
         }
     }
     for include in &query.includes {
@@ -1370,7 +1374,7 @@ fn validate_query_canonical_parts_as(
         }
     }
     let normalized = normalize_query(&resolved_query);
-    let canonical = canonical_query_bytes_for_schema(&normalized, schema)?;
+    let canonical = canonical_query_bytes_for_schema(&normalized, schema.runtime)?;
     Ok((normalized, params, canonical))
 }
 
@@ -1479,7 +1483,7 @@ fn validate_retained_relation_outer_query(query: &Query) -> Result<(), QueryErro
 fn validate_retained_relation_union(
     relation: &RelationQuery,
     output_table: &str,
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     params: &mut BTreeMap<String, ColumnType>,
 ) -> Result<(), QueryError> {
     let Some(parts) = relation_union_parts(&relation.rel) else {
@@ -1494,7 +1498,7 @@ fn validate_retained_relation_union(
             "union requires at least one input".to_owned(),
         ));
     }
-    let output_table_schema = schema_table(schema, output_table)?;
+    let output_table_schema = schema.table(output_table)?;
     // Global UNION ordering runs over the union output rows, which are always
     // rows of `output_table`. Arm-local scopes do not exist above the union,
     // so a term naming another scope has no meaning and must not silently
@@ -1610,16 +1614,16 @@ fn reject_author_ordering(order_by: &[OrderBy]) -> Result<(), QueryError> {
 }
 
 fn flat_join_source_tables<'a>(
-    schema: &'a RuntimeSchema,
+    schema: &mut ValidationSchema<'a, '_>,
     root_table: &str,
     flat_join: &FlatJoin,
 ) -> Result<BTreeMap<String, &'a TableSchema>, QueryError> {
     let root_name = flat_join_source_name(root_table, &flat_join.root_alias);
-    let mut sources = BTreeMap::from([(root_name, schema_table(schema, root_table)?)]);
+    let mut sources = BTreeMap::from([(root_name, schema.table(root_table)?)]);
     for source in &flat_join.sources {
         let name = flat_join_source_name(&source.table, &source.alias);
         if sources
-            .insert(name.clone(), schema_table(schema, &source.table)?)
+            .insert(name.clone(), schema.table(&source.table)?)
             .is_some()
         {
             return Err(unknown_column("flat join duplicate source", &name));
@@ -1708,7 +1712,7 @@ fn rewrite_flat_join_predicate_columns(
 }
 
 #[doc(hidden)]
-pub fn flat_join_predicate_sources(predicate: &Predicate) -> Result<BTreeSet<String>, QueryError> {
+fn flat_join_predicate_sources(predicate: &Predicate) -> Result<BTreeSet<String>, QueryError> {
     let mut predicate = predicate.clone();
     let mut sources = BTreeSet::new();
     rewrite_flat_join_predicate_columns(&mut predicate, &mut |column| {
@@ -1717,35 +1721,6 @@ pub fn flat_join_predicate_sources(predicate: &Predicate) -> Result<BTreeSet<Str
         Ok(column.to_owned())
     })?;
     Ok(sources)
-}
-
-#[doc(hidden)]
-pub fn unqualify_flat_join_predicate(
-    predicate: &Predicate,
-    expected_scope: &str,
-) -> Result<Predicate, QueryError> {
-    let mut predicate = predicate.clone();
-    rewrite_flat_join_predicate_columns(&mut predicate, &mut |column| {
-        let (scope, field) = flat_join_qualified_field(column)?;
-        if scope != expected_scope {
-            return Err(QueryError::UnsupportedFlatJoinCombination {
-                feature: "filters spanning multiple sources".to_owned(),
-            });
-        }
-        Ok(field.to_owned())
-    })?;
-    Ok(predicate)
-}
-
-#[doc(hidden)]
-pub fn qualify_flat_join_source_predicate(
-    mut predicate: Predicate,
-    scope: &str,
-) -> Result<Predicate, QueryError> {
-    rewrite_flat_join_predicate_columns(&mut predicate, &mut |column| {
-        Ok(format!("{scope}.{column}"))
-    })?;
-    Ok(predicate)
 }
 
 fn validate_flat_join_filter_routing(predicate: &Predicate) -> Result<(), QueryError> {
@@ -1823,7 +1798,7 @@ fn flat_join_column_type<'a>(
 }
 
 fn validate_flat_join(
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     root_table: &str,
     flat_join: &FlatJoin,
 ) -> Result<(), QueryError> {
@@ -1836,7 +1811,7 @@ fn validate_flat_join(
         if sources.contains_key(&name) {
             return Err(unknown_column("flat join duplicate source", &name));
         }
-        schema_table(schema, &source.table)?;
+        schema.table(&source.table)?;
         let (left_source, left_column) = flat_join_qualified_field(&source.on.left)?;
         let (right_source, right_column) = flat_join_qualified_field(&source.on.right)?;
         let left_table = sources
@@ -1845,8 +1820,8 @@ fn validate_flat_join(
         if right_source != name {
             return Err(unknown_column("flat join source", &right_source));
         }
-        let left_schema = schema_table(schema, left_table)?;
-        let right_schema = schema_table(schema, &source.table)?;
+        let left_schema = schema.table(left_table)?;
+        let right_schema = schema.table(&source.table)?;
         if !flat_join_key_types_compatible(
             flat_join_column_type(left_schema, left_column)?,
             flat_join_column_type(right_schema, right_column)?,
@@ -1859,13 +1834,13 @@ fn validate_flat_join(
 }
 
 fn validate_join(
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     root: &TableSchema,
     root_table: &str,
     join: &mut JoinVia,
     params: &mut ParameterPhase<'_>,
 ) -> Result<(), QueryError> {
-    let join_table = schema_table(schema, &join.table)?;
+    let join_table = schema.table(&join.table)?;
     if join.target == JoinTarget::Uncorrelated {
         if !join.on_column.is_empty()
             || join.source_column.is_some()
@@ -1900,13 +1875,22 @@ fn validate_join(
     {
         let source_type = planner_column_type(root, source_column)?;
         let target_type = planner_column_type(join_table, &join.on_column)?;
-        if !matches!(
-            non_null_column_type(source_type),
-            ColumnType::Uuid | ColumnType::Array(_)
-        ) && !matches!(
-            non_null_column_type(target_type),
-            ColumnType::Uuid | ColumnType::Array(_)
-        ) {
+        // A system table's address columns name rows of several tables, so
+        // they cannot be declared references: an undeclared `uuid`
+        // correlation with one side on a system table is an ordinary
+        // existence join too.
+        let system_address = (undeclared_system_uuid(root, source_column)
+            || undeclared_system_uuid(join_table, &join.on_column))
+            && column_types_comparable(source_type, target_type);
+        if system_address
+            || !matches!(
+                non_null_column_type(source_type),
+                ColumnType::Uuid | ColumnType::Array(_)
+            ) && !matches!(
+                non_null_column_type(target_type),
+                ColumnType::Uuid | ColumnType::Array(_)
+            )
+        {
             if !column_types_comparable(source_type, target_type) {
                 return Err(QueryError::OperandTypeMismatch);
             }
@@ -1923,9 +1907,12 @@ fn validate_join(
     }
     let target_table = if let Some(lookup) = &join.source_lookup {
         planner_column_type(root, &lookup.row_id_source_column)?;
-        let lookup_table = schema_table(schema, &lookup.table)?;
+        let lookup_table = schema.table(&lookup.table)?;
         match root.references.get(&lookup.row_id_source_column) {
             Some(target) if target == &lookup.table => {}
+            // A system table's undeclared `uuid` address names a row of the
+            // looked-up table.
+            None if undeclared_system_uuid(root, &lookup.row_id_source_column) => {}
             _ => {
                 return Err(not_ref_compatible(
                     &root_table,
@@ -1955,17 +1942,39 @@ fn validate_join(
         }
     } else if let Some(source_column) = &join.source_column {
         if source_column == "id" {
-            root_table.to_owned()
+            // Two system tables whose rows share their ids (a record's
+            // private and public halves) join id to id; every other
+            // table's ids name its own rows only.
+            if join.target == JoinTarget::RowId
+                && crate::schema::is_system_table(&root.name)
+                && crate::schema::is_system_table(&join.table)
+            {
+                join.table.clone()
+            } else {
+                root_table.to_owned()
+            }
         } else {
             planner_column_type(root, source_column)?;
-            root.references.get(source_column).cloned().ok_or_else(|| {
-                // A row-id join names the table the column must reference.
-                if join.target == JoinTarget::RowId {
-                    not_ref_compatible(&root_table, source_column, &join.table, None)
-                } else {
-                    not_a_reference(&root_table, source_column)
+            match root.references.get(source_column) {
+                Some(target) => target.clone(),
+                // A system table's undeclared `uuid` address joined to a
+                // table's row ids names a row of that table.
+                None if join.target == JoinTarget::RowId
+                    && undeclared_system_uuid(root, source_column) =>
+                {
+                    join.table.clone()
                 }
-            })?
+                // A row-id join names the table the column must reference.
+                None if join.target == JoinTarget::RowId => {
+                    return Err(not_ref_compatible(
+                        &root_table,
+                        source_column,
+                        &join.table,
+                        None,
+                    ));
+                }
+                None => return Err(not_a_reference(&root_table, source_column)),
+            }
         }
     } else {
         root_table.to_owned()
@@ -1984,6 +1993,9 @@ fn validate_join(
         JoinTarget::Column => match join_table.references.get(&join.on_column) {
             Some(target) if target == &target_table => {}
             None if join.on_column == "id" && join.table == target_table => {}
+            // A system table's undeclared `uuid` address matched against the
+            // ids of the table it names.
+            None if undeclared_system_uuid(join_table, &join.on_column) => {}
             _ => {
                 return Err(not_ref_compatible(
                     &join.table,
@@ -2003,6 +2015,17 @@ fn validate_join(
         }
     }
     validate_join_conditions(schema, join_table, join, params)
+}
+
+/// Whether `column` of `table` is an undeclared `uuid` column of a system
+/// table ([`crate::schema::is_system_table`]): an address column, which a
+/// join may correlate without a declared reference. Every other table keeps
+/// the declared-reference rule.
+fn undeclared_system_uuid(table: &TableSchema, column: &str) -> bool {
+    crate::schema::is_system_table(&table.name)
+        && !table.references.contains_key(column)
+        && planner_column_type(table, column)
+            .is_ok_and(|ty| matches!(non_null_column_type(ty), ColumnType::Uuid))
 }
 
 fn validate_aggregate(table: &TableSchema, aggregate: &AggregateQuery) -> Result<(), QueryError> {
@@ -2138,7 +2161,7 @@ fn is_permission_introspection_magic_column(column: &str) -> bool {
 }
 
 fn validate_include(
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     root: &TableSchema,
     path: &str,
 ) -> Result<(), QueryError> {
@@ -2150,13 +2173,13 @@ fn validate_include(
                 path: path.to_owned(),
             });
         };
-        current = schema_table(schema, target)?;
+        current = schema.table(target)?;
     }
     Ok(())
 }
 
 fn validate_array_subqueries(
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     parent: &TableSchema,
     subqueries: &mut [ArraySubquery],
     params: &mut ParameterPhase<'_>,
@@ -2177,13 +2200,13 @@ fn validate_array_subqueries(
 }
 
 fn validate_array_subquery(
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     parent: &TableSchema,
     subquery: &mut ArraySubquery,
     params: &mut ParameterPhase<'_>,
     relation_path: &str,
 ) -> Result<(), QueryError> {
-    let child = schema_table(schema, &subquery.table)?;
+    let child = schema.table(&subquery.table)?;
     let parent_type = planner_column_type(parent, &subquery.outer_column)?;
     let child_type = planner_column_type(child, &subquery.inner_column)?;
     if !array_correlation_types_compatible(parent_type, child_type) {
@@ -2213,12 +2236,12 @@ fn validate_array_subquery(
 }
 
 fn validate_reachable(
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     root: &TableSchema,
     reachable: &mut ReachableVia,
     params: &mut ParameterPhase<'_>,
 ) -> Result<(), QueryError> {
-    let access = schema_table(schema, &reachable.access_table)?;
+    let access = schema.table(&reachable.access_table)?;
     planner_column_type(access, &reachable.access_row_column)?;
     planner_column_type(access, &reachable.access_team_column)?;
     let root_key_type = &ColumnType::Uuid;
@@ -2285,7 +2308,7 @@ fn validate_reachable(
             &access.name
         }
     };
-    let edge = schema_table(schema, &reachable.edge_table)?;
+    let edge = schema.table(&reachable.edge_table)?;
     for column in [&reachable.edge_member_column, &reachable.edge_parent_column] {
         planner_column_type(edge, column)?;
         if *column == "id" && edge.name == *team_table {
@@ -2304,7 +2327,7 @@ fn validate_reachable(
         }
     }
     if let Some(seed) = &mut reachable.seed {
-        let seed_table = schema_table(schema, &seed.table)?;
+        let seed_table = schema.table(&seed.table)?;
         if planner_column_type(seed_table, &seed.team_column)? != &ColumnType::Uuid {
             return Err(QueryError::OperandTypeMismatch);
         }
@@ -2351,13 +2374,14 @@ fn validate_reachable(
     Ok(())
 }
 
-fn validate_inherits(root: &TableSchema, inherits: &InheritsVia) -> Result<(), QueryError> {
+fn validate_inherits(schema: &mut ValidationSchema<'_, '_>, root: &TableSchema, inherits: &InheritsVia) -> Result<(), QueryError> {
     planner_column_type(root, &inherits.parent_column)?;
-    root.references
+    let parent = root.references
         .get(&inherits.parent_column)
         .ok_or_else(|| {
             not_a_reference(&root.name, &inherits.parent_column)
         })?;
+    schema.record(parent);
     Ok(())
 }
 
@@ -2562,7 +2586,7 @@ fn validate_predicates(
 
 /// Validates a join's own filters, then its nested joins.
 fn validate_join_conditions(
-    schema: &RuntimeSchema,
+    schema: &mut ValidationSchema<'_, '_>,
     join_table: &TableSchema,
     join: &mut JoinVia,
     params: &mut ParameterPhase<'_>,
@@ -2863,12 +2887,7 @@ fn in_operand_types_compatible(left: &ColumnType, right: &ColumnType) -> bool {
     }
     let left = non_null_column_type(left);
     let right = non_null_column_type(right);
-    if matches!(left, ColumnType::EnumTag(_))
-        && matches!(right, ColumnType::String | ColumnType::Uuid)
-    {
-        return true;
-    }
-    false
+    matches!(left, ColumnType::EnumTag(_)) && matches!(right, ColumnType::String | ColumnType::Uuid)
 }
 
 fn array_correlation_types_compatible(parent: &ColumnType, child: &ColumnType) -> bool {
@@ -2968,6 +2987,9 @@ fn operand_type(
         Operand::Literal(value) => value_type(value).map(Some),
         Operand::Param(name) => Ok(params.get(name).cloned()),
         Operand::Claim(name) => claim_type(name),
+        // A table's catalogue identity is a `uuid`: it compares with `uuid`
+        // columns only.
+        Operand::TableIdentity(_) => Ok(Some(ColumnType::Uuid)),
     }
 }
 

@@ -7,10 +7,9 @@
 use std::cell::Cell as StdCell;
 use std::collections::BTreeMap;
 
-use crate::storage::Storage;
-use rusqlite::types::ValueRef;
+use crate::storage::{Cell as ValueRef, SqlConnection, Storage, params};
 
-use super::{Candidates, Cell, Kind, Scorer};
+use super::{AnyKind, Candidates, Cell, Kind, Scorer};
 use crate::options::{Error, ErrorCode};
 use crate::query::IndexOp;
 use crate::values::{Column, Sql, quote, storage};
@@ -26,25 +25,22 @@ pub fn use_test_kinds(enabled: bool) {
     ENABLED.with(|e| e.set(enabled));
 }
 
-pub(super) fn override_for(
-    index: &SpecialisedIndex,
-    _columns: &[&Column],
-) -> Option<Box<dyn Kind>> {
+pub(super) fn override_for(index: &SpecialisedIndex, _columns: &[&Column]) -> Option<AnyKind> {
     if !ENABLED.with(StdCell::get) {
         return None;
     }
     match &index.kind {
-        SpecialisedIndexKind::Text { fields, .. } => Some(Box::new(Words {
+        SpecialisedIndexKind::Text { fields, .. } => Some(AnyKind::Words(Words {
             weights: fields.values().map(|field| field.weight).collect(),
         })),
-        SpecialisedIndexKind::Vector { .. } => Some(Box::new(Near)),
+        SpecialisedIndexKind::Vector { .. } => Some(AnyKind::Near(Near)),
         SpecialisedIndexKind::Geo { .. } => None,
     }
 }
 
 /// Whitespace-separated, lowercased words; a row's score is minus the
 /// weighted count of its matched words' occurrences.
-struct Words {
+pub(crate) struct Words {
     weights: Vec<u8>,
 }
 
@@ -70,17 +66,15 @@ impl Kind for Words {
         )
     }
 
-    fn write(
+    async fn write<Driver: SqlConnection>(
         &self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         prefix: &str,
         rid: i64,
         cells: Option<&[Cell]>,
     ) -> Result<(), Error> {
         let post = quote(&super::shadow(prefix, "post"));
-        conn.prepare_cached(&format!("DELETE FROM {post} WHERE rid = ?1"))
-            .and_then(|mut s| s.execute([rid]))
-            .map_err(storage)?;
+        super::run(conn, &format!("DELETE FROM {post} WHERE rid = ?1"), [rid]).await?;
         let Some(cells) = cells else {
             return Ok(());
         };
@@ -93,13 +87,15 @@ impl Kind for Words {
             }
         }
         let mut insert = conn
-            .prepare_cached(&format!(
-                "INSERT INTO {post} (rid, term, impact) VALUES (?1, ?2, ?3)"
-            ))
+            .prepare(
+                &format!("INSERT INTO {post} (rid, term, impact) VALUES (?1, ?2, ?3)"),
+                true,
+            )
             .map_err(storage)?;
         for (word, impact) in impacts {
             insert
-                .execute(crate::storage::params![rid, word, impact])
+                .execute(params![rid, word, impact])
+                .await
                 .map_err(storage)?;
         }
         Ok(())
@@ -109,6 +105,7 @@ impl Kind for Words {
         &self,
         prefix: &str,
         op: &IndexOp,
+        _only: Option<&str>,
         bind: &mut dyn FnMut(Sql) -> String,
     ) -> Result<Candidates, Error> {
         let IndexOp::Match { text, mode } = op else {
@@ -140,7 +137,7 @@ impl Kind for Words {
 
 /// The vector's `f32le` bytes as stored; a row's score is its squared L2
 /// distance to the query, computed in Rust.
-struct Near;
+pub(crate) struct Near;
 
 impl Kind for Near {
     fn encoding(&self) -> String {
@@ -154,21 +151,22 @@ impl Kind for Near {
         )
     }
 
-    fn write(
+    async fn write<Driver: SqlConnection>(
         &self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         prefix: &str,
         rid: i64,
         cells: Option<&[Cell]>,
     ) -> Result<(), Error> {
         let vec = quote(&super::shadow(prefix, "vec"));
-        conn.prepare_cached(&format!("DELETE FROM {vec} WHERE rid = ?1"))
-            .and_then(|mut s| s.execute([rid]))
-            .map_err(storage)?;
+        super::run(conn, &format!("DELETE FROM {vec} WHERE rid = ?1"), [rid]).await?;
         if let Some([Cell::Bytes(bytes)]) = cells {
-            conn.prepare_cached(&format!("INSERT INTO {vec} (rid, v) VALUES (?1, ?2)"))
-                .and_then(|mut s| s.execute(crate::storage::params![rid, bytes]))
-                .map_err(storage)?;
+            super::run(
+                conn,
+                &format!("INSERT INTO {vec} (rid, v) VALUES (?1, ?2)"),
+                params![rid, bytes],
+            )
+            .await?;
         }
         Ok(())
     }
@@ -177,6 +175,7 @@ impl Kind for Near {
         &self,
         _prefix: &str,
         op: &IndexOp,
+        _only: Option<&str>,
         _bind: &mut dyn FnMut(Sql) -> String,
     ) -> Result<Candidates, Error> {
         let IndexOp::Nearest { vector, k } = op else {
@@ -211,8 +210,8 @@ impl Scorer for NearScorer {
             ));
         };
         let mut sum = 0f64;
-        for (chunk, q) in bytes.chunks_exact(4).zip(&self.query) {
-            let x = f32::from_le_bytes(chunk.try_into().unwrap());
+        for (chunk, q) in bytes.as_chunks::<4>().0.iter().zip(&self.query) {
+            let x = f32::from_le_bytes(*chunk);
             let d = f64::from(x) - f64::from(*q);
             sum += d * d;
         }

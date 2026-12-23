@@ -4,7 +4,7 @@ import type { ColumnDescriptor, SpecialisedIndex, WasmSchema } from "../drivers/
 
 const SHORT_SCHEMA_HASH_LENGTH = 12;
 
-export function normalizeSchemaHashInput(hash: string, label: string): string {
+function normalizeSchemaHashInput(hash: string, label: string): string {
   const normalized = hash.trim().toLowerCase();
   if (!/^[0-9a-f]{12,64}$/.test(normalized)) {
     throw new Error(`${label} must be a 12-64 character lowercase hex schema hash.`);
@@ -15,8 +15,6 @@ export function normalizeSchemaHashInput(hash: string, label: string): string {
 export function shortSchemaHash(hash: string): string {
   return normalizeSchemaHashInput(hash, "schema hash").slice(0, SHORT_SCHEMA_HASH_LENGTH);
 }
-
-export { columnTypeSignature };
 
 function columnsEqual(left: ColumnDescriptor, right: ColumnDescriptor): boolean {
   return (
@@ -82,7 +80,7 @@ function canonicalJson(value: unknown): string {
   );
 }
 
-export function tableSchemasEqual(
+function tableSchemasEqual(
   left: WasmSchema[string] | undefined,
   right: WasmSchema[string] | undefined,
 ): boolean {
@@ -103,6 +101,13 @@ export function tableSchemasEqual(
   if (!indexedColumnsEqual(left.branchBy, right.branchBy)) {
     return false;
   }
+  if (left.sharding?.kind !== right.sharding?.kind) return false;
+  if (
+    left.sharding?.kind === "routed" &&
+    right.sharding?.kind === "routed" &&
+    (left.sharding.column !== right.sharding.column || left.sharding.root !== right.sharding.root)
+  )
+    return false;
   if (left.history !== right.history) {
     return false;
   }

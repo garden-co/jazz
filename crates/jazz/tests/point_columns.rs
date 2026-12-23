@@ -2,6 +2,7 @@
 //! `point-f64le/1` bytes (longitude, then latitude), read back exactly,
 //! refused at admission when the length is wrong or a coordinate is
 //! non-finite or out of range.
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 
 use crate::common;

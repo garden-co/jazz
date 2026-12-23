@@ -8,6 +8,9 @@
 /** `code` of a {@link NativeArtifactMismatchError}, which survives a realm hop. */
 export const NATIVE_ARTIFACT_MISMATCH = "JAZZ_NATIVE_ARTIFACT_MISMATCH";
 
+/** A generated native artifact: the NAPI binding, or one of the two WASM builds. */
+export type NativeArtifactKind = "NAPI" | "WASM" | "plain WASM";
+
 /**
  * A generated native artifact (the WASM or NAPI binding) is not the one this
  * jazz-tools build was made for: stale, from another version, or partial.
@@ -17,7 +20,7 @@ export class NativeArtifactMismatchError extends Error {
   readonly code = NATIVE_ARTIFACT_MISMATCH;
   constructor(
     message: string,
-    readonly kind: "NAPI" | "WASM",
+    readonly kind: NativeArtifactKind,
     /** The fingerprint this jazz-tools build expects. */
     readonly expected: string,
     /** The artifact's own fingerprint; `undefined` when it has none. */

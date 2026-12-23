@@ -282,7 +282,7 @@ function ReservedActions({ orderId }: { orderId: string }) {
   );
 }
 
-export function StatusBadge({ status }: { status: string }) {
+function StatusBadge({ status }: { status: string }) {
   switch (status) {
     case ORDER_STATUS.delivered:
       return <Badge variant="success" label="Delivered" />;

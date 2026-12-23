@@ -2,6 +2,7 @@
 //! build ends, resumes after a restart, never serves a search half done,
 //! and neither another index's state nor its failure holds it up.
 
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -25,7 +26,7 @@ fn schema(indexes: &[&str]) -> JazzSchema {
         .column("title", ColumnType::Text)
         .policies(allow_all_policies());
     for index in indexes {
-        table = table.text_index(*index, [("title", 1)], "jazz-text/1:en", false);
+        table = table.text_index(index, [("title", 1)], "jazz-text/1:en", false);
     }
     compile_schema(&SchemaBuilder::new().table(table).build())
 }
@@ -55,7 +56,7 @@ fn deployed(path: &Path, rows: u32, indexes: &[&str], authority: bool) -> Db {
     drop(db);
     let db = open(path, schema(indexes));
     if authority {
-        db.set_authority();
+        block_on(db.set_authority()).unwrap();
     }
     db
 }
@@ -127,7 +128,7 @@ fn a_build_resumed_after_a_restart_ends_where_it_started_out_to() {
     tick(&db, 1);
     drop(db);
     let db = open(&path, schema(&["search"]));
-    db.set_authority();
+    block_on(db.set_authority()).unwrap();
     for _ in 0..BATCH * 2 {
         insert(&db, rows);
         rows += 1;

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { compareBuildLineage, compareRuntimeAdmission } from "./runtime-admission.js";
 import type { WasmSchema } from "../drivers/types.js";
+import { getWorkerAdmissionSchemaKey } from "../drivers/schema-wire.js";
 
 const tasks = {
   tasks: { columns: [{ name: "title", column_type: { type: "Text" }, nullable: false }] },
@@ -38,6 +39,16 @@ describe("compareRuntimeAdmission", () => {
     expect(compareRuntimeAdmission(fingerprint(), fingerprint({ ...other, ...user }), tasks)).toBe(
       "held-by-another-build",
     );
+  });
+
+  it("admits a tab of a build that differs only in indexes, single-column or composite", () => {
+    const open = fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(tasks) });
+    for (const extra of [{ indexed_columns: ["title"] }, { composite_indexes: [["title"]] }]) {
+      const indexed = { tasks: { ...tasks.tasks!, ...extra } } as unknown as WasmSchema;
+      const requested = fingerprint({ schemaHash: getWorkerAdmissionSchemaKey(indexed) });
+      expect(compareRuntimeAdmission(open, requested, indexed)).toBe("admit");
+      expect(compareRuntimeAdmission(requested, open, tasks)).toBe("admit");
+    }
   });
 
   it("refuses another configuration besides the schema and sign-in", () => {
@@ -91,6 +102,19 @@ describe("compareBuildLineage", () => {
     expect(compareBuildLineage(lineage("v1"), lineage("v1", "v2"))).toBe("newer");
     expect(compareBuildLineage(lineage("v1", "v2"), lineage("v1"))).toBe("older");
     expect(compareBuildLineage(lineage("v1"), lineage("v1", "v2", "v3"))).toBe("newer");
+  });
+
+  it("orders a build that went back to an earlier version after the one it went back from", () => {
+    const at = (current: string, ...history: string[]) => ({
+      ...lineage(...history, current),
+      migrations: [
+        { fromHash: "v1", toHash: "v2", forward: [] },
+        { fromHash: "v2", toHash: "v3", forward: [] },
+      ],
+    });
+    expect(compareBuildLineage(at("v3", "v1", "v2"), at("v1", "v2", "v3"))).toBe("newer");
+    expect(compareBuildLineage(at("v1", "v2", "v3"), at("v2", "v1", "v3"))).toBe("older");
+    expect(compareBuildLineage(at("v1", "v2", "v3"), at("v1", "v3", "v2"))).toBe("unknown");
   });
 
   it("can't order builds of the same history, unrelated histories, or a build that ships none", () => {

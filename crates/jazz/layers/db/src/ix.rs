@@ -12,7 +12,7 @@
 //!   record changed `rid`s in `_jazz_ix_dirty`. They see every write to the
 //!   current table, so no write site knows about indexes. [`drain`] turns
 //!   the queue into shadow rows: before the outermost savepoint is
-//!   released (see [`crate::values::end_savepoint`]) and before any read of
+//!   released (see [`Storage::scope`]) and before any read of
 //!   a shadow table.
 //! - **Builds.** A new or changed declaration is built in bounded batches
 //!   ([`build_batch`]), each its own transaction, with `state = 0` until done.
@@ -30,8 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::storage::Storage;
-use rusqlite::types::ValueRef;
+use crate::storage::{Cell as ValueRef, OptionalExtension as _, SqlConnection, Storage, params};
 
 use crate::options::{Error, ErrorCode, Reason};
 use crate::query::{IndexOp, IndexSearch, Predicate, Query};
@@ -112,6 +111,7 @@ pub(crate) enum Cell {
 /// own shadow tables (`INV-IX-1`): no corpus statistics, no reads of other
 /// rows. Every shadow table is a rowid table named [`shadow`]`(prefix,
 /// part)`.
+#[allow(async_fn_in_trait)]
 pub(crate) trait Kind {
     /// `_jazz_ix.encoding`: every byte-level choice the shadow rows depend
     /// on. A change rebuilds the index (`INV-IX-5`).
@@ -121,9 +121,9 @@ pub(crate) trait Kind {
     /// Replace row `rid`'s shadow rows by those of its indexed `cells`
     /// (in [`SpecialisedIndexKind::columns`] order), or delete them
     /// (`None`: the row is gone or deleted).
-    fn write(
+    async fn write<Driver: SqlConnection>(
         &self,
-        conn: &Storage,
+        conn: &Storage<Driver>,
         prefix: &str,
         rid: i64,
         cells: Option<&[Cell]>,
@@ -137,9 +137,9 @@ pub(crate) trait Kind {
     /// 20.12): a typed error. A cap counts only `readable` rows, when a
     /// read policy applies, so no refusal depends on a row the reader may
     /// not read (SPEC 20.7).
-    fn admit(
+    async fn admit<Driver: SqlConnection>(
         &self,
-        _conn: &Storage,
+        _conn: &Storage<Driver>,
         _prefix: &str,
         _op: &IndexOp,
         _readable: Option<&Readable>,
@@ -148,13 +148,86 @@ pub(crate) trait Kind {
     }
     /// Plan `op` (already checked against the declaration by query
     /// validation): its candidate relation. `bind` binds a parameter and
-    /// returns its placeholder.
+    /// returns its placeholder. `only`, when the query pins its rows by id
+    /// (a live search's re-check does), is a statement listing their rids:
+    /// a kind whose relation would otherwise read every match first reads
+    /// those rows' shadow rows alone (SPEC 20.8, `INV-IX-4`).
     fn plan(
         &self,
         prefix: &str,
         op: &IndexOp,
+        only: Option<&str>,
         bind: &mut dyn FnMut(Sql) -> String,
     ) -> Result<Candidates, Error>;
+}
+
+/// The implementation of one index's kind.
+pub(crate) enum AnyKind {
+    Text(text::Text),
+    Vector(vector::Vector),
+    Geo(geo::Geo),
+    #[cfg(any(test, feature = "testing"))]
+    Words(test_kind::Words),
+    #[cfg(any(test, feature = "testing"))]
+    Near(test_kind::Near),
+}
+
+macro_rules! each_kind {
+    ($any:expr, $kind:ident => $call:expr) => {
+        match $any {
+            AnyKind::Text($kind) => $call,
+            AnyKind::Vector($kind) => $call,
+            AnyKind::Geo($kind) => $call,
+            #[cfg(any(test, feature = "testing"))]
+            AnyKind::Words($kind) => $call,
+            #[cfg(any(test, feature = "testing"))]
+            AnyKind::Near($kind) => $call,
+        }
+    };
+}
+
+impl Kind for AnyKind {
+    fn encoding(&self) -> String {
+        each_kind!(self, kind => kind.encoding())
+    }
+
+    fn ddl(&self, prefix: &str) -> String {
+        each_kind!(self, kind => kind.ddl(prefix))
+    }
+
+    async fn write<Driver: SqlConnection>(
+        &self,
+        conn: &Storage<Driver>,
+        prefix: &str,
+        rid: i64,
+        cells: Option<&[Cell]>,
+    ) -> Result<(), Error> {
+        each_kind!(self, kind => kind.write(conn, prefix, rid, cells).await)
+    }
+
+    fn capped(&self) -> bool {
+        each_kind!(self, kind => kind.capped())
+    }
+
+    async fn admit<Driver: SqlConnection>(
+        &self,
+        conn: &Storage<Driver>,
+        prefix: &str,
+        op: &IndexOp,
+        readable: Option<&Readable>,
+    ) -> Result<(), Error> {
+        each_kind!(self, kind => kind.admit(conn, prefix, op, readable).await)
+    }
+
+    fn plan(
+        &self,
+        prefix: &str,
+        op: &IndexOp,
+        only: Option<&str>,
+        bind: &mut dyn FnMut(Sql) -> String,
+    ) -> Result<Candidates, Error> {
+        each_kind!(self, kind => kind.plan(prefix, op, only, bind))
+    }
 }
 
 /// A search's candidate relation `ix(rid, score)`, score smaller-better.
@@ -179,10 +252,7 @@ pub(crate) trait Scorer {
 }
 
 /// The kind that implements `index`, with `columns` its stored columns.
-pub(crate) fn kind_for(
-    index: &SpecialisedIndex,
-    columns: &[&Column],
-) -> Result<Box<dyn Kind>, Error> {
+pub(crate) fn kind_for(index: &SpecialisedIndex, columns: &[&Column]) -> Result<AnyKind, Error> {
     #[cfg(any(test, feature = "testing"))]
     if let Some(kind) = test_kind::override_for(index, columns) {
         return Ok(kind);
@@ -192,7 +262,7 @@ pub(crate) fn kind_for(
             fields,
             analyzer,
             prefix,
-        } => Box::new(text::Text::new(
+        } => AnyKind::Text(text::Text::new(
             analyzer,
             fields
                 .values()
@@ -207,9 +277,9 @@ pub(crate) fn kind_for(
                     _ => None,
                 }
             });
-            Box::new(vector::Vector::new(*metric, dimensions))
+            AnyKind::Vector(vector::Vector::new(*metric, dimensions))
         }
-        SpecialisedIndexKind::Geo { .. } => Box::new(geo::Geo),
+        SpecialisedIndexKind::Geo { .. } => AnyKind::Geo(geo::Geo),
     })
 }
 
@@ -311,7 +381,7 @@ pub(crate) struct Index {
     pub stored: String,
     pub decl: SpecialisedIndex,
     pub prefix: String,
-    pub kind: Box<dyn Kind>,
+    pub kind: AnyKind,
     /// The indexed stored columns, in [`SpecialisedIndexKind::columns`]
     /// order.
     pub columns: Vec<Column>,
@@ -320,7 +390,7 @@ pub(crate) struct Index {
 /// The indexes a store maintains, by stored table.
 #[derive(Default)]
 pub(crate) struct Indexes {
-    pub by_table: BTreeMap<String, Vec<Rc<Index>>>,
+    pub by_table: Rc<BTreeMap<String, Vec<Rc<Index>>>>,
     /// Every declared index, maintained or not (server-only ones on a
     /// client), by logical table and name.
     pub declared: BTreeMap<(String, String), SpecialisedIndex>,
@@ -339,28 +409,39 @@ thread_local! {
     static REGISTRY: RefCell<HashMap<usize, Rc<RefCell<Indexes>>>> = RefCell::default();
 }
 
-fn conn_key(conn: &Storage) -> usize {
-    conn.key()
+/// `conn`'s registry, created empty on first use.
+pub(crate) fn registry<Driver: SqlConnection>(conn: &Storage<Driver>) -> Rc<RefCell<Indexes>> {
+    REGISTRY.with(|registry| registry.borrow_mut().entry(conn.key()).or_default().clone())
 }
 
-/// `conn`'s registry, created empty on first use.
-pub(crate) fn registry(conn: &Storage) -> Rc<RefCell<Indexes>> {
-    REGISTRY.with(|registry| {
-        registry
-            .borrow_mut()
-            .entry(conn_key(conn))
-            .or_default()
-            .clone()
+fn registered(key: usize) -> Option<Rc<RefCell<Indexes>>> {
+    // `try_with`: a store dropped at thread exit still runs SQL.
+    REGISTRY
+        .try_with(|registry| registry.borrow().get(&key).cloned())
+        .ok()
+        .flatten()
+}
+
+/// What a store maintains, held apart from its registry so nothing borrows
+/// that while SQL runs.
+struct Maintained {
+    by_table: Rc<BTreeMap<String, Vec<Rc<Index>>>>,
+    chunks: Option<Arc<crate::large::Chunks>>,
+}
+
+/// What the store at `key` maintains; `None` when it indexes nothing.
+fn maintained(key: usize) -> Option<Maintained> {
+    let registry = registered(key)?;
+    let registry = registry.borrow();
+    (!registry.by_table.is_empty()).then(|| Maintained {
+        by_table: registry.by_table.clone(),
+        chunks: registry.chunks.clone(),
     })
 }
 
-fn registered(conn: &Storage) -> Option<Rc<RefCell<Indexes>>> {
-    REGISTRY.with(|registry| registry.borrow().get(&conn_key(conn)).cloned())
-}
-
 /// Drop `conn`'s registry as it closes.
-pub(crate) fn forget(conn: &Storage) {
-    REGISTRY.with(|registry| registry.borrow_mut().remove(&conn_key(conn)));
+pub(crate) fn forget<Driver: SqlConnection>(conn: &Storage<Driver>) {
+    let _ = REGISTRY.try_with(|registry| registry.borrow_mut().remove(&conn.key()));
 }
 
 // ---------------------------------------------------------------------------
@@ -373,11 +454,16 @@ struct Recorded {
     decl: Vec<u8>,
 }
 
-fn recorded(conn: &Storage) -> Result<BTreeMap<(String, String), Recorded>, Error> {
+async fn recorded<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+) -> Result<BTreeMap<(String, String), Recorded>, Error> {
     let mut statement = conn
-        .prepare("SELECT tbl, name, kind, encoding, decl FROM _jazz_ix")
+        .prepare(
+            "SELECT tbl, name, kind, encoding, decl FROM _jazz_ix",
+            false,
+        )
         .map_err(storage)?;
-    let rows = statement
+    statement
         .query_map([], |r| {
             Ok((
                 (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
@@ -388,8 +474,11 @@ fn recorded(conn: &Storage) -> Result<BTreeMap<(String, String), Recorded>, Erro
                 },
             ))
         })
-        .map_err(storage)?;
-    rows.collect::<Result<_, _>>().map_err(storage)
+        .await
+        .map_err(storage)?
+        .collect()
+        .await
+        .map_err(storage)
 }
 
 /// Each kind's shadow table parts (SPEC 20.2), by `_jazz_ix.kind`: what
@@ -408,7 +497,11 @@ fn kind_parts(kind: &str) -> &'static [&'static str] {
 /// ones as building, and (re)write each indexed table's triggers. A
 /// client (`replica`) leaves server-only indexes out. Runs inside the
 /// caller's transaction; builds happen later, in [`build_batch`].
-pub(crate) fn reconcile(conn: &Storage, schema: &Schema, replica: bool) -> Result<(), Error> {
+pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    schema: &Schema,
+    replica: bool,
+) -> Result<(), Error> {
     let registry = registry(conn);
     let mut desired: BTreeMap<(String, String), Rc<Index>> = BTreeMap::new();
     let mut declared = BTreeMap::new();
@@ -450,15 +543,14 @@ pub(crate) fn reconcile(conn: &Storage, schema: &Schema, replica: bool) -> Resul
     }
     // A store whose schemas never declared a specialised index gets none of
     // the framework's tables: opening it creates no schema objects.
-    if desired.is_empty() && !framework_exists(conn)? {
+    if desired.is_empty() && !crate::schema_objects::has_table(conn, "_jazz_ix").await? {
         let mut registry = registry.borrow_mut();
-        registry.by_table = BTreeMap::new();
+        registry.by_table = Rc::default();
         registry.declared = declared;
         return Ok(());
     }
-    crate::db::execute_script(conn, DDL)?;
-    let recorded = recorded(conn)?;
-    let mut touched_tables = BTreeSet::new();
+    crate::db::execute_script(conn, DDL).await?;
+    let recorded = recorded(conn).await?;
     for ((tbl, name), old) in &recorded {
         let keep = desired
             .get(&(tbl.clone(), name.clone()))
@@ -480,13 +572,13 @@ pub(crate) fn reconcile(conn: &Storage, schema: &Schema, replica: bool) -> Resul
                 quote(&shadow(&prefix, part))
             ));
         }
-        crate::db::execute_script(conn, &ddl)?;
+        crate::db::execute_script(conn, &ddl).await?;
         conn.execute(
             "DELETE FROM _jazz_ix WHERE tbl = ?1 AND name = ?2",
             [tbl, name],
         )
+        .await
         .map_err(storage)?;
-        touched_tables.insert(tbl.clone());
     }
     for ((tbl, name), index) in &desired {
         let unchanged = recorded
@@ -497,7 +589,7 @@ pub(crate) fn reconcile(conn: &Storage, schema: &Schema, replica: bool) -> Resul
         if unchanged {
             continue;
         }
-        crate::db::execute_script(conn, &index.kind.ddl(&index.prefix))?;
+        crate::db::execute_script(conn, &index.kind.ddl(&index.prefix)).await?;
         // A build covers the rows stored as it starts, so it stops at the
         // highest `rid` there is now. An empty table's index has none to
         // cover: it is built as soon as it exists.
@@ -505,11 +597,12 @@ pub(crate) fn reconcile(conn: &Storage, schema: &Schema, replica: bool) -> Resul
             .query_row(&format!("SELECT max(rid) FROM {}", quote(tbl)), [], |r| {
                 r.get(0)
             })
+            .await
             .map_err(storage)?;
         conn.execute(
             "INSERT INTO _jazz_ix (tbl, name, kind, encoding, decl, state, built, build_to) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, -9223372036854775808, ?7)",
-            crate::storage::params![
+            params![
                 tbl,
                 name,
                 index.decl.kind.kind_name().as_str(),
@@ -522,8 +615,8 @@ pub(crate) fn reconcile(conn: &Storage, schema: &Schema, replica: bool) -> Resul
                 build_to.unwrap_or(i64::MIN)
             ],
         )
+        .await
         .map_err(storage)?;
-        touched_tables.insert(tbl.clone());
     }
     let mut by_table: BTreeMap<String, Vec<Rc<Index>>> = BTreeMap::new();
     for ((tbl, _), index) in desired {
@@ -532,16 +625,16 @@ pub(crate) fn reconcile(conn: &Storage, schema: &Schema, replica: bool) -> Resul
     conn.execute_batch(
         "DELETE FROM _jazz_ix_incomplete WHERE tbl NOT IN (SELECT tbl FROM _jazz_ix)",
     )
+    .await
     .map_err(storage)?;
     // Triggers: every table that has (or had) an index gets the set its
     // indexes need now, or none.
-    let existing: Vec<String> = conn
-        .prepare(
-            "SELECT DISTINCT tbl_name FROM sqlite_master WHERE type = 'trigger' \
-             AND name LIKE '%\\_\\_jazz\\_ix\\_%' ESCAPE '\\'",
-        )
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
-        .map_err(storage)?;
+    let existing: Vec<String> = crate::schema_objects::triggers(conn)
+        .await?
+        .into_iter()
+        .filter(|trigger| trigger.name.contains("__jazz_ix_"))
+        .map(|trigger| trigger.table)
+        .collect();
     let mut ddl = String::new();
     for tbl in existing
         .iter()
@@ -552,27 +645,16 @@ pub(crate) fn reconcile(conn: &Storage, schema: &Schema, replica: bool) -> Resul
         if !by_table.contains_key(tbl) {
             // Nothing indexes it any more: its queued rows have no index.
             conn.execute("DELETE FROM _jazz_ix_dirty WHERE tbl = ?1", [tbl])
+                .await
                 .map_err(storage)?;
         }
     }
-    crate::db::execute_script(conn, &ddl)?;
-    let _ = touched_tables;
+    crate::db::execute_script(conn, &ddl).await?;
     let mut registry = registry.borrow_mut();
-    registry.by_table = by_table;
+    registry.by_table = Rc::new(by_table);
     registry.declared = declared;
     registry.build_errors.clear();
     Ok(())
-}
-
-/// Whether this store has the framework's tables (some schema it opened
-/// declared a specialised index).
-fn framework_exists(conn: &Storage) -> Result<bool, Error> {
-    conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_jazz_ix')",
-        [],
-        |r| r.get(0),
-    )
-    .map_err(storage)
 }
 
 /// The canonical declaration bytes `_jazz_ix.decl` records: the
@@ -665,50 +747,72 @@ fn triggers(tbl: &str, indexes: Option<&[Rc<Index>]>) -> String {
 /// its indexes' shadow rows recomputed from its current values (a missing
 /// or deleted row has none), then leaves the queue. Called inside the
 /// transaction that queued them.
-pub(crate) fn drain(conn: &Storage) -> Result<(), Error> {
-    let Some(registry) = registered(conn) else {
+pub(crate) async fn drain<Driver: SqlConnection>(conn: &Storage<Driver>) -> Result<(), Error> {
+    let Some(maintained) = maintained(conn.key()) else {
         return Ok(());
     };
-    let registry = registry.borrow();
-    if registry.by_table.is_empty() {
-        return Ok(());
-    }
     loop {
-        let batch: Vec<(String, i64)> = conn
-            .prepare_cached("SELECT tbl, rid FROM _jazz_ix_dirty LIMIT ?1")
-            .and_then(|mut s| {
-                s.query_map([DRAIN_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect()
-            })
-            .map_err(storage)?;
+        let batch: Vec<(String, i64)> = async {
+            conn.prepare("SELECT tbl, rid FROM _jazz_ix_dirty LIMIT ?1", true)?
+                .query_map([DRAIN_BATCH as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+                .await?
+                .collect()
+                .await
+        }
+        .await
+        .map_err(storage)?;
         if batch.is_empty() {
             return Ok(());
         }
         for (tbl, rid) in &batch {
-            if let Some(indexes) = registry.by_table.get(tbl) {
-                for index in indexes {
-                    write_row(conn, &registry, index, *rid)?;
-                }
+            for index in maintained.by_table.get(tbl).into_iter().flatten() {
+                write_row(conn, maintained.chunks.as_deref(), index, *rid).await?;
             }
-            conn.prepare_cached("DELETE FROM _jazz_ix_dirty WHERE tbl = ?1 AND rid = ?2")
-                .and_then(|mut s| s.execute(crate::storage::params![tbl, rid]))
-                .map_err(storage)?;
+            run(
+                conn,
+                "DELETE FROM _jazz_ix_dirty WHERE tbl = ?1 AND rid = ?2",
+                params![tbl, rid],
+            )
+            .await?;
         }
     }
 }
 
+/// Run `sql`, which its caller repeats, from the statement cache.
+async fn run<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    sql: &str,
+    params: impl crate::storage::Params,
+) -> Result<(), Error> {
+    conn.prepare(sql, true)
+        .map_err(storage)?
+        .execute(params)
+        .await
+        .map_err(storage)?;
+    Ok(())
+}
+
 /// Whether `conn` has queued rows its indexes have not taken in yet.
-pub(crate) fn has_queued(conn: &Storage) -> Result<bool, Error> {
-    if registered(conn).is_none_or(|r| r.borrow().by_table.is_empty()) {
+pub(crate) async fn has_queued<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+) -> Result<bool, Error> {
+    if maintained(conn.key()).is_none() {
         return Ok(false);
     }
-    conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM _jazz_ix_dirty)")
-        .and_then(|mut s| s.query_row([], |r| r.get(0)))
-        .map_err(storage)
+    conn.cached_row("SELECT EXISTS (SELECT 1 FROM _jazz_ix_dirty)", [], |r| {
+        r.get(0)
+    })
+    .await
+    .map_err(storage)
 }
 
 /// Recompute `index`'s shadow rows for row `rid`.
-fn write_row(conn: &Storage, registry: &Indexes, index: &Index, rid: i64) -> Result<(), Error> {
+async fn write_row<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    chunks: Option<&crate::large::Chunks>,
+    index: &Index,
+    rid: i64,
+) -> Result<(), Error> {
     let columns: String = index
         .columns
         .iter()
@@ -718,10 +822,10 @@ fn write_row(conn: &Storage, registry: &Indexes, index: &Index, rid: i64) -> Res
         "SELECT _state{columns} FROM {} WHERE rid = ?1",
         quote(&index.stored)
     );
-    let mut statement = conn.prepare_cached(&sql).map_err(storage)?;
-    let mut rows = statement.query([rid]).map_err(storage)?;
+    let mut statement = conn.prepare(&sql, true).map_err(storage)?;
+    let mut rows = statement.query([rid]).await.map_err(storage)?;
     let mut incomplete = false;
-    let cells = match rows.next().map_err(storage)? {
+    let cells = match rows.next().await.map_err(storage)? {
         None => None,
         Some(row) => {
             let state: i64 = row.get(0).map_err(storage)?;
@@ -731,7 +835,7 @@ fn write_row(conn: &Storage, registry: &Indexes, index: &Index, rid: i64) -> Res
                 let mut cells = Vec::with_capacity(index.columns.len());
                 for (i, column) in index.columns.iter().enumerate() {
                     let cell = row.get_ref(i + 1).map_err(storage)?;
-                    match read_cell(registry, column, cell)? {
+                    match read_cell(chunks, column, cell).await? {
                         Some(cell) => cells.push(cell),
                         None => {
                             incomplete = true;
@@ -744,24 +848,37 @@ fn write_row(conn: &Storage, registry: &Indexes, index: &Index, rid: i64) -> Res
         }
     };
     drop(rows);
+    drop(statement);
     if incomplete {
-        conn.prepare_cached("INSERT OR IGNORE INTO _jazz_ix_incomplete (tbl, rid) VALUES (?1, ?2)")
-            .and_then(|mut s| s.execute(crate::storage::params![index.stored, rid]))
-            .map_err(storage)?;
+        run(
+            conn,
+            "INSERT OR IGNORE INTO _jazz_ix_incomplete (tbl, rid) VALUES (?1, ?2)",
+            params![index.stored, rid],
+        )
+        .await?;
     }
-    index.kind.write(conn, &index.prefix, rid, cells.as_deref())
+    index
+        .kind
+        .write(conn, &index.prefix, rid, cells.as_deref())
+        .await
 }
 
 /// Chunks arrived on this replica: every row indexed while one of its
 /// values was missing them is queued again, so it is indexed by its whole
 /// value (`INV-IX-1`). One still missing some is recorded again.
-pub(crate) fn chunks_arrived(conn: &Storage) -> Result<(), Error> {
-    if registered(conn).is_none_or(|r| r.borrow().by_table.is_empty()) {
+pub(crate) async fn chunks_arrived<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+) -> Result<(), Error> {
+    if maintained(conn.key()).is_none() {
         return Ok(());
     }
     let any: bool = conn
-        .prepare_cached("SELECT EXISTS (SELECT 1 FROM _jazz_ix_incomplete)")
-        .and_then(|mut s| s.query_row([], |r| r.get(0)))
+        .cached_row(
+            "SELECT EXISTS (SELECT 1 FROM _jazz_ix_incomplete)",
+            [],
+            |r| r.get(0),
+        )
+        .await
         .map_err(storage)?;
     if !any {
         return Ok(());
@@ -770,6 +887,7 @@ pub(crate) fn chunks_arrived(conn: &Storage) -> Result<(), Error> {
         "INSERT OR IGNORE INTO _jazz_ix_dirty (tbl, rid) SELECT tbl, rid FROM _jazz_ix_incomplete; \
          DELETE FROM _jazz_ix_incomplete;",
     )
+    .await
     .map_err(storage)
 }
 
@@ -777,12 +895,12 @@ pub(crate) fn chunks_arrived(conn: &Storage) -> Result<(), Error> {
 /// read whole (SPEC 19). `None` is a large value whose chunks this replica
 /// has not received yet: the row is indexed without it for now and again
 /// when they arrive ([`chunks_arrived`]).
-fn read_cell(
-    registry: &Indexes,
+async fn read_cell(
+    chunks: Option<&crate::large::Chunks>,
     column: &Column,
     cell: ValueRef<'_>,
 ) -> Result<Option<Cell>, Error> {
-    read_whole(registry, column, cell).map_or_else(
+    read_whole(chunks, column, cell).await.map_or_else(
         |error| {
             if crate::large::is_missing(&error) {
                 Ok(None)
@@ -794,9 +912,13 @@ fn read_cell(
     )
 }
 
-fn read_whole(registry: &Indexes, column: &Column, cell: ValueRef<'_>) -> Result<Cell, Error> {
-    let value = match &registry.chunks {
-        Some(chunks) => crate::values::column_from_sql(column, cell, chunks)?,
+async fn read_whole(
+    chunks: Option<&crate::large::Chunks>,
+    column: &Column,
+    cell: ValueRef<'_>,
+) -> Result<Cell, Error> {
+    let value = match chunks {
+        Some(chunks) => crate::values::column_from_sql(column, cell, chunks).await?,
         None => None,
     };
     let mut value = match value {
@@ -840,25 +962,28 @@ fn read_whole(registry: &Indexes, column: &Column, cell: ValueRef<'_>) -> Result
 /// The maintained indexes still building, in `(table, name)` order. One
 /// recorded but not maintained here (reconcile drops those) is passed over,
 /// so it holds up no other's build.
-pub(crate) fn building_indexes(conn: &Storage) -> Result<Vec<Rc<Index>>, Error> {
-    let Some(registry) = registered(conn) else {
+pub(crate) async fn building_indexes<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+) -> Result<Vec<Rc<Index>>, Error> {
+    let Some(maintained) = maintained(conn.key()) else {
         return Ok(Vec::new());
     };
-    let registry = registry.borrow();
-    if registry.by_table.is_empty() {
-        return Ok(Vec::new());
+    let recorded: Vec<(String, String)> = async {
+        conn.prepare(
+            "SELECT tbl, name FROM _jazz_ix WHERE state = ?1 ORDER BY tbl, name",
+            true,
+        )?
+        .query_map([STATE_BUILDING], |r| Ok((r.get(0)?, r.get(1)?)))
+        .await?
+        .collect()
+        .await
     }
-    let recorded: Vec<(String, String)> = conn
-        .prepare_cached("SELECT tbl, name FROM _jazz_ix WHERE state = ?1 ORDER BY tbl, name")
-        .and_then(|mut s| {
-            s.query_map([STATE_BUILDING], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect()
-        })
-        .map_err(storage)?;
+    .await
+    .map_err(storage)?;
     Ok(recorded
         .into_iter()
         .filter_map(|(tbl, name)| {
-            let indexes = registry.by_table.get(&tbl)?;
+            let indexes = maintained.by_table.get(&tbl)?;
             indexes.iter().find(|i| i.decl.name == name).cloned()
         })
         .collect())
@@ -870,58 +995,67 @@ pub(crate) fn building_indexes(conn: &Storage) -> Result<Vec<Rc<Index>>, Error> 
 /// reused one) is in the queue its triggers fill, so the build ends however
 /// fast rows arrive. Returns whether there was a batch to take: `false`
 /// when the index records no build.
-pub(crate) fn build_batch(conn: &Storage, index: &Index) -> Result<bool, Error> {
-    let Some(registry) = registered(conn) else {
+pub(crate) async fn build_batch<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    index: &Index,
+) -> Result<bool, Error> {
+    let Some(maintained) = maintained(conn.key()) else {
         return Ok(false);
     };
-    let registry = registry.borrow();
     let (tbl, name) = (&index.stored, &index.decl.name);
     let progress: Option<(i64, i64)> = conn
-        .prepare_cached(
+        .cached_row(
             "SELECT built, build_to FROM _jazz_ix WHERE tbl = ?1 AND name = ?2 AND state = ?3",
+            params![tbl, name, STATE_BUILDING],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .and_then(|mut s| {
-            let mut rows = s.query(crate::storage::params![tbl, name, STATE_BUILDING])?;
-            rows.next()?.map(|r| Ok((r.get(0)?, r.get(1)?))).transpose()
-        })
+        .await
+        .optional()
         .map_err(storage)?;
     let Some((built, build_to)) = progress else {
         return Ok(false);
     };
-    let rids: Vec<i64> = conn
-        .prepare_cached(&format!(
-            "SELECT rid FROM {} WHERE rid > ?1 AND rid <= ?2 ORDER BY rid LIMIT ?3",
-            quote(tbl)
-        ))
-        .and_then(|mut s| {
-            s.query_map(
-                crate::storage::params![built, build_to, BUILD_BATCH as i64],
-                |r| r.get(0),
-            )?
+    let sql = format!(
+        "SELECT rid FROM {} WHERE rid > ?1 AND rid <= ?2 ORDER BY rid LIMIT ?3",
+        quote(tbl)
+    );
+    let rids: Vec<i64> = async {
+        conn.prepare(&sql, true)?
+            .query_map(params![built, build_to, BUILD_BATCH as i64], |r| {
+                r.get::<_, i64>(0)
+            })
+            .await?
             .collect()
-        })
-        .map_err(storage)?;
+            .await
+    }
+    .await
+    .map_err(storage)?;
     for rid in &rids {
-        write_row(conn, &registry, index, *rid)?;
+        write_row(conn, maintained.chunks.as_deref(), index, *rid).await?;
     }
     let last = rids.last().copied().unwrap_or(built);
     let done = rids.len() < BUILD_BATCH || last >= build_to;
     conn.execute(
         "UPDATE _jazz_ix SET built = ?3, state = ?4 WHERE tbl = ?1 AND name = ?2",
-        crate::storage::params![
+        params![
             tbl,
             name,
             last,
             if done { STATE_READY } else { STATE_BUILDING }
         ],
     )
+    .await
     .map_err(storage)?;
     Ok(true)
 }
 
 /// Record how `index`'s last batch went: what [`build_errors`] reports,
 /// logged when it changes rather than at every retry.
-pub(crate) fn batch_ended(conn: &Storage, index: &Index, failed: Option<&Error>) {
+pub(crate) fn batch_ended<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    index: &Index,
+    failed: Option<&Error>,
+) {
     let registry = registry(conn);
     let mut registry = registry.borrow_mut();
     let key = (index.stored.clone(), index.decl.name.clone());
@@ -942,8 +1076,10 @@ pub(crate) fn batch_ended(conn: &Storage, index: &Index, failed: Option<&Error>)
 }
 
 /// The indexes whose last batch failed: logical table, name and why.
-pub(crate) fn build_errors(conn: &Storage) -> Vec<(String, String, Error)> {
-    let Some(registry) = registered(conn) else {
+pub(crate) fn build_errors<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+) -> Vec<(String, String, Error)> {
+    let Some(registry) = registered(conn.key()) else {
         return Vec::new();
     };
     let registry = registry.borrow();
@@ -955,14 +1091,21 @@ pub(crate) fn build_errors(conn: &Storage) -> Vec<(String, String, Error)> {
 }
 
 /// Whether `index` on stored table `tbl` is built.
-pub(crate) fn is_ready(conn: &Storage, tbl: &str, index: &str) -> Result<bool, Error> {
-    conn.prepare_cached("SELECT state FROM _jazz_ix WHERE tbl = ?1 AND name = ?2")
-        .and_then(|mut s| {
-            let mut rows = s.query([tbl, index])?;
-            rows.next()?.map(|r| r.get::<_, i64>(0)).transpose()
-        })
-        .map_err(storage)
-        .map(|state| state == Some(STATE_READY))
+pub(crate) async fn is_ready<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    tbl: &str,
+    index: &str,
+) -> Result<bool, Error> {
+    let state: Option<i64> = conn
+        .cached_row(
+            "SELECT state FROM _jazz_ix WHERE tbl = ?1 AND name = ?2",
+            [tbl, index],
+            |r| r.get(0),
+        )
+        .await
+        .optional()
+        .map_err(storage)?;
+    Ok(state == Some(STATE_READY))
 }
 
 // ---------------------------------------------------------------------------
@@ -990,8 +1133,8 @@ pub(crate) enum Planned {
 /// The maintained index `search` reads on logical table `table`, after
 /// the checks only the store can make: a declared index this node does
 /// not maintain is server-only.
-pub(crate) fn index_for(
-    conn: &Storage,
+pub(crate) fn index_for<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
     table: &Table,
     search: &IndexSearch,
 ) -> Result<Rc<Index>, Error> {

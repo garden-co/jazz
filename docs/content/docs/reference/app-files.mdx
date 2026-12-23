@@ -75,8 +75,12 @@ ignore file) to keep the two in step.
   named by columns and implemented in code. Transforms are pure: they can't read other columns.
 - **History**: earlier versions your app ships (`history`, named by short schema hash, oldest
   first, each `{ "tables": … }` without relations) and the migrations between them
-  (`migrations`, each `{ "name"?, "from", "to"?, "createTables"?, "dropTables"?, "renameTables"?, "migrate"? }`).
-  `jazz-tools migrations create` adds them; see [Migrations](/docs/schemas/migrations).
+  (`migrations`, each `{ "name"?, "from"?, "to"?, "createTables"?, "dropTables"?, "renameTables"?, "migrate"? }`).
+  A migration without `to` targets the current `tables`. One without `from` leads from the current
+  `tables` to a later version the app
+  [went back from](/docs/schemas/migrations#going-back-to-an-earlier-version). `jazz-tools migrations create` adds them,
+  and when it moves the current version into `history` it names that version as the `to` or `from` of
+  each migration that lacked one; see [Migrations](/docs/schemas/migrations).
 - **`"TODO: …"` strings**, outside `$comment`, are refused by every loader: `migrations create`
   writes them where only you can decide.
 

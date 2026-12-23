@@ -235,24 +235,43 @@ module's `packages/jazz-go/version.go` (once it exists) in CI's lint partition.
 Run it on the Version Packages PR head before merging.
 
 The published crates are exactly the dependency closure of `jazz-app-support`,
-`jazz-tools`, `jazz-codegen` and `jazz-ffi` (`dev/scripts/rust-crates.mjs`).
+`jazz-tools`, `jazz-codegen`, `jazz-ffi` and `jazz-rivet` (`dev/scripts/rust-crates.mjs`).
 `node dev/scripts/publish-crates.mjs --list` prints them in publish order:
 
 ```
-jazz-ruzstd  jazz-compression  jazz-index  jazz-text  jazz-types
-jazz-model  jazz-protocol  jazz-db  jazz-core  jazz-native-transport  jazz-app-support
-jazz-codegen  jazz-ffi  jazz-otel  jazz-server  jazz-tools  jazz-wasm-tracing
+jazz-index  jazz-text  jazz-types
+jazz-model  jazz-protocol  jazz-db  jazz-core  jazz-e2ee  jazz-e2ee-client
+jazz-native-transport  jazz-app-support
+jazz-codegen  jazz-ffi  jazz-otel  jazz-server  jazz-rivet  jazz-tools  jazz-wasm-tracing
 ```
 
 `jazz-core` is the engine (`crates/jazz`, the package formerly named `jazz`;
 `jazz` on crates.io is an unrelated project), and its library is still named `jazz`.
 `jazz-tools` is the CLI (`crates/jazz-cli`, formerly package `jazz-cli`), so `cargo install jazz-tools`
-installs the `jazz-tools` binary. `jazz-ruzstd` is the patched ruzstd fork in
-`vendor/ruzstd` and keeps its upstream version (0.8.3). Every other workspace
+installs the `jazz-tools` binary. Every other workspace
 crate has `publish = false`, except `jazz-wasm-tracing` (the wasm-tracing
 fork jazz-wasm uses), which is published last, at its own version. Published crates resolve
 upstream `sqlite-wasm-rs`: the root `[patch.crates-io]` only applies inside
 this workspace (and only to wasm builds).
+
+Before publish, `release-artifacts.yml` packages `jazz-rivet` and the Jazz crates it
+needs as crates.io will get them (`publish-crates.mjs --package <dir> jazz-rivet`) and
+installs it from those files with `cargo install --locked`, offline and outside the
+workspace (`dev/scripts/install-packaged-crate.mjs`). Its `release-rivet` artifact holds
+the `.crate` files, that `jazz-rivet-linux-x64` and `SHA256SUMS-rivet`, and the adopter
+gate runs that binary with the RC backend on Node 24 Bookworm slim. The RC and final
+GitHub Releases attach the same binary and its standalone `jazz-rivet-linux-x64.sha256`.
+
+Before the approval, in dry runs and publishes alike, `release-publish.yml`'s
+`rivet-image` job builds the Linux x64 Node base image from that binary (checksum and
+attestation verified) and smoke-tests it with a real Rivet engine (`smoke.sh`); `ready`
+waits for it, so a failure blocks every publish leg. It saves that exact image as the
+run's `rivet-image` artifact. After the approval, `rivet-image-publish` loads it, checks
+its image ID, and, in publish mode only, pushes `ghcr.io/garden-co/jazz-rivet:<version>`
+(never `latest`) and attests it (`gh attestation verify oci://ghcr.io/garden-co/jazz-rivet:<version> --repo garden-co/jazz`).
+If that tag already exists, it is left alone and the job warns. After the first push,
+set the package visibility to public in GitHub Packages and verify that the image can be
+pulled without authentication.
 
 `release-publish.yml` publishes the crates (its `crates` leg, in the `publish`
 environment, with the other legs). Before the approval its `crates-verify` job
@@ -284,9 +303,9 @@ crates are published with a short-lived token the first time:
    for exactly the new crates. Store it as the `CRATES_IO_BOOTSTRAP_TOKEN`
    secret of the `publish` environment (Settings → Environments → publish).
    Don't paste it anywhere else. The new crates are:
-   jazz-ruzstd, jazz-compression, jazz-text, jazz-types, jazz-model,
+   jazz-text, jazz-types, jazz-model,
    jazz-protocol, jazz-db, jazz-core, jazz-native-transport, jazz-app-support,
-   jazz-codegen, jazz-ffi, jazz-otel, jazz-server.
+   jazz-codegen, jazz-ffi, jazz-otel, jazz-server, jazz-rivet.
 3. **Publish:** `release-publish.yml`'s crates leg; the summary at the end of
    its log shows which auth each crate used.
    crates.io limits new crates to a burst of 5, then 1 every 10 minutes. On a
@@ -298,6 +317,9 @@ crates are published with a short-lived token the first time:
    crates.io. Also add the `garden-co` owners team to each crate (`cargo
    owner --add github:garden-co:<team> <crate>`), so they aren't owned by one
    person only.
+5. From then on every crate publishes through OIDC. A crate added to the
+   closure later needs steps 2 to 4 for that crate alone. Until then, the
+   workflow fails for it with a message naming the missing token.
 
 **`jazz-index`** (the specialised index kinds, SPEC 20) joins the published
 crates with the release that ships specialised indexes: `jazz-db` depends on
@@ -307,9 +329,7 @@ before the run, a `CRATES_IO_BOOTSTRAP_TOKEN` scoped `publish-new` to the
 crate `jazz-index` (1-day expiry); afterwards, its trusted publisher
 (`garden-co/jazz`, `publish-jazz-crates-alpha.yml`, environment `publish`),
 the `garden-co` owners team, and the token deleted and revoked. The run's
-preflight stops before publishing anything if the token is missing. 5. From then on every crate publishes through OIDC. A crate added to the
-closure later needs steps 2 to 4 for that crate alone. Until then, the
-workflow fails for it with a message naming the missing token.
+preflight stops before publishing anything if the token is missing.
 
 ## Kotlin
 
@@ -328,11 +348,43 @@ released. It's read from the workflow's commit, so dispatch
 beta.0 from Central, later ones from the GitHub release (public URLs, checked
 against `SHA256SUMS-languages`; no fallback to a source build).
 
+While installs are from the release's files, each release's Version Packages
+review bumps the version in `setup/kotlin.mdx`'s Install section (the two
+`VERSION=` lines and the two file names). The upgrade guide keeps its own.
+The `publish` environment also accepts `release` as a ref: never dispatch from
+it, as its workflow has the switch only once main is merged into it.
+
 To switch, change `publish_to` in that script and give the versions released
 in between their own line in its `case`, so their smoke keeps working. Change
 `setup/kotlin.mdx`, the upgrade guide and the draft notes with it. Changing
 where Kotlin publishes needs Anselm's approval. `release-maven` artifacts expire after
 90 days: backfill a paused version before its run's do.
+
+### The Maven repository zip (Kotlin Multiplatform)
+
+Once `packages/jazz-kotlin` is Kotlin Multiplatform, each release also carries
+`jazz-kotlin-maven-<version>.zip`, next to the jar and AAR (which are
+unchanged). It's a local Maven repository: `tools/jazz/jazz-kotlin/<version>/`
+(the root, with the Gradle module metadata that sends Gradle to the right
+variant), `tools/jazz/jazz-kotlin-jvm/<version>/` and
+`tools/jazz/jazz-kotlin-android/<version>/`, each with its POM, `.module`,
+jar or AAR, sources and javadoc jars. Users unzip it and add the directory as a
+`maven { url = … }` repository, and then `implementation("tools.jazz:jazz-kotlin:<version>")`
+resolves on the JVM and on Android (`setup/kotlin.mdx`).
+
+- Built by `attach-language-artifacts.yml`'s `maven` job (called by
+  `release-artifacts.yml`) from the tree `dev/scripts/publish-kotlin.sh <natives> local`
+  leaves, zipped reproducibly by `dev/scripts/pack-kotlin-maven-zip.sh`, and
+  checked by `dev/scripts/check-kotlin-maven-zip.sh`. That check fails without the root `.module`,
+  `jazz-kotlin-jvm` or `jazz-kotlin-android`, or if a sources jar holds a native library.
+- Its checksum is in `SHA256SUMS-languages` (never the release's `SHA256SUMS`),
+  and it has `release-artifacts.yml`'s build provenance attestation. It holds no
+  `.asc` files: the tree is signed with a throwaway key at build time, and the
+  release key lives in the `publish` environment, which is only reached after the
+  draft already has its assets.
+- `release-publish.yml` checks it again and attaches it with the other
+  language files. A commit where jazz-kotlin isn't Kotlin Multiplatform yet
+  builds no zip, and the release ships without it.
 
 ### Maven Central
 

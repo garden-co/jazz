@@ -26,7 +26,7 @@ sensitive.
 These are useful for showing authorship, when a row last changed, or building "my created items"
 views without storing duplicate ownership fields.
 
-<Tabs groupId="jazz-environment" items={["TypeScript", "Effect"]} persist updateAnchor>
+<Tabs groupId="jazz-environment" items={["TypeScript", "Effect", "Rust"]} persist updateAnchor>
   <Tab value="TypeScript">
     <include cwd lang="ts">
       ../examples/docs/todo-client-localfirst-ts/src/docs-snippets.ts#reading-edit-metadata-magic-columns-ts
@@ -37,7 +37,18 @@ views without storing duplicate ownership fields.
       ../examples/docs/todo-effect/src/docs-snippets.ts#reading-edit-metadata-magic-columns-effect
     </include>
   </Tab>
+  <Tab value="Rust">
+    <include cwd lang="rust">
+      ../examples/docs/todo-server-rs/src/docs_snippets.rs#reading-edit-metadata-magic-columns-rust
+    </include>
+  </Tab>
 </Tabs>
+
+In Rust, `query.with_metadata()` reads each row as a `WithMetadata<Row>`: the row (its columns read
+through, `todo.title`) and its `metadata`, with `created_at`, `created_by`, `updated_at` and
+`updated_by`. `created_at()` and `updated_at()` filter and order rows. `created_by()` and
+`updated_by()` filter them by account (`.eq(account)`, `.ne`, `.is_in`) or by exact login
+(`.identity_eq(&identity)`); authors can't be ordered by.
 
 See [Declarative Permissions](/docs/schemas/policies) for policy examples using `$createdBy` and the other
 magic columns.

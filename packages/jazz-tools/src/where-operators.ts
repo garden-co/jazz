@@ -8,6 +8,8 @@ export const WHERE_OPERATORS = [
   "lt",
   "lte",
   "contains",
+  "startsWith",
+  "endsWith",
   "in",
   "notIn",
   "isNull",
@@ -34,7 +36,7 @@ function operatorsForColumn(
   } else {
     switch (columnType.type) {
       case "Text":
-        operators.push("eq", "ne", "contains", "in", "notIn");
+        operators.push("eq", "ne", "contains", "startsWith", "endsWith", "in", "notIn");
         break;
       case "Boolean":
         operators.push("eq", "ne", "in", "notIn");

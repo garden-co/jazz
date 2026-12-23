@@ -129,6 +129,41 @@ describe("a cookie session's carrier", () => {
     expect(socket.sent).toHaveLength(0);
   });
 
+  // A backend that predates early frames tells its client to renew right
+  // behind the core's first message: from a core that has them, that's
+  // `Accepted`, ahead of the hello. The carrier keeps the renewal for after
+  // the hello instead of failing the connection for good.
+  it("keeps a renewal an older backend sent ahead of a new core's hello", async () => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(async () => Response.json({ identity: {}, renewal: "ticket-1" }));
+    vi.stubGlobal("fetch", fetch);
+    const terminals: unknown[] = [];
+    const { carrier, socket, frames } = openCarrier(cookieAuth, {
+      answersHello: false,
+      onTerminal: (error) => terminals.push(error),
+    });
+    await vi.waitFor(() => expect(socket.helloSent).toBe(true));
+
+    socket.emitMessage(encodeWebSocketFrameBatch([Uint8Array.of(8)])); // Accepted
+    await vi.advanceTimersByTimeAsync(0);
+    socket.emitMessage(encodeWebSocketFrameBatch([encodeRenewSoonFrame("ses-1", 5_000)]));
+    await vi.advanceTimersByTimeAsync(1_000);
+    socket.emitMessage(encodeWebSocketFrameBatch([serverHello()]));
+    await carrier.ready();
+    socket.sent.length = 0;
+
+    // Due 5 s after the backend said so, not after the hello.
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(fetch).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(1));
+    const [sent] = decodeWebSocketFrameBatch(socket.sent[0] as Uint8Array);
+    expect(decodeRenewFrame(sent!)).toBe("ticket-1");
+    expect(terminals).toEqual([]);
+    expect(frames).toHaveLength(0);
+    expect(socket.closed).toBe(false);
+  });
+
   it("never renews once closed", async () => {
     vi.useFakeTimers();
     const fetch = vi.fn();
@@ -142,7 +177,17 @@ describe("a cookie session's carrier", () => {
   });
 });
 
-function openCarrier(authJson: string) {
+function openCarrier(
+  authJson: string,
+  {
+    answersHello = true,
+    onTerminal,
+  }: {
+    /** Whether the socket answers the client's Hello with the server's at once. */
+    answersHello?: boolean;
+    onTerminal?: (error: unknown) => void;
+  } = {},
+) {
   let socket!: FakeSocket;
   const frames: Uint8Array[] = [];
   const carrier = new WebSocketCarrier({
@@ -150,10 +195,12 @@ function openCarrier(authJson: string) {
     peerIdentity: new TextEncoder().encode(JSON.stringify(["urn:jazz:backend", "alice"])),
     authJson,
     onFrame: (frame) => frames.push(frame),
+    ...(onTerminal ? { onTerminal } : {}),
     WebSocket: class extends FakeSocket {
       constructor(url: string) {
         super(url, (created) => {
           socket = created;
+          created.answersHello = answersHello;
         });
       }
     },
@@ -166,6 +213,8 @@ class FakeSocket {
   readonly readyState = 1;
   sent: Array<Uint8Array | string> = [];
   closed = false;
+  answersHello = true;
+  helloSent = false;
   private readonly listeners = new Map<string, Array<(event: never) => void>>();
 
   constructor(
@@ -187,7 +236,8 @@ class FakeSocket {
       return;
     }
     if (isWireHello(decodeWebSocketFrameBatch(data)[0]!)) {
-      this.emitMessage(encodeWebSocketFrameBatch([serverHello()]));
+      this.helloSent = true;
+      if (this.answersHello) this.emitMessage(encodeWebSocketFrameBatch([serverHello()]));
       return;
     }
     this.sent.push(data);

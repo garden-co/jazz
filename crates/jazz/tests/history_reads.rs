@@ -6,11 +6,15 @@
 //! their lens.
 
 use crate::common;
+use jazz_types::legacy_test_future::ResultFutureExt;
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::rc::Rc;
 
 use jazz::db::{
-    CurrentRow, Db, DbConfig, DbIdentity, ReadOpts, ReadTier, Transport, block_on, duplex,
+    CurrentRow, Db, DbConfig, DbIdentity, ReadOpts, ReadTier, SyncMessage, Transport,
+    TransportError, block_on, duplex,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{BranchSelector, SnapshotRef};
@@ -306,9 +310,11 @@ fn deletion_hides_history_and_restores_reveal_it() {
     );
 }
 
-/// Access to history follows the current row: Bob reads every version of a
-/// note he owns now, including versions from before it was his, and none
-/// of a note he no longer owns, including versions from when it was.
+/// Access to history needs the current row: Bob reads none of a note he no
+/// longer owns, including versions from when it was. Under the omitted
+/// history rule, `allOf(hasCurrentAccess(), hasHistoricalAccess())` (SPEC
+/// 7.6), a note's new owner reads the versions from since it was theirs,
+/// not those from before.
 #[test]
 fn the_current_rows_read_policy_gates_its_history() {
     let schema = compile_schema(
@@ -363,9 +369,9 @@ fn the_current_rows_read_policy_gates_its_history() {
         let prepared = db.prepare_query(&history_of(id)).unwrap();
         titles(&block_on(db.all_for_identity(&prepared, ReadOpts::default(), who)).unwrap())
     };
-    assert_eq!(history(given, bob), ["before", "after"]);
+    assert_eq!(history(given, bob), ["after"]);
     assert!(history(taken, bob).is_empty());
-    assert_eq!(history(taken, alice), ["before", "after"]);
+    assert_eq!(history(taken, alice), ["after"]);
 }
 
 /// History reads select one branch with a branch view and refuse a base;
@@ -683,7 +689,7 @@ impl Synced {
             let (client_side, server_side) = duplex();
             std::mem::forget(block_on(client.connect_upstream(client_side)));
             server.accept_subscriber(server_side, author).unwrap();
-            client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live);
+            jazz::db::block_on(client.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
             client
         };
         let alice = connect(ALICE_NODE, 0xa1);
@@ -838,6 +844,179 @@ fn local_first_history_subscriptions_receive_accepted_versions() {
             (third, ALICE_NODE)
         ]
     );
+}
+
+type Queue = Rc<RefCell<VecDeque<SyncMessage>>>;
+
+/// One end of a link that hands over at most `allowance` messages.
+struct Paced {
+    out: Queue,
+    inbox: Queue,
+    allowance: Rc<Cell<usize>>,
+}
+
+impl Transport for Paced {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.out.borrow_mut().push_back(message);
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        if self.allowance.get() == 0 {
+            return None;
+        }
+        let message = self.inbox.borrow_mut().pop_front()?;
+        self.allowance.set(self.allowance.get() - 1);
+        Some(message)
+    }
+}
+
+/// A version reaches Alice's store before the server says that her reads are
+/// settled past it, here with a tick between any two messages. Until then her
+/// live history and one-shot reads list the versions already settled; they
+/// are never refused, and another note's change adds nothing (#6852).
+///
+/// ```text
+/// server ──Rows(second)──► alice: [first]
+///        ──Settled───────► alice: [first, second]
+/// ```
+#[test]
+fn a_history_read_waits_for_the_settle_of_a_new_version() {
+    let server = open(notes_schema(), SERVER_NODE, AuthorSubject::SYSTEM);
+    let author = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let alice = open(notes_schema(), ALICE_NODE, author);
+    let (up, down): (Queue, Queue) = Default::default();
+    let allowance = Rc::new(Cell::new(usize::MAX));
+    let _upstream = block_on(alice.connect_upstream(Box::new(Paced {
+        out: up.clone(),
+        inbox: down.clone(),
+        allowance: allowance.clone(),
+    })));
+    block_on(server.accept_subscriber(
+        Box::new(Paced {
+            out: down.clone(),
+            inbox: up,
+            allowance: Rc::new(Cell::new(usize::MAX)),
+        }),
+        author,
+    ))
+    .unwrap();
+    let (note, other) = (row(1), row(2));
+    insert(&server, note, "first");
+    insert(&server, other, "another note");
+
+    let live = alice.prepare_query(&Query::from("notes")).unwrap();
+    let _live = block_on(alice.subscribe(&live, ReadOpts::default())).unwrap();
+    let history = alice.prepare_query(&history_of(note)).unwrap();
+    let mut subscription = block_on(alice.subscribe(&history, ReadOpts::default())).unwrap();
+    let mut listed = Vec::new();
+    let mut drain = || {
+        while let Some(event) = subscription.try_next_event() {
+            match event {
+                jazz::db::SubscriptionEvent::Delta { added, removed, .. } => {
+                    assert!(removed.is_empty(), "no version leaves");
+                    listed.extend(added.iter().flat_map(|row| titles(&[(**row).clone()])));
+                }
+                other => panic!("the live history failed: {other:?}"),
+            }
+        }
+        listed.clone()
+    };
+    for _ in 0..4 {
+        block_on(alice.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    block_on(alice.tick()).unwrap();
+    assert_eq!(drain(), ["first"]);
+
+    let mut before = vec!["first".to_owned()];
+    for (changed, text) in [(note, "second"), (other, "unrelated"), (note, "third")] {
+        let mut after = before.clone();
+        if changed == note {
+            after.push(text.to_owned());
+        }
+        update(&server, changed, text);
+        block_on(server.tick()).unwrap();
+        let mut waited = false;
+        while !down.borrow().is_empty() {
+            allowance.set(1);
+            block_on(alice.tick()).unwrap();
+            let live = drain();
+            assert!(live == before || live == after, "{text}: {live:?}");
+            waited |= live == before;
+            let once = titles(&read(&alice, &history_of(note), local_only()));
+            assert!(once == before || once == after, "{text}: {once:?}");
+            block_on(server.tick()).unwrap();
+        }
+        assert!(waited, "{text} arrived before its settle");
+        assert_eq!(drain(), after);
+        assert_eq!(
+            titles(&read(&alice, &history_of(note), local_only())),
+            after
+        );
+        before = after;
+    }
+}
+
+/// Alice edits a note offline while someone else edits it too. Her edits are
+/// accepted before her reads settle past them, and her history lists them at
+/// once, however many there are: a parameter per edit would exceed the 100 a
+/// Durable Object allows.
+#[test]
+fn a_history_read_lists_any_number_of_own_versions_before_its_settle() {
+    const EDITS: usize = 150;
+    let server = open(notes_schema(), SERVER_NODE, AuthorSubject::SYSTEM);
+    let author = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let alice = open(notes_schema(), ALICE_NODE, author);
+    let (up, down): (Queue, Queue) = Default::default();
+    let allowance = Rc::new(Cell::new(usize::MAX));
+    let _upstream = block_on(alice.connect_upstream(Box::new(Paced {
+        out: up.clone(),
+        inbox: down.clone(),
+        allowance: allowance.clone(),
+    })));
+    block_on(server.accept_subscriber(
+        Box::new(Paced {
+            out: down.clone(),
+            inbox: up,
+            allowance: Rc::new(Cell::new(usize::MAX)),
+        }),
+        author,
+    ))
+    .unwrap();
+    let note = row(1);
+    insert(&server, note, "first");
+    let live = alice.prepare_query(&Query::from("notes")).unwrap();
+    let _live = block_on(alice.subscribe(&live, ReadOpts::default())).unwrap();
+    let history = alice.prepare_query(&history_of(note)).unwrap();
+    let _history = block_on(alice.subscribe(&history, ReadOpts::default())).unwrap();
+    for _ in 0..4 {
+        block_on(alice.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+
+    allowance.set(0);
+    for n in 0..EDITS {
+        update(&alice, note, &format!("mine {n}"));
+    }
+    block_on(alice.tick()).unwrap();
+    block_on(server.tick()).unwrap();
+    update(&server, note, "theirs");
+    block_on(server.tick()).unwrap();
+    let mut own_before_theirs = 0;
+    while !down.borrow().is_empty() {
+        allowance.set(1);
+        block_on(alice.tick()).unwrap();
+        let listed = titles(&read(&alice, &history_of(note), local_only()));
+        if !listed.contains(&"theirs".to_owned()) {
+            own_before_theirs = own_before_theirs.max(listed.len() - 1);
+        }
+        block_on(server.tick()).unwrap();
+    }
+    assert_eq!(own_before_theirs, EDITS, "her edits show before the settle");
+    let listed = titles(&read(&alice, &history_of(note), local_only()));
+    assert_eq!(listed.len(), EDITS + 2);
+    assert_eq!(listed.last().unwrap(), "theirs");
 }
 
 /// Alice holds a note's history; her own update makes the current row

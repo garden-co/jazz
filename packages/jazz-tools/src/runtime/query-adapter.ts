@@ -1,3 +1,4 @@
+import { plainSchema } from "../encryption/plain-schema.js";
 import { resolveQueryTable } from "./history-relation.js";
 import { vectorToBytes } from "./vector.js";
 import { pointToBytes } from "./point.js";
@@ -18,8 +19,9 @@ import { toJsonText } from "./json-text.js";
 import { analyzeRelations, type Relation } from "../codegen/relation-analyzer.js";
 import { magicColumnType } from "../magic-columns.js";
 import {
+  isBuiltOrGroup,
   normalizeBuiltQuery,
-  type BuiltCondition,
+  type BuiltWhereEntry,
   type BuiltGather,
   type BuiltRelation,
   type LargeValueSelectDescriptor,
@@ -329,7 +331,7 @@ function toArraySubqueries(
     // Root and included filters use the same public predicate IR. The native
     // codec translates that IR once into the core Predicate representation.
     const filters = spec.conditions.map((condition) =>
-      conditionToRelPredicate(condition, schema, rel.toTable),
+      whereEntryToRelPredicate(condition, schema, rel.toTable),
     );
     const orderBy = spec.orderBy.map(([column, direction]) => [
       stripQualifier(column),
@@ -380,6 +382,23 @@ function toArraySubqueries(
   }
 
   return subqueries;
+}
+
+/** A condition, or an OR group as `Or` of its alternatives' conjunctions. */
+function whereEntryToRelPredicate(
+  entry: BuiltWhereEntry,
+  schema: WasmSchema,
+  table: string,
+  scope?: string,
+): RelPredicateExpr {
+  if (isBuiltOrGroup(entry)) {
+    return {
+      Or: entry.or.map((alternative) =>
+        conditionsToRelPredicate(alternative, schema, table, scope),
+      ),
+    };
+  }
+  return conditionToRelPredicate(entry, schema, table, scope);
 }
 
 function conditionToRelPredicate(
@@ -474,6 +493,9 @@ function conditionToRelPredicate(
     };
     return cond.op === "notIn" ? { Not: membership } : membership;
   }
+  if ((cond.op === "startsWith" || cond.op === "endsWith") && cond.value == null) {
+    throw new Error(`"${cond.op}" on "${column}" needs a non-null value.`);
+  }
   const valueTypeForCondition =
     cond.op === "contains" && columnType.type === "Array" ? columnType.element : columnType;
   const rightLiteral =
@@ -527,6 +549,11 @@ function conditionToRelPredicate(
       };
     case "contains":
       return { Contains: { left: columnRef, right: rightLiteral } };
+    // The engine checks the column is text when it prepares the query.
+    case "startsWith":
+      return { StartsWith: { left: columnRef, right: rightLiteral } };
+    case "endsWith":
+      return { EndsWith: { left: columnRef, right: rightLiteral } };
     default:
       throw new Error(`Unknown operator: ${cond.op}`);
   }
@@ -541,7 +568,7 @@ function isFrontierRowIdToken(value: unknown): value is { __jazz_ir_frontier_row
 }
 
 function conditionsToRelPredicate(
-  conditions: Array<{ column: string; op: string; value: unknown }>,
+  conditions: BuiltWhereEntry[],
   schema: WasmSchema,
   table: string,
   scope?: string,
@@ -550,10 +577,10 @@ function conditionsToRelPredicate(
     return "True";
   }
   if (conditions.length === 1) {
-    return conditionToRelPredicate(conditions[0]!, schema, table, scope);
+    return whereEntryToRelPredicate(conditions[0]!, schema, table, scope);
   }
   return {
-    And: conditions.map((condition) => conditionToRelPredicate(condition, schema, table, scope)),
+    And: conditions.map((condition) => whereEntryToRelPredicate(condition, schema, table, scope)),
   };
 }
 
@@ -925,14 +952,14 @@ function stringifyRuntimeQuery(value: unknown): string {
 }
 
 function toFlatConditions(
-  conditions: BuiltCondition[],
+  conditions: BuiltWhereEntry[],
   schema: WasmSchema,
   table: string,
 ): RelPredicateExpr[] {
   // Keep the legacy query envelope for ordinary table reads, but make its
   // predicates the same canonical IR used by included relations. In
   // particular, notIn is represented as Not(In(...)), never expanded in JS.
-  return conditions.map((condition) => conditionToRelPredicate(condition, schema, table));
+  return conditions.map((condition) => whereEntryToRelPredicate(condition, schema, table));
 }
 
 /**
@@ -944,9 +971,11 @@ function toFlatConditions(
  */
 export function translateQuery(
   builderJson: string,
-  schema: WasmSchema,
+  stored: WasmSchema,
   prepared?: ReturnType<typeof normalizeBuiltQuery>,
 ): string {
+  // An encrypted column is compared by the plaintext type its code uses.
+  const schema = plainSchema(stored);
   const builder = prepared ?? normalizeBuiltQuery(JSON.parse(builderJson));
   const relations = analyzeRelations(schema);
   const translated = usesNativeRelationFeatures(builder)
@@ -978,9 +1007,20 @@ export function translateQuery(
   const orderBy = toRuntimeOrderBy(builder.orderBy);
   const clientLimit = typeof builder.limit === "number" ? builder.limit : undefined;
   const clientOffset = typeof builder.offset === "number" ? builder.offset : undefined;
+  const conditions = toFlatConditions(builder.conditions, schema, builder.table);
+  const after =
+    builder.after &&
+    Object.fromEntries(
+      Object.entries(builder.after).map(([key, value]) => {
+        const type = getColumnType(schema, builder.table, key);
+        if (!type) throw new TypeError(`Unknown cursor column "${key}".`);
+        return [key, toRuntimeValue(value, type)];
+      }),
+    );
   const query = {
     table: builder.table,
-    conditions: toFlatConditions(builder.conditions, schema, builder.table),
+    conditions,
+    ...(after && { after }),
     array_subqueries: arraySubqueries,
     ...(builder.includeDeleted ? { include_deleted: true } : {}),
     ...(projectedColumns ? { select_columns: projectedColumns } : {}),

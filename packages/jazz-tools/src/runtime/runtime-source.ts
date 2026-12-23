@@ -7,6 +7,7 @@ import type { JazzClient } from "./client.js";
 import type { DbConfig } from "./db.js";
 import type { AuthFailureReason } from "./auth-state.js";
 import type { TextAnchors } from "./text-anchors.js";
+import type { Encryption } from "../encryption/index.js";
 
 export interface RuntimeTokenOptions {
   secret: string;
@@ -20,7 +21,7 @@ export interface RuntimeClientContext<RuntimeConfig extends DbConfig = DbConfig>
   schema: WasmSchema;
   /** The migrations the app defining `schema` ships (see {@link ClientMigrations}). */
   migrations?: ClientMigrations;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   /** The server admitted the client's link (again): an earlier refusal no longer holds. */
   onAuthRestored?: () => void;
   /**
@@ -119,7 +120,7 @@ export interface BrowserWorkerConnectionContext<RuntimeConfig extends DbConfig =
   config: RuntimeConfig;
   schema: WasmSchema;
   client: JazzClient;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   onAuthRestored: () => void;
   /** The worker namespace's explicit offline state changed. */
   onExplicitOfflineChange?: (offline: boolean) => void;
@@ -136,11 +137,32 @@ export interface BrowserWorkerConnectionContext<RuntimeConfig extends DbConfig =
   onNewerBuild?: () => void;
 }
 
+/**
+ * A connection to the browser worker started before the page's runtime
+ * existed: the worker admitted the tab and opens the store and its link
+ * meanwhile. The connection manager adopts it for its client, or shuts it
+ * down.
+ */
+export interface EarlyBrowserWorkerConnection<RuntimeConfig extends DbConfig = DbConfig> {
+  /** The runtime schema it connected for (`getRuntimeSchemaCacheKey`). */
+  readonly schemaKey: string;
+  /**
+   * The connection, for `context`'s client, when that client would connect
+   * with exactly the request this one sent; otherwise `undefined`, and this
+   * one is shut down. Adopted or refused once.
+   */
+  adopt(
+    context: BrowserWorkerConnectionContext<RuntimeConfig>,
+  ): BrowserWorkerConnection | undefined;
+  /** Shut it down, unless adopted. */
+  shutdown(): Promise<void>;
+}
+
 export interface BrowserFollowerConnectionContext<RuntimeConfig extends DbConfig = DbConfig> {
   config: RuntimeConfig;
   client: JazzClient;
   port: MessagePort;
-  onAuthFailure: (reason: AuthFailureReason) => void;
+  onAuthFailure: (reason: AuthFailureReason, message?: string) => void;
   onAuthRestored: () => void;
   /** The worker namespace's explicit offline state changed. */
   onExplicitOfflineChange?: (offline: boolean) => void;
@@ -175,6 +197,12 @@ export abstract class RuntimeSource<RuntimeConfig extends DbConfig = DbConfig> {
     await this.loadRuntime(config);
   }
 
+  /**
+   * The one client every `Db` of this source uses, where the source opens it
+   * instead of each `Db`'s connection manager (a backend's).
+   */
+  sharedClient?(): JazzClient | undefined;
+
   /** Native hosts own their transport before a schema client is materialized. */
   nativeConnection?: {
     configured(): boolean;
@@ -189,6 +217,14 @@ export abstract class RuntimeSource<RuntimeConfig extends DbConfig = DbConfig> {
     waitForReconnect?(signal?: AbortSignal): Promise<void>;
     onExplicitOfflineChange?(listener: (offline: boolean) => void, signal: AbortSignal): void;
   };
+
+  /**
+   * The end-to-end encryption handle of the database this source opened,
+   * for an app that declares encryption and a host that installed its runtime.
+   */
+  encryptionHandle(): Encryption | undefined {
+    return undefined;
+  }
 
   /** Admission-bound native sources reject updates before any public state changes. */
   assertAuthUpdateAllowed(): void {}
@@ -234,6 +270,17 @@ export abstract class RuntimeSource<RuntimeConfig extends DbConfig = DbConfig> {
     _context: BrowserWorkerConnectionContext<RuntimeConfig>,
   ): BrowserWorkerConnection {
     throw new Error("Db runtime source does not support browser worker connections");
+  }
+
+  /**
+   * Connect to the browser worker for `schema` before this page's runtime
+   * exists, if this source can (see {@link EarlyBrowserWorkerConnection}).
+   */
+  startBrowserWorkerConnection(
+    _config: RuntimeConfig,
+    _schema: WasmSchema,
+  ): EarlyBrowserWorkerConnection<RuntimeConfig> | undefined {
+    return undefined;
   }
 
   createBrowserFollowerConnection(

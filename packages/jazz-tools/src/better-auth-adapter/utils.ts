@@ -5,7 +5,7 @@ import {
   getSupportedWhereOperatorsForSchemaColumn,
   type WhereOperator,
 } from "../where-operators.js";
-import type { JazzBuiltCondition, JazzSortBy } from "./types.js";
+import type { JazzSortBy, JazzWhereEntry } from "./types.js";
 
 export function assertNativeJoinsDisabled(join?: unknown): void {
   if (join && Object.keys(join).length > 0) {
@@ -34,26 +34,38 @@ export class UnsupportedBetterAuthQueryError extends Error {
 }
 
 /**
- * A Better Auth `where`, split into what the engine evaluates and the exact
- * prefix/suffix checks the adapter applies to the engine's result.
- *
- * `starts_with`/`ends_with` are lowered to the engine's `contains` (a
- * superset), so the residual only ever sees rows that contain the value.
+ * A Better Auth `where`, read the way Better Auth's SQL adapters (Kysely,
+ * Drizzle, Prisma) read it: every `AND` clause holds, and when there are `OR`
+ * clauses, at least one of them does.
  */
 export interface BetterAuthQueryPlan {
-  conditions: CleanedWhere[];
-  residual: CleanedWhere[];
+  and: CleanedWhere[];
+  or: CleanedWhere[];
 }
 
 function describeCondition(condition: CleanedWhere): string {
   return `"${condition.operator}" on "${condition.field}"`;
 }
 
+/** The Jazz `where` operator for a Better Auth one. */
+export function jazzWhereOperator(operator: CleanedWhere["operator"]): string {
+  switch (operator) {
+    case "not_in":
+      return "notIn";
+    case "starts_with":
+      return "startsWith";
+    case "ends_with":
+      return "endsWith";
+    default:
+      return operator;
+  }
+}
+
 /**
- * Splits `where` into engine conditions and a prefix/suffix residual, or
- * throws {@link UnsupportedBetterAuthQueryError} for shapes the engine
- * does not support (OR connectors, operators a column does not support,
- * `null` comparisons the engine refuses, case-insensitive string matches).
+ * Splits `where` into its `AND` and `OR` clauses, or throws
+ * {@link UnsupportedBetterAuthQueryError} for shapes the engine does not
+ * support (operators a column does not support, `null` comparisons the
+ * engine refuses, case-insensitive string matches).
  */
 export function planBetterAuthQuery(
   table: string,
@@ -61,15 +73,9 @@ export function planBetterAuthQuery(
   where: CleanedWhere[] = [],
 ): BetterAuthQueryPlan {
   const columnByName = new Map(tableSchema.columns.map((column) => [column.name, column] as const));
-  const conditions: CleanedWhere[] = [];
-  const residual: CleanedWhere[] = [];
+  const plan: BetterAuthQueryPlan = { and: [], or: [] };
 
-  where.forEach((condition, index) => {
-    // Better Auth folds conditions left to right; the first one's connector joins nothing.
-    if (index > 0 && condition.connector === "OR") {
-      throw new UnsupportedBetterAuthQueryError(table, "an OR connector");
-    }
-
+  for (const condition of where) {
     const values = Array.isArray(condition.value) ? condition.value : [condition.value];
     if (condition.mode === "insensitive" && values.some((value) => typeof value === "string")) {
       throw new UnsupportedBetterAuthQueryError(
@@ -80,18 +86,14 @@ export function planBetterAuthQuery(
 
     const column = columnByName.get(condition.field);
     const supportedOperators = getSupportedWhereOperatorsForSchemaColumn(condition.field, column);
-
-    if (condition.operator === "starts_with" || condition.operator === "ends_with") {
-      if (typeof condition.value !== "string" || !supportedOperators?.includes("contains")) {
-        throw new UnsupportedBetterAuthQueryError(table, describeCondition(condition));
-      }
-      conditions.push({ ...condition, operator: "contains" });
-      residual.push(condition);
-      return;
-    }
-
-    const jazzOperator = condition.operator === "not_in" ? "notIn" : condition.operator;
+    const jazzOperator = jazzWhereOperator(condition.operator);
     if (!supportedOperators?.includes(jazzOperator as WhereOperator)) {
+      throw new UnsupportedBetterAuthQueryError(table, describeCondition(condition));
+    }
+    if (
+      (condition.operator === "starts_with" || condition.operator === "ends_with") &&
+      typeof condition.value !== "string"
+    ) {
       throw new UnsupportedBetterAuthQueryError(table, describeCondition(condition));
     }
 
@@ -110,26 +112,17 @@ export function planBetterAuthQuery(
       }
     }
 
-    conditions.push(condition);
-  });
+    (condition.connector === "OR" ? plan.or : plan.and).push(condition);
+  }
 
-  return { conditions, residual };
-}
-
-/** Applies the exact `starts_with`/`ends_with` checks of a {@link BetterAuthQueryPlan}. */
-export function matchesResidual(row: Record<string, unknown>, residual: CleanedWhere[]): boolean {
-  return residual.every(({ field, operator, value }) => {
-    const cell = row[field];
-    if (typeof cell !== "string" || typeof value !== "string") return false;
-    return operator === "starts_with" ? cell.startsWith(value) : cell.endsWith(value);
-  });
+  return plan;
 }
 
 export function createQueryBuilder(
   table: string,
   schema: WasmSchema,
   options: {
-    conditions?: JazzBuiltCondition[];
+    conditions?: JazzWhereEntry[];
     orderBy?: JazzSortBy;
     limit?: number;
     offset?: number;
@@ -152,28 +145,6 @@ export function createQueryBuilder(
       });
     },
   };
-}
-
-export function paginateList<T>(
-  data: T[],
-  limit: number | undefined,
-  offset: number | undefined,
-): T[] {
-  if (offset === undefined && limit === undefined) {
-    return data;
-  }
-
-  if (limit === 0) {
-    return [];
-  }
-
-  let start = offset ?? 0;
-  if (start < 0) {
-    start = 0;
-  }
-
-  const end = limit ? start + limit : undefined;
-  return data.slice(start, end);
 }
 
 function isWhereByField(field: string, where: CleanedWhere): boolean {

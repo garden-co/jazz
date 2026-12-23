@@ -8,6 +8,7 @@ use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 
 fn open() -> Db {
@@ -86,7 +87,10 @@ fn a_wrong_commit_api_cannot_bypass_a_serializable_read_conflict() {
         row(1),
         cells("bob changed it"),
         UpdateOptions {
-            identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([2; 16])),
+            identity: WriteIdentity::session(
+                AuthorSubject::for_test_bytes([2; 16]),
+                Default::default(),
+            ),
             ..Default::default()
         },
     ))

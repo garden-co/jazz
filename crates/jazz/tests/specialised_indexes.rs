@@ -11,6 +11,8 @@
 //! `near` implements vector indexes (squared L2 over `f32le` bytes) on the
 //! Rust-scored path. The real kinds' own tests live with them.
 
+use jazz::storage::SqlConnection;
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -97,7 +99,7 @@ fn authority_at(path: &std::path::Path, schema: JazzSchema) -> Db {
         jazz::db::FileOptions::default(),
     ))
     .unwrap();
-    db.set_authority();
+    block_on(db.set_authority()).unwrap();
     db
 }
 
@@ -112,13 +114,13 @@ fn open_as(node: u8, schema: JazzSchema, author: AuthorSubject) -> Db {
 
 fn authority(schema: JazzSchema) -> Db {
     let db = open(0, schema);
-    db.set_authority();
+    block_on(db.set_authority()).unwrap();
     db
 }
 
 fn client(node: u8, schema: JazzSchema) -> Db {
     let db = open_as(node, schema, alice());
-    db.become_replica();
+    block_on(db.become_replica());
     db
 }
 
@@ -197,7 +199,7 @@ fn note(
     ])
 }
 
-fn insert(db: &Db, id: u8, cells: BTreeMap<String, Value>) {
+fn insert<C: SqlConnection + Send>(db: &Db<C>, id: u8, cells: BTreeMap<String, Value>) {
     block_on(db.insert(
         "notes",
         cells,
@@ -209,7 +211,7 @@ fn insert(db: &Db, id: u8, cells: BTreeMap<String, Value>) {
     .unwrap();
 }
 
-fn update(db: &Db, id: u8, column: &str, value: Value) {
+fn update<C: SqlConnection + Send>(db: &Db<C>, id: u8, column: &str, value: Value) {
     block_on(db.update(
         "notes",
         row(id),
@@ -234,11 +236,11 @@ fn nearest(vector: &[f32], k: u32) -> IndexOp {
 }
 
 /// The ids (by their first byte) `query` reads, in order.
-fn ids(db: &Db, query: &Query) -> Vec<u8> {
+fn ids<C: SqlConnection + Send>(db: &Db<C>, query: &Query) -> Vec<u8> {
     try_ids(db, query).unwrap()
 }
 
-fn try_ids(db: &Db, query: &Query) -> Result<Vec<u8>, jazz::db::Error> {
+fn try_ids<C: SqlConnection + Send>(db: &Db<C>, query: &Query) -> Result<Vec<u8>, jazz::db::Error> {
     let prepared = db.prepare_query(query)?;
     Ok(block_on(db.all(&prepared, ReadOpts::default()))?
         .iter()
@@ -490,6 +492,8 @@ fn misplaced_or_mismatched_searches_are_refused_by_name() {
         refused(Query::from("notes").order_by("$score", OrderDirection::Asc))
             .contains("ordering by $score needs an index search")
     );
+    let page = BTreeMap::from([("id".to_owned(), Value::Uuid(row(1).0))]);
+    assert!(refused(search("garden").after(page)).contains("index search on a cursor page"));
     let nested = Query::from("notes").filter(jazz::query::Predicate::Not(Box::new(
         jazz::query::Predicate::Search(jazz::query::IndexSearch {
             index: "search".into(),
@@ -876,10 +880,10 @@ fn writes_on_managed_storage_reach_the_index_as_their_scope_commits() {
     let open_object = || {
         let db = block_on(Db::open_storage(
             config(0, schema(), AuthorSubject::SYSTEM),
-            Storage::from_backend(sql.clone()),
+            Storage::emulated(sql.clone()),
         ))
         .unwrap();
-        db.set_authority();
+        block_on(db.set_authority()).unwrap();
         db
     };
     let db = open_object();
@@ -887,7 +891,7 @@ fn writes_on_managed_storage_reach_the_index_as_their_scope_commits() {
     let _ = try_ids(&db, &search("garden"));
     block_on(db.tick()).unwrap();
     let queued = || -> i64 {
-        Storage::from_backend(sql.clone())
+        Storage::emulated(sql.clone())
             .query_row("SELECT count(*) FROM _jazz_ix_dirty", [], |r| r.get(0))
             .unwrap()
     };
@@ -1519,4 +1523,92 @@ fn a_live_nearest_search_splices_a_closer_row_and_reruns_when_one_drifts() {
     );
     assert_eq!(delta(&mut stream), (vec![2], vec![1]));
     assert_eq!(ids(&db, &query), [3, 2]);
+}
+
+/// `client` follows `server`, which serves it as `identity`, over a link
+/// that offers every feature.
+fn link_as(client: &Db, server: &Db, identity: AuthorSubject) -> jazz::db::Upstream {
+    let (up, down) = jazz::db::duplex();
+    let link = block_on(client.connect_upstream(up));
+    server.accept_subscriber(down, identity).unwrap();
+    link
+}
+
+/// What alice's live search through `relay` delivers: its rows once
+/// settled (a one-shot read over them answers alike), or the refusal.
+fn searched_through(relay: &Db, server: &Db) -> Result<Vec<u8>, String> {
+    let alice_db = client(7, schema());
+    let _link = link_as(&alice_db, relay, alice());
+    let prepared = alice_db.prepare_query(&search("garden")).unwrap();
+    let mut live = block_on(alice_db.subscribe(&prepared, ReadOpts::default())).unwrap();
+    let mut rows = Vec::new();
+    let mut refused = None;
+    for _ in 0..12 {
+        block_on(alice_db.tick()).unwrap();
+        block_on(relay.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+        while let Some(event) = live.try_next_event() {
+            match event {
+                SubscriptionEvent::Rejected { message, .. } => refused = Some(message),
+                SubscriptionEvent::Delta {
+                    reset,
+                    added,
+                    removed,
+                    ..
+                } => {
+                    if reset {
+                        rows.clear();
+                    }
+                    rows.retain(|id| !removed.iter().any(|r| r.row_uuid.0.as_bytes()[0] == *id));
+                    rows.extend(added.iter().map(|a| a.row.row_uuid().0.as_bytes()[0]));
+                }
+                _ => {}
+            }
+        }
+    }
+    rows.sort_unstable();
+    if let Some(message) = refused {
+        return Err(message);
+    }
+    let once = block_on(alice_db.all(&prepared, ReadOpts::default())).unwrap();
+    let mut once: Vec<u8> = once.iter().map(|r| r.row_uuid().0.as_bytes()[0]).collect();
+    once.sort_unstable();
+    assert_eq!(once, rows, "a one-shot read answers as the live one");
+    Ok(rows)
+}
+
+/// A search reaches the authority through a relay that reads as the
+/// searching user (her worker or device relay): the relay serves it as
+/// any other read, and its caps are hers wherever they are counted.
+///
+/// ```
+/// alice ──search──► relay (as alice) ──search──► server (as alice)
+/// ```
+#[test]
+fn a_search_goes_through_a_relay_that_reads_as_its_user() {
+    let server = seeded();
+    let relay = open_as(5, schema(), alice());
+    let _up = link_as(&relay, &server, alice());
+    assert_eq!(searched_through(&relay, &server), Ok(vec![1, 3]));
+}
+
+/// A search's caps are counted under the searching user's read policy
+/// (SPEC 20.12). A relay shared by several users reads upstream as itself,
+/// so it refuses the search by name until it can search as its user.
+///
+/// ```
+/// alice ──search──► relay (system) ──✗
+/// ```
+#[test]
+fn a_shared_relay_refuses_a_search_by_name() {
+    let server = seeded();
+    let relay = open(5, schema());
+    block_on(relay.become_replica());
+    let _up = link_as(&relay, &server, AuthorSubject::SYSTEM);
+    let refused = searched_through(&relay, &server).unwrap_err();
+    assert!(
+        refused.contains("through a relay shared by several users")
+            && refused.matches("not supported yet").count() == 1,
+        "{refused}"
+    );
 }

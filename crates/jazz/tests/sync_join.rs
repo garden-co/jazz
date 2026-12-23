@@ -10,8 +10,9 @@ use jazz::protocol::{LensOp, MigrationLens, TableLens};
 use jazz::query::Query;
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
-use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::tools::{ColumnType, SchemaBuilder, SchemaHash, TableSchemaBuilder};
 use jazz::wire::TransportError;
+use jazz_types::legacy_test_future::ResultFutureExt;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
@@ -95,7 +96,7 @@ fn pump(dbs: &[&Db]) {
 #[test]
 fn a_connection_opens_with_one_join_answered_by_one_welcome_ahead_of_rows() {
     let server = open(1, false);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     block_on(server.insert(
         "docs",
         BTreeMap::from([("body".to_owned(), Value::String("hi".to_owned()))]),
@@ -110,7 +111,7 @@ fn a_connection_opens_with_one_join_answered_by_one_welcome_ahead_of_rows() {
 
     assert_eq!(up.borrow().first(), Some(&"Join"));
     assert!(
-        !up.borrow().iter().any(|kind| *kind == "Schema"),
+        !up.borrow().contains(&"Schema"),
         "no switch: {:?}",
         up.borrow()
     );
@@ -129,7 +130,7 @@ fn a_connection_opens_with_one_join_answered_by_one_welcome_ahead_of_rows() {
 #[test]
 fn an_unadmitted_client_is_welcomed_unadmitted_and_told_once_it_is_admitted() {
     let server = open(1, false);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(2, true);
     let (_, down) = connect(&client, &server);
     pump(&[&client, &server, &client]);
@@ -159,7 +160,7 @@ fn an_unadmitted_client_is_welcomed_unadmitted_and_told_once_it_is_admitted() {
 #[test]
 fn a_reconnect_joins_again_and_is_welcomed_again() {
     let server = open(1, false);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let client = open(2, false);
     let (first_up, first_down) = connect(&client, &server);
     pump(&[&client, &server, &client]);
@@ -175,12 +176,12 @@ fn a_reconnect_joins_again_and_is_welcomed_again() {
 #[test]
 fn a_tab_joins_its_worker_as_the_worker_joins_the_server() {
     let server = open(1, false);
-    server.set_authority();
+    jazz::db::block_on(server.set_authority()).unwrap();
     let worker = open(2, false);
     let (worker_up, worker_down) = connect(&worker, &server);
     pump(&[&worker, &server, &worker]);
     let tab = open(3, false);
-    tab.set_non_durable_client();
+    jazz::db::block_on(tab.set_non_durable_client());
     let (tab_up, tab_down) = connect(&tab, &worker);
     pump(&[&tab, &worker, &server, &worker, &tab]);
 
@@ -191,4 +192,116 @@ fn a_tab_joins_its_worker_as_the_worker_joins_the_server() {
         assert_eq!(down.iter().filter(|kind| **kind == "Welcome").count(), 1);
         assert!(!down.contains(&"SchemaAdmission"), "{down:?}");
     }
+}
+
+/// `docs(body)` with a single-column index on `body`: another build of the
+/// app that only added an index. Same version id, another content hash.
+fn indexed_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("docs")
+                    .column("body", ColumnType::Text)
+                    .index_only(["body"])
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    )
+}
+
+/// Every `docs` body `db` reads, sorted.
+fn bodies(db: &Db) -> Vec<String> {
+    let docs = db.prepare_query(&Query::from("docs")).unwrap();
+    let mut bodies: Vec<String> = block_on(db.all(&docs, ReadOpts::default()))
+        .unwrap()
+        .iter()
+        .map(|row| {
+            match row
+                .cells()
+                .find(|(name, _)| *name == "body")
+                .and_then(|(_, value)| value.cloned())
+            {
+                Some(Value::String(body)) => body,
+                other => panic!("body: {other:?}"),
+            }
+        })
+        .collect();
+    bodies.sort();
+    bodies
+}
+
+/// A tab whose schema differs from its worker's only in a single-column
+/// index (a later build of the app that only added an index) joins the
+/// worker as a tab of the same build does: the handshake names the version,
+/// not the schema's content hash, so it is admitted with no schema exchange,
+/// and rows written on either side reach the other and the server. The
+/// browser's worker admission relies on this to let such tabs share a store
+/// instead of waiting for, or reloading, the other build's tabs.
+///
+/// ```text
+/// server(docs) ◄── worker(docs) ◄── tab(docs + index on body)
+/// tab ──insert "from tab"──► worker, server
+/// worker ──insert "from worker"──► tab
+/// ```
+#[test]
+fn a_tab_that_only_adds_an_index_joins_its_worker_and_syncs_both_ways() {
+    let plain = schema(false);
+    let indexed = indexed_schema();
+    assert_eq!(plain.version_id(), indexed.version_id(), "same version");
+    assert_ne!(
+        SchemaHash::compute(plain.public_schema()),
+        SchemaHash::compute(indexed.public_schema()),
+        "another content hash"
+    );
+
+    let server = open(1, false);
+    jazz::db::block_on(server.set_authority()).unwrap();
+    let worker = open(2, false);
+    let _worker_link = connect(&worker, &server);
+    pump(&[&worker, &server, &worker]);
+    let tab = block_on(Db::open(DbConfig::new(
+        indexed,
+        DbIdentity {
+            node: NodeUuid::from_bytes([3; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    jazz::db::block_on(tab.set_non_durable_client());
+    let (tab_up, tab_down) = connect(&tab, &worker);
+    let docs = tab.prepare_query(&Query::from("docs")).unwrap();
+    let _live = block_on(tab.subscribe(&docs, ReadOpts::default())).unwrap();
+    pump(&[&tab, &worker, &server, &worker, &tab]);
+
+    assert_eq!(
+        tab_up.borrow().first(),
+        Some(&"Join"),
+        "{:?}",
+        tab_up.borrow()
+    );
+    {
+        let down = tab_down.borrow();
+        assert_eq!(down.first(), Some(&"Welcome"), "{down:?}");
+        assert!(
+            !down
+                .iter()
+                .any(|kind| matches!(*kind, "Catalogue" | "SchemaAdmission")),
+            "the tab's version is the worker's: nothing to admit or send: {down:?}"
+        );
+    }
+
+    for (db, body) in [(&tab, "from tab"), (&worker, "from worker")] {
+        block_on(db.insert(
+            "docs",
+            BTreeMap::from([("body".to_owned(), Value::String(body.to_owned()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    }
+    pump(&[&tab, &worker, &server, &worker, &tab, &worker, &server]);
+
+    let both = vec!["from tab".to_owned(), "from worker".to_owned()];
+    assert_eq!(bodies(&tab), both, "the tab reads the worker's row");
+    assert_eq!(bodies(&worker), both, "the worker took the tab's row");
+    assert_eq!(bodies(&server), both, "and passed it up");
 }
