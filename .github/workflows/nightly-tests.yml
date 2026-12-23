@@ -381,12 +381,13 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
-      - name: Trust the checkout
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: ./.github/actions/setup-build
-        with:
-          restore-caches: "false"
-          sccache: "false"
+      # Not setup-blacksmith, which restores and saves caches. The image has the
+      # tools.
+      - name: Install workspace dependencies
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "JAZZ_TEST_ARTIFACT_LOCK_PATH=${RUNNER_TEMP}/jazz-test-artifacts.lock" >> "$GITHUB_ENV"
+          pnpm install --frozen-lockfile
       - name: Build correctness artifacts
         run: node dev/gates/ensure-correctness-artifacts.mjs
       # This shard runs no suite; it builds the packages the examples install.

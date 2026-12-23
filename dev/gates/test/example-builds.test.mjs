@@ -36,9 +36,7 @@ test("the fresh installs reach no secrets and no shared caches", () => {
   assert.equal(container.credentials.password, "${{ secrets.GITHUB_TOKEN }}");
   assert.doesNotMatch(JSON.stringify(job), /secrets\.|github\.token/);
   const actions = job.steps.filter(({ uses }) => uses);
-  assert.equal(actions.length, 2, "only the checkout and the setup action");
+  assert.equal(actions.length, 1, "only the checkout; the setup actions use shared caches");
+  assert.match(actions[0].uses, /^actions\/checkout@/);
   assert.equal(actions[0].with["persist-credentials"], false);
-  assert.equal(actions[1].uses, "./.github/actions/setup-build");
-  assert.equal(actions[1].with["restore-caches"], "false");
-  assert.equal(actions[1].with.sccache, "false");
 });
