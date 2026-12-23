@@ -427,6 +427,26 @@ deletion-register version is authorized against the **current global content
 winner** for that row, not against the deletion record; a delete with no current
 global content is denied (`INV-RLS-7`).
 
+**Deletes of a deleted row.** Deletes of one row all apply (ch. 4,
+`INV-HIST-8`), so the authority accepts the delete of a row an earlier commit
+deleted, as a no-op, if the writer's delete policy passes either
+
+- on committed state, against the deleted row's content; or
+- on the state just before the row was deleted. Of two transactions that each
+  delete a project together with its memberships, the second is accepted too.
+
+Otherwise it is denied like the delete of a missing row. The earlier state
+counts only while it cannot grant more than it did then. Truncation and erasure
+(ch. 4 §4.10, §4.11) leave rows out of past states, so the policy must be one
+that added rows can only turn from denied to allowed, and neither the row's
+table nor one the policy reads may be latest-only (`INV-HIST-27`). An erased row
+is refused as before.
+
+**Rows on several branches.** A write that names no branch, to a row that exists
+on several, asks the writer for a branch only if the writer may read the row on
+one of them (or, for a delete, delete it there). Otherwise it is denied like a
+write to a missing row.
+
 Partition-relative writes have no built-in metadata gate. Their complete target
 tuple is part of the candidate branch-local row, so ordinary table policy may inspect
 the bound branch columns or traverse them to application-owned lifecycle and
