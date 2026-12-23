@@ -64,6 +64,11 @@ install_zip "$image_url" "$image_sha256" "$sdk/$image_dir"
 work="$(mktemp -d)"
 app=dev/kotlin-android-smoke
 package=tools.jazz.smoke
+# A crash of the app's own process or its :holder, in logcat's words: after an
+# exception "Process: <name>, PID: …", after a signal "pid … (<name>)", the
+# name cut to its last 15 characters. Not any process's: the emulator's
+# Bluetooth service aborts now and then.
+app_crash="Process: $package[,:]\|Fatal signal.*, pid [0-9]* ([a-z.]*\.smoke\(:holder\)\?)"
 # An emulator and adb server of this test's own: never another one's device.
 # The last console port in the range adb supports (5554-5584).
 console_port=5584
@@ -232,7 +237,7 @@ for phase in memory write offline restart text-merge; do
   while :; do
     log="$(timeout 20 "$adb" logcat -d -v brief -s JazzSmoke:V AndroidRuntime:E libc:F 2>/dev/null || true)"
     if grep -q "$run $phase DONE" <<<"$log"; then break; fi
-    if grep -q "FATAL EXCEPTION\|Fatal signal" <<<"$log"; then crashed="the app crashed"; break; fi
+    if grep -q "$app_crash" <<<"$log"; then crashed="the app crashed"; break; fi
     if [ "$SECONDS" -ge "$deadline" ]; then crashed="no end within ${phase_seconds}s"; break; fi
     sleep 1
   done
