@@ -202,6 +202,20 @@ impl PreparedQuery {
         }
     }
 
+    /// The query of rows `ids` alone, as an answer to this search listed
+    /// them: without the search, its order and its window.
+    fn searched(&self, ids: &[[u8; 16]]) -> PreparedQuery {
+        let mut query = self.query.clone();
+        query
+            .filters
+            .retain(|filter| !matches!(filter, crate::query::Predicate::Search(_)));
+        query.order_by.clear();
+        query.limit = None;
+        query.offset = 0;
+        let ids: Vec<RowUuid> = ids.iter().map(|id| RowUuid::from_bytes(*id)).collect();
+        self.with_query(query, "searched").narrowed(&ids)
+    }
+
     /// The same query narrowed to rows `ids`.
     fn narrowed(&self, ids: &[RowUuid]) -> PreparedQuery {
         use crate::query::{Operand, Predicate};
@@ -4450,6 +4464,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 &prepared.query.table,
                 &search.index,
             ));
+        }
+        if client
+            && opts.tier == ReadTier::Remote
+            && crate::ix::search_of(&prepared.query).is_some()
+        {
+            return Err(crate::ix::unsupported_remote("a live index search"));
         }
         let view = opts.read_view.source.clone();
         let attached = match reach {
@@ -16401,6 +16421,11 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             }
         {
             self.db.refuse_search_for_another(prepared, identity)?;
+            if tier == ReadTier::Remote && crate::ix::search_of(&prepared.query).is_some() {
+                return Err(crate::ix::unsupported_remote(
+                    "an index search in a transaction",
+                ));
+            }
         }
         // What this store had removed when the answer arrived.
         let mut mark = None;

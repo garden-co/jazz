@@ -326,6 +326,13 @@ pub(crate) fn unsupported_cut() -> Error {
     )
 }
 
+/// A `Remote` search other than a one-shot read outside a transaction.
+pub(crate) fn unsupported_remote(what: &str) -> Error {
+    crate::values::unsupported(format!(
+        "{what} at Remote tier (a one-shot search outside a transaction works there)"
+    ))
+}
+
 pub(crate) fn building(table: &str, index: &str) -> Error {
     typed(
         ErrorCode::Backpressure,
