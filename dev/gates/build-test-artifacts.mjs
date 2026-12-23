@@ -313,6 +313,23 @@ export function createBuildScope() {
   };
 }
 
+/**
+ * Wait until an aborted command's whole process group is gone: its Cargo and
+ * rustc can outlive the pnpm that started them, and the artifact lease must
+ * outlive them all. The abort's SIGKILL follows after five seconds; past that
+ * only unreaped zombies can remain, which write nothing.
+ */
+async function processGroupGone(pid) {
+  for (const deadline = performance.now() + 7_000; performance.now() < deadline;) {
+    try {
+      process.kill(-pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((next) => setTimeout(next, 25));
+  }
+}
+
 export function command(command, args, label = [command, ...args].join(" "), options = {}) {
   const { env, signal } = options;
   const started = performance.now();
@@ -361,7 +378,8 @@ export function command(command, args, label = [command, ...args].join(" "), opt
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
     child.once("error", (error) => finish(() => reject(error)));
-    child.once("exit", (status, signal) => {
+    child.once("exit", async (status, exitSignal) => {
+      if (signal?.aborted && process.platform !== "win32") await processGroupGone(child.pid);
       const seconds = ((performance.now() - started) / 1000).toFixed(1);
       if (status === 0) {
         console.log(`test-artifacts: done ${label} (${seconds}s)`);
@@ -369,13 +387,19 @@ export function command(command, args, label = [command, ...args].join(" "), opt
       } else {
         finish(() =>
           reject(
-            new Error(`${label} failed with ${signal ?? `exit ${status ?? 1}`} after ${seconds}s`),
+            new Error(
+              `${label} failed with ${exitSignal ?? `exit ${status ?? 1}`} after ${seconds}s`,
+            ),
           ),
         );
       }
     });
   });
 }
+
+/** Fast WASM's Cargo target directory. Inside the default one, so whatever cleans or caches that covers it. */
+export const fastWasmTargetDirectory = () =>
+  resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "wasm-fast");
 
 export async function buildTestArtifacts(
   run = command,
@@ -418,23 +442,27 @@ export async function buildTestArtifacts(
       ),
     );
 
-  // Keep serial native preparation in the default target directory restored by
-  // rust-cache. Safe overlap requires independently restored Cargo namespaces
-  // and complete process-tree draining before the artifact lease is released.
+  // Build the pair at the same time, inside this one lease. Wasm has its own
+  // Cargo target directory: Cargo locks a target directory for a whole build,
+  // so sharing one would run them one after the other. If one fails,
+  // guardedRun aborts the other, and the lease outlives both.
   // NAPI remains release-profile; fast WASM is correctness-only. CLI builds are
   // separate because no correctness consumer loads the binary at runtime.
-  await guardedRun(
-    "pnpm",
-    ["exec", "turbo", "run", "build", "--filter=jazz-napi", "--only"],
-    "release NAPI",
-  );
-  const wasm = guardedRun(
-    "pnpm",
-    ["exec", "turbo", "run", "build:fast", "--filter=jazz-wasm", "--only"],
-    "fast WASM",
-  );
+  const pair = [
+    guardedRun(
+      "pnpm",
+      ["exec", "turbo", "run", "build", "--filter=jazz-napi", "--only"],
+      "release NAPI",
+    ),
+    guardedRun(
+      "pnpm",
+      ["exec", "turbo", "run", "build:fast", "--filter=jazz-wasm", "--only"],
+      "fast WASM",
+      { CARGO_TARGET_DIR: fastWasmTargetDirectory() },
+    ),
+  ];
   try {
-    await wasm;
+    await Promise.all(pair);
   } catch (error) {
     await scope.drain();
     throw firstBuildError ?? error;

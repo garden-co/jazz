@@ -9,6 +9,7 @@ import {
   buildTestArtifacts,
   command,
   unlockArtifactBuildLock,
+  fastWasmTargetDirectory,
   withArtifactBuildLock,
 } from "../build-test-artifacts.mjs";
 
@@ -325,7 +326,12 @@ test("test artifact pipeline builds only runtime consumers and repairs NAPI afte
   for (const call of calls.filter(({ label }) =>
     ["fast WASM", "release NAPI", "repair release NAPI"].includes(label),
   ))
-    assert.equal(call.options.env?.CARGO_TARGET_DIR, undefined, call.label);
+    // Wasm builds beside NAPI, so it must not share (and wait for) its Cargo directory.
+    assert.equal(
+      call.options.env?.CARGO_TARGET_DIR,
+      call.label === "fast WASM" ? fastWasmTargetDirectory() : undefined,
+      call.label,
+    );
 });
 
 test("aggregate CI lock selection reaches every Turbo artifact producer", async () => {
@@ -407,7 +413,64 @@ test("a failed runtime artifact build releases its scope", async () => {
     }),
     /simulated NAPI failure/,
   );
-  assert.deepEqual(aborted, []);
+  // Wasm was building beside it, and nothing after the pair started.
+  assert.deepEqual(aborted, ["fast WASM"]);
+});
+
+test("the native pair builds at the same time, and nothing uses it before both are done", async () => {
+  const started = [];
+  const finish = {};
+  const building = buildTestArtifacts((unusedCommand, unusedArgs, label) => {
+    started.push(label);
+    if (label !== "release NAPI" && label !== "fast WASM") return Promise.resolve();
+    return new Promise((resolve) => (finish[label] = resolve));
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(started, ["release NAPI", "fast WASM"]);
+  finish["fast WASM"]();
+  await settle();
+  assert.deepEqual(started, ["release NAPI", "fast WASM"], "used Wasm before NAPI was done");
+  finish["release NAPI"]();
+  await building;
+  assert.equal(started[2], "derive local artifact expectations");
+});
+
+test("a failed half keeps the lock until the other half's compilers have exited", async () => {
+  const fixture = mkdtempSync(join(tmpdir(), "jazz-native-pair-drain-"));
+  const lockPath = join(fixture, "artifact.lock");
+  const ready = join(fixture, "ready");
+  const stopped = join(fixture, "stopped");
+  // Like pnpm and Cargo: the parent dies at once, its child takes a while to stop.
+  const compiler = [
+    "const fs=require('node:fs')",
+    `process.on('SIGTERM',()=>setTimeout(()=>{fs.writeFileSync(${JSON.stringify(stopped)},String(fs.existsSync(${JSON.stringify(lockPath)})));process.exit()},400))`,
+    `fs.writeFileSync(${JSON.stringify(ready)},'')`,
+    "setInterval(()=>{},1000)",
+  ].join(";");
+  const wrapper = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(compiler)}],{stdio:'ignore'});setInterval(()=>{},1000)`;
+  try {
+    await assert.rejects(
+      withArtifactBuildLock(
+        (scope, lease) =>
+          buildTestArtifacts(
+            async (unusedCommand, unusedArgs, label, options) => {
+              if (label === "fast WASM")
+                return command(process.execPath, ["-e", wrapper], label, options);
+              await waitFor(() => existsSync(ready), "the other half did not start");
+              throw new Error("simulated NAPI failure");
+            },
+            scope,
+            lease,
+          ),
+        lockPath,
+      ),
+      /simulated NAPI failure/,
+    );
+    assert.equal(existsSync(lockPath), false);
+    assert.equal(readFileSync(stopped, "utf8"), "true", "the lock was released too early");
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test("real subprocess inherits the caller's cache-compatible Cargo target", async () => {
