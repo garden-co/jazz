@@ -238,8 +238,8 @@ jobs:
         run: pnpm exec playwright install --with-deps webkit
       - name: Build correctness artifacts
         run: node dev/gates/ensure-correctness-artifacts.mjs
-      # Correctness artifacts hold an unoptimized WASM build, whose calls take
-      # several times the stack: it overflows at sizes the released one fits.
+      # Correctness artifacts hold an unoptimized WASM build, which overflows
+      # this stack where the released kind of build fits.
       - name: Build the release WASM packages
         run: pnpm --filter jazz-wasm build
       - name: Read many row versions on a small stack
