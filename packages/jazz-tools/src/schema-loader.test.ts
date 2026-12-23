@@ -44,10 +44,12 @@ describe("loadModule", () => {
 import { done } from "./${file}";
 export const schema = s.defineSchema({ todos: s.table({ title: s.string(), done: done() }) });
 export const permissions = schema.definePermissions({ todos: {} });
+export const sameCopy = done() instanceof s.boolean().constructor;
 `,
       );
-      const { permissions } = await loadModule(join(dir, "schema.ts"));
+      const { permissions, sameCopy } = await loadModule(join(dir, "schema.ts"));
       expect(permissions).toBeDefined();
+      expect(sameCopy).toBe(true);
     },
   );
 });
