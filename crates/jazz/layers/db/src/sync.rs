@@ -3462,6 +3462,29 @@ fn listed_as_of(query: &Query, rows: &mut Vec<CurrentRow>, listed: &[[u8; 16]]) 
     }
 }
 
+/// The query that reads, here, the rows an answer to a `Remote` search
+/// `listed`: those rows by id, without the search, its order or its window,
+/// which the listing is ([`searched_rows`]). So nothing is scored here,
+/// where the index also holds this store's own pending writes, and no cap is
+/// counted twice (SPEC 20.9).
+fn searched_read(prepared: &PreparedQuery, listed: &[[u8; 16]]) -> PreparedQuery {
+    prepared.searched(listed)
+}
+
+/// The rows a `Remote` search's answer `listed`, in its order: an answer
+/// lists its result best first, or in the query's own order, with the rows
+/// before its offset ([`remote_query`]).
+fn searched_rows(query: &Query, rows: &mut Vec<CurrentRow>, listed: &[[u8; 16]]) {
+    let rank: HashMap<[u8; 16], usize> =
+        listed.iter().enumerate().map(|(n, id)| (*id, n)).collect();
+    rows.retain(|row| rank.contains_key(row.id.0.as_bytes()));
+    rows.sort_by_key(|row| rank[row.id.0.as_bytes()]);
+    rows.drain(..query.offset.min(rows.len()));
+    if let Some(limit) = query.limit {
+        rows.truncate(limit);
+    }
+}
+
 /// The query a client's read of the past runs here: without its window,
 /// if it has one ([`listed_as_of`]).
 fn past_read(prepared: &PreparedQuery) -> std::borrow::Cow<'_, PreparedQuery> {
@@ -16959,6 +16982,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         query,
                         binding,
                         include_deleted,
+                        tier,
                         view,
                         span: ReadSpan::Once { mode, .. },
                         ..
@@ -16966,8 +16990,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     {
                         // A read of the past judges nothing this store
                         // holds now: the session is served the rows it
-                        // lists, and nothing is evicted.
-                        if admits_by_other_rows(query) || *mode == Some(PinnedRead::Past) {
+                        // lists, and nothing is evicted. A `Remote`
+                        // search's listing is its result ([`searched_rows`]).
+                        if admits_by_other_rows(query)
+                            || *mode == Some(PinnedRead::Past)
+                            || fetch.strict
+                                && *tier == ReadTier::Remote
+                                && crate::ix::search_of(query).is_some()
+                        {
                             listings.push((*id, through.seq, listed));
                         } else {
                             answers.push((
@@ -21507,8 +21537,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     cut: viewed.cut.or_else(|| pinned.map(Cut::as_of)),
                     in_transaction: false,
                     include_deleted,
-                    // A search reads the current rows (SPEC 20.9).
-                    settled_only: strict && !searching,
+                    // A search reads the current rows, unless its upstream
+                    // listed its result (SPEC 20.9).
+                    settled_only: strict
+                        && (!searching
+                            || inner.sessions.borrow()[index]
+                                .fetched_listed
+                                .contains_key(&id)),
                     view: viewed.view,
                     splices: Vec::new(),
                     local_only: false,
@@ -21582,6 +21617,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // listed ([`listed_as_of`]).
                 let past = mode == Some(PinnedRead::Past);
                 let run = match &listing {
+                    Some((_, listed)) if searching && strict => {
+                        std::borrow::Cow::Owned(searched_read(&prepared, listed))
+                    }
                     Some(_) if past => past_read(&prepared),
                     Some(_) => listed_read(&prepared),
                     None => std::borrow::Cow::Borrowed(&prepared),
@@ -21600,6 +21638,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .fetched_listed
                     .remove(&id);
                 match &listing {
+                    Some((_, listed)) if searching && strict => {
+                        searched_rows(&query, &mut rows, listed)
+                    }
                     Some((_, listed)) if past => listed_as_of(&query, &mut rows, listed),
                     Some((through, listed)) => listed_only(&query, &mut rows, *through, listed),
                     None => {}
@@ -24230,10 +24271,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         // Refused before the server is asked: its answer could be a cap's
         // refusal, whose advice would not help.
-        if self.is_client()
-            && (opts.tier == ReadTier::Remote || opts.as_of.is_some())
-            && crate::ix::search_of(&prepared.query).is_some()
-        {
+        let searching = crate::ix::search_of(&prepared.query).is_some();
+        if self.is_client() && opts.as_of.is_some() && searching {
             return Err(crate::ix::unsupported_cut());
         }
         // A branch view's head is current over a frozen base too: only a
@@ -24344,7 +24383,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     {
                         spec.position = Position::At(*at);
                     }
+                    let searched = searching && opts.tier == ReadTier::Remote;
                     let run = match &fetched {
+                        Some((_, listed, _)) if searched => {
+                            std::borrow::Cow::Owned(searched_read(&prepared, listed))
+                        }
                         Some(_) if as_of.is_some() => past_read(&prepared),
                         Some(_) => listed_read(&prepared),
                         None => std::borrow::Cow::Borrowed(&*prepared),
@@ -24353,6 +24396,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .run_for_reader_reporting(&run, identity, &spec, false)
                         .await?;
                     match &fetched {
+                        Some((_, listed, _)) if searched => {
+                            searched_rows(&prepared.query, &mut roots, listed);
+                        }
                         Some((_, listed, _)) if as_of.is_some() => {
                             listed_as_of(&prepared.query, &mut roots, listed);
                         }

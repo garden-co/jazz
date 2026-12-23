@@ -13,7 +13,7 @@ use jazz::db::{
     Upstream, block_on, duplex,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::{IndexOp, MatchMode, Query, col, eq, lit};
+use jazz::query::{IndexOp, MatchMode, OrderDirection, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{
@@ -459,19 +459,40 @@ impl Chain {
     /// What a one-shot read answers, through the bindings' entry point: the
     /// one that asks the server when `opts` say so.
     fn once(&self, query: &Query, opts: ReadOpts) -> Result<Vec<RowUuid>, String> {
+        self.answer(query, opts, || {}).map(|rows| sorted(&rows))
+    }
+
+    /// [`Self::once`]'s rows in the order it answers them, with `sent` run
+    /// once the read has left the device.
+    fn answer(
+        &self,
+        query: &Query,
+        opts: ReadOpts,
+        sent: impl FnOnce(),
+    ) -> Result<Vec<CurrentRow>, String> {
         let query = postcard::to_allocvec(query).unwrap();
         let mut read = Box::pin(self.dbs[0].all_serialized_query(&query, opts, None, None, None));
         let mut context = Context::from_waker(Waker::noop());
+        let mut sent = Some(sent);
         for _ in 0..200 {
             if let Poll::Ready(answer) = read.as_mut().poll(&mut context) {
                 return answer
                     .map(|rows| match rows {
-                        SerializedReadResult::Rows(rows) => sorted(&rows),
+                        SerializedReadResult::Rows(rows) => rows,
                         SerializedReadResult::Relation(_) => unreachable!("a plain search"),
                     })
                     .map_err(|error| error.message);
             }
-            self.tick();
+            block_on(self.dbs[0].tick()).unwrap();
+            if let Some(sent) = sent.take() {
+                sent();
+            }
+            // The answer comes back before the device ticks (and sends) again.
+            for _ in 0..4 {
+                for db in &self.dbs[1..] {
+                    block_on(db.tick()).unwrap();
+                }
+            }
         }
         panic!("the read never answered");
     }
@@ -519,8 +540,6 @@ fn sorted(rows: &[CurrentRow]) -> Vec<RowUuid> {
 #[test]
 fn a_search_through_the_readers_own_relay_is_capped_as_a_direct_one() {
     const REFUSED: &str = "the search would read more than 3 postings; use rarer words";
-    const NO_REMOTE: &str = "index search at Remote tier or as of a cut (searches read the \
-                             current rows) is not supported yet";
     let _caps = Caps::lowered();
     let waiting = ReadOpts {
         first_load: FirstLoad::WaitForRemote { timeout_ms: 60_000 },
@@ -578,10 +597,9 @@ fn a_search_through_the_readers_own_relay_is_capped_as_a_direct_one() {
             Ok(held),
             "held rows, {at}"
         );
-        // Refused for what it is, not for a cap it also crosses.
         assert_eq!(
             chain().once(&garden, remote.clone()),
-            Err(NO_REMOTE.to_owned()),
+            answered,
             "remote, {at}"
         );
     }
@@ -716,4 +734,128 @@ fn a_search_for_another_user_is_refused_before_the_server_is_asked() {
         _links: vec![],
     };
     assert_eq!(chain.once(&garden, waiting()), Ok(mine), "as herself");
+}
+
+/// A one-shot `Remote` search answers the server's result: its rows, in its
+/// order and window, as the server holds them. The reader's own writes it
+/// has not confirmed yet are left out, and a row it edited is read as
+/// confirmed, though the reader's own index already holds the edit. A relay
+/// serves it as the server lists it, its own copy notwithstanding.
+///
+/// ```text
+/// alice's device (unsent edits) ──Remote search──► [relay] ──► server
+///                ◄──────────── the server's rows, in its order
+/// ```
+#[test]
+fn a_remote_search_answers_the_servers_rows_in_its_order() {
+    let remote = || ReadOpts {
+        tier: ReadTier::Remote,
+        ..ReadOpts::default()
+    };
+    for relayed in [false, true] {
+        let server = open();
+        block_on(server.set_authority()).unwrap();
+        // Best first: 2, 1, 0; row 3 is another user's.
+        doc(
+            &server,
+            0,
+            reader(),
+            "home",
+            "garden shed tools and many other words",
+        );
+        doc(&server, 1, reader(), "home", "garden garden shed");
+        doc(&server, 2, reader(), "work", "garden garden garden");
+        doc(&server, 3, owner(), "home", "garden garden garden garden");
+        let chain = Chain::new(server, relayed);
+        let garden = || text("garden");
+        let ids = |query: &Query| {
+            chain
+                .answer(query, remote(), || {})
+                .map(|rows| rows.iter().map(|row| row.row_uuid()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            ids(&garden()),
+            Ok(vec![row(2), row(1), row(0)]),
+            "{relayed}"
+        );
+        assert_eq!(ids(&garden().limit(2)), Ok(vec![row(2), row(1)]));
+        assert_eq!(ids(&garden().limit(1).offset(1)), Ok(vec![row(1)]));
+        let home = eq(col("project"), lit(Value::String("home".into())));
+        assert_eq!(ids(&garden().filter(home)), Ok(vec![row(1), row(0)]));
+        assert_eq!(
+            ids(&garden().order_by("body", OrderDirection::Asc)),
+            Ok(vec![row(2), row(1), row(0)])
+        );
+        // The server scores only rows a filter narrows through an index.
+        let mine = eq(col("owner"), lit(subject(reader())));
+        assert_eq!(
+            ids(&nearest().filter(mine)),
+            Ok(vec![row(0), row(1)]),
+            "nearest"
+        );
+        assert_eq!(ids(&within()), Ok(vec![row(0), row(1), row(2)]), "within");
+
+        // Alice's device edits, deletes and adds before the answer is back.
+        let me = &chain.dbs[0];
+        let rows = chain.answer(&garden(), remote(), || {
+            let edit = BTreeMap::from([("body".to_owned(), Value::String("shed".into()))]);
+            block_on(me.update("docs", row(2), edit, Default::default())).unwrap();
+            block_on(me.delete("docs", row(1), Default::default())).unwrap();
+            doc(me, 9, reader(), "home", "garden garden garden garden");
+        });
+        let bodies: Vec<_> = rows
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.row_uuid(),
+                    row.cells()
+                        .find(|(name, _)| *name == "body")
+                        .and_then(|(_, value)| value.cloned()),
+                )
+            })
+            .collect();
+        let held = |n, body: &str| (row(n), Some(Value::String(body.into())));
+        assert_eq!(
+            bodies,
+            [
+                held(2, "garden garden garden"),
+                held(1, "garden garden shed"),
+                held(0, "garden shed tools and many other words"),
+            ],
+            "as the server holds them, relayed: {relayed}"
+        );
+    }
+}
+
+/// A `Remote` search in a transaction, or a live one, is refused by name
+/// before the server is asked.
+#[test]
+fn a_remote_search_is_one_shot_and_outside_a_transaction() {
+    let server = open();
+    block_on(server.set_authority()).unwrap();
+    let chain = Chain::new(server, false);
+    let me = &chain.dbs[0];
+    let remote = ReadOpts {
+        tier: ReadTier::Remote,
+        ..ReadOpts::default()
+    };
+    let prepared = me.prepare_query(&text("garden")).unwrap();
+    let live = block_on(me.subscribe(&prepared, remote.clone())).map(|_| ());
+    let mergeable = OpenTransactionId::new();
+    block_on(me.begin_mergeable(mergeable)).unwrap();
+    let bytes = postcard::to_allocvec(&text("garden")).unwrap();
+    let mut read = Box::pin(me.all_serialized_query(&bytes, remote, Some(mergeable), None, None));
+    let Poll::Ready(staged) = read.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("the read waits for the server");
+    };
+    for (error, what) in [
+        (live.unwrap_err(), "a live index search"),
+        (staged.unwrap_err(), "an index search in a transaction"),
+    ] {
+        assert!(
+            error.message.starts_with(&format!("{what} at Remote tier")),
+            "{error}"
+        );
+    }
 }
