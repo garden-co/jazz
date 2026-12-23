@@ -17633,6 +17633,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// policies, whatever this store's own schema allows. A bundle this
     /// store has not published, or whose write schema it has not admitted,
     /// is refused.
+    ///
+    /// A login's open sessions either all have claims of their own or all
+    /// use those bound to the login ([`Db::set_identity_claims`]): a mix is
+    /// refused.
     pub async fn accept_pinned_subscriber(
         &self,
         transport: Box<dyn Transport>,
@@ -17649,6 +17653,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             !inner.non_durable.get(),
             "a non-durable client serves no sessions"
         );
+        if identity != AuthorSubject::SYSTEM
+            && inner.sessions.borrow().iter().any(|open| {
+                open.open && open.identity == identity && open.claims.is_some() != claims.is_some()
+            })
+        {
+            return Err(Error::new(
+                ErrorCode::Protocol,
+                "a login's open sessions must all be accepted with claims, or all without",
+            ));
+        }
         let generation = self.inner.accepted.get() + 1;
         self.inner.accepted.set(generation);
         let mut session = Session::new(identity);
@@ -22383,14 +22397,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 defer_fetches: self.defer_fetches,
             }
         };
-        let (ops, mut roots) = db.resolve_deltas(policy, ops).await?;
-        roots.extend(db.proof_roots(policy, &ops).await?);
-        let possession = crate::large::Possession {
-            author: receipt_author(&identity),
-            checked: true,
-            roots,
-            settle: Default::default(),
-        };
         // A shard is no relay, so the writer's clock orders nothing here:
         // the part lands at the position its gateway fixes.
         let clock = 0;
@@ -22399,6 +22405,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             inner.retention_of(inner.owner_version.get())
         };
         self.with_claims(claims.map(|claims| (identity, claims)), async || {
+            let unwritten = |error| (error, Vec::new());
+            let (ops, mut roots) = db.resolve_deltas(policy, ops).await.map_err(unwritten)?;
+            roots.extend(db.proof_roots(policy, &ops).await.map_err(unwritten)?);
+            let possession = crate::large::Possession {
+                author: receipt_author(&identity),
+                checked: true,
+                roots,
+                settle: Default::default(),
+            };
             db.authorize_commit(
                 who,
                 policy,
