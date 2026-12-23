@@ -188,8 +188,11 @@ export const auth = betterAuth({
 Generate with the [Better Auth CLI](https://www.better-auth.com/docs/concepts/cli):
 
 ```bash
-npx @better-auth/cli generate --config ./auth-generate.ts --output ./schema-better-auth/schema.ts --yes
+npx auth@1.7 generate --config ./auth-generate.ts --output ./schema-better-auth/schema.ts --yes
 ```
+
+The CLI is the `auth` package, which replaces the deprecated `@better-auth/cli`. Keep it on the same
+minor version as your `better-auth`.
 
 Pass `--output` relative to the directory you run it in. Don't combine it with `--cwd` or an
 absolute path: the adapter resolves the path relative to the current directory, the CLI writes it

@@ -463,6 +463,10 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     return this.runtime;
   }
 
+  override sharedClient(): JazzClient | undefined {
+    return this.client;
+  }
+
   encryptionFor(db: Db): Encryption | undefined {
     const { app } = this.config;
     const runtime = this.runtime;

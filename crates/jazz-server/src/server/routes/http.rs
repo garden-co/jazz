@@ -466,8 +466,8 @@ mod tests {
         (status, serde_json::from_slice(&body).expect("health json"))
     }
 
-    /// A file store started with its defaults runs read workers, and
-    /// `/health` says how many; one with them off says nothing about them.
+    /// A file store started with its defaults runs no read workers, and
+    /// `/health` says nothing about them; one with them on says how many.
     #[tokio::test]
     async fn health_shows_a_file_stores_read_workers() {
         use crate::runtime::ReadWorkers;
@@ -477,13 +477,15 @@ mod tests {
                     .column("title", jazz::tools::ColumnType::Text),
             )
             .build();
-        // The default: `JAZZ_READ_WORKERS` if the run sets it, else Auto.
-        let default = ReadWorkers::from_env().unwrap_or(ReadWorkers::Auto);
+        // The default: `JAZZ_READ_WORKERS` if the run sets it, else none.
+        let default = ReadWorkers::from_env().unwrap_or(ReadWorkers::Off);
         for (setting, governed, workers) in [
-            // A server the app runs itself: no governor, one on Auto.
             (None, false, default.count_without_governor()),
-            // `run_until`'s: Auto in full.
             (None, true, default.count()),
+            // A server the app runs itself: no governor, one on Auto.
+            (Some(ReadWorkers::Auto), false, 1),
+            // `run_until`'s: Auto in full.
+            (Some(ReadWorkers::Auto), true, ReadWorkers::Auto.count()),
             (Some(ReadWorkers::Off), true, 0),
             (Some(ReadWorkers::Count(3)), false, 3),
         ] {
@@ -527,9 +529,6 @@ mod tests {
                 );
             }
             drop(built);
-        }
-        if std::env::var_os("JAZZ_READ_WORKERS").is_none() {
-            assert_eq!(default.count_without_governor(), 1, "on by default");
         }
     }
 

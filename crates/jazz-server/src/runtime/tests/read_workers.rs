@@ -683,7 +683,7 @@ async fn submitted(runtime: &ServerRuntimeHandle) -> u64 {
 }
 
 /// `JAZZ_READ_WORKERS` and `--read-workers` take `auto`, `off` or a count;
-/// `auto` runs 1 to 4, and a count is capped.
+/// `auto` runs 1 to 4, and a count is capped. Unset, there are none.
 #[test]
 fn read_worker_settings_parse_and_size() {
     assert_eq!(ReadWorkers::parse("auto"), Some(ReadWorkers::Auto));
@@ -703,7 +703,7 @@ fn read_worker_settings_parse_and_size() {
         );
     }
     assert_eq!(ReadWorkers::from_setting("AUTO"), ReadWorkers::Auto);
-    assert_eq!(ReadWorkers::default(), ReadWorkers::Auto);
+    assert_eq!(ReadWorkers::default(), ReadWorkers::Off, "opt-in");
     assert_eq!(ReadWorkers::Off.count(), 0);
     assert_eq!(ReadWorkers::Count(0).count(), 0);
     assert!((2..=4).contains(&ReadWorkers::Auto.count()), "governed");
