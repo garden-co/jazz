@@ -83,6 +83,13 @@ jobs:
   test-rust-workspace:
     if: inputs.scope == 'full'
     # Full workspace compilation and checks exceed the four-core job budget.
+    name: test-rust-workspace (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition:
+          - rust-workspace-1
+          - rust-workspace-2
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
@@ -118,12 +125,12 @@ jobs:
         with:
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent workspace Rust partition
-        run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-workspace
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition ${{ matrix.partition }}
       - name: Upload Rust test receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: rust-test-receipt
+          name: rust-test-receipt-${{ matrix.partition }}
           path: target/test-receipts/*.json
           if-no-files-found: error
       - name: Report sccache statistics
@@ -201,6 +208,13 @@ jobs:
   test-durable-object-limits:
     if: inputs.scope == 'full'
     # A full workspace test build and run, like test-rust-workspace.
+    name: test-durable-object-limits (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition:
+          - durable-object-limits-1
+          - durable-object-limits-2
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     container:
@@ -236,7 +250,7 @@ jobs:
         with:
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent Durable Object SQLite limits partition
-        run: node dev/gates/local-ci-equivalent.mjs --ci-partition durable-object-limits
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition ${{ matrix.partition }}
       - name: Report sccache statistics
         if: always()
         run: sccache --show-stats

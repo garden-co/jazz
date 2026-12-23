@@ -14,6 +14,7 @@ import {
   assertFullWorkspaceCoverage,
   assertReactNativeBridgeBoundary,
   ciPartitionJobs,
+  RUST_SHARDS,
   ciPartitions,
   commandEnvironment,
   exactCiEnvironment,
@@ -345,6 +346,47 @@ test("CI-equivalent partitions cannot silently substitute their Rust or TypeScri
     { JAZZ_REQUIRE_CI_TEST_COMMANDS: "1" },
     "a missing guard would permit inherited suite overrides",
   );
+});
+
+test("the sharded Rust suites run every share of one selection", () => {
+  for (const [name, label, share] of [
+    [
+      "rust-workspace",
+      "workspace Rust tests",
+      (args) => {
+        const at = args.indexOf("--shard-index");
+        assert.equal(args[at + 2], "--shard-count");
+        return [`${args[at + 1]}/${args[at + 3]}`, args.toSpliced(at, 4)];
+      },
+    ],
+    [
+      "durable-object-limits",
+      "Durable Object SQLite limits",
+      (args) => {
+        const at = args.indexOf("--partition");
+        return [args[at + 1].replace(/^hash:/, ""), args.toSpliced(at, 2)];
+      },
+    ],
+  ]) {
+    const shards = Array.from({ length: RUST_SHARDS }, (_, i) =>
+      planFor({ partition: `${name}-${i + 1}` }).find((item) => item.label === label),
+    );
+    const parsed = shards.map((shard) => share(shard.args));
+    // Shares 1/n to n/n of one selection: Nextest puts each test in one of them.
+    assert.deepEqual(
+      parsed.map(([part]) => part),
+      shards.map((_, i) => `${i + 1}/${RUST_SHARDS}`),
+    );
+    for (const [i, [, args]] of parsed.entries()) {
+      assert.deepEqual(args, parsed[0][1], `${name} shards must share one selection`);
+      assert.deepEqual(shards[i].env, shards[0].env);
+    }
+    // CI has exactly these shards, and no further one.
+    assert.deepEqual(
+      Object.keys(ciPartitionJobs).filter((partition) => partition.startsWith(`${name}-`)),
+      shards.map((_, i) => `${name}-${i + 1}`),
+    );
+  }
 });
 
 test("Rust partition runs the NAPI and wasm encryption tests", () => {

@@ -823,7 +823,8 @@ test("Rust CI keeps the bounded real differential oracle in its shared command p
   const aggregate = job("test-rust");
   const localCi = fs.readFileSync(path.join(root, "dev/gates/local-ci-equivalent.mjs"), "utf8");
 
-  assert.match(workspace, /local-ci-equivalent\.mjs --ci-partition rust-workspace/);
+  assert.match(workspace, /partition:\n\s+- rust-workspace-1\n\s+- rust-workspace-2\n/);
+  assert.match(workspace, /local-ci-equivalent\.mjs --ci-partition \$\{\{ matrix\.partition \}\}/);
   assert.match(storageCompat, /local-ci-equivalent\.mjs --ci-partition storage-compat/);
   // The oracle links the jazz library the native corpus just built, and it
   // still reports when the corpus step fails.
@@ -1522,7 +1523,8 @@ test("benchmark correctness stays on ordinary CI while API compilation runs nigh
     "jazz-sim::scenario_smoke=s8_branch_views_smoke",
     "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
   ];
-  assert.match(workspace, /local-ci-equivalent\.mjs --ci-partition rust-workspace/);
+  assert.match(workspace, /partition:\n\s+- rust-workspace-1\n\s+- rust-workspace-2\n/);
+  assert.match(workspace, /local-ci-equivalent\.mjs --ci-partition \$\{\{ matrix\.partition \}\}/);
   assert.deepEqual(
     [...localCi.matchAll(/"jazz-sim::(?:core_benchmark_smoke|scenario_smoke)=[^"]+"/g)].map(
       (match) => match[0].slice(1, -1),

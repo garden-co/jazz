@@ -40,12 +40,14 @@ const allowedInheritedCiJazzEnv = new Set(ALLOWED_INHERITED_CI_JAZZ_ENV);
 /** The CI-suite job that invokes each named partition. */
 export const ciPartitionJobs = Object.freeze({
   lint: "lint",
-  "rust-workspace": "test-rust-workspace",
+  "rust-workspace-1": "test-rust-workspace",
+  "rust-workspace-2": "test-rust-workspace",
   "rust-binding-encryption": "test-wasm-durable-object",
   "rust-core-plain": "test-storage-compat",
   "rust-differential": "test-storage-compat",
   "storage-compat": "test-storage-compat",
-  "durable-object-limits": "test-durable-object-limits",
+  "durable-object-limits-1": "test-durable-object-limits",
+  "durable-object-limits-2": "test-durable-object-limits",
   "wasm-durable-object": "test-wasm-durable-object",
   // One test-ts matrix job per TypeScript shard (see typescriptPartitions).
   "typescript-tools-node-1": "test-ts",
@@ -235,9 +237,104 @@ const typescriptPartitions = Object.freeze({
   ]),
 });
 
+/**
+ * CI runs each whole-workspace Rust suite as this many jobs. Nextest's hash
+ * partitions split it: every job builds the same test binaries and runs its
+ * share of the tests, and together the shares are the whole suite, each test
+ * once (dev/gates/test/nextest-partitions.test.mjs).
+ */
+export const RUST_SHARDS = 2;
+
+/** Shard `index` (from 1) of the workspace tests. */
+const workspaceTests = (index) =>
+  command(
+    "workspace Rust tests",
+    "node",
+    [
+      "dev/gates/run-rust-tests.mjs",
+      "--shard-index",
+      String(index),
+      "--shard-count",
+      String(RUST_SHARDS),
+      "--require-nextest",
+      // These benchmark-derived correctness tests run through the broad
+      // workspace Nextest selection. Keep their exact selected inventory
+      // explicit here: the standalone smoke gate remains available to callers
+      // that do not already run this partition.
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s1_saas_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=micro_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s2_canvas_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s3_permissions_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s7_migrations_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s8_branch_views_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
+      "--timeout-seconds",
+      "780",
+      "--nextest-profile",
+      "jazz-ci",
+      "--",
+      "--workspace",
+      "--lib",
+      "--bins",
+      "--tests",
+      "--features",
+      RUST_CI_FEATURES,
+    ],
+    // Read workers are opt-in; here every file store runs them, and each
+    // thin query a worker answers is checked against the store thread's
+    // answer.
+    {
+      env: {
+        JAZZ_READ_WORKERS: "auto",
+        JAZZ_READ_WORKERS_SHADOW: "1",
+        JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+      },
+      shadowTally: SHADOW_TALLY,
+    },
+  );
+
+/** Shard `index` (from 1) of the workspace tests under Durable Object SQLite's limits. */
+const durableObjectLimits = (index) =>
+  command("Durable Object SQLite limits", "cargo", [
+    "nextest",
+    "run",
+    "--profile",
+    "jazz-ci",
+    "--partition",
+    `hash:${index}/${RUST_SHARDS}`,
+    "--workspace",
+    "--features",
+    "jazz-core/durable-object-limits",
+  ]);
+
 /** Local names for several partitions run in order (not used by CI). */
 export const ciPartitionGroups = Object.freeze({
   typescript: Object.freeze(Object.keys(typescriptPartitions)),
+  "rust-workspace": Object.freeze(["rust-workspace-1", "rust-workspace-2"]),
+  "durable-object-limits": Object.freeze(["durable-object-limits-1", "durable-object-limits-2"]),
 });
 
 /**
@@ -360,71 +457,8 @@ export const ciPartitions = Object.freeze({
       "cold-settle-attribution",
     ]),
   ]),
-  "rust-workspace": Object.freeze([
-    command(
-      "workspace Rust tests",
-      "node",
-      [
-        "dev/gates/run-rust-tests.mjs",
-        "--require-nextest",
-        // These benchmark-derived correctness tests run through the broad
-        // workspace Nextest selection. Keep their exact selected inventory
-        // explicit here: the standalone smoke gate remains available to callers
-        // that do not already run this partition.
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s1_saas_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=micro_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s2_canvas_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s3_permissions_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s7_migrations_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s8_branch_views_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
-        "--timeout-seconds",
-        "780",
-        "--nextest-profile",
-        "jazz-ci",
-        "--",
-        "--workspace",
-        "--lib",
-        "--bins",
-        "--tests",
-        "--features",
-        RUST_CI_FEATURES,
-      ],
-      // Read workers are opt-in; here every file store runs them, and each
-      // thin query a worker answers is checked against the store thread's
-      // answer.
-      {
-        env: {
-          JAZZ_READ_WORKERS: "auto",
-          JAZZ_READ_WORKERS_SHADOW: "1",
-          JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
-        },
-        shadowTally: SHADOW_TALLY,
-      },
-    ),
+  "rust-workspace-1": Object.freeze([
+    workspaceTests(1),
     // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
     // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
     // starts with it: running it here as well only lengthened this job.
@@ -436,6 +470,7 @@ export const ciPartitions = Object.freeze({
       "dev/gates/test/nextest-partitions.test.mjs",
     ]),
   ]),
+  "rust-workspace-2": Object.freeze([workspaceTests(2)]),
   // The encryption tests of the two bindings and jazz-e2ee's vectors on wasm32.
   // They build without sccache and share nothing with rust-workspace's build,
   // so they run on test-wasm-durable-object's runner, which finishes early,
@@ -560,16 +595,8 @@ export const ciPartitions = Object.freeze({
   // another (~200s of a 260s step). Nextest skips doc tests, so the second
   // command runs exactly those. Both use the same --workspace feature
   // selection, so they share one build.
-  "durable-object-limits": Object.freeze([
-    command("Durable Object SQLite limits", "cargo", [
-      "nextest",
-      "run",
-      "--profile",
-      "jazz-ci",
-      "--workspace",
-      "--features",
-      "jazz-core/durable-object-limits",
-    ]),
+  "durable-object-limits-1": Object.freeze([
+    durableObjectLimits(1),
     command("Durable Object SQLite limits doc tests", "cargo", [
       "test",
       "--doc",
@@ -578,6 +605,7 @@ export const ciPartitions = Object.freeze({
       "jazz-core/durable-object-limits",
     ]),
   ]),
+  "durable-object-limits-2": Object.freeze([durableObjectLimits(2)]),
   // jazz-wasm's own Durable Object suite in workerd, through Miniflare (the
   // host, its smoke test and R2 large values; crates/jazz-wasm/tests/
   // durable-objects). It needs dev builds with the test-only
