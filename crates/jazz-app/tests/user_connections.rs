@@ -23,7 +23,7 @@ use futures::StreamExt as _;
 use guarded::{NewNote, notes};
 use jazz_app_support::{
     AppFiles, AppId, Auth, Backend, Config, DurabilityTier, Error, Jazz, ObjectId, ReadTier,
-    Storage, TokenReason, UserConnectionLimitKind, UserConnections,
+    Storage, TokenReason, UserConnectionLimitKind, UserConnections, confirm_users_write,
 };
 use jazz_server::JazzServer;
 
@@ -216,6 +216,25 @@ async fn a_refused_write_is_reported_also_once_the_connection_closed() {
         status.rejected == 1 && status.pending_uploads == 0
     })
     .await;
+
+    // The bindings' wait on the trusted client asks for it by its write, once.
+    as_b.insert(NewNote::new(owner(&world.a), "not B's either"))
+        .await
+        .unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(30), errors.next());
+    let write = refused.await.unwrap().unwrap().transaction;
+    until("closed", async || open(&job).await == 0).await;
+    let confirm = async || {
+        job.with_client(move |_| async move { Ok(confirm_users_write(write).await?) })
+            .await
+    };
+    let refused = confirm().await;
+    assert!(
+        matches!(&refused, Err(Error::WriteRejected { code, .. }) if code == "permission_denied"),
+        "{refused:?}"
+    );
+    confirm().await.unwrap();
+    as_b.wait_for_sync().await.unwrap();
     world.end(job).await;
 }
 
