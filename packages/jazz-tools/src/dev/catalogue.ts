@@ -54,7 +54,7 @@ export interface LoadedDeployment {
 
 /**
  * Publish a deployment the Rust loader built (`loadBackendApp`), without the
- * schema versions and most migrations the server already stores. Isomorphic: a
+ * schema versions and migrations the server already stores. Isomorphic: a
  * browser test publishes what a Node command loaded.
  */
 export async function publishLoadedDeployment(
@@ -72,10 +72,8 @@ export async function publishLoadedDeployment(
   const result = await publishDeployment(options.serverUrl, options, {
     ...deployment,
     schemas: deployment.schemas.filter(({ hash }) => !storedSchemas.has(hash)),
-    // One that makes a column required goes along even when the server has it:
-    // the server refuses a default other than the one clients read already.
     migrations: deployment.migrations.filter(
-      (edge) => requiresColumn(edge) || !storedMigrations.has(`${edge.fromHash}:${edge.toHash}`),
+      (edge) => !storedMigrations.has(`${edge.fromHash}:${edge.toHash}`),
     ),
     allowDroppingHistory: options.allowDroppingHistory === true,
   });
@@ -89,13 +87,6 @@ export async function publishLoadedDeployment(
     },
     warnings: [...loaded.warnings, ...permissionCoverageWarnings(deployment)],
   };
-}
-
-/** Whether a migration has an `m.require` step. */
-function requiresColumn({ forward }: DeploymentBody["migrations"][number]): boolean {
-  return (forward as { operations?: { type: string }[] }[]).some(({ operations }) =>
-    operations?.some(({ type }) => type === "require"),
-  );
 }
 
 /**

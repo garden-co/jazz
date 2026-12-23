@@ -265,15 +265,6 @@ function stripRelations(table: TableJson): TableJson {
 }
 
 function printOp(op: MigrateOpJson, path: string, unsupported: Unsupported[]): string {
-  if ("require" in op) {
-    if (typeof op.default === "string" && op.default.startsWith("TODO:"))
-      unsupported.push({
-        path,
-        text: op.default,
-        reason: "a migration with a TODO left to the author",
-      });
-    return `m.require({ default: ${printDefault(op.require, op.default)} })`;
-  }
   if ("renameFrom" in op) return `m.renameFrom(${JSON.stringify(op.renameFrom)})`;
   if ("add" in op)
     return printTypedOp("add", op.add, "default", op.default ?? null, path, unsupported);
