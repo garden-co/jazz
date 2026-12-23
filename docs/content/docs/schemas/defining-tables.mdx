@@ -157,10 +157,9 @@ export const schema = s.defineSchema({
 });
 ```
 
-Adding, removing or changing single-column indexes needs no migration: run `generate`, and the new
-bindings use them. Composite indexes are part of the schema version, so changing one is a schema
-change: `generate` asks for a migration, and `migrations create` writes an empty step for the table
-(rows pass unchanged). See [Migrations](/docs/schemas/migrations#changes-that-keep-every-row).
+After adding an index, run `generate`, then `npx jazz-tools migrations create --name <name>`, even if
+`generate` didn't ask for it, and commit what it writes. Your rows don't change. See
+[Migrations](/docs/schemas/migrations#changes-that-keep-every-row).
 
 ## Latest-only tables
 
