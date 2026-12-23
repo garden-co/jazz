@@ -299,15 +299,27 @@ export interface CreateMigrationResult {
   note?: string;
 }
 
-/** The version `jazz.app.json` holds: the last one `generate` took. Undefined without a readable file. */
+/**
+ * The version `jazz.app.json` holds: the last one `generate` took. Undefined
+ * without a file `generate` wrote: one edited by hand says nothing about the
+ * app's history.
+ */
 async function generatedVersion(
   dir: string,
 ): Promise<Parameters<Tooling["createMigration"]>[0]["generated"]> {
+  const path = join(dir, APP_FILE);
+  if (!existsSync(path)) return undefined;
+  const text = await readFile(path, "utf8");
   try {
-    const app = JSON.parse(await readFile(join(dir, APP_FILE), "utf8"));
-    if (!app?.tables) return undefined;
-    return { tables: app.tables, systemTablesVersion: app.systemTablesVersion ?? 1 };
+    if ((await verifyGenerated(text)) !== "match") return undefined;
+    const app = JSON.parse(text);
+    return {
+      tables: app.tables,
+      systemTablesVersion: app.systemTablesVersion ?? 1,
+      history: Object.keys(app.history ?? {}),
+    };
   } catch {
+    // Conflict markers, say: `generate` reports a file it can't read.
     return undefined;
   }
 }

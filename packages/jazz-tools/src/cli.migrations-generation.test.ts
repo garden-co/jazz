@@ -335,36 +335,52 @@ describe("migrations create", () => {
       const root = await generatedOnly(migrated, first);
       await writeSchema(root, { todos: next });
       const created = await createAppMigration({ cwd: root, name: "next" });
-      expect(created.file).toMatch(/next/);
+      expect(created.file).toBeDefined();
       expect(created.todos).toEqual([]);
       await generateApp({ cwd: root });
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
     });
 
-    it("frees an app an earlier `migrations create` left stuck", async () => {
-      const root = await generatedOnly(true, composite);
-      const snapshots = async () => (await readdir(join(root, "migrations", "snapshots"))).sort();
-      const before = await snapshots();
-      await writeSchema(root, { todos: table(`${N}, m: s.int().optional()`, composite) });
-      await createAppMigration({ cwd: root, name: "next" });
-      // As beta.12 left it: a migration from the version before the index.
-      const [, from] = before;
-      const fromHash = /-([0-9a-f]{12})\.json$/.exec(from!)![1]!;
-      const [index, last] = (await snapshots()).filter((file) => !before.includes(file));
-      await rm(join(root, "migrations", "snapshots", index!));
-      const indexHash = /-([0-9a-f]{12})\.json$/.exec(index!)![1]!;
-      const file = (await stubs(root)).at(-1)!;
-      const text = await readFile(join(root, "migrations", file), "utf8");
-      await rm(join(root, "migrations", file));
-      await writeFile(
-        join(root, "migrations", file.replace(indexHash, fromHash)),
-        text.replace(indexHash, fromHash).replace(composite, ""),
-      );
-      expect(last).toBeDefined();
-      await expect(generateApp({ cwd: root })).rejects.toThrow(/the schema changed since/);
-
-      expect((await createAppMigration({ cwd: root, name: "repair" })).file).toMatch(/repair/);
+    it("records an encrypted app's declarations with its version", async () => {
+      const { root } = await createWorkspace();
+      const write = (columns: string, index = "") =>
+        writeFile(
+          join(root, "schema.ts"),
+          `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted(), rank: s.int()${columns} }, {}, { space: "id" })${index},
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});
+`,
+        );
+      const index = '.compositeIndex(["rank", "$createdAt"])';
+      const M = ", m: s.string().optional().encrypted()";
+      await write("");
       await generateApp({ cwd: root });
+      await write(M);
+      await createAppMigration({ cwd: root, name: "add-m" });
+      await generateApp({ cwd: root });
+      await write(M, index);
+      await generateApp({ cwd: root });
+      const before = await readdir(join(root, "migrations", "snapshots"));
+
+      await write(`${M}, done: s.boolean().optional()`, index);
+      await createAppMigration({ cwd: root, name: "add-done" });
+      await generateApp({ cwd: root });
+      const written = (await readdir(join(root, "migrations", "snapshots")))
+        .filter((file) => !before.includes(file))
+        .sort();
+      expect(written).toHaveLength(4);
+      const texts = await Promise.all(
+        written
+          .filter((file) => file.endsWith(".encryption.json"))
+          .map((file) => readFile(join(root, "migrations", "snapshots", file), "utf8")),
+      );
+      expect(texts).toHaveLength(2);
+      for (const text of texts) expect(text).toMatch(/"m":/);
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
     });
   });

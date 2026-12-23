@@ -2,4 +2,6 @@
 "jazz-tools": patch
 ---
 
-`jazz-tools migrations create` now always starts from the version `jazz-tools generate` last accepted. If you added or removed an index, ran `generate`, and then changed the schema again, `migrations create` started from the version before the index, and `generate` refused the result. This happened with single-column indexes, and with composite indexes in an app that already had migrations. In an app already stuck this way, run `migrations create` again: it writes the missing snapshot and migration.
+`jazz-tools migrations create` no longer gets stuck after an index. If you added an index that `jazz-tools generate` accepted without a migration, and then changed the schema again, `generate` refused the migration that `migrations create` wrote. `migrations create` now also records the version with the index, so that `generate` accepts the result and the deploy keeps every row, including after merging a branch with its own migration. In an app already stuck this way, run `migrations create` again, then `generate`.
+
+Removing a composite index again in an app with migrations is now refused with the steps to take. Before, `generate` and `migrations create` pointed at each other, or the deploy failed.
