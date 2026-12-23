@@ -23,8 +23,8 @@ use jazz::query::Query;
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{
-    ColumnDescriptor, ColumnMergeStrategy, ColumnType, RowDescriptor, Schema, TableName,
-    TableSchema,
+    ColumnDescriptor, ColumnMergeStrategy, ColumnType, HistoryRetention, RowDescriptor, Schema,
+    TableName, TableSchema,
 };
 
 /// Which columns an app version declares besides `docs.title`.
@@ -516,6 +516,255 @@ fn an_update_whose_answer_was_lost_is_rejected_as_unknown() {
             assert!(error.message.contains("`docs.n`"), "{label}");
             for db in [&client.db, &app.client(&core, 1).db] {
                 assert_eq!(read(db, "docs", row), 101, "{label}");
+            }
+        }
+    }
+}
+
+/// Upgrading only Jazz, from a build that recorded no versions: an update of a
+/// number the app's versions disagree on, pending from before, is refused
+/// though the app's version did not change, since nothing says it did not.
+#[test]
+fn a_pending_update_of_an_older_build_to_a_disputed_number_is_refused() {
+    let app = App::new(ColumnType::BigInt, &[N::Plain, N::Counter]);
+    let dir = tempfile::tempdir().unwrap();
+    let core = app.core(&dir.path().join("core.sqlite"));
+    app.admit_into(&core);
+    let servers = [&core];
+    let row = app.insert(&servers, 1, "docs", 100);
+    let path = dir.path().join("client.sqlite");
+    let node = next_node();
+    let open = || {
+        let config = app.config(1, node);
+        block_on(Db::open_at(config, &path, FileOptions::default())).unwrap()
+    };
+    {
+        let client = app.attach(open(), &servers, 1);
+        app.set(&client, "docs", row, 101);
+    }
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let forget = "DELETE FROM _jazz_meta WHERE k = 'pending_versions.v1'";
+    assert_eq!(raw.execute(forget, []).unwrap(), 1);
+    drop(raw);
+    let client = app.attach(open(), &servers, 1);
+    pump(&servers, &client.db);
+    let rejected = client.db.take_upstream_rejections();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(rejected[0].error.reason, Some(Reason::OutcomeUnknown));
+    assert_eq!(read(&client.db, "docs", row), 100);
+}
+
+/// An offline upsert that creates its row says its number whole, but the row
+/// may exist by the time it arrives, and then it is an update: it is refused
+/// like one once the app moved. An insert is sent.
+#[test]
+fn an_offline_upsert_is_refused_like_an_update_and_an_insert_is_sent() {
+    let app = App::new(ColumnType::BigInt, &[N::Plain, N::Counter]);
+    let dir = tempfile::tempdir().unwrap();
+    let core = app.core(&dir.path().join("core.sqlite"));
+    app.admit_into(&core);
+    let servers = [&core];
+    let path = dir.path().join("client.sqlite");
+    let node = next_node();
+    let open = |at| {
+        let config = app.config(at, node);
+        block_on(Db::open_at(config, &path, FileOptions::default())).unwrap()
+    };
+    let cells = |n| {
+        BTreeMap::from([
+            ("title".to_owned(), Value::String("a".to_owned())),
+            ("n".to_owned(), number(&app.ty, n)),
+        ])
+    };
+    let upserted = RowUuid::from_bytes([7; 16]);
+    let inserted = {
+        let client = app.attach(open(0), &servers, 0);
+        block_on(
+            client
+                .db
+                .upsert("docs", upserted, cells(5), Default::default()),
+        )
+        .unwrap();
+        block_on(client.db.insert("docs", cells(6), InsertOptions::default()))
+            .unwrap()
+            .row_uuid()
+    };
+    let client = app.attach(open(1), &servers, 1);
+    pump(&servers, &client.db);
+    let rejected = client.db.take_upstream_rejections();
+    assert_eq!(rejected.len(), 1, "{rejected:?}");
+    assert_eq!(rejected[0].rows[0].row, upserted);
+    assert_eq!(rejected[0].error.reason, Some(Reason::OutcomeUnknown));
+    assert_eq!(read(&app.client(&core, 1).db, "docs", inserted), 6);
+}
+
+/// A relay whose own version lacks a number that versions disagree on cannot
+/// say how its sessions meant it, so an update of it is refused; what the
+/// session writes next still goes through.
+#[test]
+fn a_relay_without_a_disputed_number_gets_its_updates_refused() {
+    use N::{Absent, Counter, Plain};
+    let app = App::new(ColumnType::BigInt, &[Absent, Counter, Plain]);
+    let dir = tempfile::tempdir().unwrap();
+    let core = app.core(&dir.path().join("core.sqlite"));
+    app.admit_into(&core);
+    let relay = block_on(Db::open(app.config(0, next_node()))).unwrap();
+    let _up = connect_pinned(&relay, &core, &app.versions[0]);
+    pump(&[&core], &relay);
+    let servers = [&core, &relay];
+    for at in [1, 2] {
+        let row = app.insert(&servers, at, "docs", 100);
+        let client = app.client_of(&servers, at);
+        app.set(&client, "docs", row, 101);
+        pump(&servers, &client.db);
+        assert_eq!(rejections(&client.db).len(), 1, "version {at}");
+        let title = BTreeMap::from([("title".to_owned(), Value::String("b".to_owned()))]);
+        block_on(client.db.update("docs", row, title, Default::default())).unwrap();
+        pump(&servers, &client.db);
+        assert_eq!(rejections(&client.db), [""; 0], "version {at}");
+        assert_eq!(read(&client.db, "docs", row), 100);
+        assert_eq!(read(&app.client(&core, 1).db, "docs", row), 100);
+    }
+}
+
+/// A client's pending count applies again over what the core sends meanwhile,
+/// read by the client's own version though versions disagree.
+#[test]
+fn a_pending_count_applies_over_a_newer_total() {
+    let app = App::new(ColumnType::BigInt, &[N::Plain, N::Counter]);
+    let dir = tempfile::tempdir().unwrap();
+    let core = app.core(&dir.path().join("core.sqlite"));
+    app.admit_into(&core);
+    let servers = [&core];
+    let row = app.insert(&servers, 1, "docs", 100);
+    let (alice, bob) = (app.client(&core, 1), app.client(&core, 1));
+    app.set(&bob, "docs", row, 110);
+    pump(&servers, &bob.db);
+    app.set(&alice, "docs", row, 105);
+    assert_eq!(read(&alice.db, "docs", row), 105);
+    // The core has sent bob's total, and not seen alice's count.
+    block_on(alice.db.tick()).unwrap();
+    assert_eq!(read(&alice.db, "docs", row), 115, "110, and her 5 on top");
+    pump(&servers, &alice.db);
+    assert_eq!(rejections(&alice.db), [""; 0]);
+    assert_eq!(read(&app.client(&core, 1).db, "docs", row), 115);
+}
+
+/// The versions of commits that settled are dropped: an app that moves back
+/// and forth keeps at most the one before the newest.
+#[test]
+fn versions_of_settled_commits_are_dropped() {
+    let app = App::new(ColumnType::BigInt, &[N::Plain, N::Counter]);
+    let dir = tempfile::tempdir().unwrap();
+    let core = app.core(&dir.path().join("core.sqlite"));
+    app.admit_into(&core);
+    let servers = [&core];
+    let row = app.insert(&servers, 0, "docs", 100);
+    let path = dir.path().join("client.sqlite");
+    let node = next_node();
+    for (life, at) in [0, 1, 0, 1, 0].into_iter().enumerate() {
+        let config = app.config(at, node);
+        let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
+        let client = app.attach(db, &servers, at);
+        app.set(&client, "docs", row, 101 + life as i64);
+        pump(&servers, &client.db);
+        assert_eq!(rejections(&client.db), [""; 0]);
+        let stored = "SELECT length(v) FROM _jazz_meta WHERE k = 'pending_versions.v1'";
+        let bytes: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(stored, [], |row| row.get(0))
+            .unwrap();
+        assert!(bytes <= 2 * 24, "life {life}: {bytes} bytes");
+    }
+}
+
+/// G-sets added later, or declared by only one version, keep the elements two
+/// clients add at once, live and after a restart, on rows from before the
+/// column too, whether or not the table keeps history.
+#[test]
+fn a_g_set_added_later_keeps_concurrent_elements() {
+    let set = |items: &[&str]| {
+        let items = items.iter().map(|item| Value::String((*item).to_owned()));
+        Value::Array(items.collect())
+    };
+    let title = || ColumnDescriptor::new("title", ColumnType::Text);
+    let element = || Box::new(ColumnType::Text);
+    let declare = |tags: Option<bool>, latest: bool, extra: bool| {
+        let mut columns = vec![title()];
+        if let Some(merges) = tags {
+            let tags = ColumnDescriptor::new("tags", ColumnType::Array { element: element() })
+                .default(jazz::tools::Value::Array(vec![]));
+            columns.push(if merges {
+                tags.merge_strategy(ColumnMergeStrategy::GSet)
+            } else {
+                tags
+            });
+        }
+        let table =
+            |columns| TableSchema::with_policies(RowDescriptor::new(columns), allow_all_policies());
+        let mut docs = table(columns);
+        if latest {
+            docs.history = HistoryRetention::Latest;
+        }
+        let mut tables = vec![(TableName::new("docs"), docs)];
+        if extra {
+            tables.push((TableName::new("extra"), table(vec![title()])));
+        }
+        compile_schema(&tables.into_iter().collect::<Schema>())
+    };
+    for latest in [false, true] {
+        for tags in [
+            [None, Some(true)],
+            [Some(false), Some(true)],
+            [Some(true), Some(false)],
+        ] {
+            let versions = vec![
+                declare(tags[0], latest, false),
+                declare(tags[1], latest, true),
+            ];
+            let added = tags[0].is_none().then(|| LensOp::AddColumn {
+                column: "tags".into(),
+                default: set(&[]),
+            });
+            let docs = TableLens {
+                source_table: "docs".into(),
+                target_table: "docs".into(),
+                ops: added.into_iter().collect(),
+            };
+            let (from, to) = (versions[0].version_id(), versions[1].version_id());
+            let app = App {
+                ty: ColumnType::BigInt,
+                lenses: vec![MigrationLens::new(from, to, vec![docs]).unwrap()],
+                versions,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("core.sqlite");
+            for life in 1..=2 {
+                let label = format!("latest {latest}, {tags:?}, life {life}");
+                let core = app.core(&path);
+                let writer = app.client(&core, 0);
+                let cells = BTreeMap::from([("title".to_owned(), Value::String("a".to_owned()))]);
+                let row = block_on(writer.db.insert("docs", cells, InsertOptions::default()))
+                    .unwrap()
+                    .row_uuid();
+                pump(&[&core], &writer.db);
+                if life == 1 {
+                    app.admit_into(&core);
+                }
+                let (alice, bob) = (app.client(&core, 1), app.client(&core, 1));
+                for (client, item) in [(&alice, "x"), (&bob, "y")] {
+                    let cells = BTreeMap::from([("tags".to_owned(), set(&[item]))]);
+                    block_on(client.db.update("docs", row, cells, Default::default())).unwrap();
+                }
+                for client in [&alice, &bob, &alice] {
+                    pump(&[&core], &client.db);
+                    assert_eq!(rejections(&client.db), [""; 0], "{label}");
+                }
+                let reader = app.client(&core, 1);
+                let all = reader.db.prepare_query(&Query::from("docs")).unwrap();
+                let rows = block_on(reader.db.all(&all, ReadOpts::default())).unwrap();
+                let held = rows.iter().find(|held| held.row_uuid() == row).unwrap();
+                assert_eq!(held.cell("tags"), Some(set(&["x", "y"])), "{label}");
             }
         }
     }

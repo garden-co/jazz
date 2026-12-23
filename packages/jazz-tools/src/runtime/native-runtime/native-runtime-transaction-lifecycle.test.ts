@@ -1299,7 +1299,7 @@ it.each([
   [
     "outcome_unknown",
     "WriteRejected: the server may already have applied it",
-    "commit_outcome_unknown",
+    "outcome_unknown",
     "the server may already have applied it",
   ],
   ...(

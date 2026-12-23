@@ -143,6 +143,16 @@ pub(crate) fn gset_union(
 mod tests {
     use super::*;
 
+    /// A row older than its g-set column holds null there: the first
+    /// elements written are the set.
+    #[test]
+    fn a_g_set_starts_from_null() {
+        let written = Value::Array(vec![Value::String("a".to_owned())]);
+        let null = Value::Nullable(None);
+        assert_eq!(gset_union("tags", Some(&null), &written).unwrap(), written);
+        assert_eq!(gset_union("tags", None, &written).unwrap(), written);
+    }
+
     /// Two writers that both saw 2 set 7 and 5: their changes travel as
     /// +5 and +3 and sum, in either order, rather than the last one winning.
     /// A change that would leave the column's type is refused, not wrapped.
