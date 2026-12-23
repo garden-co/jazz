@@ -665,7 +665,8 @@ before you revert or retry it. It has two causes:
   thin client resends unanswered writes when it reconnects.
 - A local-first client had an unanswered update of a number, and the app's schema versions disagree on
   whether that column is a counter. The client can't send the update again, because the server could
-  read "add 1" as "set to 1". `wait(...)` rejects with the same code.
+  read "add 1" as "set to 1". `wait(...)` rejects with the same code. An update refused before it was
+  ever sent can have this code too.
 
 <Tabs groupId="jazz-environment" items={["TypeScript", "Effect"]} persist updateAnchor>
   <Tab value="TypeScript">
