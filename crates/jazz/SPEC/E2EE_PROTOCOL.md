@@ -2417,6 +2417,24 @@ device wrote under it. It repairs its own rows:
 - if it is not a member, or the session can no longer read the space row,
   those rows stay unreadable to everyone else.
 
+The runtime tells the app each row it holds with a cell under such a key,
+`row-unreadable-to-others` `{table, id, columns, space, repair}`: `repair` is
+`waiting-for-key` while the device holds no real key of the space,
+`refused` once the authority refused the row's repair, and `repaired` once a
+row told as one of these is rewritten. It is told once per row and `repair`
+while the client runs, and again after a restart if it still holds, whether or
+not the space is watched. The report says what the device knows, no more: rows
+still tried together when a table's 64 refusals are spent (below) are all told
+`refused`; a rewrite whose acceptance the client did not see before it went
+offline is not told `repaired`; a removed member is told `waiting-for-key`,
+though no key comes unless it is added again; and past 10,000 rows of a table
+the rest are not told, and those told may be told again. While the device
+waits for the key, each retry of the background pass (at most 32 seconds
+apart) reads the space's encrypted rows from the local store, a cost
+proportional to them. A refusal of the root is enough to start it: the runtime
+settles the creation in the background pass (§3.4) or the space's next sync,
+without waiting for another write.
+
 **Repair** is an online background task of the runtime. It finds the
 space's rows with a cell naming the losing epoch (it reads the space's rows,
 a cost proportional to the space), and rewrites them in serializable
@@ -2433,7 +2451,10 @@ left as it is. Repair never replays an application callback or source; its
 transactions are runtime publications, retried internally after a conflict
 (§7). It needs Jazz update permission on the rows: a row whose repair is
 refused is skipped and stays unreadable to others, and does not keep the
-repair from the space's other tables. It does not run offline.
+repair from the space's other rows and tables. A refused transaction does not
+say which of its rows the authority refused: the runtime halves it and tries
+the parts, until a part is accepted or is one row, and at most 64 times per
+table in one call. It does not run offline.
 
 **When repair runs.** A pass runs at the natural moments of the delivery
 pass (§3.4: start, reconnect, the app's call, a watched space's change), once
@@ -2461,10 +2482,22 @@ The natural moments then leave that table of the space alone. They try it
 again once when the connection comes back under another context (the digest
 its `Welcome` names: identity, permissions bundle and claims) that it was not
 refused under, so an app that stays open repairs its rows once new permissions
-allow it, without retrying in a loop: after 8 refusals in a run they stop for
-the rest of it. A tab behind a relay sees the relay's context, not the
-authority's, and tries again when it is reloaded. An explicit call always
-attempts.
+allow it. The runtime hands such a space to the background pass (§3.4),
+whether or not the space is watched, once the `Welcome` arrived; a try that
+could not start (the key is checked first, a row is not accepted yet) stays
+due there, with the pass's back-off. A reconnect with no refused repair to
+try again adds no work. Claims that differ in every token (a session ID, the
+minutes since login) make every connection another context: after 8 refusals
+in a run, the next try under a new context waits until 10 minutes after the
+last refusal, so such claims neither keep asking nor use the tries up. A tab
+behind a relay sees the relay's context, not the authority's, and tries again
+when it is reloaded. An explicit call always attempts.
+
+The context names the permissions, not the rows they read: when a rule depends
+on a row (a role in a table) and only that row changes, the repair is tried
+again after a restart, on an explicit call or under another context. A storage
+error, or a conflict that outlasts the retries of §7, ends the call before the
+space's remaining tables; the background pass tries them again.
 
 Required tests: device A wrote row R under the losing key with value `old`;
 after the space's root is known, another member writes `new` to R under the
@@ -4412,7 +4445,7 @@ resolution does not decrypt, so the mark is derived from its inputs) are diagnos
 data errors. The encryption status events (not data errors) are
 `account-reset` (§2.11), `invalid-delivery` (§3.4), `broken-history` (§3.4),
 `chain-fork` (§3.3),
-`conflicting-account-key` and `unsupported-account-key` (§2.12), `undeliverable-member` (§3.4) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
+`conflicting-account-key` and `unsupported-account-key` (§2.12), `undeliverable-member` (§3.4), `row-unreadable-to-others` (§3.2) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
 `root-malformed`, `root-foreign-account`, `root-key-mismatch`,
 `root-device-keys-missing`, `root-signature-invalid`, `root-kind-mismatch`
 or `root-unchained` (§2.4 step 1); they never fail replay.

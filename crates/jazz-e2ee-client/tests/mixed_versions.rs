@@ -21,12 +21,14 @@
 
 mod common;
 
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use common::*;
 use jazz::catalogue::{BundleId, CatalogueLens, CataloguePut, Permissions, bundle_id};
-use jazz::db::{Db, DbConfig, DbIdentity, SubscriberId, block_on};
+use jazz::db::{Db, DbConfig, DbIdentity, SubscriberId, SyncMessage, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
@@ -44,6 +46,8 @@ use jazz::tools::deployment::{
 use jazz::tools::{SchemaHash, TablePolicies};
 use jazz_e2ee::OsRandom;
 use jazz_e2ee::registry::Registry;
+use jazz_e2ee_client::host::bridge::JsStore;
+use jazz_e2ee_client::host::runtime::{Built, Encryption};
 use jazz_e2ee_client::{
     AccountStatus, ClientConfig, ClientError, Compaction, E2eeClient, MemoryStore, Report,
     SpaceKeyState, SpaceWatch,
@@ -158,8 +162,8 @@ fn deploy(server: &Db, app: &LoadedApp) -> BundleId {
 /// linked to the server pinned to that file's bundle.
 struct Device {
     who: AuthorSubject,
-    client: E2eeClient,
-    db: Db,
+    client: Rc<E2eeClient>,
+    db: Rc<Db>,
     link: Option<jazz::db::Upstream>,
     session: SubscriberId,
 }
@@ -187,15 +191,15 @@ fn device(server: &Db, who: AuthorSubject, app: &str, bundle: BundleId, node: u8
     .with_e2ee(client.hooks());
     let db = block_on(Db::open(config)).unwrap();
     let features = jazz::wire::FEATURE_NONE;
-    let (link, session, _) = link_pinned_with(&db, server, who, bundle, None, features);
+    let (link, session, _) = link_pinned_with(&db, server, who, bundle, None, features, None);
     pump(server, &db);
     assert!(block_on(client.prepare(&db)).unwrap());
     let status = drive(server, &[&db], client.ensure_account(&db)).unwrap();
     assert_eq!(status, AccountStatus::Active);
     Device {
         who,
-        client,
-        db,
+        client: Rc::new(client),
+        db: Rc::new(db),
         link: Some(link),
         session,
     }
@@ -317,8 +321,8 @@ impl Device {
 
     /// Delivers `room`'s key to its other members, returning how many.
     fn deliver(&self, server: &Db, others: &[&Device], room: uuid::Uuid) -> usize {
-        let mut dbs = vec![&self.db];
-        dbs.extend(others.iter().map(|device| &device.db));
+        let mut dbs: Vec<&Db> = vec![&self.db];
+        dbs.extend(others.iter().map(|device| &*device.db));
         drive(
             server,
             &dbs,
@@ -567,6 +571,14 @@ fn deploy_rules(server: &Db, update: &str, delete: &str) -> BundleId {
     deploy(server, &app)
 }
 
+/// What a server that names no permissions sends.
+fn unnamed(mut message: SyncMessage) -> SyncMessage {
+    if let SyncMessage::Welcome { context, .. } = &mut message {
+        *context = None;
+    }
+    message
+}
+
 impl Device {
     /// The connection ends and comes back pinned to `bundle`, the app open
     /// all the while.
@@ -577,14 +589,35 @@ impl Device {
         claims: Option<BTreeMap<String, Value>>,
     ) {
         self.client.set_online(false);
+        self.relink(server, bundle, claims, true);
+        pump(server, &self.db);
+        self.client.set_online(true);
+    }
+
+    /// A new connection in place of this device's, whose server names its
+    /// permissions if `named`, and the frames it carries: nothing arrived
+    /// on it yet.
+    fn relink(
+        &mut self,
+        server: &Db,
+        bundle: BundleId,
+        claims: Option<BTreeMap<String, Value>>,
+        named: bool,
+    ) -> Rc<RefCell<Vec<u8>>> {
         drop(self.link.take());
         server.disconnect_subscriber(self.session);
         let features = jazz::wire::FEATURE_TYPED_ERROR_REASON;
-        let (link, session, _) =
-            link_pinned_with(&self.db, server, self.who, bundle, claims, features);
+        let (link, session, wire) = link_pinned_with(
+            &self.db,
+            server,
+            self.who,
+            bundle,
+            claims,
+            features,
+            (!named).then_some(unnamed as Rewrite),
+        );
         (self.link, self.session) = (Some(link), session);
-        pump(server, &self.db);
-        self.client.set_online(true);
+        wire
     }
 
     /// One pass over the spaces with keys to deliver or rows to repair:
@@ -654,7 +687,17 @@ fn stuck_note() -> (Db, Device, Device, uuid::Uuid, BundleId) {
 /// ```
 #[test]
 fn an_open_app_repairs_its_rows_once_new_permissions_allow_it() {
+    use jazz_e2ee_client::RepairState::{Refused, Repaired};
     let (server, alice, mut bob, room, first) = stuck_note();
+    let reports = observe_reports(&bob.client);
+    let told = || -> Vec<jazz_e2ee_client::RepairState> {
+        let reports = reports.borrow();
+        let repair = |report: &Report| match report {
+            Report::RowUnreadableToOthers { repair, .. } => Some(*repair),
+            _ => None,
+        };
+        reports.iter().filter_map(repair).collect()
+    };
     assert!(bob.refused_in_a_pass(&server));
     assert!(!bob.refused_in_a_pass(&server));
     bob.reconnect(&server, first, None);
@@ -670,6 +713,7 @@ fn an_open_app_repairs_its_rows_once_new_permissions_allow_it() {
         assert!(!bob.refused_in_a_pass(&server), "refused under both");
     }
     assert_eq!(alice.read(&server, room), vec![text("from alice")]);
+    assert_eq!(told(), [Refused], "told once");
 
     let third = deploy_rules(&server, creator, creator);
     bob.reconnect(&server, third, None);
@@ -677,27 +721,238 @@ fn an_open_app_repairs_its_rows_once_new_permissions_allow_it() {
     let both = vec![text("from alice"), text("stuck")];
     assert_eq!(alice.read(&server, room), both);
     assert_eq!(bob.read(&server, room), both);
+    assert_eq!(told(), [Refused, Repaired], "and that it no longer holds");
 }
 
 /// Contract: a connection whose permissions or claims are other ones each
-/// time it comes back cannot keep a refused repair going: eight refusals in
-/// a run, and the passes stop trying. An explicit call still does.
+/// time it comes back cannot keep a refused repair going: after eight
+/// refusals the passes try again only ten minutes after the last. Nor do
+/// such claims use the tries up: permissions that allow the repair are
+/// found then. An explicit call never waits.
 #[test]
-fn a_refused_repair_is_tried_a_bounded_number_of_times() {
-    let (server, _alice, mut bob, room, bundle) = stuck_note();
-    let refused = (0..12)
-        .filter(|turn| {
-            let claims = BTreeMap::from([("turn".to_owned(), text(&turn.to_string()))]);
-            bob.reconnect(&server, bundle, Some(claims));
-            bob.refused_in_a_pass(&server)
-        })
-        .count();
-    assert_eq!(refused, 8);
+fn changing_claims_neither_loop_a_refused_repair_nor_end_it() {
+    let (server, alice, mut bob, room, bundle) = stuck_note();
+    bob.client.advance_settle_clock(Duration::ZERO);
+    let claims = |turn: usize| {
+        let turn = text(&turn.to_string());
+        Some(BTreeMap::from([("turn".to_owned(), turn)]))
+    };
+    let refused = |bob: &mut Device, turns: std::ops::Range<usize>| {
+        turns
+            .filter(|turn| {
+                bob.reconnect(&server, bundle, claims(*turn));
+                bob.refused_in_a_pass(&server)
+            })
+            .count()
+    };
+    assert_eq!(refused(&mut bob, 0..12), 8);
     let address = bob.address(room);
-    let explicit = drive(
-        &server,
-        &[&bob.db],
-        bob.client.repair_space(&bob.db, &address),
-    );
-    assert!(explicit.is_err());
+    let explicit = bob.client.repair_space(&bob.db, &address);
+    assert!(drive(&server, &[&bob.db], explicit).is_err());
+
+    let minute = Duration::from_secs(60);
+    bob.client.advance_settle_clock(9 * minute);
+    assert_eq!(refused(&mut bob, 12..14), 0);
+    bob.client.advance_settle_clock(minute);
+    // The first pass after a wait may only check the room's key again.
+    assert_eq!(refused(&mut bob, 14..18), 1, "one more after ten minutes");
+
+    let creator = "$createdBy.account = session.user";
+    let allowed = deploy_rules(&server, creator, creator);
+    bob.reconnect(&server, allowed, claims(18));
+    assert!(!bob.refused_in_a_pass(&server));
+    assert_eq!(alice.read(&server, room).len(), 1, "it waits");
+    bob.client.advance_settle_clock(10 * minute);
+    for _ in 0..2 {
+        assert!(!bob.refused_in_a_pass(&server));
+    }
+    assert_eq!(alice.read(&server, room).len(), 2);
+}
+
+/// Contract: a repair refused under known permissions is not tried again
+/// over a connection whose server names none: it could be the same ones.
+#[test]
+fn a_refused_repair_waits_while_the_permissions_are_unknown() {
+    let (server, _alice, mut bob, _room, bundle) = stuck_note();
+    assert!(bob.refused_in_a_pass(&server));
+    bob.client.set_online(false);
+    bob.relink(&server, bundle, None, false);
+    pump(&server, &bob.db);
+    assert_eq!(bob.db.upstream_context(), None);
+    bob.client.set_online(true);
+    assert!(!bob.refused_in_a_pass(&server));
+}
+
+/// Contract: a refusal that the client takes in after the permissions
+/// changed counts for the ones the attempt began under, however far the
+/// attempt was: the next pass repairs the row.
+#[test]
+fn a_refusal_taken_in_after_new_permissions_counts_for_the_old_ones() {
+    let creator = "$createdBy.account = session.user";
+    let mut late = 0;
+    for steps in 0..12 {
+        let (server, alice, mut bob, room, _) = stuck_note();
+        let allowed = deploy_rules(&server, creator, creator);
+        let (client, db) = (Rc::clone(&bob.client), Rc::clone(&bob.db));
+        let mut pass = Box::pin(client.deliver_keys(&db));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut poll = || pass.as_mut().poll(&mut cx);
+        let mut ended = None;
+        for _ in 0..steps {
+            if let std::task::Poll::Ready(done) = poll() {
+                ended = Some(done);
+                break;
+            }
+            pump(&server, &db);
+        }
+        if ended.is_some() {
+            break;
+        }
+        // The client was never told that it was offline in between.
+        bob.relink(&server, allowed, None, true);
+        pump(&server, &db);
+        let done = drive(&server, &[&db], std::future::poll_fn(|_| poll())).unwrap();
+        late += usize::from(done.iter().any(|(_, result)| result.is_err()));
+        assert!(!bob.refused_in_a_pass(&server));
+        assert_eq!(alice.read(&server, room).len(), 2, "after {steps} steps");
+    }
+    assert!(late > 0, "no attempt was refused after the change");
+}
+
+/// An app that runs with a device and has a room open. Like the real hosts
+/// it ticks and drives only when frames arrive or its runtime asks.
+struct OpenApp {
+    runtime: Rc<Encryption>,
+    device: Device,
+    asked: Rc<Cell<bool>>,
+    wire: Rc<RefCell<Vec<u8>>>,
+}
+
+impl OpenApp {
+    fn new(device: Device, room: uuid::Uuid) -> Self {
+        // Time passes only where the test says so.
+        device.client.advance_settle_clock(Duration::ZERO);
+        let store = Rc::new(JsStore::default());
+        let asked = Rc::new(Cell::new(true));
+        let ask = Rc::clone(&asked);
+        store.set_wake(Box::new(move || ask.set(true)));
+        let built = Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&device.client),
+            reports: Rc::default(),
+        };
+        let runtime = Encryption::new(built, store, Rc::clone(&device.db));
+        runtime.use_space(true, "rooms".to_owned(), room.to_string());
+        Self {
+            runtime,
+            device,
+            asked,
+            wire: Rc::default(),
+        }
+    }
+
+    /// The connection comes back pinned to `bundle`: what follows (see
+    /// [`OpenApp::rest`]).
+    fn reconnect(&mut self, server: &Db, bundle: BundleId) -> Vec<&'static str> {
+        self.runtime.set_online(false);
+        self.wire = self.device.relink(server, bundle, None, true);
+        self.runtime.set_online(true);
+        self.device.client.take_work_for_test();
+        self.rest(server)
+    }
+
+    /// Everything still to do happens, the waits of retries included: the
+    /// passes and background steps the runtime ran.
+    fn rest(&self, server: &Db) -> Vec<&'static str> {
+        for _ in 0..4 {
+            self.settle(server);
+            let wait = Duration::from_secs(10);
+            self.device.client.advance_settle_clock(wait);
+            self.asked.set(true);
+        }
+        let work = self.device.client.take_work_for_test();
+        work.into_iter().map(|(kind, _)| kind).collect()
+    }
+
+    fn settle(&self, server: &Db) {
+        let mut seen = 0;
+        for _ in 0..500 {
+            block_on(server.tick()).unwrap();
+            let arrived = self.wire.borrow().len() > seen;
+            if !self.asked.replace(false) && !arrived {
+                assert_eq!(self.runtime.state()["stage"], "idle");
+                return;
+            }
+            block_on(self.device.db.tick()).unwrap();
+            seen = self.wire.borrow().len();
+            self.runtime.drive();
+        }
+        panic!("it never rests: {}", self.runtime.state());
+    }
+}
+
+/// Contract: the same for a room the app has open, whose key watch covers
+/// it, with the app's own runtime doing the work. A reconnect with no
+/// refused repair to try again adds no pass over the room.
+///
+/// ```text
+/// bob's app, the room open: repair ✗ refused
+/// reconnects: the same permissions      ─► no work for the room
+///             others that still refuse  ─► one try; again: no work
+///             ones that allow it        ─► repaired, alice reads it
+///             the same again            ─► no work for the room
+/// ```
+#[test]
+fn a_running_app_repairs_an_open_room_once_new_permissions_allow_it() {
+    use jazz_e2ee_client::RepairState::{Refused, Repaired};
+    let (server, alice, bob, room, first) = stuck_note();
+    let mut app = OpenApp::new(bob, room);
+    let reports = observe_reports(&app.device.client);
+    let refusals = || {
+        let reports = reports.borrow();
+        let failed = |report: &&Report| matches!(report, Report::DeliveryFailed { .. });
+        reports.iter().filter(failed).count()
+    };
+    let told = || -> Vec<jazz_e2ee_client::RepairState> {
+        let reports = reports.borrow();
+        let repair = |report: &Report| match report {
+            Report::RowUnreadableToOthers { repair, .. } => Some(*repair),
+            _ => None,
+        };
+        reports.iter().filter_map(repair).collect()
+    };
+    app.reconnect(&server, first);
+    assert_eq!(told(), [Refused], "refused at the start");
+    let before = refusals();
+    let none: [&str; 0] = [];
+    assert_eq!(app.reconnect(&server, first), none);
+
+    let creator = "$createdBy.account = session.user";
+    let second = deploy_rules(&server, "false", creator);
+    assert!(app.reconnect(&server, second).contains(&"background"));
+    assert_eq!(refusals(), before + 1, "new permissions: one try");
+    for bundle in [second, first, second] {
+        assert_eq!(app.reconnect(&server, bundle), none);
+    }
+    assert_eq!(refusals(), before + 1);
+    assert_eq!(alice.read(&server, room), vec![text("from alice")]);
+
+    // After a pause the client checks the room's key first.
+    let hour = Duration::from_secs(3_600);
+    app.device.client.advance_settle_clock(hour);
+    let third = deploy_rules(&server, creator, creator);
+    // The row cannot be repaired yet: that is no try, and it stays due.
+    app.device.client.hold_repair_of_for_test(Some("notes"));
+    assert!(app.reconnect(&server, third).contains(&"background"));
+    assert_eq!(told(), [Refused]);
+    app.device.client.hold_repair_of_for_test(None);
+    app.rest(&server);
+    assert_eq!(refusals(), before + 1);
+    assert_eq!(told(), [Refused, Repaired]);
+    let both = vec![text("from alice"), text("stuck")];
+    assert_eq!(alice.read(&server, room), both);
+    for bundle in [third, first] {
+        assert_eq!(app.reconnect(&server, bundle), none, "nothing to repair");
+    }
+    app.runtime.stop();
 }

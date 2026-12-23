@@ -19,7 +19,7 @@
 //! rows the authority has not accepted yet) does nothing and is tried again
 //! at the next natural moment.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jazz::db::{Db, ErrorCode, ReadOpts, ReadTier, Reason};
 use jazz::e2ee::{E2eeRefusal, SpaceAddress as DbSpaceAddress};
@@ -31,10 +31,10 @@ use jazz_e2ee::protocol::content::{KeyMark, WriteChoice};
 use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz_e2ee::protocol::space::members::DELIVERY_BATCH;
 
-use super::{ATTEMPTS, protocol_address};
+use super::{ATTEMPTS, BackgroundSpace, protocol_address};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
-use crate::state::{Collector, Repairable};
+use crate::state::{RepairRefusals, RepairState, Repairable};
 
 /// Rows one repair transaction reads and rewrites (protocol §3.2).
 const REPAIR_BATCH: usize = DELIVERY_BATCH;
@@ -43,49 +43,58 @@ const REPAIR_BATCH: usize = DELIVERY_BATCH;
 /// server that keeps changing the rows cannot keep a repair busy forever.
 const ROUNDS: usize = 20;
 
-/// Refusals after which the natural moments leave a table alone for the rest
-/// of the run, whatever the connection's permissions: a bound, so permissions
-/// or claims that keep changing cannot keep asking.
+/// Refusals, each under another context, after which the natural moments
+/// wait [`REFUSED_WAIT`] before they try a table under one more: claims that
+/// differ in every token cannot keep asking, nor use up the tries for good.
 const REFUSALS: usize = 8;
 
-/// The collector of one repair read: registered for the duration of the
-/// read (the hooks note into every open collector), and removed when the read
-/// is done, however it ends.
-struct Collecting<'a> {
-    shared: &'a crate::state::Shared,
-    id: uuid::Uuid,
-    notes: Collector,
-}
+/// See [`REFUSALS`].
+const REFUSED_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
-impl<'a> Collecting<'a> {
-    fn start(shared: &'a crate::state::Shared) -> Self {
-        let id = uuid::Uuid::new_v4();
-        let notes = Collector::default();
-        shared.collectors.borrow_mut().insert(id, notes.clone());
-        Self { shared, id, notes }
-    }
+/// Refusals that one attempt on a table spends on finding which rows of a
+/// refused batch the authority accepts, halving it each time: enough for a
+/// few refused rows among many. The rows still together after that count as
+/// refused.
+const SPLITS: usize = 64;
 
-    fn take(&self) -> Repairable {
-        std::mem::take(&mut *self.notes.borrow_mut())
-    }
-}
-
-impl Drop for Collecting<'_> {
-    fn drop(&mut self) {
-        self.shared.collectors.borrow_mut().remove(&self.id);
+impl RepairRefusals {
+    /// When the natural moments may repair the table again under `context`:
+    /// never under one it was refused under, nor while it is unknown.
+    fn retry_at(&self, context: Option<[u8; 32]>) -> Option<web_time::Instant> {
+        if context.is_none() || self.contexts.contains(&context) {
+            return None;
+        }
+        let wait = if self.contexts.len() < REFUSALS {
+            std::time::Duration::ZERO
+        } else {
+            REFUSED_WAIT
+        };
+        Some(self.last + wait)
     }
 }
 
 impl E2eeClient {
     /// Whether this device holds a key of `space` that is `refused`.
     pub(crate) fn holds_refused_key(&self, space: &SpaceAddress) -> bool {
+        self.holds_marked_key(space, |mark| *mark == KeyMark::Refused)
+    }
+
+    /// Whether this device holds a key of `space` that is `refused`, or may
+    /// be: one whose creation is not settled.
+    pub(crate) fn may_need_repair(&self, space: &SpaceAddress) -> bool {
+        self.holds_marked_key(space, |mark| {
+            matches!(mark, KeyMark::Refused | KeyMark::Unpublished { .. })
+        })
+    }
+
+    fn holds_marked_key(&self, space: &SpaceAddress, marked: impl Fn(&KeyMark) -> bool) -> bool {
         self.shared
             .keys
             .borrow()
             .held
             .roots_of(space)
             .iter()
-            .any(|held| held.held().any(|(_, mark)| *mark == KeyMark::Refused))
+            .any(|held| held.held().any(|(_, mark)| marked(mark)))
     }
 
     /// Rewrites, under the space's real key, the cells of `space` that this
@@ -96,12 +105,12 @@ impl E2eeClient {
     /// rewrite; only cells that still name the losing epoch are written. It
     /// waits, returning what it has written so far, while the device holds no
     /// real key of the space, while the authority has not accepted a row
-    /// yet, or while it is offline. If the authority refuses the rewrite in a
-    /// table (the device may not update the rows it wrote: the application's
-    /// rules decide) the space's other tables are repaired all the same, the
-    /// natural moments leave that table alone until the connection comes back
-    /// under other permissions, and this call, which always attempts every
-    /// table, returns the refusal. How many rows it rewrote.
+    /// yet, or while it is offline. If the authority refuses the rewrite of a
+    /// row (the device may not update a row it wrote: the application's rules
+    /// decide) the space's other rows and tables are repaired all the same,
+    /// the natural moments leave that table alone until the connection comes
+    /// back under other permissions, and this call, which always attempts
+    /// every table, returns the refusal. How many rows it rewrote.
     pub async fn repair_space(
         &self,
         db: &Db,
@@ -115,8 +124,10 @@ impl E2eeClient {
     }
 
     /// Repairs `tables` of `space`, each by itself: one whose rows cannot be
-    /// rewritten now, or whose rewrite the authority refuses, is left out of
-    /// the rest of the call, which returns the last refusal at its end.
+    /// rewritten now is left out of the rest of the call, and so is a row
+    /// whose rewrite the authority refuses. The call returns the last
+    /// refusal at its end. The app is told of the rows no other device can
+    /// read, and of those it was told of and that now are repaired.
     async fn repair(
         &self,
         db: &Db,
@@ -129,13 +140,22 @@ impl E2eeClient {
         }
         let mut written = 0;
         let mut refusal = None;
+        let mut refused: BTreeMap<String, BTreeSet<RowUuid>> = BTreeMap::new();
+        let mut splits: BTreeMap<String, usize> = BTreeMap::new();
         for _ in 0..ROUNDS {
             // Without a real key the rewrite would be refused: wait.
             let ready = {
                 let keys = self.shared.keys.borrow();
                 matches!(keys.held.write_key(space, false), WriteChoice::Key(_))
             };
-            if !ready || !self.shared.keys.borrow().online {
+            if !ready {
+                for table in &tables {
+                    self.tell_unreadable_to_others(db, space, table, RepairState::WaitingForKey)
+                        .await;
+                }
+                break;
+            }
+            if !self.shared.keys.borrow().online {
                 break;
             }
             // A rewrite seals like any write: a space whose mark this runtime
@@ -145,13 +165,27 @@ impl E2eeClient {
             if unevaluated {
                 self.make_ready(db, space, None, None).await?;
             }
-            let found = self.repairable_rows(db, space, &tables).await?;
-            if found.is_empty() {
+            let mut found = self.repairable_rows(db, space, &tables).await?;
+            // Nothing left to repair there: no refusal to try again.
+            self.shared
+                .keys
+                .borrow_mut()
+                .repair_refused
+                .retain(|(of, table), _| {
+                    of != space || !tables.contains(table) || found.contains_key(table)
+                });
+            for (table, rows) in &mut found {
+                if let Some(refused) = refused.get(table) {
+                    rows.retain(|row| !refused.contains(row));
+                }
+            }
+            if found.values().all(Vec::is_empty) {
                 break;
             }
             let mut progressed = false;
             for (table, rows) in found {
-                for batch in rows.chunks(REPAIR_BATCH) {
+                let mut batches: Vec<&[RowUuid]> = rows.chunks(REPAIR_BATCH).rev().collect();
+                while let Some(batch) = batches.pop() {
                     // Before the attempt: a refusal that arrives after the
                     // permissions changed counts for the ones before.
                     let context = db.upstream_context();
@@ -163,9 +197,13 @@ impl E2eeClient {
                         }))
                         .await
                     {
-                        Ok(count) => {
-                            written += count;
-                            progressed |= count > 0;
+                        Ok(rewritten) => {
+                            written += rewritten.len();
+                            progressed |= !rewritten.is_empty();
+                            // Offline since: not known to be accepted.
+                            if self.shared.keys.borrow().online {
+                                self.shared.rows_repaired(space, &table, rewritten);
+                            }
                         }
                         // Rows not accepted yet, or a key still to come:
                         // the table waits for the next natural moment.
@@ -177,22 +215,39 @@ impl E2eeClient {
                             break;
                         }
                         // The authority refuses the rewrite: this device may
-                        // not update the rows it wrote. The natural moments
-                        // leave this table alone under these permissions; an
-                        // explicit call attempts again.
+                        // not update a row it wrote. One such row refuses
+                        // its whole transaction, so the others are tried
+                        // without it. The natural moments leave this table
+                        // alone under these permissions; an explicit call
+                        // attempts again.
                         Err(ClientError::Database(error))
                             if error.reason == Some(Reason::AuthorizationDenied) =>
                         {
-                            self.shared
-                                .keys
-                                .borrow_mut()
-                                .repair_refused
-                                .entry((space.clone(), table.clone()))
-                                .or_default()
-                                .insert(context);
                             refusal = Some(error);
-                            tables.retain(|other| *other != table);
-                            break;
+                            {
+                                let now = self.shared.now();
+                                let mut keys = self.shared.keys.borrow_mut();
+                                let refusals = keys
+                                    .repair_refused
+                                    .entry((space.clone(), table.clone()))
+                                    .or_insert_with(|| RepairRefusals {
+                                        contexts: BTreeSet::new(),
+                                        last: now,
+                                    });
+                                refusals.contexts.insert(context);
+                                refusals.last = now;
+                                // The connection may be under another
+                                // context by now: due under that one again.
+                                keys.repair_queued.remove(&(space.clone(), table.clone()));
+                            }
+                            let splits = splits.entry(table.clone()).or_default();
+                            if batch.len() > 1 && *splits < SPLITS {
+                                *splits += 1;
+                                let (first, second) = batch.split_at(batch.len() / 2);
+                                batches.extend([second, first]);
+                            } else {
+                                refused.entry(table.clone()).or_default().extend(batch);
+                            }
                         }
                         Err(error) => return Err(error),
                     }
@@ -202,6 +257,9 @@ impl E2eeClient {
                 break;
             }
         }
+        for (table, rows) in &refused {
+            self.tell_refused(db, space, table, rows).await;
+        }
         match refusal {
             Some(error) => Err(ClientError::Database(error)),
             None => Ok(written),
@@ -210,8 +268,8 @@ impl E2eeClient {
 
     /// [`E2eeClient::repair_space`] for the natural moments: a table whose
     /// repair the authority refused is tried again once under each other
-    /// context the connection comes back under, at most [`REFUSALS`] times
-    /// in a run.
+    /// context the connection comes back under, and less often after
+    /// [`REFUSALS`] of them.
     pub(crate) async fn repair_auto(
         &self,
         db: &Db,
@@ -220,19 +278,125 @@ impl E2eeClient {
         let mut tables = self.tables_of(space);
         {
             let keys = self.shared.keys.borrow();
-            let context = db.upstream_context();
+            let (context, now) = (db.upstream_context(), self.shared.now());
             tables.retain(|table| {
                 keys.repair_refused
                     .get(&(space.clone(), table.clone()))
-                    .is_none_or(|refused| {
-                        context.is_some() && !refused.contains(&context) && refused.len() < REFUSALS
-                    })
+                    .is_none_or(|refused| refused.retry_at(context).is_some_and(|at| at <= now))
             });
         }
         if tables.is_empty() {
             return Ok(0);
         }
+        // A creation refused since the last write is settled here: the app
+        // may not write to the space again.
+        self.settle_creations(db, space, None).await?;
         self.repair(db, space, tables).await
+    }
+
+    /// The tables whose refused repair may be tried again under the
+    /// connection's context, each with when, and that context: the watch
+    /// does not serve their spaces when nothing in them changed. It reads
+    /// memory only, and nothing at all while no repair was refused, so the
+    /// runtime asks every turn: the context is known only once the server's
+    /// `Welcome` arrives, after the reconnect.
+    fn repair_retries(&self, db: &Db) -> Vec<((SpaceAddress, String), web_time::Instant)> {
+        let keys = self.shared.keys.borrow();
+        if keys.repair_refused.is_empty() || !keys.online {
+            return Vec::new();
+        }
+        let context = db.upstream_context();
+        keys.repair_refused
+            .iter()
+            .filter(|(table, _)| {
+                context.is_none() || keys.repair_queued.get(*table) != context.as_ref()
+            })
+            .filter_map(|(table, refused)| Some((table.clone(), refused.retry_at(context)?)))
+            .collect()
+    }
+
+    /// Whether a refused repair may be tried again now.
+    pub(crate) fn repair_due(&self, db: &Db) -> bool {
+        let now = self.shared.now();
+        self.repair_retries(db).iter().any(|(_, at)| *at <= now)
+    }
+
+    /// Whether a table of `space` with a refused repair, due again under
+    /// the connection's context, was neither repaired nor refused since.
+    pub(crate) fn repair_untried(&self, db: &Db, space: &SpaceAddress) -> bool {
+        let (context, now) = (db.upstream_context(), self.shared.now());
+        let keys = self.shared.keys.borrow();
+        keys.repair_refused.iter().any(|((of, _), refused)| {
+            of == space && refused.retry_at(context).is_some_and(|at| at <= now)
+        })
+    }
+
+    /// When the next refused repair may be tried again, if after now: the
+    /// runtime wakes then.
+    pub(crate) fn next_repair_retry(&self, db: &Db) -> Option<web_time::Instant> {
+        let now = self.shared.now();
+        let retries = self.repair_retries(db).into_iter();
+        retries.map(|(_, at)| at).filter(|at| *at > now).min()
+    }
+
+    /// The spaces with a refused repair that may be tried again now, for
+    /// the background pass: each table counts once per context.
+    pub(crate) fn take_due_repairs(&self, db: &Db) -> Vec<BackgroundSpace> {
+        let Some(context) = db.upstream_context() else {
+            return Vec::new();
+        };
+        let now = self.shared.now();
+        let mut spaces = BTreeSet::new();
+        for (table, at) in self.repair_retries(db) {
+            if at <= now {
+                spaces.insert(table.0.clone());
+                let mut keys = self.shared.keys.borrow_mut();
+                keys.repair_queued.insert(table, context);
+            }
+        }
+        let step = |space| BackgroundSpace {
+            space,
+            held: true,
+            newer: false,
+        };
+        spaces.into_iter().map(step).collect()
+    }
+
+    /// Tells the app which rows of `table` in `space` no other device can
+    /// read, once per row and `repair` while the client runs. A failed read
+    /// of the store tells nothing: the next natural moment reads it again.
+    async fn tell_unreadable_to_others(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        table: &str,
+        repair: RepairState,
+    ) {
+        let Ok(noted) = self.noted_rows(db, space, table).await else {
+            return;
+        };
+        for ((_, row), (_, columns)) in noted {
+            self.shared
+                .row_unreadable_to_others(space, table, row, columns, repair);
+        }
+    }
+
+    /// Tells the app the rows of `table` whose repair was refused.
+    async fn tell_refused(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        table: &str,
+        rows: &BTreeSet<RowUuid>,
+    ) {
+        let Ok(mut noted) = self.noted_rows(db, space, table).await else {
+            return;
+        };
+        noted.retain(|(_, row), _| rows.contains(row));
+        for ((_, row), (_, columns)) in noted {
+            self.shared
+                .row_unreadable_to_others(space, table, row, columns, RepairState::Refused);
+        }
     }
 
     /// The query for the rows of `table` that belong to `space`.
@@ -260,24 +424,31 @@ impl E2eeClient {
     ) -> Result<BTreeMap<String, Vec<RowUuid>>, ClientError> {
         let mut found: BTreeMap<String, Vec<RowUuid>> = BTreeMap::new();
         for table in tables {
-            let collector = Collecting::start(&self.shared);
-            let prepared = db.prepare_query(&self.rows_of_space(table, space)?)?;
-            db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly))
-                .await?;
-            let noted = collector.take();
-            let mut rows: Vec<RowUuid> = noted
-                .into_iter()
-                .filter(|((noted_table, _), (noted_space, _))| {
-                    noted_table == table && noted_space == space
-                })
-                .map(|((_, row), _)| row)
-                .collect();
-            rows.sort();
+            let noted = self.noted_rows(db, space, table).await?;
+            let rows: Vec<RowUuid> = noted.into_keys().map(|(_, row)| row).collect();
             if !rows.is_empty() {
                 found.insert(table.clone(), rows);
             }
         }
         Ok(found)
+    }
+
+    /// The rows of `table` in `space` with a cell under a refused creation's
+    /// key, each with those columns, as this device's own store shows them.
+    async fn noted_rows(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+        table: &str,
+    ) -> Result<Repairable, ClientError> {
+        let prepared = db.prepare_query(&self.rows_of_space(table, space)?)?;
+        let read = db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly));
+        let (read, mut noted) = self.shared.repairable.during(read).await;
+        read?;
+        noted.retain(|(noted_table, _), (noted_space, _)| {
+            noted_table == table && noted_space == space
+        });
+        Ok(noted)
     }
 
     async fn repair_step(
@@ -287,19 +458,28 @@ impl E2eeClient {
         space: &SpaceAddress,
         table: &str,
         rows: &[RowUuid],
-    ) -> Result<usize, ClientError> {
+    ) -> Result<Vec<(RowUuid, BTreeSet<String>)>, ClientError> {
+        #[cfg(any(test, feature = "testing"))]
+        if self.shared.member_watch.borrow().repair_waits.as_deref() == Some(table) {
+            let why = "the test keeps this table's rows from being accepted";
+            return Err(jazz::db::Error::new(ErrorCode::NotObserved, why).into());
+        }
         let ids: Vec<Operand> = rows
             .iter()
             .map(|row| Operand::Literal(Value::Uuid(row.0)))
             .collect();
-        let collector = Collecting::start(&self.shared);
         let query = self
             .rows_of_space(table, space)?
             .filter(Predicate::In(Operand::Column("id".to_owned()), ids));
         let prepared = db.prepare_query(&query)?;
-        let read = db.tx_ref(tx).ledger_read(&prepared).await?;
-        let noted = collector.take();
-        let mut rewritten = 0;
+        let read = db.tx_ref(tx);
+        let (read, noted) = self
+            .shared
+            .repairable
+            .during(read.ledger_read(&prepared))
+            .await;
+        let read = read?;
+        let mut rewritten = Vec::new();
         for (row, _) in &read.rows {
             let uuid = row.row_uuid();
             let Some((_, columns)) = noted.get(&(table.to_owned(), uuid)) else {
@@ -317,12 +497,12 @@ impl E2eeClient {
             db.tx_ref(tx)
                 .update(table, uuid, cells, Default::default())
                 .await?;
-            rewritten += 1;
+            rewritten.push((uuid, columns.clone()));
         }
         // Rewritten but not seen accepted before the client went offline:
         // counted, as the rewrite reaches the authority with the next
         // connection; a later repair reads the rows again.
-        if rewritten > 0 {
+        if !rewritten.is_empty() {
             self.publish_unless_offline(db, tx).await?;
         }
         Ok(rewritten)

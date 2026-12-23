@@ -1468,6 +1468,14 @@ impl E2eeClient {
             space.map(crate::state::unchecked_address);
     }
 
+    /// Makes a repair of `table` find rows the authority has not accepted
+    /// yet (`None`: no table).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hold_repair_of_for_test(&self, table: Option<&str>) {
+        self.shared.member_watch.borrow_mut().repair_waits = table.map(str::to_owned);
+    }
+
     /// Queues `rows` rows of `table` in `space` left out for want of
     /// version `epoch_id`, as reads would.
     #[doc(hidden)]

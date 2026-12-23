@@ -187,6 +187,17 @@ pub enum Report {
         space: DbSpaceAddress,
         reason: String,
     },
+    /// A row whose `columns` this device wrote under the key of a creation
+    /// that did not become the space's (protocol §3.2), so that no other
+    /// device can read them. Told once per row and [`RepairState`] while the
+    /// client runs, and again after a restart if it still holds.
+    RowUnreadableToOthers {
+        table: String,
+        id: RowUuid,
+        columns: Vec<String>,
+        space: DbSpaceAddress,
+        repair: RepairState,
+    },
     /// Compaction retained deliveries because a recipient's account history
     /// could not be evaluated. Reported once per space and protocol reason.
     CompactionSkipped {
@@ -273,6 +284,42 @@ pub enum Report {
     },
 }
 
+/// The refusals of one table's repair in one space.
+#[derive(Debug)]
+pub(crate) struct RepairRefusals {
+    /// The connection contexts (`Db::upstream_context`: identity,
+    /// permissions, claims) it was refused under, `None` if unknown.
+    pub contexts: BTreeSet<Option<[u8; 32]>>,
+    /// When it was last refused.
+    pub last: web_time::Instant,
+}
+
+/// What the repair of a row only this device can read waits for (protocol
+/// §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairState {
+    /// The device holds no real key of the space yet: it rewrites the row
+    /// once it does.
+    WaitingForKey,
+    /// The authority refused the rewrite: the app's rules do not let this
+    /// account update the row. The device tries again after a restart, or
+    /// when its connection comes back under other permissions.
+    Refused,
+    /// Nothing: the row was told as one of the others while the client
+    /// runs, and is now encrypted under the space's key.
+    Repaired,
+}
+
+impl RepairState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitingForKey => "waiting-for-key",
+            Self::Refused => "refused",
+            Self::Repaired => "repaired",
+        }
+    }
+}
+
 /// A read left out a row because the version its cell names is not held:
 /// what the runtime needs to acquire it and then settle the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,8 +334,46 @@ pub(crate) struct Missing {
 /// Cells to repair: by table and row, the row's space and its columns.
 pub(crate) type Repairable = BTreeMap<(String, RowUuid), (SpaceAddress, BTreeSet<String>)>;
 
-/// Where one repair read's notes of cells under a refused creation's key go.
-pub(crate) type Collector = std::rc::Rc<RefCell<Repairable>>;
+/// Collects the rows one repair read finds under a refused creation's key.
+/// The hooks note into it only while that read itself runs: any other read,
+/// even one that runs in between, may be of older data, whose rows a repair
+/// has since rewritten.
+#[derive(Default)]
+pub(crate) struct Collector(RefCell<Option<Repairable>>);
+
+impl Collector {
+    /// Runs `read`: its result, and what was noted while it ran.
+    pub(crate) async fn during<T>(&self, read: impl Future<Output = T>) -> (T, Repairable) {
+        let mut read = std::pin::pin!(read);
+        let mut found = Some(Repairable::new());
+        let result = std::future::poll_fn(|context| {
+            let outer = self.0.replace(found.take());
+            let polled = read.as_mut().poll(context);
+            found = self.0.replace(outer);
+            polled
+        })
+        .await;
+        (result, found.unwrap_or_default())
+    }
+
+    /// Notes that `column` of the row opened under a refused creation's key;
+    /// nothing outside a repair read.
+    pub(crate) fn note(&self, table: &str, row: RowUuid, space: &SpaceAddress, column: &str) {
+        let mut noted = self.0.borrow_mut();
+        let Some(found) = noted.as_mut() else {
+            return;
+        };
+        let key = (table.to_owned(), row);
+        if found.len() >= MAX_REPORTS && !found.contains_key(&key) {
+            return;
+        }
+        found
+            .entry(key)
+            .or_insert_with(|| (space.clone(), BTreeSet::new()))
+            .1
+            .insert(column.to_owned());
+    }
+}
 
 /// What identifies a report for deduplication (protocol §4.3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -631,13 +716,14 @@ pub(crate) struct KeyState {
     /// the read before a write: no removed device can hold its versions.
     pub(crate) space_removals: BTreeMap<SpaceAddress, bool>,
     /// Tables, by space, whose repair the authority refused (this device may
-    /// not update the rows it wrote), with each connection context
-    /// (`Db::upstream_context`: identity, permissions, claims) it was
-    /// refused under, `None` if unknown: the natural moments repair such a
-    /// table again only under a context it was not refused under, and go on
-    /// with the space's other tables; an explicit call always attempts
-    /// (protocol §3.2).
-    pub(crate) repair_refused: BTreeMap<(SpaceAddress, String), BTreeSet<Option<[u8; 32]>>>,
+    /// not update the rows it wrote): the natural moments repair such a
+    /// table again only under a connection context it was not refused
+    /// under, and go on with the space's other tables; an explicit call
+    /// always attempts (protocol §3.2).
+    pub(crate) repair_refused: BTreeMap<(SpaceAddress, String), RepairRefusals>,
+    /// The tables of `repair_refused` that the runtime handed to the
+    /// background pass, with the context it did so under: once each.
+    pub(crate) repair_queued: BTreeMap<(SpaceAddress, String), [u8; 32]>,
     /// Rotation attempts made during a host preparation (`Some` of its
     /// number), and grants that its next retry consumes when sealing (`None`).
     pub(crate) rotation_tried: BTreeSet<(Option<u64>, SpaceAddress)>,
@@ -1010,6 +1096,9 @@ pub(crate) struct MemberWatch {
     /// Tests: the background pass's step of this space waits forever.
     #[cfg(any(test, feature = "testing"))]
     pub hold_background_space: Option<SpaceAddress>,
+    /// Tests: a repair of this table finds rows not accepted yet.
+    #[cfg(any(test, feature = "testing"))]
+    pub repair_waits: Option<String>,
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
@@ -1378,9 +1467,8 @@ pub(crate) struct Shared {
     /// The core's stage version (`Db::encryption_stage_version`) when
     /// `classical_keys` was last taken; `None` before it was.
     pub(crate) classical_keys_version: std::cell::Cell<Option<u64>>,
-    /// The collectors of the repair reads in flight, each registered for the
-    /// duration of its read (protocol §3.2).
-    pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
+    /// What the repair read being polled now notes (protocol §3.2).
+    pub(crate) repairable: Collector,
     /// The number the next host write preparation takes.
     pub(crate) next_write: std::cell::Cell<u64>,
     /// The watch of the watched spaces' member accounts.
@@ -1451,7 +1539,7 @@ impl Shared {
             earlier_classical_keys: Default::default(),
             classical_keys_version: Default::default(),
             merges: Default::default(),
-            collectors: Default::default(),
+            repairable: Default::default(),
             next_write: Default::default(),
             member_watch: Default::default(),
             written: Default::default(),
@@ -1636,30 +1724,6 @@ impl Shared {
         }
     }
 
-    /// Notes that `column` of the row opened under a refused creation's key
-    /// in every repair read now open (none open: nothing is noted). A
-    /// repair takes from its own collector only what concerns the table,
-    /// space and rows it reads, so another read's notes change nothing.
-    pub(crate) fn note_repairable(
-        &self,
-        table: &str,
-        row: RowUuid,
-        space: &SpaceAddress,
-        column: &str,
-    ) {
-        for collector in self.collectors.borrow().values() {
-            let mut found = collector.borrow_mut();
-            if found.len() >= MAX_REPORTS && !found.contains_key(&(table.to_owned(), row)) {
-                continue;
-            }
-            found
-                .entry((table.to_owned(), row))
-                .or_insert_with(|| (space.clone(), BTreeSet::new()))
-                .1
-                .insert(column.to_owned());
-        }
-    }
-
     pub(crate) fn now(&self) -> web_time::Instant {
         self.held_clock
             .get()
@@ -1775,6 +1839,67 @@ impl Shared {
         }
     }
 
+    /// Tells the app that only this device can read a row, once per `repair`.
+    pub(crate) fn row_unreadable_to_others(
+        &self,
+        space: &SpaceAddress,
+        table: &str,
+        id: RowUuid,
+        columns: BTreeSet<String>,
+        repair: RepairState,
+    ) {
+        let key = unreadable_to_others_key(table, id, repair);
+        self.event(
+            key,
+            Report::RowUnreadableToOthers {
+                table: table.to_owned(),
+                id,
+                columns: columns.into_iter().collect(),
+                space: db_address(space),
+                repair,
+            },
+        );
+    }
+
+    /// Tells the app which of `rows`, now repaired, it was told only this
+    /// device can read.
+    pub(crate) fn rows_repaired(
+        &self,
+        space: &SpaceAddress,
+        table: &str,
+        rows: Vec<(RowUuid, BTreeSet<String>)>,
+    ) {
+        let mut told = Vec::new();
+        {
+            let mut published = self.published.borrow_mut();
+            let mut forgotten = BTreeSet::new();
+            for (id, columns) in rows {
+                let before = forgotten.len();
+                for repair in [RepairState::WaitingForKey, RepairState::Refused] {
+                    let key = unreadable_to_others_key(table, id, repair);
+                    if published.events.remove(&key) {
+                        forgotten.insert(key);
+                    }
+                }
+                if forgotten.len() > before {
+                    told.push(Report::RowUnreadableToOthers {
+                        table: table.to_owned(),
+                        id,
+                        columns: columns.into_iter().collect(),
+                        space: db_address(space),
+                        repair: RepairState::Repaired,
+                    });
+                }
+            }
+            if !forgotten.is_empty() {
+                published.event_order.retain(|key| !forgotten.contains(key));
+            }
+        }
+        if !told.is_empty() {
+            self.flush(told);
+        }
+    }
+
     pub(crate) fn conflicting_account_key(
         &self,
         key: &jazz_e2ee::protocol::account::NonDerivedSealingKey,
@@ -1803,6 +1928,15 @@ impl Shared {
             listener(report);
         }
     }
+}
+
+/// What makes a report of a row only this device can read the same event.
+fn unreadable_to_others_key(table: &str, id: RowUuid, repair: RepairState) -> String {
+    format!(
+        "row-unreadable-to-others:{}:{table}:{}",
+        repair.as_str(),
+        id.0
+    )
 }
 
 /// The core's form of a space address.
@@ -2765,5 +2899,44 @@ mod added_members_tests {
         assert_eq!(added.queued_order.len(), 3);
         assert!(matches!(added.rows[&row(1)].state, RowState::Settled(None)));
         assert_eq!(added.settled_order.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod collector_tests {
+    use super::*;
+
+    /// Contract: a repair read collects what is noted while it runs itself,
+    /// across its waits, and nothing another read notes in between, before
+    /// or after.
+    #[test]
+    fn a_repair_read_collects_only_its_own_notes() {
+        let collector = Collector::default();
+        let space = SpaceAddress {
+            scope_id: uuid::Uuid::nil().to_string(),
+            identifier: uuid::Uuid::nil().to_string(),
+        };
+        let row = |n: u128| RowUuid(uuid::Uuid::from_u128(n));
+        let note = |n| collector.note("notes", row(n), &space, "body");
+        note(1);
+        let mut read = std::pin::pin!(collector.during(async {
+            note(2);
+            let mut waited = false;
+            std::future::poll_fn(|_| match std::mem::replace(&mut waited, true) {
+                true => std::task::Poll::Ready(()),
+                false => std::task::Poll::Pending,
+            })
+            .await;
+            note(3);
+        }));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        note(4);
+        let std::task::Poll::Ready(((), noted)) = read.as_mut().poll(&mut context) else {
+            panic!("the read waits once");
+        };
+        note(5);
+        let rows: Vec<RowUuid> = noted.into_keys().map(|(_, row)| row).collect();
+        assert_eq!(rows, [row(2), row(3)]);
     }
 }

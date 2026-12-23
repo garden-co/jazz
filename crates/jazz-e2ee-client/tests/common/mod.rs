@@ -387,12 +387,13 @@ pub fn link_pinned(
     bundle: jazz::catalogue::BundleId,
 ) -> (Upstream, Rc<RefCell<Vec<u8>>>) {
     let features = jazz::wire::FEATURE_NONE;
-    let (link, _, wire) = link_pinned_with(client, server, who, bundle, None, features);
+    let (link, _, wire) = link_pinned_with(client, server, who, bundle, None, features, None);
     (link, wire)
 }
 
 /// [`link_pinned`] for a session with its own claims, over a link that
-/// negotiated `features`; the server's side of it too.
+/// negotiated `features`, `rewrite` changing what the server sends; the
+/// server's side of it too.
 pub fn link_pinned_with(
     client: &Db,
     server: &Db,
@@ -400,6 +401,7 @@ pub fn link_pinned_with(
     bundle: jazz::catalogue::BundleId,
     claims: Option<BTreeMap<String, Value>>,
     features: jazz::wire::WireFeatures,
+    rewrite: Option<Rewrite>,
 ) -> (Upstream, SubscriberId, Rc<RefCell<Vec<u8>>>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
@@ -418,7 +420,7 @@ pub fn link_pinned_with(
             inbound: up,
             wire: wire.clone(),
             refusals: None,
-            rewrite: None,
+            rewrite,
             features,
         }),
         who,
