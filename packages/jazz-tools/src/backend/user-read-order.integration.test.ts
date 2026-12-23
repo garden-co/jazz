@@ -90,6 +90,13 @@ async function held(open: () => Db): Promise<[Db, () => void, readonly Socket[]]
   return [db, () => own.forEach((client) => client.resume()), own];
 }
 
+/** A live read of `db`, once it has its first rows. */
+function following(db: Db): Promise<() => void> {
+  return new Promise((resolve) => {
+    const stop = db.subscribe(app.entries, () => resolve(() => stop()));
+  });
+}
+
 /** Enough round trips on `db`'s connection for whatever does not wait to have ended. */
 async function roundTrips() {
   const db = elsewhere.asBackend();
@@ -256,9 +263,7 @@ it("a write that takes long holds up other users for `waitMs` at most", async ()
 it("a write queued for a connection holds up no user who has one", async () => {
   await start({ max: 1, waitMs: LONG });
   const [alice, bob] = [user("alice"), user("bob")];
-  const opened = Promise.withResolvers<void>();
-  const stop = alice.subscribe(app.entries, () => opened.resolve());
-  await opened.promise;
+  const stop = await following(alice);
   bob.insert(app.entries, { title: "queued" });
   expect(await read(alice)).toEqual([]);
   stop();
@@ -267,9 +272,7 @@ it("a write queued for a connection holds up no user who has one", async () => {
 it("one who needs a connection too fails at the limit, as without the write", async () => {
   await start({ max: 1, waitMs: 1 });
   const [alice, bob, carol] = [user("alice"), user("bob"), user("carol")];
-  const opened = Promise.withResolvers<void>();
-  const stop = alice.subscribe(app.entries, () => opened.resolve());
-  await opened.promise;
+  const stop = await following(alice);
   bob.insert(app.entries, { title: "queued" });
   const failed = await read(carol).catch((error: unknown) => error);
   expect(isUserConnectionLimitError(failed)).toBe(true);

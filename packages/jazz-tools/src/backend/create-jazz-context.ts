@@ -376,6 +376,8 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
         this.isDisconnected ? undefined : parent.connections.admission(this, options),
       request: (keep) => parent.connections.request(this, keep),
     });
+    client.readAfter(() => this.writesElsewhere());
+    parent.client?.readAfter(() => parent.writesElsewhere());
     return client;
   }
 
@@ -790,7 +792,6 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.client.onMutationError((event) => this.handleMutationError(event), {
       includeHandled: true,
     });
-    this.client.readAfter(() => this.writesElsewhere());
     this.client.observeCommittedWrites((txId, session, attribution) =>
       this.recordWriter(txId, { session, attribution }),
     );
