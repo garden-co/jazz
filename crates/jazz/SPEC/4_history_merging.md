@@ -1162,7 +1162,8 @@ What reads the erased row:
 
 - **Current reads and subscriptions** lose it, as for a delete: the
   tombstone syncs like any write, and a subscription resuming from before
-  the erasure drops the row (ch. 8 §8.6).
+  the erasure drops the row (ch. 8 §8.6). Unlike a deleted row, it is not
+  among the rows a read with `includeDeleted` lists either.
 - **Reads at a past cut** (`history.<table>`, snapshot references) omit
   it (ch. 11 §11.1).
 - **Serializable transactions** that read the row conflict.

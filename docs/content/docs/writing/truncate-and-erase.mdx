@@ -35,6 +35,8 @@ const { rows, versionsDeleted } = await jazz.eraseRows(app.notes, [noteId]);
 
 An erased row disappears from live and historical reads. Core keeps a tombstone without row content and refuses later writes that use the same ID with `row_erased`, including offline edits when they sync.
 
+You can erase live rows and rows you have already deleted, including in [latest-only tables](/docs/schemas/defining-tables#latest-only-tables). Deleting a row from a latest-only table keeps its last values so that you can restore it. Erase the row to remove those too.
+
 ## Limits
 
 Both operations are unsupported on [branched tables](/docs/recipes/drafts-and-branches). Truncation also excludes tables with encrypted mergeable text columns.

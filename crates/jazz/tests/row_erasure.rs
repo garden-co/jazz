@@ -16,8 +16,8 @@ use std::path::Path;
 use std::rc::Rc;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, ReadOpts, Reason, SyncMessage,
-    Transport, TransportError, block_on,
+    Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, ReadOpts, Reason,
+    SubscriptionEvent, SyncMessage, Transport, TransportError, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
@@ -497,6 +497,74 @@ fn a_history_read_lists_nothing_of_an_erased_row() {
     block_on(db.erase_rows("notes", &[row(1)])).unwrap();
 
     assert_eq!(history(), 0);
+}
+
+/// Reads that include deleted rows list the deleted row 2 and not the erased
+/// row 1, whose tombstone would read as a row of NULLs: a current read, a
+/// live one, a count, a read as of a snapshot after the erasure, and the
+/// history of both rows.
+#[test]
+fn a_read_with_deleted_rows_leaves_an_erased_one_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = authority_at(&dir.path().join("authority.sqlite"));
+    for id in [1, 2, 3] {
+        insert(&db, row(id), "a", "0");
+    }
+    for id in [1, 2] {
+        block_on(db.delete("notes", row(id), Default::default())).unwrap();
+    }
+    block_on(db.tick()).unwrap();
+    let mut opts = ReadOpts::default();
+    opts.read_view.include_deleted = true;
+    let ids = |query: &Query, opts: ReadOpts| {
+        let prepared = db.prepare_query(query).unwrap();
+        let mut ids: Vec<_> = block_on(db.all(&prepared, opts))
+            .unwrap()
+            .iter()
+            .map(|row| row.row_uuid())
+            .collect();
+        ids.sort();
+        ids
+    };
+    let notes = Query::from("notes");
+    assert_eq!(ids(&notes, opts.clone()), [row(1), row(2), row(3)]);
+    let mut live =
+        block_on(db.subscribe(&db.prepare_query(&notes).unwrap(), opts.clone())).unwrap();
+    let opening = block_on(live.next_event()).unwrap();
+    assert!(matches!(opening, SubscriptionEvent::Delta { .. }));
+
+    let before = block_on(db.capture_snapshot()).unwrap();
+
+    block_on(db.erase_rows("notes", &[row(1)])).unwrap();
+    block_on(db.tick()).unwrap();
+
+    assert_eq!(ids(&notes, opts.clone()), [row(2), row(3)]);
+    let SubscriptionEvent::Delta {
+        removed,
+        added,
+        updated,
+        ..
+    } = live.try_next_event().expect("the erased row leaves")
+    else {
+        panic!("a delta");
+    };
+    assert_eq!((removed.len(), added.len(), updated.len()), (1, 0, 0));
+    for snapshot in [before, block_on(db.capture_snapshot()).unwrap()] {
+        let mut past = opts.clone();
+        past.read_view.source = jazz::protocol::ReadViewSourceSpec::Snapshot { snapshot };
+        assert_eq!(ids(&notes, past), [row(2), row(3)]);
+    }
+    for (id, versions) in [(1, 0), (2, 1)] {
+        let history =
+            Query::from("history.notes").filter(eq(col("id"), lit(Value::Uuid(row(id).0))));
+        assert_eq!(ids(&history, opts.clone()).len(), versions, "row {id}");
+    }
+    let count = db.prepare_query(&notes.clone().count()).unwrap();
+    let counted = block_on(db.all(&count, opts)).unwrap();
+    assert_eq!(
+        counted[0].cells().collect::<Vec<_>>(),
+        [("count", Some(&Value::U64(2)))]
+    );
 }
 
 /// A serializable transaction that read a row before its erasure

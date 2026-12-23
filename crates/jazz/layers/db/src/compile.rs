@@ -20,7 +20,7 @@ use crate::records::{Value, ValueType};
 use crate::tools::{CmpOp, HistoryPolicy, Operation, PolicyExpr, PolicyValue};
 
 use crate::values::{
-    STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, Schema, Sql, Table, claim_as, claims_as,
+    STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, STATE_PURGED, Schema, Sql, Table, claim_as, claims_as,
     query_error, quote, to_sql, unsupported, unwrap_nullable_type,
 };
 
@@ -1294,9 +1294,14 @@ impl<'a> Ctx<'a> {
         let projection = projection(table, query.select.as_deref())?;
         let alias = "t";
         let mut wheres = Vec::new();
-        if !include_deleted {
-            wheres.push(format!("({alias}._state & {STATE_DELETED}) = 0"));
-        }
+        // An erased row (SPEC 4 §4.11) is in no read: its tombstone has no
+        // content to list, not even among deleted rows.
+        let left_out = if include_deleted {
+            STATE_PURGED
+        } else {
+            STATE_DELETED
+        };
+        wheres.push(format!("({alias}._state & {left_out}) = 0"));
         for filter in &query.filters {
             self.capture_pins = matches!(filter, Predicate::Eq(..));
             let sql = self.predicate(filter, table, alias);
