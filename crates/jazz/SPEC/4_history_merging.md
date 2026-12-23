@@ -160,7 +160,10 @@ strategy, a version that merges text wins over one that does not, then
 `Html` over `Markdown` over `Text`, then the newer merge function: a choice
 that depends neither on the order the versions were admitted in nor on
 whether the store has reopened since. So a later version that drops such a
-column's text strategy does not stop it merging.
+column's text strategy does not stop it merging. In a table any admitted
+version declares latest-only (§4.9) no such text strategy applies: a write
+there never merges, and the table holds no chunked value, which a merging
+column makes of far shorter texts.
 
 An editor can write the column as a text edit (`LargeValueUpdate::TextEdit`;
 `editedFrom` on `update` in TypeScript): its whole new text, and the value
