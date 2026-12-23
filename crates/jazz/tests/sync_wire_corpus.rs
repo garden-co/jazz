@@ -85,7 +85,10 @@ fn attested_v1_bytes() {
     assert_eq!(jazz::wire::FEATURE_ATTESTED_TABLES, 1 << 26);
     let message = SyncMessage::Attested(vec!["notes".into()]);
     let bytes = b"\x1a\x01\x05notes".to_vec();
-    assert_eq!(encode_frames(message).unwrap(), [bytes.clone()]);
+    assert_eq!(
+        encode_frames(message).unwrap(),
+        std::slice::from_ref(&bytes)
+    );
     assert!(matches!(
         jazz::db::decode_message(&bytes),
         Ok(SyncMessage::Attested(tables)) if tables == ["notes"]
