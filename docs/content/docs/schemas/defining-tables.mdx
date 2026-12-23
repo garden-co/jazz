@@ -157,6 +157,11 @@ export const schema = s.defineSchema({
 });
 ```
 
+<Callout type="warn" title="Don't add a single-column index to an app that already has migrations">
+  `generate` accepts it, but after you deploy, backend client reads fail with
+  `StoreOpenedWithoutMigrations`, and new local-first browsers show no rows and can't write.
+</Callout>
+
 After adding an index, run `generate`, then `npx jazz-tools migrations create --name <name>`, even if
 `generate` didn't ask for it, and commit what it writes. Your rows don't change. See
 [Migrations](/docs/schemas/migrations#changes-that-keep-every-row).
