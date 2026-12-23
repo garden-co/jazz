@@ -629,6 +629,15 @@ user's devices:
   name. That refusal depends only on the query and the relay's setup, never
   on the data, so it reveals nothing about any row.
 
+**Searches for another user.** An upstream counts a search's caps as the user
+its link is for. So a client refuses, by name and before it sends anything, a
+search that would ask its upstream for another reader: a backend's for one of
+its users, or one under other claims than the client's own. This holds live,
+one-shot and in a transaction. A one-shot `LocalFirst` search that does not
+wait for the server still works: it covers the rows the client holds that its
+reader may read, and counts the caps over those. A read as the system, which
+may read every row, is not a search for another user.
+
 ## 20.10 Kinds
 
 ### 20.10.1 Text
