@@ -314,7 +314,8 @@ impl RevocationWatch {
 }
 
 /// Whether `revocation`'s session is still admitted: no revocation mark for
-/// its user is past the time it was authenticated.
+/// its user is past the time it was authenticated, and a device account's
+/// key is not retired.
 async fn session_not_revoked(
     state: &ServerState,
     revocation: Option<&SessionRevocation>,
@@ -327,6 +328,16 @@ async fn session_not_revoked(
         .await?;
     if crate::portable::accounts::session_revoked(mark, revocation.authenticated_at_ms) {
         return Err(super::accounts::AdmissionError::Revoked);
+    }
+    if revocation.is_device_account()
+        && crate::portable::accounts::identity_revoked(
+            registry.login(revocation.principal.clone()).await,
+        )?
+    {
+        return Err(super::accounts::AdmissionError::refused(
+            "account identity revoked",
+            WireErrorReason::Revoked,
+        ));
     }
     Ok(())
 }
@@ -1185,6 +1196,17 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
     let session_revocation = admission.revocation.clone();
     let mut revocations =
         RevocationWatch::subscribe(session_revocation.clone(), state.accounts.as_ref());
+    // A stated device account's key can be retired meanwhile.
+    let mut stated_key_changes = match &state.accounts {
+        Some(registry)
+            if session_revocation
+                .as_ref()
+                .is_some_and(SessionRevocation::is_device_account) =>
+        {
+            AccountWatch::Registry(registry.subscribe())
+        }
+        _ => AccountWatch::Unaccounted,
+    };
     let admitted = match account_still_admitted(&state, account_identity).await {
         Ok(()) => session_not_revoked(&state, session_revocation.as_ref()).await,
         refused => refused,
@@ -1304,6 +1326,18 @@ pub(crate) async fn handle_ws_connection<S: SyncSocket>(
                 // next tick pings again. A client that cannot see pings (a
                 // browser) asked for a heartbeat frame it can see instead.
                 let _ = writer_tx.try_send(keepalive_beat(heartbeat).into());
+            }
+            wake = stated_key_changes.wake() => {
+                let admitted = match wake {
+                    AccountWake::Recheck => {
+                        session_not_revoked(&state, session_revocation.as_ref()).await
+                    }
+                    AccountWake::RegistryGone => Err(super::accounts::AdmissionError::Unavailable),
+                };
+                if let Err(error) = admitted {
+                    queue_ws_error(&writer_tx, client_features, error.into_wire());
+                    break;
+                }
             }
             wake = account_changes.wake() => {
                 let admitted = match wake {
@@ -4471,11 +4505,36 @@ mod tests {
         >,
         Vec<WireFrame>,
     ) {
-        use crate::server::testing::{JazzServer, TEST_JWT_ISSUER};
+        use crate::server::testing::TEST_JWT_ISSUER;
         let account = enroll(core, subject).await;
         let identity = AuthorSubject::authenticated(TEST_JWT_ISSUER, subject)
             .expect("external author")
             .with_account(account);
+        let session = serde_json::json!({
+            "account_id": account,
+            "issuer": TEST_JWT_ISSUER,
+            "user_id": subject,
+            "claims": {},
+            "authMode": "external",
+            "authenticatedAt": authenticated_at_ms,
+        });
+        state_session(core, &identity, session).await
+    }
+
+    /// Connects stating `session` for `identity`, with the backend's secret:
+    /// the socket, and the frames it got after its prelude and Hello.
+    #[cfg(feature = "embedded-server")]
+    async fn state_session(
+        core: &crate::server::testing::JazzServer,
+        identity: &AuthorSubject,
+        session: serde_json::Value,
+    ) -> (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        Vec<WireFrame>,
+    ) {
+        use crate::server::testing::JazzServer;
         let (mut ws, _) = connect_async(format!(
             "ws://127.0.0.1:{}/apps/{}/ws",
             core.port(),
@@ -4487,14 +4546,7 @@ mod tests {
             "peer_identity": identity.canonical(),
             "auth": {
                 "backend_secret": JazzServer::BACKEND_SECRET,
-                "backend_session": {
-                    "account_id": account,
-                    "issuer": TEST_JWT_ISSUER,
-                    "user_id": subject,
-                    "claims": {},
-                    "authMode": "external",
-                    "authenticatedAt": authenticated_at_ms,
-                },
+                "backend_session": session,
             },
             "bundle": core.latest_bundle(),
         });
@@ -4634,6 +4686,114 @@ mod tests {
             "a fresh sign-in is admitted: {frames:?}"
         );
         let _ = bob.close(None).await;
+    }
+
+    /// A device account key the app retired (`guestKeyAfterLink: "revoke"`)
+    /// opens nothing, whatever the backend states: its session, vouched for or
+    /// not, ends when the key is retired, and is refused afterwards. Neither one
+    /// the core never saw nor one in use is.
+    #[cfg(feature = "embedded-server")]
+    #[tokio::test]
+    async fn a_retired_device_key_ends_and_refuses_the_sessions_stated_for_it() {
+        use crate::server::testing::JazzServer;
+
+        let core = JazzServer::start_with_schema(Schema::new())
+            .await
+            .expect("start test server");
+        let (_, device, subject) = guest(&core, [0x5a; 32]);
+        let connect = async |vouched: bool| {
+            let mut session = serde_json::json!({
+                "account_id": device.account_id(),
+                "issuer": jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
+                "user_id": subject,
+                "claims": {},
+                "authMode": "device-account",
+            });
+            if vouched {
+                session["deviceAccountVouched"] = true.into();
+            }
+            state_session(&core, &device, session).await
+        };
+        let retired = |frame: &WireFrame| {
+            matches!(
+                frame,
+                WireFrame::Error(WireError {
+                    code: WireErrorCode::AuthFailed,
+                    retry: WireRetry::Never,
+                    message,
+                    ..
+                }) if message == "account identity revoked"
+            )
+        };
+
+        // Not founded yet: the backend's word is enough.
+        let (_unfounded, frames) = connect(true).await;
+        assert!(
+            matches!(frames.as_slice(), [WireFrame::Hello(_)]),
+            "{frames:?}"
+        );
+
+        let device_identity = serde_json::json!({
+            "issuer": jazz::tools::identity::DEVICE_ACCOUNT_ISSUER,
+            "subject": subject,
+        });
+        let alice = serde_json::json!({
+            "issuer": crate::server::testing::TEST_JWT_ISSUER,
+            "subject": "alice",
+        });
+        for (route, body) in [
+            (
+                "found-local-first",
+                serde_json::json!({ "identity": device_identity }),
+            ),
+            (
+                "link",
+                serde_json::json!({ "from": device_identity, "to": alice }),
+            ),
+        ] {
+            let response = admin_accounts(&core, route, body).await;
+            assert!(
+                response.status().is_success(),
+                "{route}: {}",
+                response.status()
+            );
+        }
+        // Linking keeps the key.
+        let mut open = Vec::new();
+        for vouched in [true, false] {
+            let (ws, frames) = connect(vouched).await;
+            assert!(
+                matches!(frames.as_slice(), [WireFrame::Hello(_)]),
+                "vouched {vouched}: {frames:?}"
+            );
+            open.push((vouched, ws));
+        }
+
+        let response = admin_accounts(
+            &core,
+            "revoke",
+            serde_json::json!({ "approver": alice, "target": device_identity }),
+        )
+        .await;
+        assert!(response.status().is_success(), "{}", response.status());
+        for (vouched, mut ws) in open {
+            let ended = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(Ok(message)) = ws.next().await {
+                    if decode_ws_message(&message).iter().any(retired) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .expect("the idle socket ends promptly");
+            assert!(ended, "vouched {vouched}: the open session ends as revoked");
+        }
+
+        for vouched in [true, false] {
+            let (_, frames) = connect(vouched).await;
+            assert!(frames.iter().any(retired), "vouched {vouched}: {frames:?}");
+        }
     }
 
     /// Alice holds a live account websocket. An unrelated registry change
@@ -5314,7 +5474,7 @@ mod tests {
             // Served as that account, under its policies.
             assert_eq!(admission.identity, device);
             assert_eq!(admission.trust, CommitUnitTrust::Session);
-            assert!(admission.revocation.is_some(), "still revocable");
+            assert!(admission.revocation.is_some(), "checked for revocation");
 
             // No secret, or a wrong one.
             for (secret, expected) in [

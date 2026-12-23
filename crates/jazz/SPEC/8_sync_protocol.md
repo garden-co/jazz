@@ -386,7 +386,13 @@ The prelude object has these server-owned fields:
   nothing anywhere else in the prelude, beside a `jwt_token`, or as any value
   but `true`; a device's own proof is always judged by the stage. A core that
   doesn't know the field ignores it, and refuses the session with
-  `post_quantum_required` where its stage refuses Ed25519.
+  `post_quantum_required` where its stage refuses Ed25519. Vouched for or
+  not, a stated device account's session is refused with
+  `AuthFailed/Never` once the registry has revoked that identity, and an open
+  one ends then; an identity the registry never assigned is not refused.
+  A backend must vouch only for an account that has been founded: until
+  then, a first post-quantum key is accepted for it on its Ed25519
+  attestation at every stage.
 - `bootstrap_catalogue`: decode-only legacy boolean; `true` is rejected with
   `UnsupportedFeature/Never`.
 - `requested_link`: optional, `ordinary_session` (the default) or

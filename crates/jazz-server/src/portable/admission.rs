@@ -149,6 +149,15 @@ pub struct SessionRevocation {
     pub authenticated_at_ms: u64,
 }
 
+impl SessionRevocation {
+    /// Whether the session is a device account's. Its key is checked too: a
+    /// key the app retired (`guestKeyAfterLink: "revoke"`) opens nothing,
+    /// whatever the backend states.
+    pub fn is_device_account(&self) -> bool {
+        self.principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER
+    }
+}
+
 /// Whether the backend vouches for the device account whose session it
 /// states in `auth`: `"deviceAccountVouched": true` in `backend_session`. The
 /// stage (`classicalKeys`) judges what proved a sign-in, and a stated session

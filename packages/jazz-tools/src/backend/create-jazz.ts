@@ -789,6 +789,9 @@ export interface Jazz {
    * can't count the others), once the core has recorded the revocation.
    * Against a core older than this (no session revocation), it ends this
    * instance's sessions only, and warns once: upgrade the core.
+   *
+   * It ends the sessions of users your `authenticate` names, not a device
+   * account's.
    */
   revokeUser(userId: string): Promise<number>;
   /** Device accounts. */
