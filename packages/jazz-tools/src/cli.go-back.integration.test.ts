@@ -165,13 +165,21 @@ async function client(server: TestJazz, app: App, permissions: AppPermissionsFil
   const { db } = session;
   const tables = app as unknown as Record<string, never>;
   return {
-    async insert(table: string, row: Row): Promise<string> {
-      const write = db.insert(tables[table]!, row as never);
+    async insert(table: string, row: Row, id?: string): Promise<string> {
+      const write = db.insert(tables[table]!, row as never, id ? { id } : undefined);
       await write.wait({ tier: "global" });
       return (write.value as { id: string }).id;
     },
     async update(table: string, id: string, row: Row): Promise<void> {
       await db.update(tables[table]!, id, row as never).wait({ tier: "global" });
+    },
+    /** The title of each todo's list, by the todo's. */
+    async lists(): Promise<(string | null)[]> {
+      const { todos } = app as unknown as {
+        todos: { include(relations: { list: true }): { orderBy(column: string): never } };
+      };
+      const rows = await db.all(todos.include({ list: true }).orderBy("title"), { tier: "remote" });
+      return (rows as { list: Row | null }[]).map(({ list }) => (list?.title as string) ?? null);
     },
     /** The table's rows without ids, by title. */
     async rows(table = "todos"): Promise<Row[]> {
@@ -265,6 +273,13 @@ const CASES: Record<string, Case> = {
     one: same({ n: 1 }),
     two: same({ n: 2 }),
   },
+  "an optional column made required": {
+    v1: todos(", n: s.int().optional()"),
+    v2: todos(", n: s.int()"),
+    fill: [TODO, '"n": m.require({ default: 7 }),'],
+    one: { write: {}, v1: { n: null }, v2: { n: 7 } },
+    two: same({ n: 1 }),
+  },
   "an added composite index": {
     v1: todos(", n: s.int()"),
     v2: todos(", n: s.int()", '.compositeIndex(["n", "title"])'),
@@ -328,6 +343,82 @@ describe("going back from", () => {
     },
     60_000,
   );
+});
+
+describe("a deployed m.require default", () => {
+  it("can't change, and a deploy says which column has which default", async () => {
+    const project = await Project.create(todos(", n: s.int().optional()"));
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(todos(", n: s.int()"), [TODO, '"n": m.require({ default: 3 }),']);
+    const second = await project.deploy();
+    expect(await second.rows()).toEqual([{ title: "1", n: 3 }]);
+
+    const deployed = await project.commit();
+    const file = Object.keys(deployed).find((name) => /^migrations\/[^/]*-\w{12}\.ts$/.test(name))!;
+    const edited = deployed[file]!.replace("default: 3", "default: 5");
+    expect(edited).not.toBe(deployed[file]);
+    await writeFile(join(project.root, file), edited);
+    await project.generate();
+    await expect(project.deploy()).rejects.toThrow(
+      /deployed with `m\.require\(\{ default: 3 \}\)` for `todos\.n`, and can't change it to 5/,
+    );
+    expect(await second.rows()).toEqual([{ title: "1", n: 3 }]);
+
+    await project.checkOut(deployed);
+    expect(await (await project.deploy()).rows()).toEqual([{ title: "1", n: 3 }]);
+  }, 60_000);
+
+  it("deploys again unchanged, whatever its type", async () => {
+    const columns = (suffix: (value: string) => string) =>
+      Object.entries({
+        "s.int()": "-1",
+        "s.float()": "0.1",
+        "s.boolean()": "true",
+        "s.string()": '"é"',
+        's.enum("a", "b")': '"b"',
+        "s.timestamp()": "new Date(1700000000123)",
+        "s.array(s.int())": "[1, 2]",
+        "s.bytes()": "new Uint8Array([0, 255])",
+      })
+        .map(([type, value], index) => `, c${index}: ${type}${suffix(value)}`)
+        .join("");
+    const project = await Project.create(todos(columns(() => ".optional()")));
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(todos(columns((value) => `.default(${value})`)));
+    const [before] = await (await project.deploy()).rows();
+    expect(Object.values(before!)).not.toContain(null);
+    expect(await (await project.deploy()).rows()).toEqual([before]);
+  }, 60_000);
+});
+
+describe("a foreign key made required", () => {
+  it("points a null to the default row, once that exists", async () => {
+    const inbox = "00000000-0000-4000-8000-0000000000aa";
+    const tables = (optional: string) =>
+      `lists: s.table({ title: s.string() }, {}),
+       todos: s.table({ title: s.string(), listId: s.uuid()${optional} }, { list: s.rel("lists", "listId") })`;
+    const project = await Project.create(tables(".optional()"));
+    const first = await project.deploy();
+    const work = await first.insert("lists", { title: "Work" });
+    await first.insert("todos", { title: "1" });
+    await first.insert("todos", { title: "2", listId: work });
+    await project.edit(tables(""));
+    const { file } = await project.create();
+    const stub = await readFile(file!, "utf8");
+    expect(stub).toContain('the id of the "lists" row its nulls point to');
+    await writeFile(file!, stub.replace(TODO, `"listId": m.require({ default: "${inbox}" }),`));
+    await project.generate();
+
+    const second = await project.deploy();
+    expect(await second.rows()).toEqual([
+      { title: "1", listId: inbox },
+      { title: "2", listId: work },
+    ]);
+    expect(await second.lists()).toEqual([null, "Work"]);
+    await second.insert("lists", { title: "Inbox" }, inbox);
+    expect(await second.lists()).toEqual(["Inbox", "Work"]);
+    expect(await first.rows()).toMatchObject([{ listId: null }, { listId: work }]);
+  }, 60_000);
 });
 
 describe("an app that went back", () => {
@@ -576,6 +667,114 @@ describe("an app that went back", () => {
     expect(await (await project.deploy()).rows()).toEqual([
       { title: "1", n: null },
       { title: "2", n: "kept" },
+    ]);
+  }, 60_000);
+
+  it("says to restore every deleted file where two deployed versions were deleted", async () => {
+    const N = ", n: s.string().optional()";
+    const NM = todos(`${N}, m: s.string().optional()`);
+    const Q = todos(", q: s.int().optional()");
+    const project = await Project.create(todos());
+    const first = await project.commit();
+    await (await project.deploy()).insert("todos", { title: "1" });
+    await project.migrate(todos(N));
+    await (await project.deploy()).insert("todos", { title: "2", n: "kept" });
+    await project.migrate(NM);
+    await (await project.deploy()).insert("todos", { title: "3", n: "kept", m: "too" });
+    const whole = await project.commit();
+    await project.checkOut(first);
+    await project.migrate(Q);
+    await (await project.deploy()).insert("todos", { title: "4", q: 4 });
+    await project.migrate(NM);
+
+    const refusal = (work: Promise<unknown>) =>
+      work.then(
+        () => "",
+        (refused: Error) => refused.message,
+      );
+    const error = await refusal(project.deploy());
+    expect(error).toContain("every other file deleted from migrations/");
+    const [, restore] = /whose name ends with (\w{12}-\w{12}) was deleted/.exec(error)!;
+    const [, remove] = /remove the one that ends with (\w{12}-\w{12})\./.exec(error)!;
+    const files = Object.entries(whole).filter(([file]) => file.startsWith("migrations/"));
+    for (const file of await project.files())
+      if (file.endsWith(`-${remove}.ts`)) await rm(join(project.root, "migrations", file));
+
+    // Only the one it names: `generate` asks for the other, and to remove none.
+    for (const [file, text] of files)
+      if (file.endsWith(`-${restore}.ts`) || file.endsWith(".json"))
+        await writeFile(join(project.root, file), text);
+    const missing = await refusal(project.generate());
+    expect(missing).toContain("restore it from version control");
+    expect(missing).not.toContain("remove");
+
+    for (const [file, text] of files) await writeFile(join(project.root, file), text);
+    await project.generate();
+    expect(await (await project.deploy()).rows()).toEqual([
+      { title: "1", n: null, m: null },
+      { title: "2", n: "kept", m: null },
+      { title: "3", n: "kept", m: "too" },
+      { title: "4", n: null, m: null },
+    ]);
+    await project.goTo(Q);
+    expect((await (await project.deploy()).rows()).at(-1)).toEqual({ title: "4", q: 4 });
+  }, 60_000);
+
+  it("keeps two stores working whose branches led to the same version", async () => {
+    const N = ", n: s.string().optional()";
+    const Z = todos(", z: s.int().optional()");
+    const NM = todos(`${N}, m: s.string().optional()`);
+    const staging = await Project.create(todos());
+    const first = await staging.commit();
+    await (await staging.deploy()).insert("todos", { title: "1" });
+    await staging.migrate(todos(N));
+    await (await staging.deploy()).insert("todos", { title: "2", n: "kept" });
+
+    const production = await Project.create(todos());
+    await production.checkOut(first);
+    await (await production.deploy()).insert("todos", { title: "1" });
+    await production.migrate(Z);
+    await (await production.deploy()).insert("todos", { title: "2", z: 2 });
+    await production.migrate(todos(N));
+    await (await production.deploy()).insert("todos", { title: "3", n: "kept" });
+
+    // Merged, and on to a version of its own.
+    for (const [file, text] of Object.entries(await production.commit()))
+      if (file.startsWith("migrations/")) await writeFile(join(staging.root, file), text);
+    await staging.generate();
+    const refusal = () =>
+      staging.deploy().then(
+        () => "",
+        (refused: Error) => refused.message,
+      );
+    const error = await refusal();
+    const never = error.indexOf("was never deployed to another store");
+    expect(never).toBeGreaterThan(0);
+    expect(error.indexOf("remove the one")).toBeGreaterThan(never);
+    const [, other] = /remove the one that ends with (\w{12}-\w{12})\./.exec(error)!;
+    const [, own] = /this store has the migration (\w{12}-\w{12}),/.exec(error)!;
+    await staging.migrate(NM);
+    expect(await refusal()).toContain("already published with different predecessors");
+    const merged = await staging.commit();
+
+    // Each from a branch without the other's migration.
+    for (const [project, drop] of [
+      [staging, other],
+      [production, own],
+    ] as const)
+      await project.checkOut(
+        Object.fromEntries(
+          Object.entries(merged).filter(([file]) => !file.endsWith(`-${drop}.ts`)),
+        ),
+      );
+    expect(await (await staging.deploy()).rows()).toEqual([
+      { title: "1", n: null, m: null },
+      { title: "2", n: "kept", m: null },
+    ]);
+    expect(await (await production.deploy()).rows()).toEqual([
+      { title: "1", n: null, m: null },
+      { title: "2", n: null, m: null },
+      { title: "3", n: "kept", m: null },
     ]);
   }, 60_000);
 });
