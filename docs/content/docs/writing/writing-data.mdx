@@ -562,7 +562,8 @@ A brief drop shows as `connecting`, not `offline`, so a status badge doesn't fli
 In Node and React Native, `pendingUploads` includes transactions recovered from local storage after a
 restart. In the browser, each tab counts only the transactions it committed itself. Transactions
 recovered after a reload, or written by another tab, are uploaded by the shared worker and are not
-counted, and `db.waitForSync()` does not wait for them.
+counted, and `db.waitForSync()` does not wait for them. On a backend, every `Db` of one
+backend client reports the uploads of all of them.
 
 The framework bindings expose the same object: `useSyncStatus()` in React and React Native (from `jazz-tools/react-native`, also in Expo apps; the
 object), in Solid (an accessor) and in Vue (a ref), and `syncStatus()` in Svelte (a store, read as

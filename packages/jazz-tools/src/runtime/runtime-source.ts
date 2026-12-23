@@ -197,6 +197,12 @@ export abstract class RuntimeSource<RuntimeConfig extends DbConfig = DbConfig> {
     await this.loadRuntime(config);
   }
 
+  /**
+   * The one client every `Db` of this source uses, where the source opens it
+   * instead of each `Db`'s connection manager (a backend's).
+   */
+  sharedClient?(): JazzClient | undefined;
+
   /** Native hosts own their transport before a schema client is materialized. */
   nativeConnection?: {
     configured(): boolean;
