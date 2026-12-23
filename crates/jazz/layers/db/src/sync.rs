@@ -3064,6 +3064,9 @@ struct UpstreamQueues {
     unavailable: RefCell<BTreeSet<ChunkRequest>>,
     outbox: RefCell<Vec<SyncMessage>>,
     unsent: RefCell<Vec<SyncMessage>>,
+    /// Whether the first of `unsent` waits for the answer to a repair (see
+    /// [`reseal`]): not owed a send until that arrives.
+    behind_reseal: StdCell<bool>,
     /// Advances when a send drains both queues.
     send_batch: StdCell<u64>,
 }
@@ -3071,7 +3074,8 @@ struct UpstreamQueues {
 impl UpstreamQueues {
     /// Whether requests or commits wait to go out.
     fn owes(&self) -> bool {
-        !self.outbox.borrow().is_empty() || !self.unsent.borrow().is_empty()
+        !self.outbox.borrow().is_empty()
+            || (!self.unsent.borrow().is_empty() && !self.behind_reseal.get())
     }
 }
 
@@ -12666,6 +12670,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let mut resend = client.sent.in_order();
             resend.append(&mut client.port.queues.unsent.borrow_mut());
             client.port.queues.unsent.replace(resend);
+            client.port.queues.behind_reseal.set(false);
             // A new session answers nothing the old one was asked.
             for slot in client.advice.values_mut() {
                 slot.get_or_insert(PermissionAdvice::Unknown);
@@ -15425,6 +15430,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 refused_rows,
                             )
                         };
+                        if let Some(client) = inner.client().as_deref() {
+                            client.port.queues.behind_reseal.set(false);
+                        }
                         if result.is_err() {
                             inner.step_over_refused_reseal(&id, tx).await?;
                         } else if let Some(client) = inner.client_mut().as_deref_mut() {
@@ -15883,8 +15891,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // made over an unanswered repair waits likewise, in the store that
         // uploads to the authority (see `sync_reseal.rs`).
         let mut pushes = Vec::with_capacity(commits.len());
+        let mut behind_reseal = false;
         for commit in &commits {
-            if !inner.non_durable.get() && inner.client().expect("client").reseals.holds(commit) {
+            behind_reseal =
+                !inner.non_durable.get() && inner.client().expect("client").reseals.holds(commit);
+            if behind_reseal {
                 break;
             }
             match inner.pushes_for(commit).await? {
@@ -15896,6 +15907,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let trusted = inner.identity.author == AuthorSubject::SYSTEM;
         let mut client_guard = inner.client_mut().expect("client");
         let client = &mut *client_guard;
+        client.port.queues.behind_reseal.set(behind_reseal);
         if !hold {
             client.port.queues.unsent.replace(waiting);
         }

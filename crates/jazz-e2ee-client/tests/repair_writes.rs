@@ -142,6 +142,33 @@ fn writes_over_a_refused_repair_are_kept() {
     }
 }
 
+/// Contract: a write that waits for a repair's answer asks the host for no
+/// turn meanwhile; a new connection does.
+#[test]
+fn a_write_that_waits_for_a_repair_lets_the_host_rest() {
+    let alice = account(0xa1);
+    let (server, rows) = authority();
+    let db = open(1, alice, None);
+    let link = link_as(&db, &server, alice);
+    let _open = follow(&db);
+    pump(&server, &db);
+    repair(&db, &rows);
+    write(&db, &rows);
+    assert!(db.owes_requests_sent());
+    for _ in 0..3 {
+        block_on(db.tick()).unwrap();
+        assert!(!db.owes_requests_sent());
+        // Waits behind them.
+        block_on(db.update("items", rows[0], body("edited"), Default::default())).unwrap();
+        assert!(!db.owes_requests_sent());
+    }
+    drop(link);
+    let _link = link_as(&db, &server, alice);
+    assert!(db.owes_requests_sent(), "the repair is sent again");
+    pump(&server, &db);
+    assert_kept(&[&db, &server], &rows);
+}
+
 /// Contract: over an accepted repair they are writes like any other.
 #[test]
 fn writes_over_an_accepted_repair_are_kept() {
