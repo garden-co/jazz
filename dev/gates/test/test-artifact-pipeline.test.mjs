@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   acquireArtifactBuildLock,
   buildTestArtifacts,
@@ -440,14 +441,32 @@ test("a failed half keeps the lock until the other half's compilers have exited"
   const lockPath = join(fixture, "artifact.lock");
   const ready = join(fixture, "ready");
   const stopped = join(fixture, "stopped");
-  // Like pnpm and Cargo: the parent dies at once, its child takes a while to stop.
+  // A compiler that takes a while to stop. Turbo runs it in a process group of
+  // its own and does not wait for it, as it does with the real Wasm build.
   const compiler = [
     "const fs=require('node:fs')",
-    `process.on('SIGTERM',()=>setTimeout(()=>{fs.writeFileSync(${JSON.stringify(stopped)},String(fs.existsSync(${JSON.stringify(lockPath)})));process.exit()},400))`,
+    `const stop=()=>setTimeout(()=>{fs.writeFileSync(${JSON.stringify(stopped)},String(fs.existsSync(${JSON.stringify(lockPath)})));process.exit()},1500)`,
+    "for(const signal of ['SIGINT','SIGTERM'])process.once(signal,stop)",
     `fs.writeFileSync(${JSON.stringify(ready)},'')`,
     "setInterval(()=>{},1000)",
   ].join(";");
-  const wrapper = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(compiler)}],{stdio:'ignore'});setInterval(()=>{},1000)`;
+  const workspace = join(fixture, "workspace");
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, "compiler.cjs"), compiler);
+  writeFileSync(
+    join(workspace, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      private: true,
+      packageManager: "pnpm@10.14.0",
+      scripts: { compile: "node compiler.cjs" },
+    }),
+  );
+  writeFileSync(
+    join(workspace, "turbo.json"),
+    JSON.stringify({ tasks: { compile: { cache: false } } }),
+  );
+  const turbo = fileURLToPath(new URL("../../../node_modules/.bin/turbo", import.meta.url));
   try {
     await assert.rejects(
       withArtifactBuildLock(
@@ -455,7 +474,10 @@ test("a failed half keeps the lock until the other half's compilers have exited"
           buildTestArtifacts(
             async (unusedCommand, unusedArgs, label, options) => {
               if (label === "fast WASM")
-                return command(process.execPath, ["-e", wrapper], label, options);
+                return command(turbo, ["run", "compile", "--cwd", workspace], label, {
+                  ...options,
+                  env: { ...options.env, TURBO_TELEMETRY_DISABLED: "1" },
+                });
               await waitFor(() => existsSync(ready), "the other half did not start");
               throw new Error("simulated NAPI failure");
             },

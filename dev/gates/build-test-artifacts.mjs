@@ -9,7 +9,7 @@
  * future package build cannot silently change test semantics.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { linkSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -313,21 +313,83 @@ export function createBuildScope() {
   };
 }
 
-/**
- * Wait until an aborted command's whole process group is gone: its Cargo and
- * rustc can outlive the pnpm that started them, and the artifact lease must
- * outlive them all. The abort's SIGKILL follows after five seconds; past that
- * only unreaped zombies can remain, which write nothing.
- */
-async function processGroupGone(pid) {
-  for (const deadline = performance.now() + 7_000; performance.now() < deadline;) {
-    try {
-      process.kill(-pid, 0);
-    } catch {
-      return;
+/** Every live process: its parent, and what tells it from a later one with the same id. */
+function processTable() {
+  const table = new Map();
+  if (process.platform === "linux") {
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, "utf8");
+        // The command name before the last ")" may itself hold spaces.
+        const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        if (fields[0] !== "Z")
+          table.set(Number(name), { parent: Number(fields[1]), started: fields[19] });
+      } catch {
+        // It exited while we were reading.
+      }
     }
-    await new Promise((next) => setTimeout(next, 25));
+    return table;
   }
+  let listed = "";
+  try {
+    listed = execFileSync("ps", ["-A", "-o", "pid=,ppid=,stat=,lstart="], { encoding: "utf8" });
+  } catch (error) {
+    // Stopping the build matters more than following it.
+    console.warn(`test-artifacts: could not list processes (${error.code ?? error.message})`);
+  }
+  for (const line of listed.split("\n")) {
+    const [, pid, parent, state, started] =
+      line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/) ?? [];
+    if (pid && !state.startsWith("Z")) table.set(Number(pid), { parent: Number(parent), started });
+  }
+  return table;
+}
+
+/**
+ * Follow a command's process tree from before it is stopped, so the artifact
+ * lease can outlive all of it. Its process group is not enough: Turbo starts
+ * each task in a group of its own, and exits before a slow Cargo or rustc.
+ */
+function followProcessTree(root) {
+  const tree = new Map();
+  const alive = () => {
+    const table = processTable();
+    if (!tree.size && table.has(root)) tree.set(root, table.get(root).started);
+    const live = new Set(
+      [...tree].filter(([pid, at]) => table.get(pid)?.started === at).map(([pid]) => pid),
+    );
+    // Children of what is still running, and theirs.
+    for (const pid of live)
+      for (const [child, { parent, started }] of table)
+        if (parent === pid && !live.has(child)) {
+          live.add(child);
+          tree.set(child, started);
+        }
+    return live;
+  };
+  alive();
+  return {
+    /** Wait until all of it has exited, killing what is left after five seconds. */
+    async gone() {
+      const start = performance.now();
+      for (let live = alive(); live.size; live = alive()) {
+        const waited = performance.now() - start;
+        if (waited > 10_000) {
+          console.warn(`test-artifacts: processes ${[...live].join(", ")} could not be stopped`);
+          return;
+        }
+        if (waited > 5_000)
+          for (const pid of live)
+            try {
+              process.kill(pid, "SIGKILL");
+            } catch {
+              // It exited since we looked.
+            }
+        await new Promise((next) => setTimeout(next, 50));
+      }
+    },
+  };
 }
 
 export function command(command, args, label = [command, ...args].join(" "), options = {}) {
@@ -337,6 +399,7 @@ export function command(command, args, label = [command, ...args].join(" "), opt
   return new Promise((resolvePromise, reject) => {
     let settled = false;
     let forceKillTimer;
+    let stoppedTree;
     const child = spawn(command, args, {
       cwd: root,
       stdio: "inherit",
@@ -359,6 +422,7 @@ export function command(command, args, label = [command, ...args].join(" "), opt
       if (process.platform === "win32") {
         spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
       } else {
+        stoppedTree = followProcessTree(child.pid);
         try {
           process.kill(-child.pid, "SIGTERM");
         } catch (error) {
@@ -379,7 +443,7 @@ export function command(command, args, label = [command, ...args].join(" "), opt
     if (signal?.aborted) abort();
     child.once("error", (error) => finish(() => reject(error)));
     child.once("exit", async (status, exitSignal) => {
-      if (signal?.aborted && process.platform !== "win32") await processGroupGone(child.pid);
+      await stoppedTree?.gone();
       const seconds = ((performance.now() - started) / 1000).toFixed(1);
       if (status === 0) {
         console.log(`test-artifacts: done ${label} (${seconds}s)`);
