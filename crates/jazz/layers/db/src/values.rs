@@ -3,7 +3,7 @@
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1651,7 +1651,24 @@ impl Schema {
     /// nullable and without a default), so a write made through any
     /// version applies without knowing which. Tables only other versions
     /// hold are kept as stored. Governed by `current`'s policies.
-    pub(crate) fn stored_view(current: &std::rc::Rc<Schema>, physical: &Schema) -> Self {
+    ///
+    /// `latest_only`: the stored tables some admitted version keeps only the
+    /// latest version of. No text merges in them (their writes are blind,
+    /// SPEC 4 §4.9) and they hold no chunked value, which a text-merging
+    /// column makes of far shorter texts, so another version's text merge
+    /// does not reach their columns.
+    pub(crate) fn stored_view(
+        current: &std::rc::Rc<Schema>,
+        physical: &Schema,
+        latest_only: &BTreeSet<String>,
+    ) -> Self {
+        let other_versions_column = |table: &str, column: &Column| {
+            let mut column = other_versions_column(column);
+            if column.merge.text_format().is_some() && latest_only.contains(table) {
+                column.merge = Default::default();
+            }
+            column
+        };
         let mut tables = BTreeMap::new();
         for table in current.tables.values() {
             let mut view = table.physical();
@@ -1679,7 +1696,8 @@ impl Schema {
                 }
                 for column in &stored.columns {
                     if view.columns.iter().all(|c| c.stored != column.stored) {
-                        view.columns.push(other_versions_column(column));
+                        view.columns
+                            .push(other_versions_column(&table.stored, column));
                     }
                 }
             }
@@ -1689,7 +1707,7 @@ impl Schema {
             if !tables.contains_key(name) {
                 let mut table = table.clone();
                 for column in &mut table.columns {
-                    *column = other_versions_column(column);
+                    *column = other_versions_column(name, column);
                 }
                 tables.insert(name.clone(), table);
             }
