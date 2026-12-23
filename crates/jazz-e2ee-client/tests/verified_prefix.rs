@@ -613,6 +613,80 @@ fn a_server_that_shows_another_chain_is_reported_once_and_refused() {
     });
 }
 
+/// Contract: a read without the recorded root as bob verified it, which
+/// shows a valid root ordered after it instead, is a fork like any other:
+/// reported once and refused, while his held keys, his record and his
+/// verified account stay.
+///
+/// ```text
+/// bob verified R ── s1
+/// server shows R' > R alone, or R moved later ──► fork at 0, account kept
+/// ```
+#[test]
+fn a_later_root_in_place_of_the_recorded_one_is_a_fork() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        alice.rotate(&server, space);
+        assert_eq!(bob.acquire(&server, space).unwrap(), SpaceKeyState::Held);
+        let (_, _, record) = bob.record();
+        let root_at = HeldChainRecord::decode(&record).unwrap().positions[0];
+        let after = Position(root_at.0 + 1);
+        let later = another_valid_root(&alice, space, after);
+        // A later write, so a read's cut is past the shown root.
+        project(&alice.db, "later");
+        pump(&server, &alice.db);
+        let held = bob.held_depths(space);
+        let seen = observe_reports(&bob.client);
+        let cases: [(&str, Rc<View>); 2] = [
+            (
+                "another root",
+                Rc::new(move |roots, _| {
+                    if !roots.is_empty() {
+                        *roots = vec![later.clone()];
+                    }
+                }),
+            ),
+            (
+                "moved root",
+                Rc::new(move |roots, _| {
+                    for root in roots.iter_mut() {
+                        root.position = after;
+                    }
+                }),
+            ),
+        ];
+        for (case, view) in cases {
+            seen.borrow_mut().clear();
+            bob.client.set_server_view_for_test(Some(view));
+            for _ in 0..2 {
+                let refused = bob.acquire(&server, space);
+                assert!(
+                    matches!(refused, Err(ClientError::ChainFork)),
+                    "{case}: {refused:?}"
+                );
+                assert!(
+                    bob.client.with_account(|_| ()).is_some(),
+                    "{case}: the account stays verified"
+                );
+            }
+            let reported = forks(&seen.borrow());
+            assert!(
+                matches!(&reported[..], [Report::ChainFork { depth: 0, .. }]),
+                "{case}: {reported:?}"
+            );
+            assert_eq!(bob.held_depths(space), held, "{case}");
+            assert_eq!(bob.record().2, record, "{case}");
+            bob.client.set_server_view_for_test(None);
+            assert_eq!(
+                bob.acquire(&server, space).unwrap(),
+                SpaceKeyState::Held,
+                "{case}"
+            );
+        }
+    });
+}
+
 /// Contract: a fork refuses only its own space. Bob's account stays
 /// verified: after a fork in one space, he acquires another, untouched
 /// space without verifying his account again, and the forked space stays
