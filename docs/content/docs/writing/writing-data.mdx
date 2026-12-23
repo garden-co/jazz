@@ -543,8 +543,9 @@ other's.
   the same build as before, which Jazz orders as older: its tabs reload once, then wait for tabs of the
   build that went back to reload or close. After 30 seconds they report `held-by-another-tab`, and they
   join on their own.
-- Builds Jazz can't order, because neither history contains the other (unrelated builds on one
-  origin) or one ships none, don't take the store from each other: the newer tab waits.
+- Builds Jazz can't order don't take the store from each other: the newer tab waits. That is so when
+  neither history contains the other (unrelated builds on one origin), when one ships none, or when both
+  ship the same versions and no migration leads from one build's version to the other's.
 
 To decide when the old tab reloads (after a "a new version is available" notice, or once a form is
 saved), pass `onNewerBuild` to `createJazzClient`. It gets the reload to call:

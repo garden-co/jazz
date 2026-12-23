@@ -200,9 +200,16 @@ If a deployed version's files are gone, a later deploy can fail with "already pu
 predecessors". The error names the migration to restore from version control.
 
 Going back is a new build, so open tabs of the later version reload, as after any
-[deploy](/docs/writing/writing-data#a-new-deploy-and-tabs-of-the-previous-build). If you then deploy
-the later version again unchanged, Jazz can't tell that build from the first one. In a browser that
-still has a tab of the earlier version open, new tabs wait until that tab reloads or closes.
+[deploy](/docs/writing/writing-data#a-new-deploy-and-tabs-of-the-previous-build). In two cases Jazz
+can't tell which build is newer, and new tabs wait until the browser's open tabs of the other build
+reload or close:
+
+- You deploy the later version again unchanged: it is the same build as the first time.
+- You go from one change to another that you made separately from the same earlier version, and both
+  builds ship the same versions.
+
+If your app has no `schema.ts` and you edit `jazz.app.json` itself, you can't go back by editing
+`tables` yet: a version can't be both in `history` and the current one.
 
 ## The migration file
 
