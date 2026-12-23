@@ -37,6 +37,7 @@ describe("many changed rows", () => {
   // browser started with a small stack shows it, as the nightly
   // webkit-small-stack job does.
   it("are read from history on a small stack", async (test) => {
+    // @jazz-ignore #6844: needs a browser started with a small stack, as in the nightly webkit-small-stack job
     test.skip((await workerCallDepth()) > 5_000, "this browser's workers have a large stack");
     const core = await getJazzServerInfo(uniqueDbName("many-row-versions"));
     await deploy({ ...core, app, permissions });
