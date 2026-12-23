@@ -5,10 +5,12 @@
 use jazz_types::legacy_test_future::ResultFutureExt;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::task::{Context, Poll, Waker};
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, SubscriptionEvent,
-    SubscriptionStream, block_on,
+    CurrentRow, Db, DbConfig, DbIdentity, FileOptions, FirstLoad, InsertOptions, ReadOpts,
+    ReadTier, RemoteLinkHint, SerializedReadResult, SubscriptionEvent, SubscriptionStream,
+    Upstream, block_on, duplex,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{IndexOp, MatchMode, Query, col, eq, lit};
@@ -81,12 +83,16 @@ fn schema() -> JazzSchema {
 }
 
 fn config() -> DbConfig {
+    config_of(1, AuthorSubject::SYSTEM)
+}
+
+fn config_of(node: u8, author: AuthorSubject) -> DbConfig {
     jazz::use_test_kinds(false);
     DbConfig::new(
         schema(),
         DbIdentity {
-            node: NodeUuid::from_bytes([1; 16]),
-            author: AuthorSubject::SYSTEM,
+            node: NodeUuid::from_bytes([node; 16]),
+            author,
         },
     )
 }
@@ -405,5 +411,177 @@ fn a_live_search_crosses_a_cap_at_the_readable_write_that_crosses_it() {
         // Farther than every row in a nearest search's window.
         doc(&db, 900, reader(), project, "garden");
         assert!(told(&db, &mut stream).2, "{query:?}");
+    }
+}
+
+/// A device of the reader's: its own store, reading as the reader.
+fn device(node: u8) -> Db {
+    let db = block_on(Db::open(config_of(node, reader()))).unwrap();
+    block_on(db.become_replica());
+    db
+}
+
+/// `below` follows `above`, which serves it as the reader.
+fn follow(below: &Db, above: &Db) -> Upstream {
+    let (up, down) = duplex();
+    let link = block_on(below.connect_upstream(up));
+    block_on(below.set_remote_link_hint(RemoteLinkHint::Live));
+    above.accept_subscriber(down, reader()).unwrap();
+    link
+}
+
+/// The reader's device, following the server itself or through a relay that
+/// reads as the reader too.
+struct Chain {
+    /// The reading device first, the server last.
+    dbs: Vec<Db>,
+    _links: Vec<Upstream>,
+}
+
+impl Chain {
+    fn new(server: Db, relayed: bool) -> Self {
+        let mut dbs = vec![device(6)];
+        if relayed {
+            dbs.push(device(5));
+        }
+        dbs.push(server);
+        let links = dbs.windows(2).map(|w| follow(&w[0], &w[1])).collect();
+        Self { dbs, _links: links }
+    }
+
+    fn tick(&self) {
+        for db in &self.dbs {
+            block_on(db.tick()).unwrap();
+        }
+    }
+
+    /// What a one-shot read answers, through the bindings' entry point: the
+    /// one that asks the server when `opts` say so.
+    fn once(&self, query: &Query, opts: ReadOpts) -> Result<Vec<RowUuid>, String> {
+        let query = postcard::to_allocvec(query).unwrap();
+        let mut read = Box::pin(self.dbs[0].all_serialized_query(&query, opts, None, None, None));
+        let mut context = Context::from_waker(Waker::noop());
+        for _ in 0..200 {
+            if let Poll::Ready(answer) = read.as_mut().poll(&mut context) {
+                return answer
+                    .map(|rows| match rows {
+                        SerializedReadResult::Rows(rows) => sorted(&rows),
+                        SerializedReadResult::Relation(_) => unreachable!("a plain search"),
+                    })
+                    .map_err(|error| error.message);
+            }
+            self.tick();
+        }
+        panic!("the read never answered");
+    }
+
+    /// What a live search shows once settled, or its refusal.
+    fn live(&self, query: &Query) -> Result<Vec<RowUuid>, String> {
+        let prepared = self.dbs[0].prepare_query(query).unwrap();
+        let mut stream = block_on(self.dbs[0].subscribe(&prepared, ReadOpts::default())).unwrap();
+        for _ in 0..12 {
+            self.tick();
+        }
+        let mut rows = Vec::new();
+        while let Some(event) = stream.try_next_event() {
+            match event {
+                SubscriptionEvent::Rejected { message, .. } => return Err(message),
+                SubscriptionEvent::Delta { added, removed, .. } => {
+                    rows.retain(|id| !removed.iter().any(|row| row.row_uuid == *id));
+                    rows.extend(added.iter().map(|row| row.row_uuid()));
+                }
+                SubscriptionEvent::Closed => {}
+            }
+        }
+        rows.sort_unstable();
+        Ok(rows)
+    }
+}
+
+fn sorted(rows: &[CurrentRow]) -> Vec<RowUuid> {
+    let mut ids: Vec<_> = rows.iter().map(|row| row.row_uuid()).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// The server counts the caps as the user a relay reads for, so a search
+/// through that user's own relay is answered or refused exactly as a direct
+/// one, whether or not the devices already hold some of the matches. A
+/// refusal by the server reaches every read that asks it; a one-shot
+/// `LocalFirst` read that does not wait never asks, and covers the rows the
+/// device holds.
+///
+/// ```text
+/// alice's device ──search──► alice's relay ──as alice──► server (caps)
+///                ◄─────────── rows, or the refusal ─────┘
+/// ```
+#[test]
+fn a_search_through_the_readers_own_relay_is_capped_as_a_direct_one() {
+    const REFUSED: &str = "the search would read more than 3 postings; use rarer words";
+    const NO_REMOTE: &str = "index search at Remote tier or as of a cut (searches read the \
+                             current rows) is not supported yet";
+    let _caps = Caps::lowered();
+    let waiting = ReadOpts {
+        first_load: FirstLoad::WaitForRemote { timeout_ms: 60_000 },
+        ..ReadOpts::default()
+    };
+    let remote = ReadOpts {
+        tier: ReadTier::Remote,
+        ..ReadOpts::default()
+    };
+    let first_two = vec![row(0), row(1)];
+    for (relayed, warm, over) in [false, true]
+        .into_iter()
+        .flat_map(|relayed| [false, true].map(|warm| (relayed, warm)))
+        .flat_map(|(relayed, warm)| [false, true].map(|over| (relayed, warm, over)))
+    {
+        let at = format!("relayed: {relayed}, warm: {warm}, over the cap: {over}");
+        // More matches than the cap either way; alice may read all of them,
+        // or only the first two.
+        let chain = || {
+            let server = open();
+            block_on(server.set_authority()).unwrap();
+            for n in 0..CAP + 1 {
+                let who = if over || n < 2 { reader() } else { owner() };
+                doc(
+                    &server,
+                    n,
+                    who,
+                    if n < 2 { "work" } else { "home" },
+                    "garden",
+                );
+            }
+            let chain = Chain::new(server, relayed);
+            if warm {
+                let work = Query::from("docs")
+                    .filter(eq(col("project"), lit(Value::String("work".into()))));
+                assert_eq!(chain.live(&work), Ok(first_two.clone()), "{at}");
+            }
+            chain
+        };
+        let garden = text("garden");
+        let answered = if over {
+            Err(REFUSED.to_owned())
+        } else {
+            Ok(first_two.clone())
+        };
+        assert_eq!(chain().live(&garden), answered, "live, {at}");
+        assert_eq!(
+            chain().once(&garden, waiting.clone()),
+            answered,
+            "waiting, {at}"
+        );
+        let held = if warm { first_two.clone() } else { vec![] };
+        assert_eq!(
+            chain().once(&garden, ReadOpts::default()),
+            Ok(held),
+            "held rows, {at}"
+        );
+        // Refused for what it is, not for a cap it also crosses.
+        assert_eq!(
+            chain().once(&garden, remote.clone()),
+            Err(NO_REMOTE.to_owned()),
+            "remote, {at}"
+        );
     }
 }
