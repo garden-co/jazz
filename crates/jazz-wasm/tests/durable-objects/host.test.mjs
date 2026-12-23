@@ -644,6 +644,22 @@ test("a device account the backend vouches for is admitted under refuse, and not
       return [answer, socket];
     };
 
+    const admin = async (path, body) => {
+      const response = await mf.dispatchFetch(`http://core/apps/${APP}/admin/accounts/${path}`, {
+        method: "POST",
+        headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      assert.ok(response.ok, `${path}: ${response.status} ${await response.clone().text()}`);
+    };
+    // The core doesn't know the account yet: `refuse` judges it.
+    const [early] = await first(backend, { backend_session: vouched });
+    assert.match(early.error ?? JSON.stringify(early), /post_quantum_required/);
+    const identity = { issuer: guest.issuer, subject: guest.subject };
+    await admin("device-account-settings", { classicalKeys: "accept", allowLowering: true });
+    await admin("found-local-first", { identity });
+    await admin("device-account-settings", { classicalKeys: "refuse" });
+
     // By the upgrade's credential, or by the prelude's secret.
     for (const [headers, auth] of [
       [backend, { backend_session: vouched }],
@@ -695,17 +711,7 @@ test("a device account the backend vouches for is admitted under refuse, and not
 
     // Once the app retires the device's key, its word is no longer enough:
     // the open sessions end, and the next are refused, vouched for or not.
-    const admin = async (path, body) => {
-      const response = await mf.dispatchFetch(`http://core/apps/${APP}/admin/accounts/${path}`, {
-        method: "POST",
-        headers: { "X-Jazz-Admin-Secret": SECRET, "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      assert.ok(response.ok, `${path}: ${response.status} ${await response.clone().text()}`);
-    };
-    const identity = { issuer: guest.issuer, subject: guest.subject };
     await admin("device-account-settings", { classicalKeys: "accept", allowLowering: true });
-    await admin("found-local-first", { identity });
     const { deviceAccountVouched: _, ...unvouched } = vouched;
     const open = [];
     for (const backend_session of [vouched, unvouched]) {

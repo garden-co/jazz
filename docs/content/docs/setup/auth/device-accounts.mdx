@@ -332,9 +332,8 @@ publishes again, and the proofs it hands out after that are good again.
   socket (rather than relaying the device's own proof) is treated as an Ed25519 sign-in, unless it
   vouches for the account: `deviceAccountVouched: true` in the session it states, once it has verified
   the account itself. Only a backend that presents the backend secret can say so, and servers from
-  before this version ignore it and keep refusing the session under `"refuse"`. Vouch only for an account
-  that has signed in to the app before: until it has, whoever holds its Ed25519 key can still publish
-  its first post-quantum key. Vouched for or not,
+  before this version ignore it and keep refusing the session under `"refuse"`. It counts once
+  the server knows the account: it has signed in to the app before, or published its key. Vouched for or not,
   the server refuses such a session once the account's key is revoked (`guestKeyAfterLink:
 "revoke"`), and ends one that is open. `jazz.revokeUser` doesn't end them: it ends the sessions of
   users your `authenticate` names.

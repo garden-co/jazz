@@ -1739,13 +1739,12 @@ mod core_host {
                 // A backend states a device account's session without what
                 // proved it: unless it vouches for the account, the stage
                 // takes it as Ed25519, as on native.
-                if revocation.principal.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER
-                    && !vouches_for_device_account(
+                if revocation.is_device_account() {
+                    let vouched = vouches_for_device_account(
                         &prelude.auth,
                         admission.credential == WebSocketCredential::Backend,
-                    )
-                {
-                    match self.stated_stage_admits(&revocation.principal) {
+                    );
+                    match self.stated_admits(&revocation.principal, vouched) {
                         Ok(true) => {}
                         Ok(false) => {
                             return refused(error_frame(
@@ -2958,16 +2957,15 @@ mod core_host {
         }
 
         /// Whether the stage admits a device-account session the backend
-        /// states without vouching for it (as an Ed25519 proof).
-        fn stated_stage_admits(
+        /// states, vouching for it or not.
+        fn stated_admits(
             &mut self,
             principal: &jazz::account_registry::Principal,
+            vouched: bool,
         ) -> Result<bool, String> {
             let storage = self.registry()?;
-            jazz::db::block_on(jazz_server::portable::device_account_keys::stage_admits(
-                &storage,
-                principal,
-                jazz::tools::identity::SignInMechanism::Ed25519,
+            jazz::db::block_on(jazz_server::portable::device_account_keys::stated_admits(
+                &storage, principal, vouched,
             ))
             .map_err(|error| error.to_string())
         }

@@ -162,7 +162,8 @@ impl SessionRevocation {
 /// states in `auth`: `"deviceAccountVouched": true` in `backend_session`. The
 /// stage (`classicalKeys`) judges what proved a sign-in, and a stated session
 /// carries no proof, so without this it counts as an Ed25519 one; a backend
-/// that verified the account itself says so here, and the stage doesn't apply.
+/// that verified the account itself says so here, and the stage doesn't apply
+/// once the core knows the account ([`super::device_account_keys::stated_admits`]).
 ///
 /// `backend_access`: the connection presented the backend's secret. Without
 /// it, or beside a device's own proof (`jwt_token`), the statement counts for

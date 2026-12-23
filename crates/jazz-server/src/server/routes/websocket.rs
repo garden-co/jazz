@@ -739,14 +739,13 @@ async fn ws_admission(
         crate::portable::guest::bind_account(&mut session, account, assignment).map_err(
             |message| super::accounts::AdmissionError::refused(message, WireErrorReason::Revoked),
         )?;
-    } else if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER
-        && !crate::portable::admission::vouches_for_device_account(&auth, backend_stated)
-    {
+    } else if session.issuer == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER {
         // A backend states a device account's session without what proved
         // it: unless it vouches for the account, the stage takes it as
         // Ed25519.
+        let vouched = crate::portable::admission::vouches_for_device_account(&auth, backend_stated);
         let principal = crate::portable::guest::principal_of(&session);
-        super::accounts::admit_stage(state, &principal, false).await?;
+        super::accounts::admit_stated_device_account(state, &principal, vouched).await?;
     }
     ws_validate_session_identity(&session, peer_identity).map_err(|message| {
         super::accounts::AdmissionError::refused(message, WireErrorReason::Invalid)
@@ -4726,7 +4725,7 @@ mod tests {
             )
         };
 
-        // Not founded yet: the backend's word is enough.
+        // Not founded yet: under `accept`, that refuses nobody.
         let (_unfounded, frames) = connect(true).await;
         assert!(
             matches!(frames.as_slice(), [WireFrame::Hello(_)]),
@@ -5401,7 +5400,8 @@ mod tests {
     }
 
     /// A backend that vouches for the device account whose session it states
-    /// (`deviceAccountVouched`) has it admitted at every stage. The statement
+    /// (`deviceAccountVouched`) has it admitted at every stage, once the core
+    /// knows the account. The statement
     /// counts only from a peer with the backend's secret, only as `true`, and
     /// never for a device's own proof.
     #[tokio::test]
@@ -5465,12 +5465,37 @@ mod tests {
                 async move { ws_admission(prelude, &HeaderMap::new(), state).await }
             };
 
-            let admission = admit(json!({ "auth": {
-                "backend_secret": "backend-secret",
-                "backend_session": stated(json!(true)),
-            } }))
-            .await
-            .unwrap_or_else(|error| panic!("{stage:?}: {error}"));
+            let vouched = || {
+                admit(json!({ "auth": {
+                    "backend_secret": "backend-secret",
+                    "backend_session": stated(json!(true)),
+                } }))
+            };
+            // The core doesn't know the account yet: the stage judges it.
+            match vouched().await {
+                Err(error) if stage == ClassicalKeys::Refuse => assert!(
+                    error.to_string().starts_with("post_quantum_required"),
+                    "{error}"
+                ),
+                early => assert!(early.is_ok() && stage != ClassicalKeys::Refuse, "{stage:?}"),
+            }
+            state
+                .accounts
+                .as_ref()
+                .expect("a registry")
+                .execute(jazz::account_registry::AccountCommand::FoundDeviceAccount {
+                    principal: jazz::account_registry::Principal {
+                        issuer: DEVICE_ACCOUNT_ISSUER.to_owned(),
+                        subject: subject.clone(),
+                    },
+                    app: *state.app_id.uuid(),
+                })
+                .await
+                .expect("found the account");
+
+            let admission = vouched()
+                .await
+                .unwrap_or_else(|error| panic!("{stage:?}: {error}"));
             // Served as that account, under its policies.
             assert_eq!(admission.identity, device);
             assert_eq!(admission.trust, CommitUnitTrust::Session);

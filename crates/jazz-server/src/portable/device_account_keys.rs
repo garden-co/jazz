@@ -525,6 +525,45 @@ pub async fn stage_admits(
     .await
 }
 
+/// Whether a backend's word for a device account counts
+/// (`deviceAccountVouched`), given what the registry's `login` answers for it
+/// and whether it `published` a key: only once the account was founded or has
+/// its key. Before that, [`apply_publish`] takes its first key on an Ed25519
+/// attestation under every stage, which holds only while nothing is served as
+/// it. (A revoked identity is known too: it is refused as revoked.)
+pub async fn vouchable<E: From<RegistryError>>(
+    login: Result<jazz::account_registry::Assignment, RegistryError>,
+    published: impl AsyncFnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
+    use jazz::account_registry::AccountError;
+    match login {
+        Ok(_) | Err(RegistryError::Decision(AccountError::NotAuthorized)) => Ok(true),
+        Err(RegistryError::Decision(AccountError::NotAssigned)) => published().await,
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether a session of `principal` that the backend states, and vouches for
+/// or not, is admitted: it carries no proof, so it counts as an Ed25519 one
+/// unless the backend's word does.
+pub async fn stated_admits(
+    storage: &Storage<impl SqlConnection + Send>,
+    principal: &Principal,
+    vouched: bool,
+) -> Result<bool, RegistryError> {
+    if stage_admits(storage, principal, SignInMechanism::Ed25519).await? {
+        return Ok(true);
+    }
+    if !vouched {
+        return Ok(false);
+    }
+    let login = super::accounts::login(storage, principal).await;
+    vouchable(login, async || {
+        Ok(published_key(storage, &principal.subject).await?.is_some())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     //! On both store owners: the native SQLite owner and the emulated
@@ -1008,6 +1047,62 @@ mod tests {
             let refused =
                 publish(&storage, &publish_body(&legacy), ClassicalKeys::Refuse).unwrap_err();
             assert_eq!(refused.status, 426, "{name}");
+        }
+        check("native", native());
+        check("durable object emulation", emulated());
+    }
+
+    /// Under `refuse`, a backend's word counts for an account the core knows:
+    /// founded, or with a published key. Whoever holds only the Ed25519 key of
+    /// an account it admits this way can't publish a first key for it, or
+    /// another one.
+    ///
+    /// | founded | key published | vouched session | publishing a new key |
+    /// | ------- | ------------- | --------------- | -------------------- |
+    /// | yes     | yes           | admitted        | 409                  |
+    /// | yes     | no            | admitted        | 426                  |
+    /// | no      | yes           | admitted        | 409                  |
+    /// | no      | no            | refused         | 200                  |
+    #[test]
+    fn a_backend_vouches_only_for_an_account_the_core_knows() {
+        fn check(name: &str, storage: Storage<impl SqlConnection + Send>) {
+            jazz::db::block_on(accounts::open(&storage)).unwrap();
+            for (seed, founded, published, admitted, answer) in [
+                ([31u8; 32], true, true, true, 409),
+                ([32u8; 32], true, false, true, 426),
+                ([33u8; 32], false, true, true, 409),
+                ([34u8; 32], false, false, false, 200),
+            ] {
+                let case = format!("{name}: founded {founded}, published {published}");
+                if founded {
+                    sign_in(&storage, &seed, false, ClassicalKeys::Accept).unwrap();
+                }
+                if published {
+                    publish(&storage, &publish_body(&seed), ClassicalKeys::Accept).unwrap();
+                }
+                set(&storage, ClassicalKeys::Refuse);
+                let principal = Principal {
+                    issuer: DEVICE_ACCOUNT_ISSUER.to_owned(),
+                    subject: subject(&seed),
+                };
+                let stated = |vouched| {
+                    jazz::db::block_on(stated_admits(&storage, &principal, vouched)).unwrap()
+                };
+                assert_eq!(stated(true), admitted, "{case}");
+                assert!(!stated(false), "{case}: without the backend's word");
+                let another = sign_device_account_key_publish_with_ml_dsa_seed(
+                    &seed,
+                    &[0x99; 32],
+                    &app().to_string(),
+                    NOW,
+                )
+                .unwrap();
+                let status = match publish(&storage, &another, ClassicalKeys::Refuse) {
+                    Ok(_) => 200,
+                    Err(refused) => refused.status,
+                };
+                assert_eq!(status, answer, "{case}");
+            }
         }
         check("native", native());
         check("durable object emulation", emulated());
