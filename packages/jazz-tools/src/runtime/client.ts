@@ -1708,7 +1708,8 @@ export class JazzClient {
       // named only in the server's message.
       const reason = authFailureReasonOf(rawReason, message);
       this.handleCredentialRefusal(reason);
-      onAuthFailure?.(reason, message);
+      if (message === undefined) onAuthFailure?.(reason);
+      else onAuthFailure?.(reason, message);
     });
     const onAuthRestored = runtimeOptions?.onAuthRestored;
     if (onAuthRestored) this.runtime.onAuthRestored?.(onAuthRestored);
