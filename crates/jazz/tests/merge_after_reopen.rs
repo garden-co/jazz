@@ -9,7 +9,7 @@ use crate::common;
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
@@ -125,11 +125,25 @@ impl Lineage {
     }
 }
 
-fn config(schema: JazzSchema, node: u8) -> DbConfig {
+/// A node of its own for each client: they are in memory, so one that reused
+/// an earlier client's node would number its writes from the start again.
+/// Never a server's, whose nodes start with 0xc0 or more.
+fn next_node() -> NodeUuid {
+    static NODE: AtomicU32 = AtomicU32::new(1);
+    let node = NODE.fetch_add(1, Ordering::Relaxed);
+    NodeUuid::from_bytes([node.to_be_bytes(); 4].concat().try_into().unwrap())
+}
+
+/// A server's node.
+fn server_node(node: u8) -> NodeUuid {
+    NodeUuid::from_bytes([node; 16])
+}
+
+fn config(schema: JazzSchema, node: NodeUuid) -> DbConfig {
     DbConfig::new(
         schema,
         DbIdentity {
-            node: NodeUuid::from_bytes([node; 16]),
+            node,
             author: AuthorSubject::SYSTEM,
         },
     )
@@ -143,7 +157,7 @@ fn core_at(path: &Path) -> Db {
 /// [`core_at`] for an app whose first version is `genesis`.
 fn core_on(genesis: &JazzSchema, path: &Path) -> Db {
     let core = block_on(Db::open_at(
-        config(genesis.clone(), 0xc0),
+        config(genesis.clone(), server_node(0xc0)),
         path,
         FileOptions::default(),
     ))
@@ -161,10 +175,7 @@ struct Client {
 
 /// `servers` is the core and, for a client of a relay, the relay after it.
 fn client(servers: &[&Db], lineage: &Lineage) -> Client {
-    // A node of its own: these clients are in memory, so one that reused an
-    // earlier client's node would number its writes from the start again.
-    static NODE: AtomicU8 = AtomicU8::new(1);
-    let node = NODE.fetch_add(1, Ordering::Relaxed);
+    let node = next_node();
     let (last, before) = lineage.0.split_last().unwrap();
     let mut history = vec![genesis()];
     history.extend(before.iter().cloned());
@@ -484,7 +495,7 @@ fn clients_of_a_reopened_relay_hold_the_core_s_merge() {
             lineage.admit_into(&core);
         }
         let relay = block_on(Db::open_at(
-            config(genesis(), 0xe0),
+            config(genesis(), server_node(0xe0)),
             &dir.path().join("relay.sqlite"),
             FileOptions::default(),
         ))
@@ -544,7 +555,7 @@ fn a_restarted_core_still_takes_counter_inserts_and_g_set_updates() {
 
     let core = core_at(&path);
     let alice = block_on(Db::open(
-        config(later.clone(), 0xa1).with_migrations(vec![genesis()], vec![lens]),
+        config(later.clone(), server_node(0xa1)).with_migrations(vec![genesis()], vec![lens]),
     ))
     .unwrap();
     alice.track_upstream_rejections();
@@ -583,8 +594,7 @@ fn titled(merge: Option<ColumnMergeStrategy>) -> JazzSchema {
 
 /// A client on `versions[at]`, subscribed to the notes.
 fn titled_client(core: &Db, versions: &[JazzSchema], at: usize) -> Client {
-    static NODE: AtomicU8 = AtomicU8::new(1);
-    let node = NODE.fetch_add(1, Ordering::Relaxed);
+    let node = next_node();
     let lenses = versions[..=at]
         .windows(2)
         .map(|pair| notes_step(&pair[0], &pair[1]))
@@ -783,8 +793,7 @@ fn a_text_merge_leaves_a_latest_only_table_s_long_texts_alone() {
         };
         let latest = declared.iter().position(|v| *v == Latest).unwrap();
         let open = |core: &Db, at: usize| {
-            static NODE: AtomicU8 = AtomicU8::new(1);
-            let node = NODE.fetch_add(1, Ordering::Relaxed);
+            let node = next_node();
             let config = config(versions[at].clone(), node)
                 .with_migrations(versions[..at].to_vec(), steps[..at].to_vec());
             let db = block_on(Db::open(config)).unwrap();
@@ -869,6 +878,66 @@ fn a_text_merge_leaves_a_latest_only_table_s_long_texts_alone() {
                 for (row, body) in [(chunked[life], &edited), (short, &long), (inserted, &long)] {
                     assert_eq!(&read(&joined.db, "notes", "body", row), body, "{label}");
                 }
+            }
+        }
+    }
+}
+
+/// A thin client keeps no store: its write runs on the core through its own
+/// version's view, so the text merge of another version never reaches it. On
+/// the latest-only version it inserts a 10 KB text and updates to one,
+/// whichever version came first, before and after a restart.
+#[test]
+fn a_thin_client_writes_long_texts_to_a_latest_only_table() {
+    use Notes::{Latest, Merging, Titles};
+    let long = "word ".repeat(2_000);
+    for declared in [
+        &[Titles, Merging, Latest][..],
+        &[Latest, Merging],
+        &[Merging, Latest],
+    ] {
+        let versions: Vec<_> = declared.iter().map(|version| notes(*version)).collect();
+        let latest = declared.iter().position(|v| *v == Latest).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.sqlite");
+        for life in 0..2 {
+            let core = core_on(&versions[0], &path);
+            if life == 0 {
+                for (at, pair) in versions.windows(2).enumerate() {
+                    let mut step = TableLens {
+                        source_table: "notes".into(),
+                        target_table: "notes".into(),
+                        ops: Vec::new(),
+                    };
+                    if declared[at] == Titles {
+                        step.ops.push(LensOp::AddColumn {
+                            column: "body".into(),
+                            default: Value::Nullable(None),
+                        });
+                    }
+                    let (from, to) = (pair[0].version_id(), pair[1].version_id());
+                    let lens = MigrationLens::new(from, to, vec![step]).unwrap();
+                    block_on(core.admit_schema_with_lenses(pair[1].clone(), &[lens])).unwrap();
+                }
+            }
+            let bundle = block_on(core.publish_bundle(versions[latest].public_schema())).unwrap();
+            let thin = block_on(core.pinned_view(versions[latest].version_id(), Some(&bundle)))
+                .unwrap()
+                .expect("an admitted version");
+            let insert = |body: &str| {
+                let title = Value::String("a".to_owned());
+                let row =
+                    BTreeMap::from([("title".to_owned(), title), cell("notes", "body", body)]);
+                block_on(thin.insert("notes", row, InsertOptions::default()))
+                    .unwrap_or_else(|error| panic!("{declared:?}, life {life}: {error:?}"))
+                    .row_uuid()
+            };
+            let (inserted, updated) = (insert(&long), insert("short"));
+            let cells = BTreeMap::from([cell("notes", "body", &long)]);
+            block_on(thin.update("notes", updated, cells, Default::default()))
+                .unwrap_or_else(|error| panic!("{declared:?}, life {life}: {error:?}"));
+            for row in [inserted, updated] {
+                assert_eq!(read(&thin, "notes", "body", row), long);
             }
         }
     }
