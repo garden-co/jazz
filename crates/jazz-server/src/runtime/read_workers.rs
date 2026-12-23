@@ -17,9 +17,9 @@
 //! ([`AppStore::read_workers`]). Under the `test` feature a fault fails
 //! the read instead, so a broken pool can't hide behind the fallback.
 //!
-//! On by default for a persistent store ([`ReadWorkers::Auto`]);
-//! `JAZZ_READ_WORKERS` or [`StorageConfig::with_read_workers`] set how many,
-//! `off` or `0` none. Shadow mode
+//! Off by default ([`ReadWorkers::Off`]); `JAZZ_READ_WORKERS` or
+//! [`StorageConfig::with_read_workers`] turn them on for a persistent store
+//! (`auto` or a count). Shadow mode
 //! (`JAZZ_READ_WORKERS_SHADOW=1`, `test` feature) has the store thread
 //! answer pooled reads too and fails when the answers differ.
 
@@ -54,14 +54,16 @@ impl PartialEq for ReadWorkerTuning {
 
 impl Eq for ReadWorkerTuning {}
 
+/// Experimental.
 /// How many read workers a native file store's runtime runs beside its
 /// store thread. In-memory, managed and Durable Object stores run none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadWorkers {
-    /// None: every read runs on the store thread.
-    Off,
-    /// One per available CPU, at most 4 (the default).
+    /// None (the default): every read runs on the store thread.
     #[default]
+    Off,
+    /// One per available CPU, at least 2 and at most 4; one where no memory
+    /// governor can shed them ([`ReadWorkers::count_without_governor`]).
     Auto,
     /// This many (0 is [`ReadWorkers::Off`]).
     Count(usize),

@@ -411,10 +411,15 @@ export const ciPartitions = Object.freeze({
         "--features",
         RUST_CI_FEATURES,
       ],
-      // Read workers run by default on a file store: every thin query a
-      // worker answers is checked against the store thread's answer.
+      // Read workers are opt-in; here every file store runs them, and each
+      // thin query a worker answers is checked against the store thread's
+      // answer.
       {
-        env: { JAZZ_READ_WORKERS_SHADOW: "1", JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY },
+        env: {
+          JAZZ_READ_WORKERS: "auto",
+          JAZZ_READ_WORKERS_SHADOW: "1",
+          JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+        },
         shadowTally: SHADOW_TALLY,
       },
     ),
