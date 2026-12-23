@@ -329,29 +329,6 @@ fn a_member_and_the_backend_repeat_a_delete() {
 }
 
 #[test]
-fn zz_probe_backend_repeats_its_own() {
-    let server = project();
-    let backend = Device::new(3, AuthorSubject::SYSTEM, &server);
-    for n in 0..3 {
-        let tx = backend.commit(|db, tx| {
-            let staged = block_on(db.tx_ref(tx).delete(
-                "projects",
-                row(PROJECT),
-                Default::default(),
-            ));
-            eprintln!(
-                "probe {n} staged {:?}",
-                staged.map(|_| ()).map_err(|e| e.message)
-            );
-        });
-        eprintln!(
-            "probe {n} verdict {:?}",
-            backend.verdict(&server, tx).map_err(|e| e.message)
-        );
-    }
-}
-
-#[test]
 fn an_account_without_access_is_answered_as_for_a_missing_row() {
     let server = project();
     let eve = Device::new(1, eve(), &server);
