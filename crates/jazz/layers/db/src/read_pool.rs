@@ -75,6 +75,7 @@
 //! whether to serve those reads on the writer.
 
 use std::any::Any;
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -179,9 +180,10 @@ impl Default for ReadPoolTuning {
 pub struct ReadPoolUsage(Arc<Shared>);
 
 impl ReadPoolUsage {
-    /// The SQLite memory each worker's connection holds (page cache,
-    /// schema, prepared statements) as of its last read; 0 for a worker
-    /// with no connection open.
+    /// The SQLite memory each worker's connection holds: its page cache as
+    /// of its last read, its schema and prepared statements as measured in
+    /// the last minute or so it read; 0 for a worker with no connection
+    /// open.
     pub fn worker_memory(&self) -> Vec<u64> {
         self.0
             .memory
@@ -292,6 +294,10 @@ pub struct ReadPoolStats {
     pub failed: u64,
     /// Worker [`Db`]s opened, the first ones included.
     pub opened: u64,
+    /// Times a worker measured its schema and statement memory, which
+    /// takes SQLite a walk over the whole schema: once per opened [`Db`],
+    /// then at most once a minute.
+    pub measured: u64,
     /// Reads waiting for a worker now.
     pub queued: u64,
 }
@@ -304,6 +310,7 @@ struct Stats {
     needs_writer: AtomicU64,
     failed: AtomicU64,
     opened: AtomicU64,
+    measured: AtomicU64,
 }
 
 /// The outcome of a read a worker took.
@@ -540,6 +547,7 @@ impl ReadPool {
             needs_writer: stats.needs_writer.load(Ordering::Relaxed),
             failed: stats.failed.load(Ordering::Relaxed),
             opened: stats.opened.load(Ordering::Relaxed),
+            measured: stats.measured.load(Ordering::Relaxed),
             queued: self
                 .shared
                 .queue
@@ -661,7 +669,52 @@ struct Reader {
     /// loaded in began.
     done: u64,
     schema_version: i64,
+    /// What its connection's schema and statements held, and when that was
+    /// measured (see [`Reader::memory`]).
+    measured: Cell<Option<(Instant, u64)>>,
 }
+
+impl Reader {
+    /// What its connection holds in SQLite's memory: its page cache now,
+    /// and its schema and prepared statements as last measured. SQLite
+    /// walks every table, index and trigger to add those up (milliseconds
+    /// for a wide schema), so a read doesn't pay for it: they are measured
+    /// after the read that opened the connection (a changed schema opens a
+    /// new one) and then by [`Self::remeasure`].
+    fn memory(&self, shared: &Shared) -> u64 {
+        let conn = self.db.inner.conn.native_connection();
+        let (_, measured) = self.measured.get().unwrap_or_else(|| self.measure(shared));
+        measured + db_status(conn, rusqlite::ffi::SQLITE_DBSTATUS_CACHE_USED)
+    }
+
+    /// Measure the schema and statements again if the last measurement is
+    /// older than [`REMEASURE_AFTER`]; whether it did.
+    fn remeasure(&self, shared: &Shared) -> bool {
+        let due = self
+            .measured
+            .get()
+            .is_none_or(|(at, _)| at.elapsed() >= REMEASURE_AFTER);
+        if due {
+            self.measure(shared);
+        }
+        due
+    }
+
+    fn measure(&self, shared: &Shared) -> (Instant, u64) {
+        use rusqlite::ffi;
+        let conn = self.db.inner.conn.native_connection();
+        let bytes = db_status(conn, ffi::SQLITE_DBSTATUS_SCHEMA_USED)
+            + db_status(conn, ffi::SQLITE_DBSTATUS_STMT_USED);
+        let measured = (Instant::now(), bytes);
+        self.measured.set(Some(measured));
+        shared.stats.measured.fetch_add(1, Ordering::Relaxed);
+        measured
+    }
+}
+
+/// How old a worker's measured schema and statement memory may get while
+/// it reads (new statements are prepared as it does).
+const REMEASURE_AFTER: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Worker {
@@ -734,6 +787,14 @@ impl Worker {
             if let Err(panic) = finished {
                 tracing::error!(panic = %panic_message(&panic), "a read pool's wake panicked");
             }
+            // Its answer is out: no read waits for this one's measurement.
+            if self
+                .reader
+                .as_ref()
+                .is_some_and(|reader| reader.remeasure(shared))
+            {
+                self.note_memory(shared, index);
+            }
             // Idle from when the read ended: a long read doesn't count.
             last_read = Instant::now();
         }
@@ -751,9 +812,9 @@ impl Worker {
     /// [`ReadPoolUsage::worker_memory`]).
     fn note_memory(&self, shared: &Shared, index: usize) {
         shared.memory[index].store(
-            self.reader.as_ref().map_or(0, |reader| {
-                sqlite_memory(reader.db.inner.conn.native_connection())
-            }),
+            self.reader
+                .as_ref()
+                .map_or(0, |reader| reader.memory(shared)),
             Ordering::Relaxed,
         );
         shared.connected[index].store(self.reader.is_some(), Ordering::Relaxed);
@@ -977,35 +1038,26 @@ impl Worker {
                 db,
                 done,
                 schema_version,
+                measured: Cell::new(None),
             },
             seq,
         ))
     }
 }
 
-/// What `conn` holds in SQLite's memory: its page cache, schema and
-/// prepared statements.
-fn sqlite_memory(conn: &rusqlite::Connection) -> u64 {
+/// One of `conn`'s memory figures (`SQLITE_DBSTATUS_*`), in bytes.
+fn db_status(conn: &rusqlite::Connection, op: i32) -> u64 {
     use rusqlite::ffi;
-    [
-        ffi::SQLITE_DBSTATUS_CACHE_USED,
-        ffi::SQLITE_DBSTATUS_SCHEMA_USED,
-        ffi::SQLITE_DBSTATUS_STMT_USED,
-    ]
-    .into_iter()
-    .map(|op| {
-        let (mut current, mut highwater) = (0, 0);
-        // SAFETY: `conn` is open for the call; the status is read under
-        // the connection's own mutex, into the two locals.
-        let status =
-            unsafe { ffi::sqlite3_db_status(conn.handle(), op, &mut current, &mut highwater, 0) };
-        if status == ffi::SQLITE_OK {
-            u64::try_from(current).unwrap_or(0)
-        } else {
-            0
-        }
-    })
-    .sum()
+    let (mut current, mut highwater) = (0, 0);
+    // SAFETY: `conn` is open for the call; the status is read under the
+    // connection's own mutex, into the two locals.
+    let status =
+        unsafe { ffi::sqlite3_db_status(conn.handle(), op, &mut current, &mut highwater, 0) };
+    if status == ffi::SQLITE_OK {
+        u64::try_from(current).unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 /// SQLite steps between a worker's checks for a cancelled read.
