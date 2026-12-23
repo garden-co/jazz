@@ -4068,6 +4068,10 @@ export class Db {
    *
    * Local reads and writes can continue while disconnected. Call
    * {@link reconnect} to resume sync using the same Db instance.
+   *
+   * In the browser, this also takes the app's other tabs offline that share
+   * this Db's persistent store: the last successful `disconnect()` or
+   * `reconnect()` in any of them counts for all.
    */
   async disconnect(): Promise<void> {
     if (this.stopping) {
@@ -4080,7 +4084,8 @@ export class Db {
 
   /**
    * Reconnect this Db to its configured Jazz sync server after
-   * {@link disconnect}.
+   * {@link disconnect}, and with it the browser tabs that share its
+   * persistent store, whichever of them disconnected.
    */
   async reconnect(): Promise<void> {
     // Sync recovery is safe before teardown starts; it must remain available

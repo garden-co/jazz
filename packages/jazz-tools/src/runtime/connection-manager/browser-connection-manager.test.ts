@@ -2386,10 +2386,7 @@ describe("BrowserConnectionManager in tabs that share a worker", () => {
         clearAuthenticatedInspectorLocalReads: vi.fn(),
       } as unknown as DbForConnection);
       const told: boolean[] = [];
-      bob.onExplicitOfflineChange(
-        (offline) => told.push(offline),
-        new AbortController().signal,
-      );
+      bob.onExplicitOfflineChange((offline) => told.push(offline), new AbortController().signal);
       await bob.disconnect();
       (
         bob as unknown as {
