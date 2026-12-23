@@ -92,6 +92,12 @@ interface SessionCoreActions {
   /** That kept device account's key, as this session last saw the device's store; `undefined` without one. */
   keptLocalFirstKey(): string | undefined;
   /**
+   * @internal End the upload a running operation waits for, if any, so a
+   * `logout({ discardUnsynced })` can follow it: a connection that stalls
+   * without closing (or a `db.disconnect()`) never fails that wait.
+   */
+  stopUploading(): void;
+  /**
    * Sign in as whoever the app's own backend says is signed in. For apps that
    * mount Jazz with `createJazz`: the backend's `authenticate` decides, from
    * the app's own session cookie. The client holds no Jazz credential.
@@ -503,6 +509,17 @@ export async function createJazzSessionOwner<
       }
     | undefined;
   let closed = false;
+  // The client a running operation uploads and stops, and whether a discard
+  // asked meanwhile not to wait for that (see `stopUploading`).
+  let uploading: Client | undefined;
+  let uploadGivenUp = false;
+  const cancelUpload = () => {
+    // A task later: the client may only now be starting its drain, and
+    // cancelling one that hasn't started does nothing.
+    setTimeout(() => {
+      if (uploadGivenUp) (uploading as WipeableClient | undefined)?.db?.abortGracefulShutdown?.();
+    });
+  };
   const publish = (next: SessionCoreSnapshot<Client>) => {
     snapshot = Object.freeze({ ...next });
     versions.set(snapshot, ++version);
@@ -572,6 +589,8 @@ export async function createJazzSessionOwner<
     let thinSignOut = false;
     // A sign-out whose local part is done, uploading the user's last writes.
     let uploadingSignOut = false;
+    // The client it stopped once those were uploaded.
+    let uploaded: Client | undefined;
     await (detached ??
       detach({ status: "transitioning", account: selected, pending: operation }).done);
     if (token !== generation) throw superseded();
@@ -619,10 +638,18 @@ export async function createJazzSessionOwner<
           // upload, and the session is moving on from it either way.
           // What's left of a sign-out is the server's part: the upload.
           uploadingSignOut = operation === "logout";
-          await stopPastRefusal(
+          const stopped = stopPastRefusal(
             client,
             signsOut ? "Jazz signed out" : "Jazz closed the previous client",
           );
+          uploading = client;
+          if (uploadGivenUp) cancelUpload();
+          try {
+            await stopped;
+          } finally {
+            uploading = undefined;
+          }
+          if (uploadingSignOut) uploaded = client;
         }
         // Code that kept this client's Db learns it is gone, instead of
         // its queries going quiet.
@@ -767,6 +794,15 @@ export async function createJazzSessionOwner<
       throw cause;
     }
     if (token !== generation) throw superseded();
+    // Its upload finished just as a discard was asked: wipe all the same.
+    if (uploadGivenUp && uploaded && previousSelected && !discard) {
+      discard = true;
+      const outcome = await discardLocal(uploaded, previousSelected);
+      heldElsewhere = outcome.kept;
+      unfinishedWipe = outcome.unfinished;
+      if (outcome.held) pendingWipe = previousSelected;
+      if (token !== generation) throw superseded();
+    }
     // Discarded: nothing on this device reopens that account, as with
     // clearOnSignOut (unless another tab still has it open: it decides).
     if (discard && previousSelected && !heldElsewhere)
@@ -921,6 +957,7 @@ export async function createJazzSessionOwner<
     void task
       .finally(() => {
         if (loggingOut === task) loggingOut = undefined;
+        uploadGivenUp = false;
       })
       .catch(() => {});
     return task;
@@ -1041,6 +1078,11 @@ export async function createJazzSessionOwner<
       return run("reopenLocalFirst", () => accounts.restoreLocalFirst(key));
     },
     keptLocalFirstKey: () => keptDeviceKey(accounts).known(),
+    stopUploading: () => {
+      if (!loggingOut && !busy) return;
+      uploadGivenUp = true;
+      cancelUpload();
+    },
     loginWithBackend: () => run("loginWithBackend", () => accounts.loginWithBackend()),
     linkWithBackend: () => run("linkWithBackend", () => accounts.linkWithBackend()),
     // Signing out: save a selection that failed to land, then try the upload now.
@@ -1054,6 +1096,8 @@ export async function createJazzSessionOwner<
     logout: (logoutOptions = {}) => {
       if (closed) return Promise.reject(new Error("Jazz session is closed"));
       const discard = logoutOptions.discardUnsynced === true;
+      // What runs now may wait for an upload this gives up.
+      if (discard) session.stopUploading();
       // Discarding during a sign-out: once it has signed out here, drop
       // what it still waits to upload.
       if (loggingOut)
@@ -1102,6 +1146,7 @@ export async function createJazzSessionOwner<
       void task
         .finally(() => {
           if (loggingOut === task) loggingOut = undefined;
+          uploadGivenUp = false;
           void finishPendingWipes();
         })
         .catch(() => {});
@@ -1273,6 +1318,7 @@ type SigningOutClient = {
   db?: {
     getAuthState?(): { error?: unknown };
     getSyncStatus?(): { pendingUploads: number };
+    storePendingUploads?(): Promise<number>;
     getConfig?(): { driver?: { type?: string } };
   };
 };
@@ -1289,14 +1335,23 @@ type SigningOutClient = {
  * one that keeps nothing (in memory, or thin) loses them. Any refusal counts,
  * an `expired` credential too: the user is leaving, and no one renews it once
  * they have. Any other failure (an outage) may pass, so it still fails the
- * sign-out for the app to retry.
+ * sign-out for the app to retry, unless nothing waits to upload.
  */
 async function stopPastRefusal(client: SigningOutClient, lead: string) {
   try {
     await client.shutdown({ waitForSync: true });
   } catch (cause) {
     const db = client.db;
-    if (!(cause instanceof GracefulShutdownSyncError) || !db?.getAuthState?.().error) throw cause;
+    if (!(cause instanceof GracefulShutdownSyncError)) throw cause;
+    // An outage fails the wait even with nothing to upload: nothing to wait for.
+    if (db?.getSyncStatus?.().pendingUploads === 0) {
+      const stored = await db.storePendingUploads?.().catch(() => undefined);
+      if (!stored) {
+        await client.shutdown();
+        return;
+      }
+    }
+    if (!db?.getAuthState?.().error) throw cause;
     const writes = db.getSyncStatus?.().pendingUploads ?? 0;
     const kept = !isThinDb(db as Db) && db.getConfig?.().driver?.type !== "memory";
     // Warn only about writes left behind: with none, nothing was lost.

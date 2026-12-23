@@ -518,11 +518,18 @@ down gracefully with its writes synced, and only then signs in and opens the new
 - Sign-out and close win over in-flight work: a sign-in, link or refresh still running rejects
   with `reason: "superseded"`, and nothing it finishes later signs anyone back in. While signing
   out, sign-ins and `refresh()` reject with `reason: "signing-out"`.
-- If the server can't take the signed-out user's last writes (offline), the sign-out still
-  happens on this device: `signOut()` resolves and the session is `signing-out` until those writes
-  upload. Jazz tries again with backoff and when the connection returns (`retry()` tries now), then
-  the session is `signed-out`. `close()` meanwhile stops the upload: a persistent store keeps the
-  writes for that account's next sign-in.
+- If the server can't take the signed-out user's last writes (offline), the sign-out still happens
+  on this device: `signOut()` resolves and the session is `signing-out` until those writes upload.
+  **Until then nobody else can sign in on that page**, unless the app discards the writes
+  (`discardUnsynced`, below). With nothing left to upload, the session is `signed-out` at once. Jazz
+  tries again with backoff and when the connection returns (`retry()` tries now), then the session
+  is `signed-out`. `close()` meanwhile stops the upload: a persistent store keeps the writes for
+  that account's next sign-in. A reload does the same: the page starts `signed-out`, and the writes
+  upload when that account signs in again. The user's other tabs stay signed in, and upload them
+  too.
+- On a connection that stalls without closing, or after `db.disconnect()`, `signOut()` waits, and the
+  session stays `transitioning` until the connection moves again or closes. To let the user leave
+  anyway, call `signOut({ discardUnsynced: true })`, also while the first `signOut()` still waits.
 - `signOut({ discardUnsynced: true })` signs out without waiting for the server. **It loses that
   user's writes the server hasn't confirmed**: it wipes their local data from this device (in a
   browser, their end-to-end encryption keys too), and the session is `signed-out` at once. Call it

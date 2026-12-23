@@ -542,6 +542,8 @@ const FORWARDED_TO_SUCCESSOR = [
   "updateAuthToken",
   "updateCookieSession",
   "getAuthState",
+  "isUsable",
+  "abortGracefulShutdown",
   "getDeviceAccountProof",
   "onAuthChanged",
   "onMutationError",
@@ -5512,7 +5514,8 @@ export class Db {
       done: drained,
       endStreamWait: () => streams.abort(),
       abort: () => {
-        if (draining) this.abortGracefulShutdown();
+        // This runtime's own drain: the method itself is the successor's now.
+        if (draining) Db.prototype.abortGracefulShutdown.call(this);
       },
     };
     let combined: SyncStatus | null = null;
@@ -5553,6 +5556,11 @@ export class Db {
     const overrides: Record<string, (...args: never[]) => unknown> = {
       getSyncStatus: syncStatus,
       getPendingUploadRows: pendingUploadRows,
+      // Both runtimes upload as the session's client shuts down.
+      abortGracefulShutdown: () => {
+        next.abortGracefulShutdown();
+        this.drain?.abort();
+      },
       pendingUploadRowsChangeRegistration: <T, Init>(
         table: TableProxy<T, Init>,
         listener: (ids: readonly string[] | null) => void,

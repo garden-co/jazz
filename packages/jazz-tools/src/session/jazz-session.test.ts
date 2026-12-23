@@ -51,6 +51,9 @@ async function setup() {
     }
     return result;
   };
+  // A connection that stalls: an upload waits until it is cancelled.
+  let stalled = false;
+  let cancelUpload: (() => void) | undefined;
   // Who the app's backend says is signed in (null: no one).
   const backend: { user: string | null } = { user: null };
   const signIn = async () => {
@@ -80,8 +83,13 @@ async function setup() {
       events.push(`open:${selected.id}`);
       if (openFailure) throw new Error("open unavailable");
       return {
+        ...(stalled ? { db: { abortGracefulShutdown: () => cancelUpload?.() } } : {}),
         async shutdown(options?: { waitForSync?: boolean }) {
           events.push(`flush:${selected.id}`);
+          if (stalled && options?.waitForSync)
+            await new Promise((_, reject) => {
+              cancelUpload = () => reject(new GracefulShutdownSyncError(new Error("cancelled")));
+            });
           if (unknownShutdownFailure) throw new Error("unknown shutdown failure");
           // Offline: only the wait for sync fails, as a Db's does.
           if (shutdownFailure && options?.waitForSync)
@@ -123,6 +131,9 @@ async function setup() {
     backend,
     failUnknownShutdown(value: boolean) {
       unknownShutdownFailure = value;
+    },
+    stallUploads() {
+      stalled = true;
     },
     failShutdown(value: boolean) {
       shutdownFailure = value;
@@ -848,6 +859,21 @@ describe("JazzSession operation slot", () => {
     expect(app.getSnapshot().error).toBeUndefined();
     await app.createDeviceAccount();
     expect(app.getSnapshot()).toMatchObject({ status: "ready", user: { kind: "device" } });
+    await app.close();
+  });
+  it("discards while signOut() waits on a stalled connection, and both settle", async () => {
+    const f = await setup();
+    const app = ownJazzSession({}, async () => f.session);
+    await tick();
+    f.stallUploads();
+    await app.createDeviceAccount();
+    const waiting = app.signOut();
+    await settle();
+    expect(app.getSnapshot().status).toBe("transitioning");
+    await Promise.all([waiting, app.signOut({ discardUnsynced: true })]);
+    expect(app.getSnapshot()).toMatchObject({ status: "signed-out", user: null });
+    expect(app.getSnapshot().error).toBeUndefined();
+    expect(app.getSnapshot().recovery).toBeUndefined();
     await app.close();
   });
   it("coalesces refreshes asked while one runs into one more", async () => {

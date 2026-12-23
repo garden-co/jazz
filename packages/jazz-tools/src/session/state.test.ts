@@ -505,6 +505,23 @@ describe("Jazz session lifecycle", () => {
     });
     return { session, net, opened, save };
   }
+  it("signs out at once offline when nothing waits to upload", async () => {
+    for (const [stored, status] of [
+      [0, "signed-out"],
+      // Another tab's write, in the same store.
+      [1, "signing-out"],
+    ] as const) {
+      const { session, opened } = await realEnrollmentSetup();
+      await session.createLocalFirst();
+      const client = opened.at(-1)!;
+      client.db.getSyncStatus = () => ({ pendingUploads: 0 });
+      client.db.storePendingUploads = async () => stored;
+      await session.logout();
+      expect(session.getSnapshot().status).toBe(status);
+      expect(client.torn).toBe(stored === 0);
+      await session.close();
+    }
+  });
   it("keeps a signing-out client's credential until its writes uploaded", async () => {
     const { session, net, opened } = await realEnrollmentSetup();
     await session.createLocalFirst();
@@ -553,6 +570,133 @@ describe("Jazz session lifecycle", () => {
       warned.mockRestore();
     }
   });
+  /**
+   * A connection that stalls without closing: `client`'s upload neither
+   * finishes nor fails until it is cancelled, as Db.shutdown's (cancelling
+   * before it began does nothing), or `finish()`ed.
+   */
+  function stall(client: Awaited<ReturnType<typeof realEnrollmentSetup>>["opened"][number]) {
+    const shutdown = client.shutdown.getMockImplementation() as (options?: {
+      waitForSync?: boolean;
+    }) => Promise<void>;
+    let upload: { finish(): void; cancel(): void } | undefined;
+    client.db.abortGracefulShutdown = () => upload?.cancel();
+    client.shutdown.mockImplementation(async (options?: { waitForSync?: boolean }) => {
+      if (!options?.waitForSync || client.torn) return shutdown(options);
+      await Promise.resolve();
+      await new Promise<void>((resolve, reject) => {
+        upload = {
+          finish: resolve,
+          cancel: () => reject(new GracefulShutdownSyncError(new Error("cancelled"))),
+        };
+      });
+      client.uploaded = true;
+      client.torn = true;
+    });
+    return { waiting: () => upload !== undefined, finish: () => upload!.finish() };
+  }
+  it.each(["a sign-out", "a sign-out asked in the same tick", "an account switch"] as const)(
+    "discards while %s waits on a stalled connection",
+    async (waiting) => {
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const { session, opened } = await realEnrollmentSetup();
+        await session.createLocalFirst();
+        const client = opened.at(-1)!;
+        const link = stall(client);
+        const first = (
+          waiting === "an account switch" ? session.createLocalFirst() : session.logout()
+        ).then(
+          () => "done",
+          () => "superseded",
+        );
+        if (waiting !== "a sign-out asked in the same tick") {
+          await vi.waitFor(() => expect(link.waiting()).toBe(true));
+          expect(session.getSnapshot().status).toBe("transitioning");
+        }
+        await session.logout({ discardUnsynced: true });
+        expect(await first).toBe(waiting === "an account switch" ? "superseded" : "done");
+        expect(session.getSnapshot()).toMatchObject({ status: "signed-out" });
+        expect(session.getSnapshot().error).toBeUndefined();
+        expect(client).toMatchObject({ uploaded: false, deleted: true, torn: true });
+        // The next sign-out waits for its upload again.
+        await session.createLocalFirst();
+        await session.logout();
+        expect(session.getSnapshot().status).toBe("signing-out");
+        await session.close();
+      } finally {
+        warned.mockRestore();
+      }
+    },
+  );
+  it.each(["before", "after"] as const)(
+    "wipes when a sign-out's upload finishes just %s the discard is asked",
+    async (when) => {
+      const deleteSignedOutStore = vi.fn(async () => "deleted" as const);
+      const { session, opened } = await realEnrollmentSetup({ deleteSignedOutStore });
+      await session.createLocalFirst();
+      const account = session.getSnapshot().account!.id;
+      const client = opened.at(-1)!;
+      const link = stall(client);
+      const first = session.logout();
+      await vi.waitFor(() => expect(link.waiting()).toBe(true));
+      if (when === "before") link.finish();
+      const discarding = session.logout({ discardUnsynced: true });
+      if (when === "after") link.finish();
+      await Promise.all([first, discarding]);
+      expect(session.getSnapshot()).toMatchObject({ status: "signed-out" });
+      expect(session.getSnapshot().error).toBeUndefined();
+      expect(client).toMatchObject({ uploaded: true, torn: true });
+      expect(deleteSignedOutStore.mock.calls.map((call: unknown[]) => call[0])).toEqual([account]);
+      await session.close();
+    },
+  );
+  it.each(["a second discard", "close()"] as const)(
+    "wipes once with %s while a discard that took a stalled sign-out over is wiping",
+    async (meanwhile) => {
+      const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const wipe = deferred<void>();
+        const deleteSignedOutStore = vi.fn(async () => {
+          await wipe.promise;
+          return "deleted" as const;
+        });
+        const { session, net, opened } = await realEnrollmentSetup({ deleteSignedOutStore });
+        await session.createLocalFirst();
+        const client = opened.at(-1)!;
+        const listeners: ((status: unknown) => void)[] = [];
+        client.db.onSyncStatusChange = (listener: (status: unknown) => void) => {
+          listeners.push(listener);
+          return () => {};
+        };
+        const link = stall(client);
+        const first = session.logout();
+        await vi.waitFor(() => expect(link.waiting()).toBe(true));
+        const discarding = session.logout({ discardUnsynced: true });
+        await vi.waitFor(() => expect(deleteSignedOutStore).toHaveBeenCalled());
+        await first;
+        const other =
+          meanwhile === "close()" ? session.close() : session.logout({ discardUnsynced: true });
+        // The connection comes back during the wipe: nothing uploads or reopens.
+        net.online = true;
+        expect(listeners).not.toHaveLength(0);
+        for (const listener of listeners) listener({ link: { state: "connected" } });
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        wipe.resolve();
+        await Promise.all([discarding, other]);
+        expect(session.getSnapshot().status).toBe(
+          meanwhile === "close()" ? "closed" : "signed-out",
+        );
+        expect(session.getSnapshot().error).toBeUndefined();
+        expect(deleteSignedOutStore).toHaveBeenCalledTimes(1);
+        expect(client).toMatchObject({ uploaded: false, torn: true });
+        expect(opened).toHaveLength(1);
+        await session.close();
+      } finally {
+        warned.mockRestore();
+      }
+    },
+  );
   it("discards unsynced writes on sign-out without waiting for the server", async () => {
     const warned = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {

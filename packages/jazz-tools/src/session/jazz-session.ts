@@ -595,6 +595,7 @@ export function ownJazzSession<Config, Client>(
       // that drops what it would still wait to upload.
       const join = async (running: Busy) => {
         if (!discard) return running.done;
+        core?.stopUploading();
         await running.done.catch(noop);
         return session.signOut(options);
       };
