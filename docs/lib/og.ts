@@ -1,21 +1,17 @@
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+
 // Shared pieces of the generated Open Graph images (docs pages, blog posts).
 
-async function loadInter(): Promise<ArrayBuffer> {
-  const res = await fetch(
-    "https://fonts.gstatic.com/s/inter/v20/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuLyfMZg.ttf",
-  );
-  return res.arrayBuffer();
-}
-
-async function loadInterSemiBold(): Promise<ArrayBuffer> {
-  const res = await fetch(
-    "https://fonts.gstatic.com/s/inter/v20/UcCO3FwrK3iLTeHuS_nVMrMxCp50SjIw2boKoduKmMEVuGKYMZg.ttf",
-  );
-  return res.arrayBuffer();
-}
+// Kept in the repo (with their licence, OFL.txt) so that the build doesn't
+// depend on a download. These are Google Fonts' static files of Inter v20.
+const FONT_DIR = path.join(process.cwd(), "lib/og-fonts");
 
 export async function loadOgFonts() {
-  const [regular, semiBold] = await Promise.all([loadInter(), loadInterSemiBold()]);
+  const [regular, semiBold] = await Promise.all([
+    readFile(path.join(FONT_DIR, "Inter-Regular.ttf")),
+    readFile(path.join(FONT_DIR, "Inter-SemiBold.ttf")),
+  ]);
   return [
     { name: "Inter", data: regular, weight: 400 as const },
     { name: "Inter", data: semiBold, weight: 600 as const },
