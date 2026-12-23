@@ -1,0 +1,221 @@
+/// The authority: validates commits, merges them in arrival order, keeps history, feeds live reads.
+namespace minijazz
+
+pub struct Version { pub seq: u64, pub tx: TxId, pub author: u64, pub deleted: bool, pub cells: Vec<Value> }
+/// Rows by slot. `hist[slot]` is never empty and ends with the current version.
+pub struct Table { pub index: Map<RowId, u32>, pub ids: Vec<RowId>, pub hist: Vec<Vec<Version>> }
+
+@derive(Copy, Eq)
+pub enum Cond.Cmp { Eq, Lt, Gt }
+pub struct Cond { pub col: u64, pub cmp: Cond.Cmp, pub val: Value }
+pub struct Query { pub table: u64, pub conds: Vec<Cond>, pub order: u64, pub desc: bool, pub limit: u64 }
+
+/// A live read: `dirty` lists the slots that changed since the last drain, `marked` flags them.
+/// With `deleted`, changes to rows that were and stay deleted count too.
+pub struct Sub { pub table: u64, pub conds: Vec<Cond>, priv deleted: bool, pub dirty: Vec<u32>, priv marked: Vec<bool> }
+
+pub struct Core {
+    pub schema: Vec<TableDef>
+    pub tables: Vec<Table>
+    pub seq: u64
+    pub fates: Map<TxId, Fate>
+    pub subs: Vec<Sub>
+}
+
+/// A row as a commit leaves it, before the commit is accepted. `slot` is `.None` for a new row.
+priv struct Staged { priv table: u64, priv row: RowId, priv slot: Option<u32>, priv deleted: bool, priv cells: Vec<Value> }
+
+pub fn Cond.matches(c: Cond, cells: [Value]) -> bool {
+    match cells[c.col].cmp(c.val) {
+        .Equal => c.cmp is .Eq
+        .Less => c.cmp is .Lt
+        .Greater => c.cmp is .Gt
+    }
+}
+
+/// Whether a row with these cells is live and meets every condition.
+priv fn is_hit(conds: [Cond], deleted: bool, cells: [Value]) -> bool {
+    if deleted { return false }
+    for c in conds {
+        if !c.matches(cells) { return false }
+    }
+    true
+}
+
+/// The current version of the row at `slot`.
+@inline
+pub fn Table.current(t: Table, slot: u64) -> view Version {
+    let h: view Vec<Version> = t.hist[slot]
+    h[h.len() - 1]
+}
+
+pub fn Core.new(move schema: Vec<TableDef>) -> Core {
+    let tables = [Table { index: Map.new(), ids: [], hist: [] } for _ in schema]
+    Core { schema, tables, seq: 0, fates: Map.new(), subs: [] }
+}
+
+/// Decide a commit: all of its ops apply at one new position, or none do.
+pub fn Core.apply(mut core: Core, move c: Commit) -> Fate {
+    if core.fates.lookup(c.id) is .Some(f) { return f }
+    let id = c.id
+    let author = c.author
+    let fate: Fate = match move (try core.stage(move c)) {
+        .Ok(staged) => {
+            core.seq += 1
+            core.install(id, author, move staged)
+            .Accepted(core.seq)
+        }
+        .Err(reason) => .Rejected(reason)
+    }
+    core.fates.insert(id, fate)
+    fate
+}
+
+priv fn Core.stage(core: Core, move c: Commit) -> Vec<Staged> fails { Reject } {
+    let staged = Vec.with_capacity<Staged>(c.ops.len())
+    let id = c.id
+    let author = c.author
+    for op in move c.ops {
+        let t = op.table.to_u64()
+        if t >= core.tables.len() { fail .UnknownTable }
+        if op.base is .Own(time) {
+            let accepted = core.fates.lookup(TxId { time, node: id.node }) is .Some(.Accepted(_))
+            if time >= id.time || !accepted { fail .Predecessor }
+        }
+        let def: view TableDef = core.schema[t]
+        // An earlier op of this commit may have staged the row already.
+        let i: u64 = 0
+        while i < staged.len() && !(staged[i].table == t && staged[i].row == op.row) { i += 1 }
+        if i == staged.len() && core.tables[t].index.lookup(op.row) is .Some(slot) {
+            let v = core.tables[t].current(slot.to_u64())
+            staged.push(Staged { table: t, row: op.row, slot: .Some(slot), deleted: v.deleted, cells: v.cells.clone() })
+        }
+        let exists = i < staged.len()
+        match op.kind {
+            .Insert => {
+                if exists { fail .RowExists }
+                staged.push(Staged { table: t, row: op.row, slot: .None, deleted: false, cells: def.empty_cells() })
+            }
+            .Update | .Delete | .Restore => {
+                if !exists { fail .RowMissing }
+                if author != 0 && def.owner_col is .Some(o) && !(staged[i].cells[o] is .Int(owner) && owner == author.to_i64()) { fail .Denied }
+                if op.kind is .Delete { staged[i].deleted = true }
+                if op.kind is .Restore { staged[i].deleted = false }
+            }
+        }
+        def.write(mut staged[i].cells, move op.cells)?
+    }
+    staged
+}
+
+priv fn Core.install(mut core: Core, tx: TxId, author: u64, move staged: Vec<Staged>) {
+    for s in move staged {
+        let t = s.table
+        let slot = s.slot ?? core.tables[t].ids.len().to_u32()
+        let at = slot.to_u64()
+        let fresh = s.slot is .None
+        for sub in mut core.subs {
+            if sub.table != t { continue }
+            let hit = sub.deleted || is_hit(sub.conds, s.deleted, s.cells)
+            if !hit && !fresh {
+                let v = core.tables[t].current(at)
+                hit = is_hit(sub.conds, v.deleted, v.cells)
+            }
+            if hit { sub.mark(slot) }
+        }
+        let version = Version { seq: core.seq, tx, author, deleted: s.deleted, cells: s.cells }
+        if fresh {
+            core.tables[t].index.insert(s.row, slot)
+            core.tables[t].ids.push(s.row)
+            core.tables[t].hist.push([version])
+        } else {
+            core.tables[t].hist[at].push(version)
+        }
+    }
+}
+
+/// Start a live read. Returns its index.
+pub fn Core.subscribe(mut core: Core, table: u64, move conds: Vec<Cond>) -> u64 {
+    core.subs.push(Sub { table, conds, deleted: false, dirty: [], marked: [] })
+    core.subs.len() - 1
+}
+
+/// Follow every change to a table, also to deleted rows. Returns its index among the live reads.
+pub fn Core.follow(mut core: Core, table: u64) -> u64 {
+    core.subs.push(Sub { table, conds: [], deleted: true, dirty: [], marked: [] })
+    core.subs.len() - 1
+}
+
+/// Encode what changed for one live read since the last drain. Returns the number of rows.
+pub fn Core.drain(mut core: Core, sub: u64, mut out: std.bytes.Bytes) -> u64 {
+    let s: view Sub = core.subs[sub]
+    let t: view Table = core.tables[s.table]
+    let n = s.dirty.len()
+    put_var(mut out, s.table)
+    put_var(mut out, n)
+    for slot in s.dirty {
+        let v = t.current(slot.to_u64())
+        t.ids[slot.to_u64()].encode(mut out)
+        put_var(mut out, v.seq)
+        if is_hit(s.conds, v.deleted, v.cells) {
+            out.push_byte(1)
+            put_var(mut out, v.cells.len())
+            for c in v.cells { c.encode(mut out) }
+        } else {
+            out.push_byte(0)
+        }
+    }
+    core.subs[sub].clear()
+    n
+}
+
+/// Slots of the matching live rows in order, ties broken by row id.
+pub fn Core.query(core: Core, q: Query) -> Vec<u32> {
+    let t: view Table = core.tables[q.table]
+    let hits: Vec<u32> = []
+    for slot in 0..t.hist.len() {
+        let v = t.current(slot)
+        if is_hit(q.conds, v.deleted, v.cells) { hits.push(slot.to_u32()) }
+    }
+    hits.sort_unstable_by { a, b => t.row_order(q, a.to_u64(), b.to_u64()) }
+    hits.truncate(q.limit)
+    hits
+}
+
+priv fn Table.row_order(t: Table, q: Query, a: u64, b: u64) -> Ordering {
+    // Holding the versions, not the values in them, makes a query a third faster (Blood 0.0.19).
+    let x = t.current(a)
+    let y = t.current(b)
+    let by_value = if q.desc { y.cells[q.order].cmp(x.cells[q.order]) } else { x.cells[q.order].cmp(y.cells[q.order]) }
+    if by_value is .Equal { t.ids[a].cmp(t.ids[b]) } else { by_value }
+}
+
+/// The version of a row as of position `cut`.
+pub fn Core.at(core: Core, table: u64, slot: u64, cut: u64) -> Option<view Version> {
+    let h: view Vec<Version> = core.tables[table].hist[slot]
+    let lo: u64 = 0
+    let hi = h.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if h[mid].seq <= cut { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { core.tables[table].hist[slot].get_view(lo - 1) }
+}
+
+priv fn Sub.mark(mut sub: Sub, slot: u32) {
+    let s = slot.to_u64()
+    if s >= sub.marked.len() {
+        sub.marked.reserve(s + 1 - sub.marked.len())
+        while s >= sub.marked.len() { sub.marked.push(false) }
+    }
+    if !sub.marked[s] {
+        sub.marked[s] = true
+        sub.dirty.push(slot)
+    }
+}
+
+/// Forget the changes noted so far.
+pub fn Sub.clear(mut sub: Sub) {
+    for slot in sub.dirty { sub.marked[slot.to_u64()] = false }
+    sub.dirty.clear()
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "minijazz"
+    version: "0.1.0"
+    entry: "minijazz.main"
+    ffi: Ffi {
+        symbols: ["sqlite3_*", "memcpy", "mj_*"]
+        linux: Link {
+            lib_dirs: ["lib"]
+            libs: ["sqlite3native", "m"]
+        }
+    }
+}

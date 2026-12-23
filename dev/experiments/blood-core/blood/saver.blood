@@ -1,0 +1,96 @@
+/// Keeps a core's rows and full history in SQLite.
+namespace minijazz
+
+/// Prepared statements for one database, and what to follow for the rows that changed.
+pub linear struct Saver {
+    priv issues: sqlite.Stmt
+    priv comments: sqlite.Stmt
+    priv history: sqlite.Stmt
+    /// What follows each table, by table.
+    priv subs: [u64; 2]
+}
+
+priv const TABLES: std.ffi.CStr = c"
+    CREATE TABLE issues(id BLOB PRIMARY KEY, seq INTEGER, deleted INTEGER, title TEXT, done INTEGER, project INTEGER, owner INTEGER, votes INTEGER, tags BLOB) WITHOUT ROWID;
+    CREATE INDEX by_project ON issues(project, title);
+    CREATE TABLE comments(id BLOB PRIMARY KEY, seq INTEGER, deleted INTEGER, body TEXT, issue INTEGER, owner INTEGER) WITHOUT ROWID;
+    CREATE TABLE history(tbl INTEGER, id BLOB, seq INTEGER, tx_time INTEGER, node INTEGER, cells BLOB, PRIMARY KEY(tbl, id, seq)) WITHOUT ROWID;"
+
+/// Create the tables in a new database and start following `core`, which holds no rows yet.
+pub fn Saver.open(db: sqlite.Db, mut core: Core) -> Saver needs { sqlite.Native } fails { sqlite.Error } {
+    db.exec(TABLES)?
+    let issues = db.prepare(c"INSERT OR REPLACE INTO issues VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?
+    errdefer sqlite.Stmt.finish(move issues)
+    let comments = db.prepare(c"INSERT OR REPLACE INTO comments VALUES(?1,?2,?3,?4,?5,?6)")?
+    errdefer sqlite.Stmt.finish(move comments)
+    let history = db.prepare(c"INSERT INTO history VALUES(?1,?2,?3,?4,?5,?6)")?
+    let subs = [core.follow(0), core.follow(1)]
+    Saver { issues, comments, history, subs }
+}
+
+pub fn Saver.close(move s: Saver) needs { sqlite.Native } {
+    let Saver { issues, comments, history, subs: _ } = move s
+    sqlite.Stmt.finish(move issues)
+    sqlite.Stmt.finish(move comments)
+    sqlite.Stmt.finish(move history)
+}
+
+/// Save every row that changed after position `since`, with each new version, in one transaction.
+pub fn Saver.save(s: Saver, db: sqlite.Db, mut core: Core, since: u64) needs { sqlite.Native } fails { sqlite.Error } {
+    db.exec(c"BEGIN")?
+    let saved = try {
+        save_table(core, 0, s.subs[0], since, s.issues, s.history)?
+        save_table(core, 1, s.subs[1], since, s.comments, s.history)?
+        db.exec(c"COMMIT")?
+    }
+    if saved is .Err(e) {
+        db.exec(c"ROLLBACK") catch { sqlite.Error { .. } => fail e }
+        fail e
+    }
+    for sub in s.subs { core.subs[sub].clear() }
+}
+
+priv fn save_table(core: Core, table: u64, sub: u64, since: u64, rows: sqlite.Stmt, history: sqlite.Stmt) needs { sqlite.Native } fails { sqlite.Error } {
+    let t: view Table = core.tables[table]
+    let id = std.bytes.Bytes.with_capacity(16)
+    let cells = std.bytes.Bytes.new()
+    for slot in core.subs[sub].dirty {
+        let at = slot.to_u64()
+        id.clear()
+        t.ids[at].encode(mut id)
+        let v = t.current(at)
+        rows.bind_blob(1, id)?
+        rows.bind_int(2, v.seq.to_i64())?
+        rows.bind_int(3, if v.deleted { 1 } else { 0 })?
+        for c in 0..v.cells.len() { bind_value(rows, (c + 4).to_i32(), v.cells[c])? }
+        rows.run()?
+        // Newest first, back to the last save.
+        let i = t.hist[at].len()
+        while i > 0 && t.hist[at][i - 1].seq > since {
+            i -= 1
+            let w: view Version = t.hist[at][i]
+            cells.clear()
+            for c in w.cells { c.encode(mut cells) }
+            history.bind_int(1, table.to_i64())?
+            history.bind_blob(2, id)?
+            history.bind_int(3, w.seq.to_i64())?
+            history.bind_int(4, w.tx.time.to_i64())?
+            history.bind_int(5, w.tx.node.to_i64())?
+            history.bind_blob(6, cells)?
+            history.run()?
+        }
+    }
+}
+
+priv fn bind_value(st: sqlite.Stmt, i: i32, v: Value) needs { sqlite.Native } fails { sqlite.Error } {
+    match v {
+        .Null => st.bind_null(i)?
+        .Int(x) => st.bind_int(i, x)?
+        .Str(s) => st.bind_text(i, s)?
+        .Set(_) => {
+            let b = std.bytes.Bytes.new()
+            v.encode(mut b)
+            st.bind_blob(i, b)?
+        }
+    }
+}

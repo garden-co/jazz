@@ -1,0 +1,172 @@
+/// Compact wire format: LEB128 varints, zigzag ints, length-prefixed strings. Decoding is bounded.
+namespace minijazz
+
+pub fn put_var(mut out: std.bytes.Bytes, x0: u64) {
+    let x = x0
+    while x >= 128 {
+        out.push_byte((x & 127).to_u8() | 128)
+        x >>= 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+@inline
+pub fn put_int(mut out: std.bytes.Bytes, x: i64) {
+    put_var(mut out, (x.cast_unsigned() << 1) ^ (x >> 63).cast_unsigned())
+}
+
+pub fn RowId.encode(r: RowId, mut out: std.bytes.Bytes) {
+    out.push_u64_le(r.hi)
+    out.push_u64_le(r.lo)
+}
+
+pub fn Value.encode(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(0)
+        .Int(x) => {
+            out.push_byte(1)
+            put_int(mut out, x)
+        }
+        .Str(s) => {
+            out.push_byte(2)
+            put_var(mut out, s.len())
+            out.push_str(s)
+        }
+        .Set(xs) => {
+            out.push_byte(3)
+            put_var(mut out, xs.len())
+            for x in xs { put_int(mut out, x) }
+        }
+    }
+}
+
+pub fn Commit.encode(c: Commit, mut out: std.bytes.Bytes) {
+    put_var(mut out, c.id.time)
+    put_var(mut out, c.id.node)
+    put_var(mut out, c.author)
+    put_var(mut out, c.ops.len())
+    for op in c.ops {
+        out.push_byte(match op.kind { .Insert => 0, .Update => 1, .Delete => 2, .Restore => 3 })
+        put_var(mut out, op.table.to_u64())
+        op.row.encode(mut out)
+        match op.base {
+            .None => out.push_byte(0)
+            .Seq(s) => {
+                out.push_byte(1)
+                put_var(mut out, s)
+            }
+            .Own(t) => {
+                out.push_byte(2)
+                put_var(mut out, t)
+            }
+        }
+        put_var(mut out, op.cells.len())
+        for cell in op.cells {
+            put_var(mut out, cell.col.to_u64())
+            cell.val.encode(mut out)
+        }
+    }
+}
+
+@inline
+pub fn get_byte(d: [u8], mut at: u64) -> u8 fails { std.Malformed } {
+    if at >= d.len() { fail std.Malformed { at } }
+    let b = d[at]
+    at += 1
+    b
+}
+
+pub fn get_var(d: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let x: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = get_byte(d, mut at)?
+        if shift == 63 && b > 1 { fail std.Malformed { at } }
+        x |= (b & 127).to_u64() << shift
+        if b < 128 { return x }
+        shift += 7
+    }
+    x
+}
+
+/// A count of items that take at least one byte each, so it cannot exceed what is left.
+pub fn get_count(d: [u8], mut at: u64) -> u64 fails { std.Malformed } {
+    let n = get_var(d, mut at)?
+    if n > d.len() - at { fail std.Malformed { at } }
+    n
+}
+
+@inline
+pub fn get_int(d: [u8], mut at: u64) -> i64 fails { std.Malformed } {
+    let z = get_var(d, mut at)?
+    (z >> 1).cast_signed() ^ (0 - (z & 1).cast_signed())
+}
+
+pub fn RowId.decode(d: [u8], mut at: u64) -> RowId fails { std.Malformed } {
+    if d.len() - at < 16 { fail std.Malformed { at } }
+    let r = RowId { hi: std.bytes.load_u64_le(d, at), lo: std.bytes.load_u64_le(d, at + 8) }
+    at += 16
+    r
+}
+
+pub fn get_small(d: [u8], mut at: u64) -> u32 fails { std.Malformed } {
+    let x = get_var(d, mut at)?
+    if x > 0xffff_ffff { fail std.Malformed { at } }
+    x.to_u32()
+}
+
+pub fn Value.decode(d: [u8], mut at: u64) -> Value fails { std.Malformed } {
+    match get_byte(d, mut at)? {
+        0 => .Null
+        1 => .Int(get_int(d, mut at)?)
+        2 => {
+            let n = get_count(d, mut at)?
+            let s = std.text.from_utf8_slice(d[at..at + n]) catch { std.Malformed { .. } => fail std.Malformed { at } }
+            at += n
+            .Str(s)
+        }
+        3 => {
+            let n = get_count(d, mut at)?
+            let xs = Vec.with_capacity<i64>(n)
+            for _ in 0..n { xs.push(get_int(d, mut at)?) }
+            .Set(xs)
+        }
+        _ => fail std.Malformed { at }
+    }
+}
+
+pub fn Commit.decode(d: [u8]) -> Commit fails { std.Malformed } {
+    let at: u64 = 0
+    let time = get_var(d, mut at)?
+    let node = get_var(d, mut at)?
+    let author = get_var(d, mut at)?
+    let n = get_count(d, mut at)?
+    let ops = Vec.with_capacity<Op>(n)
+    for _ in 0..n {
+        let kind: Kind = match get_byte(d, mut at)? {
+            0 => .Insert
+            1 => .Update
+            2 => .Delete
+            3 => .Restore
+            _ => fail std.Malformed { at }
+        }
+        let table = get_small(d, mut at)?
+        let row = RowId.decode(d, mut at)?
+        let base: Base = match get_byte(d, mut at)? {
+            0 => .None
+            1 => .Seq(get_var(d, mut at)?)
+            2 => .Own(get_var(d, mut at)?)
+            _ => fail std.Malformed { at }
+        }
+        let m = get_count(d, mut at)?
+        let cells = Vec.with_capacity<Cell>(m)
+        for _ in 0..m {
+            let col = get_small(d, mut at)?
+            let val = Value.decode(d, mut at)?
+            cells.push(Cell { col, val })
+        }
+        ops.push(Op { kind, table, row, base, cells })
+    }
+    if at != d.len() { fail std.Malformed { at } }
+    Commit { id: TxId { time, node }, author, ops }
+}

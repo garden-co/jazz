@@ -1,0 +1,297 @@
+/// Deterministic workloads. Each returns a checksum both languages must agree on.
+namespace minijazz
+
+@derive(Copy)
+pub struct Rng { pub x: u64 }
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.x
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    r.x = x
+    (x * 0x2545F4914F6CDD1D) >> 11
+}
+@inline
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+@derive(Copy)
+pub struct Sum { pub h: u64 }
+pub fn Sum.new() -> Sum { Sum { h: 0xcbf29ce484222325 } }
+@inline
+pub fn Sum.add(mut s: Sum, v: u64) { s.h = (s.h ^ v).wrapping_mul(0x100000001b3) }
+pub fn Sum.bytes(mut s: Sum, b: [u8]) {
+    for x in b { s.add(x.to_u64()) }
+}
+pub fn Sum.value(mut s: Sum, v: Value) {
+    match v {
+        .Null => s.add(0)
+        .Int(x) => {
+            s.add(1)
+            s.add(x.cast_unsigned())
+        }
+        .Str(t) => {
+            s.add(2)
+            s.bytes(t)
+        }
+        .Set(xs) => {
+            s.add(3)
+            for x in xs { s.add(x.cast_unsigned()) }
+        }
+    }
+}
+
+pub fn row_id(table: u64, n: u64) -> RowId {
+    let r = Rng { x: n.wrapping_mul(0x9E3779B97F4A7C15) ^ (table + 1) }
+    let hi = r.next()
+    RowId { hi, lo: (r.next() << 8) | table }
+}
+
+/// Random lowercase letters: at least `min` of them, and fewer than `min + span`.
+pub fn text(mut r: Rng, min: u64, span: u64) -> str {
+    let n = min + r.below(span)
+    let s = ""
+    for _ in 0..n { s.push(std.text.from_scalar('a' + r.below(26).to_u32())) }
+    s
+}
+
+priv fn int(v: u64) -> Value { .Int(v.to_i64()) }
+priv fn bool_int(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+pub const NODES: u64 = 32
+pub const PROJECTS: u64 = 64
+
+/// A stream of encoded commits from 32 writers, some of them invalid.
+pub fn commits(n: u64, seed: u64) -> Vec<Vec<u8>> {
+    let r = Rng { x: seed }
+    let clocks = Vec.filled<u64>(NODES + 1, 0)
+    let issues: u64 = 0
+    let comments: u64 = 0
+    let all = Vec.with_capacity<Vec<u8>>(n)
+    for _ in 0..n {
+        let node = 1 + r.below(NODES)
+        let time = clocks[node] + 1
+        clocks[node] = time
+        let ops: Vec<Op> = []
+        let count = 1 + r.below(3)
+        for _ in 0..count {
+            let base: Base = .None
+            if time > 1 && r.below(20) == 0 { base = .Own(time - 1) }
+            let roll = r.below(100)
+            let kind: Kind = .Update
+            let table: u32 = 0
+            let row = RowId { hi: 0, lo: 0 }
+            let cells: Vec<Cell> = []
+            if issues < 100 || roll < 10 {
+                issues += 1
+                kind = .Insert
+                row = row_id(0, issues)
+                cells.push(Cell { col: 0, val: .Str(text(mut r, 8, 40)) })
+                cells.push(Cell { col: 1, val: .Int(0) })
+                cells.push(Cell { col: 2, val: int(r.below(PROJECTS)) })
+                cells.push(Cell { col: 3, val: int(node) })
+                cells.push(Cell { col: 4, val: .Int(1) })
+                let a = r.below(50).to_i64()
+                let b = r.below(50).to_i64()
+                cells.push(Cell { col: 5, val: .Set([a, b]) })
+            } else if roll < 25 || comments == 0 {
+                comments += 1
+                kind = .Insert
+                table = 1
+                row = row_id(1, comments)
+                cells.push(Cell { col: 0, val: .Str(text(mut r, 20, 100)) })
+                cells.push(Cell { col: 1, val: int(r.below(issues)) })
+                cells.push(Cell { col: 2, val: int(node) })
+            } else if roll < 28 {
+                table = 1
+                row = row_id(1, 1 + r.below(comments))
+                cells.push(Cell { col: 0, val: .Str(text(mut r, 20, 100)) })
+            } else {
+                // Later rows are a little past the end, so some updates miss.
+                row = row_id(0, 1 + r.below(issues + 1 + issues / 200))
+                match roll % 9 {
+                    0 | 1 => cells.push(Cell { col: 0, val: .Str(text(mut r, 8, 40)) })
+                    2 | 3 => cells.push(Cell { col: 1, val: int(r.below(2)) })
+                    4 | 5 => cells.push(Cell { col: 4, val: .Int(r.below(5).to_i64() - 2) })
+                    6 => cells.push(Cell { col: 5, val: .Set([r.below(50).to_i64()]) })
+                    7 => {
+                        cells.push(Cell { col: 2, val: int(r.below(PROJECTS)) })
+                        cells.push(Cell { col: 1, val: .Int(1) })
+                    }
+                    _ => kind = if r.below(3) == 0 { .Delete } else { .Restore }
+                }
+            }
+            ops.push(Op { kind, table, row, base, cells })
+        }
+        let out = std.bytes.Bytes.new()
+        let commit = Commit { id: TxId { time, node }, author: node, ops }
+        commit.encode(mut out)
+        all.push(out.into_vec())
+    }
+    all
+}
+
+pub fn ingest(mut core: Core, all: [Vec<u8>]) -> u64 {
+    let accepted: u64 = 0
+    for b in all {
+        match move (try Commit.decode(b)) {
+            .Ok(c) => if core.apply(move c) is .Accepted(_) { accepted += 1 }
+            .Err(_) => {}
+        }
+    }
+    accepted
+}
+
+pub fn state_sum(core: Core) -> u64 {
+    let s = Sum.new()
+    s.add(core.seq)
+    for t in core.tables {
+        for i in 0..t.hist.len() {
+            let v: view Version = t.current(i)
+            s.add(t.ids[i].hi)
+            s.add(t.hist[i].len())
+            s.add(v.seq)
+            s.add(bool_int(v.deleted))
+            s.add(v.tx.time)
+            s.add(v.author)
+            for c in v.cells { s.value(c) }
+        }
+    }
+    s.h
+}
+
+pub fn subscribe_projects(mut core: Core) {
+    for p in 0..PROJECTS { let _ = core.subscribe(0, [Cond { col: 2, cmp: .Eq, val: int(p) }]) }
+}
+
+/// Ingest while 64 live reads each get their changes every 64 commits.
+pub fn fanout(mut core: Core, all: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let msgs: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    while from < all.len() {
+        let to = std.num.min(from + 64, all.len())
+        let _ = ingest(mut core, all[from..to])
+        for s in 0..core.subs.len() {
+            let out = std.bytes.Bytes.new()
+            if core.drain(s, mut out) > 0 { msgs.push(out.into_vec()) }
+        }
+        from = to
+    }
+    msgs
+}
+
+pub fn replicate(msgs: [Vec<u8>]) -> u64 {
+    let c = Client.new(1, schema())
+    let n: u64 = 0
+    for m in msgs { n += c.receive(m) ?? 0 }
+    let s = Sum.new()
+    s.add(n)
+    s.add(c.settled[0].len())
+    s.h
+}
+
+pub fn queries(core: Core, n: u64) -> u64 {
+    let s = Sum.new()
+    for i in 0..n {
+        let q = Query {
+            table: 0
+            conds: [Cond { col: 1, cmp: .Eq, val: int(i % 2) }, Cond { col: 4, cmp: .Gt, val: .Int((i % 3).to_i64() - 1) }]
+            order: if i % 4 < 2 { 0 } else { 4 }
+            desc: i % 3 == 0
+            limit: 50
+        }
+        for slot in core.query(q) { s.add(slot.to_u64()) }
+    }
+    s.h
+}
+
+pub fn history(core: Core, n: u64) -> u64 {
+    let r = Rng { x: 77 }
+    let s = Sum.new()
+    let rows = core.tables[0].ids.len()
+    for _ in 0..n {
+        let slot = r.below(rows)
+        let cut = 1 + r.below(core.seq)
+        if core.at(0, slot, cut) is .Some(v) {
+            s.add(v.seq)
+            s.value(v.cells[4])
+        } else {
+            s.add(0)
+        }
+    }
+    s.h
+}
+
+/// A client writes optimistically; the authority's answers arrive 8 commits later.
+pub fn round_trip(n: u64) -> u64 {
+    let core = Core.new(schema())
+    let _ = core.subscribe(0, [])
+    let client = Client.new(1, schema())
+    let r = Rng { x: 99 }
+    let s = Sum.new()
+    let wire: Vec<Vec<u8>> = []
+    for i in 0..n {
+        let kind: Kind = .Update
+        let row = RowId { hi: 0, lo: 0 }
+        let cells: Vec<Cell> = []
+        if i < 500 {
+            kind = .Insert
+            row = row_id(0, i)
+            cells.push(Cell { col: 0, val: .Str(text(mut r, 8, 40)) })
+            cells.push(Cell { col: 2, val: .Int(1) })
+            cells.push(Cell { col: 4, val: .Int(0) })
+        } else {
+            match r.below(3) {
+                0 => cells.push(Cell { col: 0, val: .Str(text(mut r, 8, 40)) })
+                1 => cells.push(Cell { col: 4, val: .Int(1) })
+                _ => cells.push(Cell { col: 5, val: .Set([r.below(30).to_i64()]) })
+            }
+            row = row_id(0, r.below(40))
+        }
+        let out = std.bytes.Bytes.new()
+        let written = try client.write([Op { kind, table: 0, row, base: .None, cells }], mut out)
+        assert written is .Ok
+        wire.push(out.into_vec())
+        if client.read(0, row) is .Some(img) {
+            s.value(img.cells[0])
+            s.value(img.cells[4])
+        }
+        if wire.len() == 8 {
+            let times: Vec<u64> = []
+            for b in wire {
+                match move (try Commit.decode(b)) {
+                    .Ok(c) => {
+                        times.push(c.id.time)
+                        let _ = core.apply(move c)
+                    }
+                    .Err(_) => {}
+                }
+            }
+            wire.clear()
+            let rows = std.bytes.Bytes.new()
+            let _ = core.drain(0, mut rows)
+            let _ = client.receive(rows) ?? 0
+            for t in times { client.settle(t) }
+        }
+    }
+    s.add(client.pending.len())
+    s.add(client.overlay[0].len())
+    s.add(state_sum(core))
+    s.h
+}
+
+/// Everything at a small scale, for the Wasm build and as the cross-language check.
+pub fn run_all(n: u64) -> u64 {
+    let cs = commits(n, 42)
+    let core = Core.new(schema())
+    subscribe_projects(mut core)
+    let s = Sum.new()
+    let msgs = fanout(mut core, cs)
+    for m in msgs { s.bytes(m) }
+    s.add(state_sum(core))
+    s.add(replicate(msgs))
+    s.add(queries(core, 20))
+    s.add(history(core, n))
+    s.add(round_trip(n / 4))
+    s.h
+}
