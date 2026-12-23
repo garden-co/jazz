@@ -132,22 +132,15 @@ in a separate deploy.
 
 </Callout>
 
-After adding any index, single-column or composite, record it with `migrations create`, even when
-`generate` accepts the edit without asking for it:
+After adding an index, run `generate`. If it asks for a migration, run `migrations create`; if it
+doesn't, there is nothing more to do: when a later change needs a migration, `migrations create`
+records the index too. You can also run `migrations create` right after adding a composite index, for
+example so that a branch you merge has it recorded.
 
-```bash
-npx jazz-tools migrations create --name <name>
-```
-
-Commit the snapshot it writes. It may say that no migration is needed for this change; that's
-expected. Without that snapshot, the next change that needs a migration, such as a new column, can
-get stuck: `generate` keeps asking for a migration you have already created
-([jazz#6792](https://github.com/garden-co/jazz/issues/6792)).
-
-In an app that has a migration, you can't remove a composite index yet: even if `generate` succeeds,
-your main backend refuses the new version when you deploy it, with `migration_cycle`. To undo the
-removal, restore `schema.ts`, `migrations/` and the files `generate` writes from git, and delete the
-migration and snapshot files the removal added. That keeps the index.
+You can remove a single-column index again at any time. In an app that has a migration, removing a
+composite index you added last isn't supported yet, because your main backend would refuse the
+version. `migrations create` refuses such a change, and prints how to undo the index if you never
+deployed it.
 
 Composite indexes (`.compositeIndex([...])`), `.history("latest")`, a column's `.merge(...)`, its
 default and the column order are part of the schema version. When `generate` asks for a migration
