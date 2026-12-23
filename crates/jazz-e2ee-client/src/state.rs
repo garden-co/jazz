@@ -298,6 +298,16 @@ pub(crate) struct TableRepair {
     pub unfinished: Option<RepairAttempt>,
 }
 
+/// A repair transaction not yet answered: the rows it rewrites, each with
+/// the columns.
+#[derive(Debug)]
+pub(crate) struct SentRepair {
+    pub tx: u64,
+    pub space: SpaceAddress,
+    pub table: String,
+    pub rows: Vec<(RowUuid, BTreeSet<String>)>,
+}
+
 #[derive(Debug)]
 pub(crate) struct RepairAttempt {
     /// The connection context it began under.
@@ -738,6 +748,13 @@ pub(crate) struct KeyState {
     /// space's other tables. An explicit call always attempts (protocol
     /// §3.2).
     pub(crate) repairs: BTreeMap<(SpaceAddress, String), TableRepair>,
+    /// Rewrites on their way whose outcome nobody waits for any more (the
+    /// connection dropped, a step stopped for other work): the app is told
+    /// once the authority accepted them.
+    pub(crate) repairs_sent: Vec<SentRepair>,
+    /// The space a repair runs in, or was cut short in, since the background
+    /// pass last began a step.
+    pub(crate) repair_running: Option<SpaceAddress>,
     /// The tables of `repairs` that the runtime handed to the background
     /// pass, with the context it did so under: once each.
     pub(crate) repair_queued: BTreeMap<(SpaceAddress, String), [u8; 32]>,

@@ -2425,8 +2425,9 @@ rewritten and accepted. The first two are told once per row while the client
 runs, and again after a restart if they still hold, whether or not the space
 is watched; `repaired` is told of every repaired row, also one this run told
 nothing of, since the app may keep what an earlier run was told. The report
-says what the device knows, no more: a rewrite whose acceptance the client did
-not see before it went offline is not told `repaired`; a row deleted before
+says what the device knows, no more: a rewrite the client sent before it went
+offline is told `repaired` once it sees the acceptance, and not at all if the
+app was closed in between; a row deleted before
 its repair is told nothing more; a removed member is told `waiting-for-key`,
 though no key comes unless it is added again; and past 10,000 rows of a table
 the rest are not told, and those told may be told again. While the device
@@ -2457,8 +2458,17 @@ runtime halves it and tries the halves, down to single rows, so finding one
 refused row among 100 takes about 14 transactions and a table whose n rows are
 all refused about 2n. A pass that holds other work back (a sync of the watched
 spaces, a reconnect) goes on with at most 64 refused batches of a table and
-leaves the rest to the background pass (§3.4), which stops for other work. It
-does not run offline.
+leaves the rest to the background pass (§3.4), which stops for other work.
+That pass takes the table with the fewest batches left first, and goes to the
+next after 64 refused ones: a table with many refused rows does not hold the
+others up. Its 15 s bound cuts a long repair into several steps; that is no
+failed delivery, and the app is told none. Repair does not run offline. One
+that begins while a rewrite sent earlier has no answer yet waits for it.
+
+What the app writes to a row while a repair of it waits for its answer is
+kept if the repair is refused (ch. 4 §4.6). The refusal of a repair is not a
+refusal of the app's: it reaches neither the host's rejection listener nor
+the upload status. The app is told of the rows, as above.
 
 **When repair runs.** A pass runs at the natural moments of the delivery
 pass (§3.4: start, reconnect, the app's call, a watched space's change), once

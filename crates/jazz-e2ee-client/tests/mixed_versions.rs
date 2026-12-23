@@ -641,6 +641,11 @@ impl Device {
 /// holds the room's real key and has tried no repair yet. The bundle he is
 /// pinned to lets nobody update a note.
 fn stuck_note() -> (Db, Device, Device, uuid::Uuid, BundleId) {
+    stuck_notes(1)
+}
+
+/// [`stuck_note`] with `count` notes that only bob reads.
+fn stuck_notes(count: usize) -> (Db, Device, Device, uuid::Uuid, BundleId) {
     let app = load(APP.as_bytes(), permissions().as_bytes()).unwrap();
     let schema = JazzSchema::new(&app.deployment_request(false).schemas[0].1).unwrap();
     let server = block_on(Db::open(DbConfig::new(schema, identity(0)))).unwrap();
@@ -653,7 +658,7 @@ fn stuck_note() -> (Db, Device, Device, uuid::Uuid, BundleId) {
     alice.add_member(&server, room, bob.account(), None);
     assert_eq!(bob.read(&server, room), vec![]);
     bob.client.set_online(false);
-    for body in ["refused", "stuck"] {
+    for body in std::iter::once("refused").chain(std::iter::repeat_n("stuck", count)) {
         let cells = BTreeMap::from([
             ("roomId".to_owned(), Value::Uuid(room)),
             ("body".to_owned(), text(body)),
@@ -667,7 +672,7 @@ fn stuck_note() -> (Db, Device, Device, uuid::Uuid, BundleId) {
     }
     bob.client.set_online(true);
     pump(&server, &bob.db);
-    assert_eq!(all(&server, Query::from("notes")).unwrap().len(), 1);
+    assert_eq!(all(&server, Query::from("notes")).unwrap().len(), count);
     alice.write(&server, room, "from alice");
     assert_eq!(alice.deliver(&server, &[&bob], room), 1);
     pump(&server, &bob.db);
@@ -977,4 +982,71 @@ fn a_retry_missed_under_new_permissions_comes_when_they_return() {
     app.reconnect(&server, allowed);
     assert_eq!(alice.read(&server, room).len(), 2);
     app.runtime.stop();
+}
+
+/// Contract: a repair cut short after some refusals goes on under other
+/// permissions with every row at once, those refused under the first ones
+/// too.
+#[test]
+fn rows_refused_under_other_permissions_are_tried_again() {
+    let creator = "$createdBy.account = session.user";
+    for begun in 1..8 {
+        let (server, alice, bob, room, _) = stuck_notes(4);
+        let allowed = deploy_rules(&server, creator, creator);
+        let mut app = OpenApp::new(bob, room);
+        let turn = || {
+            block_on(server.tick()).unwrap();
+            block_on(app.device.db.tick()).unwrap();
+            app.runtime.drive();
+        };
+        // Four notes, two, two, then each: refused one after the other.
+        let (mut turns, mut repairs) = (0, 0);
+        app.device.client.take_work_for_test();
+        while repairs < begun {
+            turn();
+            let work = app.device.client.take_work_for_test();
+            repairs += work.iter().filter(|(kind, _)| *kind == "repair").count();
+            turns += 1;
+            assert!(turns < 500, "{repairs} repairs begin");
+        }
+        let work = app.reconnect(&server, allowed);
+        let again = work.iter().filter(|kind| **kind == "repair").count();
+        assert_eq!(again, 1, "after {begun}: {work:?}");
+        assert_eq!(alice.read(&server, room).len(), 1 + 4, "after {begun}");
+        app.runtime.stop();
+    }
+}
+
+/// Contract: a runtime whose repair was cut short rests while the server has
+/// not named the connection's permissions, or names none.
+#[test]
+fn a_cut_repair_lets_the_runtime_rest_until_the_permissions_are_known() {
+    for named in [true, false] {
+        let (server, alice, bob, room, bundle) = stuck_note();
+        let creator = "$createdBy.account = session.user";
+        let allowed = deploy_rules(&server, creator, creator);
+        let mut app = OpenApp::new(bob, room);
+        app.device.client.hold_repair_of_for_test(Some("notes"));
+        app.reconnect(&server, bundle);
+        app.runtime.set_online(false);
+        app.wire = app.device.relink(&server, allowed, None, named);
+        app.runtime.set_online(true);
+        // No frame of the new connection arrives yet.
+        let mut turns = 0;
+        while app.asked.replace(false) {
+            block_on(app.device.db.tick()).unwrap();
+            app.runtime.drive();
+            turns += 1;
+            assert!(turns < 100, "it never rests: {}", app.runtime.state());
+        }
+        app.settle(&server);
+        app.device.client.hold_repair_of_for_test(None);
+        for _ in 0..4 {
+            app.rest(&server);
+        }
+        if named {
+            assert_eq!(alice.read(&server, room).len(), 2);
+        }
+        app.runtime.stop();
+    }
 }

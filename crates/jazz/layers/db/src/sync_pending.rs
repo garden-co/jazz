@@ -437,6 +437,28 @@ pub(crate) async fn write<Driver: SqlConnection + Send>(
     Ok(())
 }
 
+/// Has op `n` of pending commit `tx` built on `bases`.
+pub(crate) async fn replace_bases<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: u64,
+    n: usize,
+    bases: &[WireBase],
+) -> Result<(), Error> {
+    let bases = to_json(&bases)?;
+    (async {
+        let mut statement = conn.prepare(
+            "UPDATE _jazz_pending_ops SET bases = ?3 WHERE tx = ?1 AND n = ?2",
+            true,
+        )?;
+        statement
+            .execute(crate::storage::params![tx as i64, n as i64, bases])
+            .await
+    })
+    .await
+    .map_err(storage)?;
+    Ok(())
+}
+
 async fn write_op<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     tx: i64,
