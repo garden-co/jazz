@@ -43,6 +43,7 @@ import {
   startTrustedCore,
   SUBJECT,
 } from "./fixtures/vercel-store.js";
+import { listenOnLoopback } from "./fixtures/ports.js";
 
 runCleanupsAfterEach();
 
@@ -775,7 +776,7 @@ describe("vercel() store", () => {
         setTimeout(() => socket.destroy(), 400);
       });
       return {
-        listening: new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve)),
+        listening: listenOnLoopback(server, port),
         up: async () => {
           for (const socket of held) socket.destroy();
           await new Promise((resolve) => server.close(resolve));

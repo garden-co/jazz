@@ -699,6 +699,27 @@ pub fn staleness(
             check_index_transition(&recorded, to, app.compiled.current_entries())?;
             return Ok(Some(Staleness::OutOfDate));
         }
+        // The bindings' version is one of the history's but for single-column
+        // indexes, so the history leads on from it already (#6792).
+        let declared = |hash: &SchemaHash| {
+            let versions = app.compiled.encryption.as_ref();
+            versions
+                .and_then(|versions| versions.entries(&hash.to_string()))
+                .cloned()
+                .unwrap_or_default()
+        };
+        if let Some((hash, schema)) = app.compiled.schemas.iter().find(|(hash, schema)| {
+            !needs_new_version(&recorded.current_schema, schema)
+                && declared(hash) == recorded.encryption
+        }) {
+            let known = Recorded {
+                current: *hash,
+                current_schema: schema.clone(),
+                ..recorded
+            };
+            check_recorded_transition(&known, &app.compiled)?;
+            return Ok(Some(Staleness::OutOfDate));
+        }
         return Ok(Some(Staleness::SchemaChanged));
     }
     if recorded.source != app.source || recorded.format != lang.format() {
