@@ -44,6 +44,15 @@ const PENDING_VERSIONS_META: &str = "pending_versions.v1";
 /// The entries of `pending_versions.v1`.
 pub(super) type PendingVersions = Vec<(u64, crate::ids::SchemaVersionId)>;
 
+/// `pending_versions.v1` as last read or written, and the connection's
+/// rollback count ([`crate::values::rollbacks`]) then: once that moves, the
+/// row may no longer say this and is read again.
+#[derive(Default)]
+pub(super) struct KnownPendingVersions {
+    pub(super) entries: PendingVersions,
+    rollbacks: u64,
+}
+
 fn encode_versions(entries: &PendingVersions) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(entries.len() * 24);
     for (tx, version) in entries {
@@ -161,8 +170,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// The stored `pending_versions.v1`.
-    pub(super) async fn load_pending_versions(&self) -> Result<PendingVersions, Error> {
-        match self
+    pub(super) async fn load_pending_versions(&self) -> Result<KnownPendingVersions, Error> {
+        let rollbacks = crate::values::rollbacks(&self.conn);
+        let entries = match self
             .conn
             .cached_row(
                 "SELECT v FROM _jazz_meta WHERE k = ?1",
@@ -171,21 +181,27 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await
         {
-            Ok(bytes) => decode_versions(&bytes)
-                .ok_or_else(|| crate::format::unsupported("bad pending_versions.v1 in _jazz_meta")),
-            Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(PendingVersions::new()),
-            Err(error) => Err(storage(error)),
-        }
+            Ok(bytes) => decode_versions(&bytes).ok_or_else(|| {
+                crate::format::unsupported("bad pending_versions.v1 in _jazz_meta")
+            })?,
+            Err(crate::storage::SqlError::QueryReturnedNoRows) => PendingVersions::new(),
+            Err(error) => return Err(storage(error)),
+        };
+        Ok(KnownPendingVersions { entries, rollbacks })
     }
 
     /// Record that pending commit `tx`, being stored, was made under the
     /// current version, where the last entry does not say so already.
     pub(super) async fn note_pending_version(&self, tx: u64) -> Result<(), Error> {
         let version = self.owner_version.get();
+        let rollbacks = crate::values::rollbacks(&self.conn);
+        if self.client().expect("client").pending_versions.rollbacks != rollbacks {
+            let stored = self.load_pending_versions().await?;
+            self.client_mut().expect("client").pending_versions = stored;
+        }
         let kept = {
             let client = self.client().expect("client");
-            let versions = &client.pending_versions;
-            // An entry at `tx` itself is one whose write was rolled back.
+            let versions = &client.pending_versions.entries;
             if versions
                 .last()
                 .is_some_and(|(from, last)| *last == version && *from < tx)
@@ -207,7 +223,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )
         .await
         .map_err(storage)?;
-        self.client_mut().expect("client").pending_versions = kept;
+        self.client_mut().expect("client").pending_versions.entries = kept;
         Ok(())
     }
 

@@ -120,6 +120,28 @@ impl App {
         }
     }
 
+    /// With one more version, which declares what the first does and a table
+    /// of its own: `n` as the first has it, in a version that is not the first.
+    fn then_plain_again(mut self) -> Self {
+        let title = ColumnDescriptor::new("title", ColumnType::Text);
+        let extra =
+            TableSchema::with_policies(RowDescriptor::new(vec![title]), allow_all_policies());
+        let mut tables = self.versions[0].public_schema().clone();
+        tables.insert(TableName::new("extra"), extra);
+        let again = compile_schema(&tables);
+        let same = |name: &str| TableLens {
+            source_table: name.into(),
+            target_table: name.into(),
+            ops: vec![],
+        };
+        let from = self.versions.last().unwrap().version_id();
+        let tables = vec![same("docs"), same("later")];
+        self.lenses
+            .push(MigrationLens::new(from, again.version_id(), tables).unwrap());
+        self.versions.push(again);
+        self
+    }
+
     /// The authority's file, opened under the genesis as a server core opens it.
     fn core(&self, path: &Path) -> Db {
         let core = block_on(Db::open_at(
@@ -436,6 +458,71 @@ fn an_offline_update_the_server_would_misread_is_rejected() {
             assert_eq!(read(&joined.db, "docs", moved), 100);
             assert_eq!(read(&joined.db, "docs", kept), 101);
         }
+    }
+}
+
+/// A client's app moves from a plain `docs.n` to a counter, offline and with
+/// a write pending. Its first commit under the counter fails as it commits, as
+/// on a full disk, and its next one counts from 100 to 101. That one is
+/// recorded as made under the counter all the same: it is sent on a reopen,
+/// and refused once the app moves on to a version where `n` is plain again.
+#[test]
+fn a_failed_commit_loses_no_pending_version() {
+    use N::{Counter, Plain};
+    for (then, refused, held) in [(1, 0, 101), (2, 1, 100)] {
+        let app = App::new(ColumnType::BigInt, &[Plain, Counter]).then_plain_again();
+        let dir = tempfile::tempdir().unwrap();
+        let core = app.core(&dir.path().join("core.sqlite"));
+        app.admit_into(&core);
+        let servers = [&core];
+        let (row, other) = (
+            app.insert(&servers, 0, "docs", 100),
+            app.insert(&servers, 0, "docs", 7),
+        );
+        let path = dir.path().join("client.sqlite");
+        let node = next_node();
+        let open = |at| {
+            let config = app.config(at, node);
+            block_on(Db::open_at(config, &path, FileOptions::default())).unwrap()
+        };
+        let retitle = |db: &Db, row| {
+            let cells = BTreeMap::from([("title".to_owned(), Value::String("b".to_owned()))]);
+            block_on(db.update("docs", row, cells, Default::default()))
+        };
+        {
+            let client = app.attach(open(0), &servers, 0);
+            retitle(&client.db, row).unwrap();
+        }
+        {
+            let db = open(1);
+            // A commit that records a version breaks a constraint SQLite
+            // checks only as it commits.
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "CREATE TABLE test_parent (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE test_child (id INTEGER REFERENCES test_parent (id) \
+                 DEFERRABLE INITIALLY DEFERRED); \
+                 CREATE TRIGGER test_fails AFTER INSERT ON _jazz_meta \
+                 WHEN NEW.k = 'pending_versions.v1' \
+                 BEGIN INSERT INTO test_child VALUES (1); END;",
+            )
+            .unwrap();
+            retitle(&db, other).unwrap_err();
+            raw.execute_batch("DROP TRIGGER test_fails").unwrap();
+            // Numbered by the clock: a later commit than the failed one.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let count = BTreeMap::from([("n".to_owned(), number(&app.ty, 101))]);
+            block_on(db.update("docs", row, count, Default::default())).unwrap();
+        }
+        let client = app.attach(open(then), &servers, then);
+        pump(&servers, &client.db);
+        let rejected = rejections(&client.db);
+        assert_eq!(rejected.len(), refused, "version {then}: {rejected:?}");
+        assert!(
+            rejected.iter().all(|error| error.contains("`docs.n`")),
+            "{rejected:?}"
+        );
+        assert_eq!(read(&app.client(&core, then).db, "docs", row), held);
     }
 }
 

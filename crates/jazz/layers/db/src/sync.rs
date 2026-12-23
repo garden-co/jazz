@@ -3121,7 +3121,7 @@ pub(crate) struct Client {
     /// too large to send), applied with the next messages that arrive.
     refused: Vec<SyncMessage>,
     /// The versions pending commits were made under (see `counting.rs`).
-    pub(super) pending_versions: super::counting::PendingVersions,
+    pub(super) pending_versions: super::counting::KnownPendingVersions,
     /// Commits the relay this non-durable replica writes through holds
     /// in its store, their fate still to come ([`SyncMessage::Stored`]).
     stored: HashSet<u64>,
@@ -12124,7 +12124,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let expected = Some(self.expected_rows(tx, &ops, &rows, &over).await?);
             // Refused here, connected or not, as a rejected fate.
-            let misread = self.misread_pending(&client.pending_versions, tx, &ops);
+            let misread = self.misread_pending(&client.pending_versions.entries, tx, &ops);
             client.pending.borrow_mut().push(Pending {
                 tx,
                 clock,
@@ -12405,7 +12405,7 @@ impl Client {
             unreported_rejections: BTreeMap::new(),
             local_fates: HashSet::new(),
             refused: Vec::new(),
-            pending_versions: Vec::new(),
+            pending_versions: Default::default(),
             stored: HashSet::new(),
             baselines: HashMap::new(),
             known: 0,
