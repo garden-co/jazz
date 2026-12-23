@@ -48,6 +48,9 @@ pub struct DbConfig {
     /// Lowers the app's migrations once something needs them, instead of
     /// `migrations`.
     pub(crate) later: Option<LaterMigrations>,
+    /// Not for a store whose file another build may open: it needs every
+    /// version's names there (see [`crate::current`]).
+    pub(crate) may_open_alone: bool,
     /// The node SYSTEM provenance names, when it is not this replica's own:
     /// a backend that draws a fresh node per open keeps one stable subject.
     pub(crate) system_node: Option<NodeUuid>,
@@ -88,6 +91,7 @@ impl DbConfig {
             migrations: Migrations::default(),
             current: None,
             later: None,
+            may_open_alone: true,
             system_node: None,
             #[cfg(feature = "e2ee-client")]
             e2ee: None,
@@ -131,6 +135,13 @@ impl DbConfig {
     ) -> Self {
         self.later = Some(std::rc::Rc::new(lower));
         self
+    }
+
+    /// Open along the app's migrations whatever its tooling computed.
+    pub(crate) fn admit_history(&mut self) -> Result<(), Error> {
+        self.may_open_alone = false;
+        self.current = None;
+        self.lower_migrations()
     }
 
     /// Lower the migrations left for later.

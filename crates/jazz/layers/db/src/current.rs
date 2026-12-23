@@ -20,9 +20,15 @@ use crate::records::{Value, ValueType};
 use crate::schema::{JazzSchema, MergeStrategy};
 use crate::values::{Column, Counting, Schema, StoredNames, Table};
 
+/// What a [`CurrentVersion`]'s fields mean, and how a store derives names
+/// from migrations: a build that changes either writes another number.
+const FORMAT: u32 = 1;
+
 /// See the module documentation.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CurrentVersion {
+    /// [`FORMAT`]: another build's is not read.
+    format: u32,
     /// The current version.
     pub(crate) version: [u8; 16],
     /// Every version admitting the app's history admits, in admission
@@ -134,6 +140,7 @@ impl CurrentVersion {
             }
         }
         Self {
+            format: FORMAT,
             version: *current.version.as_bytes(),
             lineage: names
                 .in_order()
@@ -255,7 +262,8 @@ impl CurrentVersion {
 
     /// Whether this was computed for `schema`.
     pub(crate) fn fits(&self, schema: &JazzSchema) -> bool {
-        *schema.version_id().as_bytes() == self.version
+        self.format == FORMAT
+            && *schema.version_id().as_bytes() == self.version
             && self.lineage.iter().any(|(id, _)| *id == self.version)
     }
 }

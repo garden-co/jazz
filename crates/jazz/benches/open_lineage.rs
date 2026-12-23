@@ -52,19 +52,18 @@ fn main() {
         .unwrap_or(5);
     let (schema, bundle) = client_bundle();
     if let Ok(path) = std::env::var("CLIENT_MIGRATIONS") {
-        let (schemas, lenses) = common::long_lineage::lineage();
-        let (target, earlier) = schemas.split_last().unwrap();
-        let migrations = jazz::db::Migrations {
-            schemas: earlier.to_vec(),
-            lenses,
-        };
-        let current = block_on(jazz::db::current_version(target, &migrations)).unwrap();
         let mut shipped = serde_json::to_value(&bundle).unwrap();
-        shipped["current"] = serde_json::to_value(current).unwrap();
+        let current = &bundle.schemas.last().unwrap().hash;
+        shipped["currentVersion"] =
+            jazz::tools::deployment::published::current_version(&bundle, current).unwrap();
         let json = serde_json::json!({ "schema": schema, "migrations": bundle, "alone": shipped });
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         // Each open as the WASM binding takes it.
-        std::fs::write(format!("{path}.schema"), json["schema"].to_string()).unwrap();
+        std::fs::write(
+            format!("{path}.schema"),
+            serde_json::json!({ "tables": json["schema"] }).to_string(),
+        )
+        .unwrap();
         for (name, migrations) in [
             ("whole", Some(&json["migrations"])),
             ("alone", Some(&json["alone"])),

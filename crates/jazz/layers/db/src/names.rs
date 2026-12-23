@@ -844,7 +844,7 @@ impl Names {
     }
 
     /// Record `schema`, not admitted yet, as the `n`th version.
-    pub(crate) async fn admit_at<Driver: SqlConnection + Send>(
+    async fn admit_at<Driver: SqlConnection + Send>(
         &mut self,
         conn: &crate::storage::Storage<Driver>,
         schema: &Schema,

@@ -2115,7 +2115,8 @@ impl Db {
         let conn = Storage::open_in_memory().map_err(storage)?;
         #[cfg(feature = "managed-storage-emulation")]
         let conn = Storage::managed_emulation_in_memory().map_err(storage)?;
-        Self::open_storage(config, conn).await
+        let chunk_reader = conn.shared_reader();
+        Self::open_on(config, conn, chunk_reader, false, None).await
     }
 
     /// A durable store in one SQLite file (WAL unless `options.journal`
@@ -2134,7 +2135,11 @@ impl Db {
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Open on `storage` (a host's SQL: [`Storage::from_connection`]), with
     /// no file: chunks live in the store itself.
-    pub async fn open_storage(config: DbConfig, storage: Storage<Driver>) -> Result<Self, Error> {
+    pub async fn open_storage(
+        mut config: DbConfig,
+        storage: Storage<Driver>,
+    ) -> Result<Self, Error> {
+        config.admit_history()?;
         let chunk_reader = storage.shared_reader();
         Self::open_on(config, storage, chunk_reader, false, None).await
     }
@@ -2142,9 +2147,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Open on a file [`crate::host::StoreFile::open`] admitted, whose host
     /// tables may already have been read or written.
     pub async fn open_file(
-        config: DbConfig,
+        mut config: DbConfig,
         file: crate::host::StoreFile<Driver>,
     ) -> Result<Self, Error> {
+        config.admit_history()?;
         let chunk_reader = file.chunk_reader()?;
         Self::open_on(
             config,
@@ -2170,12 +2176,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Initialize and publish the first catalogue together with its host-table
     /// values, checking the admitted catalogue before committing.
     pub async fn open_file_with_catalogue_checked(
-        config: DbConfig,
+        mut config: DbConfig,
         file: crate::host::StoreFile<Driver>,
         change: crate::catalogue::CatalogueChange,
         kept: &[(crate::host::HostTable, Vec<u8>, Vec<u8>)],
         check: impl AsyncFnOnce(&Db<Driver>) -> Result<(), Error>,
     ) -> Result<Self, Error> {
+        config.admit_history()?;
         let chunk_reader = file.chunk_reader()?;
         let reopenable = file.open_reader.is_some();
         let conn = Rc::new(file.conn);
@@ -2251,16 +2258,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // A schema this store has not admitted is reached along the lenses
         // the app ships: from a version it admitted, else from the first
         // version, each admitted as the authority admits it.
-        let mut names = crate::names::Names::load(&conn).await?;
-        if !names.stored_tables().is_empty() && opened_alone(&conn).await? {
-            config.lower_migrations()?;
-            complete_history(&conn, &mut names, &config).await?;
-        }
+        let names = crate::names::Names::load(&conn).await?;
         let admitted = |version: &crate::ids::SchemaVersionId| names.get(version).is_some();
         if names.stored_tables().is_empty() {
             #[cfg(all(feature = "sqlite", any(test, feature = "testing")))]
             if config.current.is_none()
                 && !config.migrations.schemas.is_empty()
+                && config.may_open_alone
                 && std::env::var_os("JAZZ_CURRENT_ONLY").is_some()
                 && !IN_SCRATCH.with(Cell::get)
             {
@@ -2420,8 +2424,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             Rc::make_mut(&mut names)
                 .admit_skipped(&conn, &schemas)
-                .await?;
-            forget_opened_alone(&conn).await
+                .await
         })
         .await?;
         inner.names.replace(names);
@@ -2595,14 +2598,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         conn.execute_batch(sync::SYNC_DDL).await.map_err(storage)?;
-        if alone.is_some() && names.skipped_versions().next().is_some() {
-            conn.execute(
-                "INSERT OR REPLACE INTO _jazz_meta (k, v) VALUES (?1, X'')",
-                [OPENED_ALONE],
-            )
-            .await
-            .map_err(storage)?;
-        }
         // beta.8 recorded truncated rows in `_jazz_row_history`; nothing
         // reads it since truncations write a version of their own.
         // A read worker opens after the writer, which dropped it already.
@@ -16741,79 +16736,6 @@ fn outside_migrations(
          (`jazz-tools validate`) and pass them to the client",
         uuid::Uuid::from_bytes(*version.as_bytes())
     )))
-}
-
-/// The `_jazz_meta` key a file keeps while it lacks the versions it skipped
-/// when it opened under its current version alone (see [`crate::current`]).
-const OPENED_ALONE: &str = "opened_alone";
-
-async fn opened_alone<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> Result<bool, Error> {
-    if !crate::schema_objects::has_object(conn, "_jazz_meta").await? {
-        return Ok(false);
-    }
-    match conn
-        .cached_row(
-            "SELECT 1 FROM _jazz_meta WHERE k = ?1",
-            [OPENED_ALONE],
-            |r| r.get::<_, i64>(0),
-        )
-        .await
-    {
-        Ok(_) => Ok(true),
-        Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
-        Err(error) => Err(storage(error)),
-    }
-}
-
-async fn forget_opened_alone<Driver: SqlConnection + Send>(
-    conn: &Storage<Driver>,
-) -> Result<(), Error> {
-    conn.execute("DELETE FROM _jazz_meta WHERE k = ?1", [OPENED_ALONE])
-        .await
-        .map_err(storage)?;
-    Ok(())
-}
-
-/// Admit the versions a reopened file skipped, before anything reads it:
-/// from here on it is the file admitting the whole history made. Their
-/// columns are stored already; opening unions in their indexes.
-async fn complete_history<Driver: SqlConnection + Send>(
-    conn: &Storage<Driver>,
-    names: &mut crate::names::Names,
-    config: &DbConfig,
-) -> Result<(), Error> {
-    let held = crate::catalogue::admitted(conn).await?;
-    // The history of the version the file opened under, or (an earlier
-    // build that does not ship it) of this build's own.
-    let current = held
-        .iter()
-        .map(|(_, schema)| schema)
-        .find(|schema| {
-            let version = schema.version_id();
-            config.schema.version_id() == version
-                || config
-                    .migrations
-                    .schemas
-                    .iter()
-                    .any(|shipped| shipped.version_id() == version)
-        })
-        .unwrap_or(&config.schema);
-    let versions = history(current, &config.migrations).await?;
-    conn.db_scope("jazz_skipped", async || {
-        for (n, (version, jazz, stored)) in (1..).zip(&versions) {
-            if let Some(held) = names.get(version) {
-                if held != stored {
-                    return Err(store_opened_without_migrations(version));
-                }
-                continue;
-            }
-            let schema = Schema::stored_as(jazz, stored, names.tags());
-            names.mint(conn, &schema).await?;
-            names.admit_at(conn, &schema, n).await?;
-        }
-        forget_opened_alone(conn).await
-    })
-    .await
 }
 
 thread_local! {

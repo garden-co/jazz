@@ -317,7 +317,35 @@ fn a_worker_opened_alone_serves_a_tab_of_an_older_build() {
     let core = core(3);
     let dir = tempfile::tempdir().unwrap();
     let worker = file(2, 9, true, &dir.path().join("worker.sqlite"));
-    assert_eq!(worker.skipped_versions_for_test(), 2);
+    assert_eq!(
+        worker.skipped_versions_for_test(),
+        0,
+        "a file holds every version"
+    );
+    let _worker = attach(&worker, &[&core]);
+    let bob = memory(2, 2);
+    let _bob = attach(&bob, &[&core, &worker]);
+    let new = insert(&bob, &[("name", "b"), ("label", "l")]);
+    pump(&bob, &[&core, &worker]);
+    assert_eq!(bob.skipped_versions_for_test(), 2, "he was sent none");
+
+    let alice = whole(0, 1);
+    let old = insert(&alice, &[("title", "a"), ("old", "x")]);
+    let _alice = attach(&alice, &[&core, &worker]);
+    assert_eq!(read(&alice, new, &["title", "old"]), ["b", "gone"]);
+    pump(&bob, &[&core, &worker]);
+    assert_eq!(read(&bob, old, &["name", "label"]), ["a", "a"]);
+    let carol = memory(2, 3);
+    let _carol = attach(&carol, &[&core]);
+    assert_eq!(read(&carol, old, &["name", "label"]), ["a", "a"]);
+}
+
+/// The same with a worker that keeps its store in memory, so it opened alone:
+/// it admits alice's version when she joins, and only then.
+#[test]
+fn a_worker_in_memory_admits_an_older_tabs_version_when_it_joins() {
+    let core = core(3);
+    let worker = memory(2, 9);
     let _worker = attach(&worker, &[&core]);
     let bob = memory(2, 2);
     let _bob = attach(&bob, &[&core, &worker]);
@@ -331,10 +359,7 @@ fn a_worker_opened_alone_serves_a_tab_of_an_older_build() {
     assert_eq!(worker.skipped_versions_for_test(), 0, "her version is held");
     assert_eq!(read(&alice, new, &["title", "old"]), ["b", "gone"]);
     pump(&bob, &[&core, &worker]);
-    assert_eq!(read(&bob, old, &["name", "label"]), ["a", "a"]);
-    let carol = memory(2, 3);
-    let _carol = attach(&carol, &[&core]);
-    assert_eq!(read(&carol, old, &["name", "label"]), ["a", "a"]);
+    assert_eq!(read(&bob, old, &["name", "label", "rank"]), ["a", "a", "7"]);
 }
 
 /// alice's tab of the first build inserts through a worker opened alone and
