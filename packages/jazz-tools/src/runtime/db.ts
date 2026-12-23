@@ -385,7 +385,7 @@ export interface AsOfRow<T> {
   asOf: Date;
 }
 
-type InternalDbQueryOptions = Omit<QueryOptions, "tier"> & {
+export type InternalDbQueryOptions = Omit<QueryOptions, "tier"> & {
   tier?: InternalQueryExecutionOptions["tier"];
   visibility?: InternalQueryExecutionOptions["visibility"];
   asOfMs?: number;
@@ -5133,7 +5133,7 @@ export class Db {
     return handle;
   }
 
-  private subscribeDeltaHere<T extends { id: string }>(
+  protected subscribeDeltaHere<T extends { id: string }>(
     query: QueryBuilder<T>,
     callbacks: DbDeltaSubscriptionCallbacks<T>,
     options?: InternalDbQueryOptions,

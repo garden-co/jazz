@@ -312,6 +312,11 @@ Handles for the same user, login and claims share one connection.
   written since it opened, not what the client's own `db` has loaded, and the client's `db` doesn't
   hold what its users wrote. See [Rows the store hasn't loaded](/docs/writing/transactions#rows-the-store-hasnt-loaded)
   for the writes that need it. In TypeScript, a plain `update` loads the row by itself.
+- **It ends with the user's session.** When the server ends the session (`jazz.revokeUser`, say),
+  handles from before fail: their reads and `wait()` throw, their live reads get the error in
+  `onError` (an `Err` item in Rust), and writes the server hadn't answered count as `rejected` in
+  `getSyncStatus()`. Call `forUser` again once the user has signed in again. A transaction that was
+  open on the connection at that moment fails even for a newer handle: run it again.
 - **Their number is limited.** A client keeps at most 256 users' connections open, and 16 for one
   user (who has more than one only with different claims). At the limit, the one unused for longest
   closes for the next user. When all are in use, a read waits up to 5 seconds for one, then fails

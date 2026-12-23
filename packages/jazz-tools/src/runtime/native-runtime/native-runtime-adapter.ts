@@ -4304,6 +4304,20 @@ export class NativeRuntimeAdapter implements Runtime {
    * accepted or refused: `undefined` when it has them all. The wait reports
    * no refusal, and fails with a reported outage or `signal`'s reason.
    */
+  /** The writes made here that the server hasn't answered. Reports none of their refusals. */
+  async unansweredWrites(): Promise<TxId[]> {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.unansweredWrites();
+    const unanswered = new Set([...this.writes.keys()] as TxId[]);
+    for (const [id, write] of this.writes) {
+      const answered = () => unanswered.delete(id as TxId);
+      void write.wait("global", true).then(answered, answered);
+    }
+    // The answered ones say so in the next turns.
+    for (let turn = 0; turn < 50 && unanswered.size > this.uploadStatus().pending; turn++)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    return [...unanswered];
+  }
+
   pendingWritesAnswered(): ((signal: AbortSignal) => Promise<void>) | undefined {
     if (this !== this.ownerRuntime) return this.ownerRuntime.pendingWritesAnswered();
     const pending = this.db.pendingWritesAnswered?.();

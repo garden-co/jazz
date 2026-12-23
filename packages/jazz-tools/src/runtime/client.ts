@@ -791,7 +791,7 @@ export interface SubscriptionCallbacks {
 }
 
 export interface ConnectRuntimeOptions {
-  onAuthFailure?: (reason: AuthFailureReason) => void;
+  onAuthFailure?: (reason: AuthFailureReason, message?: string) => void;
   /** The server admitted this client's link (again), so an earlier refusal no longer holds. */
   onAuthRestored?: () => void;
 }
@@ -1462,6 +1462,8 @@ export class JazzClient {
   /** Set once the client closed with every write decided: what the server refused. */
   private refusedWrites: ReadonlyMap<TxId, Error> | undefined;
   private refusalsForgotten = false;
+  /** @internal On a user's client: the writes whose failure a wait reported. */
+  readonly reportedWrites = new Set<TxId>();
   /** Writes committed once it was shutting down: the server never decided them. */
   private readonly lateWrites = new Set<TxId>();
 
@@ -1513,17 +1515,32 @@ export class JazzClient {
     return state !== undefined && !state.committing;
   }
 
-  /** @internal Whether closing this client now would cut off work on it. */
-  busy(): boolean {
-    return this.reads > 0 || this.runtime.streaming?.() === true || this.needsServer();
+  /**
+   * @internal Whether closing this client now would cut off work on it. Its
+   * uploads don't count once the server `ended` its session: they can't end.
+   */
+  busy(ended = false): boolean {
+    if (this.reads > 0 || this.working()) return true;
+    return !ended && (this.runtime.streaming?.() === true || this.uploading());
+  }
+
+  private working(): boolean {
+    return (
+      this.serverReads > 0 ||
+      this.activeSubscriptionReleases.size > 0 ||
+      this.transactionPreparations.size > 0
+    );
+  }
+
+  private uploading(): boolean {
+    return (this.runtime.uploadStatus?.().pending ?? 0) > 0;
   }
 
   /** @internal The work the connection carries now that is hardest to interrupt. */
-  carries(): "writes" | "live reads" | "reads" | "nothing" {
+  carries(ended = false): "writes" | "live reads" | "reads" | "nothing" {
     if (
       this.transactionPreparations.size > 0 ||
-      this.runtime.streaming?.() ||
-      (this.runtime.uploadStatus?.().pending ?? 0) > 0
+      (!ended && (this.runtime.streaming?.() || this.uploading()))
     )
       return "writes";
     if (this.activeSubscriptionReleases.size > 0) return "live reads";
@@ -1580,12 +1597,7 @@ export class JazzClient {
    * demand (`vercel()`) reconnects only while this holds.
    */
   needsServer(): boolean {
-    return (
-      this.serverReads > 0 ||
-      this.activeSubscriptionReleases.size > 0 ||
-      this.transactionPreparations.size > 0 ||
-      (this.runtime.uploadStatus?.().pending ?? 0) > 0
-    );
+    return this.working() || this.uploading();
   }
 
   /**
@@ -1696,7 +1708,7 @@ export class JazzClient {
       // named only in the server's message.
       const reason = authFailureReasonOf(rawReason, message);
       this.handleCredentialRefusal(reason);
-      onAuthFailure?.(reason);
+      onAuthFailure?.(reason, message);
     });
     const onAuthRestored = runtimeOptions?.onAuthRestored;
     if (onAuthRestored) this.runtime.onAuthRestored?.(onAuthRestored);
@@ -3002,6 +3014,7 @@ export class JazzClient {
       await Promise.race([Promise.all([ready, completion]), ended]);
     } catch (error) {
       if (control.signal.aborted && error === control.signal.reason) throw error;
+      if (this.turn) this.reportedWrites.add(await txId);
       throw this.normalizeTransactionWaitError(error);
     } finally {
       clearTimeout(timer);

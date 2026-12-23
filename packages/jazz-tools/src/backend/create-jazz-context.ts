@@ -27,7 +27,14 @@ import type { AppContext, Session } from "../runtime/context.js";
 import type { QueryBuilder, QueryOptions, TableProxy, Transaction } from "../runtime/db.js";
 import { NO_UPLOADS, type UploadStatus } from "../runtime/sync-status.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
-import { Db, loadRow, type DbConfig } from "../runtime/db.js";
+import {
+  Db,
+  loadRow,
+  type DbConfig,
+  type DbDeltaSubscriptionCallbacks,
+  type InternalDbQueryOptions,
+  type SubscriptionHandle,
+} from "../runtime/db.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { shippedMigrations, type ClientMigrations } from "../runtime/client-migrations.js";
@@ -156,6 +163,9 @@ interface ConnectionUser {
   readonly session: Session;
   /** When the caller established who the user is (Unix ms): what `revokeUser` is compared with. */
   readonly authenticatedAt: number;
+  /** What {@link userKey} says of them. */
+  readonly access: string;
+  /** What handles find the source by: `access`, or that and its sign-in's time. */
   readonly key: string;
   /** A device account's own verified proof, which its store opens under. */
   proof: ReturnType<typeof verifiedLocalFirstRequestProof>;
@@ -267,7 +277,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
   private opened = false;
   private closing?: Promise<void>;
   /** The core refused this user's session (a revocation): only a new sign-in opens another. */
-  private refused = false;
+  private refusal?: Error;
   /** The current code still holds a client it just asked for. */
   private handedOut = false;
   /** How many open `Db`s use this user's store. */
@@ -294,23 +304,27 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
       throw new Error("Device account request proof does not match the backend runtime");
     if (!proof && session.issuer === LOCAL_FIRST_JWT_ISSUER)
       throw new Error("forUser: a device account's session must come from jazz.sessionFor");
-    let key = userKey(session, this.config.bundle);
+    const access = userKey(session, this.config.bundle);
+    return this.userSource({ session, authenticatedAt, access, proof });
+  }
+
+  /** The source a sign-in shares: one whose connection states no later time than its own. */
+  private userSource(user: Omit<ConnectionUser, "key">): BackendRuntimeSource {
+    const { session, authenticatedAt, access, proof } = user;
+    let key = access;
     let open = this.shared.get(key);
     // A session from before the connection's, or from before its login's
     // were ended, states its own time: only calls with that one share it.
     const ended = this.ended.get(loginOf(session)) ?? -Infinity;
     if (authenticatedAt <= ended || (open && authenticatedAt < open.owner!.authenticatedAt)) {
-      key = `${key} at ${authenticatedAt}`;
+      key = `${access} at ${authenticatedAt}`;
       open = this.shared.get(key);
     }
     if (open) {
       if (proof) open.renewProof(proof);
       return open;
     }
-    return this.userSource({ session, authenticatedAt, key, proof });
-  }
-
-  private userSource(owner: ConnectionUser): BackendRuntimeSource {
+    const owner: ConnectionUser = { ...user, key };
     return new BackendRuntimeSource(
       { ...this.config, driver: { type: "memory" } },
       `${this.nodeIdentityScope}:user`,
@@ -323,15 +337,14 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
 
   /** @internal Whether the server refused this user's session, but not one from `authenticatedAt`. */
   refusedBefore(authenticatedAt: number): boolean {
-    return this.refused && authenticatedAt > this.owner!.authenticatedAt;
+    return this.refusal !== undefined && authenticatedAt > this.owner!.authenticatedAt;
   }
 
   /** @internal The source a handle from `authenticatedAt` goes on with once this one is refused. */
   successor(authenticatedAt: number): BackendRuntimeSource {
     const parent = this.parent!;
     parent.assertOpen();
-    const next =
-      parent.shared.get(this.owner!.key) ?? parent.userSource({ ...this.owner!, authenticatedAt });
+    const next = parent.userSource({ ...this.owner!, authenticatedAt });
     next.openUser(this.openedWith!);
     return next;
   }
@@ -385,7 +398,11 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     // A refusal is counted before its event arrives, which the listeners and
     // the waits made after it closes still need.
     const refused = this.runtime?.uploadStatus?.().rejected ?? 0;
-    return this.handedOut || refused > this.refusalsHeard || (this.client?.busy() ?? false);
+    return this.handedOut || refused > this.refusalsHeard || this.busy();
+  }
+
+  private busy(): boolean {
+    return this.client?.busy(this.refusal !== undefined) ?? false;
   }
 
   /** @internal See {@link UserConnection}. */
@@ -395,7 +412,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
 
   /** @internal See {@link UserConnection}. */
   carries(): ReturnType<UserConnection["carries"]> {
-    return this.client?.carries() ?? "nothing";
+    return this.client?.carries(this.refusal !== undefined) ?? "nothing";
   }
 
   /** @internal See {@link UserConnection}. */
@@ -411,7 +428,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.parent!.forgetUser(this);
     this.settleStatus();
     this.unwatchProof?.();
-    const { client, refusals } = this;
+    const { client, runtime, refusals, refusal } = this;
     this.client = undefined;
     this.runtime = undefined;
     this.initializedSchemaJson = undefined;
@@ -419,14 +436,52 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.refusalsHeard = 0;
     const forgotten = this.refusalsForgotten;
     this.refusalsForgotten = false;
-    this.closing = client?.retire(refusals, forgotten) ?? Promise.resolve();
+    this.closing = (async () => {
+      const lost = refusal && client ? await this.writesLost(client, runtime, refusal) : [];
+      for (const id of lost.slice(0, MAX_REMEMBERED_REFUSALS)) refusals.set(id, refusal!);
+      await client?.retire(refusals, forgotten || lost.length > MAX_REMEMBERED_REFUSALS);
+    })();
     return this.closing;
+  }
+
+  /** The writes the server never answered before it ended this user's session, each reported. */
+  private async writesLost(
+    client: JazzClient,
+    runtime: Runtime | undefined,
+    { message }: Error,
+  ): Promise<TxId[]> {
+    if (!(runtime instanceof NativeRuntimeAdapter)) return [];
+    const lost = await runtime.unansweredWrites();
+    const code = "write_rejected";
+    for (const transactionId of lost) {
+      if (client.reportedWrites.has(transactionId)) continue;
+      this.routeMutationError({
+        code,
+        reason: message,
+        transaction: {
+          transactionId,
+          kind: "mergeable",
+          sealed: true,
+          latestSettlement: { kind: "rejected", transactionId, code, reason: message },
+        },
+      });
+    }
+    return lost;
   }
 
   /** This user's store closes: keep what the server refused in it. */
   private settleStatus(): void {
     this.unwatchStatus();
     const last = { ...(this.runtime?.uploadStatus?.() ?? NO_UPLOADS) };
+    // Nothing pending can still be accepted.
+    if (this.refusal && last.pending > 0) {
+      last.rejected += last.pending;
+      last.lastRejection = {
+        code: "write_rejected",
+        message: this.refusal.message,
+        at: Date.now(),
+      };
+    }
     last.pending = 0;
     last.oldestPendingAt = null;
     this.settledUploads = addUploads(this.settledUploads, last);
@@ -471,7 +526,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     parent.users.add(this);
     this.watchProof();
     const { key } = this.owner!;
-    if (!this.opened && !this.refused && !parent.shared.has(key)) parent.shared.set(key, this);
+    if (!this.opened && !this.refusal && !parent.shared.has(key)) parent.shared.set(key, this);
     this.opened = true;
     client.onServerDemand(() => {
       for (const listener of [...parent.demandListeners]) listener();
@@ -555,10 +610,11 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     this.openedWith ??= context;
     this.reopen ??= {
       ...context,
-      onAuthFailure: (reason) => {
-        this.refused = true;
+      onAuthFailure: (reason, message) => {
+        this.refusal = new Error(message ?? `the server ended this user's session: ${reason}`);
         this.parent!.stopSharing(this);
-        context.onAuthFailure(reason);
+        this.client?.endSubscriptions(this.refusal);
+        context.onAuthFailure(reason, message);
       },
     };
     this.userClient();
@@ -977,8 +1033,6 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
 
   private handleMutationError(event: MutationErrorEvent): void {
     const txId = event.transaction.transactionId;
-    const writer = this.unsettledWriters.get(txId);
-    this.unsettledWriters.delete(txId);
     if (this.owner) {
       // A write refused on this side is reported too, and not counted there.
       const refused = this.runtime?.uploadStatus?.().rejected ?? 0;
@@ -989,6 +1043,13 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
         this.refusalsForgotten = true;
       }
     }
+    this.routeMutationError(event);
+  }
+
+  private routeMutationError(event: MutationErrorEvent): void {
+    const txId = event.transaction.transactionId;
+    const writer = this.unsettledWriters.get(txId);
+    this.unsettledWriters.delete(txId);
     const listening = this.listeningSinks();
     // A rejection a wait reported goes only to listeners that asked for
     // handled ones (the sinks filter), and is never kept or logged.
@@ -1269,12 +1330,61 @@ class BackendDb extends Db implements BackendMutationErrorSink {
 
   /** A read cut off by such a refusal is made again. */
   override async all<T>(query: QueryBuilder<T>, options?: QueryOptions): Promise<T[]> {
+    const read = super.all(query, options);
+    // Where it reads: another call may move this `Db` on meanwhile.
+    const source = this.coreSource;
     try {
-      return await super.all(query, options);
+      return await read;
     } catch (error) {
-      if (this.client || !this.coreSource.refusedBefore(this.authenticatedAt)) throw error;
+      if (this.client || !source.refusedBefore(this.authenticatedAt)) throw error;
       return super.all(query, options);
     }
+  }
+
+  /** So is a live read: its opening result replaces what it delivered. */
+  protected override subscribeDeltaHere<T extends { id: string }>(
+    query: QueryBuilder<T>,
+    callbacks: DbDeltaSubscriptionCallbacks<T>,
+    options?: InternalDbQueryOptions,
+    session?: Session,
+  ): SubscriptionHandle {
+    if (this.client) return super.subscribeDeltaHere(query, callbacks, options, session);
+    const { onDelta, onError } = callbacks;
+    let source: BackendRuntimeSource | undefined;
+    let stopped = false;
+    let delivered = false;
+    const open = (): SubscriptionHandle => {
+      let replaces = delivered;
+      const handle = super.subscribeDeltaHere(
+        query,
+        {
+          onDelta: (delta) => {
+            delivered = true;
+            onDelta(replaces ? { ...delta, all: delta.all ?? [], reset: true } : delta);
+            replaces = false;
+          },
+          onError: (error) => {
+            // The connection ends in the step that then says it was refused.
+            queueMicrotask(() => {
+              if (stopped) return;
+              if (source?.refusedBefore(this.authenticatedAt)) inner = open();
+              else onError?.(error);
+            });
+          },
+        },
+        options,
+        session,
+      );
+      source = this.coreSource;
+      return handle;
+    };
+    let inner = open();
+    const { ready } = inner;
+    const stop = () => {
+      stopped = true;
+      inner();
+    };
+    return Object.assign(stop, ready ? { ready } : {});
   }
 
   override canUpdate<T, Init>(

@@ -13,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::handle::{DefaultRead, Jazz, decode_result, read_opts};
 use crate::include::Row;
 use crate::query::{Column, Query};
-use crate::subscription::{self, Subscription};
+use crate::subscription::{self, LiveRead, Subscription};
 use crate::value::ColumnValue;
 
 /// How a read or subscription runs. `ReadOptions::default()` reads as a
@@ -134,13 +134,14 @@ impl Jazz {
         }
         let (sender, receiver) = tokio::sync::mpsc::channel(subscription::SUBSCRIPTION_ITEMS);
         let implementations = self.info.implementations.clone();
-        self.with_client(move |client| async move {
-            let client = BranchView::scope(branch.as_ref(), client)?;
-            let stream = client.subscribe_with_opts(query, opts).await?;
-            tokio::task::spawn_local(subscription::forward::<T>(stream, sender, implementations));
-            Ok(())
-        })
-        .await?;
+        let read = LiveRead {
+            query,
+            opts,
+            branch,
+            user: self.scope.clone(),
+        };
+        self.with_client(move |client| read.start(client, sender, implementations))
+            .await?;
         Ok(Subscription::new(receiver, self.clone()))
     }
 }

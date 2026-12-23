@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use futures_util::FutureExt as _;
 use futures_util::future::LocalBoxFuture;
-use jazz::db::UploadStatus;
+use jazz::db::{UploadRefusal, UploadStatus};
+use jazz::link::LinkPhase;
 use jazz::tools::{
     ConnectionTurn, DurabilityTier, JazzClient, JazzError, MutationError, ReadGuard, Session,
     TransactionId, UserConnectionLimit, UserConnectionLimitKind, WritesElsewhere,
 };
-use tokio::sync::{Notify, OnceCell, oneshot};
+use tokio::sync::{Notify, OnceCell, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::error::{Error, Result};
@@ -735,6 +736,14 @@ struct UserClient {
     since_ms: u64,
     /// The refusals of its credential seen so far.
     refusals: Cell<u64>,
+    /// Why the server ended its session for good, once it did.
+    ended: watch::Sender<Option<Arc<str>>>,
+}
+
+impl UserClient {
+    fn has_ended(&self) -> bool {
+        self.ended.borrow().is_some()
+    }
 }
 
 impl Connection for UserClient {
@@ -748,7 +757,8 @@ impl Connection for UserClient {
 
     fn carries(&self) -> Carries {
         let activity = self.client.activity();
-        if activity.writes {
+        // Uploads can't end once the server ended the session.
+        if activity.transactions || (activity.uploads && !self.has_ended()) {
             Carries::Writes
         } else if activity.subscriptions {
             Carries::Subscriptions
@@ -770,7 +780,20 @@ impl Connection for UserClient {
         with(|users| {
             users.forget(&self);
             users.note_closed(&self.of);
-            let last = self.client.upload_status();
+            let mut last = self.client.upload_status();
+            if self.has_ended() {
+                if last.pending > 0 {
+                    last.last_rejection = Some(UploadRefusal {
+                        code: "write_rejected".into(),
+                        message: self.ended.borrow().as_deref().unwrap_or_default().into(),
+                        at: now_ms(),
+                    });
+                }
+                last.rejected += u64::try_from(last.pending).unwrap_or(u64::MAX);
+                last.pending = 0;
+                last.oldest_pending_at = None;
+                users.keep_refusals(&self.of, self.client.unsent_writes());
+            }
             let mut settled = users.settled.borrow_mut();
             *settled = Some(match settled.take() {
                 Some(before) => add_uploads(before, last),
@@ -822,11 +845,23 @@ const RENEW_AGAIN_MAX: Duration = Duration::from_secs(5 * 60);
 type Refusals = Vec<(TransactionId, JazzError)>;
 type Opening = Rc<OnceCell<Rc<UserClient>>>;
 
+/// See [`session_end`].
+pub(crate) type SessionEnd = watch::Receiver<Option<Arc<str>>>;
+
+/// A client that handles with the same access share.
+#[derive(Clone)]
+struct Shared {
+    id: u64,
+    /// The sign-in its connection states.
+    since_ms: u64,
+    opening: Opening,
+}
+
 /// The clients of the users one trusted client acts for, on its thread.
 pub(crate) struct Users {
     main: JazzClient,
     pool: Rc<Pool<UserClient>>,
-    clients: RefCell<HashMap<String, (u64, Opening)>>,
+    clients: RefCell<HashMap<String, Shared>>,
     /// The uploads of the clients that closed: what the server refused.
     settled: RefCell<Option<UploadStatus>>,
     /// Refusals of clients that closed which no `wait_for_sync` reported,
@@ -931,6 +966,23 @@ pub(crate) async fn client_of(main: &JazzClient, user: &Arc<ActsFor>) -> Result<
     users.open(user).await
 }
 
+/// Tells, with why, once the server ended the session of the client `user`'s
+/// calls run on now.
+pub(crate) fn session_end(user: &ActsFor) -> Option<SessionEnd> {
+    with(|users| {
+        let clients = users.clients.borrow();
+        let open = clients.get(&users.key(user))?.opening.get()?;
+        Some(open.ended.subscribe())
+    })
+    .flatten()
+}
+
+/// The client `user`'s calls go on with, after the last one's session ended.
+pub(crate) async fn reopen(user: &Arc<ActsFor>) -> Result<JazzClient> {
+    let users = with(Rc::clone).ok_or(Error::Stopped)?;
+    users.open(user).await
+}
+
 /// Connects `user`'s open client if there is a place for it now.
 fn warm(user: &ActsFor) -> Result<()> {
     with(|users| {
@@ -938,7 +990,7 @@ fn warm(user: &ActsFor) -> Result<()> {
             .clients
             .borrow()
             .get(&users.key(user))
-            .map(|(id, _)| *id);
+            .map(|open| open.id);
         if let Some(id) = id {
             users.pool.request(id, false);
         }
@@ -1109,12 +1161,19 @@ impl Users {
             Some(refused) if user.since_ms <= *refused => return refused_key(&user.key),
             _ => {}
         }
-        match self.closed.borrow().get(&user.key) {
-            Some(closed) if user.since_ms <= *closed => {
-                format!("{}{REOPENED}{}", user.key, user.since_ms)
-            }
-            _ => user.key.clone(),
+        let closed = self.closed.borrow().get(&user.key).copied();
+        // Nor does one from before the open client's own sign-in share it.
+        let newer = self
+            .clients
+            .borrow()
+            .get(&user.key)
+            .map(|open| open.since_ms);
+        if closed.is_some_and(|closed| user.since_ms <= closed)
+            || newer.is_some_and(|newer| user.since_ms < newer)
+        {
+            return format!("{}{REOPENED}{}", user.key, user.since_ms);
         }
+        user.key.clone()
     }
 
     fn note_closed(&self, key: &str) {
@@ -1136,12 +1195,21 @@ impl Users {
     }
 
     async fn open(self: &Rc<Self>, user: &Arc<ActsFor>) -> Result<JazzClient> {
+        // The server may have ended the session of the client it finds.
+        let open = self.clients.borrow().get(&self.key(user)).cloned();
+        if let Some(open) = open.and_then(|open| open.opening.get().cloned()) {
+            self.check_refusal(&open);
+        }
         let key = self.key(user);
-        let (id, opening) = self
+        let Shared { id, opening, .. } = self
             .clients
             .borrow_mut()
             .entry(key.clone())
-            .or_insert_with(|| (self.pool.reserve(), Opening::default()))
+            .or_insert_with(|| Shared {
+                id: self.pool.reserve(),
+                since_ms: user.since_ms,
+                opening: Opening::default(),
+            })
             .clone();
         let opened = opening
             .get_or_try_init(async || {
@@ -1168,6 +1236,7 @@ impl Users {
                     key: RefCell::new(key.clone()),
                     since_ms: user.since_ms,
                     refusals: Cell::new(0),
+                    ended: watch::Sender::new(None),
                 });
                 self.pool.add(id, Rc::clone(&user));
                 Ok::<_, Error>(user)
@@ -1182,7 +1251,8 @@ impl Users {
                 let mut clients = self.clients.borrow_mut();
                 if clients
                     .get(&key)
-                    .is_some_and(|(_, held)| Rc::ptr_eq(held, &opening) && !held.initialized())
+                    .is_some_and(|open| Rc::ptr_eq(&open.opening, &opening))
+                    && !opening.initialized()
                 {
                     clients.remove(&key);
                 }
@@ -1194,7 +1264,7 @@ impl Users {
     fn forget(&self, user: &UserClient) {
         let mut clients = self.clients.borrow_mut();
         let key = user.key.borrow();
-        let held = clients.get(&*key).and_then(|(_, opening)| opening.get());
+        let held = clients.get(&*key).and_then(|open| open.opening.get());
         if held.is_some_and(|held| std::ptr::eq(&**held, user)) {
             clients.remove(&*key);
         }
@@ -1206,7 +1276,11 @@ impl Users {
         }
         let mut kept = self.refused_writes.borrow_mut();
         if let Some((_, of)) = kept.iter_mut().find(|(of, _)| of == key) {
-            of.extend(refusals);
+            for (write, refusal) in refusals {
+                if of.iter().all(|(known, _)| *known != write) {
+                    of.push((write, refusal));
+                }
+            }
             return;
         }
         if kept.len() >= REFUSED_USERS_MAX {
@@ -1234,20 +1308,13 @@ impl Users {
         let mut renewable = false;
         let mut live = false;
         for user in self.pool.connections() {
-            let Some(status) = user.client.upstream_status() else {
-                continue;
-            };
-            use jazz::link::LinkPhase;
-            let refusals = user.client.auth_refusals();
-            let refused_now = refusals > user.refusals.replace(refusals);
-            match &status.phase {
-                LinkPhase::Live => live = true,
-                LinkPhase::AwaitingCredential(reason) if reason.is_renewable() => {
+            match self.check_refusal(&user) {
+                Some(LinkPhase::Live) => live = true,
+                Some(LinkPhase::AwaitingCredential(reason)) if reason.is_renewable() => {
                     // A machine's token can expire while its own connection
                     // lives on: a user's that opens then needs a new one.
                     renewable = true;
                 }
-                LinkPhase::AwaitingCredential(_) if refused_now => self.refuse(&user),
                 _ => {}
             }
         }
@@ -1265,6 +1332,23 @@ impl Users {
             (false, _) if live => self.renewals.set((None, RENEW_AGAIN)),
             _ => {}
         }
+    }
+
+    /// Where `user`'s link is, once a refusal it met is dealt with.
+    fn check_refusal(&self, user: &UserClient) -> Option<LinkPhase> {
+        let status = user.client.upstream_status()?;
+        let refusals = user.client.auth_refusals();
+        let refused_now = refusals > user.refusals.replace(refusals);
+        if refused_now
+            && let LinkPhase::AwaitingCredential(reason) = &status.phase
+            && !reason.is_renewable()
+        {
+            let why = status.reason.as_deref().unwrap_or("no reason given");
+            let why = format!("the server link stopped ({:?}): {why}", status.phase);
+            user.ended.send_replace(Some(why.into()));
+            self.refuse(user);
+        }
+        Some(status.phase)
     }
 
     /// The server refused this user's session for good (revoked): their

@@ -576,6 +576,91 @@ async fn a_later_sign_in_goes_on_whatever_older_handles_did() {
     }
 }
 
+/// Past this millisecond: sign-ins are told apart by it.
+async fn tick() {
+    tokio::time::sleep(Duration::from_millis(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handle_shares_no_connection_of_a_later_sign_in() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(LONG)).await;
+    let first = acting_for(&job, "a").await;
+    bodies(&first).await;
+    tick().await;
+    // It shares the first's connection, which states the first's time.
+    let second = acting_for(&job, "a").await;
+    assert_eq!(bodies(&second).await, [""; 0]);
+    assert_eq!(open(&job).await, 1);
+    tick().await;
+    end_sessions(&world, "a").await;
+    tick().await;
+    let newer = acting_for(&job, "a").await;
+    let own = owner(&world.a);
+    let durable = newer.durable(DurabilityTier::GlobalServer);
+    durable.insert(NewNote::new(own, "one")).await.unwrap();
+    for older in [&first, &second] {
+        let read = older.all_with(notes::query(), ReadTier::Remote).await;
+        assert!(read.is_err());
+        let durable = older.durable(DurabilityTier::GlobalServer);
+        assert!(durable.insert(NewNote::new(own, "late")).await.is_err());
+    }
+    assert_eq!(bodies(&newer).await, ["one"]);
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_read_ends_with_its_session_and_a_later_sign_ins_opens() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(LONG)).await;
+    let own = owner(&world.a);
+    let older = acting_for(&job, "a").await;
+    let durable = older.durable(DurabilityTier::GlobalServer);
+    durable.insert(NewNote::new(own, "one")).await.unwrap();
+    let mut ended = older.subscribe(notes::query()).await.unwrap();
+    ended.next().await.unwrap().unwrap();
+    tick().await;
+    end_sessions(&world, "a").await;
+    tick().await;
+    // Whether or not the client heard yet that the session ended.
+    let newer = acting_for(&job, "a").await;
+    let mut live = newer.subscribe(notes::query()).await.unwrap();
+    let first = live.next().await.unwrap().unwrap();
+    assert_eq!(first.added.len(), 1);
+    while let Some(delta) = ended.next().await {
+        if let Err(error) = delta {
+            assert!(error.to_string().contains("Revoked"), "{error}");
+            break;
+        }
+    }
+    assert!(ended.next().await.is_none());
+    drop(live);
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_the_ended_session_left_behind_keeps_no_connection() {
+    let world = World::start().await;
+    // Only the write could keep the place from the next user.
+    let full = UserConnections::default().idle(LONG).max(1);
+    let job = world.job(full).await;
+    let older = acting_for(&job, "a").await;
+    bodies(&older).await;
+    tick().await;
+    end_sessions(&world, "a").await;
+    let note = || NewNote::new(owner(&world.a), "late");
+    let durable = older.durable(DurabilityTier::GlobalServer);
+    assert!(durable.insert(note()).await.is_err());
+    older.insert(note()).await.unwrap();
+    assert_eq!(bodies(&acting_for(&job, "b").await).await, [""; 0]);
+    until("the writes count as refused", async || {
+        let status = job.sync_status();
+        (status.pending_uploads, status.rejected) == (0, 2)
+    })
+    .await;
+    world.end(job).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn advises_on_a_row_the_user_has_not_read() {
     let world = World::start().await;

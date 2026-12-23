@@ -190,8 +190,10 @@ pub type WritesElsewhere = Rc<dyn Fn() -> Option<LocalBoxFuture<'static, ()>>>;
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClientActivity {
-    /// Commits the server hasn't answered, open transactions or uploads.
-    pub writes: bool,
+    /// Commits the server hasn't answered, or uploads.
+    pub uploads: bool,
+    /// Open transactions.
+    pub transactions: bool,
     /// Open subscriptions.
     pub subscriptions: bool,
 }
@@ -3128,9 +3130,9 @@ impl JazzClient {
     pub fn activity(&self) -> ClientActivity {
         let state = self.shared.state.borrow();
         ClientActivity {
-            writes: self.shared.db.pending_upload_count() > 0
-                || !state.transactions.is_empty()
+            uploads: self.shared.db.pending_upload_count() > 0
                 || Arc::strong_count(&self.shared.uploads_open) > 1,
+            transactions: !state.transactions.is_empty(),
             subscriptions: state
                 .forwarders
                 .iter()

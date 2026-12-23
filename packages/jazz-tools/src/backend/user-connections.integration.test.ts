@@ -402,6 +402,68 @@ describe("a user's own connection", () => {
     expect(await titles(newer)).toEqual(["mine", "more"]);
   });
 
+  it("a handle shares no connection of a later sign-in", async () => {
+    const { jazz, alice, note, as } = await world({});
+    const [first, second] = [await as("alice"), await as("alice")];
+    const now = Date.now();
+    // Both share the first's connection, which states the first's time.
+    (second as any).authenticatedAt = now + 1;
+    await first.insert(app.notes, note(alice, "mine")).wait(GLOBAL);
+    await expect.poll(() => Date.now(), { interval: 1 }).toBeGreaterThan(now + 1);
+    await jazz.revokeUser("alice");
+    const revoked = Date.now();
+    await expect.poll(() => Date.now(), { interval: 1 }).toBeGreaterThan(revoked);
+    const fresh = await as("alice");
+    expect(await titles(fresh)).toEqual(["mine"]);
+    await expect(second.all(app.notes)).rejects.toThrow(/revokeUser/);
+    await expect(second.insert(app.notes, note(alice, "late")).wait(GLOBAL)).rejects.toThrow(
+      /revokeUser/,
+    );
+    await expect(first.all(app.notes)).rejects.toThrow(/revokeUser/);
+    expect(await titles(fresh)).toEqual(["mine"]);
+  });
+
+  it("a live read ends with the session, and goes on for a newer handle", async () => {
+    const { jazz, admin, alice, note, as } = await world({});
+    const [older, newer] = [await as("alice"), await as("alice")];
+    await older.insert(app.notes, note(alice, "one")).wait(GLOBAL);
+    // As if signed in after the revocation below.
+    (newer as any).authenticatedAt = Date.now() + 60_000;
+    const errors: string[] = [];
+    const ended = follow(older, (error) => errors.push(error.message));
+    const live = follow(newer, (error) => errors.push(`newer: ${error.message}`));
+    await expect.poll(live.last).toEqual(["one"]);
+    await jazz.revokeUser("alice");
+    await expect.poll(() => errors).toEqual([expect.stringMatching(/revokeUser/)]);
+    await admin.insert(app.notes, note(alice, "two")).wait(GLOBAL);
+    await expect.poll(live.last).toEqual(["one", "two"]);
+    expect(ended.last()).toEqual(["one"]);
+    live.stop();
+  });
+
+  it("closes once the server ended the session, and says which writes were lost", async () => {
+    const { jazz, client, alice, note, as } = await world({ idleMs: LONG, max: 1 });
+    const db = await as("alice");
+    const saved = db.insert(app.notes, note(alice, "saved"));
+    await saved.wait(GLOBAL);
+    const before = Date.now();
+    await expect.poll(() => Date.now(), { interval: 1 }).toBeGreaterThan(before);
+    await jazz.revokeUser("alice");
+    const lost: string[] = [];
+    db.onMutationError((event) => lost.push(event.transaction.transactionId));
+    const reported = db.insert(app.notes, note(alice, "reported"));
+    await expect(reported.wait(GLOBAL)).rejects.toThrow(/revokeUser/);
+    const unreported = db.insert(app.notes, note(alice, "unreported"));
+    // The only place goes to the next user, though the writes got no answer.
+    expect(await titles(await as("bob"))).toEqual([]);
+    await closed(db);
+    await expect.poll(() => lost).toEqual([await unreported.txId]);
+    await saved.wait(GLOBAL);
+    await expect(reported.wait(GLOBAL)).rejects.toThrow(/revokeUser/);
+    await expect(unreported.wait(GLOBAL)).rejects.toThrow(/revokeUser/);
+    expect(client.db.getSyncStatus()).toMatchObject({ pendingUploads: 0 });
+  });
+
   it("advises on a row the user hasn't read", async () => {
     const { admin, alice, bob, note, as } = await world({});
     const { id } = await admin.insert(app.notes, note(alice, "mine")).wait(GLOBAL);

@@ -31,7 +31,7 @@ use crate::query::Query;
 use crate::session::{
     self as user_session, Credential, Session as UserSession, SyncStatus, User, UserKind,
 };
-use crate::subscription::{self, Subscription};
+use crate::subscription::{self, LiveRead, Subscription};
 use crate::table::{self, Implementations, Insert, Table, Update};
 use crate::users::ActsFor;
 
@@ -729,12 +729,14 @@ impl Jazz {
         let query = query.into_untyped()?;
         let (sender, receiver) = mpsc::channel(subscription::SUBSCRIPTION_ITEMS);
         let implementations = self.info.implementations.clone();
-        self.with_client(move |client| async move {
-            let stream = client.subscribe_with_opts(query, opts).await?;
-            tokio::task::spawn_local(subscription::forward::<T>(stream, sender, implementations));
-            Ok(())
-        })
-        .await?;
+        let read = LiveRead {
+            query,
+            opts,
+            branch: None,
+            user: self.scope.clone(),
+        };
+        self.with_client(move |client| read.start(client, sender, implementations))
+            .await?;
         Ok(Subscription::new(receiver, self.clone()))
     }
 
