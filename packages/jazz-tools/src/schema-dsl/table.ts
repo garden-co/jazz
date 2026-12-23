@@ -241,7 +241,8 @@ export class DefinedTable<
    * A one-shot `"local-first"` search that does not wait for the server covers
    * only the rows the device holds, and so does one made offline or whose wait
    * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
-   * Searches at `"remote"`, a backend's default tier, are not supported yet.
+   * A one-shot `"remote"` search, a backend's default, is the server's answer;
+   * a live one is not supported yet, so a backend subscribes at `"local-first"`.
    * A backend searching for one of its users (`forSession`) can only make a
    * one-shot `"local-first"` search that does not wait, over the rows the
    * backend already holds; its other searches for a user are refused.
@@ -266,7 +267,8 @@ export class DefinedTable<
    * A one-shot `"local-first"` search that does not wait for the server covers
    * only the rows the device holds, and so does one made offline or whose wait
    * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
-   * Searches at `"remote"`, a backend's default tier, are not supported yet.
+   * A one-shot `"remote"` search, a backend's default, is the server's answer;
+   * a live one is not supported yet, so a backend subscribes at `"local-first"`.
    * A backend searching for one of its users (`forSession`) can only make a
    * one-shot `"local-first"` search that does not wait, over the rows the
    * backend already holds; its other searches for a user are refused.
@@ -290,7 +292,8 @@ export class DefinedTable<
    * A one-shot `"local-first"` search that does not wait for the server covers
    * only the rows the device holds, and so does one made offline or whose wait
    * runs out. For the server's answer, set `firstLoadRemoteWaitMs` or subscribe.
-   * Searches at `"remote"`, a backend's default tier, are not supported yet.
+   * A one-shot `"remote"` search, a backend's default, is the server's answer;
+   * a live one is not supported yet, so a backend subscribes at `"local-first"`.
    * A backend searching for one of its users (`forSession`) can only make a
    * one-shot `"local-first"` search that does not wait, over the rows the
    * backend already holds; its other searches for a user are refused.
