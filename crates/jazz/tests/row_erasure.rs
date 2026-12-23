@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, ReadOpts, Reason,
-    SubscriptionEvent, SyncMessage, Transport, TransportError, block_on,
+    SubscriptionEvent, SyncMessage, Transport, TransportError, WireKind, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
@@ -93,7 +93,15 @@ impl Transport for Pipe {
 }
 
 fn link(client: &Db, server: &Db) -> jazz::db::Upstream {
-    let up = Rc::new(RefCell::new(VecDeque::new()));
+    link_over(client, server, Rc::new(RefCell::new(VecDeque::new())))
+}
+
+/// [`link`], with the client's messages to the server passing through `up`.
+fn link_over(
+    client: &Db,
+    server: &Db,
+    up: Rc<RefCell<VecDeque<SyncMessage>>>,
+) -> jazz::db::Upstream {
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let link = block_on(client.connect_upstream(Box::new(Pipe {
         out: up.clone(),
@@ -167,6 +175,24 @@ fn try_set(db: &Db, id: RowUuid, column: &str, value: &str) -> Result<(), jazz::
         Default::default(),
     ))
     .map(|_| ())
+}
+
+/// The position of `notes` row `id`'s current version in the store at `path`.
+fn position(path: &Path, id: RowUuid) -> u64 {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let stored: String = conn
+        .query_row(
+            "SELECT stored_tbl FROM _jazz_names WHERE tbl = 'notes' AND col = '' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.query_row(
+        &format!("SELECT _clock FROM \"{stored}\" WHERE id = ?1"),
+        [id.0.as_bytes().to_vec()],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap() as u64
 }
 
 /// `(doc, cursor)` of each row in `doc` (every row for `None`).
@@ -594,6 +620,93 @@ fn a_serializable_transaction_across_an_erasure_conflicts() {
     let error = block_on(db.commit_serializable_handle(open)).expect_err("the row was erased");
 
     assert_eq!(error.code, ErrorCode::TransactionConflict, "{error:?}");
+}
+
+/// Take `turn`s until `future` is done.
+fn drive<T>(future: impl Future<Output = T>, turn: &impl Fn()) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..100 {
+        if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            return output;
+        }
+        turn();
+    }
+    panic!("not done within 100 turns");
+}
+
+/// Bob's serializable transaction reads the notes, deleted ones included,
+/// and an update of note 2 goes up with it. A replica of an older version
+/// also listed the erased note 1, at its tombstone, where this one doesn't.
+/// The authority accepts the commit either way: the tombstone never changes.
+/// It conflicts where Bob listed note 1 as it was before the erasure.
+#[test]
+fn a_serializable_read_may_list_an_erased_row_at_its_tombstone_only() {
+    use jazz::tools::OpenTransactionId;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Listed {
+        No,
+        AtTombstone,
+        BeforeErasure,
+    }
+    for listed in [Listed::No, Listed::AtTombstone, Listed::BeforeErasure] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = authority_at(&dir.path().join("server.sqlite"));
+        let bob = open_at(2, &dir.path().join("bob.sqlite"));
+        let up = Rc::new(RefCell::new(VecDeque::new()));
+        let _upstream = link_over(&bob, &server, up.clone());
+        let notes = bob.prepare_query(&Query::from("notes")).unwrap();
+        let mut opts = ReadOpts::default();
+        opts.read_view.include_deleted = true;
+        let _sub = block_on(bob.subscribe(&notes, opts.clone())).unwrap();
+        insert(&server, row(1), "a", "0");
+        insert(&server, row(2), "a", "0");
+        block_on(server.delete("notes", row(1), Default::default())).unwrap();
+        pump(&server, &[&bob]);
+        let deleted_at = position(&dir.path().join("server.sqlite"), row(1));
+        let erased_at = block_on(server.erase_rows("notes", &[row(1)])).unwrap().at;
+        pump(&server, &[&bob]);
+
+        // Bob ticks, his commit's read is edited on its way, the server ticks.
+        let edited = std::cell::Cell::new(0);
+        let turn = || {
+            block_on(bob.tick()).unwrap();
+            for message in up.borrow_mut().iter_mut() {
+                let SyncMessage::Commit {
+                    kind: WireKind::Serializable { reads, .. },
+                    ..
+                } = message
+                else {
+                    continue;
+                };
+                let at = match listed {
+                    Listed::No => None,
+                    Listed::AtTombstone => Some(erased_at),
+                    Listed::BeforeErasure => Some(deleted_at),
+                };
+                let id = *row(1).0.as_bytes();
+                reads[0].rows.splice(0..0, at.map(|at| (id, None, at)));
+                edited.set(edited.get() + 1);
+            }
+            block_on(server.tick()).unwrap();
+        };
+        let open = OpenTransactionId::new();
+        block_on(bob.begin_serializable(open)).unwrap();
+        let tx = bob.tx_ref(open);
+        let read_notes = drive(tx.all_prepared_with(&notes, true), &turn).unwrap();
+        assert_eq!(read_notes.len(), 1);
+        let patch = BTreeMap::from([("doc".to_owned(), text("tx"))]);
+        drive(tx.update("notes", row(2), patch, Default::default()), &turn).unwrap();
+        // The verdict shows in the server's rows below.
+        let _ = drive(bob.commit_serializable_handle(open), &turn);
+        for _ in 0..8 {
+            turn();
+        }
+        assert_eq!(edited.get(), 1);
+
+        let applied = read(&server, Some("tx")).len() == 1;
+        assert_eq!(applied, listed != Listed::BeforeErasure, "{listed:?}");
+    }
 }
 
 /// Only the authority erases; a table with `branchBy`, a system table and

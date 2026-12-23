@@ -20,8 +20,8 @@ use crate::records::{Value, ValueType};
 use crate::tools::{CmpOp, HistoryPolicy, Operation, PolicyExpr, PolicyValue};
 
 use crate::values::{
-    STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, STATE_PURGED, Schema, Sql, Table, claim_as, claims_as,
-    query_error, quote, to_sql, unsupported, unwrap_nullable_type,
+    STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, STATE_PURGED, Schema, Sql, Table, claim_as,
+    claims_as, query_error, quote, to_sql, unsupported, unwrap_nullable_type,
 };
 
 mod cursor;
