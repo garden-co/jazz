@@ -313,10 +313,15 @@ async function generatedVersion(
   try {
     if ((await verifyGenerated(text)) !== "match") return undefined;
     const app = JSON.parse(text);
+    // A migration without `to` leads to the current version.
+    const into = ((app.migrations ?? []) as { from: string; to?: string }[]).filter(
+      ({ to }) => !to,
+    );
     return {
       tables: app.tables,
       systemTablesVersion: app.systemTablesVersion ?? 1,
       history: Object.keys(app.history ?? {}),
+      ...(into.length === 1 ? { follows: into[0]!.from } : {}),
     };
   } catch {
     // Conflict markers, say: `generate` reports a file it can't read.

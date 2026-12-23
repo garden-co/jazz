@@ -341,6 +341,23 @@ describe("migrations create", () => {
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
     });
 
+    it.each([
+      ["a composite index", composite, true],
+      ["a single-column index", '.indexOnly(["title"])', true],
+      ["a single-column index in an app without migrations", '.indexOnly(["title"])', false],
+    ] as const)("still suggests renaming the table after %s", async (_, index, migrated) => {
+      const root = await generatedOnly(migrated, index);
+      await writeSchema(root, { tasks: table(migrated ? N : "", index) });
+      const created = await createAppMigration({ cwd: root, name: "rename" });
+      const stub = (await stubs(root)).find((file) => file.includes("rename"))!;
+      const texts = await Promise.all(
+        (await stubs(root)).map((file) => stubText(root, join(root, "migrations", file))),
+      );
+      expect(stub).toBeDefined();
+      expect(texts.join("\n")).toContain('tasks: m.renameTableFrom("todos")');
+      expect(created.changed).toBe(true);
+    });
+
     it("records an encrypted app's declarations with its version", async () => {
       const { root } = await createWorkspace();
       const write = (columns: string, index = "") =>

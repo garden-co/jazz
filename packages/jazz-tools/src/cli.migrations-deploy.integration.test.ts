@@ -218,9 +218,11 @@ describe.each([
     for (const columns of [base + M, base + M + O]) {
       await project.edit(columns, index);
       await project.createUnaware("stuck");
-      await expect(project.generate()).rejects.toThrow(/the schema changed since/);
+      // A single-column index makes no version, so those were never stuck.
+      if (index === COMPOSITE)
+        await expect(project.generate()).rejects.toThrow(/the schema changed since/);
     }
-    expect((await project.create("repair")).changed).toBe(true);
+    expect((await project.create("repair")).changed).toBe(index === COMPOSITE);
     await project.generate();
     expect((await project.create("again")).changed).toBe(false);
     expect(await project.deploy({ title: "3", m: 3, o: 3 })).toMatchObject([
@@ -313,6 +315,254 @@ describe("removing an index again", () => {
     expect(await project.deploy({ title: "4", m: 4 })).toHaveLength(4);
     await project.deployFresh();
   });
+});
+
+/** What refuses the work, as the CLI prints it. */
+async function refusal(work: Promise<unknown>): Promise<string> {
+  return work.then(
+    () => expect.fail("expected a refusal"),
+    (error: Error) => error.message,
+  );
+}
+
+/** Follows the steps a refusal prints for an edit that was never deployed. */
+async function follow(project: Project, message: string, before: string[]): Promise<void> {
+  const steps = message.slice(0, message.indexOf("If it was deployed"));
+  expect(steps).toContain("Only if this edit was never deployed");
+  for (const [, file] of steps.matchAll(/^ {2}(migrations\/snapshots\/\S+)$/gm))
+    await rm(join(project.root, file!), { force: true });
+  for (const [, file] of steps.matchAll(/^ {2}(migrations\/[^/\s]+)$/gm))
+    await rm(join(project.root, file!), { force: true });
+  await project.restore(before);
+  await project.generate();
+}
+
+// Single-column indexes don't make a version: a schema that differs from an
+// earlier version only in them is back at it (#6776).
+describe("undoing edits around an index", () => {
+  it.each([
+    ["an index and a column after it", SINGLE, M, SINGLE],
+    ["an index, swapped for a composite one", SINGLE, "", COMPOSITE],
+  ])("refuses undoing %s, and the steps work", async (_, index, columns, next) => {
+    const project = await start(false);
+    const before = await project.generated();
+    await project.deploy({ title: "1" });
+    await project.take("", index);
+    await project.migrate(columns, next);
+    const files = await project.files();
+    await project.edit("");
+    const message = await refusal(project.generate());
+    expect(await refusal(project.create("undo"))).toBe(message);
+    expect(await project.files()).toEqual(files);
+
+    const undone = await project.branch();
+    await follow(undone, message, before);
+    expect(await undone.deploy({ title: "2" })).toHaveLength(2);
+
+    await project.take(columns, next);
+    expect(await project.deploy({ title: "3" })).toHaveLength(3);
+  });
+
+  it.each([
+    ["an app without migrations", false, true],
+    ["an app with migrations", true, false],
+    ["an app with migrations, once recorded", true, true],
+  ])(
+    "refuses swapping a composite index for a single-column one, in %s",
+    async (_, migrated, recorded) => {
+      const base = migrated ? N : "";
+      const project = await start(migrated);
+      const before = await project.generated();
+      await project.edit(base, COMPOSITE);
+      if (recorded) await project.create("index");
+      await project.generate();
+      await project.deploy({ title: "1" });
+      const files = await project.files();
+      await project.edit(base, SINGLE);
+      if (!recorded) await expect(project.generate()).rejects.toThrow(/the schema changed since/);
+      const message = await refusal(project.create("swap"));
+      expect(message).toContain("back at an earlier version");
+      expect(await project.files()).toEqual(files);
+
+      const undone = await project.branch();
+      await follow(undone, message, before);
+      await undone.deployFresh();
+
+      // A composite index can gain a single-column one, and lead on.
+      await project.take(base, COMPOSITE + SINGLE);
+      await project.deploy({ title: "2" });
+      await project.migrate(base + M, COMPOSITE + SINGLE);
+      expect(await project.deploy({ title: "3", m: 3 })).toHaveLength(3);
+      await project.deployFresh();
+    },
+  );
+
+  it("writes nothing for a removed single-column index, before `generate` too", async () => {
+    const project = await start(true);
+    await project.deploy({ title: "1" });
+    await project.take(N, SINGLE);
+    await project.deploy({ title: "2" });
+    await project.edit(N);
+    expect((await project.create("undo")).changed).toBe(false);
+    await project.generate();
+    expect(await project.deploy({ title: "3" })).toHaveLength(3);
+  });
+
+  it("writes nothing more when run again after swapping a recorded index", async () => {
+    const swapped = `${SINGLE}.compositeIndex(["title", "done"])`;
+    const project = await start(false);
+    await project.deploy({ title: "1" });
+    await project.migrate("", COMPOSITE);
+    await project.deploy({ title: "2" });
+    await project.edit("", `${COMPOSITE}${SINGLE}`);
+    await project.create("single");
+    await project.generate();
+    await project.deploy({ title: "3" });
+    await project.take("", swapped);
+    await project.deploy({ title: "4" });
+    await project.create("swap");
+    await project.generate();
+    await project.deploy({ title: "5" });
+    const files = await project.files();
+    await project.create("again");
+    expect(await project.files()).toEqual(files);
+    await project.generate();
+    expect(await project.deploy({ title: "6" })).toHaveLength(6);
+    await project.deployFresh();
+  });
+
+  it("takes undoing only the column after a composite index", async () => {
+    const project = await start(true);
+    await project.deploy({ title: "1" });
+    await project.take(N, COMPOSITE);
+    await project.migrate(N + M, COMPOSITE);
+    await project.deploy({ title: "2", m: 2 });
+    await project.edit(N, COMPOSITE);
+    expect((await project.create("undo")).changed).toBe(false);
+    await project.generate();
+    expect(await project.deploy({ title: "3" })).toHaveLength(3);
+  });
+
+  it("refuses undoing only the column after a single-column index, and the steps work", async () => {
+    const project = await start(true);
+    await project.take(N, SINGLE);
+    const before = await project.generated();
+    await project.migrate(N + M, SINGLE);
+    await project.edit(N, SINGLE);
+    const message = await refusal(project.create("undo"));
+    expect(await refusal(project.generate())).toBe(message);
+    await follow(project, message, before);
+    await project.deployFresh();
+  });
+});
+
+describe("merging a branch whose index `migrations create` recorded", () => {
+  it.each(
+    [
+      ["a composite index", COMPOSITE, true],
+      ["a single-column index", SINGLE, true],
+      ["a single-column index in an app without migrations", SINGLE, false],
+    ].flatMap(([name, index, migrated]) =>
+      ["index first", "column first"].flatMap((order) =>
+        ["the index's", "the column's"].map(
+          (side) =>
+            [name, order, side, index, migrated] as [string, string, string, string, boolean],
+        ),
+      ),
+    ),
+  )(
+    "keeps the other's values: %s, %s, keeping %s files",
+    async (_, order, side, index, migrated) => {
+      const base = migrated ? N : "";
+      const project = await start(migrated);
+      await project.deploy({ title: "1" });
+      const column = await project.branch();
+      const record = async () => {
+        await project.take(base, index);
+        await project.create("index");
+      };
+      if (order === "index first") await record();
+      // Snapshots are dated by the second.
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      await column.migrate(base + M);
+      if (order === "column first") {
+        await new Promise((resolve) => setTimeout(resolve, 1100));
+        await record();
+      }
+      await project.deploy({ title: "2" });
+      await column.deploy({ title: "3", m: 3 });
+
+      const [ours, theirs] = side === "the index's" ? [project, column] : [column, project];
+      await ours.merge(theirs);
+      await ours.edit(base + M, index);
+      await ours.create("merged");
+      await ours.generate();
+      const rows = await ours.deploy({ title: "4", m: 4 });
+      expect(rows).toHaveLength(4);
+      expect(rows.find(({ title }) => title === "3")).toMatchObject({ m: 3 });
+      await ours.migrate(base + M + O, index);
+      expect(await ours.deploy({ title: "5", o: 5 })).toHaveLength(5);
+      await ours.deployFresh();
+    },
+  );
+
+  it("takes the same version recorded on both branches", async () => {
+    const project = await start(true);
+    await project.take(N, COMPOSITE);
+    await project.deploy({ title: "1" });
+    const other = await project.branch();
+    await project.edit(N + M, COMPOSITE);
+    await project.create("add-m");
+    await project.generate();
+    await other.edit(N, `${COMPOSITE}.compositeIndex(["title", "done"])`);
+    await other.create("add-index");
+    await other.generate();
+    await project.deploy({ title: "2", m: 2 });
+
+    await other.merge(project);
+    await other.edit(N + M, `${COMPOSITE}.compositeIndex(["title", "done"])`);
+    await other.create("merged");
+    await other.generate();
+    const rows = await other.deploy({ title: "3" });
+    expect(rows.find(({ title }) => title === "2")).toMatchObject({ m: 2 });
+    await other.deployFresh();
+  });
+
+  it.each([["the second index's"], ["the column's"]])(
+    "keeps values when both branches have an index, keeping %s files",
+    async (side) => {
+      const project = await start(true);
+      await project.deploy({ title: "1" });
+      const third = '.compositeIndex(["n", "done"])';
+      const column = await project.branch();
+      await project.take(N, COMPOSITE);
+      await project.edit(N, `${COMPOSITE}.compositeIndex(["title", "done"])`);
+      await project.create("second");
+      await project.generate();
+      await column.take(N, third);
+      await column.migrate(N + M, third);
+      await column.deploy({ title: "2", m: 2 });
+
+      const [ours, theirs] = side === "the column's" ? [column, project] : [project, column];
+      await ours.merge(theirs);
+      await ours.edit(N + M, `${COMPOSITE}.compositeIndex(["title", "done"])${third}`);
+      await ours.create("merged");
+      await ours.generate();
+      const rows = await ours.deploy({ title: "3", m: 3 });
+      expect(rows.find(({ title }) => title === "2")).toMatchObject({ m: 2 });
+      await ours.deployFresh();
+    },
+  );
+});
+
+it("refuses a history with two first versions, as the deploy does", async () => {
+  const project = await start(true);
+  const other = new Project((await createWorkspace()).root);
+  await other.edit(M);
+  await other.generate();
+  await other.migrate(N);
+  await project.merge(other);
+  await expect(project.generate()).rejects.toThrow("The server takes only one first version");
 });
 
 describe("a jazz.app.json that isn't the app's last version", () => {
