@@ -863,7 +863,8 @@ export interface Jazz {
    * the row out, and a client's text edit or large-value edit made over a
    * removed version is refused with reason `base_truncated`. Compatible
    * clients discard removed versions when they sync the truncation.
-   * Older or offline clients can keep their copies, and removed versions
+   * Older or offline clients can keep their copies. A device that already
+   * synced the row's ordinary deletion can keep its copy. Removed versions
    * may remain on the core's disk until it scrubs freed pages.
    *
    * Ids the table doesn't hold are skipped. All rows go in one transaction
@@ -890,7 +891,8 @@ export interface Jazz {
    * Afterwards, reads at a point in the past leave the row out. Clients
    * that sync the erasure drop the row's current content. Compatible
    * clients also discard its history. Older or offline clients can keep
-   * their copies, and removed versions may remain on the core's disk until
+   * their copies. A device that already synced the row's ordinary deletion
+   * can keep its copy. Removed versions may remain on the core's disk until
    * it scrubs freed pages. A backup taken before the erasure can still hold
    * the rows.
    *

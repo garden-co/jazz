@@ -3120,6 +3120,8 @@ pub(crate) struct Client {
     /// Fates this replica gives its own commits without sending them (one
     /// too large to send), applied with the next messages that arrive.
     refused: Vec<SyncMessage>,
+    /// The versions pending commits were made under (see `counting.rs`).
+    pub(super) pending_versions: super::counting::KnownPendingVersions,
     /// Commits the relay this non-durable replica writes through holds
     /// in its store, their fate still to come ([`SyncMessage::Stored`]).
     stored: HashSet<u64>,
@@ -10390,7 +10392,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .collect()
     }
 
-    async fn has_table(&self, name: &str) -> Result<bool, Error> {
+    pub(super) async fn has_table(&self, name: &str) -> Result<bool, Error> {
         {
             let facts = StoreFacts::current(&self.facts, &self.conn);
             if facts.tables.contains(name) {
@@ -10417,7 +10419,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// so [`Store::has_table`] stops answering from a kept absence. Every
     /// statement that creates a table `has_table` is asked about is
     /// followed by this.
-    fn created_table(&self, name: &str) {
+    pub(super) fn created_table(&self, name: &str) {
         let mut facts = StoreFacts::current(&self.facts, &self.conn);
         facts.missing_tables.remove(name);
         facts.tables.insert(name.to_owned());
@@ -11305,7 +11307,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if !past {
             return Cow::Borrowed(read);
         }
-        let mut cut = Cut::at(through);
+        let mut cut = Cut {
+            kind: CutKind::Settled,
+            ..Cut::at(through)
+        };
         cut.extra = client
             .own_accepted
             .iter()
@@ -12064,6 +12069,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         client.stranded = self.meta("stranded").await?.is_some();
         client.known = self.meta("known").await?.unwrap_or(0);
         client.persisted_known = client.known;
+        client.pending_versions = self.load_pending_versions().await?;
         for tx in pending::txs(&self.conn).await? {
             let commit = pending::read(&self.conn, tx).await?;
             let rows = self.pending_rows(tx).await?;
@@ -12112,6 +12118,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
             let expected = Some(self.expected_rows(tx, &ops, &rows, &over).await?);
+            // Refused here, connected or not, as a rejected fate.
+            let misread = self.misread_pending(&client.pending_versions.entries, tx, &ops);
             client.pending.borrow_mut().push(Pending {
                 tx,
                 clock,
@@ -12121,6 +12129,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 rows,
                 expected,
             });
+            if let Some(error) = misread {
+                client.refused.push(SyncMessage::Fate {
+                    id,
+                    outcome: Outcome::Refused {
+                        through: client.known,
+                        error: wire_error(&error),
+                    },
+                    global: false,
+                });
+                continue;
+            }
             client.port.queues.unsent.borrow_mut().push(commit);
         }
         // Its own later commits order after every pending one, as they did
@@ -12197,6 +12216,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 }
 
 impl Client {
+    /// The oldest pending commit's tx.
+    pub(super) fn oldest_pending(&self) -> Option<u64> {
+        self.pending.borrow().iter().map(|pending| pending.tx).min()
+    }
+
     /// Drop the upstream link as lost: reads stop waiting, writes queue,
     /// and the next link starts over.
     fn lose_link(&mut self) {
@@ -12376,6 +12400,7 @@ impl Client {
             unreported_rejections: BTreeMap::new(),
             local_fates: HashSet::new(),
             refused: Vec::new(),
+            pending_versions: Default::default(),
             stored: HashSet::new(),
             baselines: HashMap::new(),
             known: 0,
@@ -13251,6 +13276,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Persist before exposing this upload in the in-memory queues.
                 // The enclosing transaction still owns the commit boundary.
                 inner.persist_pending(seq, &commit, &rows).await?;
+                inner.note_pending_version(seq).await?;
                 {
                     let client = &mut *inner.client_mut().expect("client");
                     client.baselines.extend(baselines);
@@ -16160,8 +16186,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Pending ops name tables and columns by stored names, whichever
         // version wrote them: they replay under the stored view, so what a
         // view wrote that the current version lacks stays visible through
-        // that view, and nothing is renamed across an upgrade.
+        // that view, and nothing is renamed across an upgrade. A pending
+        // number reads as this store's version declares it, as its upstream
+        // will read it (see `Store::misread_pending`).
         let view = inner.stored_view();
+        let view = view.written_by(&inner.owner()).map_or(view, Rc::new);
         let active_schema = view;
         self.inner
             .replayed_commits
@@ -16836,11 +16865,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// `view` governed by session `index`'s policies: unchanged unless the
     /// session is pinned to a bundle, whose policies then replace its own.
-    /// The stored view a session's commits apply under: its enum cells
-    /// checked by the variants of the version the session writes under
-    /// ([`Schema::with_enum_variants_of`]), governed by its bundle's
-    /// policies when it is pinned to one. A session without a version (a
-    /// trusted link) goes by the current schema's variants. Built once per
+    /// The stored view a session's commits apply under: its enum cells and
+    /// counters read by the version the session writes under
+    /// ([`Schema::written_by`]), governed by its bundle's policies when it
+    /// is pinned to one. A session without a version (a trusted link) goes
+    /// by the current schema's variants, and its updates of a number that
+    /// versions disagree on are refused. Built once per
     /// bundle and version for each stored view: every session on them
     /// shares it.
     async fn session_stored_view(&self, index: usize) -> Rc<Schema> {
@@ -16856,7 +16886,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let overlaid = match self.session_schema(index).await {
             Some(schema) => stored
-                .with_enum_variants_of(&schema)
+                .written_by(&schema)
                 .map_or_else(|| stored.clone(), Rc::new),
             None => stored.clone(),
         };
@@ -17090,7 +17120,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// Admitted `version` under its stored names, governed by the current
     /// schema's policies.
-    fn governed(&self, version: crate::ids::SchemaVersionId) -> Option<Rc<Schema>> {
+    pub(super) fn governed(&self, version: crate::ids::SchemaVersionId) -> Option<Rc<Schema>> {
         self.governed_by(version, self.owner())
     }
 
@@ -17280,6 +17310,46 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         Ok(())
+    }
+
+    /// Which of the rows a serializable read listed (`rows`, each at the
+    /// version read) are erased and were read at their tombstone. Older
+    /// replicas list an erased row among the deleted ones,
+    /// where no read here does (SPEC 4 §4.11). Such a row says nothing the
+    /// sender could have read differently since: it never changes again.
+    async fn read_as_erased(
+        &self,
+        prepared: &PreparedQuery,
+        rows: &[([u8; 16], Option<Pos>)],
+    ) -> Result<BTreeSet<[u8; 16]>, Error> {
+        let query = &prepared.query;
+        let mut erased = BTreeSet::new();
+        if is_history_table(&query.table) || query.aggregate.is_some() {
+            return Ok(erased);
+        }
+        let owner = self.owner();
+        let schema = prepared.schema.as_ref().unwrap_or(&owner);
+        let table = quote(&schema.table(&query.table)?.stored);
+        for (row, at) in rows {
+            let Some(at) = at else { continue };
+            let tombstone: Option<i64> = self
+                .conn
+                .cached_row(
+                    &format!(
+                        "SELECT 1 FROM {table} WHERE id = ?1 AND _clock = ?2 \
+                         AND (_state & {STATE_PURGED}) <> 0 LIMIT 1"
+                    ),
+                    crate::storage::params![row.to_vec(), at.t()],
+                    |r| r.get(0),
+                )
+                .await
+                .optional()
+                .map_err(storage)?;
+            if tombstone.is_some() {
+                erased.insert(*row);
+            }
+        }
+        Ok(erased)
     }
 
     /// Ask the upstream for a row whole: a `ResendWhole` of it, which it
@@ -22592,6 +22662,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .flatten(),
                     };
                     then.push((row, at));
+                }
+                if now != then && read.include_deleted {
+                    let erased = inner
+                        .read_as_erased(&prepared, &then)
+                        .await
+                        .map_err(|e| (e, Vec::new()))?;
+                    then.retain(|(row, _)| !erased.contains(row));
                 }
                 if now != then {
                     let rows = mentioned(inner).await;

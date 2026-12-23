@@ -140,9 +140,13 @@ impl Ctx<'_> {
         bound: HistoryBound<'_>,
         include_deleted: bool,
     ) -> Result<(String, Table), Error> {
-        if self.cut.is_some() && !self.settled_only {
-            return Err(history_unsupported("history at a snapshot"));
-        }
+        let settled = match &self.cut {
+            Some(cut) if cut.kind == CutKind::Settled => Some(cut.clone()),
+            Some(_) if !self.settled_only => {
+                return Err(history_unsupported("history at a snapshot"));
+            }
+            _ => None,
+        };
         if self.view.as_ref().is_some_and(|view| view.base.is_some()) {
             return Err(history_unsupported("history with a branch base"));
         }
@@ -175,6 +179,18 @@ impl Ctx<'_> {
                 crate::db::sync::band_start(crate::db::sync::PENDING)
             ),
         ];
+        // Accepted versions past the position this read is settled at wait
+        // for its settle, but for the reader's own.
+        if let Some(cut) = settled {
+            let mut versions = vec![format!(
+                "v._clock <= {}",
+                self.bind(Sql::Integer(cut.seq.t()))
+            )];
+            for (at, _) in &cut.extra {
+                versions.push(format!("v._clock = {}", self.bind(Sql::Integer(at.t()))));
+            }
+            keep.push(super::or(&versions));
+        }
         if let Some(view) = &self.view
             && !table.branch_by.is_empty()
         {
@@ -273,6 +289,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         });
     }
     // Every version reads its current row's deletion (see
@@ -289,6 +306,7 @@ pub(super) fn versions_table(table: &Table) -> Table {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            counting: None,
         });
     }
     versions
