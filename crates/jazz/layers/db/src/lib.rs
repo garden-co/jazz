@@ -103,3 +103,5 @@ pub mod result_tree {
         Hole,
     }
 }
+
+// MEASUREMENT ONLY: makes this run rebuild jazz-db and everything above it.
