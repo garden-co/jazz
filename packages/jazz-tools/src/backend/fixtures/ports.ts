@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer, type Server } from "node:net";
 
 /**
  * A loopback port nothing listens on, for a server that is down (and may
@@ -30,4 +30,20 @@ export async function closedLoopbackPort(): Promise<number> {
     });
     if (free) return port;
   }
+}
+
+/**
+ * Listens on `port` of the loopback address, and rejects if it can't. A bare
+ * `server.listen(port, host, resolve)` never settles when the port is taken,
+ * so the test waits until it times out. Use this wherever a server comes back
+ * on the port it had.
+ */
+export async function listenOnLoopback(server: Server, port: number): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
 }

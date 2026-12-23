@@ -78,7 +78,7 @@ import {
   userSession,
   watchWhile,
 } from "./fixtures/create-jazz.js";
-import { closedLoopbackPort } from "./fixtures/ports.js";
+import { closedLoopbackPort, listenOnLoopback } from "./fixtures/ports.js";
 
 runCleanupsAfterEach();
 
@@ -1451,7 +1451,7 @@ describe("createJazz", () => {
         socket.once("close", () => sockets.delete(socket));
       });
       await jazz.attach(server);
-      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      await listenOnLoopback(server, port);
       const close = () =>
         new Promise<void>((resolve) => {
           for (const socket of sockets) socket.destroy();

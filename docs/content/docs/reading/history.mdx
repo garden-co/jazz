@@ -36,6 +36,37 @@ const versions = await db.all(
 );
 ```
 
+### Paging through a long history
+
+An `offset` fetches every version before the page too, so later pages get slower. Continue from the
+last version's `$acceptedAt` instead. The server can accept several versions in the same millisecond,
+so ask for that time again and skip only the versions of it you already have:
+
+```ts
+const newestFirst = app.$history.tasks
+  .where({ id: taskId })
+  .orderBy("$acceptedAt", "desc")
+  .limit(50);
+
+const versions = await db.all(newestFirst, { tier: "remote" });
+
+async function loadOlder() {
+  const last = versions.at(-1);
+  if (!last) return;
+  const sameTime = versions.filter(
+    (version) => version.$acceptedAt.getTime() === last.$acceptedAt.getTime(),
+  ).length;
+  versions.push(
+    ...(await db.all(
+      newestFirst.where({ $acceptedAt: { lte: last.$acceptedAt } }).offset(sameTime),
+      {
+        tier: "remote",
+      },
+    )),
+  );
+}
+```
+
 You can also subscribe to historical data. New accepted versions will update the result.
 
 ## Version metadata

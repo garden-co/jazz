@@ -958,6 +958,67 @@ fn a_history_read_waits_for_the_settle_of_a_new_version() {
     }
 }
 
+/// Alice edits a note offline while someone else edits it too. Her edits are
+/// accepted before her reads settle past them, and her history lists them at
+/// once, however many there are: a parameter per edit would exceed the 100 a
+/// Durable Object allows.
+#[test]
+fn a_history_read_lists_any_number_of_own_versions_before_its_settle() {
+    const EDITS: usize = 150;
+    let server = open(notes_schema(), SERVER_NODE, AuthorSubject::SYSTEM);
+    let author = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let alice = open(notes_schema(), ALICE_NODE, author);
+    let (up, down): (Queue, Queue) = Default::default();
+    let allowance = Rc::new(Cell::new(usize::MAX));
+    let _upstream = block_on(alice.connect_upstream(Box::new(Paced {
+        out: up.clone(),
+        inbox: down.clone(),
+        allowance: allowance.clone(),
+    })));
+    block_on(server.accept_subscriber(
+        Box::new(Paced {
+            out: down.clone(),
+            inbox: up,
+            allowance: Rc::new(Cell::new(usize::MAX)),
+        }),
+        author,
+    ))
+    .unwrap();
+    let note = row(1);
+    insert(&server, note, "first");
+    let live = alice.prepare_query(&Query::from("notes")).unwrap();
+    let _live = block_on(alice.subscribe(&live, ReadOpts::default())).unwrap();
+    let history = alice.prepare_query(&history_of(note)).unwrap();
+    let _history = block_on(alice.subscribe(&history, ReadOpts::default())).unwrap();
+    for _ in 0..4 {
+        block_on(alice.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+
+    allowance.set(0);
+    for n in 0..EDITS {
+        update(&alice, note, &format!("mine {n}"));
+    }
+    block_on(alice.tick()).unwrap();
+    block_on(server.tick()).unwrap();
+    update(&server, note, "theirs");
+    block_on(server.tick()).unwrap();
+    let mut own_before_theirs = 0;
+    while !down.borrow().is_empty() {
+        allowance.set(1);
+        block_on(alice.tick()).unwrap();
+        let listed = titles(&read(&alice, &history_of(note), local_only()));
+        if !listed.contains(&"theirs".to_owned()) {
+            own_before_theirs = own_before_theirs.max(listed.len() - 1);
+        }
+        block_on(server.tick()).unwrap();
+    }
+    assert_eq!(own_before_theirs, EDITS, "her edits show before the settle");
+    let listed = titles(&read(&alice, &history_of(note), local_only()));
+    assert_eq!(listed.len(), EDITS + 2);
+    assert_eq!(listed.last().unwrap(), "theirs");
+}
+
 /// Alice holds a note's history; her own update makes the current row
 /// unreadable to her. Once the server accepts it, her local-first history
 /// subscription and remote reads lose every version, though her local

@@ -16,6 +16,8 @@
  */
 import { appendFileSync } from "node:fs";
 
+import { githubGet } from "./github-get.mjs";
+
 export const ARTIFACTS_WORKFLOW = "release-artifacts.yml";
 
 /**
@@ -43,18 +45,6 @@ export function artifactsDecision(runs, headSha) {
         .join(", ")}`,
     };
   return { state: "missing" };
-}
-
-async function api(path) {
-  const response = await fetch(`https://api.github.com/repos/${process.env.REPO}/${path}`, {
-    headers: {
-      accept: "application/vnd.github+json",
-      authorization: `Bearer ${process.env.GH_TOKEN}`,
-      "x-github-api-version": "2022-11-28",
-    },
-  });
-  if (!response.ok) throw new Error(`GET ${path} failed: ${response.status}`);
-  return response.json();
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -101,12 +91,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (!/^[0-9a-f]{40}$/.test(headSha ?? "")) throw new Error("HEAD_SHA must be a full commit SHA");
   const list = async (sha) =>
     (
-      await api(
+      await githubGet(
         `actions/workflows/${ARTIFACTS_WORKFLOW}/runs?${new URLSearchParams({ head_sha: sha, per_page: "50" })}`,
       )
     ).workflow_runs;
   const listArtifacts = async (runId) =>
-    (await api(`actions/runs/${runId}/artifacts?per_page=100`)).artifacts
+    (await githubGet(`actions/runs/${runId}/artifacts?per_page=100`)).artifacts
       .filter((artifact) => !artifact.expired)
       .map((artifact) => artifact.name);
   const required = (process.env.REQUIRED_ARTIFACTS ?? "")

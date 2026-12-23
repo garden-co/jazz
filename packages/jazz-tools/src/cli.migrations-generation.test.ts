@@ -283,6 +283,125 @@ describe("migrations create", () => {
     });
   });
 
+  // `generate` takes these edits without a migration, so nothing has made it
+  // ask for `migrations create`: the next edit must still start from them.
+  describe("the edit after one `generate` took without a migration", () => {
+    const table = (columns = "", options = "") =>
+      `s.table({ title: s.string(), done: s.boolean()${columns} }, {})${options}`;
+    const N = ", n: s.string().optional()";
+    const composite = '.compositeIndex(["done", "title"])';
+    const cases: [name: string, migrated: boolean, first: string, next: string][] = [
+      [
+        "a composite index, then a column",
+        true,
+        composite,
+        table(`${N}, m: s.int().optional()`, composite),
+      ],
+      [
+        "a composite index, then a second one",
+        true,
+        composite,
+        table(N, `${composite}.compositeIndex(["title", "done"])`),
+      ],
+      ["a composite index, then none", true, composite, table(`${N}, m: s.int().optional()`)],
+      [
+        "a single-column index, then a column",
+        true,
+        '.indexOnly(["title"])',
+        table(`${N}, m: s.int().optional()`, '.indexOnly(["title"])'),
+      ],
+      [
+        "a single-column index in an app without migrations, then a column",
+        false,
+        '.indexOnly(["title"])',
+        table(N, '.indexOnly(["title"])'),
+      ],
+    ];
+
+    /** The app after `first`: generated, `migrations create` never run for it. */
+    async function generatedOnly(migrated: boolean, first: string): Promise<string> {
+      const root = await baseline({ todos: table() });
+      if (migrated) {
+        await writeSchema(root, { todos: table(N) });
+        await createAppMigration({ cwd: root, name: "add-n" });
+        await generateApp({ cwd: root });
+      }
+      await writeSchema(root, { todos: table(migrated ? N : "", first) });
+      await generateApp({ cwd: root });
+      return root;
+    }
+
+    it.each(cases)("%s", async (_, migrated, first, next) => {
+      const root = await generatedOnly(migrated, first);
+      await writeSchema(root, { todos: next });
+      const created = await createAppMigration({ cwd: root, name: "next" });
+      expect(created.file).toBeDefined();
+      expect(created.todos).toEqual([]);
+      await generateApp({ cwd: root });
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+
+    it.each([
+      ["a composite index", composite, true],
+      ["a single-column index", '.indexOnly(["title"])', true],
+      ["a single-column index in an app without migrations", '.indexOnly(["title"])', false],
+    ] as const)("still suggests renaming the table after %s", async (_, index, migrated) => {
+      const root = await generatedOnly(migrated, index);
+      await writeSchema(root, { tasks: table(migrated ? N : "", index) });
+      const created = await createAppMigration({ cwd: root, name: "rename" });
+      const stub = (await stubs(root)).find((file) => file.includes("rename"))!;
+      const texts = await Promise.all(
+        (await stubs(root)).map((file) => stubText(root, join(root, "migrations", file))),
+      );
+      expect(stub).toBeDefined();
+      expect(texts.join("\n")).toContain('tasks: m.renameTableFrom("todos")');
+      expect(created.changed).toBe(true);
+    });
+
+    it("records an encrypted app's declarations with its version", async () => {
+      const { root } = await createWorkspace();
+      const write = (columns: string, index = "") =>
+        writeFile(
+          join(root, "schema.ts"),
+          `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted(), rank: s.int()${columns} }, {}, { space: "id" })${index},
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});
+`,
+        );
+      const index = '.compositeIndex(["rank", "$createdAt"])';
+      const M = ", m: s.string().optional().encrypted()";
+      await write("");
+      await generateApp({ cwd: root });
+      await write(M);
+      await createAppMigration({ cwd: root, name: "add-m" });
+      await generateApp({ cwd: root });
+      await write(M, index);
+      await generateApp({ cwd: root });
+      const before = await readdir(join(root, "migrations", "snapshots"));
+
+      await write(`${M}, done: s.boolean().optional()`, index);
+      await createAppMigration({ cwd: root, name: "add-done" });
+      await generateApp({ cwd: root });
+      const written = (await readdir(join(root, "migrations", "snapshots")))
+        .filter((file) => !before.includes(file))
+        .sort();
+      expect(written).toHaveLength(4);
+      const texts = await Promise.all(
+        written
+          .filter((file) => file.endsWith(".encryption.json"))
+          .map((file) => readFile(join(root, "migrations", "snapshots", file), "utf8")),
+      );
+      expect(texts).toHaveLength(2);
+      for (const text of texts) expect(text).toMatch(/"m":/);
+      expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
+    });
+  });
+
   // #6776: a version is named by its content, so undoing an edit gives the
   // earlier version back, and a migration to it would close a loop.
   describe("undoing an edit that has a migration", () => {

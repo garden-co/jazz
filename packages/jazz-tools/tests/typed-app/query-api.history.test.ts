@@ -551,6 +551,55 @@ describe("TS Query API history", () => {
     },
   );
 
+  // The recipe in docs/content/docs/reading/history.mdx. A page can end
+  // between two versions the server accepted in the same millisecond, which
+  // a Date can't tell apart.
+  it("pages by $acceptedAt without skipping or repeating versions of one millisecond", async () => {
+    const note = await insertNote("v0");
+    const newestFirst = app.$history.notes
+      .where({ id: note.id })
+      .orderBy("$acceptedAt", "desc")
+      .select("title", "$acceptedAt", "$transactionId");
+    let all = await db.all(newestFirst, { tier: "remote" });
+    const largestGroup = () => {
+      const counts = new Map<number, number>();
+      for (const { $acceptedAt } of all) {
+        counts.set($acceptedAt.getTime(), (counts.get($acceptedAt.getTime()) ?? 0) + 1);
+      }
+      return Math.max(...counts.values());
+    };
+    // Written together, versions share milliseconds; how many depends on the
+    // machine.
+    for (let round = 1; largestGroup() < 3; round++) {
+      await Promise.all(
+        Array.from({ length: 20 }, (_, i) =>
+          db.update(app.notes, note.id, { title: `v${round}-${i}` }).wait({ tier: "global" }),
+        ),
+      );
+      all = await db.all(newestFirst, { tier: "remote" });
+    }
+
+    // A page of one ends inside every group; a page of two is smaller than
+    // the largest group.
+    for (const size of [1, 2, 7]) {
+      const page = newestFirst.limit(size);
+      const versions = await db.all(page, { tier: "remote" });
+      for (;;) {
+        const last = versions.at(-1)!;
+        const sameTime = versions.filter(
+          (version) => version.$acceptedAt.getTime() === last.$acceptedAt.getTime(),
+        ).length;
+        const older = await db.all(
+          page.where({ $acceptedAt: { lte: last.$acceptedAt } }).offset(sameTime),
+          { tier: "remote" },
+        );
+        if (older.length === 0) break;
+        versions.push(...older);
+      }
+      expect(versions).toEqual(all);
+    }
+  });
+
   it("handles $acceptedAt dates outside the HLC range", async () => {
     const note = await insertNote();
     const query = app.$history.notes.where({ id: note.id });

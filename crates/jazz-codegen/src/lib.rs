@@ -211,6 +211,7 @@ pub fn generate(lang: Lang, app_json: &[u8]) -> Result<String, CodegenError> {
 pub fn generate_app(lang: Lang, app: &App) -> Result<String, CodegenError> {
     refuse_stranded(app)?;
     refuse_loop(app)?;
+    refuse_second_start(app)?;
     match lang {
         Lang::TypeScript => ts::generate(app),
         Lang::Rust => rust::generate(app),
@@ -285,13 +286,59 @@ fn refuse_loop(app: &App) -> Result<(), CodegenError> {
              the other through a version that doesn't. The server refuses such a history as a \
              cycle and wouldn't start. An edit undone together with a change of column order, \
              default, index, merge strategy or history retention does this; see \
-             https://github.com/garden-co/jazz/issues/6777",
+             https://github.com/garden-co/jazz/issues/6777. If `npx jazz-tools migrations create` \
+             just wrote the migration to version {}, delete that migration and its snapshot (the \
+             files in `migrations/` whose names end with {}), then run `npx jazz-tools generate`",
             jazz::tools::deployment::artifact::APP_FILE,
             name(last),
             name(first),
+            name(last),
+            name(last),
         )));
     }
     Ok(())
+}
+
+/// Refuse a history with more than one version no migration leads to: the
+/// deploy takes exactly one, counting versions with one id as one.
+fn refuse_second_start(app: &App) -> Result<(), CodegenError> {
+    let schemas = &app.compiled.schemas;
+    let ids = schemas
+        .iter()
+        .map(|(_, schema)| {
+            jazz::schema::JazzSchema::new(schema)
+                .map(|schema| schema.version_id())
+                .map_err(|error| CodegenError::new(error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let id_of = |hash: &str| {
+        let at = schemas.iter().position(|(h, _)| h.to_string() == hash);
+        at.map(|at| ids[at])
+    };
+    let led_to: Vec<_> = app
+        .compiled
+        .migrations
+        .iter()
+        .filter_map(|m| Some((id_of(&m.from_hash)?, id_of(&m.to_hash)?)))
+        .filter(|(from, to)| from != to)
+        .map(|(_, to)| to)
+        .collect();
+    let starts: Vec<usize> = (0..ids.len())
+        .filter(|at| !led_to.contains(&ids[*at]) && !ids[..*at].contains(&ids[*at]))
+        .collect();
+    let [first, second, ..] = starts[..] else {
+        return Ok(());
+    };
+    let name = |at: usize| schemas[at].0.to_string()[..12].to_string();
+    Err(CodegenError::new(format!(
+        "{}: no migration leads to version {} or to version {}. The server takes only one first \
+         version and wouldn't start. If one of them comes from a merged branch, add the migration \
+         that leads to it. If `npx jazz-tools migrations create` just wrote a migration, delete \
+         that migration and its snapshot in `migrations/`, then run `npx jazz-tools generate`",
+        jazz::tools::deployment::artifact::APP_FILE,
+        name(first),
+        name(second),
+    )))
 }
 
 #[cfg(test)]

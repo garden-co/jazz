@@ -157,8 +157,8 @@ export const schema = s.defineSchema({
 });
 ```
 
-After adding an index, run `generate`, then `npx jazz-tools migrations create --name <name>`, even if
-`generate` didn't ask for it, and commit what it writes. Your rows don't change. See
+After adding an index, run `generate`. If it asks for a migration, run
+`npx jazz-tools migrations create --name <name>`. Your rows don't change. See
 [Migrations](/docs/schemas/migrations#changes-that-keep-every-row).
 
 ## Latest-only tables
