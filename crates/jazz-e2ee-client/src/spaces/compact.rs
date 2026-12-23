@@ -39,7 +39,6 @@
 //! nothing, and [`E2eeClient::compact`] returns
 //! [`ClientError::Unsupported`] without reading or writing anything.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jazz::db::{Db, DeleteOptions, ErrorCode};
@@ -63,6 +62,7 @@ use super::{
     ATTEMPTS, Replayed, epoch_deliveries_query, epochs_deliveries_query, offline, protocol_address,
     space_query,
 };
+use crate::account::ReadTally;
 use crate::account::rows::{self, account_id_cell};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
@@ -452,13 +452,13 @@ impl E2eeClient {
         recipients: &mut BTreeSet<SkippedRecipient>,
         authored: &mut Option<ChainVersion>,
     ) -> Result<usize, ClientError> {
-        let skipped = Cell::new(0);
+        let skipped = ReadTally::default();
         // Member rows this client cannot decode (a newer client's): an
         // account that seems to have no member row may still have one.
-        let skipped_members = Cell::new(0);
+        let skipped_members = ReadTally::default();
         // Successor rows this client cannot decode (a newer client's): the
         // chain may go on past what it replays.
-        let skipped_successors = Cell::new(0);
+        let skipped_successors = ReadTally::default();
         let own = self.shared.account_id.clone();
         let (roots, through) = self
             .read_rows(db, tx, &skipped, space_query(rows::SPACE_ROOTS, address)?)
@@ -502,7 +502,7 @@ impl E2eeClient {
                 .iter()
                 .map(|row| row.row.author_account_id.clone()),
         );
-        let account_skipped = Cell::new(0);
+        let account_skipped = ReadTally::default();
         let mut accounts = self
             .read_public_many(
                 db,
@@ -529,7 +529,7 @@ impl E2eeClient {
         let Some(chain) = chain.filter(|chain| chain.unresolved.is_none()) else {
             return Ok(0);
         };
-        if skipped_successors.get() > 0 {
+        if skipped_successors.rows.get() > 0 {
             return Ok(0);
         }
         // Each epoch's deliveries, read once per transaction.
@@ -682,7 +682,7 @@ impl E2eeClient {
                 reason: member.contradiction.code(),
             }));
             let mut deletable = found.deletable;
-            if skipped_members.get() > 0 {
+            if skipped_members.rows.get() > 0 {
                 // Only a recipient's newer envelope counts then, never the
                 // absence of its member row.
                 let members = whole.member_accounts();

@@ -2536,7 +2536,9 @@ chain rule then runs from the last recorded version. The result is the
 chain a full replay of the same rows gives, except for rows the resume does
 not read (§8, "A device checks only what follows the chain it verified").
 A device that needs more than 16 predecessor reads, or whose read fails
-these checks, replays the chain in full. Rotations and delivery passes
+these checks, replays the chain in full. The last read is the one that
+finds nothing after the last version, so a device 15 versions behind
+resumes and one 16 or more behind replays. Rotations and delivery passes
 always replay in full.
 
 **Forks.** When a device acquiring a space's keys with a record replays
@@ -2546,9 +2548,30 @@ version (row or position) at a depth both have, the device emits a
 once per space, depth and shown version, and refuses that read: nothing of
 it is used, the held keys and the record stay, and its other spaces are
 unaffected. Only wiping its E2EE state (§6.4) lets it adopt another chain.
-A chain that stops sooner (a read at an earlier cut, a server withholding
-versions, a reader that is no longer a member or cannot resolve a
-successor) shows less, not another chain, and is not a fork.
+A chain that stops sooner (a read at an earlier cut, a reader that is no
+longer a member or cannot resolve a successor) shows less, not another
+chain, and is not a fork. A full replay over the recorded root whose read
+lacks a recorded successor accepted at or before the read's cut is
+different: that read shows every row accepted by then, so the server
+withheld it. The device refuses that read as `stale-state` (§7), with
+nothing of it used and the held keys and the record kept, as for a fork:
+its account stays verified and its other spaces are unaffected. The
+check compares positions and a cut that both come from the server's
+answer: a read reported at an earlier cut than the recorded version's
+position only shows less, as without the check.
+A successor that the read shows but that is no longer valid (another
+stage, a mechanism this client lacks) still only shows less.
+A chain with another root or version is refused however the read was
+answered; `chain-fork` is emitted only when the global authority answered
+every read that decides the chain (the roots, the successors and the
+accounts they name). Otherwise a row those reads leave out may explain the
+difference, so the device refuses the read as `stale-state` without an
+event: nothing of it is used, the held keys, the record and the verified
+account stay, and the next acquisition reads again. The check for a
+withheld successor applies only when the authority answered the read of the
+successors: another answer may leave rows out, so a successor missing from
+it only shows less. The device neither retries nor waits because a read was
+not answered by the authority.
 
 ### 3.4 Members and deliveries
 
@@ -4249,7 +4272,12 @@ record kept, or as deep when that record names other signing mechanisms
 or stages: a record is never replaced by a shallower one. It writes none
 while the core has not sent its stage (the client then reads under
 `accept`, provisionally), nor when the stages the read checked the chain
-under are not the core's when the record is written. A record that names another format is a newer runtime's and is
+under are not the core's when the record is written. A record the store
+does not take (a failed save, or saves that keep meeting another
+writer's) fails nothing: it is reported as a `skipped-record` of its
+`chain-<rootId>` document, the acquisition keeps what it read, and the
+next one replays in full. Any other failure to make the record (signing,
+encoding) fails the acquisition, as other local failures do. A record that names another format is a newer runtime's and is
 never overwritten (§6.1); one that is not JSON or names no format is
 damaged, skipped and written over like one that fails its checks. A byte fixture pins the encoding
 (`content/fixtures/held-chain-v1.json`). The held-key document is
@@ -4333,10 +4361,27 @@ before it, the device has nothing to compare with (§8).
   held or current key to a write without one (a write retry, a host
   write's fallback, `retryWithCurrentKey`) first reads the device
   document. Gone, or holding another device, the runtime closes and drops
-  its secrets, as a save into the wiped store would. A host write's
-  fallback, which runs at its deadline, gives the read two seconds; a
-  store that does not answer by then gets the grant, and a wipe is
-  noticed at the next read or save.
+  its secrets, as a save into the wiped store would. A device document of
+  a format this runtime does not read (a newer runtime's) is its device's
+  only while the scope is the incarnation the runtime opened (§6.1): a
+  newer runtime that wiped the store and enrolled again made a new one. A
+  host write's fallback, which runs at its deadline, gives the read two
+  seconds; a store that does not answer by then gets the grant, and a wipe
+  is noticed at the next read or save. The read waits behind the
+  runtime's other store operations, so a store busy past the deadline
+  (a slow save) would otherwise fail the write; the grant keeps it going.
+  A wipe by another runtime while this one's store does not answer can
+  therefore let that one write be sealed under the wiped device's key.
+- Since a keep that changes nothing writes nothing, a runtime no longer
+  takes another runtime's changes to a held-key document (records of a
+  newer format it carries, the removal counter, keys it stored) at every
+  acquisition; it takes them at its next save of that document, which
+  meets the other runtime's revision, reads the document again and keeps
+  both (§6.2). Nothing is lost: the store holds both runtimes' changes,
+  and until then this runtime only holds less of them in memory. A
+  `refused` mark is set only on a refused or lost creation's key, under
+  that creation's own root, by the runtime that settles it; an
+  acquisition keeps the chain's root, never that one.
 - The runtime preserves the document's stored removal counter when it
   [loads](../../jazz-e2ee-client/src/client.rs#L395-L400) and
   [rewrites](../../jazz-e2ee-client/src/client.rs#L751-L761) held keys. A local
@@ -4713,8 +4758,9 @@ Limits:
   can still withhold a later version, so that the device reports it as
   invalid until a read shows it; can switch the device to another valid
   root of the address, or another branch of a fork, except inside the
-  versions the device recorded (an acquisition reports and refuses a fork
-  there, §3.3); and, where the device
+  versions the device recorded (an acquisition always refuses a fork there
+  and reports it as §3.3 says; it refuses as `stale-state` a full replay
+  at a cut past a recorded version that the authority's answer leaves out); and, where the device
   holds keys of two roots of one address, so choose which of them it
   writes under. Before its first read in a session, such a device reads
   the chain before it writes (§5.2), so it never writes under a root no
