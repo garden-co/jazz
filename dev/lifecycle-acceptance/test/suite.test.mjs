@@ -230,6 +230,18 @@ test("the verdict fails closed", () => {
   assert.match(knownFail.stdout, /KNOWN_ISSUE c go close\.ends-waits/);
   assert.match(knownFail.stdout, /BLOCKING c 0: none/);
   assert.equal(knownFail.status, 0);
+  // An exact known issue covers its language and its failure only.
+  const derivedIndex = RULES.findIndex((rule) => rule.id === "signout.derived");
+  const derived = (lang, ...tags) =>
+    verdict((results) =>
+      Object.assign(results.get(lang).results[derivedIndex], { status: "FAIL", passed: 0, failures: Object.fromEntries(tags.map((tag) => [tag, { count: 1, example: tag }])) }),
+    );
+  const refused = "signOut on a session's handle: Refused, expected not supported";
+  assert.match(derived("kotlin", refused).stdout, /KNOWN_ISSUE c kotlin signout\.derived/);
+  assert.match(derived("kotlin", refused).stdout, /BLOCKING c 0: none/);
+  assert.equal(derived("go", refused).status, 1, "another language");
+  assert.equal(derived("kotlin", "the handle closed").status, 1, "another failure");
+  assert.equal(derived("kotlin", refused, "the handle closed").status, 1, "another failure beside it");
   const otherIndex = RULES.findIndex((rule) => rule.id === "persist.sigkill");
   assert.equal(verdict((results) => (results.get("go").results[otherIndex].status = "FAIL")).status, 1);
 

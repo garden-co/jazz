@@ -13,6 +13,11 @@ const dir = process.argv[2];
 const known = JSON.parse(readFileSync(new URL("known-issues.json", import.meta.url), "utf8"));
 const exceptions = JSON.parse(readFileSync(new URL("exceptions.json", import.meta.url), "utf8"));
 const isKnown = (id) => known.rules.some((rule) => (rule.endsWith(".*") ? id.startsWith(rule.slice(0, -1)) : id === rule));
+// Or one language's rule failing in exactly one way: any other failure of it still blocks.
+const isExact = (id, lang, failures) =>
+  (known.exact ?? []).some(
+    (entry) => entry.rule === id && entry.lang === lang && Object.keys(failures).length > 0 && Object.keys(failures).every((tag) => tag === entry.failure),
+  );
 const candidates = JSON.parse(process.env.CANDIDATES ?? "[]");
 if (!dir || !candidates.length) {
   console.log("FAIL verdict: no results dir or no candidates");
@@ -60,7 +65,7 @@ for (const { name, sha, run, mustFail = [] } of candidates) {
         : is === "FAIL" && worst
           ? `${worst[1].count}x ${worst[0]}`
           : got.why;
-      const label = is === "FAIL" && isKnown(rule.id) ? "KNOWN_ISSUE" : is;
+      const label = is === "FAIL" && (isKnown(rule.id) || isExact(rule.id, lang, got.failures)) ? "KNOWN_ISSUE" : is;
       if (label === "KNOWN_ISSUE") knownFails.push(`${rule.id} ${lang}`);
       else if (is === "FAIL") blocking.push(`${rule.id} ${lang}`);
       console.log(`${label} ${name} ${lang} ${rule.id}${count}${why ? `: ${why}` : ""}`);

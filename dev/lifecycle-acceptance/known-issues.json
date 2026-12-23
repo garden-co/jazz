@@ -5,5 +5,13 @@
     "cancel.*",
     "offline.bearer-open",
     "android.offline.bearer-open"
+  ],
+  "exact": [
+    {
+      "rule": "signout.derived",
+      "lang": "kotlin",
+      "failure": "signOut on a session's handle: Refused, expected not supported",
+      "decided": "Not blocking for beta.12, as published beta.11 does the same (#adopter-evals, 2026-12-23 00:12 UTC); Kotlin's error will change to NotSupported (#kotlin-beta-gaps, 00:22 UTC). Drop this once it has."
+    }
   ]
 }
