@@ -3408,6 +3408,28 @@ impl NapiDb {
         })
     }
 
+    /// What this store's own data says about whether the session `options`
+    /// names may read the row, for a backend about to `update` it for them
+    /// with the same arguments.
+    #[napi(
+        js_name = "sessionRow",
+        ts_return_type = "'absent' | 'deleted' | 'readable' | 'unconfirmed' | 'unsettled'"
+    )]
+    pub fn session_row(
+        &self,
+        env: Env,
+        table: String,
+        row_id: Uint8Array,
+        patch: Uint8Array,
+        options: Option<UpdateOptions>,
+    ) -> js::Result<&'static str> {
+        let found = self
+            .binding()?
+            .session_row(&table, &row_id, &patch, &update_options(options))
+            .map_err(|error| sync_host_error(&env, error))?;
+        Ok(found)
+    }
+
     /// A pool that pooled subscriptions are read through, all in one call.
     #[napi(js_name = "createSubscriptionPool")]
     pub fn create_subscription_pool(&self) -> SubscriptionPool {

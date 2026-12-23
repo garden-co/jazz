@@ -2280,6 +2280,33 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         ))
     }
 
+    /// What this store's own data says about whether the session `options`
+    /// names may read `row`, which [`Self::update`] would patch with the
+    /// same arguments (see [`Db::session_row`]): `"readable"`,
+    /// `"unconfirmed"`, `"unsettled"`, `"deleted"`, or `"absent"`.
+    pub fn session_row<O: HostObject>(
+        &self,
+        table: &str,
+        row: &[u8],
+        patch: &[u8],
+        options: &O,
+    ) -> HostResult<&'static str> {
+        use crate::db::SessionRow;
+        let row = row_uuid(row)?;
+        let patch = decode_cells(patch)?;
+        let options = update_options_as(options, &|bytes| self.author_of(bytes), &|bytes| {
+            self.session_of(bytes)
+        })?;
+        let found = block_on(self.db.session_row(table, row, patch, options))?;
+        Ok(match found {
+            SessionRow::Absent => "absent",
+            SessionRow::Deleted => "deleted",
+            SessionRow::Readable => "readable",
+            SessionRow::Unconfirmed => "unconfirmed",
+            SessionRow::Unsettled => "unsettled",
+        })
+    }
+
     /// Drop a pending advice request; it resolves `"unknown"`.
     pub fn cancel_permission_advice(&self, id: u64) {
         self.db.cancel_permission_advice_request(id);

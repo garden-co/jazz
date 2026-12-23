@@ -35,6 +35,8 @@ import {
   beginClientTransactionAfter,
   type TransactionAdmission,
   type MutationErrorEvent,
+  type RejectedRow,
+  type SessionRow,
   type MutationErrorListenerOptions,
   WriteHandle,
   createOpenTransactionId,
@@ -58,6 +60,7 @@ import {
   type StreamingMutationKind,
   type StreamingValueSource,
   validateWriteWaitTimeout,
+  waitAsUserUpdate,
   waitAsWritten,
   WriteWaitTimeoutError,
 } from "./client.js";
@@ -3213,10 +3216,24 @@ export class Db {
   private heldBack<THandle extends WriteHandle<unknown, unknown>>(
     handle: THandle,
     written: Promise<WriteHandle<unknown, unknown>>,
+    row?: RejectedRow,
   ): THandle {
-    return waitAsWritten(handle, written, (error) =>
-      this.handleMutationError(unmadeWriteEvent(error, ++this.writesMade)),
+    return waitAsWritten(handle, written, (error, observed) =>
+      this.unmadeWrite(error, ++this.writesMade, observed, row),
     );
+  }
+
+  /**
+   * Report a write (of `row`, if known) that failed with `error` before it
+   * was made. `observed`: a wait already reported it to its caller.
+   */
+  protected unmadeWrite(
+    error: unknown,
+    number: number,
+    observed: boolean,
+    _row: RejectedRow | undefined,
+  ): void {
+    if (!observed) this.handleMutationError(unmadeWriteEvent(error, number));
   }
 
   /**
@@ -4419,6 +4436,25 @@ export class Db {
       };
       const record = transformInputColumns(table, data);
       if (operation !== "Update") return submit(record);
+      const session = context?.writeSession;
+      // Partial edits as a user are refused outside a transaction anyway.
+      if (session && !stage) {
+        const refusal = () => unreadableTargetError("Update", table._table);
+        const update = () => waitAsUserUpdate(submit(record), refusal);
+        const held = () =>
+          client.sessionRow?.(
+            table._table,
+            id,
+            toWriteRecordForOperation(operation, record, table._schema, table._table),
+            normalized,
+            session,
+            context.attribution,
+          );
+        const row = held();
+        if (row === "readable" || row === "deleted") return update();
+        // This backend's own data doesn't settle it: ask the server.
+        if (row !== undefined) return confirmed(client, session, row, held, update, refusal);
+      }
       try {
         return submit(record);
       } catch (error) {
@@ -4444,6 +4480,37 @@ export class Db {
         });
       }
     }
+    /**
+     * An update for a user of a row this backend can't tell they may read.
+     * The server is asked, and the row is loaded as the user, at once. Only
+     * a refusal from both ends the update here: if the server can't be
+     * asked, the update is stored and sent, and the server decides then.
+     */
+    async function confirmed(
+      client: JazzClient,
+      session: Session,
+      before: SessionRow,
+      held: () => SessionRow | undefined,
+      update: () => WriteHandle,
+      refusal: () => Error,
+    ): Promise<WriteHandle> {
+      const loading = loadRow(client, table, id, context?.readSession, normalized?.branch);
+      loading.catch(() => undefined);
+      const advice = await client.requestReadPermissionAdvice(table._table, id, session);
+      if (advice !== "unknown" || before === "absent") {
+        const loaded = (await loading).length > 0;
+        const now = held();
+        if (advice === "denied" && !loaded && (now === "absent" || now === "unconfirmed"))
+          throw refusal();
+      }
+      try {
+        return update();
+      } catch (error) {
+        // Still not held: the server sent no row.
+        if (nativeCoreErrorCode(error) !== "not_observed") throw error;
+        throw refusal();
+      }
+    }
     return this.coverRootWrite(
       table,
       this.readied(
@@ -4454,6 +4521,7 @@ export class Db {
                 client,
               ),
               result,
+              { table: table._table, id },
             )
           : result,
       ),
@@ -6258,8 +6326,8 @@ export function holdCredentialRenewal(db: object): () => void {
 }
 
 /** `error` says the runtime closed, also when a connection wrapped it as its cause. */
-/** A write held back that failed before it was made: it was never sent. */
-function unmadeWriteEvent(error: unknown, number: number): MutationErrorEvent {
+/** @internal A write held back that failed before it was made: it was never sent. */
+export function unmadeWriteEvent(error: unknown, number: number): MutationErrorEvent {
   const transactionId = `unmade:${number}` as TxId;
   const reason = error instanceof Error ? error.message : String(error);
   return {

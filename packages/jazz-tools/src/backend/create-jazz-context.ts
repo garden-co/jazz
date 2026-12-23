@@ -12,13 +12,15 @@ import type { CompiledPermissionsMap as CompiledPermissions } from "../schema-pe
 import {
   JazzClient,
   type MutationErrorEvent,
+  type RejectedRow,
   type MutationErrorListenerOptions,
   type Runtime,
   type TxId,
 } from "../runtime/client.js";
 import type { AppContext, Session } from "../runtime/context.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
-import { Db, type DbConfig } from "../runtime/db.js";
+import { Db, unmadeWriteEvent, type DbConfig } from "../runtime/db.js";
+import { unreadableTargetDetail } from "../runtime/native-runtime/native-error-code.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { shippedMigrations, type ClientMigrations } from "../runtime/client-migrations.js";
@@ -407,6 +409,11 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     const txId = event.transaction.transactionId;
     const writer = this.unsettledWriters.get(txId);
     this.unsettledWriters.delete(txId);
+    this.reportMutationError(event, writer);
+  }
+
+  /** @internal Hand a refusal to the facades of the `writer` that made the write, if known. */
+  reportMutationError(event: MutationErrorEvent, writer: BackendWriter | undefined): void {
     const listening = this.listeningSinks();
     // A rejection a wait reported goes only to listeners that asked for
     // handled ones (the sinks filter), and is never kept or logged.
@@ -737,6 +744,40 @@ class BackendDb extends Db implements BackendMutationErrorSink {
       this.backendMutationErrorListeners.delete(listener);
       if (this.backendMutationErrorListeners.size === 0) this.releaseMutationErrorListeners();
     };
+  }
+
+  /** An update refused before it was sent is reported as one the server refused. */
+  protected override unmadeWrite(
+    error: unknown,
+    number: number,
+    observed: boolean,
+    row: RejectedRow | undefined,
+  ): void {
+    let event = unmadeWriteEvent(error, number);
+    const detail = unreadableTargetDetail(error);
+    if (detail !== undefined) {
+      const refusal = {
+        code: "permission_denied",
+        reason: "Write rejected by server authorization",
+      };
+      const { transactionId } = event.transaction;
+      event = {
+        ...refusal,
+        detail,
+        rows: row ? [row] : [],
+        transaction: {
+          ...event.transaction,
+          latestSettlement: { kind: "rejected", transactionId, ...refusal },
+        },
+      };
+    }
+    this.coreSource.reportMutationError(
+      { ...event, handled: observed },
+      {
+        session: this.accessContext?.writeSession,
+        attribution: this.accessContext?.attribution,
+      },
+    );
   }
 
   /** @internal */
