@@ -75,6 +75,7 @@ import { DeploymentError } from "../dev/catalogue-api.js";
 import type { PublicSession, Session } from "../runtime/context.js";
 import {
   backendNeedsServer,
+  backendUserSessionsEnded,
   onBackendServerDemand,
   openHostedClient,
   type BackendClientSession,
@@ -4530,6 +4531,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         if ((error as { status?: number }).status !== 404) throw error;
         warnNoCoreRevocation();
       }
+      for (const client of linked.keys()) backendUserSessionsEnded(client, identity(userId));
       return ended;
     },
     close() {

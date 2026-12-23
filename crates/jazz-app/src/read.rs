@@ -109,9 +109,8 @@ impl Jazz {
             options.into_core(&query, self.info.serverless, self.info.default_read)?;
         let query = query.into_untyped()?;
         let implementations = self.info.implementations.clone();
-        self.with_client(move |client| async move {
-            let client = BranchView::scope(branch.as_ref(), client)?;
-            let rows = client.query_with_opts(query, opts).await?;
+        let rows = self.rows(query, opts, branch.as_ref()).await?;
+        self.with_client(move |_| async move {
             rows.into_iter()
                 .map(|row| decode_result::<T>(row, &implementations))
                 .collect()

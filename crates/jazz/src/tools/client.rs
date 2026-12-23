@@ -563,6 +563,13 @@ impl Shared {
         }
     }
 
+    /// Why the server ended the session this client states for a user of its
+    /// host, if it did: no read is answered any more.
+    fn session_ended(&self) -> Option<JazzError> {
+        self.turn.as_ref()?;
+        self.upstream_ended()
+    }
+
     /// Why waits on the server can no longer succeed, if they cannot.
     fn upstream_ended(&self) -> Option<JazzError> {
         let state = self.state.borrow();
@@ -911,10 +918,12 @@ async fn keep_upstream(
             {
                 tracing::debug!(?stopped, "jazz client upstream stopped");
                 let (attempt, _) = keeper.live.take().expect("guarded");
+                let mut for_user = false;
                 if let Some(shared) = shared.upgrade() {
                     detach(&shared);
+                    for_user = shared.turn.is_some();
                 }
-                LinkInput::Ended(attempt, terminal_failure(stopped))
+                LinkInput::Ended(attempt, terminal_failure(stopped, for_user))
             }
             changed = progress.changed(), if keeper.live.is_some() => {
                 if changed.is_err() {
@@ -1043,14 +1052,17 @@ fn link_failure(error: NativeTransportError) -> LinkFailure {
 /// How an established link ended. Losing an admitted link is an outage,
 /// whatever the transport calls it, unless the server refused the credential
 /// or ended it with a wire error, which the link classifies.
-fn terminal_failure(stopped: NativeTransportTerminal) -> LinkFailure {
+fn terminal_failure(stopped: NativeTransportTerminal, for_user: bool) -> LinkFailure {
     match stopped {
         NativeTransportTerminal::Failed(error @ NativeTransportError::AuthRejected(_)) => {
             link_failure(error)
         }
-        // Not reached: the native transport reports a server's wire error
-        // only before hello, as a failed connect. Were an admitted link to
-        // end with one, the link would classify it as admitted.
+        // The server ended the session. A client's own reconnects, for the
+        // backend to say who is signed in now. One a trusted client states for
+        // a user would state the same again: that is up to its `for_user`.
+        NativeTransportTerminal::Failed(NativeTransportError::Wire(error)) if !for_user => {
+            LinkFailure::Network(error.message)
+        }
         NativeTransportTerminal::Failed(NativeTransportError::Wire(error)) => {
             LinkFailure::from_wire_error(&error, true)
         }
@@ -1800,16 +1812,15 @@ impl JazzClient {
             // which needs ticks to answer. A branch view composes over the
             // staged writes of a mergeable transaction; a serializable one
             // refuses it (its read set is the root view's alone).
-            self.unless_waits_end(
-                self.shared
-                    .settle(db.tx_ref(transaction_id).all_prepared_in(
-                        &prepared,
-                        false,
-                        session,
-                        opts.tier,
-                        &opts.read_view.source,
-                    )),
-            )
+            let tx = db.tx_ref(transaction_id);
+            let read =
+                tx.all_prepared_in(&prepared, false, session, opts.tier, &opts.read_view.source);
+            self.unless_waits_end(async {
+                match self.shared.turn {
+                    Some(_) => self.shared.settle_upstream(read).await,
+                    None => self.shared.settle(read).await,
+                }
+            })
             .await?
             .map_err(|error| {
                 if opts.tier == ReadTier::Remote {
@@ -1820,10 +1831,15 @@ impl JazzClient {
             })?
         } else if waits_for_server(&opts) {
             let _turn = self.turn_for(&mut opts).await?;
+            let remote = opts.tier == ReadTier::Remote;
             let mut stream = self.open_core_subscription(&read, opts)?;
             let answer = self
-                .unless_waits_end(self.shared.until(|| stream.try_next_event()))
-                .await?;
+                .unless_waits_end(self.shared.until(|| match stream.try_next_event() {
+                    Some(event) => Some(Ok(event)),
+                    None if remote => self.shared.session_ended().map(Err),
+                    None => None,
+                }))
+                .await??;
             match answer {
                 SubscriptionEvent::Delta { mut added, .. } => {
                     added.sort_by_key(|row| row.index);
@@ -3248,6 +3264,21 @@ impl JazzClient {
     #[doc(hidden)]
     pub fn unanswered_writes(&self) -> Vec<u64> {
         self.shared.db.pending_writes()
+    }
+
+    /// Once the server ended the session this client states for a user: its
+    /// writes the server never answered, and why. Not public API.
+    #[doc(hidden)]
+    pub fn unsent_writes(&self) -> Vec<(TransactionId, JazzError)> {
+        let node = self.shared.identity.node;
+        let writes = self.unanswered_writes().into_iter();
+        writes
+            .filter_map(|seq| {
+                let time = crate::time::TxTime(seq);
+                let write = TransactionId::from_committed_tx(TxId { time, node });
+                Some((write, self.shared.session_ended()?))
+            })
+            .collect()
     }
 
     /// Wait until the server answered `writes`, accepted or refused, or the

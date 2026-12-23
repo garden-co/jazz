@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::app::AppFiles;
 use crate::auth::{Auth, DEVICE_TOKEN_TTL_SECS, TokenReason};
 use crate::backend;
+use crate::branch::BranchView;
 use crate::config::{Config, Storage};
 use crate::error::{Error, Result};
 use crate::include::Row;
@@ -557,11 +558,46 @@ impl Jazz {
         self.all_opts(query, opts).await
     }
 
+    /// The rows `query` reads, made again if the server ended the session of
+    /// a user's connection that this handle only shared.
+    pub(crate) async fn rows(
+        &self,
+        query: jazz::query::Query,
+        opts: ReadOpts,
+        branch: Option<&BranchView>,
+    ) -> Result<Vec<QueryResult>> {
+        let read = |query, opts| {
+            let branch = branch.cloned();
+            self.with_client(move |client| async move {
+                let client = BranchView::scope(branch.as_ref(), client)?;
+                Ok(client.query_with_opts(query, opts).await?)
+            })
+        };
+        match read(query.clone(), opts.clone()).await {
+            Err(error) if self.moved_on(&error).await => {
+                tracing::debug!(%error, "jazz: a user's read goes on over another connection");
+                read(query, opts).await
+            }
+            rows => rows,
+        }
+    }
+
+    async fn moved_on(&self, error: &Error) -> bool {
+        let Some(user) = self.scope.clone() else {
+            return false;
+        };
+        if !matches!(error, Error::Jazz(jazz::tools::JazzError::Connection(_))) {
+            return false;
+        }
+        let moved = self.with_client(move |_| async move { Ok(crate::users::moved_on(&user)) });
+        moved.await.unwrap_or(false)
+    }
+
     async fn all_opts<T: Row>(&self, query: Query<T>, opts: ReadOpts) -> Result<Vec<T>> {
         let query = query.into_untyped()?;
         let implementations = self.info.implementations.clone();
-        self.with_client(move |client| async move {
-            let rows = client.query_with_opts(query, opts).await?;
+        let rows = self.rows(query, opts, None).await?;
+        self.with_client(move |_| async move {
             rows.into_iter()
                 .map(|row| decode_result::<T>(row, &implementations))
                 .collect()

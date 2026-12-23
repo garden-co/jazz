@@ -1131,6 +1131,15 @@ impl InboundSide {
                     NativeTransportError::Terminal(error),
                 ))
             })?;
+            // The server ends a session it admitted, saying why, and closes.
+            if jazz::wire::is_wire_error_frame(&frame)
+                && let Ok(WireFrame::Error(error)) = decode_frame(&frame)
+                && error.code == jazz::wire::WireErrorCode::AuthFailed
+            {
+                return Err(Ending::now(NativeTransportTerminal::Failed(
+                    NativeTransportError::Wire(error),
+                )));
+            }
             let permits = u32::try_from(frame.len()).expect("wire frame limit fits u32");
             let Ok(budget) = Arc::clone(&self.budget).acquire_many_owned(permits).await else {
                 return Err(Ending::now(NativeTransportTerminal::OwnerDropped));

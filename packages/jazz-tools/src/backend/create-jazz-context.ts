@@ -17,16 +17,17 @@ import {
   type ExplainedRows,
   type MutationErrorEvent,
   type MutationErrorListenerOptions,
+  type PermissionAdvice,
   type Runtime,
   type TransactionAdmission,
   type TransactionKind,
   type TxId,
 } from "../runtime/client.js";
 import type { AppContext, Session } from "../runtime/context.js";
-import type { TableProxy, Transaction } from "../runtime/db.js";
+import type { QueryBuilder, QueryOptions, TableProxy, Transaction } from "../runtime/db.js";
 import { NO_UPLOADS, type UploadStatus } from "../runtime/sync-status.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
-import { Db, type DbConfig } from "../runtime/db.js";
+import { Db, loadRow, type DbConfig } from "../runtime/db.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { shippedMigrations, type ClientMigrations } from "../runtime/client-migrations.js";
@@ -198,24 +199,40 @@ function connectionSession(session: Session): Session {
   return authMode === session.authMode ? session : { ...session, authMode };
 }
 
-/** Everything that decides what a user may read: two calls share a connection only when all of it is equal. */
-function userKey(session: Session, bundle: string | undefined): string {
+/** `session` as the server receives it: its JSON form. */
+function statedSession(session: Session): Session {
+  return JSON.parse(
+    JSON.stringify(session, (_, value) => {
+      if (typeof value === "bigint")
+        throw new TypeError("forUser: a claim is a bigint, which JSON can't carry: pass a string");
+      return value;
+    }),
+  );
+}
+
+/**
+ * Everything that decides what a user may read: two calls share a connection
+ * only when all of it is equal. `stated` is a {@link statedSession}, so this
+ * tells apart whatever the server can.
+ */
+function userKey(stated: Session, bundle: string | undefined): string {
   const sorted = (value: unknown): unknown =>
     Array.isArray(value)
-      ? value.map(sorted)
+      ? ["list", value.map(sorted)]
       : value !== null && typeof value === "object"
-        ? Object.entries(value)
-            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-            .map(([name, entry]) => [name, sorted(entry)])
-        : value === undefined
-          ? null
-          : [typeof value, value];
+        ? [
+            "object",
+            Object.entries(value)
+              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+              .map(([name, entry]) => [name, sorted(entry)]),
+          ]
+        : value;
   return JSON.stringify([
-    session.issuer,
-    session.user_id,
-    session.account_id ?? null,
-    session.authMode ?? null,
-    sorted(session.claims ?? {}),
+    stated.issuer,
+    stated.user_id,
+    stated.account_id ?? null,
+    stated.authMode ?? null,
+    sorted(stated.claims ?? {}),
     bundle ?? null,
   ]);
 }
@@ -230,6 +247,9 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
   private readonly demandListeners = new Set<() => void>();
   /** How a user's client opens again after it closed while idle. */
   private reopen?: RuntimeClientContext<DbConfig>;
+  private openedWith?: RuntimeClientContext<DbConfig>;
+  /** Its store opened before: later sign-ins get a connection that states their own time. */
+  private opened = false;
   private closing?: Promise<void>;
   /** The core refused this user's session (a revocation): only a new sign-in opens another. */
   private refused = false;
@@ -248,7 +268,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
   /** The source of `session`'s own store and connection, shared by callers with the same access. */
   forUser(from: Session, authenticatedAt: number): BackendRuntimeSource {
     this.assertOpen();
-    const session = connectionSession(from);
+    const session = statedSession(connectionSession(from));
     const proof = verifiedLocalFirstRequestProof(from);
     if (proof && proof.appId !== this.config.appId)
       throw new Error("Device account request proof does not match the backend runtime");
@@ -261,14 +281,41 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
       open.owner!.proof = proof ?? open.owner!.proof;
       return open;
     }
+    return this.userSource({ session, authenticatedAt, key, proof });
+  }
+
+  private userSource(owner: ConnectionUser): BackendRuntimeSource {
     return new BackendRuntimeSource(
       { ...this.config, driver: { type: "memory" } },
       `${this.nodeIdentityScope}:user`,
       undefined,
       undefined,
-      { session: structuredClone(session), authenticatedAt, key, proof },
+      owner,
       this,
     );
+  }
+
+  /** @internal Whether the server refused this user's session, but not one from `authenticatedAt`. */
+  refusedBefore(authenticatedAt: number): boolean {
+    return this.refused && authenticatedAt > this.owner!.authenticatedAt;
+  }
+
+  /** @internal The source a handle from `authenticatedAt` goes on with once this one is refused. */
+  successor(authenticatedAt: number): BackendRuntimeSource {
+    const parent = this.parent!;
+    parent.assertOpen();
+    const next =
+      parent.shared.get(this.owner!.key) ?? parent.userSource({ ...this.owner!, authenticatedAt });
+    next.openUser(this.openedWith!);
+    return next;
+  }
+
+  /** @internal The next `forUser` for this login opens a connection of its own. */
+  stopSharingUser({ issuer, subject }: { issuer: string; subject: string }): void {
+    for (const source of [...this.shared.values()]) {
+      const { session } = source.owner!;
+      if (session.issuer === issuer && session.user_id === subject) this.stopSharing(source);
+    }
   }
 
   /** @internal How many users' connections are open. */
@@ -366,7 +413,8 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
     }
     parent.users.add(this);
     const { key } = this.owner!;
-    if (!this.refused && !parent.shared.has(key)) parent.shared.set(key, this);
+    if (!this.opened && !this.refused && !parent.shared.has(key)) parent.shared.set(key, this);
+    this.opened = true;
     client.onServerDemand(() => {
       for (const listener of [...parent.demandListeners]) listener();
     });
@@ -446,6 +494,7 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> implements UserConnec
 
   /** Open this user's store, connecting it if there is a place for it now. */
   openUser(context: RuntimeClientContext<DbConfig>): void {
+    this.openedWith ??= context;
     this.reopen ??= {
       ...context,
       onAuthFailure: (reason) => {
@@ -1115,12 +1164,14 @@ class BackendDb extends Db implements BackendMutationErrorSink {
 
   constructor(
     config: DbConfig,
-    private readonly coreSource: BackendRuntimeSource,
+    private coreSource: BackendRuntimeSource,
     /** Absent on a user's own source, whose client closes while idle. */
     private readonly client: JazzClient | undefined,
     private readonly runtimeSchema: WasmSchema,
     private readonly accessContext: DbAccessContext | null,
     scopedAuthState?: AuthState,
+    /** When the caller established who the user is, on a user's own source. */
+    private readonly authenticatedAt = 0,
   ) {
     super(
       config,
@@ -1133,6 +1184,70 @@ class BackendDb extends Db implements BackendMutationErrorSink {
         : undefined,
     );
     if (!client) coreSource.hold();
+  }
+
+  /**
+   * Leave a connection the server refused for a sign-in older than this
+   * `Db`'s: this one's gets another.
+   */
+  private renew(): void {
+    const refused = this.coreSource;
+    if (this.client || !refused.refusedBefore(this.authenticatedAt)) return;
+    const next = refused.successor(this.authenticatedAt);
+    this.coreSource = next;
+    this.runtimeSource = next;
+    next.hold();
+    this.transactions.clear();
+    if (this.mutationErrorSinkRef) {
+      refused.detachMutationErrorSink(this.mutationErrorSinkRef);
+      if (this.hasMutationErrorListeners()) next.attachMutationErrorSink(this.mutationErrorSinkRef);
+    }
+    refused.letGo();
+  }
+
+  /** A read cut off by such a refusal is made again. */
+  override async all<T>(query: QueryBuilder<T>, options?: QueryOptions): Promise<T[]> {
+    try {
+      return await super.all(query, options);
+    } catch (error) {
+      if (this.client || !this.coreSource.refusedBefore(this.authenticatedAt)) throw error;
+      return super.all(query, options);
+    }
+  }
+
+  override canUpdate<T, Init>(
+    table: TableProxy<T, Init>,
+    id: string,
+    data: Partial<Init>,
+  ): Promise<PermissionAdvice> {
+    return this.advice(table, id, () => super.canUpdate(table, id, data));
+  }
+
+  override canDelete<T, Init>(table: TableProxy<T, Init>, id: string): Promise<PermissionAdvice> {
+    return this.advice(table, id, () => super.canDelete(table, id));
+  }
+
+  /**
+   * The server is asked about the row this store holds. A user's holds only
+   * what they read or wrote: load the row, and ask again. One the user may
+   * not read, or that doesn't exist, they may not write either.
+   */
+  private async advice<T, Init>(
+    table: TableProxy<T, Init>,
+    id: string,
+    ask: () => Promise<PermissionAdvice>,
+  ): Promise<PermissionAdvice> {
+    const advice = await ask();
+    if (this.client || advice !== "unknown") return advice;
+    const session = this.accessContext?.readSession ?? undefined;
+    try {
+      await loadRow(this.getClient(table._schema), table, id, session, undefined);
+    } catch {
+      return "unknown";
+    }
+    const again = await ask();
+    if (again !== "unknown") return again;
+    return (await this.canRead(table, id)) === "denied" ? "denied" : "unknown";
   }
 
   /**
@@ -1185,6 +1300,7 @@ class BackendDb extends Db implements BackendMutationErrorSink {
 
   override get encryption(): Encryption {
     // A user's store that closed while idle opened again as another runtime.
+    this.renew();
     if (!this.client) this.coreSource.userClient();
     const runtime = this.coreSource.currentRuntime;
     if (this.encryptionRuntime !== runtime) {
@@ -1212,12 +1328,14 @@ class BackendDb extends Db implements BackendMutationErrorSink {
   }
 
   protected override getClient(_schema: WasmSchema): JazzClient {
+    this.renew();
     this.coreSource.assertOpen();
     this.assertOpen();
     return this.client ?? this.coreSource.userClient();
   }
 
   protected override getCurrentClient(): JazzClient {
+    this.renew();
     this.coreSource.assertOpen();
     this.assertOpen();
     return this.client ?? this.coreSource.userClient();
@@ -1544,10 +1662,18 @@ export class JazzContext {
         onAuthFailure: () => {},
       });
       const stated = connectionSession(session);
-      return new BackendDb(config, own, undefined, schema, DbAccessContext.forSession(stated), {
-        authMode: stated.authMode ?? "external",
-        session: withCanonicalUser(stated),
-      });
+      return new BackendDb(
+        config,
+        own,
+        undefined,
+        schema,
+        DbAccessContext.forSession(stated),
+        {
+          authMode: stated.authMode ?? "external",
+          session: withCanonicalUser(stated),
+        },
+        authenticatedAt,
+      );
     }
     const { client, schema } = this.getClientAndSchema(source);
     this.enableBackendSyncIfConfigured(client);
@@ -1561,6 +1687,11 @@ export class JazzContext {
    */
   needsServer(): boolean {
     return this.coreSource.needsServer();
+  }
+
+  /** @internal `user`'s sessions so far were ended (see {@link BackendRuntimeSource.stopSharingUser}). */
+  userSessionsEnded(user: { issuer: string; subject: string }): void {
+    this.coreSource.stopSharingUser(user);
   }
 
   /** @internal How many users' connections are open now. */

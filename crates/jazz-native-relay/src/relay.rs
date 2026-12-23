@@ -3413,11 +3413,10 @@ async fn bridge_connection(
                     message: format!("native relay socket terminated: {error}"),
                 }
             }
-            // Not reached: the native transport reports a server's wire error
-            // only before hello, as a failed connect. Were an admitted link to
-            // end with one, the link would classify it as admitted.
+            // The server ended the session it admitted: the next attempt has
+            // the backend say who is signed in now.
             NativeTransportTerminal::Failed(NativeTransportError::Wire(error)) => {
-                LinkFailure::from_wire_error(&error, true)
+                LinkFailure::Network(format!("native relay socket terminated: {}", error.message))
             }
             NativeTransportTerminal::Failed(
                 NativeTransportError::Terminal(error) | NativeTransportError::Retryable(error),

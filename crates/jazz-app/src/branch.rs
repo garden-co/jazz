@@ -323,8 +323,8 @@ impl OnBranch {
         let opts = read_opts(&query, tier);
         let query = query.into_untyped()?;
         let implementations = self.jazz.info.implementations.clone();
-        self.with_branch(move |client| async move {
-            let rows = client.query_with_opts(query, opts).await?;
+        let rows = self.jazz.rows(query, opts, Some(&self.view)).await?;
+        self.with_branch(move |_| async move {
             rows.into_iter()
                 .map(|row| decode_result::<T>(row, &implementations))
                 .collect()

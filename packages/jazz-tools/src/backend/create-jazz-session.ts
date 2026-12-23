@@ -1035,6 +1035,7 @@ export async function openJazzSession(
       serverDemand.set(backendClient, {
         needsServer: () => context.needsServer(),
         onServerDemand: (listener) => context.onServerDemand(listener),
+        userSessionsEnded: (user) => context.userSessionsEnded(user),
       });
       return backendClient;
     },
@@ -1076,7 +1077,11 @@ export async function openJazzSession(
 
 const serverDemand = new WeakMap<
   object,
-  { needsServer(): boolean; onServerDemand(listener: () => void): () => void }
+  {
+    needsServer(): boolean;
+    onServerDemand(listener: () => void): () => void;
+    userSessionsEnded(user: { issuer: string; subject: string }): void;
+  }
 >();
 
 /**
@@ -1099,4 +1104,15 @@ export function onBackendServerDemand(client: JazzClient, listener: () => void):
   const demand = serverDemand.get(client);
   if (!demand) throw new Error("onBackendServerDemand: not a backend client");
   return demand.onServerDemand(listener);
+}
+
+/**
+ * The server ended `user`'s sessions so far: a backend client's next
+ * `forUser` for them opens another connection. Not part of the public API.
+ */
+export function backendUserSessionsEnded(
+  client: JazzClient,
+  user: { issuer: string; subject: string },
+): void {
+  serverDemand.get(client)?.userSessionsEnded(user);
 }

@@ -20,10 +20,10 @@ use std::future::Future;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use guarded::{NewNote, notes};
+use guarded::{NewNote, Note, NoteUpdate, notes};
 use jazz_app_support::{
-    AppFiles, AppId, Auth, Backend, Config, DurabilityTier, Error, Jazz, ObjectId, ReadTier,
-    Storage, TokenReason, UserConnectionLimitKind, UserConnections, confirm_users_write,
+    Advice, AppFiles, AppId, Auth, Backend, Config, DurabilityTier, Error, Jazz, ObjectId,
+    ReadTier, Storage, TokenReason, UserConnectionLimitKind, UserConnections, confirm_users_write,
 };
 use jazz_server::JazzServer;
 
@@ -46,7 +46,7 @@ struct World {
     a: Jazz,
     b: Jazz,
     backend: Jazz,
-    _server: JazzServer,
+    server: JazzServer,
 }
 
 impl World {
@@ -88,7 +88,7 @@ impl World {
             a,
             b,
             backend,
-            _server: server,
+            server,
         }
     }
 
@@ -498,5 +498,152 @@ async fn a_write_that_takes_long_holds_up_other_users_reads_only_so_long() {
     assert_eq!(read.expect("the read goes ahead"), [""; 0]);
     assert_eq!(job.sync_status().pending_uploads, 1);
     world.relay.kick();
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_streamed_write_keeps_its_connection_while_it_takes_in_its_source() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(SOON)).await;
+    let as_a = acting_for(&job, "a").await;
+    let as_b = acting_for(&job, "b").await;
+    let (chunks, source) = futures::channel::mpsc::unbounded::<Result<Vec<u8>, String>>();
+    chunks.unbounded_send(Ok(b"first, ".to_vec())).unwrap();
+    let new = NewNote::new(owner(&world.a), "");
+    let written = tokio::spawn({
+        let as_a = as_a.clone();
+        async move { as_a.insert_streaming(new, notes::body(), source).await }
+    });
+    // B's connection opens later, and has closed for being idle.
+    until("the stream started", async || chunks.is_empty()).await;
+    bodies(&as_b).await;
+    until("B's closed", async || open(&job).await <= 1).await;
+    assert_eq!(open(&job).await, 1);
+    chunks.unbounded_send(Ok(b"last".to_vec())).unwrap();
+    drop(chunks);
+    written.await.unwrap().unwrap();
+    as_a.wait_for_sync().await.unwrap();
+    assert_eq!(bodies(&world.a).await, ["first, last"]);
+    world.end(job).await;
+}
+
+/// `jazz.revokeUser`, as the main backend asks the core for it.
+async fn end_sessions(world: &World, user: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let answer = jazz_native_transport::http_client_builder()
+        .build()
+        .unwrap()
+        .post(format!(
+            "{}/apps/{}/admin/accounts/revoke-sessions",
+            world.server.base_url(),
+            world.app
+        ))
+        .header("X-Jazz-Admin-Secret", world.server.admin_secret())
+        .json(&serde_json::json!({
+            "identity": { "issuer": relay::BACKEND_ISSUER, "subject": user },
+            "revokedBefore": u64::try_from(now.unwrap().as_millis()).unwrap(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(answer.status().is_success(), "{}", answer.status());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_sign_in_goes_on_whatever_older_handles_did() {
+    for idle in [SOON, LONG] {
+        let world = World::start().await;
+        let job = world.job(UserConnections::default().idle(idle)).await;
+        let own = owner(&world.a);
+        let older = acting_for(&job, "a").await;
+        older.insert(NewNote::new(own, "one")).await.unwrap();
+        older.wait_for_sync().await.unwrap();
+        if idle == SOON {
+            until("closed", async || open(&job).await == 0).await;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        end_sessions(&world, "a").await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let refused =
+            tokio::spawn(async move { older.all_with(notes::query(), ReadTier::Remote).await });
+        let newer = acting_for(&job, "a").await;
+        assert_eq!(bodies(&newer).await, ["one"]);
+        assert!(refused.await.unwrap().is_err());
+        newer.insert(NewNote::new(own, "two")).await.unwrap();
+        newer.wait_for_sync().await.unwrap();
+        assert_eq!(bodies(&newer).await, ["one", "two"]);
+        world.end(job).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn advises_on_a_row_the_user_has_not_read() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default()).await;
+    let durable = world.a.durable(DurabilityTier::GlobalServer);
+    let note = durable
+        .insert(NewNote::new(owner(&world.a), "one"))
+        .await
+        .unwrap();
+    let change = || NoteUpdate {
+        body: Some("changed".to_owned()),
+        ..NoteUpdate::default()
+    };
+    let as_a = acting_for(&job, "a").await;
+    assert_eq!(
+        as_a.can_update(note.id, change()).await.unwrap(),
+        Advice::Allowed
+    );
+    let as_b = acting_for(&job, "b").await;
+    let missing = ObjectId::new();
+    for row in [note.id, missing] {
+        assert_eq!(
+            as_b.can_update(row, change()).await.unwrap(),
+            Advice::Denied
+        );
+        assert_eq!(as_b.can_delete::<Note>(row).await.unwrap(), Advice::Denied);
+    }
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_sign_in_hears_of_writes_that_never_arrived() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(LONG)).await;
+    let older = acting_for(&job, "a").await;
+    bodies(&older).await;
+    let delay = world.relay.upload_delay();
+    // Longer than the test: it never arrives.
+    delay(LONG);
+    let note = NewNote::new(owner(&world.a), "one");
+    older.insert(note).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    end_sessions(&world, "a").await;
+    delay(Duration::ZERO);
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let newer = acting_for(&job, "a").await;
+    assert_eq!(bodies(&newer).await, [""; 0]);
+    assert!(newer.wait_for_sync().await.is_err());
+    newer.wait_for_sync().await.unwrap();
+    world.end(job).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_an_older_handle_opens_again_is_its_own() {
+    let world = World::start().await;
+    let job = world.job(UserConnections::default().idle(SOON)).await;
+    let older = acting_for(&job, "a").await;
+    bodies(&older).await;
+    until("closed", async || open(&job).await == 0).await;
+    // Signed in later than that, by the clock.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let newer = acting_for(&job, "a").await;
+    let mut live = older.subscribe(notes::query()).await.unwrap();
+    live.next().await.unwrap().unwrap();
+    assert_eq!(open(&job).await, 1);
+    let mut newer_live = newer.subscribe(notes::query()).await.unwrap();
+    newer_live.next().await.unwrap().unwrap();
+    assert_eq!(open(&job).await, 2);
+    drop((live, newer_live));
     world.end(job).await;
 }

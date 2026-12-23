@@ -728,11 +728,7 @@ impl ActsFor {
         // `serde_json` keeps an object's keys sorted, unless a crate of the
         // app turns `preserve_order` on: then two orders are two stores.
         let key = serde_json::to_string(&session).unwrap_or_default();
-        let since_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            });
+        let since_ms = now_ms();
         Self {
             session,
             key,
@@ -745,6 +741,8 @@ impl ActsFor {
 struct UserClient {
     client: JazzClient,
     user: String,
+    /// The user's key ([`ActsFor`]), and what its handles find it by.
+    of: String,
     key: RefCell<String>,
     since_ms: u64,
     /// The refusals of its credential seen so far.
@@ -783,6 +781,7 @@ impl Connection for UserClient {
         // From here on the user's handles open another.
         with(|users| {
             users.forget(&self);
+            users.note_closed(&self.of);
             let last = self.client.upload_status();
             let mut settled = users.settled.borrow_mut();
             *settled = Some(match settled.take() {
@@ -795,7 +794,7 @@ impl Connection for UserClient {
             // still asks for it.
             crate::lifecycle::report(self.client.take_mutation_errors());
             let refusals = self.client.take_unreported_refusals().await;
-            with(|users| users.keep_refusals(&self.key.borrow(), refusals));
+            with(|users| users.keep_refusals(&self.of, refusals));
             if let Err(error) = self.client.clone().shutdown().await {
                 tracing::warn!(%error, "jazz: closing a user's idle client failed");
             }
@@ -848,6 +847,9 @@ pub(crate) struct Users {
     /// Users whose session the server refused for good, and how new that
     /// session was: only a newer one shares a client with later handles.
     refused: RefCell<HashMap<String, u64>>,
+    /// When each user's client last closed while idle: handles from before
+    /// open one for their own sign-in, which no later one shares.
+    closed: RefCell<HashMap<String, u64>>,
     /// Renews the trusted client's credential.
     renew: Box<dyn Fn()>,
     /// When a refused credential may be renewed again, and the wait after.
@@ -875,6 +877,7 @@ pub(crate) fn start(main: &JazzClient, options: UserConnections, renew: Box<dyn 
         settled: RefCell::default(),
         refused_writes: RefCell::default(),
         refused: RefCell::default(),
+        closed: RefCell::default(),
         renew,
         renewals: Cell::new((None, RENEW_AGAIN)),
     });
@@ -1120,9 +1123,33 @@ impl Users {
     /// good keeps the client that was refused: a newer sign-in's is another.
     fn key(&self, user: &ActsFor) -> String {
         match self.refused.borrow().get(&user.key) {
-            Some(refused) if user.since_ms <= *refused => refused_key(&user.key),
+            Some(refused) if user.since_ms <= *refused => return refused_key(&user.key),
+            _ => {}
+        }
+        match self.closed.borrow().get(&user.key) {
+            Some(closed) if user.since_ms <= *closed => {
+                format!("{}{REOPENED}{}", user.key, user.since_ms)
+            }
             _ => user.key.clone(),
         }
+    }
+
+    fn note_closed(&self, key: &str) {
+        let mut closed = self.closed.borrow_mut();
+        if closed.len() >= CLOSED_USERS_MAX {
+            closed.clear();
+        }
+        closed.insert(key.to_owned(), now_ms());
+    }
+
+    /// Whether the server refused the session `user`'s handle shared, but
+    /// not one as new as its own: its next call opens another.
+    fn moved_on(&self, user: &ActsFor) -> bool {
+        self.check_refusals();
+        let refused = self.refused.borrow();
+        refused
+            .get(&user.key)
+            .is_some_and(|refused| user.since_ms > *refused)
     }
 
     async fn open(self: &Rc<Self>, user: &Arc<ActsFor>) -> Result<JazzClient> {
@@ -1146,13 +1173,14 @@ impl Users {
                         user.since_ms,
                         turn,
                         DEFAULT_FIRST_LOAD_REMOTE_WAIT,
-                        self.take_refusals(&key),
+                        self.take_refusals(&user.key),
                     )
                     .await?;
                 client.track_mutation_errors();
                 client.read_after(writes_elsewhere(self, Some(id)));
                 let user = Rc::new(UserClient {
                     client,
+                    of: user.key.clone(),
                     user: format!("{}\0{}", user.session.issuer, user.session.user_id),
                     key: RefCell::new(key.clone()),
                     since_ms: user.since_ms,
@@ -1181,7 +1209,12 @@ impl Users {
     }
 
     fn forget(&self, user: &UserClient) {
-        self.clients.borrow_mut().remove(&*user.key.borrow());
+        let mut clients = self.clients.borrow_mut();
+        let key = user.key.borrow();
+        let held = clients.get(&*key).and_then(|(_, opening)| opening.get());
+        if held.is_some_and(|held| std::ptr::eq(&**held, user)) {
+            clients.remove(&*key);
+        }
     }
 
     fn keep_refusals(&self, key: &str, refusals: Refusals) {
@@ -1262,13 +1295,33 @@ impl Users {
         let Some(open) = clients.remove(&key) else {
             return;
         };
-        self.refused.borrow_mut().insert(key.clone(), user.since_ms);
-        clients.insert(refused_key(&key), open);
-        user.key.replace(refused_key(&key));
+        let mut refused = self.refused.borrow_mut();
+        let newest = refused.entry(user.of.clone()).or_default();
+        *newest = user.since_ms.max(*newest);
+        clients.insert(refused_key(&user.of), open);
+        user.key.replace(refused_key(&user.of));
+        // A later handle's wait asks its own client, which doesn't know them.
+        self.keep_refusals(&user.of, user.client.unsent_writes());
     }
 }
 
 const REFUSED: &str = "\0refused";
+const REOPENED: &str = "\0reopened";
+/// How many users' [`Users::closed`] is kept.
+const CLOSED_USERS_MAX: usize = 10_000;
+
+/// Whether to make a read of `user`'s that failed again (see
+/// [`Users::moved_on`]).
+pub(crate) fn moved_on(user: &ActsFor) -> bool {
+    with(|users| users.moved_on(user)).unwrap_or(false)
+}
+
+fn now_ms() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| {
+        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+    })
+}
 
 fn refused_key(key: &str) -> String {
     format!("{key}{REFUSED}")

@@ -97,6 +97,12 @@ async function world(userConnections: HostedClientConfig["userConnections"], mor
   return { jazz, admin: admin.db, client, alice, bob, note, as };
 }
 
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => (open = resolve));
+  return { open, opened };
+}
+
 const storeOf = (db: Db) => (db as any).coreSource.currentRuntime as object | undefined;
 /** Until `db`'s connection and store closed while idle. */
 const closed = (db: Db) =>
@@ -208,6 +214,81 @@ describe("a user's own connection", () => {
     expect(await client.db.all(app.notes)).toHaveLength(2);
   });
 
+  it("states the claims as JSON, and is shared by calls that state the same", async () => {
+    const { client } = await world({});
+    const store = async (more: Record<string, unknown>) =>
+      storeOf(await client.forUser({ userId: "alice", claims: { room: "a", ...more } }));
+    const [one, two] = [new Date(1), new Date(2)];
+    const stated = [
+      { until: one },
+      { until: two },
+      { until: [] },
+      { until: {} },
+      { until: [["a", 1]] },
+      { until: { a: 1 } },
+      { until: ["object", [["a", 1]]] },
+      { until: "1" },
+      { until: 1 },
+      { until: null },
+      {},
+    ];
+    const stores = [];
+    for (const claims of stated) stores.push(await store(claims));
+    expect(new Set(stores).size).toBe(stated.length);
+    expect(await store({ until: one.toJSON() })).toBe(stores[0]);
+    expect(await store({ until: undefined })).toBe(stores.at(-1));
+    await expect(store({ until: 1n })).rejects.toThrow(/bigint/);
+  });
+
+  it("goes on for a `forUser` made after `revokeUser`, whatever older handles did", async () => {
+    const { jazz, alice, note, as } = await world({ idleMs: 1 });
+    const tick = async () => {
+      const before = Date.now();
+      await expect.poll(() => Date.now(), { interval: 1 }).toBeGreaterThan(before);
+    };
+    const older = await as("alice");
+    await older.insert(app.notes, note(alice, "mine")).wait(GLOBAL);
+    await closed(older);
+    await tick();
+    await jazz.revokeUser("alice");
+    await tick();
+    // The older handle's connection opens again, and is refused.
+    const refused = older.all(app.notes).catch((error: unknown) => error);
+    const fresh = await as("alice");
+    await fresh.insert(app.notes, note(alice, "more")).wait(GLOBAL);
+    expect(await titles(fresh)).toEqual(["mine", "more"]);
+    expect(String(await refused)).toMatch(/revokeUser/);
+  });
+
+  it("a newer handle on a connection the server ended gets another", async () => {
+    const { jazz, alice, note, as } = await world({});
+    const [older, newer] = [await as("alice"), await as("alice")];
+    expect(storeOf(newer)).toBe(storeOf(older));
+    await older.insert(app.notes, note(alice, "mine")).wait(GLOBAL);
+    await jazz.revokeUser("alice");
+    // Signed in after it, on a connection that opened before.
+    (newer as any).authenticatedAt = Date.now() + 1;
+    expect(await titles(newer)).toEqual(["mine"]);
+    await newer.insert(app.notes, note(alice, "more")).wait(GLOBAL);
+    await expect(older.all(app.notes)).rejects.toThrow(/revokeUser/);
+    expect(await titles(newer)).toEqual(["mine", "more"]);
+  });
+
+  it("advises on a row the user hasn't read", async () => {
+    const { admin, alice, bob, note, as } = await world({});
+    const { id } = await admin.insert(app.notes, note(alice, "mine")).wait(GLOBAL);
+    const missing = crypto.randomUUID();
+    const change = { title: "changed" };
+    expect(await (await as("alice")).canUpdate(app.notes, id, change)).toBe("allowed");
+    expect(await (await as("alice", "b")).canUpdate(app.notes, id, change)).toBe("denied");
+    const db = await as("bob");
+    expect(bob).not.toBe(alice);
+    for (const row of [id, missing]) {
+      expect(await db.canUpdate(app.notes, row, change)).toBe("denied");
+      expect(await db.canDelete(app.notes, row)).toBe("denied");
+    }
+  });
+
   it("keeps a user's transaction apart from backend work inside it", async () => {
     const { admin, client, alice, note, as } = await world({});
     const db = await as("alice");
@@ -253,6 +334,53 @@ describe("a connection that closed while idle", () => {
     await expect(accepted.wait(GLOBAL)).resolves.toMatchObject({ title: "mine" });
     await expect(refused.wait(GLOBAL)).rejects.toMatchObject({ code: "permission_denied" });
     expect(refusedEvents).toEqual(["permission_denied"]);
+  });
+
+  it("stays open while a streamed write takes in its source", async () => {
+    const { admin, alice, note, as } = await world({ idleMs: 1 });
+    const [db, other] = [await as("alice"), await as("bob")];
+    const { owner, room } = note(alice, "");
+    const rest = gate();
+    const written = db.insertStreaming(app.notes, {
+      owner,
+      room,
+      title: (async function* () {
+        yield "first, ";
+        await rest.opened;
+        yield "last";
+      })(),
+    });
+    const store = storeOf(db);
+    // Another user's, opened later, has closed for being idle.
+    await other.all(app.notes);
+    await closed(other);
+    expect(storeOf(db)).toBe(store);
+    rest.open();
+    await (await written).wait(GLOBAL);
+    expect((await admin.all(app.notes)).map((row) => row.title)).toEqual(["first, last"]);
+  });
+
+  it("never reports a write that ended after it closed as saved", async () => {
+    const { admin, alice, note, as } = await world({});
+    const db = await as("alice");
+    const { owner, room } = note(alice, "");
+    const [reading, rest] = [gate(), gate()];
+    const written = db.insertStreaming(app.notes, {
+      owner,
+      room,
+      title: (async function* () {
+        yield "first, ";
+        reading.open();
+        await rest.opened;
+        yield "last";
+      })(),
+    });
+    await reading.opened;
+    const closing = (db as any).coreSource.close();
+    rest.open();
+    await expect(written.then((write) => write.wait(GLOBAL))).rejects.toThrow();
+    await closing;
+    expect(await admin.all(app.notes)).toEqual([]);
   });
 
   it("stays open while a live read or a transaction uses it", async () => {
@@ -399,6 +527,28 @@ describe("at the connection limit", () => {
       max: 1,
       setting: "userConnections.maxPerUser",
     });
+  });
+
+  it("a streamed write keeps its place while it takes in its source", async () => {
+    const { admin, alice, note, as } = await world({ max: 1, waitMs: 1 });
+    const [db, other] = [await as("alice"), await as("bob")];
+    const [reading, rest] = [gate(), gate()];
+    const written = db.insertStreaming(app.notes, {
+      ...note(alice, ""),
+      title: (async function* () {
+        reading.open();
+        await rest.opened;
+        yield "streamed";
+      })(),
+    });
+    await reading.opened;
+    expect((db as any).coreSource.carries()).toBe("writes");
+    await expect(other.all(app.notes, { tier: "remote" })).rejects.toSatisfy(
+      isUserConnectionLimitError,
+    );
+    rest.open();
+    await (await written).wait(GLOBAL);
+    expect((await admin.all(app.notes)).map((row) => row.title)).toEqual(["streamed"]);
   });
 
   it("a live read's `onError` gets the failure", async () => {

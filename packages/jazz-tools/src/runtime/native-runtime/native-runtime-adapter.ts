@@ -2571,6 +2571,11 @@ export class NativeRuntimeAdapter implements Runtime {
     return this.finishInsert(table, suppliedRowId ?? write.rowId, values, write);
   }
 
+  /** @internal Whether a streamed write is still taking in its source. */
+  streaming(): boolean {
+    return this.ownerRuntime.pendingStreamingMutations.size > 0;
+  }
+
   async streamingMutation(
     mutation: StreamingMutationKind,
     table: string,

@@ -1605,8 +1605,10 @@ const LOAD_ROW_WAIT_MS = 10_000;
  * replica holds it before a write stages against it. The read waits for the
  * server at most {@link LOAD_ROW_WAIT_MS}: offline, it finds no row and the
  * update fails instead of hanging, with the writes queued behind it.
+ *
+ * @internal
  */
-function loadRow(
+export function loadRow(
   client: JazzClient,
   table: TableProxy<any, any>,
   id: string,
@@ -2633,7 +2635,8 @@ export type DbPhase = "open" | "closing" | "closed";
 
 export class Db {
   private config: DbConfig;
-  private readonly runtimeSource: AnyRuntimeSource;
+  /** @internal */
+  protected runtimeSource: AnyRuntimeSource;
   private readonly authStateStore;
   private connection: ConnectionManager;
   private _localFirstSecret: string | null = null;

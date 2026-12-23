@@ -225,6 +225,8 @@ export interface Runtime {
   lastLinkFailure?(): LinkFailure | null;
   /** @internal Observe changes of the link status or the upload status. */
   onSyncStatusChange?(listener: () => void, signal: AbortSignal): void;
+  /** @internal Whether a streamed write is still taking in its source. */
+  streaming?(): boolean;
   /** @internal Construct a provisional row without staging or accepting a write. */
   previewInsert?(table: string, values: InsertValues, objectId?: string): Row;
   insert(
@@ -1451,6 +1453,8 @@ export class JazzClient {
   private turn: ConnectionTurn | undefined;
   /** Set once the client closed with every write decided: what the server refused. */
   private refusedWrites: ReadonlyMap<TxId, Error> | undefined;
+  /** Writes committed once it was shutting down: the server never decided them. */
+  private readonly lateWrites = new Set<TxId>();
 
   /** @internal Wait for `turn` before work that needs the server. */
   takeTurns(turn: ConnectionTurn): void {
@@ -1502,12 +1506,16 @@ export class JazzClient {
 
   /** @internal Whether closing this client now would cut off work on it. */
   busy(): boolean {
-    return this.reads > 0 || this.needsServer();
+    return this.reads > 0 || this.runtime.streaming?.() === true || this.needsServer();
   }
 
   /** @internal The work the connection carries now that is hardest to interrupt. */
   carries(): "writes" | "live reads" | "reads" | "nothing" {
-    if (this.transactionPreparations.size > 0 || (this.runtime.uploadStatus?.().pending ?? 0) > 0)
+    if (
+      this.transactionPreparations.size > 0 ||
+      this.runtime.streaming?.() ||
+      (this.runtime.uploadStatus?.().pending ?? 0) > 0
+    )
       return "writes";
     if (this.activeSubscriptionReleases.size > 0) return "live reads";
     return this.admittedReads > 0 ? "reads" : "nothing";
@@ -1808,9 +1816,18 @@ export class JazzClient {
     txId: T,
     writer?: { session?: Session; attribution?: string },
   ): T {
-    // A committed write is on its way to the server.
-    this.serverDemanded();
-    this.turn?.request(true);
+    if (this.refusedWrites) {
+      if (typeof txId === "string") this.lateWrites.add(txId);
+      else
+        txId.then(
+          (committed) => this.lateWrites.add(committed),
+          () => undefined,
+        );
+    } else {
+      // A committed write is on its way to the server.
+      this.serverDemanded();
+      this.turn?.request(true);
+    }
     const observer = this.committedWriteObserver;
     if (!observer) return txId;
     const session = writer?.session;
@@ -2934,8 +2951,11 @@ export class JazzClient {
   ): Promise<void> {
     validateWriteWaitTimeout(timeoutMs);
     if (this.refusedWrites) {
-      const refused = this.refusedWrites.get(await txId);
+      const committed = await txId;
+      const refused = this.refusedWrites.get(committed);
       if (refused) throw refused;
+      if (this.lateWrites.has(committed))
+        throw new Error("The write didn't reach the server: its connection had closed");
       await ready;
       return;
     }
