@@ -37,10 +37,10 @@ inclusive ranges of the store's commit seqs.
 The row `_jazz_meta (k = 'pending_versions.v1', v)`. `v` is a BLOB of 24-byte
 entries by strictly ascending tx:
 
-| Bytes | Content |
-| --- | --- |
-| 0–7 | a local tx, u64, big endian |
-| 8–23 | the id of a schema version |
+| Bytes | Content                     |
+| ----- | --------------------------- |
+| 0–7   | a local tx, u64, big endian |
+| 8–23  | the id of a schema version  |
 
 Pending commits from an entry's tx up to the next entry's were made under its
 version. The row is written in the transaction that stores a pending commit,
