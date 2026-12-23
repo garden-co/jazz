@@ -8564,15 +8564,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     let placeholders: Vec<String> = (1..=size).map(|i| format!("?{i}")).collect();
                     format!("id IN ({})", placeholders.join(", "))
                 }
-                (2, _) => {
-                    let terms: Vec<String> = (0..size)
-                        .map(|i| {
-                            let at = 2 * i;
-                            format!("(id = ?{} AND +_clock = ?{})", at + 1, at + 2)
-                        })
-                        .collect();
-                    terms.join(" OR ")
-                }
+                (2, _) => versions_filter(size),
                 _ => unreachable!("a key binds a row id or a version"),
             };
             let last = chunk.last().expect("a chunk is never empty");
@@ -24298,6 +24290,20 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 }
 
+/// A filter matching any of `count` versions, each bound as a row id and a
+/// `_clock`. The terms nest in halves: SQLite recurses once per level of an
+/// expression, and a flat chain of 512 terms can overflow the small stack
+/// of a Safari worker.
+fn versions_filter(count: usize) -> String {
+    let terms: Vec<String> = (0..count)
+        .map(|i| {
+            let at = 2 * i;
+            format!("(id = ?{} AND +_clock = ?{})", at + 1, at + 2)
+        })
+        .collect();
+    crate::compile::or(&terms)
+}
+
 #[cfg(test)]
 mod tests {
     /// Alice's read may reach its deadline before the host arms it. Test
@@ -24350,6 +24356,74 @@ mod tests {
         let decoded: super::CatalogueVersion = postcard::from_bytes(&bytes).unwrap();
         assert!(matches!(decoded.schema, super::CatalogueSchema::Known(_)));
         assert_eq!(decoded, version);
+    }
+
+    /// The lookup of many row versions reads the same rows by the same
+    /// primary-key searches as a flat `OR` chain, from an expression that
+    /// stays shallow however many versions it names. A catch-up only shows
+    /// a deep one as a stack overflow on Safari, so this checks the SQL
+    /// itself, against SQLite's own depth limit.
+    #[test]
+    fn a_lookup_of_many_versions_stays_shallow_and_searches_by_key() {
+        use rusqlite::limits::Limit;
+        const LOOKUP: &str = "SELECT id, _clock FROM \
+             (SELECT * FROM t__h WHERE (_state & 4) = 0) WHERE ";
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t__h (id BLOB NOT NULL, _branch BLOB NOT NULL, _clock INTEGER NOT NULL, \
+             _writer BLOB NOT NULL, _state INTEGER NOT NULL, \
+             PRIMARY KEY (id, _branch, _clock, _writer)) WITHOUT ROWID; \
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 2399) \
+             INSERT INTO t__h SELECT CAST(printf('%016d', i / 4) AS BLOB), x'', i % 4, x'', 0 FROM n;",
+        )
+        .unwrap();
+        let read = |filter: &str, count: usize| -> Vec<(Vec<u8>, i64)> {
+            let mut statement = conn.prepare(&format!("{LOOKUP}{filter}")).unwrap();
+            for i in 0..count {
+                let id = format!("{i:016}").into_bytes();
+                statement.raw_bind_parameter(2 * i + 1, id).unwrap();
+                statement
+                    .raw_bind_parameter(2 * i + 2, (i % 4) as i64)
+                    .unwrap();
+            }
+            let mut rows = statement.raw_query();
+            let mut found = Vec::new();
+            while let Some(row) = rows.next().unwrap() {
+                found.push((row.get(0).unwrap(), row.get(1).unwrap()));
+            }
+            found.sort();
+            found
+        };
+        for count in [1, 8, 50, 64, 65, 512] {
+            let flat: Vec<String> = (0..count)
+                .map(|i| format!("(id = ?{} AND +_clock = ?{})", 2 * i + 1, 2 * i + 2))
+                .collect();
+            let expected = read(&flat.join(" OR "), count);
+            assert_eq!(expected.len(), count);
+
+            let filter = super::versions_filter(count);
+            let default = conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 48).unwrap();
+            assert_eq!(read(&filter, count), expected, "{count} versions");
+            let mut plan = Vec::<String>::new();
+            let mut explain = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {LOOKUP}{filter}"))
+                .unwrap();
+            let mut steps = explain.raw_query();
+            while let Some(step) = steps.next().unwrap() {
+                plan.push(step.get("detail").unwrap());
+            }
+            conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, default)
+                .unwrap();
+            let searches = plan
+                .iter()
+                .filter(|step| *step == "SEARCH t__h USING PRIMARY KEY (id=?)")
+                .count();
+            assert_eq!(searches, count, "{plan:?}");
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{plan:?}"
+            );
+        }
     }
 
     /// Pulls a chunk store fails while a wait is on share that wait; each
