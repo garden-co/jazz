@@ -15395,6 +15395,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         };
                         if let Err(error) = &result {
                             let origins = inner.relayed_origins(tx)?;
+                            // The keys this store's own commit rested on are
+                            // out of use from here on, before the next write
+                            // is sealed.
+                            #[cfg(feature = "e2ee-client")]
+                            if !relayed
+                                && origins.is_empty()
+                                && let Some(hooks) = inner.e2ee_hooks()
+                            {
+                                let ops = pending::ops(&inner.conn, "_jazz_pending", tx).await?;
+                                hooks.transaction_refused(&ops, error);
+                            }
                             // The originating store keeps its own refused
                             // payload, for a host that reports refusals,
                             // until the host has (INV-TX-9). A relay keeps
