@@ -46,7 +46,16 @@ function localJazzToolsPlugin(authoring: string): Plugin {
   return {
     name: "local-jazz-tools",
     setup(build) {
-      build.onResolve({ filter: /^jazz-tools$/ }, () => ({ path: authoring, external: true }));
+      build.onResolve({ filter: /^jazz-tools$/ }, ({ kind }) =>
+        // The bundle is ESM, which has no `require`: one in a CommonJS module
+        // the schema uses gets a module that imports the DSL.
+        kind.startsWith("require")
+          ? { path: "jazz-tools", namespace: "jazz-tools-required" }
+          : { path: authoring, external: true },
+      );
+      build.onLoad({ filter: /.*/, namespace: "jazz-tools-required" }, () => ({
+        contents: 'export * from "jazz-tools";',
+      }));
       build.onResolve({ filter: /^file:\/\// }, (args) => ({ path: fileURLToPath(args.path) }));
     },
   };
