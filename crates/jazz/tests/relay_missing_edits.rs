@@ -17,6 +17,7 @@ use jazz::tools::{
     ColumnDescriptor, ColumnMergeStrategy, ColumnType, RowDescriptor, Schema, TableName,
     TableSchema,
 };
+use jazz::tx::DurabilityTier;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -236,11 +237,13 @@ fn edits_wait_for_the_one_they_were_made_on() {
 }
 
 /// Bob's tab is gone for good. Alice's edits on top of his are refused once
-/// the wait is over, and she hears of each once; what she wrote after them
-/// lands.
+/// the wait is over: she hears of each once, and waiting for one reports it.
+/// What she wrote after them lands.
 #[test]
 fn edits_on_one_that_never_returns_are_refused_and_told() {
     let net = lose_bobs_edit(Duration::from_millis(50), three_edits);
+    let refused = net.alice.pending_upload_txs("docs", net.row).unwrap();
+    let landed = net.alice.pending_upload_txs("docs", net.other).unwrap();
     net.go_online();
     connect(&net.alice, &net.worker);
     pump(&[&net.alice, &net.worker, &net.server]);
@@ -249,6 +252,12 @@ fn edits_on_one_that_never_returns_are_refused_and_told() {
 
     assert_eq!(net.alice.take_upstream_rejections().len(), 2);
     assert_eq!(net.alice.pending_upload_count(), 0);
+    let wait = |tx| block_on(net.alice.wait_for_transaction(tx, DurabilityTier::Global));
+    assert_eq!(refused.len(), 2);
+    for tx in refused {
+        assert!(wait(tx).is_err());
+    }
+    assert!(landed.into_iter().all(|tx| wait(tx).is_ok()));
     assert_eq!(
         read(&net.server, net.row),
         doc("doc", "one\ntwo carol\nthree\n", 1)
