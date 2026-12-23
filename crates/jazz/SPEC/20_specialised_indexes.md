@@ -389,11 +389,12 @@ coordinates out of range; a radius over 1000 km; `search` on a history read
 or a branch view with a base (not supported yet).
 
 **Cuts.** An index holds shadow rows for the current rows only, so a search
-reads the current rows. A search under an explicit cut, a snapshot, a read
-as of a position, or a `Remote` read of settled rows (`settled_only`), is
-refused: "index search at Remote tier or as of a cut is not supported yet"
-(cut-consistent search: jazz#6037). A client refuses it before asking the
-server, so no cap's refusal comes first. A replica may also cut a live read
+reads the current rows. A search under an explicit cut, a snapshot or a read
+as of a position, is refused: "index search at Remote tier or as of a cut is
+not supported yet" (cut-consistent search: jazz#6037). A client refuses it
+before asking the server, so no cap's refusal comes first. A one-shot `Remote`
+search is the server's to evaluate, over its current rows (20.9); a live one,
+or one in a transaction, is refused by name. A replica may also cut a live read
 back to what its upstream has settled for it, while another writer's versions
 are in flight (8.4). That cut is the replica's own, not the reader's: a
 search drops it and reads the current rows, its own pending writes
@@ -595,8 +596,13 @@ A query using an index runs at its requested tier:
 - `LocalFirst` searches the replica at once and the authority in parallel;
   rows the authority sends are indexed on arrival and appear in the local
   result by their score, which equals the authority's.
-- `Remote`, which would read settled rows, is refused for searches for now
-  (20.4, cuts).
+- A one-shot `Remote` search is evaluated by the authority alone, over its
+  current rows. Its answer lists the matching rows in result order, and the
+  client returns the versions of those rows that the answer settled, in that
+  order and in the query's window. It scores nothing itself, since its own
+  index also holds its pending writes. A relay asked for one serves the rows
+  its upstream listed in the same way. Live, or in a transaction, `Remote` is
+  refused for searches for now.
 
 **Server-only indexes** are not supported yet: a declaration with
 `"serverOnly": true` is refused (20.1). A client re-evaluates every query
@@ -839,8 +845,9 @@ These are `Reason`s (`index_server_only`,
 `index_declaration_mismatch`, `search_query_too_long`, `search_too_broad`)
 on code `query`, except `index_building`, which is `backpressure` (retry
 later). An unknown index (`UnknownIndex`), a misplaced search and the other
-validation errors are query errors naming the table and index. A search at
-`Remote` tier or as of a cut is refused as not supported yet (20.4).
+validation errors are query errors naming the table and index. A search as
+of a cut, and a live or transactional one at `Remote` tier, is refused as not
+supported yet (20.4).
 
 ## 20.12 Costs
 
