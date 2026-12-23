@@ -1,48 +1,132 @@
 name: iOS WebKit IndexedDB receipt
-
-# This is intentionally an on-demand compatibility receipt, not ordinary PR
-# CI. Playwright WebKit exercises the production IndexedDB adapter in a fresh
-# ephemeral browser context on macOS, but it cannot place Mobile Safari itself
-# into Private Browsing mode. A passing run therefore proves our WebKit-facing
-# IndexedDB open/reopen contract, while a real iOS private-tab check remains
-# the final acceptance step for #2430.
+# EXPERIMENT ONLY (never merged): browser suites and benchmarks, binaryen 117 against 130.
 on:
   workflow_dispatch:
-    inputs:
-      ref:
-        description: "Git ref to exercise (normally the release candidate)"
-        required: false
-        default: ""
-        type: string
-
 permissions:
   contents: read
-
+  packages: read
 env:
-  # setup-build uses this to bind rust-cache and sticky-disk keys to this
-  # repository. This receipt is dispatch-only, so it must never inherit a
-  # caller-controlled fork identifier.
   CACHE_SCOPE_REPOSITORY_ID: ${{ github.repository_id }}
-
+  NO_COLOR: "1"
 jobs:
-  indexeddb-webkit:
-    name: WebKit IndexedDB physical receipt
-    # macOS is the closest hosted WebKit environment available to us. Keep the
-    # heavier WebKit setup on this explicit Blacksmith receipt, not routine CI.
-    runs-on: blacksmith-6vcpu-macos-15
-    timeout-minutes: 25
+  packages:
+    name: Build both versions
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 40
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
-          ref: ${{ inputs.ref || github.sha }}
-      - uses: ./.github/actions/setup-build
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
         with:
-          rust-cache: "true"
-      - name: Install the Playwright WebKit browser
-        run: pnpm exec playwright install webkit
-      - name: Build sealed correctness artifacts for this exact checkout
-        run: pnpm build:correctness-artifacts
-      - name: Exercise production IndexedDB open, commit, and reopen in WebKit
-        run: >-
-          JAZZ_BROWSER=webkit pnpm --filter jazz-tools test:browser --
-          tests/browser/indexeddb-physical-epoch.test.ts
+          sccache-s3: false
+      - name: Build with 130, then 117
+        shell: bash
+        run: |
+          set -euo pipefail
+          for v in 130 117; do
+            if [ $v = 117 ]; then export JAZZ_EXPERIMENT_BINARYEN=117 BINARYEN_CORES=1; fi
+            pnpm --filter jazz-wasm build
+            mkdir -p /tmp/wasm/$v; cp -r crates/jazz-wasm/pkg /tmp/wasm/$v/full; cp -r crates/jazz-wasm/plain/pkg /tmp/wasm/$v/plain
+          done
+          sha256sum /tmp/wasm/*/*/*.wasm; ls -l /tmp/wasm/*/*/*.wasm
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: experiment-wasm
+          path: /tmp/wasm
+          include-hidden-files: true
+  suite:
+    name: Browser suite (${{ matrix.browser }}, ${{ matrix.version }})
+    needs: packages
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, webkit]
+        version: ["130", "117"]
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 75
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: experiment-wasm
+          path: /tmp/wasm
+      - name: Build correctness artifacts
+        run: node dev/gates/ensure-correctness-artifacts.mjs
+      - name: Install WebKit
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/pw
+        run: pnpm exec playwright install --with-deps webkit
+      - name: Whole browser suite
+        env:
+          JAZZ_BROWSER: ${{ matrix.browser }}
+          JAZZ_CORRECTNESS_WASM_PACKAGE: /tmp/wasm/${{ matrix.version }}/full
+          JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: /tmp/wasm/${{ matrix.version }}/plain
+        shell: bash
+        run: |
+          set -uo pipefail
+          [ "$JAZZ_BROWSER" = webkit ] && export PLAYWRIGHT_BROWSERS_PATH=/tmp/pw
+          cd packages/jazz-tools; rc=0
+          V="pnpm exec vitest run --config vitest.config.browser.ts"
+          $V || rc=1
+          if [ "$JAZZ_BROWSER" = chromium ]; then
+            $V tests/browser/db.storage-quota.test.ts || rc=1
+            $V tests/browser/db.storage-quota-retry.test.ts || rc=1
+          else
+            JSC_maxPerThreadStackUsage=262144 JSC_useBBQJIT=0 JSC_useOMGJIT=0 \
+              $V tests/browser/many-row-versions.server.test.ts || rc=1
+          fi
+          exit $rc
+  bench:
+    name: Benchmarks
+    needs: packages
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 75
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: experiment-wasm
+          path: /tmp/wasm
+      - name: Build correctness artifacts
+        run: node dev/gates/ensure-correctness-artifacts.mjs
+      - name: Install WebKit
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/pw
+        run: pnpm exec playwright install --with-deps webkit
+      - name: Load and startup
+        if: "!cancelled()"
+        run: node dev/experiment/startup.mjs
+      - name: Reads and writes
+        if: "!cancelled()"
+        run: node dev/experiment/readwrite.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: "!cancelled()"
+        with:
+          name: experiment-bench
+          path: /tmp/bench

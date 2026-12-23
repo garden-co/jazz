@@ -12,13 +12,15 @@ import { pathToFileURL } from "node:url";
 // 123 or later: before that, the Linux release binary's allocator made
 // threads wait on each other, and this step took minutes instead of seconds
 // (https://github.com/WebAssembly/binaryen/pull/7378).
-export const BINARYEN = "version_130";
+// EXPERIMENT ONLY: JAZZ_EXPERIMENT_BINARYEN=117 builds the control.
+const old = process.env.JAZZ_EXPERIMENT_BINARYEN === "117";
+export const BINARYEN = old ? "version_117" : "version_130";
 /** What `wasm-opt --version` prints. */
-export const WASM_OPT_VERSION = `wasm-opt version 130 (${BINARYEN})`;
+export const WASM_OPT_VERSION = `wasm-opt version ${old ? 117 : 130} (${BINARYEN})`;
 
 /** binaryen's release archives of BINARYEN, by `${process.platform}-${process.arch}`, with their SHA-256. */
 export const RELEASES = {
-  "linux-x64": ["x86_64-linux", "0a18362361ad05465118cd8eeb72edaeec89de6894bc283576ef4e07aa3babcc"],
+  "linux-x64": ["x86_64-linux", old ? "3dc677006555b355ea2da5e82602065a161d5e83eaefd3f759afa00b96e83212" : "0a18362361ad05465118cd8eeb72edaeec89de6894bc283576ef4e07aa3babcc"],
   "linux-arm64": [
     "aarch64-linux",
     "e6ae6e09ac40f4e14bc5be6f687c58e2995c84170013975fa641809dd3b480a0",
