@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { AddressInfo, Socket } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { testApp } from "../testing/index.js";
+import { listenOnLoopback } from "../backend/fixtures/ports.js";
 import { createJazz, memory, type Jazz } from "../backend/index.js";
 import { createDb as createLocalFirstDb } from "../runtime/default-create-db.js";
 import { isThinDb } from "../runtime/local-first-upgrade.js";
@@ -62,7 +63,7 @@ async function listen(jazz: Jazz, port = 0) {
     socket.on("close", () => sockets.delete(socket));
   });
   await jazz.attach(server);
-  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+  await listenOnLoopback(server, port);
   let closing: Promise<void> | undefined;
   const close = () =>
     (closing ??= new Promise<void>((resolve) => {
