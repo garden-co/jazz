@@ -7,7 +7,9 @@ inputs:
     required: false
     default: "false"
   rust-cache:
-    description: Restore and save deterministic Rust build artifacts.
+    description: >-
+      Restore and save deterministic Rust build artifacts. The CI suite turns
+      this off: with sccache warm, restoring them made no build faster.
     required: false
     default: "true"
 

@@ -892,6 +892,20 @@ test("Blacksmith setup can exclude nondeterministic jobs from the Rust artifact 
   );
 });
 
+test("the CI suite leaves the Rust artifact cache off", () => {
+  // Main almost never runs the full suite, so its entries expired before a
+  // merge group could restore one, and restoring them made no build faster.
+  const setups = Object.entries(parse(workflowSuite).jobs).flatMap(([name, { steps = [] }]) =>
+    steps
+      .filter(({ uses }) => /^\.\/\.github\/actions\/setup-(blacksmith|build)$/.test(uses))
+      .map((step) => [name, step.with]),
+  );
+  assert.ok(setups.length > 0);
+  for (const [name, inputs] of setups)
+    // setup-build's restore-caches turns this cache off with all the others.
+    assert.ok(inputs["rust-cache"] === "false" || inputs["restore-caches"] === "false", name);
+});
+
 test("Rust CI uses a contention-tolerant but finite Nextest watchdog", () => {
   const nextest = fs.readFileSync(path.join(root, ".config/nextest.toml"), "utf8");
   const localProfile = nextest.match(/\[profile\.jazz\]([\s\S]*?)(?=\n\[|$)/)?.[1] ?? "";
