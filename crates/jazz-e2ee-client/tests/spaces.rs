@@ -11290,6 +11290,8 @@ impl BobFiles {
     ) -> (QuietHost, Rc<RefCell<Vec<Report>>>) {
         let bob = self.open(server);
         let reports = reports_of(&bob.0);
+        // The background pass retries after a wait: only a test ends it.
+        bob.0.client.advance_settle_clock(std::time::Duration::ZERO);
         let host = QuietHost::new(bob);
         if let Some(space) = watched {
             host.runtime
@@ -11472,10 +11474,55 @@ fn a_refusal_alone_tells_the_rows_it_leaves_unreadable() {
         host.runtime.set_online(true);
         host.settle(&server);
         // The background pass takes the space up after a short wait.
-        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        host.device
+            .advance_settle_clock(std::time::Duration::from_millis(2_100));
         host.runtime.drive();
         host.settle(&server);
         assert_eq!(told_unreadable(&reports), [(rows[1], WaitingForKey)]);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: an app that stays online throughout is told too, with no
+/// reconnect to start a pass: the refusal itself queues the space.
+#[test]
+fn a_refusal_tells_an_app_that_never_went_offline() {
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let (server, _alice, files, space) = bob_in_a_space_without_a_root(allow_all());
+        let (host, reports) = files.host(&server, None);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        // Driven like the host's own calls: the first write reads the space
+        // before it prepares a root.
+        let mut write = |body: &'static str, turns: usize| {
+            let mut write = std::pin::pin!(host_write(&host.device, &host.db, async || {
+                host.db
+                    .insert("notes", note(space, body), Default::default())
+                    .await
+            }));
+            for _ in 0..turns {
+                if let std::task::Poll::Ready(written) = write.as_mut().poll(&mut context) {
+                    return written.unwrap().row_uuid();
+                }
+                block_on(server.tick()).unwrap();
+                block_on(host.db.tick()).unwrap();
+                host.runtime.drive();
+            }
+            panic!("the write never ended: {}", host.runtime.state());
+        };
+        write("first", 500);
+        // Before the refusal of the first arrives: sealed under the same key.
+        let stuck = write("second", 1);
+        host.settle(&server);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 1));
+        host.device
+            .advance_settle_clock(std::time::Duration::from_millis(2_100));
+        host.runtime.drive();
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+        // One turn may follow the pass; then it rests.
+        host.runtime.drive();
+        host.settle(&server);
         host.stop_at_rest();
     });
 }

@@ -34,7 +34,7 @@ use jazz_e2ee::protocol::space::members::DELIVERY_BATCH;
 use super::{ATTEMPTS, protocol_address};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
-use crate::state::{Collector, RepairState, Repairable, Report, db_address};
+use crate::state::{RepairState, Repairable, Report, db_address};
 
 /// Rows one repair transaction reads and rewrites (protocol §3.2).
 const REPAIR_BATCH: usize = DELIVERY_BATCH;
@@ -42,34 +42,6 @@ const REPAIR_BATCH: usize = DELIVERY_BATCH;
 /// Rounds of finding and rewriting one space gets in a call: a bound, so a
 /// server that keeps changing the rows cannot keep a repair busy forever.
 const ROUNDS: usize = 20;
-
-/// The collector of one repair read: registered for the duration of the
-/// read (the hooks note into every open collector), and removed when the read
-/// is done, however it ends.
-struct Collecting<'a> {
-    shared: &'a crate::state::Shared,
-    id: uuid::Uuid,
-    notes: Collector,
-}
-
-impl<'a> Collecting<'a> {
-    fn start(shared: &'a crate::state::Shared) -> Self {
-        let id = uuid::Uuid::new_v4();
-        let notes = Collector::default();
-        shared.collectors.borrow_mut().insert(id, notes.clone());
-        Self { shared, id, notes }
-    }
-
-    fn take(&self) -> Repairable {
-        std::mem::take(&mut *self.notes.borrow_mut())
-    }
-}
-
-impl Drop for Collecting<'_> {
-    fn drop(&mut self) {
-        self.shared.collectors.borrow_mut().remove(&self.id);
-    }
-}
 
 impl E2eeClient {
     /// Whether this device holds a key of `space` that is `refused`.
@@ -299,11 +271,10 @@ impl E2eeClient {
         space: &SpaceAddress,
         table: &str,
     ) -> Result<Repairable, ClientError> {
-        let collector = Collecting::start(&self.shared);
         let prepared = db.prepare_query(&self.rows_of_space(table, space)?)?;
-        db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly))
-            .await?;
-        let mut noted = collector.take();
+        let read = db.all(&prepared, ReadOpts::for_read_tier(ReadTier::LocalOnly));
+        let (read, mut noted) = self.shared.repairable.during(read).await;
+        read?;
         noted.retain(|(noted_table, _), (noted_space, _)| {
             noted_table == table && noted_space == space
         });
@@ -322,13 +293,17 @@ impl E2eeClient {
             .iter()
             .map(|row| Operand::Literal(Value::Uuid(row.0)))
             .collect();
-        let collector = Collecting::start(&self.shared);
         let query = self
             .rows_of_space(table, space)?
             .filter(Predicate::In(Operand::Column("id".to_owned()), ids));
         let prepared = db.prepare_query(&query)?;
-        let read = db.tx_ref(tx).ledger_read(&prepared).await?;
-        let noted = collector.take();
+        let read = db.tx_ref(tx);
+        let (read, noted) = self
+            .shared
+            .repairable
+            .during(read.ledger_read(&prepared))
+            .await;
+        let read = read?;
         let mut rewritten = 0;
         for (row, _) in &read.rows {
             let uuid = row.row_uuid();

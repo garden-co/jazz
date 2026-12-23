@@ -319,8 +319,46 @@ pub(crate) struct Missing {
 /// Cells to repair: by table and row, the row's space and its columns.
 pub(crate) type Repairable = BTreeMap<(String, RowUuid), (SpaceAddress, BTreeSet<String>)>;
 
-/// Where one repair read's notes of cells under a refused creation's key go.
-pub(crate) type Collector = std::rc::Rc<RefCell<Repairable>>;
+/// Collects the rows one repair read finds under a refused creation's key.
+/// The hooks note into it only while that read itself runs: any other read,
+/// even one that runs in between, may be of older data, whose rows a repair
+/// has since rewritten.
+#[derive(Default)]
+pub(crate) struct Collector(RefCell<Option<Repairable>>);
+
+impl Collector {
+    /// Runs `read`: its result, and what was noted while it ran.
+    pub(crate) async fn during<T>(&self, read: impl Future<Output = T>) -> (T, Repairable) {
+        let mut read = std::pin::pin!(read);
+        let mut found = Some(Repairable::new());
+        let result = std::future::poll_fn(|context| {
+            let outer = self.0.replace(found.take());
+            let polled = read.as_mut().poll(context);
+            found = self.0.replace(outer);
+            polled
+        })
+        .await;
+        (result, found.unwrap_or_default())
+    }
+
+    /// Notes that `column` of the row opened under a refused creation's key;
+    /// nothing outside a repair read.
+    pub(crate) fn note(&self, table: &str, row: RowUuid, space: &SpaceAddress, column: &str) {
+        let mut noted = self.0.borrow_mut();
+        let Some(found) = noted.as_mut() else {
+            return;
+        };
+        let key = (table.to_owned(), row);
+        if found.len() >= MAX_REPORTS && !found.contains_key(&key) {
+            return;
+        }
+        found
+            .entry(key)
+            .or_insert_with(|| (space.clone(), BTreeSet::new()))
+            .1
+            .insert(column.to_owned());
+    }
+}
 
 /// What identifies a report for deduplication (protocol §4.3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1406,9 +1444,8 @@ pub(crate) struct Shared {
     /// The core's stage version (`Db::encryption_stage_version`) when
     /// `classical_keys` was last taken; `None` before it was.
     pub(crate) classical_keys_version: std::cell::Cell<Option<u64>>,
-    /// The collectors of the repair reads in flight, each registered for the
-    /// duration of its read (protocol §3.2).
-    pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
+    /// What the repair read being polled now notes (protocol §3.2).
+    pub(crate) repairable: Collector,
     /// The number the next host write preparation takes.
     pub(crate) next_write: std::cell::Cell<u64>,
     /// The watch of the watched spaces' member accounts.
@@ -1479,7 +1516,7 @@ impl Shared {
             earlier_classical_keys: Default::default(),
             classical_keys_version: Default::default(),
             merges: Default::default(),
-            collectors: Default::default(),
+            repairable: Default::default(),
             next_write: Default::default(),
             member_watch: Default::default(),
             written: Default::default(),
@@ -1661,30 +1698,6 @@ impl Shared {
         }) = push_bounded(&mut outbox, report, MAX_REPORTS)
         {
             queued.remove(&(table, unchecked_address(&space), epoch_id));
-        }
-    }
-
-    /// Notes that `column` of the row opened under a refused creation's key
-    /// in every repair read now open (none open: nothing is noted). A
-    /// repair takes from its own collector only what concerns the table,
-    /// space and rows it reads, so another read's notes change nothing.
-    pub(crate) fn note_repairable(
-        &self,
-        table: &str,
-        row: RowUuid,
-        space: &SpaceAddress,
-        column: &str,
-    ) {
-        for collector in self.collectors.borrow().values() {
-            let mut found = collector.borrow_mut();
-            if found.len() >= MAX_REPORTS && !found.contains_key(&(table.to_owned(), row)) {
-                continue;
-            }
-            found
-                .entry((table.to_owned(), row))
-                .or_insert_with(|| (space.clone(), BTreeSet::new()))
-                .1
-                .insert(column.to_owned());
         }
     }
 
@@ -2793,5 +2806,44 @@ mod added_members_tests {
         assert_eq!(added.queued_order.len(), 3);
         assert!(matches!(added.rows[&row(1)].state, RowState::Settled(None)));
         assert_eq!(added.settled_order.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod collector_tests {
+    use super::*;
+
+    /// Contract: a repair read collects what is noted while it runs itself,
+    /// across its waits, and nothing another read notes in between, before
+    /// or after.
+    #[test]
+    fn a_repair_read_collects_only_its_own_notes() {
+        let collector = Collector::default();
+        let space = SpaceAddress {
+            scope_id: uuid::Uuid::nil().to_string(),
+            identifier: uuid::Uuid::nil().to_string(),
+        };
+        let row = |n: u128| RowUuid(uuid::Uuid::from_u128(n));
+        let note = |n| collector.note("notes", row(n), &space, "body");
+        note(1);
+        let mut read = std::pin::pin!(collector.during(async {
+            note(2);
+            let mut waited = false;
+            std::future::poll_fn(|_| match std::mem::replace(&mut waited, true) {
+                true => std::task::Poll::Ready(()),
+                false => std::task::Poll::Pending,
+            })
+            .await;
+            note(3);
+        }));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        note(4);
+        let std::task::Poll::Ready(((), noted)) = read.as_mut().poll(&mut context) else {
+            panic!("the read waits once");
+        };
+        note(5);
+        let rows: Vec<RowUuid> = noted.into_keys().map(|(_, row)| row).collect();
+        assert_eq!(rows, [row(2), row(3)]);
     }
 }

@@ -980,7 +980,8 @@ impl E2eeHooks for Hooks {
                     && lookups.under_refused_key(&address, record.epoch_id)
                 {
                     self.shared
-                        .note_repairable(site.table, row_uuid, &address, name);
+                        .repairable
+                        .note(site.table, row_uuid, &address, name);
                 }
                 if let Some(space) = stale {
                     report(&mut outcome, notice(UnreadableCode::StaleSpace, &space));

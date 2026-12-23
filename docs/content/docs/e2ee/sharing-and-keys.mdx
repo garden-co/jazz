@@ -329,11 +329,16 @@ Jazz tells the member's app about each such row with `row-unreadable-to-others`,
 
 - `waiting-for-key`: Jazz encrypts the row again once this device gets the space's real key. That
   needs a user who may update the space row to make an encrypted write, and a member who has the key
-  to be online. Keep this device's data until then: only this device can read the row.
-- `refused`: this user may not update the row, so Jazz can't encrypt it again. If your rules let a
+  to be online. Keep this device's data until then: only this device can read the row. A member who
+  has been removed from the space gets this too, but their row stays as it is unless they are added
+  again.
+- `refused`: the server refused to let Jazz encrypt the row again, because this user may not update
+  it, or may not update another row of the same table that Jazz tried with it. If your rules let a
   row's creator update it, Jazz can repair it.
 
-The report comes once per row and `repair` value, and again after a restart if it still holds.
+The report comes once per row and `repair` value, and again after a restart if it still holds. Jazz
+reports at most 10,000 such rows of a table at a time, and with that many it can report the same row
+more than once.
 
 ## On the backend
 

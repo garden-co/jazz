@@ -2422,9 +2422,16 @@ The runtime tells the app each row it holds with a cell under such a key,
 `waiting-for-key` while the device holds no real key of the space, and
 `refused` once the authority refused the row's repair. It is told once per row
 and `repair` while the client runs, and again after a restart if it still
-holds, whether or not the space is watched. A refusal of the root is enough to
-start it: the runtime settles the creation in the background pass (§3.4) or
-the space's next sync, without waiting for another write.
+holds, whether or not the space is watched. The report says what the device
+knows, no more: a transaction refused for one row tells every row it held as
+`refused`; a removed member is told `waiting-for-key`, though no key comes
+unless it is added again; and past 10,000 rows of a table the rest are not
+told, and those told may be told again. While the device waits for the key,
+each retry of the background pass (at most 32 seconds apart) reads the
+space's encrypted rows from the local store, a cost proportional to them. A
+refusal of the root is enough to start it: the runtime settles the creation in
+the background pass (§3.4) or the space's next sync, without waiting for
+another write.
 
 **Repair** is an online background task of the runtime. It finds the
 space's rows with a cell naming the losing epoch (it reads the space's rows,
