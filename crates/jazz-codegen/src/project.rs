@@ -1291,7 +1291,7 @@ mod tests {
         // Asked for: `--check` refuses their absence, `generate` writes them.
         let error = generate_with(&dir, &ts, true, true).unwrap_err();
         assert_eq!(
-            error,
+            &*error,
             "no jazz.effect.generated.ts: run `npx jazz-tools generate --effect-schema`"
         );
         let outcome = generate_with(&dir, &ts, false, true).unwrap();
