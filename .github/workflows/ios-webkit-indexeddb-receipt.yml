@@ -10,55 +10,12 @@ env:
   CACHE_SCOPE_REPOSITORY_ID: ${{ github.repository_id }}
   NO_COLOR: "1"
 jobs:
-  suite:
-    name: Browser suite (${{ matrix.browser }}, ${{ matrix.version }})
+  repeat:
+    name: Repeat the WebKit reconnect tests (${{ matrix.shard }})
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, webkit]
-        version: ["130", "117"]
-    runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 75
-    container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-blacksmith
-        with:
-          sccache-s3: false
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with:
-          name: experiment-wasm
-          path: /tmp/wasm
-          run-id: 51420819468
-          github-token: ${{ github.token }}
-      - name: Build correctness artifacts
-        run: node dev/gates/ensure-correctness-artifacts.mjs
-      - name: Install WebKit
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: /tmp/pw
-        run: pnpm exec playwright install --with-deps webkit
-      - name: Tests that load both builds
-        if: "!cancelled()"
-        env:
-          JAZZ_BROWSER: ${{ matrix.browser }}
-          JAZZ_CORRECTNESS_WASM_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/pkg
-          JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/plain/pkg
-        shell: bash
-        run: |
-          set -euo pipefail
-          [ "$JAZZ_BROWSER" = webkit ] && export PLAYWRIGHT_BROWSERS_PATH=/tmp/pw
-          rm -rf crates/jazz-wasm/pkg crates/jazz-wasm/plain/pkg
-          cp -r /tmp/wasm/${{ matrix.version }}/full crates/jazz-wasm/pkg
-          cp -r /tmp/wasm/${{ matrix.version }}/plain crates/jazz-wasm/plain/pkg
-          cd packages/jazz-tools && pnpm exec vitest run --config vitest.config.browser.ts tests/browser/wasm-builds.test.ts
-  repeat:
-    name: Repeat the WebKit reconnect tests
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 75
     container:
@@ -89,6 +46,8 @@ jobs:
         env:
           JAZZ_BROWSER: webkit
           PLAYWRIGHT_BROWSERS_PATH: /tmp/pw
+          SHARD: ${{ matrix.shard }}
+          N: "45"
         run: node dev/experiment/repeat.mjs
   bench:
     name: Benchmarks
@@ -121,11 +80,11 @@ jobs:
       - name: Load and startup
         if: "!cancelled()"
         run: |
-          B=chromium node dev/experiment/startup.mjs
-          B=webkit PLAYWRIGHT_BROWSERS_PATH=/tmp/pw node dev/experiment/startup.mjs
+          N=60 B=chromium node dev/experiment/startup.mjs
+          N=200 B=webkit PLAYWRIGHT_BROWSERS_PATH=/tmp/pw node dev/experiment/startup.mjs
       - name: Reads and writes
         if: "!cancelled()"
-        run: node dev/experiment/readwrite.mjs
+        run: N=20 node dev/experiment/readwrite.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: "!cancelled()"
         with:

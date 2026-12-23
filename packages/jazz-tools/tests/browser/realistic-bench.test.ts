@@ -1,6 +1,5 @@
 import { commands } from "vitest/browser";
 import { describe, expect, it } from "vitest";
-import { generateAuthSecret } from "../../src/index.js";
 import { createBrowserTestDb } from "./account-fixtures.js";
 // EXPERIMENT ONLY: one local account per app, so a reopened store has its owner.
 const secrets = new Map<string, string>();
