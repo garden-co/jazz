@@ -198,7 +198,12 @@ before the change in a commit that has every version deployed so far, and remove
 `migrations/` since. Without version control, keep the files: that is always fine.
 
 If a deployed version's files are gone, a later deploy can fail with "already published with different
-predecessors". The error names the migration to restore from version control.
+predecessors". Restore every file deleted from `migrations/` from version control. The error names the
+migration it needs, and the one to remove if you never deployed it to another store.
+
+You get the same error when two branches led to the same version by different migrations, were deployed
+to different stores and then merged. A store takes no second migration into a version it has. Keep both
+migrations, and deploy to each store from a branch without the other's.
 
 Going back is a new build, so open tabs of the later version reload, as after any
 [deploy](/docs/writing/writing-data#a-new-deploy-and-tabs-of-the-previous-build). In two cases Jazz
