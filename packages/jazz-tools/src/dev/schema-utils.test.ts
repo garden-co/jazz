@@ -56,7 +56,9 @@ describe("wasmSchemasEqual", () => {
       const schema = schemaWithColumnType({ type: "Text" });
       schema.values!.specialised_indexes = names.map((name) => ({
         name,
-        kind: { text: { fields: { value: 1 }, analyzer: "jazz-text/1:en" } },
+        kind: {
+          text: { fields: { value: { weight: 1, length: 32 } }, analyzer: "jazz-text/1:en" },
+        },
       }));
       return schema;
     };

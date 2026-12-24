@@ -7,7 +7,7 @@ import { assertSchemaNameAllowed } from "./schema-name.js";
 import { WHERE_OPERATORS, type WhereOperator } from "./where-operators.js";
 import type { ColumnTransformMap, ColumnTransformRegistry, QueryBuilder } from "./runtime/db.js";
 import type { StreamingValueSource } from "./runtime/client.js";
-import { vectorLiteralJson } from "./runtime/vector.js";
+import { vectorFilterLiteral, vectorLiteralJson } from "./runtime/vector.js";
 import { pointLiteralJson } from "./runtime/point.js";
 
 // ============================================================================
@@ -1271,14 +1271,23 @@ export class TypedTableQueryBuilder<
           (columnType?.type === "Row" &&
             columnType.columns.some((column) => Object.hasOwn(value, column.name))));
 
-      // A point literal travels as the hex of its bytes, so a filter keeps
-      // every bit (JSON numbers lose -0); `[lng, lat]` is checked here.
+      // A point or vector literal travels as the hex of its bytes, so a filter
+      // keeps every bit (JSON numbers lose -0); `[lng, lat]` is checked here.
       const literal = (op: string, opValue: unknown): unknown => {
-        if (columnType?.type !== "Point" || opValue === null) return opValue;
-        if ((op === "in" || op === "notIn") && Array.isArray(opValue)) {
-          return opValue.map((point) => pointLiteralJson(point, key));
+        let encode: (value: unknown) => unknown;
+        if (columnType?.type === "Point") {
+          encode = (point) => pointLiteralJson(point, key);
+        } else if (columnType?.type === "Vector") {
+          const { dimensions } = columnType;
+          encode = (vector) => vectorFilterLiteral(vector, dimensions);
+        } else {
+          return opValue;
         }
-        return op === "eq" || op === "ne" ? pointLiteralJson(opValue, key) : opValue;
+        if (opValue === null) return opValue;
+        if ((op === "in" || op === "notIn") && Array.isArray(opValue)) {
+          return opValue.map(encode);
+        }
+        return op === "eq" || op === "ne" ? encode(opValue) : opValue;
       };
       if (isObjectValue && !isDirectObjectValue) {
         for (const [op, opValue] of Object.entries(value)) {

@@ -46,4 +46,35 @@ describe("vector where", () => {
       await ids(app.items.where({ embedding: { notIn: [new Float32Array([0, 1])] } })),
     ).toEqual([a.id]);
   });
+
+  it("compares -0 bit for bit in a number[] as in a Float32Array", async () => {
+    db = await createDb({
+      ...(await localAccountConfig("vector-where-negative-zero")),
+      driver: { type: "memory" },
+    });
+    const { value: minus } = db.insert(app.items, { name: "minus", embedding: [-0, 1] });
+    const { value: plus } = db.insert(app.items, { name: "plus", embedding: [0, 1] });
+    const ids = async (query: ReturnType<typeof app.items.where>) =>
+      (await db!.all(query)).map((row) => row.id);
+    for (const vector of [[-0, 1], new Float32Array([-0, 1])]) {
+      expect(await ids(app.items.where({ embedding: vector }))).toEqual([minus.id]);
+      expect(await ids(app.items.where({ embedding: { eq: vector } }))).toEqual([minus.id]);
+      expect(await ids(app.items.where({ embedding: { ne: vector } }))).toEqual([plus.id]);
+      expect(await ids(app.items.where({ embedding: { in: [vector] } }))).toEqual([minus.id]);
+      expect(await ids(app.items.where({ embedding: { notIn: [vector] } }))).toEqual([plus.id]);
+    }
+  });
+
+  it("refuses a number[] that is no vector of the column, saying why", async () => {
+    db = await createDb({
+      ...(await localAccountConfig("vector-where-refusals")),
+      driver: { type: "memory" },
+    });
+    await expect(db.all(app.items.where({ embedding: [1, 0, 0] }))).rejects.toThrow(
+      "has 3 elements, expected 2",
+    );
+    await expect(db.all(app.items.where({ embedding: { eq: [1, 1e300] } }))).rejects.toThrow(
+      "outside float32 range",
+    );
+  });
 });
