@@ -58,7 +58,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 120
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -83,7 +83,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 120
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -107,7 +107,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 90
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -142,7 +142,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 60
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -192,7 +192,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 60
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -226,7 +226,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -278,7 +278,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -303,7 +303,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -329,7 +329,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 60
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -375,7 +375,7 @@ jobs:
     cache-mode: none
     timeout-minutes: 60
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}

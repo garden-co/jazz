@@ -121,8 +121,8 @@ export async function leaveSessionTab(id: string): Promise<{ heldWhileAway: stri
 
 /**
  * Whether this browser keeps a page with a SharedWorker in its back/forward
- * cache, as every local-first tab has one: Chromium 159 does; 145 (that
- * of the Playwright this suite pins) doesn't.
+ * cache, as every local-first tab has one: Chrome does from 159 on. The
+ * headless shell this suite runs caches no page at all.
  */
 export async function pageCacheKeepsSharedWorkerPages(
   context: BrowserContext,

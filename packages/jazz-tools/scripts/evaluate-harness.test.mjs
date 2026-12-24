@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { setTimeout as sleep } from "node:timers/promises";
 import { chromium } from "playwright";
 import { evaluateHarnessOperation } from "../tests/browser/evaluate-harness.mjs";
 
@@ -47,12 +48,17 @@ for (const transport of ["legacy", "registry"]) {
         operation?.finish([{ title: "expected" }]);
         return !!operation;
       });
-      const result = await pending;
+      // Chromium 153 and later no longer report a collected promise, so the
+      // legacy call stays pending there; older ones reject it.
+      const result = await (transport === "legacy"
+        ? Promise.race([pending, sleep(1_000, { unsettled: true })])
+        : pending);
       assert.equal(await page.evaluate(() => globalThis.starts), 1);
       assert.equal(page.isClosed(), false);
       if (transport === "legacy") {
         assert.equal(alive, false);
-        assert.match(result.error.message, /promise was garbage collected|context was destroyed/i);
+        if (!result.unsettled)
+          assert.match(result.error?.message, /promise was garbage collected/i);
       } else {
         assert.equal(alive, true);
         assert.deepEqual(result, { value: [{ title: "expected" }] });
