@@ -3338,28 +3338,6 @@ describe("broker worker context initialization", () => {
     }
   });
 
-  it("hands reconnect to the replacement when invalidation precedes admission", async () => {
-    const init = { ...options("reset-on-admission"), serverUrl: "ws://server.test" };
-    const { port } = await connect(init, "one");
-    await initializeFollower(port, 1);
-    const runtime = mocks.runtimes[0]!;
-    const reset = runtime.onReplicaResetRequired.mock.calls[0]![0] as () => void;
-    runtime.waitForUpstreamServerConnection.mockImplementationOnce(async () => {
-      reset();
-      throw Object.assign(new Error("replace store"), { code: "replica_reset_required" });
-    });
-    const result = port.waitForEvent((event) => event.type === "result" && event.id === 2);
-    const reopen = port.waitForEvent((event) => event.type === "storage-reset");
-    port.emitMessage({
-      type: "reconnect",
-      id: 2,
-      authJson: '{"jwt_token":"fresh"}',
-      sessionClaims: {},
-    });
-    expect(await result).not.toHaveProperty("error");
-    expect(await reopen).toMatchObject({ reopen: true });
-  });
-
   it("replaces an invalidated replica once and releases both tabs to reopen", async () => {
     const init = { ...options("server-reset"), serverUrl: "ws://server.test" };
     const one = await connect(init, "one");

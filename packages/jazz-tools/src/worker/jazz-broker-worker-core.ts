@@ -2236,19 +2236,7 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
         const dial = carriesCredential(authJson);
         if (dial) {
           activeRuntime.connect(serverUrl, authJson);
-          try {
-            await activeRuntime.waitForUpstreamServerConnection();
-          } catch (error) {
-            // The generation can arrive before the connection waiter settles.
-            // The replacement worker takes over the requested reconnect.
-            if (
-              !peer.context.intentionalStorageReset ||
-              (error as { code?: string } | null)?.code !== "replica_reset_required"
-            ) {
-              throw error;
-            }
-            return;
-          }
+          await activeRuntime.waitForUpstreamServerConnection();
           // The server admitted this credential.
           peer.context.authFailure = null;
           publishLinkFate(peer.context);
