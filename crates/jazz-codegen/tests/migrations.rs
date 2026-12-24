@@ -308,6 +308,72 @@ fn an_enum_gaining_variants_at_the_end_needs_no_step() {
 }
 
 #[test]
+fn an_optional_column_made_required_takes_its_default_or_asks_for_one() {
+    let created = migrate(
+        r#"{ "todos": { "columns": { "title": "string", "note": "string?", "rank": "int?" } } }"#,
+        r#"{ "todos": { "columns": { "title": "string", "note": "string", "rank": { "type": "int", "default": 3 } } } }"#,
+    );
+    let text = migration(&created);
+    assert!(
+        text.contains(r#""rank": { "require": "int", "default": 3 }"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""require": "string""#)
+            && text.contains("needs the value its nulls read as"),
+        "{text}"
+    );
+    assert_eq!(
+        created.todos,
+        vec!["migrations[0].migrate.todos.note.default".to_string()]
+    );
+}
+
+/// A null of a reference reads as a row's id, which only the author knows.
+#[test]
+fn a_reference_made_required_asks_for_a_default_row() {
+    let app = |optional| {
+        format!(
+            r#"{{ "todos": {{ "columns": {{ "owner": {{ "type": "uuid", "optional": {optional}, "references": "users" }} }} }}, "users": {{ "columns": {{ "name": "string" }} }} }}"#
+        )
+    };
+    let created = migrate(&app(true), &app(false));
+    let text = migration(&created);
+    assert!(
+        text.contains(r#""require": "uuid""#)
+            && text.contains("needs the id of the `users` row its nulls point to"),
+        "{text}"
+    );
+    assert_eq!(
+        created.todos,
+        vec!["migrations[0].migrate.todos.owner.default".to_string()]
+    );
+}
+
+/// Only a plain column's null can be read as a default.
+#[test]
+fn a_column_that_is_not_plain_keeps_its_optionality() {
+    for (before, after) in [
+        (
+            r#"{ "todos": { "columns": { "owner": { "type": "string", "optional": true } } } }"#,
+            r#"{ "todos": { "columns": { "owner": "string" }, "branchBy": ["owner"] } }"#,
+        ),
+        (
+            r#"{ "todos": { "columns": { "owner": "int?" } } }"#,
+            r#"{ "todos": { "columns": { "owner": { "type": "int", "merge": "counter" } } } }"#,
+        ),
+    ] {
+        let error = refused(before, after);
+        assert!(
+            error.contains(
+                "Changing column `todos.owner` from optional to required is not supported"
+            ),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn type_and_optionality_changes_are_not_supported_yet() {
     let error = refused(
         TODOS,

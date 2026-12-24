@@ -611,7 +611,7 @@ the core.
 
 **Implementation status.** The current core supports `LensOp::{RenameTable,
 RenameColumn, CopyColumn, AddColumn, DropColumn, TransformColumn,
-RejectSourceDelta}`. Natural projection accepts `TransformColumn` only for a
+RequireColumn, RejectSourceDelta}`. `RequireColumn` is in §10.11. Natural projection accepts `TransformColumn` only for a
 registered transform that declares bijective, canonical-equality-preserving
 semantics (`INV-LENS-17`). The current registry contains only the identity/no-op
 keys `jazz.identity` and `identity`; `registered_transform_column_identity_is_accepted_and_projected`
@@ -966,7 +966,10 @@ the readable form of `defineMigration`:
     carries no `?`, as a lens carries no nullability, and a missing
     `default` is `null`;
   - `{"drop": <Column type>, "backwardsDefault": <Value>}` (`m.drop.*`);
-  - `{"renameFrom": "<old>"}` (`m.renameFrom`).
+  - `{"renameFrom": "<old>"}` (`m.renameFrom`);
+  - `{"require": <Column type>, "default": <Value>}` (`m.require`), which
+    makes an optional column required (§10.11). The value can't be
+    `null`.
 
 Every migration must pass the lens checks a deployment runs (§10.6).
 
@@ -1272,12 +1275,63 @@ exactly one added one; columns added with their default or `null`, dropped
 with theirs; enums gaining variants at the end need no step). What only the
 author can decide is a `TODO:` string: a required column's value for
 existing rows, an added column shaped like a removed one (a rename, or an
-add and a drop), or a table change no step describes. A kept column's
-type or optionality can't change in place and is refused with the
-supported alternative.
+add and a drop), what a null of a column made required reads as when it
+declares no default, or a table change no step describes. A kept column's
+type can't change in place, nor can a required one become optional; both are
+refused with the supported alternative.
 
 Fixtures: `crates/jazz/fixtures/app-artifact/`; generated bindings:
 `crates/jazz-codegen/tests/apps/`.
+
+### 10.11 Null defaults (SQLite engine)
+
+`RequireColumn{column, default}` makes an optional column required; `column`
+is its name in the target. It keeps the stored column and rewrites no row
+(`crates/jazz/layers/db/src/null_defaults.rs`). A null stays stored, and each
+schema version reads it its own way: a version that declares the column
+optional reads null, and one that requires it reads its **null default**.
+
+- **One default per version and stored column.** A `RequireColumn` sets its
+  target's. A later version that goes on requiring the column takes its
+  source's. Once set, a default never changes, so rows a version has shown
+  never read as another value; lenses that would give a version two are
+  refused. A deploy that edits a deployed default is refused, naming the
+  column and both defaults, and so is an upstream whose catalogue has another
+  default for a version than the client's app: the client's remote reads fail
+  and say why.
+- **Everywhere a version reads the column** it reads
+  `IFNULL(column, default)`: values, filters, order, groups, aggregates,
+  joins, policies, history and time travel. What an authority sends and what
+  wakes a live query compare stored images, so they consider a null under both
+  readings. A version's indexes on such a column have a twin over the
+  expression (`<table>__nx(…)`), which costs space and write time and stays
+  when the app goes back to an earlier version.
+- **Writes are as sent.** A version that requires the column can't write null,
+  nor create a row without it.
+  Editing another column of a row keeps its null; writing the default stores
+  the default, for every version.
+- **References** read a null as the default row's id, everywhere: includes,
+  joins and permissions inherited through the reference. Nothing checks that
+  the row exists; until it does, the reference dangles like any other.
+- **Plain columns only.** Branch columns, merging columns
+  (counters, g-sets, text) and encrypted columns are refused, as is a default
+  that is null, NaN, too large to store inline, or not a value of the column
+  in every version that would read it. A later version can't give a merge
+  strategy to a column it would read by a default.
+- **Storage.** `_jazz_null_defaults (tbl, col, since, dflt)`, created with the
+  first default. The store stays in storage format 1. An earlier server doesn't
+  start on it, as it can't read the lens; see
+  `dev/proofs/column-optionality-compatibility.md`.
+- **On the wire** (`catalogue-null-default-v1`). The catalogue carries each
+  default as a cell whose `source` is `$null-default`. Once the catalogue
+  contains a null default, the server MUST refuse new links and end existing
+  links without `FEATURE_NULL_DEFAULTS` before serving the changed catalogue
+  or any rows. This includes thin links and persists across app rollbacks.
+  The refusal is `UnsupportedFeature` with retry `Never` and message prefix
+  `update_required:`. Capable clients may still use the optional schema.
+- **Not the other way.** A required column can't become optional: versions
+  already published would meet nulls in a column they require, under a Jazz
+  that hands them to the app.
 
 ### Current schema and local schema
 
