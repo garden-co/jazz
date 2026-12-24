@@ -273,6 +273,15 @@ accepted by one node and wedge another's sync.
 On storage whose only transactions are callback scopes (Durable Objects),
 the drain runs inside the outermost scope before it commits, the same way.
 
+A store brings its indexes in line with its schema when it opens, after any
+migration it opens through. If a transaction that did so rolls back, what the
+store remembers of its indexes goes back with the tables and triggers.
+
+A read worker (a read-only connection beside the store's writer) uses the
+indexes its writer maintains and writes none. It serves searches and every
+other read; a search that would first have to write, because rows are queued
+or the writer has yet to bring the indexes in line, is run by the writer.
+
 Building an index (a new declaration, or a rebuilt one) indexes the rows
 stored when it starts, in `rid` order up to `build_to`, in batches of
 bounded size (512 rows), each its own transaction, with `_jazz_ix.state = 0`
@@ -577,16 +586,17 @@ spliced into the window by `(score, id)`. Because scores depend on the row
 alone, unchanged rows keep their scores and positions (`INV-IX-6`).
 
 A live search's sort keys read each row's score through the search's own
-candidate relation, planned over just the rows they key. A vector
-subscription rechecks the same way, with `k` as its window's limit: a
-changed row is scored alone; if it now beats the window's last row it is
-spliced in and the `k`-th leaves; if a window member gets worse or leaves a
-full window, the search re-runs (a row the window never read may take its
-place). A re-checked vector search still counts the whole query's readable
-candidates against their cap at each change. A re-check's statement is
-planned anew each time, never kept: it binds what its planning read.
-Re-runs are coalesced per fan-out tick, one per subscription. A
-full page whose last row is removed refetches, as today.
+candidate relation, planned over just the rows they key. Those rows come
+from a read already held to the search's caps, so they are not counted
+again. A vector subscription rechecks the same way, with `k` as its window's
+limit: a changed row is scored alone; if it now beats the window's last row
+it is spliced in and the `k`-th leaves; if a window member gets worse or
+leaves a full window, the search re-runs (a row the window never read may
+take its place). A re-checked vector search still counts the whole query's
+readable candidates against their cap at each change. A re-check's statement
+is planned anew each time, never kept: it binds what its planning read.
+Re-runs are coalesced per fan-out tick, one per subscription. A full page
+whose last row is removed refetches, as today.
 
 ## 20.9 Replicas and tiers
 
@@ -603,6 +613,10 @@ A query using an index runs at its requested tier:
   index also holds its pending writes. A relay asked for one serves the rows
   its upstream listed in the same way. Live, or in a transaction, `Remote` is
   refused for searches for now.
+
+A search never resumes from an earlier answer (chapter 8): an index holds the
+current rows only, so the authority evaluates it anew each time it is asked
+or its link comes back, whatever was written in between.
 
 **Server-only indexes** are not supported yet: a declaration with
 `"serverOnly": true` is refused (20.1). A client re-evaluates every query
