@@ -215,14 +215,16 @@ impl AccountState {
     /// floor the device persisted earlier for the same account (§2.4,
     /// "Floors"), in this order:
     ///
-    /// 1. Evidence older than the floor (an earlier cut, an earlier
-    ///    generation, or, at the floor's generation, the floor's epoch
-    ///    missing from the chain) is [`ProtocolError::StaleState`].
+    /// 1. Evidence older than the floor (an earlier cut or an earlier
+    ///    generation) is [`ProtocolError::StaleState`].
     /// 2. A chain whose root of the floor's generation is not the floor's
     ///    root, or whose root device keys differ from the floor's, is
     ///    [`ProtocolError::RootNotMine`]: the root this device verified, or
     ///    its device's keys, were replaced.
-    /// 3. When the floor records this device as active and it is not
+    /// 3. At the floor's generation, a chain without the floor's epoch is
+    ///    [`ProtocolError::StaleState`]. This comes after the root: another
+    ///    root's chain never has that epoch, and the alert must not be lost.
+    /// 4. When the floor records this device as active and it is not
     ///    active in this state (it was removed, or the account moved to a
     ///    generation it is not part of), the outcome is
     ///    [`ProtocolError::DeviceNoLongerActive`]: the device re-enrols. A

@@ -1336,10 +1336,11 @@ first observation the device trusts what it sees (§8).
 private store, the account's **floor**: the read's cut, the generation, the
 canonical root of that generation with its device's keys, and the current
 epoch with its position.
-A later read is refused with `stale-state` if its cut is earlier, its
-generation lower, or (same generation) the floor's epoch is not in its
-chain; it is `root-not-mine` if the chain's root of the floor's generation is
-not the floor's root, or its device's keys are not the floor's. A floor of the device's own account also records
+A later read is refused with `stale-state` if its cut is earlier or its
+generation lower; it is `root-not-mine` if the chain's root of the floor's
+generation is not the floor's root, or its device's keys are not the
+floor's; and it is `stale-state` again if (same generation) the floor's
+epoch is not in its chain. A floor of the device's own account also records
 whether the device was active. If it was, and the device is not active in
 the newer state (it was removed, or the account moved to a generation it is
 not part of), the outcome is `device-no-longer-active`. A device that was
@@ -1351,8 +1352,12 @@ account (held keys and floors, §6.4), enrols again with a new local device
 be approved again. `root-not-mine` stays reserved for a contradicted root:
 the root of the floor's generation is not the one this device verified
 (for example a different generation-0 root), whatever later generations
-follow it. The checks run in that order: `stale-state`, then
-`root-not-mine`, then `device-no-longer-active`. Otherwise the floor
+follow it. The checks run in the order given: an earlier cut or lower
+generation (`stale-state`), the root (`root-not-mine`), a missing epoch
+(`stale-state`), then `device-no-longer-active`. The root comes before the
+epoch because the chain of another root never has the floor's epoch: checked
+the other way round, a replaced root would be reported as `stale-state` and
+the security alert lost. Otherwise the floor
 advances to the newer state (§6.3a).
 
 **Private verification.** A device that wants the account key also reads the
