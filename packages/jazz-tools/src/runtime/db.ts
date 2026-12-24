@@ -4982,7 +4982,7 @@ export class Db {
           syncingCatalogue();
         }
       }
-      await this.ensureReady(effectiveTier === "remote" ? "server" : "runtime");
+      await this.ensureReady(effectiveTier === "remote" ? "server" : "local-read");
       const rows =
         context || usesRelationTraversal
           ? await client.queryInternal(wasmQuery, queryOptions, context?.readSession)

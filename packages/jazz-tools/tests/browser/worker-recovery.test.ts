@@ -121,4 +121,72 @@ describe("automatic SharedWorker mutation recovery", () => {
     },
     45_000,
   );
+
+  it("answers local-first reads started at any moment while a dead worker is replaced", async () => {
+    setBrowserFollowerProbeTimingForTest(LIVENESS_TEST_PROBE_TIMING);
+    const capability = uniqueDbName("worker-recovery-reads");
+    const workerUrl = new URL(await workerFaultBundleUrl(), location.href);
+    workerUrl.searchParams.set("followerFault", capability);
+    const control = new BroadcastChannel(capability);
+    const db = track(
+      await createDb({
+        appId: uniqueDbName("worker-recovery-reads-app"),
+        secret: generateAuthSecret(),
+        driver: { type: "persistent", dbName: uniqueDbName("worker-recovery-reads-root") },
+        schema: app,
+        runtimeSources: { brokerWorkerUrl: workerUrl.href, wasmVersion: "worker-recovery-test" },
+      }),
+    );
+    let recovered = false;
+    try {
+      const row = db.insert(todos, { title: "persisted before death", done: false });
+      await row.wait({ tier: "local" });
+      const dying = new Promise<void>((resolve) => {
+        control.addEventListener("message", (event: MessageEvent<{ type: string }>) => {
+          if (event.data.type === "dying") resolve();
+        });
+      });
+      control.postMessage({ type: "die" });
+      await withTimeout(dying, 5_000, "Worker did not acknowledge die");
+
+      // The page can't tell when it notices the death, so a read starts every
+      // few milliseconds until the replacement answers: some start between
+      // the two.
+      const reads: Promise<string[]>[] = [];
+      const read = () => {
+        const rows = db
+          .all(allTodos, { tier: "local-first" })
+          .then((found) => found.map((todo) => todo.id));
+        void rows.catch(() => undefined);
+        reads.push(rows);
+        return rows;
+      };
+      // A write's local durability needs the worker: it settles on the new one.
+      const replaced = db
+        .insert(todos, { title: "written after death", done: false })
+        .wait({ tier: "local" })
+        .then(() => {
+          recovered = true;
+        });
+      void replaced.catch(() => undefined);
+      const startedAt = performance.now();
+      while (!recovered && performance.now() - startedAt < LIVENESS_TEST_SIGNAL_MS) {
+        void read();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      await withTimeout(replaced, 1_000, "The worker was not replaced");
+      const answers = await withTimeout(
+        Promise.all(reads),
+        LIVENESS_TEST_SIGNAL_MS,
+        "Local-first reads did not all settle",
+      );
+      expect(answers.every((ids) => ids.includes(row.value.id))).toBe(true);
+    } finally {
+      control.close();
+      if (!recovered) {
+        untrack(db);
+        void db.shutdown().catch(() => undefined);
+      }
+    }
+  }, 45_000);
 });
