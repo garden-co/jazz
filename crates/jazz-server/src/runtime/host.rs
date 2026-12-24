@@ -46,6 +46,7 @@ pub(super) enum Job {
         JobReply<(usize, Result<(), CatalogueApplyError>)>,
     ),
     Reload(JobReply<()>),
+    InvalidateReplicas(JobReply<u64>),
     TruncateHistory(
         String,
         Vec<jazz::ids::RowUuid>,
@@ -86,8 +87,8 @@ impl Job {
                 let _ = reply.send(Ok(owner
                     .admit_schema_features(negotiated_features)
                     .and_then(|()| {
+                        owner.admit_sync_features(negotiated_features)?;
                         owner.paced(paced)?;
-                        owner.admit_encryption_features(negotiated_features)?;
                         owner.open_session(session, served_as, claims, bundle, output, egress)?;
                         owner.set_session_features(session, negotiated_features);
                         Ok(())
@@ -140,6 +141,9 @@ impl Job {
             }
             Self::Reload(reply) => {
                 let _ = reply.send(owner.reload_catalogue());
+            }
+            Self::InvalidateReplicas(reply) => {
+                let _ = reply.send(owner.invalidate_replicas());
             }
             Self::TruncateHistory(table, ids, reply) => {
                 let _ = reply.send(Ok(block_on(owner.db.truncate_history(&table, &ids))));
@@ -2540,6 +2544,11 @@ impl ServerRuntimeHandle {
             .await
     }
 
+    /// Invalidate every persistent replica of this app.
+    pub async fn invalidate_replicas(&self) -> Result<u64, String> {
+        self.request(Job::InvalidateReplicas).await
+    }
+
     /// Truncate the history of rows `ids` of table `table`
     /// ([`jazz::db::Db::truncate_history`]): the outer error is the
     /// runtime's, the inner one the store's refusal.
@@ -2667,13 +2676,13 @@ impl ServerRuntimeHandle {
     }
 
     /// Tests: whether the runtime would open a sync session over a link
-    /// that negotiated `features` ([`Owner::admit_encryption_features`]).
+    /// that negotiated `features` ([`Owner::admit_sync_features`]).
     #[cfg(test)]
     pub(crate) async fn admits_link_for_test(
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<bool, String> {
-        self.run(move |owner| Ok(owner.admit_encryption_features(features).is_ok()))
+        self.run(move |owner| Ok(owner.admit_sync_features(features).is_ok()))
             .await
     }
 

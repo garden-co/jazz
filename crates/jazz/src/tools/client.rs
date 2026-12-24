@@ -286,6 +286,7 @@ fn classify_tick_driver_error(error: &CoreError) -> TickFailure {
         | Protocol
         | TransactionConflict
         | NotObserved
+        | ReplicaReset
         | AuthorityChanged
         | StoreOpenedWithoutMigrations => TickFailure::Recoverable,
         Storage

@@ -2733,6 +2733,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 merge_budget: Cell::new(jazz_text::MERGE_WORK_BUDGET),
                 merge_tokens: RefCell::new(jazz_text::TokenCache::new()),
                 merge_fallbacks: Default::default(),
+                replica_generation: Default::default(),
+                reset_failed: Default::default(),
+                reset_prepared: Default::default(),
+                resetting: Default::default(),
                 mutation_admission_closed: Default::default(),
                 non_durable: Default::default(),
                 pins_required: Default::default(),
@@ -2760,6 +2764,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .await?;
             }
             inner.seq.set(seq);
+            inner
+                .replica_generation
+                .set(inner.read_replica_generation().await?);
             inner.load_client().await?;
             db.inner
                 .pending
@@ -5182,6 +5189,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         check: impl AsyncFnOnce(&Db<Driver>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let versions_changed = !change.admit.is_empty();
+        let generation = change
+            .replica_generation
+            .unwrap_or(0)
+            .max(self.replica_generation());
+        if generation > self.replica_generation() && self.inner.without_overlay().client().is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::Schema,
+                "Only the authority may invalidate replicas",
+            ));
+        }
         let saved = {
             let inner = self.inner.without_overlay();
             (
@@ -5200,6 +5218,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     self.admit(schema, &lenses).await?;
                 }
                 check(&self.under_operation()).await?;
+                if generation > self.replica_generation() {
+                    self.inner.write_replica_generation(generation).await?;
+                }
                 for (table, key, value) in kept {
                     if let Some(existing) =
                         crate::host::put_if_absent(&conn, *table, key, value).await?
@@ -5230,8 +5251,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             inner.owner.replace(owner);
             inner.owner_version.set(owner_version);
             inner.reset_everything().await;
-        } else if versions_changed {
-            self.inner.without_overlay().publish_schema();
+        } else {
+            self.inner.replica_generation.set(generation);
+            if versions_changed {
+                self.inner.without_overlay().publish_schema();
+            }
         }
         result
     }
@@ -6447,6 +6471,18 @@ impl<Driver: SqlConnection + Send> Drop for Store<Driver> {
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
     fn require_mutation_admission(&self) -> Result<(), Error> {
+        if self.resetting.get() {
+            return Err(Error::new(
+                ErrorCode::ReplicaReset,
+                "Replica reset in progress. Wait for the server to admit this replica.",
+            ));
+        }
+        if self.reset_failed.get() {
+            return Err(Error::new(
+                ErrorCode::ReplicaReset,
+                "Replica reset failed. Reconnect to retry.",
+            ));
+        }
         if self.mutation_admission_closed.get() {
             return Err(Error::new(
                 ErrorCode::Closed,
@@ -13440,6 +13476,11 @@ struct Store<
     /// Images a replica dropped since the last dispatch (evictions and
     /// rebases), for keyed invalidation.
     gone: RefCell<Vec<sync::Image>>,
+    /// The last committed generation. Zero until the first invalidation.
+    replica_generation: Cell<u64>,
+    reset_failed: Cell<bool>,
+    reset_prepared: Cell<Option<(u64, bool)>>,
+    resetting: Cell<bool>,
     /// One-way, owner-wide fence for new application mutations during close.
     mutation_admission_closed: Cell<bool>,
     /// Shared so a scope can run while the store is borrowed afresh

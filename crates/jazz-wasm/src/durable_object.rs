@@ -1575,6 +1575,12 @@ mod core_host {
                 admission.client_features & jazz::wire::current_wire_features(),
             )
             .map_err(js)?;
+            if !thin {
+                core.admit_sync_features(
+                    admission.client_features & jazz::wire::current_wire_features(),
+                )
+                .map_err(js)?;
+            }
             // A restored socket is no new connection: never paced.
             let open = if thin {
                 ServerCore::open_thin_session
@@ -1829,7 +1835,7 @@ mod core_host {
                 ));
             }
             if !link.thin {
-                if let Err(error) = core.admit_encryption_features(hello.features) {
+                if let Err(error) = core.admit_sync_features(hello.features) {
                     return refused(error_frame(
                         &error.durable_object_refusal(),
                         client_features,
@@ -2799,7 +2805,8 @@ mod core_host {
                     }
                     _ => credentials.admin(&self.secret)?,
                 },
-                ("GET", "admin/migrations/graph" | "admin/bundles") | ("POST", "admin/bundles") => {
+                ("GET", "admin/migrations/graph" | "admin/bundles")
+                | ("POST", "admin/bundles" | "admin/bundles/replica-generation") => {
                     credentials.admin(&self.secret)?
                 }
                 (
@@ -2807,6 +2814,7 @@ mod core_host {
                     jazz_server::portable::history::ROUTE
                     | jazz_server::portable::history::ERASE_ROUTE,
                 ) => credentials.admin(&self.secret)?,
+                ("POST", "admin/replicas/invalidate") => credentials.admin(&self.secret)?,
                 ("GET", backend_signing_key::ROUTE) => credentials.admin(&self.secret)?,
                 #[cfg(feature = "durable-object-tests")]
                 (
@@ -2886,6 +2894,17 @@ mod core_host {
                     Ok(index) => answer(200, published_bundles(&index)),
                     Err(error) => refusal(500, ErrorResponse::internal(error)),
                 },
+                ("POST", "admin/replicas/invalidate") => {
+                    let Some(core) = self.core.as_mut() else {
+                        return refusal(503, ErrorResponse::internal("no admitted schema"));
+                    };
+                    match core.invalidate_replicas() {
+                        Ok(generation) => {
+                            answer(200, serde_json::json!({"replicaGeneration":generation}))
+                        }
+                        Err(error) => refusal(500, ErrorResponse::internal(error)),
+                    }
+                }
                 ("POST", jazz_server::portable::history::ROUTE) => self.remove_rows(false, body),
                 ("POST", jazz_server::portable::history::ERASE_ROUTE) => {
                     self.remove_rows(true, body)

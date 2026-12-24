@@ -243,7 +243,11 @@ pub fn prepare_catalogue_change(
             admit.push((target.clone(), Vec::new()));
         }
     }
-    Ok(CatalogueChange { put, admit })
+    Ok(CatalogueChange {
+        put,
+        admit,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

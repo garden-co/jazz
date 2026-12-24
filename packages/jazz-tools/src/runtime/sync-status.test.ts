@@ -174,3 +174,14 @@ describe("pending upload revision", () => {
     expect(samePendingUploadRows(null, null)).toBe(true);
   });
 });
+
+it("reports a replica waiting for readmission as resetting", () => {
+  const idle = uploadStatusFromCount(0);
+  const resetting = { ...idle, resetting: true };
+  expect(sameUploadStatus(idle, resetting)).toBe(false);
+  expect(syncStatus(CONNECTED, resetting)).toMatchObject({
+    link: { state: "resetting" },
+    synced: false,
+  });
+  expect(syncStatus(CONNECTED, idle).synced).toBe(true);
+});

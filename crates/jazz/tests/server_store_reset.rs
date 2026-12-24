@@ -630,3 +630,227 @@ fn a_read_asked_before_the_welcome_still_sees_the_writes_held_for_it() {
     );
     assert_eq!(ids, server_ids(&server));
 }
+
+fn generation_link(client: &Db, server: &Db) -> Upstream {
+    let (up, down) = jazz::db::duplex();
+    let link = block_on(client.connect_upstream(up));
+    block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
+    link
+}
+
+fn advance(server: &Db, generation: u64) {
+    block_on(server.apply_catalogue(jazz::catalogue::CatalogueChange {
+        replica_generation: Some(generation),
+        ..Default::default()
+    }))
+    .unwrap();
+}
+
+/// Alice keeps her live query, loses the offline change and starts syncing
+/// again. A repeated deployment and a restart don't discard later writes.
+///
+/// alice ──read──► server ──invalidate twice──► alice ──rebuild──► server
+#[test]
+fn replica_generation_discards_only_pre_reset_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let server = server_with(1, 2);
+    {
+        let a = file_alice(&path);
+        let link = generation_link(&a, &server);
+        let _stream = subscribe(&a);
+        pump(&a, &server);
+        assert_eq!(local_ids(&a), server_ids(&server));
+        drop(link);
+        let tx = insert(&a, 3, 1);
+        advance(&server, 1);
+        advance(&server, 2);
+        let _link = generation_link(&a, &server);
+        pump(&a, &server);
+        assert_eq!(a.replica_generation(), 2);
+        assert_eq!(
+            global_wait(&a, tx, 1, || {}).unwrap().unwrap_err().code,
+            ErrorCode::ReplicaReset
+        );
+        assert_eq!(server_ids(&server).len(), 2);
+        assert_eq!(local_ids(&a), server_ids(&server));
+        assert_eq!(a.pending_upload_count(), 0);
+        insert(&a, 4, 1);
+    }
+    advance(&server, 2);
+    let a = file_alice(&path);
+    assert_eq!(a.replica_generation(), 2);
+    let _link = generation_link(&a, &server);
+    let _stream = subscribe(&a);
+    pump(&a, &server);
+    assert_eq!(a.pending_upload_count(), 0);
+    assert!(server_ids(&server).contains(&row(4, 1)));
+}
+
+/// A different server's higher generation never authorizes deleting Alice's
+/// data. A restored earlier generation of her own server cannot either.
+#[test]
+fn replica_generation_refuses_other_authorities_and_rollbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    let backup = dir.path().join("backup.sqlite");
+    let server = file_server(&path);
+    seed_rows(&server, 1, 0..2);
+    copy_store(&path, &backup);
+    advance(&server, 1);
+    let a = alice();
+    let link = generation_link(&a, &server);
+    let _stream = subscribe(&a);
+    pump(&a, &server);
+    assert_eq!(a.replica_generation(), 1);
+    drop(link);
+    insert(&a, 3, 1);
+    let other = server_with(2, 2);
+    advance(&other, 2);
+    for (s, code) in [
+        (&other, ErrorCode::AuthorityChanged),
+        (&file_server(&backup), ErrorCode::ReplicaReset),
+    ] {
+        let link = generation_link(&a, s);
+        pump(&a, s);
+        assert_eq!(a.upstream_refusal(&link).unwrap().code, code);
+        assert_eq!(a.pending_upload_count(), 1);
+        assert!(local_ids(&a).contains(&row(3, 1)));
+        assert!(!server_ids(s).contains(&row(3, 1)));
+    }
+}
+
+/// New client ──first offline edit──► already invalidated server
+/// The first bind preserves the edit. An active session then resets in place.
+#[test]
+fn replica_generation_first_bind_and_live_reset() {
+    let server = server_with(1, 2);
+    advance(&server, 1);
+    let a = alice();
+    block_on(a.become_replica());
+    insert(&a, 4, 1);
+    let _stream = subscribe(&a);
+    let _link = generation_link(&a, &server);
+    pump(&a, &server);
+    assert!(server_ids(&server).contains(&row(4, 1)));
+    assert_eq!(a.replica_generation(), 1);
+    advance(&server, 2);
+    pump(&a, &server);
+    assert_eq!(a.replica_generation(), 2);
+    assert_eq!(local_ids(&a), server_ids(&server));
+}
+
+/// Replica ──offline edit──► reset fails ──reopen──► retry
+/// An abort in the middle of deletion must leave both queue and generation
+/// untouched. Only the successful retry can expose the new generation.
+#[test]
+fn replica_generation_failed_reset_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica.sqlite");
+    let server = server_with(1, 1);
+    {
+        let a = file_alice(&path);
+        let link = generation_link(&a, &server);
+        let _stream = subscribe(&a);
+        pump(&a, &server);
+        drop(link);
+        insert(&a, 4, 1);
+    }
+    rusqlite::Connection::open(&path).unwrap().execute_batch(
+        "CREATE TRIGGER fail_delete BEFORE DELETE ON _jazz_pending BEGIN SELECT RAISE(ABORT, 'reset interrupted'); END;"
+    ).unwrap();
+    advance(&server, 300);
+    {
+        let a = file_alice(&path);
+        let link = generation_link(&a, &server);
+        pump(&a, &server);
+        assert_eq!(
+            a.upstream_refusal(&link).unwrap().code,
+            ErrorCode::ReplicaReset
+        );
+        assert_eq!(a.replica_generation(), 0);
+        assert_eq!(a.pending_upload_count(), 1);
+        assert!(local_ids(&a).contains(&row(4, 1)));
+        assert_eq!(
+            block_on(a.mergeable_tx()).err().unwrap().code,
+            ErrorCode::ReplicaReset
+        );
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_delete")
+        .unwrap();
+    {
+        let a = file_alice(&path);
+        assert_eq!(a.replica_generation(), 0);
+        let _link = generation_link(&a, &server);
+        pump(&a, &server);
+        assert_eq!(a.replica_generation(), 300);
+        assert_eq!(a.pending_upload_count(), 0);
+        assert!(!server_ids(&server).contains(&row(4, 1)));
+    }
+    let stored: Vec<u8> = rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT v FROM _jazz_meta WHERE k='replica_generation_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, [0, 0, 0, 0, 0, 0, 1, 44]);
+}
+
+/// Foreground ──live read──► relay ──live read──► server
+/// The relay must invalidate its own subscribers after it resets.
+#[test]
+fn replica_generation_reaches_live_foregrounds() {
+    let server = server_with(1, 2);
+    let relay = alice();
+    let author = AuthorSubject::for_test_bytes([0x61; 16]);
+    let front = block_on(Db::open(config(0x62, author))).unwrap();
+    let _link = generation_link(&relay, &server);
+    let (up, down) = jazz::db::duplex();
+    let _front_link = block_on(front.connect_upstream(up));
+    block_on(relay.accept_subscriber(down, author)).unwrap();
+    let _stream = subscribe(&front);
+    for generation in 0..=2 {
+        if generation > 0 {
+            advance(&server, generation);
+        }
+        for _ in 0..20 {
+            block_on(front.tick()).unwrap();
+            block_on(relay.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert_eq!(relay.replica_generation(), generation);
+        assert_eq!(front.replica_generation(), generation);
+        assert_eq!(local_ids(&front), server_ids(&server));
+    }
+}
+
+/// First remote read ──Join + Read──► server ──generation──► rejoin
+/// One-shot reads pipelined with the original Join still need an answer.
+#[test]
+fn replica_generation_retries_first_remote_read() {
+    let server = server_with(1, 2);
+    advance(&server, 1);
+    let a = alice();
+    let _link = generation_link(&a, &server);
+    let query = postcard::to_allocvec(&Query::from("items")).unwrap();
+    let mut read = pin!(a.all_serialized_query(
+        &query,
+        ReadOpts::for_read_tier(ReadTier::Remote),
+        None,
+        None,
+        None
+    ));
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    pump(&a, &server);
+    let Poll::Ready(Ok(jazz::db::SerializedReadResult::Rows(rows))) = read.as_mut().poll(&mut cx)
+    else {
+        panic!("opening read was lost")
+    };
+    assert_eq!(rows.len(), 2);
+}

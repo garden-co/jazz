@@ -592,6 +592,9 @@ export interface CreateJazzOptions {
    * the deployment is out.
    */
   allowDroppingHistory?: boolean;
+  /** Raise the app's replica generation atomically with this deployment.
+   * A higher value discards offline edits and local-only data on reconnect. */
+  replicaGeneration?: number;
   /**
    * Who may use the Inspector and agent debug access at `<basePath>/inspect`:
    * return `{ by, write? }` for a request that may, null for one that may
@@ -1181,6 +1184,9 @@ async function applyBundle(
     /** What the Rust loader built from the app's bindings and jazz.permissions.json. */
     loaded: LoadedBackendApp;
     allowDroppingHistory?: boolean;
+    /** Raise the app's replica generation atomically with this deployment.
+     * A higher value discards offline edits and local-only data on reconnect. */
+    replicaGeneration?: number;
     /** A test harness's backend: print no warnings. */
     quiet?: boolean;
   },
@@ -1193,6 +1199,7 @@ async function applyBundle(
       appId: options.appId,
       serverUrl: origin,
       adminSecret: options.adminSecret,
+      replicaGeneration: options.replicaGeneration,
       allowDroppingHistory: options.allowDroppingHistory,
     },
     options.loaded,
@@ -1200,6 +1207,10 @@ async function applyBundle(
     // A core without `/bundles` predates per-deployment permissions; it
     // must not be handed a deployment it would activate for every backend.
     if (error instanceof DeploymentError && (error.status === 404 || error.status === 405)) {
+      if (options.replicaGeneration !== undefined)
+        throw new Error("Update the Jazz server to deploy with replicaGeneration.", {
+          cause: error,
+        });
       throw new Error(
         "createJazz: the sync server predates per-deployment permissions bundles; upgrade it before this backend",
         { cause: error },

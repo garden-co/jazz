@@ -11,6 +11,7 @@ import {
   readEnvFiles,
   resolveEnvVar,
   generate,
+  invalidateReplicas,
 } from "./cli.js";
 import { createAppMigration, generateApp } from "./dev/project.js";
 import { loadAppFiles } from "./dev/codegen-napi.js";
@@ -571,5 +572,35 @@ export const permissions = definePermissions({
     await createAppMigration({ cwd: root, name: "restore" });
     await generateApp({ cwd: root });
     expect(await readFile(join(root, "jazz.app.json"), "utf8")).toBe(generated);
+  });
+});
+
+describe("invalidate-replicas", () => {
+  it("only sends a confirmed request to the selected app", async () => {
+    const args = ["demo", "--server-url", "https://server.example", "--admin-secret", "secret"];
+    const post = vi.fn().mockResolvedValue(Response.json({ replicaGeneration: 1 }));
+    vi.stubGlobal("fetch", post);
+    const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: false });
+    try {
+      await expect(invalidateReplicas([...args])).rejects.toThrow("--yes");
+      await expect(invalidateReplicas([...args.slice(0, -1), "--yes"])).rejects.toThrow(
+        "Missing value",
+      );
+      expect(post).not.toHaveBeenCalled();
+      await invalidateReplicas([...args, "--yes"]);
+      expect(post).toHaveBeenCalledExactlyOnceWith(
+        "https://server.example/apps/demo/admin/replicas/invalidate",
+        {
+          headers: { "X-Jazz-Admin-Secret": "secret" },
+          method: "POST",
+          redirect: "error",
+        },
+      );
+    } finally {
+      if (tty) Object.defineProperty(process.stdin, "isTTY", tty);
+      else Reflect.deleteProperty(process.stdin, "isTTY");
+      vi.unstubAllGlobals();
+    }
   });
 });

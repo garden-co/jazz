@@ -44,6 +44,9 @@ export interface DeployOptions extends CatalogueServerOptions {
    * which drops their past versions for good.
    */
   allowDroppingHistory?: boolean;
+  /** Raise the app's replica generation atomically with this deployment.
+   * A higher value discards offline edits and local-only data on reconnect. */
+  replicaGeneration?: number;
 }
 
 /** A deployment Jazz's Rust loader built, with the warnings it raised. */
@@ -60,6 +63,9 @@ export interface LoadedDeployment {
 export async function publishLoadedDeployment(
   options: CatalogueServerOptions & {
     allowDroppingHistory?: boolean;
+    /** Raise the app's replica generation atomically with this deployment.
+     * A higher value discards offline edits and local-only data on reconnect. */
+    replicaGeneration?: number;
   },
   loaded: LoadedDeployment,
 ): Promise<DeployResult> {
@@ -77,6 +83,7 @@ export async function publishLoadedDeployment(
     migrations: deployment.migrations.filter(
       (edge) => requiresColumn(edge) || !storedMigrations.has(`${edge.fromHash}:${edge.toHash}`),
     ),
+    replicaGeneration: options.replicaGeneration,
     allowDroppingHistory: options.allowDroppingHistory === true,
   });
   return {

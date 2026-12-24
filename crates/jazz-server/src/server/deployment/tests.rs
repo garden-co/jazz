@@ -1030,3 +1030,41 @@ async fn first_deployment_checks_the_real_store_and_can_retry() {
     assert!(reopened.state.runtime().is_some());
     reopened.shutdown().await;
 }
+
+/// Publisher ──bundle + generation──► server ──restart──► admin increment
+/// Failed deploys and retries must leave the last committed floor intact.
+#[tokio::test]
+async fn replica_generation_is_an_atomic_deployment_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = builder(Some(dir.path())).build().await.unwrap();
+    let router = create_router(server.state.clone());
+    let base = schema(&[]);
+    let mut deploy = request(&base, &[&base], vec![]);
+    for generation in [1, 5, 5, 2] {
+        deploy["replicaGeneration"] = json!(generation);
+        let (status, body) = http(
+            &router,
+            "POST",
+            "/bundles/replica-generation",
+            deploy.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    deploy["replicaGeneration"] = json!(10);
+    deploy["targetSchemaHash"] = json!("invalid");
+    assert_eq!(
+        http(&router, "POST", "/bundles/replica-generation", deploy)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    drop(router);
+    server.shutdown().await;
+    let server = builder(Some(dir.path())).build().await.unwrap();
+    let router = create_router(server.state.clone());
+    let (status, body) = http(&router, "POST", "/replicas/invalidate", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["replicaGeneration"], 6);
+    server.shutdown().await;
+}

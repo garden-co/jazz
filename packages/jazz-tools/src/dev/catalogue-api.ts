@@ -169,6 +169,9 @@ export interface DeploymentBody {
   migrations: Array<{ fromHash: string; toHash: string; forward: unknown[] }>;
   permissions: unknown;
   allowDroppingHistory?: boolean;
+  /** Raise the app's replica generation atomically with this deployment.
+   * A higher value discards offline edits and local-only data on reconnect. */
+  replicaGeneration?: number;
   /** The app's encryption declarations, as Jazz's Rust loader builds them. */
   encryption?: unknown;
 }
@@ -180,7 +183,17 @@ export async function publishDeployment(
 ): Promise<DeploymentResponse> {
   // A core that predates bundles has no `/bundles` route, so it refuses the
   // publish instead of activating it.
-  const deployUrl = appScopedUrl(serverUrl, options.appId, "admin/bundles");
+  // A distinct path makes an older server fail before publishing a bundle
+  // whose replicaGeneration field it would silently ignore.
+  const generation = deployment.replicaGeneration;
+  if (generation !== undefined && (!Number.isSafeInteger(generation) || generation < 1)) {
+    throw new Error("replicaGeneration must be a positive safe integer");
+  }
+  const deployUrl = appScopedUrl(
+    serverUrl,
+    options.appId,
+    generation === undefined ? "admin/bundles" : "admin/bundles/replica-generation",
+  );
   const response = await fetchFor(deployUrl)(deployUrl, {
     method: "POST",
     headers: {

@@ -108,6 +108,9 @@ pub(crate) use reseal::RESEALS;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadStatus {
+    /// The reset committed and this replica is waiting for readmission.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resetting: bool,
     /// Commits awaiting the upstream's verdict (see
     /// [`Db::pending_upload_count`]).
     pub pending: usize,
@@ -1678,11 +1681,14 @@ fn wire_error_code<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match code {
-        ErrorCode::Closed => ErrorCode::Storage,
+        ErrorCode::Closed | ErrorCode::ReplicaReset => ErrorCode::Storage,
         code => *code,
     }
     .serialize(serializer)
 }
+
+#[path = "replica_generation.rs"]
+mod replica_generation;
 
 #[path = "sync_rows_wire.rs"]
 mod rows_wire;
@@ -1952,6 +1958,10 @@ pub enum SyncMessage {
     /// [`crate::wire::FEATURE_HIDDEN_CURRENT`], ahead of the rows of a
     /// history or past read: see [`HiddenCurrent`].
     CurrentHidden(HiddenCurrent),
+    /// Client → server. A nonzero replica generation and its ordinary Join.
+    JoinGeneration(u64, [u8; 16], Vec<([u8; 16], [u8; 16])>),
+    /// Server → client. Sent in place of Welcome on a generation mismatch.
+    ReplicaGeneration(u64, [u8; 16]),
 }
 
 /// A row whose current version, at authority seq `at`, this reader may not
@@ -2287,6 +2297,8 @@ impl SyncMessage {
             Self::FetchMergeInputs { .. } => "FetchMergeInputs",
             Self::EncryptionStage(_) => "EncryptionStage",
             Self::CurrentHidden(_) => "CurrentHidden",
+            Self::JoinGeneration(..) => "JoinGeneration",
+            Self::ReplicaGeneration(..) => "ReplicaGeneration",
         }
     }
 }
@@ -3236,6 +3248,9 @@ pub(crate) struct Client {
     /// knows every version the authority deployed, so its own sessions'
     /// commits under a version it still lacks are refused (INV-SYNC-52).
     catalogued: bool,
+    /// A server with a positive floor may discard the first pipeline and
+    /// ask a never-bound replica to rejoin on this same transport.
+    opening_reads: BTreeMap<u64, SyncMessage>,
     /// The read context the upstream named for this connection, once its
     /// `Welcome` said (`Some(None)`: none). Results settled on it are
     /// stamped with it ([`Since::context`]); none is stored before it is known.
@@ -3959,6 +3974,9 @@ pub(super) struct SessionPort {
 }
 
 pub(crate) struct Session {
+    replica_generation: u64,
+    generation_notice: Option<u64>,
+    retry_generation: bool,
     registrations: Option<RegistrationObserver>,
     restoring: bool,
     identity: AuthorSubject,
@@ -4155,6 +4173,9 @@ impl Session {
     fn new(identity: AuthorSubject) -> Self {
         Self {
             identity,
+            replica_generation: 0,
+            generation_notice: None,
+            retry_generation: false,
             claims: None,
             registrations: None,
             restoring: false,
@@ -12246,7 +12267,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let me = *self.identity.node.as_bytes();
         self.me.set(self.own_code().await?);
         let (tx, hlc) = self.own_high_water().await?;
-        self.seq.set(tx);
+        self.seq
+            .set(tx.max(self.meta("replica_tx_floor_v1").await?.unwrap_or(0)));
         // Its later commits order after every pending version it holds,
         // counted as any HLC it is sent is.
         self.observe_hlc(hlc);
@@ -12492,6 +12514,7 @@ impl Client {
     }
 
     fn forget_once(&mut self, id: u64) {
+        self.opening_reads.remove(&id);
         self.answers.remove(&id);
         self.answered_removals.remove(&id);
         self.owed.remove(&id);
@@ -12505,6 +12528,7 @@ impl Client {
     /// relayed reads re-register when retried; fire-and-forget refreshes end.
     /// Persisted watermarks describe the cache, so they remain reusable.
     fn clear_once_requests(&mut self) {
+        self.opening_reads.clear();
         self.reads.retain(|_, read| read.live().is_some());
         self.port.queues.outbox.borrow_mut().retain(|message| {
             !matches!(
@@ -12582,7 +12606,7 @@ impl Client {
         // the moment it becomes a replica, so no fate reaches it. Checked
         // all the same, so a later way to strand a relay cannot hold fates
         // forever.
-        at > self.known && !self.no_server() && !self.stranded && self.authority_changed().is_none()
+        at > self.known && !self.no_server() && !self.stranded && self.replica_refusal().is_none()
     }
 
     fn new(node: [u8; 16]) -> Self {
@@ -12638,6 +12662,7 @@ impl Client {
             stranded: false,
             uncatalogued: None,
             catalogued: false,
+            opening_reads: Default::default(),
             context: None,
             whole: HashMap::new(),
             owed: HashMap::new(),
@@ -12662,11 +12687,14 @@ impl Client {
         self.port.refusal.borrow().clone()
     }
 
-    /// The current link's refusal when it is [`ErrorCode::AuthorityChanged`]:
-    /// the upstream serves another authority history than this store's.
-    fn authority_changed(&self) -> Option<Error> {
-        self.refused_link()
-            .filter(|error| error.code == ErrorCode::AuthorityChanged)
+    /// The upstream cannot take writes from this replica on this link.
+    fn replica_refusal(&self) -> Option<Error> {
+        self.refused_link().filter(|error| {
+            matches!(
+                error.code,
+                ErrorCode::AuthorityChanged | ErrorCode::ReplicaReset
+            )
+        })
     }
 }
 
@@ -12721,7 +12749,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let _operation = self.write_operation().await;
         self.become_replica_under_lease().await;
         let inner = self.inner.without_overlay();
-        let (port, resubscribe) = {
+        let port = {
             let client = &mut *inner.client_mut().expect("client");
             // Detaching already ended the one-shot requests sent on the last
             // link; those queued since were never sent and go out on this one.
@@ -12745,12 +12773,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 link.hint = RemoteLinkHint::Live;
             }
             client.hint.set(link);
+            client.connection += 1;
+            port
+        };
+        let connection = self.rejoin_upstream().await;
+        Upstream {
+            connection,
+            port: Rc::downgrade(&port),
+        }
+    }
+
+    async fn rejoin_upstream(&self) -> u64 {
+        let inner = self.inner.without_overlay();
+        let resubscribe = {
+            let client = &mut *inner.client_mut().expect("client");
             // A new server session knows nothing: attach every remote query
             // again and resend unsettled commits (the server dedupes by node
             // and transaction). The new link has its own number: each read
             // starts over on it (a transport swapped without a detach
             // included), and nothing an older link sends moves it on.
-            client.connection += 1;
             client.reset_reads(Some(client.connection));
             let resubscribe: Vec<SyncMessage> = client
                 .reads
@@ -12779,13 +12820,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         span: ReadSpan::Live,
                         ..
                     } | SyncMessage::Join { .. }
+                        | SyncMessage::JoinGeneration(..)
                         | SyncMessage::ResendWhole { .. }
                         | SyncMessage::Commit { .. }
                         | SyncMessage::PushChunks { .. }
                         | SyncMessage::ChunkRequests { .. }
                 )
             });
-            (port, resubscribe)
+            resubscribe
         };
         let version = *inner.owner_version.get().as_bytes();
         // The versions whose names this store keeps and whose schema it
@@ -12803,12 +12845,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         inner.clear_unavailable();
         let reask = {
             let client = &mut *inner.client_mut().expect("client");
-            client
-                .port
-                .queues
-                .outbox
-                .borrow_mut()
-                .insert(0, SyncMessage::Join { version, known });
+            client.port.queues.outbox.borrow_mut().insert(
+                0,
+                replica_generation::join(self.replica_generation(), version, known),
+            );
             client.port.queues.outbox.borrow_mut().extend(resubscribe);
             // Rows still owed whole were asked of the old session.
             if !client.whole.is_empty() {
@@ -12896,10 +12936,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if refused {
             inner.refuse_upstream(stranded());
         }
-        Upstream {
-            connection,
-            port: Rc::downgrade(&port),
-        }
+        connection
     }
 
     /// How the settled view of a remote query is read as of `through`, as
@@ -14298,10 +14335,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // instead of hanging (INV-SYNC-54). A wait for `Local` was
                 // answered above or still waits for the relay.
                 None if tier == DurabilityTier::Global
-                    && client.authority_changed().is_some()
+                    && client.replica_refusal().is_some()
                     && client.pending.borrow().contains(tx) =>
                 {
-                    Poll::Ready(Err(client.authority_changed().expect("guarded").clone()))
+                    Poll::Ready(Err(client.replica_refusal().expect("guarded").clone()))
                 }
                 None if client.pending.borrow().contains(tx) => Poll::Pending,
                 // Not pending and no fate: a local no-op or pre-connection commit.
@@ -14646,6 +14683,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 });
         let refusals = self.inner.refusals.borrow();
         UploadStatus {
+            resetting: self.inner.resetting.get(),
             pending,
             oldest_pending_at,
             rejected: refusals.count,
@@ -14959,7 +14997,38 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 );
             }
         }
-        applied?;
+        if let Some((generation, clear)) = self.inner.reset_prepared.take() {
+            match applied {
+                Ok(()) => {
+                    self.inner.replica_generation.set(generation);
+                    self.inner.reset_failed.set(false);
+                    self.inner.resetting.set(clear);
+                    if clear {
+                        self.finish_replica_reset().await;
+                    } else {
+                        let mut client = self.inner.client_mut().expect("client");
+                        let asks = std::mem::take(&mut client.opening_reads);
+                        client
+                            .port
+                            .queues
+                            .outbox
+                            .borrow_mut()
+                            .extend(asks.into_values());
+                    }
+                    self.rejoin_upstream().await;
+                }
+                Err(error) => {
+                    self.inner.reset_failed.set(true);
+                    self.inner.refuse_upstream(Error::new(
+                        ErrorCode::ReplicaReset,
+                        format!("Replica reset failed: {error}"),
+                    ));
+                    return Ok(());
+                }
+            }
+        } else {
+            applied?;
+        }
         // What this tick's position (`ConnectionSettled`) or link now
         // covers of the sessions' held Global fates goes out with it.
         self.inner.without_overlay().release_held_fates();
@@ -15026,6 +15095,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // dropped like a lost link; what arrived before it applies.
             if failed {
                 inner.detach_upstream();
+            }
+            if let Some((generation, namespace)) = inbound.iter().find_map(|m| match m {
+                SyncMessage::ReplicaGeneration(generation, namespace) => {
+                    Some((*generation, *namespace))
+                }
+                _ => None,
+            }) {
+                self.prepare_replica_reset(generation, namespace).await?;
+                return Ok(());
             }
             // Chunks are not ordered with rows; everything else is applied
             // in arrival order.
@@ -15279,6 +15357,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         catalogue,
                         context,
                     } => {
+                        inner.resetting.set(false);
                         inner.client_mut().expect("client").context = Some(context);
                         queue.push_front(SyncMessage::SchemaAdmission { admitted });
                         queue.push_front(SyncMessage::Catalogue(catalogue));
@@ -15312,6 +15391,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 let has_sessions = !inner.sessions.borrow().is_empty();
                                 let client = &mut *inner.client_mut().expect("client");
                                 client.catalogued = true;
+                                client.opening_reads.clear();
                                 // A foreground may wait for the authority's
                                 // identities before asking its first query.
                                 // Give its owed catalogue a downstream turn
@@ -16049,6 +16129,26 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // takes part in its merges: it would otherwise read and write the
         // column last-writer-wins (SPEC 8 §8.1.1). Hosts name a link's
         // features as they attach it, before its first send.
+        if self.replica_generation() != 0
+            && inner.client().is_some_and(|c| c.port.connected())
+            && inner.upstream_features() & crate::wire::FEATURE_REPLICA_GENERATION == 0
+        {
+            if inner.client().is_some_and(|c| {
+                c.port
+                    .transport
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|t| !t.borrow().features_known())
+            }) {
+                // The host schedules another tick when Hello arrives.
+                return Ok(());
+            }
+            inner.refuse_upstream(Error::new(
+                ErrorCode::ReplicaReset,
+                "Upstream lacks this store's replica generation. Restore the newer server.",
+            ));
+            return Ok(());
+        }
         if let Some(error) = inner.lacks_text_merges() {
             inner.refuse_upstream(error);
             return Ok(());
@@ -16302,6 +16402,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             match sent {
                 Ok(()) => {
                     log_message("client→upstream", &message);
+                    if !client.catalogued
+                        && features & crate::wire::FEATURE_REPLICA_GENERATION != 0
+                        && let SyncMessage::Read {
+                            id,
+                            span: ReadSpan::Once { .. },
+                            ..
+                        } = &message
+                    {
+                        client.opening_reads.insert(*id, message.clone());
+                    }
                     if let SyncMessage::Read {
                         id,
                         span: ReadSpan::Live,
@@ -18280,6 +18390,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             ));
         }
         let mut inbound: VecDeque<SyncMessage> = inbound.into();
+        if !self.check_generation(index, &mut inbound).await? {
+            return Ok(());
+        }
         self.serve_due_first_loads(index).await?;
         // Relayed reads the upstream answered (or can no longer answer)
         // are served from this store first, in the order they came.
@@ -18715,7 +18828,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let mut written_values: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
         let dropped = inner.fan.borrow().dropped.clone();
         for index in 0..sessions {
-            if !inner.sessions.borrow()[index].open {
+            if !inner.sessions.borrow()[index].open
+                || inner.sessions.borrow()[index].replica_generation != self.replica_generation()
+            {
                 continue;
             }
             // The session's policies read its own claims, as when it is

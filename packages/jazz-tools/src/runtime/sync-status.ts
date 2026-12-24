@@ -17,6 +17,8 @@ export type OfflineReason =
  * - `connecting`: the first connection attempt, or a reconnect after a short
  *   drop that has not been reported as an outage yet.
  * - `connected`: the server admitted this client.
+ * - `resetting`: Jazz discarded the invalidated replica and is waiting for
+ *   readmission. Pause edits until it reconnects.
  * - `offline`: not connected, with the reason:
  *   - `disconnected`: the app called `db.disconnect()`.
  *   - `network`: the server has been unreachable for a while; the client
@@ -45,6 +47,7 @@ export type OfflineReason =
 export type LinkStatus =
   | { state: "local-only" }
   | { state: "connecting" }
+  | { state: "resetting" }
   | { state: "connected" }
   | {
       state: "offline";
@@ -124,6 +127,7 @@ export interface LinkFailure {
 
 /** @internal A client's uploads, as the core reports them. */
 export interface UploadStatus {
+  resetting?: boolean;
   pending: number;
   oldestPendingAt: number | null;
   rejected: number;
@@ -262,6 +266,7 @@ export function syncStatus(
   uploads: UploadStatus = NO_UPLOADS,
   linkFailure: LinkFailure | null = null,
 ): SyncStatus {
+  if (uploads.resetting && link.state !== "offline") link = { state: "resetting" };
   return {
     link,
     pendingUploads: uploads.pending,
@@ -285,6 +290,7 @@ export function sameSyncStatus(a: SyncStatus, b: SyncStatus): boolean {
 /** @internal Whether two upload statuses report the same. */
 export function sameUploadStatus(a: UploadStatus, b: UploadStatus): boolean {
   return (
+    !!a.resetting === !!b.resetting &&
     a.pending === b.pending &&
     a.oldestPendingAt === b.oldestPendingAt &&
     a.rejected === b.rejected &&

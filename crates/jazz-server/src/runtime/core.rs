@@ -279,6 +279,13 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
         self.settle(session, opened)
     }
 
+    /// Advance the generation and wake the host to deliver disconnects.
+    pub fn invalidate_replicas(&mut self) -> Result<u64, String> {
+        let generation = self.owner.invalidate_replicas()?;
+        self.tick_wanted = true;
+        Ok(generation)
+    }
+
     /// Check both new and restored connections against the whole catalogue.
     pub fn admit_schema_features(
         &self,
@@ -287,14 +294,13 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
         self.owner.admit_schema_features(features)
     }
 
-    /// Refuses a sync link that negotiated `features` when the app's
-    /// encryption settings refuse older clients. A session open when they
-    /// start to, or restored after, ends at the next tick.
-    pub fn admit_encryption_features(
+    /// Check replica generation and encryption support on sync links.
+    /// Thin sessions only require the schema check.
+    pub fn admit_sync_features(
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<(), SessionOpenError> {
-        self.owner.admit_encryption_features(features)
+        self.owner.admit_sync_features(features)
     }
 
     /// The wire features `session`'s link negotiated, before its first
@@ -859,6 +865,7 @@ mod tests {
             .table(TableSchema::builder("tasks").column("body", ColumnType::Text))
             .build();
         let change = CatalogueChange {
+            replica_generation: None,
             put: jazz::catalogue::CataloguePut {
                 schemas: vec![(source.clone(), 1)],
                 ..Default::default()
@@ -895,6 +902,7 @@ mod tests {
             .build();
         let schema = JazzSchema::new(&retry).unwrap();
         let change = CatalogueChange {
+            replica_generation: None,
             put: jazz::catalogue::CataloguePut {
                 schemas: vec![(retry.clone(), 2)],
                 ..Default::default()

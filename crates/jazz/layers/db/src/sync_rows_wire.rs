@@ -13,6 +13,8 @@ const ROWS_TAG: u32 = 8;
 const LEGACY_MERGE_ROWS_TAG: u32 = 23;
 const ENCRYPTION_STAGE_TAG: u32 = 24;
 const CURRENT_HIDDEN_TAG: u32 = 25;
+const JOIN_GENERATION: u32 = 26;
+const REPLICA_GENERATION: u32 = 27;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -41,6 +43,27 @@ impl Serialize for SyncMessage {
 
 impl Serialize for ForPeer<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !serializer.is_human_readable() {
+            match self.message {
+                SyncMessage::JoinGeneration(generation, version, known) => {
+                    return serializer.serialize_newtype_variant(
+                        "SyncMessage",
+                        JOIN_GENERATION,
+                        "JoinGeneration",
+                        &(generation, version, known),
+                    );
+                }
+                SyncMessage::ReplicaGeneration(generation, namespace) => {
+                    return serializer.serialize_newtype_variant(
+                        "SyncMessage",
+                        REPLICA_GENERATION,
+                        "ReplicaGeneration",
+                        &(generation, namespace),
+                    );
+                }
+                _ => {}
+            }
+        }
         // Serde derives positional tags, and MergeRows now exists only on
         // the wire. Keep the encryption stage at its established tag.
         if !serializer.is_human_readable()
@@ -146,6 +169,12 @@ impl<'de> Visitor<'de> for MessageVisitor {
             LEGACY_MERGE_ROWS_TAG => body.tuple_variant(4, LegacyMergeRowsVisitor),
             ENCRYPTION_STAGE_TAG => body.newtype_variant().map(SyncMessage::EncryptionStage),
             CURRENT_HIDDEN_TAG => body.newtype_variant().map(SyncMessage::CurrentHidden),
+            JOIN_GENERATION => body.newtype_variant().map(|(generation, version, known)| {
+                SyncMessage::JoinGeneration(generation, version, known)
+            }),
+            REPLICA_GENERATION => body.newtype_variant().map(|(generation, namespace)| {
+                SyncMessage::ReplicaGeneration(generation, namespace)
+            }),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),
         }
     }

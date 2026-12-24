@@ -218,6 +218,9 @@ pub struct DeployRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeployBody {
+    /// Optional monotonic floor, applied in the catalogue transaction.
+    #[serde(default)]
+    pub replica_generation: Option<u64>,
     #[serde(flatten)]
     pub request: DeployRequest,
     #[serde(default)]
@@ -228,6 +231,7 @@ impl From<DeployRequest> for DeployBody {
     fn from(request: DeployRequest) -> Self {
         Self {
             request,
+            replica_generation: None,
             encryption: None,
         }
     }
@@ -357,6 +361,7 @@ fn hash(text: &str) -> Result<SchemaHash, DeployError> {
 
 /// A deploy request validated against a catalogue and staged on it.
 pub struct Deployment {
+    pub replica_generation: Option<u64>,
     pub prepared: PreparedDeployment,
     pub staged: StagedDeployment,
     /// Initial encryption declarations to persist when the deployment
@@ -404,7 +409,13 @@ pub fn prepare_encrypted(
     let DeployBody {
         request,
         encryption: declared,
+        replica_generation,
     } = body;
+    if replica_generation.is_some_and(|n| n == 0 || n > (1 << 53) - 1) {
+        return Err(DeployError::invalid(
+            "replicaGeneration must be a positive safe integer",
+        ));
+    }
     let declared = declared.unwrap_or_default();
     let stored = index.deployment_catalogue();
     let schemas = request
@@ -541,6 +552,7 @@ pub fn prepare_encrypted(
         })
         .collect();
     Ok(Deployment {
+        replica_generation,
         prepared,
         staged,
         first_declared,
@@ -576,8 +588,14 @@ impl Deployment {
         &self,
         runtime_rows: &CatalogueRows,
     ) -> Result<CatalogueChange, DeployError> {
-        deployment::prepare_catalogue_change(&self.prepared, runtime_rows, self.staged.put.clone())
-            .map_err(DeployError::invalid)
+        let mut change = deployment::prepare_catalogue_change(
+            &self.prepared,
+            runtime_rows,
+            self.staged.put.clone(),
+        )
+        .map_err(DeployError::invalid)?;
+        change.replica_generation = self.replica_generation;
+        Ok(change)
     }
 }
 
@@ -647,7 +665,10 @@ pub fn apply_to_core<C: jazz::storage::SqlConnection + Send>(
     let index = CatalogueIndex::from_rows(&rows, None);
     let deployment = stage(&index, &kept, body, now, core.has_account_registry())?;
     let kept_values = deployment.kept_values();
-    if !deployment.staged.response.changed && kept_values.is_empty() {
+    if !deployment.staged.response.changed
+        && kept_values.is_empty()
+        && deployment.replica_generation.is_none()
+    {
         core.reload_catalogue().map_err(DeployError::internal)?;
         return Ok(deployment.staged.response);
     }
@@ -656,7 +677,10 @@ pub fn apply_to_core<C: jazz::storage::SqlConnection + Send>(
     } else {
         // Declarations for an already admitted version get the same
         // stored-column check as those kept during admission.
-        CatalogueChange::default()
+        CatalogueChange {
+            replica_generation: deployment.replica_generation,
+            ..Default::default()
+        }
     };
     core.apply_catalogue_keeping(
         deployment.staged.expected(),
@@ -733,13 +757,19 @@ pub fn deploy<C: jazz::storage::SqlConnection + Send>(
         drop(store);
         let deployment = stage(&index, &kept, body, now, true)?;
         let kept_values = deployment.kept_values();
-        if !deployment.staged.response.changed && kept_values.is_empty() {
+        if !deployment.staged.response.changed
+            && kept_values.is_empty()
+            && deployment.replica_generation.is_none()
+        {
             return Ok(deployment.staged.response);
         }
         let change = if deployment.staged.response.changed {
             deployment.catalogue_change(&rows)?
         } else {
-            CatalogueChange::default()
+            CatalogueChange {
+                replica_generation: deployment.replica_generation,
+                ..Default::default()
+            }
         };
         let opened = host.open_deployment(deployment.genesis()?, app, change, kept_values)?;
         // The registry was installed with the transaction that committed,
