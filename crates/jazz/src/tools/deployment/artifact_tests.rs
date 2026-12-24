@@ -2478,7 +2478,8 @@ fn app_sharding_survives_rewrite() {
     );
     let before = crate::schema::JazzSchema::new(without.current_schema()).unwrap();
     let current = crate::schema::JazzSchema::new(loaded.current_schema()).unwrap();
-    assert_ne!(current.version_id(), before.version_id());
+    // The public hash covers the rules, the version id does not.
+    assert_eq!(current.version_id(), before.version_id());
     assert_eq!(
         rewritten,
         rewrite(

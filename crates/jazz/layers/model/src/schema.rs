@@ -1495,14 +1495,17 @@ mod tests {
             root: "projects".into(),
         });
         let current = JazzSchema::new_with_branch_columns([todos, projects]);
-        // Freeze the prefix of both identity encodings, independent of the JSON writer.
+        // Freeze the prefix of the public hash's encoding, independent of the JSON writer.
         let prefix = b"\0\0\0\0\0\0\0\x10jazz-sharding-v1\0\0\0\0\0\0\0\x02\
         \0\0\0\0\0\0\0\x08projects\0\0\0\0\0\0\0\0\x05todos\x01\
         \0\0\0\0\0\0\0\x07project\0\0\0\0\0\0\0\x08projects";
-        assert_eq!(
-            current.canonical_bytes(),
-            [prefix.as_slice(), &before.canonical_bytes()].concat()
-        );
+        let rules = current
+            .tables()
+            .iter()
+            .filter_map(|table| Some((table.name.as_str(), table.sharding.as_ref()?)));
+        assert_eq!(sharding_prefix(rules), prefix);
+        // The version id leaves the rules out.
+        assert_eq!(current.canonical_bytes(), before.canonical_bytes());
     }
 
     #[test]
