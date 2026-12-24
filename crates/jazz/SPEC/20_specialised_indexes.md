@@ -598,6 +598,11 @@ is planned anew each time, never kept: it binds what its planning read.
 Re-runs are coalesced per fan-out tick, one per subscription. A full page
 whose last row is removed refetches, as today.
 
+A row indexed without a large value whose chunks are missing (20.3) is
+indexed again when they arrive. No write tells of that, so the rows the
+chunks complete are re-checked in the live searches of their table, as
+changed rows are.
+
 ## 20.9 Replicas and tiers
 
 Every node that holds a table maintains its indexes over the rows it holds.
