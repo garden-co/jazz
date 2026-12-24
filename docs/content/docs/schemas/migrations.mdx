@@ -360,16 +360,18 @@ Stored rows don't change. A `null` stays stored: clients on the older schema go 
 and clients on the new one read the default.
 
 <Callout type="warn">
-  **Update clients first.** Deploying the first `m.require` migration disconnects clients running
-  Jazz 2.0.0-beta.11 or earlier and blocks them from reconnecting. On beta.11 the sync status shows
-  `offline` with reason `stopped`. Local writes stay on the device. Update the app to resume sync
-  with the same store. Updated clients can still use the optional schema. Going back to the optional
+  **Update clients first,** and other backends that sync with the server. Deploying the first
+  `m.require` migration disconnects every client and backend on a Jazz version without `m.require`,
+  such as 2.0.0-beta.11, and blocks them from reconnecting. On beta.11 the sync status shows
+  `offline` with reason `stopped`. A client with a persistent store keeps its unsent writes: update
+  the app to resume sync with the same store. With an in-memory store, unsent writes are lost when
+  the app closes. Updated clients can still use the optional schema. Going back to the optional
   schema doesn't lift this restriction.
 </Callout>
 
 Keep the server on a Jazz version that supports `m.require` after deploying the migration.
-Jazz 2.0.0-beta.11 and earlier can't start on the migrated store. If you roll back the server,
-update it again to restore sync.
+A server on an earlier version, such as 2.0.0-beta.11, can't start on the migrated store. If you
+roll back the server, update it again to restore sync.
 
 ### Adding enum variants
 
