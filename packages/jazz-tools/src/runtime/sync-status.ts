@@ -25,7 +25,7 @@ export type OfflineReason =
  *     one (`db.updateAuthToken(...)`, or a fresh sign-in through the app's
  *     backend). `authReason` says why, once known (`"revoked"` after
  *     `jazz.revokeUser`).
- *   - `update-required`: update the app before syncing again. Local data is kept.
+ *   - `update-required`: update the app before syncing again. A persistent store keeps its data.
  *   - `stopped`: a failure retrying cannot fix (a protocol error or an
  *     incompatible server); only `db.reconnect()` tries again.
  *   - `authority-changed`: the server serves another history than this
