@@ -130,9 +130,14 @@ pub const FEATURE_EXACT_SNAPSHOTS: WireFeatures = 1 << 23;
 
 /// The peer reads a null of a column a migration made required as the
 /// default its schema version has for it (SPEC 10.11, and
-/// `catalogue-null-default-v1` in the catalogue). A client without it is not
-/// told of versions that read by such a default. Every build advertises it.
+/// `catalogue-null-default-v1` in the catalogue). A server with such a
+/// default refuses peers without this feature.
 pub const FEATURE_NULL_DEFAULTS: WireFeatures = 1 << 24;
+
+/// Existing peers stop on UnsupportedFeature/Never. Updated apps also
+/// recognize the prefix to distinguish an update from other protocol errors.
+pub const NULL_DEFAULTS_REQUIRED: &str =
+    "update_required: update the app to sync with an m.require migration";
 
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;

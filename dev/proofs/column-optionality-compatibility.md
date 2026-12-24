@@ -16,17 +16,20 @@ set it.
 Only the new version reads nulls by a default, and only a Jazz with the
 operation can build an app of that version.
 
-- **Older client, newer server.** It runs the optional version and reads the
-  nulls, as it did. The server doesn't tell it of the new version, which it
-  would read wrongly.
+- **Older client, newer server.** The first deployed null default ends links
+  without bit 24 and prevents new ones, even after going back to the optional
+  schema. Hiding the version while sending rows could lose later columns.
+  The existing `UnsupportedFeature` error with retry `Never` stops beta.11
+  (`offline`, `stopped`). Updated SDKs recognize the `update_required:` message
+  prefix. No replica reset is required. A compatible runtime on the optional
+  schema still reads nulls and can sync pending writes from that same file.
 - **Newer client, older server.** The older server refuses the app's deploy
   (an operation it doesn't know), so no such pair serves the new version.
 - **Server rolled back to an earlier Jazz: not supported.** Once a migration
   with the operation is deployed, an earlier server doesn't start on the store:
   it can't read the lens in `_jazz_lenses` (tried with beta.11: ``unknown
   variant `RequireColumn` ``). Clients of every version stop syncing and keep
-  their writes. Updating the server again brings them back: a beta.11 client's
-  write made meanwhile then arrived. The engine alone, which doesn't read
+  their writes. Updating the server restores sync for compatible clients. The engine alone, which doesn't read
   lenses, opens the store under the optional version and loses nothing, but
   tells clients of the new version without its default, and those on the
   optional version refuse the link.
@@ -34,7 +37,7 @@ operation can build an app of that version.
   refuses to deploy the app, as nothing connects its two versions. It would
   have to miss the version's schema and permissions too, and those of every
   later version, which would cut off the clients on them.
-- **Clients without a store.** Their queries run on the server under their
-  version, so they read the default whatever their Jazz.
+- **Clients without a store.** Thin clients also negotiate bit 24. The server
+  applies the default when executing queries under the required schema.
 
 Rolling back the app alone, on the same Jazz, works.

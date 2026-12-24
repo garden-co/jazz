@@ -1323,9 +1323,12 @@ optional reads null, and one that requires it reads its **null default**.
   start on it, as it can't read the lens; see
   `dev/proofs/column-optionality-compatibility.md`.
 - **On the wire** (`catalogue-null-default-v1`). The catalogue carries each
-  default as a cell whose `source` is `$null-default`. Only a link with
-  `FEATURE_NULL_DEFAULTS` gets these cells, and the versions that read by
-  them; a client without it goes on with its own version.
+  default as a cell whose `source` is `$null-default`. Once the catalogue
+  contains a null default, the server MUST refuse new links and end existing
+  links without `FEATURE_NULL_DEFAULTS` before serving the changed catalogue
+  or any rows. This includes thin links and persists across app rollbacks.
+  The refusal is `UnsupportedFeature` with retry `Never` and message prefix
+  `update_required:`. Capable clients may still use the optional schema.
 - **Not the other way.** A required column can't become optional: versions
   already published would meet nulls in a column they require, under a Jazz
   that hands them to the app.

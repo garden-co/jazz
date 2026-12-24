@@ -11546,11 +11546,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The catalogue session `index` is owed: the admitted versions it
     /// keeps no names for, or other names for. Its first, after a `Join`,
     /// is always owed: it rides in the `Welcome`.
-    async fn catalogue_for(
-        &self,
-        index: usize,
-        features: crate::wire::WireFeatures,
-    ) -> Result<Option<CatalogueUpdate>, Error> {
+    async fn catalogue_for(&self, index: usize) -> Result<Option<CatalogueUpdate>, Error> {
         if !std::mem::take(&mut self.sessions.borrow_mut()[index].catalogue_owed) {
             return Ok(None);
         }
@@ -11567,7 +11563,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         } else {
             self.names().confirmations()
         };
-        let reads_nulls = features & crate::wire::FEATURE_NULL_DEFAULTS != 0;
         let mut versions = Vec::new();
         let mut sent = Vec::new();
         let mut sent_schemas = Vec::new();
@@ -11581,11 +11576,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .as_ref()
                 .expect("known catalogue");
             if known_catalogue.get(&bytes) == Some(&digest) {
-                continue;
-            }
-            // A client that can't read nulls by a default is not told of a
-            // version that does: it keeps to its own.
-            if !reads_nulls && self.names().null_defaults().read_by(&version) {
                 continue;
             }
             let jazz = if version == self.owner_version.get() {
@@ -11645,7 +11635,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 self.names()
                     .null_defaults()
                     .iter()
-                    .filter(|_| reads_nulls)
                     .map(CatalogueCell::null_default),
             )
             .collect();
@@ -18232,6 +18221,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.closed.borrow_mut().get_or_insert_with(Vec::new);
     }
 
+    /// Once any admitted version uses a null default, every subscriber must
+    /// understand it, even after the app goes back to an optional version.
+    pub fn requires_null_defaults(&self) -> bool {
+        !self
+            .inner
+            .without_overlay()
+            .names()
+            .null_defaults()
+            .is_empty()
+    }
+
     /// Serve one session's inbound messages for this tick.
     async fn serve_session(&self, index: usize) -> Result<(), Error> {
         let (inbound, failed): (Vec<SyncMessage>, bool) = {
@@ -18250,6 +18250,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 return Ok(());
             };
             let mut transport = transport.transport.borrow_mut();
+            // A relay may have learned a new version since this link opened.
+            // Check before taking writes or sending even a partial answer.
+            if transport.features() & crate::wire::FEATURE_NULL_DEFAULTS == 0
+                && self.requires_null_defaults()
+            {
+                return Err(Error::new(
+                    ErrorCode::Protocol,
+                    crate::wire::NULL_DEFAULTS_REQUIRED,
+                ));
+            }
             if let Err(TransportError::Failed(error)) = transport.flush() {
                 return Err(Error::new(ErrorCode::Protocol, error));
             }
@@ -20089,7 +20099,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let mut out = Vec::new();
                 // Rows travel by stored names: the versions they are stored by
                 // reach the client first, in the `Welcome` it is owed.
-                if let Some(catalogue) = inner.catalogue_for(index, self.session_features(index)).await? {
+                if let Some(catalogue) = inner.catalogue_for(index).await? {
                     let unadmitted = inner.session_unadmitted(index);
                     let context = inner.read_context(index);
                     let session = &mut inner.sessions.borrow_mut()[index];
