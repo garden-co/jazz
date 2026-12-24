@@ -29,6 +29,12 @@ name: Nightly tests
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
+# - example-builds: `next build` of every Next.js example, installed fresh from
+#   packed packages, and the Expo bundle of the React Native device acceptance
+#   app (dev/gates/example-builds.mjs). Otherwise only a release run makes
+#   these builds, so an upgrade that breaks them (TypeScript 7.1 did) showed
+#   first at a release. Before merging such an upgrade, start this workflow by
+#   hand on its branch: there it runs this job only.
 #
 # A scheduled failure opens (or reopens) one issue per job.
 
@@ -41,7 +47,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: nightly-tests
+  # Per branch, so a run by hand on a branch never waits for main's nightly.
+  group: nightly-tests-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -358,6 +365,39 @@ jobs:
       - name: One hour of differential fuzz
         run: crates/jazz-text/conformance/scripts/differential-fuzz.sh 3600 "${GITHUB_RUN_ID}"
 
+  # It installs and runs whatever npm serves that night, so it must not reach
+  # anything later builds trust: no secrets, a read-only token, no access to
+  # GitHub's caches, and not on Blacksmith, whose runners pass tokens for its
+  # own caches into the job.
+  example-builds:
+    name: Next.js and Expo example builds
+    runs-on: ubuntu-24.04
+    cache-mode: none
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      # Not setup-blacksmith, which restores and saves caches. The image has the
+      # tools.
+      - name: Install workspace dependencies
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "JAZZ_TEST_ARTIFACT_LOCK_PATH=${RUNNER_TEMP}/jazz-test-artifacts.lock" >> "$GITHUB_ENV"
+          pnpm install --frozen-lockfile
+      - name: Build correctness artifacts
+        run: node dev/gates/ensure-correctness-artifacts.mjs
+      # This shard runs no suite; it builds the packages the examples install.
+      - name: Build the packages
+        run: node dev/gates/run-ts-consumers.mjs --shard examples
+      - name: Build the examples
+        run: node dev/gates/example-builds.mjs
+
   report:
     name: Report nightly failures
     if: ${{ always() && github.event_name == 'schedule' }}
@@ -373,6 +413,7 @@ jobs:
         durable-object-release-host,
         commit-seq-older-core,
         text-merge-differential-fuzz,
+        example-builds,
       ]
     runs-on: ubuntu-latest
     permissions:
