@@ -1353,7 +1353,10 @@ the root of the floor's generation is not the one this device verified
 (for example a different generation-0 root), whatever later generations
 follow it. The checks run in that order: `stale-state`, then
 `root-not-mine`, then `device-no-longer-active`. Otherwise the floor
-advances to the newer state (§6.3a).
+advances to the newer state (§6.3a). The tabs of one device share the stored
+floor: a tab whose save finds a floor another tab stored since its check runs
+these checks again against that floor before it saves, so no tab replaces a
+root another one verified.
 
 **Private verification.** A device that wants the account key also reads the
 private tables (same cut) and accepts: the identity only if it matches the

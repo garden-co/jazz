@@ -869,7 +869,17 @@ impl E2eeClient {
         }
         let floor = state.floor(through, Some(&device.id));
         if !state.is_active(&device.id) {
-            self.advance_floor(&self.shared.account_id, &floor).await?;
+            match self
+                .advance_floor_to(&self.shared.account_id, &floor, &state)
+                .await
+            {
+                // Another tab saw this device active since this step's floor
+                // check: checked again, the device enrols anew.
+                Err(ClientError::Protocol(ProtocolError::DeviceNoLongerActive)) => {
+                    return Ok(Step::Again);
+                }
+                stored => stored?,
+            }
             drop(replay);
             *self.awaiting_read.borrow_mut() = Some(Rc::new(read));
             return Ok(Step::Done(AccountStatus::AwaitingApproval));
@@ -878,7 +888,8 @@ impl E2eeClient {
         let keys = AccountKeyEvidence::new(&replay, &state, &evidence)?;
         let (key, epoch_keys) =
             keys.acquire_with_epoch_keys(&device.id, &device.sealing_pairs())?;
-        self.advance_floor(&self.shared.account_id, &floor).await?;
+        self.advance_floor_to(&self.shared.account_id, &floor, &state)
+            .await?;
         if self
             .rotate_to_post_quantum(db, tx, &replay, &state, &device, &key)
             .await?
