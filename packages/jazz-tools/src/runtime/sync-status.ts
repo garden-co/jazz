@@ -17,7 +17,7 @@ export type OfflineReason =
  * - `connecting`: the first connection attempt, or a reconnect after a short
  *   drop that has not been reported as an outage yet.
  * - `connected`: the server admitted this client.
- * - `resetting`: Jazz discarded the invalidated replica and is waiting for
+ * - `resetting`: Jazz discarded the invalidated client database and is waiting for
  *   readmission. Pause edits until it reconnects.
  * - `offline`: not connected, with the reason:
  *   - `disconnected`: the app called `db.disconnect()`.

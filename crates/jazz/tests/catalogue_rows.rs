@@ -122,7 +122,7 @@ fn deploy(v1: &Schema, v2: &Schema, policies: TablePolicies, revision: u64) -> C
         .map(|(name, table)| (*name, table.policies.clone()))
         .collect();
     CatalogueChange {
-        replica_generation: None,
+        client_db_generation: None,
         put: CataloguePut {
             schemas: vec![(v1.clone(), 1), (v2.clone(), 2)],
             lenses: vec![CatalogueLens {

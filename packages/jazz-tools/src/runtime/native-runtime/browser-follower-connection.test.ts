@@ -469,10 +469,10 @@ describe("MessagePortBrowserFollowerConnection", () => {
   });
 
   it.each(["reconnect", "wait-server"])(
-    "hands reconnect to the new replica when invalidation arrives during %s",
+    "hands reconnect to the new client database when invalidation arrives during %s",
     async (phase) => {
       const { port, connection, runtime } = await createWatchdogFollower();
-      const reset = Object.assign(new Error("replace store"), { code: "replica_reset_required" });
+      const reset = Object.assign(new Error("replace store"), { code: "client_db_reset_required" });
       port.onPostMessage = (request) => {
         if (request.type !== "reconnect" && request.type !== "wait-server") return;
         port.emit({

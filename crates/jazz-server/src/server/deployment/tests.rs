@@ -1034,7 +1034,7 @@ async fn first_deployment_checks_the_real_store_and_can_retry() {
 /// Alice's explicit invalidation survives redeployment and server restart.
 /// Alice ──deploy──► invalidate ──redeploy──► restart ──invalidate──► generation 2
 #[tokio::test]
-async fn deployment_preserves_the_replica_generation() {
+async fn deployment_preserves_the_client_db_generation() {
     let dir = tempfile::tempdir().unwrap();
     let server = builder(Some(dir.path())).build().await.unwrap();
     let router = create_router(server.state.clone());
@@ -1042,17 +1042,17 @@ async fn deployment_preserves_the_replica_generation() {
     let deploy = request(&base, &[&base], vec![]);
     let (status, body) = http(&router, "POST", "/bundles", deploy.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = http(&router, "POST", "/replicas/invalidate", Value::Null).await;
+    let (status, body) = http(&router, "POST", "/client-dbs/reset", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["replicaGeneration"], 1);
+    assert_eq!(body["clientDbGeneration"], 1);
     let (status, body) = http(&router, "POST", "/bundles", deploy).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     drop(router);
     server.shutdown().await;
     let server = builder(Some(dir.path())).build().await.unwrap();
     let router = create_router(server.state.clone());
-    let (status, body) = http(&router, "POST", "/replicas/invalidate", Value::Null).await;
+    let (status, body) = http(&router, "POST", "/client-dbs/reset", Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["replicaGeneration"], 2);
+    assert_eq!(body["clientDbGeneration"], 2);
     server.shutdown().await;
 }

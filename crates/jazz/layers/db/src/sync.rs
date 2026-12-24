@@ -108,7 +108,7 @@ pub(crate) use reseal::RESEALS;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UploadStatus {
-    /// The reset committed and this replica is waiting for readmission.
+    /// The reset committed and this client database is waiting for readmission.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub resetting: bool,
     /// Commits awaiting the upstream's verdict (see
@@ -1681,7 +1681,7 @@ fn wire_error_code<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match code {
-        ErrorCode::Closed | ErrorCode::ReplicaReset | ErrorCode::ReplicaResetRequired => {
+        ErrorCode::Closed | ErrorCode::ClientDbReset | ErrorCode::ClientDbResetRequired => {
             ErrorCode::Storage
         }
         code => *code,
@@ -1689,8 +1689,8 @@ fn wire_error_code<S: serde::Serializer>(
     .serialize(serializer)
 }
 
-#[path = "replica_generation.rs"]
-mod replica_generation;
+#[path = "client_db_generation.rs"]
+mod client_db_generation;
 
 #[path = "sync_rows_wire.rs"]
 mod rows_wire;
@@ -1960,10 +1960,10 @@ pub enum SyncMessage {
     /// [`crate::wire::FEATURE_HIDDEN_CURRENT`], ahead of the rows of a
     /// history or past read: see [`HiddenCurrent`].
     CurrentHidden(HiddenCurrent),
-    /// Client → server. A nonzero replica generation and its ordinary Join.
+    /// Client → server. A nonzero client database generation and its ordinary Join.
     JoinGeneration(u64, [u8; 16], Vec<([u8; 16], [u8; 16])>),
     /// Server → client. Sent in place of Welcome on a generation mismatch.
-    ReplicaGeneration(u64, [u8; 16]),
+    ClientDbGeneration(u64, [u8; 16]),
 }
 
 /// A row whose current version, at authority seq `at`, this reader may not
@@ -2300,7 +2300,7 @@ impl SyncMessage {
             Self::EncryptionStage(_) => "EncryptionStage",
             Self::CurrentHidden(_) => "CurrentHidden",
             Self::JoinGeneration(..) => "JoinGeneration",
-            Self::ReplicaGeneration(..) => "ReplicaGeneration",
+            Self::ClientDbGeneration(..) => "ClientDbGeneration",
         }
     }
 }
@@ -3251,7 +3251,7 @@ pub(crate) struct Client {
     /// commits under a version it still lacks are refused (INV-SYNC-52).
     catalogued: bool,
     /// A server with a positive floor may discard the first pipeline and
-    /// ask a never-bound replica to rejoin on this same transport.
+    /// ask a never-bound client database to rejoin on this same transport.
     opening_reads: BTreeMap<u64, SyncMessage>,
     /// The read context the upstream named for this connection, once its
     /// `Welcome` said (`Some(None)`: none). Results settled on it are
@@ -3976,7 +3976,7 @@ pub(super) struct SessionPort {
 }
 
 pub(crate) struct Session {
-    replica_generation: u64,
+    client_db_generation: u64,
     generation_notice: Option<u64>,
     retry_generation: bool,
     registrations: Option<RegistrationObserver>,
@@ -4175,7 +4175,7 @@ impl Session {
     fn new(identity: AuthorSubject) -> Self {
         Self {
             identity,
-            replica_generation: 0,
+            client_db_generation: 0,
             generation_notice: None,
             retry_generation: false,
             claims: None,
@@ -12608,7 +12608,7 @@ impl Client {
         // the moment it becomes a replica, so no fate reaches it. Checked
         // all the same, so a later way to strand a relay cannot hold fates
         // forever.
-        at > self.known && !self.no_server() && !self.stranded && self.replica_refusal().is_none()
+        at > self.known && !self.no_server() && !self.stranded && self.client_db_refusal().is_none()
     }
 
     fn new(node: [u8; 16]) -> Self {
@@ -12689,14 +12689,14 @@ impl Client {
         self.port.refusal.borrow().clone()
     }
 
-    /// The upstream cannot take writes from this replica on this link.
-    fn replica_refusal(&self) -> Option<Error> {
+    /// The upstream cannot take writes from this client database on this link.
+    fn client_db_refusal(&self) -> Option<Error> {
         self.refused_link().filter(|error| {
             matches!(
                 error.code,
                 ErrorCode::AuthorityChanged
-                    | ErrorCode::ReplicaReset
-                    | ErrorCode::ReplicaResetRequired
+                    | ErrorCode::ClientDbReset
+                    | ErrorCode::ClientDbResetRequired
             )
         })
     }
@@ -12851,7 +12851,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let client = &mut *inner.client_mut().expect("client");
             client.port.queues.outbox.borrow_mut().insert(
                 0,
-                replica_generation::join(self.replica_generation(), version, known),
+                client_db_generation::join(self.client_db_generation(), version, known),
             );
             client.port.queues.outbox.borrow_mut().extend(resubscribe);
             // Rows still owed whole were asked of the old session.
@@ -14339,10 +14339,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // instead of hanging (INV-SYNC-54). A wait for `Local` was
                 // answered above or still waits for the relay.
                 None if tier == DurabilityTier::Global
-                    && client.replica_refusal().is_some()
+                    && client.client_db_refusal().is_some()
                     && client.pending.borrow().contains(tx) =>
                 {
-                    Poll::Ready(Err(client.replica_refusal().expect("guarded").clone()))
+                    Poll::Ready(Err(client.client_db_refusal().expect("guarded").clone()))
                 }
                 None if client.pending.borrow().contains(tx) => Poll::Pending,
                 // Not pending and no fate: a local no-op or pre-connection commit.
@@ -15008,11 +15008,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if let Some((generation, clear)) = self.inner.reset_prepared.take() {
             match applied {
                 Ok(replacement) => {
-                    self.inner.replica_generation.set(generation);
+                    self.inner.client_db_generation.set(generation);
                     self.inner.reset_failed.set(false);
                     self.inner.resetting.set(clear);
                     if let Some(replacement) = replacement {
-                        self.finish_replica_reset(replacement).await;
+                        self.finish_client_db_reset(replacement).await;
                     } else {
                         let mut client = self.inner.client_mut().expect("client");
                         let asks = std::mem::take(&mut client.opening_reads);
@@ -15028,8 +15028,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 Err(error) => {
                     self.inner.reset_failed.set(true);
                     self.inner.refuse_upstream(Error::new(
-                        ErrorCode::ReplicaReset,
-                        format!("Replica reset failed: {error}"),
+                        ErrorCode::ClientDbReset,
+                        format!("Client database reset failed: {error}"),
                     ));
                     return Ok(());
                 }
@@ -15105,12 +15105,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 inner.detach_upstream();
             }
             if let Some((generation, namespace)) = inbound.iter().find_map(|m| match m {
-                SyncMessage::ReplicaGeneration(generation, namespace) => {
+                SyncMessage::ClientDbGeneration(generation, namespace) => {
                     Some((*generation, *namespace))
                 }
                 _ => None,
             }) {
-                *replacement = self.prepare_replica_reset(generation, namespace).await?;
+                *replacement = self.prepare_client_db_reset(generation, namespace).await?;
                 return Ok(());
             }
             // Chunks are not ordered with rows; everything else is applied
@@ -16137,9 +16137,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // takes part in its merges: it would otherwise read and write the
         // column last-writer-wins (SPEC 8 §8.1.1). Hosts name a link's
         // features as they attach it, before its first send.
-        if self.replica_generation() != 0
+        if self.client_db_generation() != 0
             && inner.client().is_some_and(|c| c.port.connected())
-            && inner.upstream_features() & crate::wire::FEATURE_REPLICA_GENERATION == 0
+            && inner.upstream_features() & crate::wire::FEATURE_CLIENT_DB_GENERATION == 0
         {
             if inner.client().is_some_and(|c| {
                 c.port
@@ -16152,8 +16152,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 return Ok(());
             }
             inner.refuse_upstream(Error::new(
-                ErrorCode::ReplicaReset,
-                "Upstream lacks this store's replica generation. Restore the newer server.",
+                ErrorCode::ClientDbReset,
+                "Upstream lacks this store's client database generation. Restore the newer server.",
             ));
             return Ok(());
         }
@@ -16411,7 +16411,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 Ok(()) => {
                     log_message("client→upstream", &message);
                     if !client.catalogued
-                        && features & crate::wire::FEATURE_REPLICA_GENERATION != 0
+                        && features & crate::wire::FEATURE_CLIENT_DB_GENERATION != 0
                         && let SyncMessage::Read {
                             id,
                             span: ReadSpan::Once { .. },
@@ -18837,7 +18837,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let dropped = inner.fan.borrow().dropped.clone();
         for index in 0..sessions {
             if !inner.sessions.borrow()[index].open
-                || inner.sessions.borrow()[index].replica_generation != self.replica_generation()
+                || inner.sessions.borrow()[index].client_db_generation
+                    != self.client_db_generation()
             {
                 continue;
             }

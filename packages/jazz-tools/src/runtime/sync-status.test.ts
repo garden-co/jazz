@@ -175,7 +175,7 @@ describe("pending upload revision", () => {
   });
 });
 
-it("reports a replica waiting for readmission as resetting", () => {
+it("reports a client database waiting for readmission as resetting", () => {
   const idle = uploadStatusFromCount(0);
   const resetting = { ...idle, resetting: true };
   expect(sameUploadStatus(idle, resetting)).toBe(false);

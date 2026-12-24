@@ -11,7 +11,7 @@ import {
   readEnvFiles,
   resolveEnvVar,
   generate,
-  invalidateReplicas,
+  resetClientDbs,
 } from "./cli.js";
 import { createAppMigration, generateApp } from "./dev/project.js";
 import { loadAppFiles } from "./dev/codegen-napi.js";
@@ -575,22 +575,22 @@ export const permissions = definePermissions({
   });
 });
 
-describe("invalidate-replicas", () => {
+describe("reset-client-dbs", () => {
   it("only sends a confirmed request to the selected app", async () => {
     const args = ["demo", "--server-url", "https://server.example", "--admin-secret", "secret"];
-    const post = vi.fn().mockResolvedValue(Response.json({ replicaGeneration: 1 }));
+    const post = vi.fn().mockResolvedValue(Response.json({ clientDbGeneration: 1 }));
     vi.stubGlobal("fetch", post);
     const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
     Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: false });
     try {
-      await expect(invalidateReplicas([...args])).rejects.toThrow("--yes");
-      await expect(invalidateReplicas([...args.slice(0, -1), "--yes"])).rejects.toThrow(
+      await expect(resetClientDbs([...args])).rejects.toThrow("--yes");
+      await expect(resetClientDbs([...args.slice(0, -1), "--yes"])).rejects.toThrow(
         "Missing value",
       );
       expect(post).not.toHaveBeenCalled();
-      await invalidateReplicas([...args, "--yes"]);
+      await resetClientDbs([...args, "--yes"]);
       expect(post).toHaveBeenCalledExactlyOnceWith(
-        "https://server.example/apps/demo/admin/replicas/invalidate",
+        "https://server.example/apps/demo/admin/client-dbs/reset",
         {
           headers: { "X-Jazz-Admin-Secret": "secret" },
           method: "POST",

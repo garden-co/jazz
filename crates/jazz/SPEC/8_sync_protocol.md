@@ -165,7 +165,7 @@ Messages, with their postcard variant tags:
 | 24  | `EncryptionStage`    | server → client | The encryption stage the authority holds, after `Welcome` and on each change (§8.1.1), only with `FEATURE_ENCRYPTION_STAGE`               |
 | 25  | `CurrentHidden`      | server → client | Ahead of a history or past read's rows: a listed row's current version the reader may not read (§8.4), only with `FEATURE_HIDDEN_CURRENT` |
 | 26  | `JoinGeneration`     | client → server | Positive generation, version and known names (§8.10.1)                                                                                    |
-| 27  | `ReplicaGeneration`  | server → client | Current generation and authority namespace (§8.10.1)                                                                                      |
+| 27  | `ClientDbGeneration` | server → client | Current generation and authority namespace (§8.10.1)                                                                                      |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a
@@ -1212,32 +1212,35 @@ Nothing resets the replica's store on its own: an app syncs with the new
 authority once it resets the store (`deleteClientStorage()` in jazz-tools),
 which discards the writes that never reached the old one.
 
-#### 8.10.1 Replica invalidation (replica-generation-v1)
+#### 8.10.1 Resetting client databases
 
-An operator can force all previously synced replicas of an app to rebuild.
-Run `npx jazz-tools invalidate-replicas <appId> --server-url <url>` with
+An operator can force all previously synced client databases of an app to rebuild.
+Run `npx jazz-tools reset-client-dbs <appId> --server-url <url>` with
 the admin secret configured. Confirm the app ID interactively or supply
-`--yes` in automation. Each authorized `POST admin/replicas/invalidate`
-increments the generation once and returns `{"replicaGeneration": N}`.
-Retrying after a lost response can invalidate replicas twice. Deploying a
+`--yes` in automation. Each authorized `POST admin/client-dbs/reset`
+increments the generation once and returns `{"clientDbGeneration": N}`.
+Retrying after a lost response can trigger a second reset. Deploying a
 bundle leaves the generation unchanged.
 
 **Data loss.** Upgrade clients and let them finish uploads first. A device
 that stays offline can keep editing. On reconnect, edits from the old
 generation, local-only rows, cached history, chunk data, rejections and
 read checkpoints are discarded. The account and device keys survive.
-The new replica gets a fresh writer node and opens with the app's schema
+The new client database gets a fresh writer node and opens with the app's schema
 and migrations. This is a logical reset. It cannot erase an
 offline device remotely, guarantee physical erasure or revoke credentials.
 
-Both ends persist the generation as exactly eight unsigned big-endian bytes
+The encoding remains `replica-generation-v1`. The SQLite keys and sync
+tags keep their original values so existing databases retain their
+generation and writer ID. Both ends persist the generation as exactly
+eight unsigned big-endian bytes
 in `_jazz_meta.replica_generation_v1` (key in the `k` column). Absence means
 zero. Stored values range from 1 through 2^53 − 1. The value 300 is `00 00 00 00 00 00 01 2c`.
 
 The two storage owners handle replacement as follows.
 
 - A durable browser worker receives the local refusal
-  `replica_reset_required` only after the namespace and generation checks.
+  `client_db_reset_required` only after the namespace and generation checks.
   It retires the IndexedDB root, foreground leases and SQLite VFS through
   the existing storage deletion path. Attached tabs obtain fresh leases
   and reopen live queries. The new store adopts the generation on first
@@ -1255,25 +1258,25 @@ The two storage owners handle replacement as follows.
   cannot satisfy an old wait.
 
 - Zero uses the original Join and admits existing clients. A positive floor
-  requires `FEATURE_REPLICA_GENERATION` (bit 25) for sync links. Thin sessions
-  have no replica. When the floor rises the server ends sync sessions.
+  requires `FEATURE_CLIENT_DB_GENERATION` (bit 25) for sync links. Thin sessions
+  have no client database. When the floor rises the server ends sync sessions.
   Capable clients reconnect and older clients receive an update refusal.
-- A replica above zero sends tag 26, an unsigned LEB128 generation, then
+- A client with a positive generation sends tag 26, its unsigned LEB128 generation, then
   the original Join fields in order. On mismatch the server ignores all
   traffic, including pipelined commits, until a matching join. It sends
   tag 27, its unsigned LEB128 generation and its 16 namespace bytes.
-  A replica refuses a different namespace or a lower generation without
-  clearing data. A previously unbound replica adopts the first generation
-  and retries its initial uploads. An already bound replica resets only for
-  a higher generation from the same authority.
+  The client refuses a different namespace or a lower generation without
+  clearing data. On first sync it adopts the server’s generation and retries
+  its initial uploads. After that, it resets its local database only for a
+  higher generation from the same authority.
 - An interrupted SQLite replacement rolls back and can retry on reconnect.
   The browser discards the old runtime on storage failure. A reset ends
   outstanding waits. Rust pending global waits fail with
-  `replica_reset`. The SDK can report `link.state === "resetting"` while
+  `client_db_reset`. The SDK can report `link.state === "resetting"` while
   writes are blocked awaiting readmission. Live reads restart without
   checkpoints and download the rows they can still read.
 - Restore backups with care. A restored authority must advance beyond the
-  highest generation previously served to invalidate every replica.
+  highest generation previously served to invalidate every client database.
   Older binaries do not enforce the floor. Keep the server upgraded.
 
 ### 8.11 Resuming reads from `since`

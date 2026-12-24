@@ -286,8 +286,8 @@ fn classify_tick_driver_error(error: &CoreError) -> TickFailure {
         | Protocol
         | TransactionConflict
         | NotObserved
-        | ReplicaReset
-        | ReplicaResetRequired
+        | ClientDbReset
+        | ClientDbResetRequired
         | AuthorityChanged
         | StoreOpenedWithoutMigrations => TickFailure::Recoverable,
         Storage

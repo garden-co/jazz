@@ -147,7 +147,7 @@ const mocks = vi.hoisted(() => {
           onAuthFailure: vi.fn(),
           onMutationError: vi.fn(),
           onStorageFailure: vi.fn(),
-          onReplicaResetRequired: vi.fn(),
+          onClientDbResetRequired: vi.fn(),
           onServerTransportError: vi.fn(),
           onRemoteLinkStateChange: vi.fn(),
           remoteLinkState: vi.fn(() => "connected"),
@@ -3338,14 +3338,14 @@ describe("broker worker context initialization", () => {
     }
   });
 
-  it("replaces an invalidated replica once and releases both tabs to reopen", async () => {
+  it("replaces an invalidated client database once and releases both tabs to reopen", async () => {
     const init = { ...options("server-reset"), serverUrl: "ws://server.test" };
     const one = await connect(init, "one");
     const two = await connect(init, "two");
     await initializeFollower(one.port, 1);
     await initializeFollower(two.port, 1);
     const runtime = mocks.runtimes[0]!;
-    const reset = runtime.onReplicaResetRequired.mock.calls[0]![0] as () => void;
+    const reset = runtime.onClientDbResetRequired.mock.calls[0]![0] as () => void;
     const replies = [one, two].map(({ port }) =>
       port.waitForEvent((event) => event.type === "storage-reset"),
     );

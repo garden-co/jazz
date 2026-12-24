@@ -803,7 +803,7 @@ export class BrowserConnectionManager extends ConnectionManager {
           if (this.shutdownStarted || this.dbClosing || this.storageResetError || this.storageReset)
             return;
           this.getClient(schema);
-          this.host.replicaReopened?.();
+          this.host.clientDbReopened?.();
         })
         .catch((error: unknown) => {
           this.storageResetError ??= toError(error);

@@ -1954,7 +1954,7 @@ fn session_open_wire_error(error: &crate::runtime::SessionOpenError) -> WireErro
         }
         SessionOpenError::UpdateRequired
         | SessionOpenError::NullDefaultsRequired
-        | SessionOpenError::ReplicaGenerationRequired => error
+        | SessionOpenError::ClientDbResetUnsupported => error
             .update_required()
             .expect("an update refusal names its reason"),
         // Reconnects after a schema change are paced, alike on every host.
@@ -10739,13 +10739,13 @@ mod tests {
 
     /// Admin ──invalidate──► server ◄──Hello── old and current clients
     /// Only an authenticated request advances the floor. An older Jazz
-    /// cannot join once the server requires replica resets.
+    /// cannot join once the server requires client database resets.
     #[tokio::test(flavor = "current_thread")]
-    async fn ws_replica_generation_admission() {
+    async fn ws_client_db_generation_admission() {
         let state = make_ws_convergence_test_state().await;
         let addr = start_ws_test_server(state.clone()).await;
         let identity = AuthorSubject::for_test_bytes([0xc3; 16]);
-        let old = current_wire_features() & !jazz::wire::FEATURE_REPLICA_GENERATION;
+        let old = current_wire_features() & !jazz::wire::FEATURE_CLIENT_DB_GENERATION;
         assert!(matches!(
             ws_first_frame(addr, &state, identity, old).await,
             WireFrame::Hello(_)
@@ -10753,7 +10753,7 @@ mod tests {
         for generation in 0..=2 {
             let answer = crate::http_client()
                 .post(format!(
-                    "http://{addr}/apps/{}/admin/replicas/invalidate",
+                    "http://{addr}/apps/{}/admin/client-dbs/reset",
                     state.app_id
                 ))
                 .header(
@@ -10773,7 +10773,7 @@ mod tests {
             }
             assert_eq!(answer.status(), axum::http::StatusCode::OK);
             assert_eq!(
-                answer.json::<serde_json::Value>().await.unwrap()["replicaGeneration"],
+                answer.json::<serde_json::Value>().await.unwrap()["clientDbGeneration"],
                 generation
             );
         }

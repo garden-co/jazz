@@ -92,7 +92,7 @@ export interface DbForConnection {
    * longer current. A new generation must authenticate itself again.
    */
   clearAuthenticatedInspectorLocalReads(): void;
-  replicaReopened?(): void;
+  clientDbReopened?(): void;
 }
 
 /**

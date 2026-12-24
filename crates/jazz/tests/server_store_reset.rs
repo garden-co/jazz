@@ -640,7 +640,7 @@ fn generation_link(client: &Db, server: &Db) -> Upstream {
 
 fn advance(server: &Db, generation: u64) {
     block_on(server.apply_catalogue(jazz::catalogue::CatalogueChange {
-        replica_generation: Some(generation),
+        client_db_generation: Some(generation),
         ..Default::default()
     }))
     .unwrap();
@@ -651,7 +651,7 @@ fn advance(server: &Db, generation: u64) {
 ///
 /// alice ──read──► server ──invalidate twice──► alice ──rebuild──► server
 #[test]
-fn replica_generation_discards_only_pre_reset_changes() {
+fn client_db_generation_discards_only_pre_reset_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("alice.sqlite");
     let server = server_with(1, 2);
@@ -667,10 +667,10 @@ fn replica_generation_discards_only_pre_reset_changes() {
         advance(&server, 2);
         let _link = generation_link(&a, &server);
         pump(&a, &server);
-        assert_eq!(a.replica_generation(), 2);
+        assert_eq!(a.client_db_generation(), 2);
         assert_eq!(
             global_wait(&a, tx, 1, || {}).unwrap().unwrap_err().code,
-            ErrorCode::ReplicaReset
+            ErrorCode::ClientDbReset
         );
         assert_eq!(server_ids(&server).len(), 2);
         assert_eq!(local_ids(&a), server_ids(&server));
@@ -679,7 +679,7 @@ fn replica_generation_discards_only_pre_reset_changes() {
     }
     advance(&server, 2);
     let a = file_alice(&path);
-    assert_eq!(a.replica_generation(), 2);
+    assert_eq!(a.client_db_generation(), 2);
     let _link = generation_link(&a, &server);
     let _stream = subscribe(&a);
     pump(&a, &server);
@@ -690,7 +690,7 @@ fn replica_generation_discards_only_pre_reset_changes() {
 /// A different server's higher generation never authorizes deleting Alice's
 /// data. A restored earlier generation of her own server cannot either.
 #[test]
-fn replica_generation_refuses_other_authorities_and_rollbacks() {
+fn client_db_generation_refuses_other_authorities_and_rollbacks() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("server.sqlite");
     let backup = dir.path().join("backup.sqlite");
@@ -702,14 +702,14 @@ fn replica_generation_refuses_other_authorities_and_rollbacks() {
     let link = generation_link(&a, &server);
     let _stream = subscribe(&a);
     pump(&a, &server);
-    assert_eq!(a.replica_generation(), 1);
+    assert_eq!(a.client_db_generation(), 1);
     drop(link);
     insert(&a, 3, 1);
     let other = server_with(2, 2);
     advance(&other, 2);
     for (s, code) in [
         (&other, ErrorCode::AuthorityChanged),
-        (&file_server(&backup), ErrorCode::ReplicaReset),
+        (&file_server(&backup), ErrorCode::ClientDbReset),
     ] {
         let link = generation_link(&a, s);
         pump(&a, s);
@@ -723,7 +723,7 @@ fn replica_generation_refuses_other_authorities_and_rollbacks() {
 /// New client ──first offline edit──► already invalidated server
 /// The first bind preserves the edit. An active session then resets in place.
 #[test]
-fn replica_generation_first_bind_and_live_reset() {
+fn client_db_generation_first_bind_and_live_reset() {
     let server = server_with(1, 2);
     advance(&server, 1);
     let a = alice();
@@ -733,20 +733,20 @@ fn replica_generation_first_bind_and_live_reset() {
     let _link = generation_link(&a, &server);
     pump(&a, &server);
     assert!(server_ids(&server).contains(&row(4, 1)));
-    assert_eq!(a.replica_generation(), 1);
+    assert_eq!(a.client_db_generation(), 1);
     advance(&server, 2);
     pump(&a, &server);
-    assert_eq!(a.replica_generation(), 2);
+    assert_eq!(a.client_db_generation(), 2);
     assert_eq!(local_ids(&a), server_ids(&server));
 }
 
-/// Replica ──offline edit──► reset fails ──reopen──► retry
+/// Alice ──offline edit──► reset fails ──reopen──► retry
 /// An abort during initialization must leave both queue and generation
 /// untouched. Only the successful retry can expose the new generation.
 #[test]
-fn replica_generation_failed_reset_rolls_back() {
+fn client_db_generation_failed_reset_rolls_back() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("replica.sqlite");
+    let path = dir.path().join("client-db.sqlite");
     let server = server_with(1, 1);
     {
         let a = file_alice(&path);
@@ -759,27 +759,27 @@ fn replica_generation_failed_reset_rolls_back() {
     advance(&server, 300);
     {
         let a = file_alice(&path);
-        a.fail_next_replica_open_for_test();
+        a.fail_next_client_db_open_for_test();
         let link = generation_link(&a, &server);
         pump(&a, &server);
         assert_eq!(
             a.upstream_refusal(&link).unwrap().code,
-            ErrorCode::ReplicaReset
+            ErrorCode::ClientDbReset
         );
-        assert_eq!(a.replica_generation(), 0);
+        assert_eq!(a.client_db_generation(), 0);
         assert_eq!(a.pending_upload_count(), 1);
         assert!(local_ids(&a).contains(&row(4, 1)));
         assert_eq!(
             block_on(a.mergeable_tx()).err().unwrap().code,
-            ErrorCode::ReplicaReset
+            ErrorCode::ClientDbReset
         );
     }
     {
         let a = file_alice(&path);
-        assert_eq!(a.replica_generation(), 0);
+        assert_eq!(a.client_db_generation(), 0);
         let _link = generation_link(&a, &server);
         pump(&a, &server);
-        assert_eq!(a.replica_generation(), 300);
+        assert_eq!(a.client_db_generation(), 300);
         assert_eq!(a.pending_upload_count(), 0);
         assert!(!server_ids(&server).contains(&row(4, 1)));
     }
@@ -797,7 +797,7 @@ fn replica_generation_failed_reset_rolls_back() {
 /// Foreground ──live read──► relay ──live read──► server
 /// The relay must invalidate its own subscribers after it resets.
 #[test]
-fn replica_generation_reaches_live_foregrounds() {
+fn client_db_generation_reaches_live_foregrounds() {
     let server = server_with(1, 2);
     let relay = alice();
     let author = AuthorSubject::for_test_bytes([0x61; 16]);
@@ -816,8 +816,8 @@ fn replica_generation_reaches_live_foregrounds() {
             block_on(relay.tick()).unwrap();
             block_on(server.tick()).unwrap();
         }
-        assert_eq!(relay.replica_generation(), generation);
-        assert_eq!(front.replica_generation(), generation);
+        assert_eq!(relay.client_db_generation(), generation);
+        assert_eq!(front.client_db_generation(), generation);
         assert_eq!(local_ids(&front), server_ids(&server));
     }
 }
@@ -825,7 +825,7 @@ fn replica_generation_reaches_live_foregrounds() {
 /// First remote read ──Join + Read──► server ──generation──► rejoin
 /// One-shot reads pipelined with the original Join still need an answer.
 #[test]
-fn replica_generation_retries_first_remote_read() {
+fn client_db_generation_retries_first_remote_read() {
     let server = server_with(1, 2);
     advance(&server, 1);
     let a = alice();
@@ -849,13 +849,13 @@ fn replica_generation_retries_first_remote_read() {
     assert_eq!(rows.len(), 2);
 }
 
-/// Alice ──sync──► server ──invalidate──► fresh replica ──restart
+/// Alice ──sync──► server ──invalidate──► fresh client database ──restart
 /// A storage fixture is necessary to model tables introduced by another
 /// build and to pin the writer record independently from the decoder.
 #[test]
-fn replica_generation_recreates_the_database_and_writer() {
+fn client_db_generation_recreates_the_database_and_writer() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("replica.sqlite");
+    let path = dir.path().join("client-db.sqlite");
     let server = server_with(1, 1);
     let original = {
         let a = file_alice(&path);
@@ -924,10 +924,10 @@ fn replica_generation_recreates_the_database_and_writer() {
 /// Alice's broker ──connect──► wrong authority (keep) / original (replace)
 /// Only the owner of the browser storage may retire the database and leases.
 #[test]
-fn replica_generation_delegates_only_verified_resets() {
+fn client_db_generation_delegates_only_verified_resets() {
     let server = server_with(1, 1);
     let a = alice();
-    a.use_host_replica_reset();
+    a.use_host_client_db_reset();
     let first = generation_link(&a, &server);
     pump(&a, &server);
     assert!(a.detach_connection(&first));
@@ -945,13 +945,13 @@ fn replica_generation_delegates_only_verified_resets() {
     pump(&a, &server);
     assert_eq!(
         a.upstream_refusal(&link).unwrap().code,
-        ErrorCode::ReplicaResetRequired
+        ErrorCode::ClientDbResetRequired
     );
     assert!(a.upload_status().resetting);
     assert_eq!(a.pending_upload_count(), 1);
     assert_eq!(
         block_on(a.mergeable_tx()).err().unwrap().code,
-        ErrorCode::ReplicaReset
+        ErrorCode::ClientDbReset
     );
     assert!(!server_ids(&server).contains(&row(2, 2)));
 }

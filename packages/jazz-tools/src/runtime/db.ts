@@ -2662,7 +2662,7 @@ export class Db {
   private teardown: Promise<void> | null = null;
   /** Set once the session that owned this Db moved on to another one. */
   private replaced: DbReplacedError | null = null;
-  /** Reattach active queries when the worker replaces an invalidated replica. */
+  /** Reattach active queries when the worker replaces an invalidated client database. */
   private readonly restartSubscriptions = new Set<() => void>();
   /** Ends each live subscription with a terminal error. */
   private readonly liveSubscriptionEnders = new Set<(error: Error) => void>();
@@ -2912,7 +2912,7 @@ export class Db {
       enableAuthenticatedInspectorLocalReads: (physicalDbName) =>
         this.#enableAuthenticatedInspectorLocalReads(physicalDbName),
       clearAuthenticatedInspectorLocalReads: () => this.#clearAuthenticatedInspectorLocalReads(),
-      replicaReopened: () => {
+      clientDbReopened: () => {
         for (const restart of [...this.restartSubscriptions]) restart();
       },
     };

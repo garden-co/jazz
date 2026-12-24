@@ -21,7 +21,7 @@ pub(super) fn join(
 }
 
 impl<C: SqlConnection + Send> Store<C> {
-    pub(in crate::db) async fn read_replica_generation(&self) -> Result<u64, Error> {
+    pub(in crate::db) async fn read_client_db_generation(&self) -> Result<u64, Error> {
         match self
             .conn
             .cached_row("SELECT v FROM _jazz_meta WHERE k = ?1", [KEY], |r| {
@@ -40,7 +40,7 @@ impl<C: SqlConnection + Send> Store<C> {
         }
     }
 
-    pub(in crate::db) async fn restore_replica_writer(&self) -> Result<(), Error> {
+    pub(in crate::db) async fn restore_client_db_writer(&self) -> Result<(), Error> {
         let bytes = match self
             .conn
             .cached_row("SELECT v FROM _jazz_meta WHERE k=?1", [WRITER], |row| {
@@ -62,14 +62,14 @@ impl<C: SqlConnection + Send> Store<C> {
         Ok(())
     }
 
-    pub(in crate::db) async fn write_replica_generation(
+    pub(in crate::db) async fn write_client_db_generation(
         &self,
         generation: u64,
     ) -> Result<(), Error> {
         if !(1..=MAX).contains(&generation) {
             return Err(Error::new(
                 ErrorCode::Schema,
-                "Replica generation is outside the supported range",
+                "Client database generation is outside the supported range",
             ));
         }
         self.exec(
@@ -83,49 +83,49 @@ impl<C: SqlConnection + Send> Store<C> {
 }
 
 impl<C: SqlConnection + Send> Db<C> {
-    /// The writer for new transactions. A fresh replica has a new node,
+    /// The writer for new transactions. A fresh client database has a new node,
     /// even when the host reuses its opening configuration.
     pub fn writer_node(&self) -> crate::ids::NodeUuid {
         self.inner.writer_node.get()
     }
 
     /// For hosts whose storage lifecycle spans multiple databases and tabs.
-    /// A validated invalidation stops sync with ReplicaResetRequired until
+    /// A validated invalidation stops sync with ClientDbResetRequired until
     /// the host disposes this runtime and creates a fresh one.
-    pub fn use_host_replica_reset(&self) {
-        self.inner.host_resets_replica.set(true);
+    pub fn use_host_client_db_reset(&self) {
+        self.inner.host_resets_client_db.set(true);
     }
 
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
-    pub fn fail_next_replica_open_for_test(&self) {
-        self.inner.fail_replica_open.set(true);
+    pub fn fail_next_client_db_open_for_test(&self) {
+        self.inner.fail_client_db_open.set(true);
     }
 
-    /// The durable generation of this replica or authority.
-    pub fn replica_generation(&self) -> u64 {
-        self.inner.replica_generation.get()
+    /// The durable generation of this client database or authority.
+    pub fn client_db_generation(&self) -> u64 {
+        self.inner.client_db_generation.get()
     }
 
     /// Check the first message before accepting even a pipelined commit.
-    /// Discard all stale traffic until the replica joins again after reset.
+    /// Discard all stale traffic until the client database joins again after reset.
     pub(super) async fn check_generation(
         &self,
         index: usize,
         input: &mut VecDeque<SyncMessage>,
     ) -> Result<bool, Error> {
         let inner = self.inner.without_overlay();
-        let current = self.replica_generation();
+        let current = self.client_db_generation();
         if current == 0
-            && inner.sessions.borrow()[index].replica_generation == 0
+            && inner.sessions.borrow()[index].client_db_generation == 0
             && !matches!(input.front(), Some(SyncMessage::JoinGeneration(..)))
         {
             return Ok(true);
         }
-        if self.session_features(index) & crate::wire::FEATURE_REPLICA_GENERATION == 0 {
+        if self.session_features(index) & crate::wire::FEATURE_CLIENT_DB_GENERATION == 0 {
             return Err(Error::new(
                 ErrorCode::Protocol,
-                "update_required: update Jazz to reset this replica",
+                crate::wire::CLIENT_DB_RESET_UNSUPPORTED,
             ));
         }
         // A new transport may tick before its Join arrives. A live relay
@@ -133,13 +133,13 @@ impl<C: SqlConnection + Send> Db<C> {
         {
             let mut sessions = inner.sessions.borrow_mut();
             let session = &mut sessions[index];
-            if session.replica_generation != current && session.version.is_some() {
+            if session.client_db_generation != current && session.version.is_some() {
                 let mut next = Session::new(session.identity);
                 next.claims = session.claims.take();
                 next.registrations = session.registrations.take();
                 next.generation = session.generation;
                 next.bundle = session.bundle;
-                next.replica_generation = session.replica_generation;
+                next.client_db_generation = session.client_db_generation;
                 let released = session.close(&inner.fan.borrow().dropped);
                 *session = next;
                 drop(sessions);
@@ -149,7 +149,7 @@ impl<C: SqlConnection + Send> Db<C> {
                 inner.forget_relayed(index);
             } else if input.is_empty()
                 && !session.retry_generation
-                && session.replica_generation != current
+                && session.client_db_generation != current
                 && session.generation_notice.is_none()
             {
                 return Ok(false);
@@ -158,7 +158,7 @@ impl<C: SqlConnection + Send> Db<C> {
         let (peer, notified, subscriber) = {
             let mut sessions = inner.sessions.borrow_mut();
             let session = &mut sessions[index];
-            if session.replica_generation != current && session.generation_notice.is_some() {
+            if session.client_db_generation != current && session.generation_notice.is_some() {
                 while input
                     .front()
                     .is_some_and(|m| !matches!(m, SyncMessage::JoinGeneration(..)))
@@ -168,14 +168,14 @@ impl<C: SqlConnection + Send> Db<C> {
             }
             if let Some(SyncMessage::JoinGeneration(generation, version, known)) = input.front_mut()
             {
-                session.replica_generation = *generation;
+                session.client_db_generation = *generation;
                 *input.front_mut().unwrap() = SyncMessage::Join {
                     version: *version,
                     known: std::mem::take(known),
                 };
             }
             (
-                session.replica_generation,
+                session.client_db_generation,
                 session.generation_notice,
                 SubscriberId {
                     slot: index,
@@ -188,16 +188,15 @@ impl<C: SqlConnection + Send> Db<C> {
             return Ok(true);
         }
         if notified != Some(current) {
-            let namespace = inner
-                .namespace()
-                .await?
-                .ok_or_else(|| Error::new(ErrorCode::Protocol, "Missing replica authority"))?;
+            let namespace = inner.namespace().await?.ok_or_else(|| {
+                Error::new(ErrorCode::Protocol, "Missing client database authority")
+            })?;
             let ports = self.inner.transports.borrow();
             let port = ports.get(&subscriber).expect("open session");
             match port
                 .transport
                 .borrow_mut()
-                .send(SyncMessage::ReplicaGeneration(current, namespace))
+                .send(SyncMessage::ClientDbGeneration(current, namespace))
             {
                 Ok(()) => inner.sessions.borrow_mut()[index].generation_notice = Some(current),
                 Err(TransportError::Backpressure) => {
@@ -210,19 +209,19 @@ impl<C: SqlConnection + Send> Db<C> {
     }
 
     // Inside sync_tick's transaction, under the store's write lease.
-    pub(super) async fn prepare_replica_reset(
+    pub(super) async fn prepare_client_db_reset(
         &self,
         generation: u64,
         namespace: [u8; 16],
     ) -> Result<Option<Self>, Error> {
         let inner = self.inner.without_overlay();
         if inner.authority.get()
-            || inner.upstream_features() & crate::wire::FEATURE_REPLICA_GENERATION == 0
+            || inner.upstream_features() & crate::wire::FEATURE_CLIENT_DB_GENERATION == 0
             || generation > MAX
         {
             inner.refuse_upstream(Error::new(
                 ErrorCode::Protocol,
-                "Invalid replica generation notice",
+                "Invalid client database generation notice",
             ));
             return Ok(None);
         }
@@ -231,28 +230,28 @@ impl<C: SqlConnection + Send> Db<C> {
             inner.refuse_upstream(authority_changed());
             return Ok(None);
         }
-        if generation <= self.replica_generation() {
+        if generation <= self.client_db_generation() {
             inner.refuse_upstream(Error::new(
-                ErrorCode::ReplicaReset,
-                "Server replica generation did not advance. Check the backup before reconnecting.",
+                ErrorCode::ClientDbReset,
+                "The server reported an older client database generation. Check the backup before reconnecting.",
             ));
             return Ok(None);
         }
         // A never-bound store has no cache from a previous generation.
         // Preserve writes made before its first connection.
         let clear = prior.is_some();
-        if clear && inner.host_resets_replica.get() {
+        if clear && inner.host_resets_client_db.get() {
             inner.resetting.set(true);
             inner.refuse_upstream(Error::new(
-                ErrorCode::ReplicaResetRequired,
-                "The server invalidated this replica. Replace its local store before reconnecting.",
+                ErrorCode::ClientDbResetRequired,
+                "The server invalidated this client database. Replace it before reconnecting.",
             ));
             return Ok(None);
         }
         inner.reset_prepared.set(Some((generation, clear)));
         if !clear {
             inner.persist_namespace(namespace).await?;
-            inner.write_replica_generation(generation).await?;
+            inner.write_client_db_generation(generation).await?;
             return Ok(None);
         }
         self.open_replacement(generation, namespace).await.map(Some)
@@ -315,7 +314,7 @@ impl<C: SqlConnection + Send> Db<C> {
         let fresh = Self::open_initialized(config, conn, None, inner.reopenable, false).await?;
         let new = &fresh.inner;
         new.persist_namespace(namespace).await?;
-        new.write_replica_generation(generation).await?;
+        new.write_client_db_generation(generation).await?;
         new.exec(
             "INSERT INTO _jazz_meta(k,v) VALUES (?1,?2)",
             crate::storage::params![
@@ -332,10 +331,10 @@ impl<C: SqlConnection + Send> Db<C> {
         new.persist_meta("client", 1).await?;
         new.load_client().await?;
         #[cfg(any(test, feature = "testing"))]
-        if inner.fail_replica_open.replace(false) {
+        if inner.fail_client_db_open.replace(false) {
             return Err(Error::new(
                 ErrorCode::Storage,
-                "injected failure opening fresh replica",
+                "injected failure opening fresh client database",
             ));
         }
         Ok(fresh)
@@ -343,10 +342,10 @@ impl<C: SqlConnection + Send> Db<C> {
 
     // Install the new schema and client only after commit. Keep the host's
     // live subscriptions, transport, identity credentials and wake hooks.
-    pub(super) async fn finish_replica_reset(&self, replacement: Self) {
+    pub(super) async fn finish_client_db_reset(&self, replacement: Self) {
         let inner = self.inner.without_overlay();
         let new = &replacement.inner;
-        inner.chunks.reset_replica();
+        inner.chunks.reset_client_db();
         inner.writer_node.set(new.writer_node.get());
         inner.me.set(new.me.get());
         inner.seq.set(new.seq.get());
@@ -392,13 +391,13 @@ impl<C: SqlConnection + Send> Db<C> {
         inner.trusted_rows.take();
         inner.pruned_txs.set(None);
         let error = Error::new(
-            ErrorCode::ReplicaReset,
-            "The server invalidated this replica. Its pending changes were discarded.",
+            ErrorCode::ClientDbReset,
+            "The server invalidated this client database. Its pending changes were discarded.",
         );
         {
             let mut guard = inner.client_mut().unwrap();
             let c = &mut *guard;
-            let mut fresh = new.client.take().expect("fresh replica");
+            let mut fresh = new.client.take().expect("fresh client database");
             fresh.port = c.port.clone();
             fresh.hint = c.hint.clone();
             fresh.connection = c.connection;
@@ -448,14 +447,14 @@ impl<C: SqlConnection + Send> Db<C> {
 // cannot accidentally bless a change to both sides of the protocol.
 #[cfg(test)]
 #[test]
-fn replica_generation_v1_bytes() {
+fn client_db_generation_v1_bytes() {
     for (message, bytes) in [
         (
             join(300, [1; 16], vec![]),
             [&[26, 172, 2][..], &[1; 16], &[0]].concat(),
         ),
         (
-            SyncMessage::ReplicaGeneration(300, [2; 16]),
+            SyncMessage::ClientDbGeneration(300, [2; 16]),
             [&[27, 172, 2][..], &[2; 16]].concat(),
         ),
     ] {

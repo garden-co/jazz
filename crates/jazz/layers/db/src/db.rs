@@ -2435,7 +2435,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         crate::large::open_offload(&conn, &chunks).await?;
-        // Reinitializing an open replica keeps its connection and chunk
+        // Reinitializing an open client database keeps its connection and chunk
         // reader. Its existing hooks must also survive a failed reset.
         if install_hooks {
             // Nodes a transaction writes stay cached until it ends: until then
@@ -2743,13 +2743,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 merge_budget: Cell::new(jazz_text::MERGE_WORK_BUDGET),
                 merge_tokens: RefCell::new(jazz_text::TokenCache::new()),
                 merge_fallbacks: Default::default(),
-                replica_generation: Default::default(),
+                client_db_generation: Default::default(),
                 reset_failed: Default::default(),
                 reset_prepared: Default::default(),
-                host_resets_replica: Cell::default(),
+                host_resets_client_db: Cell::default(),
                 writer_node: Cell::new(config.identity.node),
                 #[cfg(any(test, feature = "testing"))]
-                fail_replica_open: Cell::default(),
+                fail_client_db_open: Cell::default(),
                 resetting: Default::default(),
                 mutation_admission_closed: Default::default(),
                 non_durable: Default::default(),
@@ -2779,10 +2779,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             inner.seq.set(seq);
             inner
-                .replica_generation
-                .set(inner.read_replica_generation().await?);
-            if inner.replica_generation.get() > 0 {
-                inner.restore_replica_writer().await?;
+                .client_db_generation
+                .set(inner.read_client_db_generation().await?);
+            if inner.client_db_generation.get() > 0 {
+                inner.restore_client_db_writer().await?;
             }
             inner.load_client().await?;
             db.inner
@@ -5207,14 +5207,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ) -> Result<(), Error> {
         let versions_changed = !change.admit.is_empty();
         let generation = change
-            .replica_generation
+            .client_db_generation
             .unwrap_or(0)
-            .max(self.replica_generation());
-        if generation > self.replica_generation() && self.inner.without_overlay().client().is_some()
+            .max(self.client_db_generation());
+        if generation > self.client_db_generation()
+            && self.inner.without_overlay().client().is_some()
         {
             return Err(Error::new(
                 ErrorCode::Schema,
-                "Only the authority may invalidate replicas",
+                "Only the authority may invalidate client databases",
             ));
         }
         let saved = {
@@ -5235,8 +5236,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     self.admit(schema, &lenses).await?;
                 }
                 check(&self.under_operation()).await?;
-                if generation > self.replica_generation() {
-                    self.inner.write_replica_generation(generation).await?;
+                if generation > self.client_db_generation() {
+                    self.inner.write_client_db_generation(generation).await?;
                 }
                 for (table, key, value) in kept {
                     if let Some(existing) =
@@ -5269,7 +5270,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             inner.owner_version.set(owner_version);
             inner.reset_everything().await;
         } else {
-            self.inner.replica_generation.set(generation);
+            self.inner.client_db_generation.set(generation);
             if versions_changed {
                 self.inner.without_overlay().publish_schema();
             }
@@ -6490,14 +6491,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     fn require_mutation_admission(&self) -> Result<(), Error> {
         if self.resetting.get() {
             return Err(Error::new(
-                ErrorCode::ReplicaReset,
-                "Replica reset in progress. Wait for the server to admit this replica.",
+                ErrorCode::ClientDbReset,
+                "Client database reset in progress. Wait for the client to reconnect.",
             ));
         }
         if self.reset_failed.get() {
             return Err(Error::new(
-                ErrorCode::ReplicaReset,
-                "Replica reset failed. Reconnect to retry.",
+                ErrorCode::ClientDbReset,
+                "Client database reset failed. Reconnect to retry.",
             ));
         }
         if self.mutation_admission_closed.get() {
@@ -13494,13 +13495,13 @@ struct Store<
     /// rebases), for keyed invalidation.
     gone: RefCell<Vec<sync::Image>>,
     /// The last committed generation. Zero until the first invalidation.
-    replica_generation: Cell<u64>,
+    client_db_generation: Cell<u64>,
     reset_failed: Cell<bool>,
     reset_prepared: Cell<Option<(u64, bool)>>,
-    host_resets_replica: Cell<bool>,
+    host_resets_client_db: Cell<bool>,
     writer_node: Cell<crate::ids::NodeUuid>,
     #[cfg(any(test, feature = "testing"))]
-    fail_replica_open: Cell<bool>,
+    fail_client_db_open: Cell<bool>,
     resetting: Cell<bool>,
     /// One-way, owner-wide fence for new application mutations during close.
     mutation_admission_closed: Cell<bool>,

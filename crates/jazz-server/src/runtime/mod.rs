@@ -449,8 +449,8 @@ pub enum SessionOpenError {
     UpdateRequired,
     /// The database has an m.require migration the peer cannot represent.
     NullDefaultsRequired,
-    /// A legacy client cannot rebuild an invalidated replica.
-    ReplicaGenerationRequired,
+    /// The client cannot reset its local database after invalidation.
+    ClientDbResetUnsupported,
 }
 
 /// What a client too old for the app's encryption stage is told (E2EE
@@ -473,9 +473,7 @@ impl std::fmt::Display for SessionOpenError {
             Self::Refused(error) => write!(f, "{error}"),
             Self::Runtime(message) | Self::Busy(message) => f.write_str(message),
             Self::UpdateRequired => f.write_str(ENCRYPTION_UPDATE_REQUIRED),
-            Self::ReplicaGenerationRequired => {
-                f.write_str("update_required: update the app to rebuild this replica")
-            }
+            Self::ClientDbResetUnsupported => f.write_str(jazz::wire::CLIENT_DB_RESET_UNSUPPORTED),
             Self::NullDefaultsRequired => f.write_str(jazz::wire::NULL_DEFAULTS_REQUIRED),
         }
     }
@@ -497,7 +495,7 @@ impl SessionOpenError {
             | Self::Runtime(_)
             | Self::UpdateRequired
             | Self::NullDefaultsRequired
-            | Self::ReplicaGenerationRequired => None,
+            | Self::ClientDbResetUnsupported => None,
         }
     }
 
@@ -506,7 +504,7 @@ impl SessionOpenError {
     pub fn update_required(&self) -> Option<jazz::wire::WireError> {
         match self {
             Self::UpdateRequired => Some(encryption_update_required()),
-            Self::NullDefaultsRequired | Self::ReplicaGenerationRequired => {
+            Self::NullDefaultsRequired | Self::ClientDbResetUnsupported => {
                 Some(jazz::wire::WireError::new(
                     WireErrorCode::UnsupportedFeature,
                     WireRetry::Never,
@@ -1799,14 +1797,14 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
     ) -> (usize, Result<(), CatalogueApplyError>) {
         let mut ended = 0;
         let admits = !change.admit.is_empty();
-        let previous_generation = self.db.replica_generation();
+        let previous_generation = self.db.client_db_generation();
         let result = (|| {
             block_on(self.db.apply_catalogue_checked(change, kept, async |db| {
                 crate::portable::deployment::check_stored_columns(db, kept).await
             }))
             .map_err(CatalogueApplyError::from)?;
-            if self.db.replica_generation() > previous_generation {
-                ended += self.end_invalidated_replicas();
+            if self.db.client_db_generation() > previous_generation {
+                ended += self.end_invalidated_client_sessions();
             }
             ended += self.end_incompatible_sessions();
             // A new version restates every subscription in place, and a
@@ -2048,41 +2046,41 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         }
     }
 
-    fn admit_replica_features(
+    fn check_client_db_reset_support(
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<(), SessionOpenError> {
-        if self.db.replica_generation() > 0
-            && features & jazz::wire::FEATURE_REPLICA_GENERATION == 0
+        if self.db.client_db_generation() > 0
+            && features & jazz::wire::FEATURE_CLIENT_DB_GENERATION == 0
         {
-            return Err(SessionOpenError::ReplicaGenerationRequired);
+            return Err(SessionOpenError::ClientDbResetUnsupported);
         }
         Ok(())
     }
 
-    fn invalidate_replicas(&mut self) -> Result<u64, String> {
-        let next = self.db.replica_generation() + 1;
+    fn reset_client_dbs(&mut self) -> Result<u64, String> {
+        let next = self.db.client_db_generation() + 1;
         block_on(self.db.apply_catalogue(CatalogueChange {
-            replica_generation: Some(next),
+            client_db_generation: Some(next),
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
-        self.end_invalidated_replicas();
+        self.end_invalidated_client_sessions();
         Ok(next)
     }
 
-    // Thin sessions hold no local replica. End only sync sessions, on the
+    // Thin sessions hold no local client database. End only sync sessions, on the
     // store owner, before any further ingress can run against the new state.
-    fn end_invalidated_replicas(&mut self) -> usize {
+    fn end_invalidated_client_sessions(&mut self) -> usize {
         let sessions: Vec<_> = self.sessions.keys().copied().collect();
         for id in &sessions {
             let session = &self.sessions[id];
-            let error = match self.admit_replica_features(session.queues.features.get()) {
+            let error = match self.check_client_db_reset_support(session.queues.features.get()) {
                 Err(e) => e.update_required().expect("update refusal"),
                 Ok(()) => jazz::wire::WireError::new(
                     WireErrorCode::NotReady,
                     WireRetry::Later,
-                    "replica generation changed: reconnect to rebuild",
+                    "client database generation changed: reconnect to rebuild",
                 ),
             };
             let _ = session.output.send((Err(error), 0));
@@ -2122,13 +2120,13 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         ending.len() + self.end_incompatible_thin_sessions(&error)
     }
 
-    /// Sync sessions must understand both the current replica generation
+    /// Sync sessions must understand both the current client database generation
     /// and the app's encryption settings.
     pub(super) fn admit_sync_features(
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<(), SessionOpenError> {
-        self.admit_replica_features(features)?;
+        self.check_client_db_reset_support(features)?;
         if admits_link(self.refuses_older_clients.get(), features) {
             Ok(())
         } else {

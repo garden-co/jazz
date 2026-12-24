@@ -46,7 +46,7 @@ pub(super) enum Job {
         JobReply<(usize, Result<(), CatalogueApplyError>)>,
     ),
     Reload(JobReply<()>),
-    InvalidateReplicas(JobReply<u64>),
+    ResetClientDbs(JobReply<u64>),
     TruncateHistory(
         String,
         Vec<jazz::ids::RowUuid>,
@@ -142,8 +142,8 @@ impl Job {
             Self::Reload(reply) => {
                 let _ = reply.send(owner.reload_catalogue());
             }
-            Self::InvalidateReplicas(reply) => {
-                let _ = reply.send(owner.invalidate_replicas());
+            Self::ResetClientDbs(reply) => {
+                let _ = reply.send(owner.reset_client_dbs());
             }
             Self::TruncateHistory(table, ids, reply) => {
                 let _ = reply.send(Ok(block_on(owner.db.truncate_history(&table, &ids))));
@@ -2544,9 +2544,9 @@ impl ServerRuntimeHandle {
             .await
     }
 
-    /// Invalidate every persistent replica of this app.
-    pub async fn invalidate_replicas(&self) -> Result<u64, String> {
-        self.request(Job::InvalidateReplicas).await
+    /// Invalidate every persistent client database of this app.
+    pub async fn reset_client_dbs(&self) -> Result<u64, String> {
+        self.request(Job::ResetClientDbs).await
     }
 
     /// Truncate the history of rows `ids` of table `table`

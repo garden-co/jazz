@@ -361,7 +361,7 @@ pub(super) async fn publish_bundle_handler(
 }
 
 /// A destructive admin operation, serialized with deployment and session admission.
-pub(super) async fn invalidate_replicas_handler(
+pub(super) async fn reset_client_dbs_handler(
     State(state): State<Arc<ServerState>>,
     headers: HeaderMap,
 ) -> Response {
@@ -369,8 +369,10 @@ pub(super) async fn invalidate_replicas_handler(
         Ok(runtime) => runtime,
         Err(response) => return response,
     };
-    match runtime.invalidate_replicas().await {
-        Ok(generation) => Json(serde_json::json!({"replicaGeneration":generation})).into_response(),
+    match runtime.reset_client_dbs().await {
+        Ok(generation) => {
+            Json(serde_json::json!({"clientDbGeneration":generation})).into_response()
+        }
         Err(message) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             ErrorResponse::internal(message),

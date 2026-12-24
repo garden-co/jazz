@@ -14,7 +14,7 @@ const LEGACY_MERGE_ROWS_TAG: u32 = 23;
 const ENCRYPTION_STAGE_TAG: u32 = 24;
 const CURRENT_HIDDEN_TAG: u32 = 25;
 const JOIN_GENERATION: u32 = 26;
-const REPLICA_GENERATION: u32 = 27;
+const CLIENT_DB_GENERATION: u32 = 27;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -53,11 +53,11 @@ impl Serialize for ForPeer<'_> {
                         &(generation, version, known),
                     );
                 }
-                SyncMessage::ReplicaGeneration(generation, namespace) => {
+                SyncMessage::ClientDbGeneration(generation, namespace) => {
                     return serializer.serialize_newtype_variant(
                         "SyncMessage",
-                        REPLICA_GENERATION,
-                        "ReplicaGeneration",
+                        CLIENT_DB_GENERATION,
+                        "ClientDbGeneration",
                         &(generation, namespace),
                     );
                 }
@@ -172,8 +172,8 @@ impl<'de> Visitor<'de> for MessageVisitor {
             JOIN_GENERATION => body.newtype_variant().map(|(generation, version, known)| {
                 SyncMessage::JoinGeneration(generation, version, known)
             }),
-            REPLICA_GENERATION => body.newtype_variant().map(|(generation, namespace)| {
-                SyncMessage::ReplicaGeneration(generation, namespace)
+            CLIENT_DB_GENERATION => body.newtype_variant().map(|(generation, namespace)| {
+                SyncMessage::ClientDbGeneration(generation, namespace)
             }),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),
         }

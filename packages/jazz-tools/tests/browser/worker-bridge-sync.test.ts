@@ -52,9 +52,9 @@ describe("SharedWorker bridge with IndexedDB", () => {
   const { ctx, track, trackSubscription, untrack, shutdownDbAndWorker } =
     useSharedWorkerBridgeHarness();
 
-  it("reopens the browser replica after server invalidation and restarts live queries", async () => {
-    const server = await publishSyncServerSchemaAndPermissions("invalidate-replicas");
-    const db = await createSyncedDb(ctx, "invalidate-replicas", generateAuthSecret(), server);
+  it("reopens the local database in the browser after server invalidation and restarts live queries", async () => {
+    const server = await publishSyncServerSchemaAndPermissions("reset-client-dbs");
+    const db = await createSyncedDb(ctx, "reset-client-dbs", generateAuthSecret(), server);
     const snapshots: string[][] = [];
     trackSubscription(
       db.subscribe(allTodos, (rows) => snapshots.push(rows.map((row) => row.title).sort())),
@@ -68,7 +68,7 @@ describe("SharedWorker bridge with IndexedDB", () => {
       "offline edit is visible",
     );
     const core = jazzCore(server);
-    const response = await fetch(`${core.serverUrl}/apps/${core.appId}/admin/replicas/invalidate`, {
+    const response = await fetch(`${core.serverUrl}/apps/${core.appId}/admin/client-dbs/reset`, {
       method: "POST",
       headers: { "X-Jazz-Admin-Secret": core.adminSecret },
     });

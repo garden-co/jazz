@@ -4,7 +4,7 @@ import { testApp } from "../testing/index.js";
 import { startLocalJazzServer } from "../dev/dev-server.js";
 import { createJazz, remote } from "./index.js";
 
-it("readmits active clients after explicit replica invalidation", async () => {
+it("readmits active clients after explicit client database reset", async () => {
   const appId = randomUUID();
   const core = await startLocalJazzServer({ appId, inMemory: true });
   const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
@@ -18,11 +18,11 @@ it("readmits active clients after explicit replica invalidation", async () => {
     try {
       const db = client.db;
       await db.insert(app.todos, { title: "before" }).wait({ tier: "global" });
-      const response = await fetch(`${core.url}/apps/${appId}/admin/replicas/invalidate`, {
+      const response = await fetch(`${core.url}/apps/${appId}/admin/client-dbs/reset`, {
         method: "POST",
         headers: { "X-Jazz-Admin-Secret": core.adminSecret },
       });
-      expect(await response.json()).toEqual({ replicaGeneration: 1 });
+      expect(await response.json()).toEqual({ clientDbGeneration: 1 });
       await expect
         .poll(async () => {
           try {

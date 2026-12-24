@@ -1182,7 +1182,7 @@ export class NativeRuntimeAdapter implements Runtime {
   private mutationErrorCallback: ((event: MutationErrorEvent) => void) | null = null;
   /** Whether {@link mutationErrorCallback} takes handled rejections too. */
   private mutationErrorsIncludeHandled = false;
-  private resetReplica?: () => void;
+  private resetClientDb?: () => void;
   private serverTransportErrorCallback:
     | ((error: Error, state: { retrying: boolean }) => void)
     | null = null;
@@ -4212,8 +4212,8 @@ export class NativeRuntimeAdapter implements Runtime {
 
   /** Only the durable broker installs this. Never act on an error supplied
    * by a peer or by the network transport. */
-  onReplicaResetRequired(callback: () => void): void {
-    this.ownerRuntime.resetReplica = callback;
+  onClientDbResetRequired(callback: () => void): void {
+    this.ownerRuntime.resetClientDb = callback;
   }
 
   /**
@@ -5549,8 +5549,8 @@ export class NativeRuntimeAdapter implements Runtime {
     const attempt = this.serverConnectionAttempt;
     if (!attempt || attempt.transport !== transport) return false;
     this.upstreamRefusal = refusal;
-    if ((refusal as Error & { code?: string }).code === "replica_reset_required") {
-      this.resetReplica?.();
+    if ((refusal as Error & { code?: string }).code === "client_db_reset_required") {
+      this.resetClientDb?.();
     }
     this.endLinkAttempt(attempt, refusal, { kind: "fatal", message: refusal.message });
     return true;

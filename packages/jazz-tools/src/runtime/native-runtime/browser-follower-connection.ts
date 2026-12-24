@@ -298,9 +298,9 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
       await this.request({ type: "wait-server" });
     } catch (error) {
       // The server generation can arrive during either request. The worker
-      // replaces the replica and reconnects it. Leave the old error latched
+      // replaces the client database and reconnects it. Leave the old error latched
       // until that runtime is discarded.
-      if ((error as { code?: string } | null)?.code === "replica_reset_required") return;
+      if ((error as { code?: string } | null)?.code === "client_db_reset_required") return;
       throw error;
     }
     this.runtime.clearRemoteServerTransportError();

@@ -1474,11 +1474,11 @@ async function initialize(context: RuntimeContext): Promise<void> {
       context.authFailureMessage = message ?? null;
       publishLinkFate(context);
     });
-    runtime.onReplicaResetRequired(() => {
+    runtime.onClientDbResetRequired(() => {
       if (context.runtime !== runtime || context.intentionalStorageReset || context.closing) return;
       context.intentionalStorageReset = true;
       // Let the link pump unwind before discarding its Wasm receiver.
-      queueMicrotask(() => void replaceInvalidatedReplica(context, runtime));
+      queueMicrotask(() => void replaceInvalidatedClientDb(context, runtime));
     });
     context.runtime.onStorageFailure((message) => {
       // Tabs reject their writes' local waits while it lasts: the worker
@@ -2507,7 +2507,7 @@ function requireRuntime(context: RuntimeContext): NativeRuntimeAdapter {
   return context.runtime;
 }
 
-async function replaceInvalidatedReplica(
+async function replaceInvalidatedClientDb(
   context: RuntimeContext,
   runtime: NativeRuntimeAdapter,
 ): Promise<void> {

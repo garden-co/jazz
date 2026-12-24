@@ -28,8 +28,8 @@ const ALL: [ErrorCode; 15] = [
     ErrorCode::AuthorityChanged,
     ErrorCode::StoreOpenedWithoutMigrations,
     ErrorCode::Closed,
-    ErrorCode::ReplicaReset,
-    ErrorCode::ReplicaResetRequired,
+    ErrorCode::ClientDbReset,
+    ErrorCode::ClientDbResetRequired,
 ];
 
 fn pinned(code: ErrorCode) -> &'static str {
@@ -46,8 +46,8 @@ fn pinned(code: ErrorCode) -> &'static str {
         ErrorCode::UnsupportedStorageCodecs => "unsupported_storage_codecs",
         ErrorCode::AuthorityChanged => "authority_changed",
         ErrorCode::StoreOpenedWithoutMigrations => "store_opened_without_migrations",
-        ErrorCode::ReplicaResetRequired => "replica_reset_required",
-        ErrorCode::ReplicaReset => "replica_reset",
+        ErrorCode::ClientDbResetRequired => "client_db_reset_required",
+        ErrorCode::ClientDbReset => "client_db_reset",
         ErrorCode::Closed => "closed",
     }
 }

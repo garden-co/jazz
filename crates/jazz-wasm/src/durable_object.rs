@@ -2813,7 +2813,7 @@ mod core_host {
                     jazz_server::portable::history::ROUTE
                     | jazz_server::portable::history::ERASE_ROUTE,
                 ) => credentials.admin(&self.secret)?,
-                ("POST", "admin/replicas/invalidate") => credentials.admin(&self.secret)?,
+                ("POST", "admin/client-dbs/reset") => credentials.admin(&self.secret)?,
                 ("GET", backend_signing_key::ROUTE) => credentials.admin(&self.secret)?,
                 #[cfg(feature = "durable-object-tests")]
                 (
@@ -2893,13 +2893,13 @@ mod core_host {
                     Ok(index) => answer(200, published_bundles(&index)),
                     Err(error) => refusal(500, ErrorResponse::internal(error)),
                 },
-                ("POST", "admin/replicas/invalidate") => {
+                ("POST", "admin/client-dbs/reset") => {
                     let Some(core) = self.core.as_mut() else {
                         return refusal(503, ErrorResponse::internal("no admitted schema"));
                     };
-                    match core.invalidate_replicas() {
+                    match core.reset_client_dbs() {
                         Ok(generation) => {
-                            answer(200, serde_json::json!({"replicaGeneration":generation}))
+                            answer(200, serde_json::json!({"clientDbGeneration":generation}))
                         }
                         Err(error) => refusal(500, ErrorResponse::internal(error)),
                     }

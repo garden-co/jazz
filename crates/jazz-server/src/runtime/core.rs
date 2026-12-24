@@ -280,8 +280,8 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
     }
 
     /// Advance the generation and wake the host to deliver disconnects.
-    pub fn invalidate_replicas(&mut self) -> Result<u64, String> {
-        let generation = self.owner.invalidate_replicas()?;
+    pub fn reset_client_dbs(&mut self) -> Result<u64, String> {
+        let generation = self.owner.reset_client_dbs()?;
         self.tick_wanted = true;
         Ok(generation)
     }
@@ -294,7 +294,7 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
         self.owner.admit_schema_features(features)
     }
 
-    /// Check replica generation and encryption support on sync links.
+    /// Check client database generation and encryption support on sync links.
     /// Thin sessions only require the schema check.
     pub fn admit_sync_features(
         &self,
@@ -865,7 +865,7 @@ mod tests {
             .table(TableSchema::builder("tasks").column("body", ColumnType::Text))
             .build();
         let change = CatalogueChange {
-            replica_generation: None,
+            client_db_generation: None,
             put: jazz::catalogue::CataloguePut {
                 schemas: vec![(source.clone(), 1)],
                 ..Default::default()
@@ -902,7 +902,7 @@ mod tests {
             .build();
         let schema = JazzSchema::new(&retry).unwrap();
         let change = CatalogueChange {
-            replica_generation: None,
+            client_db_generation: None,
             put: jazz::catalogue::CataloguePut {
                 schemas: vec![(retry.clone(), 2)],
                 ..Default::default()

@@ -792,8 +792,8 @@ impl Chunks {
     }
 
     /// Discard cached bytes, requests and validation results together with
-    /// the old replica. Keep the host's reader connection.
-    pub(crate) fn reset_replica(&self) {
+    /// the old client database. Keep the host's reader connection.
+    pub(crate) fn reset_client_db(&self) {
         let mut state = self.state.lock().unwrap();
         *state = Self::empty_state(state.reader.clone());
     }
