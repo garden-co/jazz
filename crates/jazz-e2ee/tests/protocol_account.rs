@@ -2298,8 +2298,27 @@ fn approval_codes_match_and_neither_nonce_can_be_changed() {
         refused(RefusalCode::InvalidChallenge)
     );
     let coordinates = challenge.challenge.coordinates();
+    let code_with = |approver: &jazz_e2ee::protocol::records::KeyColumns,
+                     keys: &jazz_e2ee::protocol::records::KeyColumns,
+                     n_a: &[u8],
+                     n_r: &[u8]| {
+        approval_code(
+            &env.application(),
+            ALICE,
+            coordinates,
+            approver,
+            keys,
+            n_a,
+            n_r,
+        )
+        .unwrap()
+    };
+    // The requester takes the signer's keys from its replay, and the
+    // approver its own.
+    let signer = &state.keys[&challenge.challenge.signer_id];
+    assert_eq!(*signer, laptop.keys());
     let code = |keys: &jazz_e2ee::protocol::records::KeyColumns, n_a: &[u8], n_r: &[u8]| {
-        approval_code(&env.application(), ALICE, coordinates, keys, n_a, n_r).unwrap()
+        code_with(signer, keys, n_a, n_r)
     };
     let on_approver = code(&request.keys, &challenge.challenge.nonce, &proof.nonce);
     let on_phone = code(&phone.keys(), &challenge.challenge.nonce, &own_nonce);
@@ -2307,6 +2326,16 @@ fn approval_codes_match_and_neither_nonce_can_be_changed() {
     assert_eq!(on_approver.len(), 6);
     assert!(on_approver.bytes().all(|byte| byte.is_ascii_digit()));
     assert_ne!(on_phone, code(&phone.keys(), &[0; 32], &own_nonce));
+    assert_ne!(
+        on_phone,
+        code_with(
+            &stranger.keys(),
+            &phone.keys(),
+            &challenge.challenge.nonce,
+            &own_nonce
+        ),
+        "the code covers the signing key of the challenge's signer"
+    );
     assert_ne!(
         on_phone,
         code(&phone.keys(), &challenge.challenge.nonce, &[0; 32])

@@ -647,10 +647,15 @@ fn signed_bytes() {
         ),
     ));
     // The approval code: six digits from the first four bytes of the
-    // digest of its bytes (§2.5).
+    // digest of its bytes (§2.5), the approver's signing key first.
+    let approver = KeyColumns {
+        signing_public_key: vec![0x55; 32],
+        ..keys()
+    };
     let code_bytes = append(
         p("approval-code"),
         &[
+            &env("jazz.sodium.sign", &[0x55; 32]),
             &env("jazz.sodium.sign", &[0x22; 32]),
             &env("jazz.wrap.hpke-x25519", &[0x11; 32]),
             &[0x33; 32],
@@ -663,10 +668,19 @@ fn signed_bytes() {
         u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000
     );
     assert_eq!(
-        approval_code(&da, ALICE, challenge, &keys(), &[0x33; 32], &[0x44; 32]).unwrap(),
+        approval_code(
+            &da,
+            ALICE,
+            challenge,
+            &approver,
+            &keys(),
+            &[0x33; 32],
+            &[0x44; 32]
+        )
+        .unwrap(),
         expected_code
     );
-    assert_eq!(expected_code, "797911");
+    assert_eq!(expected_code, "145181");
     let membership = json::encode_id_list([D1]).unwrap();
     let public_successor = PublicAccountSuccessor {
         columns: AccountSuccessorColumns {

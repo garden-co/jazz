@@ -1440,15 +1440,19 @@ the approver sees the requester's keys only as the server shows them; and a
 new device of an `app` account knows the account's devices only as the
 server shows them (§8). Both devices therefore display a six-digit
 **approval code**: the first four bytes (big-endian) of
-`SHA-256(P("approval-code") ‖ frame[env(signingMechanism, signingPublicKey),
+`SHA-256(P("approval-code") ‖ frame[env(approver.signingMechanism,
+approver.signingPublicKey), env(signingMechanism, signingPublicKey),
 env(mechanism, publicKey), n_A, n_R])` modulo 10⁶, zero-padded, with the
-requester's key columns. The requester computes it from its own keys, the
+approver's signing key and the requester's key columns. The requester
+computes it from the signing key of the challenge's signer as its replay
+shows it (the one it verified the challenge with), its own keys, the
 challenge's `n_A` and its own `n_R` once it has accepted the challenge (and
-shows an error, never a code, if it refused one); the approver from the keys
-it was shown, its `n_A` and the revealed `n_R` once possession is verified,
-and only for the challenge it completes. The SDK asks the user to confirm
-the two codes match before the approval is inserted; a mismatch means
-someone between the devices substituted keys, and the user cancels.
+shows an error, never a code, if it refused one); the approver from its own
+signing key, the requester's keys it was shown, its `n_A` and the revealed
+`n_R` once possession is verified, and only for the challenge it completes.
+The SDK asks the user to confirm the two codes match before the approval is
+inserted; a mismatch means someone between the devices substituted keys, and
+the user cancels.
 
 The code is a short authentication string with commitments: each side fixes
 its nonce before it learns the other's (the requester commits to `n_R` in
@@ -1457,7 +1461,9 @@ challenge, before `n_R` is revealed). Whoever sits between the devices, the
 server included, must therefore choose what it shows each side before
 learning the value that decides the other side's code, and matches the codes
 only by a one in a million chance, even when it plays the account's devices
-towards a new device it meets first. An approval made without comparing the
+towards a new device it meets first: the challenge that device accepted is
+then signed with another key than the one on the approver's side of the
+code. An approval made without comparing the
 codes trusts the server's view of the requester's keys (§8). Private
 verification (§2.4) accepts an approval only if its challenge's signature
 verifies under the approval signer's key over the requester's keys and
@@ -4845,6 +4851,10 @@ Limits:
   newest key it holds; a held key neither permits nor forbids a write
   (§5.1). If that successor rotated the key away from a removed member, the
   removed member may read the content such a client writes until the client
+- **Older clients show another approval code.** Releases before the code
+  covered the approver's signing key (§2.5) compute it without that key. An
+  approval between such a device and a newer one shows two different codes,
+  and is refused as a substitution would be; both devices must update.
   updates.
 - **Removal is detected from member rows; rotation is lazy.** Deleting a
   member's rows marks the space as needing rotation (§3.5); no `rotate`
