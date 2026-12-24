@@ -304,7 +304,9 @@ pub struct Since {
 ///
 /// v3: a live read's result settled under an earlier version may lack rows
 /// its session wrote while another session of its login had other claims.
-/// A new version opens each read fresh once.
+/// A new version ships each read's rows again once: name the version it
+/// replaces in a function like [`read_context_v1`], so that reads made with
+/// that version are still recognised.
 fn read_context_of(
     identity: AuthorSubject,
     bundle: Option<crate::catalogue::BundleId>,
@@ -313,6 +315,24 @@ fn read_context_of(
     let bytes = postcard::to_allocvec(&(identity, bundle.map(|bundle| bundle.0), claims))
         .expect("a session's identity, bundle and claims encode");
     jazz_types::sha256::derive_key("jazz session read context v3", &bytes)
+}
+
+/// The digest releases before v3 named instead ([`read_context_of`]), of the
+/// bundle and claims alone, `None` for neither. Only recognised, never named:
+/// a result settled then opens whole ([`Resume::whole`]).
+fn read_context_v1(
+    bundle: Option<crate::catalogue::BundleId>,
+    claims: &Option<BTreeMap<String, Value>>,
+) -> Option<[u8; 32]> {
+    if bundle.is_none() && claims.is_none() {
+        return None;
+    }
+    let bytes = postcard::to_allocvec(&(bundle.map(|bundle| bundle.0), claims))
+        .expect("a session's bundle and claims encode");
+    Some(jazz_types::sha256::derive_key(
+        "jazz session read context v1",
+        &bytes,
+    ))
 }
 
 /// `_clock` of the first version of kind `n`: `_clock < band_start(PENDING)` is
@@ -4897,6 +4917,21 @@ struct Resume {
     /// `since`: each counts as changed and ships with its merge rows (SPEC 8
     /// §8.4, §8.11).
     merged: HashSet<RowUuid>,
+    /// A version the result as of `since` was read from is gone, or the
+    /// release that answered it may have left rows out, so what the client
+    /// holds cannot be told: every row ships, as to a client that
+    /// opens fresh.
+    whole: bool,
+}
+
+impl Resume {
+    /// Whether the client holds the version `at` of a result row: the row
+    /// was in the result as of `since`, and nothing changed it since.
+    fn held(&self, row: RowUuid, at: Pos) -> bool {
+        at <= Pos::at(self.since)
+            && !self.merged.contains(&row)
+            && self.prior.as_ref().is_none_or(|prior| prior.contains(&row))
+    }
 }
 
 /// The read a result settled under another bundle ran as: the query
@@ -4909,11 +4944,14 @@ struct Resume {
 pub(crate) struct Settled<'a> {
     since: u64,
     then: Option<&'a Then>,
+    /// By a release whose results may lack rows (see [`read_context_v1`]).
+    v1: bool,
 }
 
 pub(crate) struct Then {
     prepared: PreparedQuery,
     policies: Rc<Schema>,
+    bundle: crate::catalogue::BundleId,
 }
 
 /// What a resumed opening may leave out while following supporting rows:
@@ -4924,6 +4962,8 @@ struct Floor {
     /// Membership inputs changed: a held version still ships when the
     /// client could not read it as of `since`.
     diff: bool,
+    /// Every version ships ([`Resume::whole`]).
+    whole: bool,
 }
 
 /// One owner's walk over supporting rows: what it ships, watches and keeps.
@@ -7356,20 +7396,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             // Not watched yet, so the replica does not hold it current; or
             // a new correlation's row.
-            let ship = self
+            let unwatched = unwatched || fresh;
+            let new = self
                 .ships(
                     table,
                     found,
-                    unwatched || fresh,
+                    unwatched,
                     floor,
                     follow.identity,
                     follow.then.as_deref().unwrap_or(&follow.policies),
                 )
                 .await?;
-            // A row that ships may point at rows the client never had:
-            // its own support is followed whole.
-            let below = if ship { None } else { floor };
-            if ship {
+            // A row new to the client may point at rows it never had: its
+            // own support is followed whole.
+            let below = if new { None } else { floor };
+            if floor.map_or(new, |floor| new || floor.whole && unwatched) {
                 follow.out.push(found.clone());
             }
             // A deleted row supports nothing: its tombstone ships (the
@@ -7456,16 +7497,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
                 let (unwatched, _) = follow.watch.hold(follow.owner, row_key);
                 follow.watch.reach(follow.owner, key, row_key, false);
-                if self
-                    .ships(
-                        reach.edges,
-                        &found,
-                        unwatched,
-                        floor,
-                        follow.identity,
-                        follow.then.as_deref().unwrap_or(&follow.policies),
-                    )
-                    .await?
+                if floor.is_some_and(|floor| floor.whole && unwatched)
+                    || self
+                        .ships(
+                            reach.edges,
+                            &found,
+                            unwatched,
+                            floor,
+                            follow.identity,
+                            follow.then.as_deref().unwrap_or(&follow.policies),
+                        )
+                        .await?
                 {
                     follow.out.push(found);
                 }
@@ -11739,13 +11781,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// relation or history read opens fresh, as does a `since` past the
     /// cut or past what this store serves (a reset store), one at or before
     /// the current schema's activation (its policies may read differently),
-    /// one below a delete this store purged of a table the read depends on
-    /// (the purged row left no version to find), or one whose version of a
+    /// or one below a delete this store purged of a table the read depends on
+    /// (the purged row left no version to find). Where a version of then of a
     /// row the read depends on was dropped since (see
-    /// [`lost_versions_since`](Self::lost_versions_since)). A session's
-    /// claims are part of its read context: the callers resume only from a
-    /// `since` settled under the same context, so a live or one-shot read of
-    /// a session with claims resumes as one without.
+    /// [`lost_versions_since`](Self::lost_versions_since)), every row ships
+    /// ([`Resume::whole`]). A session's claims are part of its read context:
+    /// the callers resume only from a `since` settled under the same context,
+    /// so a live or one-shot read of a session with claims resumes as one
+    /// without.
     ///
     /// A store with encryption hooks never resumes: the rows it shipped
     /// were the ones its hooks could open (and its residual kept), which
@@ -11760,7 +11803,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         support: &[Support],
         settled: Settled<'_>,
     ) -> Result<Option<Resume>, Error> {
-        let Settled { since, then } = settled;
+        let Settled { since, then, v1 } = settled;
         if self.e2ee_hooks().is_some() {
             return Ok(None);
         }
@@ -11892,10 +11935,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // A result as of `since` read without a version of then takes in rows
         // the replica was never sent: those from below a window that held
         // the row, or those another row kept out. Once such a
-        // version was dropped, the read opens fresh.
-        if self.lost_versions_since(&inputs, since).await? {
-            return Ok(None);
-        }
+        // version was dropped, every row ships.
+        let lost = self.lost_versions_since(&inputs, since).await?;
+        let whole = v1 || lost;
+        moved |= lost;
         for table in &inputs {
             if self.owner().by_stored(table).is_none() {
                 moved = true;
@@ -11961,6 +12004,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             prior,
             then: then.map(|then| then.policies.clone()),
             merged,
+            whole,
         }))
     }
 
@@ -16855,7 +16899,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         &self,
         index: usize,
         context: [u8; 32],
-    ) -> Result<Option<(Rc<Schema>, Rc<Schema>)>, Error> {
+    ) -> Result<Option<(Rc<Schema>, Rc<Schema>, crate::catalogue::BundleId)>, Error> {
         let (identity, bundle, claims, version) = {
             let session = &self.sessions.borrow()[index];
             (
@@ -16869,6 +16913,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let Some(bundle) = bundle else {
             return Ok(None);
         };
+        let names = |old: &crate::catalogue::BundleId| {
+            read_context_of(identity, Some(*old), &claims) == context
+                || read_context_v1(Some(*old), &claims) == Some(context)
+        };
         // A cached bundle still has to name `context` with this session's
         // own claims, as a scan would find it.
         let known = self
@@ -16876,13 +16924,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .borrow()
             .get(&context)
             .copied()
-            .filter(|old| read_context_of(identity, Some(*old), &claims) == context);
+            .filter(names);
         let found = match known {
             Some(old) => Some(old),
             None => crate::catalogue::bundle_ids(&self.conn)
                 .await?
                 .into_iter()
-                .find(|old| read_context_of(identity, Some(*old), &claims) == context),
+                .find(names),
         };
         let Some(old) = found.filter(|old| *old != bundle) else {
             return Ok(None);
@@ -16897,7 +16945,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // bundle's write version), governed by the old bundle's policies.
         Ok(self
             .governed_by(version.unwrap_or(written), governing.clone())
-            .map(|view| (view, governing)))
+            .map(|view| (view, governing, old)))
+    }
+
+    /// Whether session `index`'s result `since` settled under a server that
+    /// named contexts as [`read_context_v1`] does, with the session's claims,
+    /// under its bundle or `then`'s.
+    fn settled_v1(&self, index: usize, since: Option<&Since>, then: Option<&Then>) -> bool {
+        let session = &self.sessions.borrow()[index];
+        let bundle = then.map(|then| then.bundle).or(session.bundle);
+        since.is_some_and(|since| since.context == read_context_v1(bundle, &session.claims))
     }
 
     /// The schema whose policies govern session `index`: its bundle's,
@@ -18935,13 +18992,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     // that judgement.
                     let held_as_of = |row: &SubscriptionOutputRow, reset: bool| {
                         resume.as_ref().is_some_and(|resume| {
-                            reset
-                                && row.seq <= Pos::at(resume.since)
-                                && !resume.merged.contains(&row.id)
-                                && resume
-                                    .prior
-                                    .as_ref()
-                                    .is_none_or(|prior| prior.contains(&row.id))
+                            reset && !resume.whole && resume.held(row.id, row.seq)
                         })
                     };
                     // Held through another of the session's reads: a row
@@ -19276,6 +19327,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         let floor = resume.as_ref().map(|resume| Floor {
                             since: resume.since,
                             diff: resume.prior.is_some(),
+                            whole: resume.whole,
                         });
                         let mut extra = Vec::new();
                         let mut gone = Vec::new();
@@ -19293,12 +19345,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         };
                         // A shipped row may point at rows the client never had:
                         // its support is followed whole. A held one's changed
-                        // since the floor.
+                        // since the floor. A held one that ships anyway
+                        // ([`Resume::whole`]) gets both.
+                        let whole = |image: &Image| {
+                            let row = RowUuid::from_bytes(image.id);
+                            floor.filter(|floor| {
+                                floor.whole
+                                    && resume.as_ref().is_some_and(|r| r.held(row, image.at))
+                            })
+                        };
                         for image in &shipped {
                             let root = follow.watch.row(&image.table, image.id);
                             follow.watch.root(id, root);
                             inner
-                                .follow_support(&support, image, None, &mut follow)
+                                .follow_support(&support, image, whole(image), &mut follow)
                                 .await?;
                         }
                         for image in &held {
@@ -19312,7 +19372,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             let root = follow.watch.row(&image.table, image.id);
                             follow.watch.root(id, root);
                             inner
-                                .follow_support(&support, image, None, &mut follow)
+                                .follow_support(&support, image, whole(image), &mut follow)
                                 .await?;
                         }
                         images.extend(extra);
@@ -20401,7 +20461,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         else {
             return Ok(None);
         };
-        let Some((view, policies)) = self
+        let Some((view, policies, bundle)) = self
             .inner
             .without_overlay()
             .settled_view(index, settled)
@@ -20420,7 +20480,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let Ok(prepared) = prepare(&db) else {
             return Ok(None);
         };
-        Ok(Some(Then { prepared, policies }))
+        Ok(Some(Then {
+            prepared,
+            policies,
+            bundle,
+        }))
     }
 
     async fn session_db(&self, index: usize) -> Db<Driver> {
@@ -20789,8 +20853,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         ))
                     })
                     .await?;
+                let v1 = inner.settled_v1(index, since.as_ref(), then.as_ref());
                 if let Some(since) =
-                    since.filter(|since| since.context == context || then.is_some())
+                    since.filter(|since| since.context == context || v1 || then.is_some())
                 {
                     let resume = inner
                         .resume_from(
@@ -20801,6 +20866,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             Settled {
                                 since: since.through,
                                 then: then.as_ref(),
+                                v1,
                             },
                         )
                         .await?;
@@ -21219,7 +21285,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             ))
                         })
                         .await?;
-                    match since.filter(|since| since.context == context || then.is_some()) {
+                    let v1 = inner.settled_v1(index, since.as_ref(), then.as_ref());
+                    match since.filter(|since| since.context == context || v1 || then.is_some()) {
                         Some(since) => {
                             inner
                                 .resume_from(
@@ -21230,6 +21297,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     Settled {
                                         since: since.through,
                                         then: then.as_ref(),
+                                        v1,
                                     },
                                 )
                                 .await?
@@ -21294,14 +21362,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let unchanged: HashSet<RowUuid> = rows
                     .iter()
                     .filter(|row| {
-                        resume.as_ref().is_some_and(|resume| {
-                            row.seq <= Pos::at(resume.since)
-                                && !resume.merged.contains(&row.id)
-                                && resume
-                                    .prior
-                                    .as_ref()
-                                    .is_none_or(|prior| prior.contains(&row.id))
-                        })
+                        resume
+                            .as_ref()
+                            .is_some_and(|resume| resume.held(row.id, row.seq))
                     })
                     .map(|row| row.id)
                     .collect();
@@ -21435,6 +21498,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             resume.as_ref().map(|resume| Floor {
                                 since: resume.since,
                                 diff: resume.prior.is_some(),
+                                whole: resume.whole,
                             })
                         })
                         .flatten();
@@ -21442,7 +21506,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .follow_support(&support, image, floor, &mut follow)
                         .await?;
                 }
-                images.retain(|image| !unchanged.contains(&RowUuid::from_bytes(image.id)));
+                if resume.as_ref().is_some_and(|resume| !resume.whole) {
+                    images.retain(|image| !unchanged.contains(&RowUuid::from_bytes(image.id)));
+                }
                 // A pinned answer's support walk may already have shipped
                 // a current image the follow walk reaches again.
                 let mut shipped: HashSet<(String, [u8; 16], Vec<u8>, Pos)> = images
