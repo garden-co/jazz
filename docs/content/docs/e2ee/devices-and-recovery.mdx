@@ -287,6 +287,21 @@ space's members. It rejects with `KeyDeliveryPendingError` if one of them can't 
 don't sign out then. In a space with no other members it resolves too, but nobody else has the
 key. [Set up recovery](/docs/e2ee/devices-and-recovery#set-up-recovery) or a second device first.
 
+React Native, Expo, Rust, Swift, Kotlin and Go have no `clearOnSignOut`. Signing out there keeps the
+local database and the keys in your private store. On a shared device, delete the keys yourself:
+
+1. Have your private store remember the scope Jazz passes to `openScope`. Each account has its own.
+2. Sign out, and wait for it to finish.
+3. Call your store's `delete` with that scope. If it fails, the keys are still there, so try again.
+
+When the user signs in again, the device is a new one. Someone has to approve it, or it needs a
+recovery key, so check that the user has another device or a recovery key first. As in the browser,
+deleting the only key of a space makes its encrypted data unreadable for good.
+
+- `deleteClientStorage()` deletes the local database and leaves the keys.
+- A [device account](#device-accounts) can enroll again from its secret alone, so delete the saved
+  secret too. The secret is the account: without a copy of it, the user can't get the account back.
+
 ## Reset an account
 
 A user who has lost every device and has no recovery key can start over. Allow this in
