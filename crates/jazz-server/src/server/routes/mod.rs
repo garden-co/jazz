@@ -136,7 +136,6 @@ pub fn create_router(state: Arc<ServerState>) -> Router {
             get(accounts::backend_signing_key_for_admin),
         )
         .route("/migrations/graph", get(migration_graph_handler))
-        .route("/bundles/replica-generation", post(publish_bundle_handler))
         .route(
             "/replicas/invalidate",
             post(http::invalidate_replicas_handler),

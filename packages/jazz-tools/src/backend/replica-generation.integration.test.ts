@@ -4,7 +4,7 @@ import { testApp } from "../testing/index.js";
 import { startLocalJazzServer } from "../dev/dev-server.js";
 import { createJazz, remote } from "./index.js";
 
-it("admits new clients after an atomic deployment and readmits active clients after invalidation", async () => {
+it("readmits active clients after explicit replica invalidation", async () => {
   const appId = randomUUID();
   const core = await startLocalJazzServer({ appId, inMemory: true });
   const app = testApp({ tables: { todos: { columns: { title: "string" } } } });
@@ -12,7 +12,6 @@ it("admits new clients after an atomic deployment and readmits active clients af
     app,
     permissions: { format: 1, tables: { todos: { read: "true", insert: "true" } } },
     store: remote({ url: core.url, appId, secret: core.adminSecret }),
-    replicaGeneration: 3,
   });
   try {
     const client = await jazz.createClient();
@@ -23,7 +22,7 @@ it("admits new clients after an atomic deployment and readmits active clients af
         method: "POST",
         headers: { "X-Jazz-Admin-Secret": core.adminSecret },
       });
-      expect(await response.json()).toEqual({ replicaGeneration: 4 });
+      expect(await response.json()).toEqual({ replicaGeneration: 1 });
       await expect
         .poll(async () => {
           try {

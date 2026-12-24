@@ -226,8 +226,8 @@ impl CataloguePut {
 /// [`crate::db::Db::apply_catalogue`]).
 #[derive(Clone, Debug, Default)]
 pub struct CatalogueChange {
-    /// A deployment may atomically raise the replica generation. Repeating
-    /// a deployment never invalidates a second time.
+    /// The admin invalidation command advances the replica generation.
+    /// Ordinary catalogue changes leave it unchanged.
     pub replica_generation: Option<u64>,
     pub put: CataloguePut,
     /// Versions to admit, in order, each with the lenses into it. A

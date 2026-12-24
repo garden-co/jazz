@@ -1219,12 +1219,8 @@ Run `npx jazz-tools invalidate-replicas <appId> --server-url <url>` with
 the admin secret configured. Confirm the app ID interactively or supply
 `--yes` in automation. Each authorized `POST admin/replicas/invalidate`
 increments the generation once and returns `{"replicaGeneration": N}`.
-Retrying after a lost response can invalidate replicas twice. To tie the
-change to deployment, use `createJazz({ ...options, replicaGeneration: 3 })`.
-The positive safe integer raises the floor in the bundle transaction.
-Republishing 3 or deploying 2 leaves 3 in place. The SDK uses
-`POST admin/bundles/replica-generation` so older servers reject the request
-before publishing. Ordinary deployments leave the floor alone.
+Retrying after a lost response can invalidate replicas twice. Deploying a
+bundle leaves the generation unchanged.
 
 **Data loss.** Upgrade clients and let them finish uploads first. A device
 that stays offline can keep editing. On reconnect, edits from the old

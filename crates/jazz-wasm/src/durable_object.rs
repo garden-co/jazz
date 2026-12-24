@@ -2805,8 +2805,7 @@ mod core_host {
                     }
                     _ => credentials.admin(&self.secret)?,
                 },
-                ("GET", "admin/migrations/graph" | "admin/bundles")
-                | ("POST", "admin/bundles" | "admin/bundles/replica-generation") => {
+                ("GET", "admin/migrations/graph" | "admin/bundles") | ("POST", "admin/bundles") => {
                     credentials.admin(&self.secret)?
                 }
                 (

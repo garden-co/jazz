@@ -91,8 +91,7 @@ pub(crate) async fn deploy_body(
     } else {
         Vec::new()
     };
-    if !staged.response.changed && kept_values.is_empty() && deployment.replica_generation.is_none()
-    {
+    if !staged.response.changed && kept_values.is_empty() {
         // A deployment may have committed before its runtime reloaded the
         // catalogue. Reload on retry even when there is nothing to keep.
         if let Some(runtime) = state.runtime() {
@@ -144,10 +143,7 @@ pub(crate) async fn deploy_body(
     } else {
         // Declarations for an already admitted version need the same
         // stored-column check as those kept during admission.
-        jazz::catalogue::CatalogueChange {
-            replica_generation: deployment.replica_generation,
-            ..Default::default()
-        }
+        Default::default()
     };
     // The deployment's rows and admissions commit together on the store's
     // thread, or not at all. New permissions reach every session at once:
