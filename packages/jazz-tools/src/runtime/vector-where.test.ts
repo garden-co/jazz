@@ -52,8 +52,14 @@ describe("vector where", () => {
       ...(await localAccountConfig("vector-where-negative-zero")),
       driver: { type: "memory" },
     });
-    const { value: minus } = db.insert(app.items, { name: "minus", embedding: [-0, 1] });
-    const { value: plus } = db.insert(app.items, { name: "plus", embedding: [0, 1] });
+    const { value: minus } = db.insert(app.items, {
+      name: "minus",
+      embedding: new Float32Array([-0, 1]),
+    });
+    const { value: plus } = db.insert(app.items, {
+      name: "plus",
+      embedding: new Float32Array([0, 1]),
+    });
     const ids = async (query: ReturnType<typeof app.items.where>) =>
       (await db!.all(query)).map((row) => row.id);
     for (const vector of [[-0, 1], new Float32Array([-0, 1])]) {
