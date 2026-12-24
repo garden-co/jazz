@@ -2308,6 +2308,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .pending
                 .replace(inner.client().map(|client| client.pending.clone()));
             db.inner.publish_schema();
+            inner.open_indexes().await?;
         }
         Ok(db)
     }
@@ -2741,7 +2742,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if fresh {
                 inner.creator_armed.set(true);
             }
-            inner.ensure_indexes().await?;
+            inner.open_indexes().await?;
         }
         Ok(db)
     }
@@ -6817,13 +6818,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             registry.chunks = Some(self.chunks.clone());
         }
         let owner = self.owner();
+        if self.conn.is_read_only() && crate::ix::adopt(&self.conn, &owner, want).await? {
+            return Ok(());
+        }
         self.conn
             .scope("jazz_ix", async |conn| {
-                crate::ix::reconcile(conn, &owner, want.1).await
+                crate::ix::reconcile(conn, &owner, want).await
             })
-            .await?;
-        registry.borrow_mut().reconciled = Some(want);
-        Ok(())
+            .await
+    }
+
+    /// [`Self::ensure_indexes`] as the store opens. A read worker whose
+    /// writer has yet to reconcile them opens without: it serves every
+    /// other read, and a search there would write, so the writer runs it
+    /// ([`super::read_pool`]).
+    async fn open_indexes(&self) -> Result<(), Error> {
+        if self.conn.is_read_only() {
+            crate::ix::registry(&self.conn).borrow_mut().chunks = Some(self.chunks.clone());
+            let of = (self.owner_version.get(), self.client().is_some());
+            crate::ix::adopt(&self.conn, &self.owner(), of).await?;
+            return Ok(());
+        }
+        self.ensure_indexes().await
     }
 
     /// Build one batch of the first index still building whose batch
@@ -6866,6 +6882,34 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         read: &ReadSpec,
         search: &crate::query::IndexSearch,
     ) -> Result<crate::ix::Planned, Error> {
+        self.plan_search_of(prepared, policy, claims, read, search, true)
+            .await
+    }
+
+    /// Plan `search` to score rows a read already returned, which
+    /// `prepared` is narrowed to. That read was planned by
+    /// [`Self::plan_search`], which held the search to its caps: they are
+    /// not counted again.
+    pub(crate) async fn plan_scores(
+        &self,
+        prepared: &PreparedQuery,
+        claims: &Session,
+        read: &ReadSpec,
+        search: &crate::query::IndexSearch,
+    ) -> Result<crate::ix::Planned, Error> {
+        self.plan_search_of(prepared, None, claims, read, search, false)
+            .await
+    }
+
+    async fn plan_search_of(
+        &self,
+        prepared: &PreparedQuery,
+        policy: Option<&Session>,
+        claims: &Session,
+        read: &ReadSpec,
+        search: &crate::query::IndexSearch,
+        admit: bool,
+    ) -> Result<crate::ix::Planned, Error> {
         use crate::ix::Kind as _;
         self.ensure_indexes().await?;
         let owner = self.owner();
@@ -6900,17 +6944,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // 20.12). They are counted once the index is built and its queue
         // drained, so from the rows as they are now, and only from those
         // the reader may read (SPEC 20.7).
-        let namespace = self.read_namespace(prepared).await?;
-        let readable = if index.kind.capped() {
-            self.read_ctx(&owner, prepared, policy, claims, read, namespace)
-                .compile_readable(&prepared.query)?
-        } else {
-            None
-        };
-        index
-            .kind
-            .admit(&self.conn, &index.prefix, &search.op, readable.as_ref())
-            .await?;
+        if admit {
+            let namespace = self.read_namespace(prepared).await?;
+            let readable = if index.kind.capped() {
+                self.read_ctx(&owner, prepared, policy, claims, read, namespace)
+                    .compile_readable(&prepared.query)?
+            } else {
+                None
+            };
+            index
+                .kind
+                .admit(&self.conn, &index.prefix, &search.op, readable.as_ref())
+                .await?;
+        }
         if !crate::ix::is_scored(&index.decl.kind) {
             return Ok(crate::ix::Planned::Sql {
                 index,

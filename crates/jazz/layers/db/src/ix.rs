@@ -423,7 +423,41 @@ pub(crate) struct Indexes {
     /// name: the logical table, and why (see [`batch_ended`]).
     pub build_errors: BTreeMap<(String, String), (String, Error)>,
     /// The schema version and replica-ness [`reconcile`] last ran for.
-    pub reconciled: Option<(crate::ids::SchemaVersionId, bool)>,
+    pub reconciled: Option<For>,
+}
+
+/// What a store's indexes are maintained for: the current schema's version,
+/// and whether the store is a replica.
+pub(crate) type For = (crate::ids::SchemaVersionId, bool);
+
+/// What [`reconcile`] sets in a registry. The tables and triggers it goes
+/// with are undone when a scope around it rolls back, so the registry is
+/// too: each scope's undo log ([`crate::values`]) keeps it as it was.
+pub(crate) struct Before {
+    by_table: Rc<BTreeMap<String, Vec<Rc<Index>>>>,
+    declared: BTreeMap<(String, String), SpecialisedIndex>,
+    reconciled: Option<For>,
+}
+
+impl Indexes {
+    fn before(&self) -> Before {
+        Before {
+            by_table: self.by_table.clone(),
+            declared: self.declared.clone(),
+            reconciled: self.reconciled,
+        }
+    }
+}
+
+/// Put the registry of the store at `key` back as it was.
+pub(crate) fn restore(key: usize, before: Before) {
+    let Some(registry) = registered(key) else {
+        return;
+    };
+    let mut registry = registry.borrow_mut();
+    registry.by_table = before.by_table;
+    registry.declared = before.declared;
+    registry.reconciled = before.reconciled;
 }
 
 thread_local! {
@@ -478,6 +512,15 @@ struct Recorded {
     decl: Vec<u8>,
 }
 
+impl Recorded {
+    /// Whether this is `index`, as this build would store it.
+    fn holds(&self, index: &Index) -> bool {
+        self.kind == index.decl.kind.kind_name().as_str()
+            && self.encoding == index.kind.encoding()
+            && self.decl == stored_decl_bytes(index)
+    }
+}
+
 async fn recorded<Driver: SqlConnection>(
     conn: &Storage<Driver>,
 ) -> Result<BTreeMap<(String, String), Recorded>, Error> {
@@ -516,17 +559,16 @@ fn kind_parts(kind: &str) -> &'static [&'static str] {
     }
 }
 
-/// Bring the store's indexes in line with `schema` (the current schema,
-/// under its stored names): drop removed ones, (re)create new and changed
-/// ones as building, and (re)write each indexed table's triggers. A
-/// client (`replica`) leaves server-only indexes out. Runs inside the
-/// caller's transaction; builds happen later, in [`build_batch`].
-pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
-    conn: &Storage<Driver>,
-    schema: &Schema,
-    replica: bool,
-) -> Result<(), Error> {
-    let registry = registry(conn);
+/// The indexes a store maintains under a schema, by stored table and name,
+/// and every one the schema declares, by logical table and name.
+struct Wanted {
+    desired: BTreeMap<(String, String), Rc<Index>>,
+    declared: BTreeMap<(String, String), SpecialisedIndex>,
+}
+
+/// What `schema` (the current schema, under its stored names) declares. A
+/// client (`replica`) leaves server-only indexes out.
+fn wanted(schema: &Schema, replica: bool) -> Result<Wanted, Error> {
     let mut desired: BTreeMap<(String, String), Rc<Index>> = BTreeMap::new();
     let mut declared = BTreeMap::new();
     for table in schema.tables.values() {
@@ -565,12 +607,64 @@ pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
             );
         }
     }
+    Ok(Wanted { desired, declared })
+}
+
+/// `conn` now maintains `wanted`, for `of`.
+fn register<Driver: SqlConnection>(conn: &Storage<Driver>, wanted: Wanted, of: For) {
+    let mut by_table: BTreeMap<String, Vec<Rc<Index>>> = BTreeMap::new();
+    for ((tbl, _), index) in wanted.desired {
+        by_table.entry(tbl).or_default().push(index);
+    }
+    let registry = registry(conn);
+    let mut registry = registry.borrow_mut();
+    crate::values::indexes_changing(conn.key(), || registry.before());
+    registry.by_table = Rc::new(by_table);
+    registry.declared = wanted.declared;
+    registry.reconciled = Some(of);
+    registry.build_errors.clear();
+}
+
+/// Register the indexes a read-only store holds, writing nothing: its
+/// writer reconciled them. Whether they are the ones `schema` declares; if
+/// not, the writer is yet to [`reconcile`] them, and nothing is registered.
+pub(crate) async fn adopt<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+    schema: &Schema,
+    of: For,
+) -> Result<bool, Error> {
+    let wanted = wanted(schema, of.1)?;
+    let held = if crate::schema_objects::has_table(conn, "_jazz_ix").await? {
+        recorded(conn).await?
+    } else {
+        BTreeMap::new()
+    };
+    let in_line = held.len() == wanted.desired.len()
+        && wanted
+            .desired
+            .iter()
+            .all(|(key, index)| held.get(key).is_some_and(|old| old.holds(index)));
+    if in_line {
+        register(conn, wanted, of);
+    }
+    Ok(in_line)
+}
+
+/// Bring the store's indexes in line with `schema` (see [`wanted`]): drop
+/// removed ones, (re)create new and changed ones as building, and (re)write
+/// each indexed table's triggers. Runs inside the caller's transaction;
+/// builds happen later, in [`build_batch`].
+pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    schema: &Schema,
+    of: For,
+) -> Result<(), Error> {
+    let wanted = wanted(schema, of.1)?;
+    let desired = &wanted.desired;
     // A store whose schemas never declared a specialised index gets none of
     // the framework's tables: opening it creates no schema objects.
     if desired.is_empty() && !crate::schema_objects::has_table(conn, "_jazz_ix").await? {
-        let mut registry = registry.borrow_mut();
-        registry.by_table = Rc::default();
-        registry.declared = declared;
+        register(conn, wanted, of);
         return Ok(());
     }
     crate::db::execute_script(conn, DDL).await?;
@@ -578,11 +672,7 @@ pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
     for ((tbl, name), old) in &recorded {
         let keep = desired
             .get(&(tbl.clone(), name.clone()))
-            .is_some_and(|index| {
-                old.kind == index.decl.kind.kind_name().as_str()
-                    && old.encoding == index.kind.encoding()
-                    && old.decl == stored_decl_bytes(index)
-            });
+            .is_some_and(|index| old.holds(index));
         if keep {
             continue;
         }
@@ -604,12 +694,10 @@ pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
         .await
         .map_err(storage)?;
     }
-    for ((tbl, name), index) in &desired {
+    for ((tbl, name), index) in desired {
         let unchanged = recorded
             .get(&(tbl.clone(), name.clone()))
-            .is_some_and(|old| {
-                old.encoding == index.kind.encoding() && old.decl == stored_decl_bytes(index)
-            });
+            .is_some_and(|old| old.holds(index));
         if unchanged {
             continue;
         }
@@ -642,9 +730,9 @@ pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
         .await
         .map_err(storage)?;
     }
-    let mut by_table: BTreeMap<String, Vec<Rc<Index>>> = BTreeMap::new();
+    let mut by_table: BTreeMap<&String, Vec<Rc<Index>>> = BTreeMap::new();
     for ((tbl, _), index) in desired {
-        by_table.entry(tbl).or_default().push(index);
+        by_table.entry(tbl).or_default().push(index.clone());
     }
     conn.execute_batch(
         "DELETE FROM _jazz_ix_incomplete WHERE tbl NOT IN (SELECT tbl FROM _jazz_ix)",
@@ -662,7 +750,7 @@ pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
     let mut ddl = String::new();
     for tbl in existing
         .iter()
-        .chain(by_table.keys())
+        .chain(by_table.keys().copied())
         .collect::<BTreeSet<_>>()
     {
         ddl.push_str(&triggers(tbl, by_table.get(tbl).map(Vec::as_slice)));
@@ -674,10 +762,7 @@ pub(crate) async fn reconcile<Driver: SqlConnection + Send>(
         }
     }
     crate::db::execute_script(conn, &ddl).await?;
-    let mut registry = registry.borrow_mut();
-    registry.by_table = Rc::new(by_table);
-    registry.declared = declared;
-    registry.build_errors.clear();
+    register(conn, wanted, of);
     Ok(())
 }
 

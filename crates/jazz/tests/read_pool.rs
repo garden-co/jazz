@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use jazz::db::read_pool::{ReadOutcome, ReadPool, ReadPoolConfig, ReadPoolTuning, ReadTicket};
 use jazz::db::{AsOf, CurrentRow, Db, DbConfig, DbIdentity, FileOptions, ReadOpts, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::{OrderDirection, Query, col, eq, lit};
+use jazz::query::{IndexOp, MatchMode, OrderDirection, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{
@@ -871,4 +871,77 @@ fn reads_are_answered_while_the_allowance_moves() {
     }
     stop.store(true, Ordering::Relaxed);
     mover.join().unwrap();
+}
+
+/// v1 and a `pages` table with a text index over its body.
+fn searchable() -> JazzSchema {
+    jazz::use_test_kinds(false);
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(items())
+            .table(
+                TableSchemaBuilder::new("pages")
+                    .column("body", ColumnType::Text)
+                    .policies(allow_all_policies())
+                    .text_index("search", [("body", 1)], "jazz-text/1:en", false),
+            )
+            .build(),
+    )
+}
+
+/// How many pages a search for "garden" finds.
+fn gardens(db: &Db) -> usize {
+    try_gardens(db).unwrap()
+}
+
+fn try_gardens(db: &Db) -> Result<usize, jazz::db::Error> {
+    let prepared = db.prepare_query(&Query::from("pages").search(
+        "search",
+        IndexOp::Match {
+            text: "garden".into(),
+            mode: MatchMode::Any,
+        },
+    ))?;
+    block_on(db.all(&prepared, ReadOpts::default())).map(|rows| rows.len())
+}
+
+/// Workers serve a store that declares a search index: reads of other
+/// tables and searches, which see each write committed before them. Writes
+/// to indexed rows leave a worker's caches as they are.
+#[test]
+fn workers_search_and_read_beside_an_index() {
+    let fixture = Fixture::with_schema("search", 1, searchable);
+    insert(&fixture.writer, "items", "label", "a");
+    for n in 0..10 {
+        assert_eq!(fixture.done(&fixture.pool.submit(gardens)).0, n);
+        insert(&fixture.writer, "pages", "body", "a garden");
+    }
+    assert_eq!(fixture.done(&fixture.pool.submit(labels)).0, ["a"]);
+    assert_eq!(fixture.pool.stats().opened, 1);
+    assert!(fixture.pool.fault().is_none());
+}
+
+/// A search that would first index queued rows is handed back to the
+/// writer, which indexes them; other reads are served meanwhile, and
+/// searches afterwards.
+#[test]
+fn a_search_with_rows_to_index_is_handed_back_to_the_writer() {
+    let fixture = Fixture::with_schema("search-queued", 1, searchable);
+    insert(&fixture.writer, "items", "label", "a");
+    insert(&fixture.writer, "pages", "body", "a meadow");
+    let body = crate::common::stored(&fixture.writer, "pages", "body");
+    // Written beside the engine: its trigger queues the row.
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .execute_batch(&format!("UPDATE pages SET \"{body}\" = 'a garden';"))
+        .unwrap();
+    let ticket = fixture.pool.submit(try_gardens);
+    match fixture.wait(&ticket) {
+        ReadOutcome::NeedsWriter => {}
+        other => panic!("expected the read handed back, got {other:?}"),
+    }
+    assert_eq!(fixture.done(&fixture.pool.submit(labels)).0, ["a"]);
+    assert_eq!(gardens(&fixture.writer), 1);
+    assert_eq!(fixture.done(&fixture.pool.submit(gardens)).0, 1);
+    assert!(fixture.pool.fault().is_none());
 }
