@@ -323,6 +323,7 @@ export class BrowserConnectionManager extends ConnectionManager {
         this.connectionError = null;
         this.recoverableConnectionFailure = false;
         this.clearWorkerRecoveryTimer();
+        this.settleFirstReplacement();
         this.workerRecoveryDelayMs = INITIAL_WORKER_RECOVERY_DELAY_MS;
         this.clearHeldPatience();
       },

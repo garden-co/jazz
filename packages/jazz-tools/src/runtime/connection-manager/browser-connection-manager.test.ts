@@ -75,13 +75,17 @@ async function foregroundLeaseFixture() {
   };
 }
 
-async function leasedManagerFixture(admissionError?: Error, inspectorAttachment = false) {
+async function leasedManagerFixture(
+  admissionError?: Error,
+  inspectorAttachment = false,
+  admission?: Promise<void>,
+) {
   const leaseFixture = await foregroundLeaseFixture();
   const { lease } = leaseFixture;
   const connection: BrowserWorkerConnection = {
-    ready: vi.fn(async () => {
-      if (admissionError) throw admissionError;
-    }),
+    ready: vi.fn(
+      () => admission ?? (admissionError ? Promise.reject(admissionError) : Promise.resolve()),
+    ),
     waitForServerConnection: vi.fn(async () => undefined),
     waitForPendingWrites: vi.fn(async () => undefined),
     updateAuth: vi.fn(async () => undefined),
@@ -142,7 +146,7 @@ async function leasedManagerFixture(admissionError?: Error, inspectorAttachment 
   const manager = new BrowserConnectionManager(host as unknown as DbForConnection);
   await manager.start();
   manager.getClient({});
-  if (!admissionError) await manager.ensureReady("runtime");
+  if (!admissionError && !admission) await manager.ensureReady("runtime");
   return {
     manager,
     host,
@@ -382,6 +386,23 @@ describe("BrowserConnectionManager automatic worker recovery", () => {
         fail(incompatible);
         await expect(manager.ensureReady("local-read")).rejects.toBe(incompatible);
       }));
+
+    it("isn't left waiting when the worker fails in the instant it became ready", async () => {
+      const admission = deferred();
+      const fixture = await leasedManagerFixture(undefined, false, admission.promise);
+      try {
+        // Its readiness, handled after the failure, calls the recovery off.
+        admission.resolve();
+        fixture.fail(new BrowserWorkerUnresponsiveError("worker gone"));
+        await admission.promise;
+        await expect(fixture.manager.ensureReady("local-read")).resolves.toBeUndefined();
+      } finally {
+        fixture.allowFinish();
+        fixture.acknowledge();
+        fixture.host.phase = "closing";
+        await fixture.manager.shutdown().catch(() => undefined);
+      }
+    });
 
     it("stops waiting when it is aborted or the Db shuts down", () =>
       withDeadWorker(async ({ manager, host, fail }, dead) => {
