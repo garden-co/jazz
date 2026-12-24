@@ -99,6 +99,20 @@ export function vectorLiteralJson(value: Float32Array): VectorLiteralJson {
   return { $f32le: hex };
 }
 
+/**
+ * A filter's `number[]` as a literal that keeps every bit. Anything else is
+ * returned as it is: a `Float32Array` is encoded when the query is
+ * serialized, and a value that is no `vector(dimensions)` is refused with
+ * its reason by `vectorToBytes` when the query is compiled.
+ */
+export function vectorFilterLiteral(value: unknown, dimensions: number): unknown {
+  const isVector =
+    Array.isArray(value) &&
+    value.length === dimensions &&
+    value.every((element) => typeof element === "number" && Number.isFinite(Math.fround(element)));
+  return isVector ? vectorLiteralJson(Float32Array.from(value)) : value;
+}
+
 function isVectorLiteralJson(value: unknown): value is VectorLiteralJson {
   return (
     typeof value === "object" &&

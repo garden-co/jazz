@@ -125,9 +125,11 @@ pub const FEATURE_EARLY_ACCEPT: WireFeatures = 1 << 20;
 /// Opt in explicitly. Ordinary reads retain their existing clamping rules.
 pub const FEATURE_EXACT_SNAPSHOTS: WireFeatures = 1 << 23;
 
-// `1 << 24` is reserved: it was `FEATURE_NULL_DEFAULTS` (#6845), reverted before any release.
 /// The replica accepts the ReplaceHolds sync message (v1, tag 21) on an existing link.
 pub const FEATURE_REPLACE_HOLDS: WireFeatures = 1 << 15;
+
+// `1 << 24` is reserved: it was `FEATURE_NULL_DEFAULTS` (#6845), reverted before any release.
+
 /// The peer understands SPEC 20 schemas (vector and point columns,
 /// specialised index declarations) and answers index searches
 /// (`Predicate::Search`, SPEC 20.4). A node sends a search upstream, and a

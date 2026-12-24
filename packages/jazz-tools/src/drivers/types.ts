@@ -208,7 +208,7 @@ export interface TableSchema {
   history?: "latest";
   /**
    * Text, vector and geo indexes (SPEC 20.1), as the engine serializes
-   * them; declared in `jazz.app.json` only.
+   * them, not in the form `jazz.app.json` declares them.
    */
   specialised_indexes?: SpecialisedIndex[];
 }
@@ -217,9 +217,15 @@ export interface TableSchema {
 export interface SpecialisedIndex {
   name: string;
   kind:
-    | { text: { fields: Record<string, number>; analyzer: string; prefix?: boolean } }
+    | {
+        text: {
+          fields: Record<string, { weight: number; length: number }>;
+          analyzer: string;
+          prefix?: boolean;
+        };
+      }
     | { vector: { column: string; metric: "cosine" | "l2" | "dot"; ann?: "exact" } }
-    | { geo: { lat: string; lng: string } };
+    | { geo: { column: string } };
   /** Not maintained on clients (SPEC 20.9). */
   server_only?: boolean;
 }

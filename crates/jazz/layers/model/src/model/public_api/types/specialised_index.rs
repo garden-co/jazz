@@ -97,7 +97,7 @@ pub enum SpecialisedIndexKind {
         #[serde(default)]
         ann: VectorAnn,
     },
-    /// Points on the Earth, from two `f64` columns in degrees (WGS84).
+    /// Points on the Earth, from a `point` column (WGS84 degrees).
     Geo {
         /// A `point` column.
         column: String,
