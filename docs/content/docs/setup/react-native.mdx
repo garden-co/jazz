@@ -35,6 +35,11 @@ npx expo install expo-crypto expo-secure-store babel-preset-expo
 
 `npx expo install` picks the `babel-preset-expo` version that matches your SDK.
 
+On Expo SDK 54 and 55, bundling crashes with TypeScript 7 (`Cannot read properties of undefined
+(reading 'getCurrentDirectory')`). Stay on TypeScript 6 or earlier, or, if you don't import through
+`paths` or `baseUrl` from `tsconfig.json`, set `expo.experiments.tsconfigPaths` to `false` in
+`app.json`.
+
 `jazz-rn` ships Jazz's engine prebuilt for Android and iOS, so you don't need a Rust toolchain, but
 both platforms' native libraries are always installed: about 160 MB in `node_modules`. Building the
 app needs the usual native toolchains: for Android, the Android SDK (min SDK 24), NDK 27.1.12297006

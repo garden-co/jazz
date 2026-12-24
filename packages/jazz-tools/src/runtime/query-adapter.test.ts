@@ -278,6 +278,38 @@ describe("translateQuery", () => {
     expect(translated.array_subqueries).toHaveLength(1);
   });
 
+  it("lowers a bounded metadata query without its implicit id or its large column", () => {
+    const query = app.todos
+      .where({ projectId: "00000000-0000-0000-0000-000000000001" })
+      .orderBy("rank", "asc")
+      .offset(8)
+      .limit(32)
+      .select("id", "projectId", "title", "rank");
+
+    const translated = JSON.parse(translateQuery(query._build(), app.wasmSchema));
+
+    expect(translated.table).toBe("todos");
+    expect(translated.conditions).toEqual([
+      {
+        Cmp: {
+          left: { column: "projectId" },
+          op: "Eq",
+          right: { Literal: { type: "Uuid", value: "00000000-0000-0000-0000-000000000001" } },
+        },
+      },
+    ]);
+    // `id` is the implicit row key, so only ordinary columns are selected; the
+    // descriptors ask for each full value, and `attachment` is not among them.
+    expect(translated.select_columns).toEqual([
+      { column: "projectId", kind: "full" },
+      { column: "title", kind: "full" },
+      { column: "rank", kind: "full" },
+    ]);
+    expect(translated.order_by).toEqual([{ column: "rank", direction: "Asc" }]);
+    expect(translated.offset).toBe(8);
+    expect(translated.limit).toBe(32);
+  });
+
   it("uses the same canonical predicate IR for root and included membership filters", () => {
     const translated = JSON.parse(
       translateQuery(

@@ -250,6 +250,26 @@ device keeps the keys it already has and gets no new ones. On an account your ow
 removal also retires the recovery keys that device registered or used. If the device may have
 seen another recovery phrase, retire that one too and register a new one.
 
+Removing a device doesn't sign it out. It can still be sent new rows, and it can read those
+written with the old keys, so do all three steps:
+
+1. End its session at your auth provider, then call `jazz.revokeUser(userId)`. This disconnects all
+   of the user's devices. Those whose session your `authenticate` still accepts sign in again by
+   themselves. A write from one of them just before it has reconnected can report an error although
+   it was saved, so check before you save it again.
+2. Make sure `authenticate` rejects the ended session. If it only checks a token, the lost device
+   can reconnect until that token expires.
+3. Change the keys of the user's spaces: wait for `devices.remove(id)` to finish, then call
+   `db.encryption.keys.rotate(space)` for each one. Only someone who may update the space's row can
+   do this. For other spaces, ask a member who may. Until the key has changed and members' devices
+   have received the new one, writes can still use the old key: see
+   [Encryption limits](/docs/e2ee/limits#members-and-keys).
+
+The device can still read what it already has. Have your app clear what's on the screen when the
+session ends. For device accounts, ending the session doesn't help, because anyone with the
+account's secret can sign in again:
+[move to a new account](/docs/e2ee/devices-and-recovery#device-accounts) instead.
+
 A device can ask to be removed with `devices.requestRemoval()`. Another active device of the
 account completes the removal when it is next online. An account's only device can't leave. The
 call fails with `no-other-device`.

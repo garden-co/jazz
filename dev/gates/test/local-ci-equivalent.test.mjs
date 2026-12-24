@@ -348,7 +348,7 @@ test("CI-equivalent partitions cannot silently substitute their Rust or TypeScri
 });
 
 test("Rust partition runs the NAPI and wasm encryption tests", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   const napi = rust.find(({ label }) => label === "jazz-napi encryption tests");
   assert.ok(napi);
   assert.equal(napi.executable, "bash");
@@ -367,7 +367,7 @@ test("Rust partition runs the NAPI and wasm encryption tests", () => {
 });
 
 test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   const vectors = rust.find(({ label }) => label === "jazz-e2ee SLH-DSA vectors on wasm32");
   assert.ok(vectors, "the partition must run the SLH-DSA vectors on wasm32");
   assert.equal(vectors.executable, "bash");
@@ -394,7 +394,7 @@ test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
 });
 
 test("Rust partition runs jazz-e2ee's X-Wing and composite signature vectors on wasm32", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   for (const [label, target] of [
     ["jazz-e2ee X-Wing vectors on wasm32", "xwing"],
     ["jazz-e2ee composite signature vectors on wasm32", "composite_signature"],
