@@ -1111,6 +1111,10 @@ pub(crate) fn feeds_caches(table: &str, trigger: Option<&str>) -> bool {
         // Large-value nodes are content-addressed: a cached node never
         // changes. Their bookkeeping is read where it is needed.
         _ if table.starts_with("_jazz_lv_") => false,
+        // A specialised index's queue and shadow tables, which every write
+        // to an indexed row changes: read where they are needed. (Which
+        // indexes there are, `_jazz_ix`, is cached.)
+        _ if table.starts_with("_jazz_ix_") => false,
         _ => true,
     }
 }

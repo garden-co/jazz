@@ -3235,7 +3235,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     Err(error) => return Some(Err(error)),
                 };
                 let planned = match self
-                    .plan_search(&narrowed, None, &claims, &group.read, search)
+                    .plan_scores(&narrowed, &claims, &group.read, search)
                     .await
                 {
                     Ok(planned) => planned,

@@ -8,11 +8,12 @@ use std::path::Path;
 
 use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, Reason, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::protocol::MigrationLens;
 use jazz::query::{IndexOp, MatchMode, Query};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::storage::Storage;
-use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 
 use crate::common::{allow_all_policies, compile_schema};
 
@@ -212,4 +213,99 @@ fn a_failed_batch_stops_neither_the_tick_nor_the_other_builds() {
     let failed = db.index_build_errors();
     assert_eq!(failed.len(), 1, "{failed:?}");
     assert_eq!(failed[0].1, "broken", "{failed:?}");
+}
+
+/// `notes(title, body)` with a text index over `fields`, or none.
+fn over(fields: &[&str]) -> JazzSchema {
+    let mut table = TableSchemaBuilder::new("notes")
+        .column("title", ColumnType::Text)
+        .column("body", ColumnType::Text)
+        .policies(allow_all_policies());
+    if !fields.is_empty() {
+        let fields = fields.iter().map(|field| (*field, 1));
+        table = table.text_index("search", fields, "jazz-text/1:en", false);
+    }
+    compile_schema(&SchemaBuilder::new().table(table).build())
+}
+
+/// A store migrated to a schema that adds or changes an index answers
+/// searches by the new declaration whatever its first operation is, an
+/// abandoned transaction's search included.
+#[test]
+fn a_migrated_store_searches_by_its_new_declaration_whatever_runs_first() {
+    let note = |db: &Db, n: u8, title: &str, body: &str| {
+        block_on(db.insert(
+            "notes",
+            BTreeMap::from([
+                ("title".to_owned(), Value::String(title.into())),
+                ("body".to_owned(), Value::String(body.into())),
+            ]),
+            InsertOptions {
+                row_id: Some(RowUuid::from_bytes([n; 16])),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    };
+    let search = |word: &str| {
+        Query::from("notes").search(
+            "search",
+            IndexOp::Match {
+                text: word.into(),
+                mode: MatchMode::Any,
+            },
+        )
+    };
+    let found = |db: &Db, word: &str| -> Vec<u8> {
+        let prepared = db.prepare_query(&search(word)).unwrap();
+        block_on(db.all(&prepared, ReadOpts::default()))
+            .unwrap()
+            .iter()
+            .map(|row| row.row_uuid().0.as_bytes()[0])
+            .collect()
+    };
+    for (from, to) in [
+        (&[][..], &["body"][..]),
+        (&["title"], &["body"]),
+        (&["title"], &["title", "body"]),
+        (&["title", "body"], &["title"]),
+    ] {
+        for in_transaction in [false, true] {
+            let at = format!("{from:?} to {to:?}, in a transaction: {in_transaction}");
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("jazz.sqlite");
+            let (v1, v2) = (over(from), over(to));
+            let lens = MigrationLens::new(v1.version_id(), v2.version_id(), vec![]).unwrap();
+            let open = |schema: &JazzSchema| {
+                let config = config(schema.clone())
+                    .with_migrations(vec![v1.clone(), v2.clone()], vec![lens.clone()]);
+                block_on(Db::open_at(config, &path, FileOptions::default())).unwrap()
+            };
+            let db = open(&v1);
+            note(&db, 1, "apple", "banana");
+            drop(db);
+            let db = open(&v2);
+            if in_transaction {
+                let tx = OpenTransactionId::new();
+                block_on(db.begin_mergeable(tx)).unwrap();
+                let query = postcard::to_allocvec(&search("apple")).unwrap();
+                block_on(db.all_serialized_query(
+                    &query,
+                    ReadOpts::default(),
+                    Some(tx),
+                    None,
+                    None,
+                ))
+                .unwrap();
+                db.abandon_transaction_handle(tx).unwrap();
+            }
+            note(&db, 2, "cherry", "damson");
+            tick(&db, 2);
+            let holds = |field: &str, n: u8| if to.contains(&field) { vec![n] } else { vec![] };
+            assert_eq!(found(&db, "apple"), holds("title", 1), "{at}");
+            assert_eq!(found(&db, "banana"), holds("body", 1), "{at}");
+            assert_eq!(found(&db, "cherry"), holds("title", 2), "{at}");
+            assert_eq!(found(&db, "damson"), holds("body", 2), "{at}");
+        }
+    }
 }

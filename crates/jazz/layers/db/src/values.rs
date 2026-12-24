@@ -46,7 +46,12 @@ pub(crate) fn storage(error: impl Into<crate::storage::SqlError>) -> Error {
 /// Open a tag-undo log for a scope opening on `conn` ([`close_tag_undo`]
 /// closes it).
 pub(crate) fn open_tag_undo(key: usize) {
-    let _ = TAG_UNDO.try_with(|undo| undo.borrow_mut().entry(key).or_default().push(Vec::new()));
+    let _ = TAG_UNDO.try_with(|undo| {
+        undo.borrow_mut()
+            .entry(key)
+            .or_default()
+            .push(Undo::default())
+    });
 }
 
 // Every access to `TAG_UNDO` and `ROLLBACKS` goes through `try_with`: a
@@ -55,10 +60,32 @@ pub(crate) fn open_tag_undo(key: usize) {
 // promises holding the store's last handle), after these are destroyed.
 // A thread that is exiting has nothing left to undo or count.
 thread_local! {
-    /// By connection: each open savepoint's undo log, innermost last: the
-    /// enum columns whose tags changed inside it, as they were before.
-    static TAG_UNDO: RefCell<std::collections::HashMap<usize, Vec<Vec<(ColumnTags, EnumTags)>>>> =
-        RefCell::default();
+    /// By connection: each open savepoint's undo log, innermost last.
+    static TAG_UNDO: RefCell<std::collections::HashMap<usize, Vec<Undo>>> = RefCell::default();
+}
+
+/// What a savepoint changed in memory, as it was before.
+#[derive(Default)]
+struct Undo {
+    /// The enum columns whose tags changed.
+    tags: Vec<(ColumnTags, EnumTags)>,
+    /// The specialised indexes the store maintains, if those changed.
+    indexes: Option<crate::ix::Before>,
+}
+
+/// The indexes the store at `key` maintains are about to change: the
+/// innermost open savepoint logs how they were, once, to put back if it
+/// rolls back.
+pub(crate) fn indexes_changing(key: usize, before: impl FnOnce() -> crate::ix::Before) {
+    let _ = TAG_UNDO.try_with(|undo| {
+        if let Some(frame) = undo
+            .borrow_mut()
+            .get_mut(&key)
+            .and_then(|frames| frames.last_mut())
+        {
+            frame.indexes.get_or_insert_with(before);
+        }
+    });
 }
 
 /// A store's key in [`TAG_UNDO`] ([`Storage::key`]).
@@ -126,16 +153,19 @@ pub(crate) fn tags_changing<Driver: SqlConnection + Send>(
             .borrow_mut()
             .get_mut(&undo_key(conn))
             .and_then(|frames| frames.last_mut())
-            && !frame.iter().any(|(logged, _)| Rc::ptr_eq(logged, tags))
+            && !frame
+                .tags
+                .iter()
+                .any(|(logged, _)| Rc::ptr_eq(logged, tags))
         {
-            frame.push((tags.clone(), tags.borrow().clone()));
+            frame.tags.push((tags.clone(), tags.borrow().clone()));
         }
     });
 }
 
 /// Close `conn`'s innermost savepoint's undo log: kept, its entries join
 /// the enclosing savepoint's (the outermost's are committed); rolled back,
-/// its columns' tags are put back. `all` closes every open log (SQLite
+/// its columns' tags and its indexes are put back. `all` closes every open log (SQLite
 /// rolled the whole transaction back).
 pub(crate) fn close_tag_undo(key: usize, kept: bool, all: bool) {
     let _ = TAG_UNDO.try_with(|undo| {
@@ -150,17 +180,25 @@ pub(crate) fn close_tag_undo(key: usize, kept: bool, all: bool) {
             };
             match (kept, frames.last_mut()) {
                 (true, Some(parent)) => {
-                    for (tags, before) in frame {
-                        if !parent.iter().any(|(logged, _)| Rc::ptr_eq(logged, &tags)) {
-                            parent.push((tags, before));
+                    for (tags, before) in frame.tags {
+                        if !parent
+                            .tags
+                            .iter()
+                            .any(|(logged, _)| Rc::ptr_eq(logged, &tags))
+                        {
+                            parent.tags.push((tags, before));
                         }
                     }
+                    parent.indexes = parent.indexes.take().or(frame.indexes);
                 }
                 (true, None) => {}
                 (false, _) => {
-                    for (tags, before) in frame.into_iter().rev() {
+                    for (tags, before) in frame.tags.into_iter().rev() {
                         *tags.borrow_mut() = before;
                         tags_changed();
+                    }
+                    if let Some(before) = frame.indexes {
+                        crate::ix::restore(key, before);
                     }
                 }
             }

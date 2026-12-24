@@ -390,6 +390,65 @@ fn a_live_searchs_outcome_depends_only_on_readable_rows() {
     }
 }
 
+/// A live search keeps taking in the rows its reader may read, up to its
+/// caps, however many other rows match it. That holds in the store that has
+/// them all and on the reader's device, itself or through a relay.
+///
+/// ```text
+/// alice's device ◄──[relay]◄── server: alice's rows, and others' that match
+/// ```
+#[test]
+fn a_live_search_takes_in_every_readable_write_up_to_its_caps() {
+    let _caps = Caps::lowered();
+    let many_terms = words(PREFIX_CAP + 200);
+    for (query, body, others) in [
+        (text("garden"), "garden", "garden"),
+        (text("qq"), "qqmine", many_terms.as_str()),
+        (
+            nearest().filter(eq(col("project"), lit(Value::String("home".into())))),
+            "garden",
+            "garden",
+        ),
+        (within(), "garden", "garden"),
+    ] {
+        for hops in [None, Some(false), Some(true)] {
+            let at = format!("{query:?}, relayed: {hops:?}");
+            let server = open();
+            block_on(server.set_authority()).unwrap();
+            doc(&server, 10, reader(), "home", body);
+            let chain = match hops {
+                None => Chain {
+                    dbs: vec![server],
+                    _links: vec![],
+                },
+                Some(relayed) => Chain::new(server, relayed),
+            };
+            let (device, server) = (&chain.dbs[0], chain.dbs.last().unwrap());
+            let prepared = device.prepare_query(&query).unwrap();
+            let opts = ReadOpts::default();
+            let mut stream = match hops {
+                None => block_on(device.subscribe_for_identity(&prepared, opts, reader())),
+                Some(_) => block_on(device.subscribe(&prepared, opts)),
+            }
+            .unwrap();
+            let mut told = || {
+                for _ in 0..12 {
+                    chain.tick();
+                }
+                told(device, &mut stream)
+            };
+            assert_eq!(told(), (vec![row(10)], vec![], false), "{at}");
+            for n in 0..CAP + 1 {
+                doc(server, 100 + n, owner(), "home", others);
+            }
+            assert_eq!(told(), (vec![], vec![], false), "{at}");
+            // Nearer than the row before, so a nearest search shows it too.
+            doc(server, 5, reader(), "home", body);
+            assert_eq!(told(), (vec![row(5)], vec![], false), "{at}");
+        }
+    }
+}
+
 /// A live search notices a readable row taking it over a cap at that write,
 /// whether or not the row matches the query's other filters, so no later
 /// write decides when it is refused.
@@ -602,6 +661,67 @@ fn a_search_through_the_readers_own_relay_is_capped_as_a_direct_one() {
             answered,
             "remote, {at}"
         );
+    }
+}
+
+/// Asked again, a `Remote` search answers what the server holds then,
+/// whatever was written since the last time: nothing, a row the reader may
+/// read, or one they may not. So does a live search whose link was away.
+#[test]
+fn a_search_asked_again_answers_the_rows_there_are_now() {
+    let remote = ReadOpts {
+        tier: ReadTier::Remote,
+        ..ReadOpts::default()
+    };
+    let at_home =
+        |query: Query| query.filter(eq(col("project"), lit(Value::String("home".into()))));
+    for query in [text("garden"), at_home(nearest()), within()] {
+        for relayed in [false, true] {
+            for between in [None, Some(reader()), Some(owner())] {
+                let at = format!("{query:?}, relayed: {relayed}, written: {between:?}");
+                let server = open();
+                block_on(server.set_authority()).unwrap();
+                doc(&server, 1, reader(), "home", "garden");
+                let mut chain = Chain::new(server, relayed);
+                assert_eq!(chain.once(&query, remote.clone()), Ok(vec![row(1)]), "{at}");
+                assert_eq!(chain.live(&query), Ok(vec![row(1)]), "{at}");
+                let prepared = chain.dbs[0].prepare_query(&query).unwrap();
+                let mut stream =
+                    block_on(chain.dbs[0].subscribe(&prepared, ReadOpts::default())).unwrap();
+                for _ in 0..12 {
+                    chain.tick();
+                }
+                assert_eq!(
+                    told(&chain.dbs[0], &mut stream),
+                    (vec![row(1)], vec![], false)
+                );
+
+                // Written while the device's link is down.
+                drop(chain._links.remove(0));
+                chain.tick();
+                if let Some(who) = between {
+                    doc(chain.dbs.last().unwrap(), 2, who, "home", "garden");
+                }
+                let link = follow(&chain.dbs[0], &chain.dbs[1]);
+                chain._links.insert(0, link);
+                for _ in 0..12 {
+                    chain.tick();
+                }
+                let (now, came) = if between == Some(reader()) {
+                    (vec![row(1), row(2)], vec![row(2)])
+                } else {
+                    (vec![row(1)], vec![])
+                };
+                assert_eq!(
+                    told(&chain.dbs[0], &mut stream),
+                    (came, vec![], false),
+                    "{at}"
+                );
+                for _ in 0..2 {
+                    assert_eq!(chain.once(&query, remote.clone()), Ok(now.clone()), "{at}");
+                }
+            }
+        }
     }
 }
 

@@ -11854,12 +11854,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// other read: a write to its own table makes the result as of `since`
     /// decide which unchanged rows entered or left it, and its opening lists
     /// its rows. A read at a transaction's snapshot resumes as of that
-    /// cut, from a `since` at or before it. A flat-join, aggregate,
-    /// relation or history read opens fresh, as does a `since` past the
-    /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
-    /// policies may read differently), or one below a delete this store
-    /// purged of a table the read depends on (the purged row left no
-    /// version to find). A session's claims are part of its read context:
+    /// cut, from a `since` at or before it. A flat-join, aggregate, relation,
+    /// history or index search read opens fresh, as does a `since` past the cut
+    /// or past what this store serves (a reset store), one at or before the
+    /// current schema's activation (its policies may read differently), or one
+    /// below a delete this store purged of a table the read depends on (the
+    /// purged row left no version to find). A session's claims are part of its
+    /// read context:
     /// the callers resume only from a `since` settled under the same
     /// context, so a live or one-shot read of a session with claims
     /// resumes as one without.
@@ -11894,6 +11895,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             || query.flat_join.is_some()
             || query.aggregate.is_some()
             || query.relation.is_some()
+            // An index holds the current rows only (SPEC 20.4): what a
+            // search answered as of `since` can't be read again.
+            || crate::ix::search_of(query).is_some()
             || is_history_table(&query.table)
             || crate::catalogue::activated_seq(&self.conn)
                 .await?

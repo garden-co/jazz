@@ -227,9 +227,10 @@ impl<C: SqlConnection> Storage<C> {
                 let mut keep = matches!(outcome, Scoped::Keep(_));
                 // The outermost scope's rows reach the specialised indexes
                 // before it commits, or it does not commit (SPEC 20.3,
-                // `INV-IX-2`).
+                // `INV-IX-2`). A read-only one wrote none.
                 if keep
                     && crate::values::is_outermost(self.key)
+                    && !storage.is_read_only()
                     && let Err(error) = crate::ix::drain(storage).await
                 {
                     undrained = Some(error);
