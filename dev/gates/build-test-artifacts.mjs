@@ -9,7 +9,7 @@
  * future package build cannot silently change test semantics.
  */
 import { execFileSync, spawn } from "node:child_process";
-import { linkSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -461,6 +461,27 @@ export function command(command, args, label = [command, ...args].join(" "), opt
   });
 }
 
+/**
+ * Install the pinned toolchain and its wasm32 target before the pair starts.
+ * rustup installs what rust-toolchain.toml asks for on first use, and two first
+ * uses at once break each other's downloads in the folder they share.
+ */
+export async function prepareRustToolchain(
+  run = command,
+  scope = createBuildScope(),
+  wasmLibraries = () =>
+    execFileSync("rustc", ["--print", "target-libdir", "--target", "wasm32-unknown-unknown"], {
+      cwd: root,
+      encoding: "utf8",
+    }).trim(),
+) {
+  const step = (executable, args, label) =>
+    scope.track(run(executable, args, label, { signal: scope.signal }));
+  await step("cargo", ["--version"], "Rust toolchain");
+  if (!existsSync(wasmLibraries()))
+    await step("rustup", ["target", "add", "wasm32-unknown-unknown"], "Rust wasm32 target");
+}
+
 /** Fast WASM's Cargo target directory. Inside the default one, so whatever cleans or caches that covers it. */
 export const fastWasmTargetDirectory = () =>
   resolve(root, process.env.CARGO_TARGET_DIR ?? "target", "wasm-fast");
@@ -609,15 +630,16 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     console.error("test-artifacts: expected no argument or `unlock`");
     process.exitCode = 1;
   } else
-    withArtifactBuildLock((scope, lease) =>
-      buildTestArtifacts(
+    withArtifactBuildLock(async (scope, lease) => {
+      await prepareRustToolchain(command, scope);
+      await buildTestArtifacts(
         command,
         scope,
         lease,
         snapshotCorrectnessArtifacts,
         writeCorrectnessArtifactProducerManifest,
-      ),
-    ).catch((error) => {
+      );
+    }).catch((error) => {
       console.error(`test-artifacts: ${error.message}`);
       process.exitCode = 1;
     });
