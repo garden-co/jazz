@@ -86,6 +86,3 @@ overrides:
   "miniflare@4.20260730.0>workerd": 1.20261129.1
   react: 19.2.4
   react-dom: 19.2.4
-
-patchedDependencies:
-  playwright-core@1.58.2: patches/playwright-core@1.58.2.patch

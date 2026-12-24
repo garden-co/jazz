@@ -24,7 +24,7 @@
     "react-router": "^7.13.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.58.2",
+    "@playwright/test": "^1.66.1",
     "@testing-library/react": "^16.3.2",
     "@types/node": "catalog:default",
     "@types/react": "^19.2.7",

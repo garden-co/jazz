@@ -25,8 +25,9 @@ import {
 // worker, when it comes back. Chromium only: Playwright's Firefox and WebKit
 // have the cache off for good (and Firefox caches no page connected to a
 // SharedWorker that holds a lock, as a local-first tab's worker always does).
-// Chromium 145, this suite's, caches no page with a SharedWorker at all,
-// where 159 does.
+// Chrome 159 and later cache a page with a SharedWorker, but the headless
+// shell this suite runs caches no page at all: there these tests only check
+// what a tab lets go of. Run them with Playwright's full Chromium for the rest.
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -95,10 +96,10 @@ it.runIf(server.browser === "chromium")(
 
     const back = await other.goBack();
     if (!(await commands.pageCacheKeepsSharedWorkerPages())) {
-      // This Chromium caches no page with a SharedWorker (as every local-first
-      // tab has): "back" loads the page again, whatever the tab let go of.
-      expect(back).toMatchObject({ restored: false });
-      expect(back.notRestoredReasons).toContain("sharedworker");
+      // This Chromium caches no page: "back" loads the page again, whatever the
+      // tab let go of. "masked" is the browser's own reason; one the page gave
+      // (a lock it holds, say) would be named beside it.
+      expect(back).toEqual({ restored: false, notRestoredReasons: ["masked"] });
       return;
     }
     expect(back).toEqual({ restored: true, notRestoredReasons: [] });
