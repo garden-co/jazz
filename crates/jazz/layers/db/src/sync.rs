@@ -7117,10 +7117,93 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// The rows `ids` of stored `table` the reader could read as of `at`, with
+    /// their branch keys: one check for many rows, each read by its id.
+    async fn readable_as_of(
+        &self,
+        table: &str,
+        ids: &BTreeSet<[u8; 16]>,
+        at: u64,
+        (policies, author): (&Schema, AuthorSubject),
+    ) -> Result<HashSet<(RowUuid, Vec<u8>)>, Error> {
+        const SIZES: [usize; 4] = [1, 8, 64, 512];
+        let table = owned_table(policies, table)?;
+        let session = self.session(author);
+        let (binding, claims) = (BTreeMap::new(), crate::compile::Session::default());
+        let mut ctx = crate::compile::Ctx::new(policies, None, &claims, &binding)
+            .with_cut(Some(Cut::at(Pos::at(at))), false)
+            .with_namespace(self.identity_namespace(policies.policy_schema()).await?);
+        let condition = ctx.operation_policy(table, Operation::Select, "a", &session)?;
+        let source = ctx.source(table)?;
+        let bound = ctx.params.len();
+        let variables = self.conn.max_parameters().map_err(storage)?;
+        let largest = variables.saturating_sub(bound).clamp(1, SIZES[3]);
+        let ids: Vec<&[u8; 16]> = ids.iter().collect();
+        let mut readable = HashSet::new();
+        for chunk in ids.chunks(largest) {
+            let size = SIZES.into_iter().find(|size| *size >= chunk.len());
+            let size = size.unwrap_or(largest).min(largest);
+            let places: Vec<String> = (1..=size).map(|n| format!("?{}", bound + n)).collect();
+            let sql = format!(
+                "SELECT a.id, a._branch FROM {source} AS a \
+                 WHERE a.id IN ({}) AND COALESCE({condition}, 0)",
+                places.join(", ")
+            );
+            // The last id fills the places left over.
+            let last = chunk.last().expect("a chunk is never empty");
+            let mut params = ctx.params.clone();
+            params.extend(
+                chunk
+                    .iter()
+                    .chain(std::iter::repeat(last))
+                    .take(size)
+                    .map(|id| Sql::Blob(id.to_vec())),
+            );
+            let rows = self
+                .check_rows(&sql, &params, |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .await
+                .map_err(storage)?;
+            for (id, key) in rows {
+                let id: [u8; 16] = id.try_into().expect("a row id is 16 bytes");
+                readable.insert((RowUuid::from_bytes(id), key));
+            }
+        }
+        Ok(readable)
+    }
+
+    /// Of `found`, those the client may hold since the floor that it could
+    /// read then, as [`Self::ships`] asks of each: one check for all of them.
+    async fn readable_then(
+        &self,
+        table: &str,
+        found: &[Image],
+        floor: Option<Floor>,
+        identity: Option<AuthorSubject>,
+        policies: &Schema,
+    ) -> Result<Option<HashSet<(RowUuid, Vec<u8>)>>, Error> {
+        let (Some(floor), Some(author)) = (floor.filter(|floor| floor.diff), identity) else {
+            return Ok(None);
+        };
+        let ids: BTreeSet<[u8; 16]> = found
+            .iter()
+            .filter(|image| image.at <= Pos::at(floor.since))
+            .map(|image| image.id)
+            .collect();
+        if ids.len() < 2 {
+            return Ok(None);
+        }
+        self.readable_as_of(table, &ids, floor.since, (policies, author))
+            .await
+            .map(Some)
+    }
+
     /// Whether a found supporting row ships: not watched yet (the replica
     /// does not hold it current), unless the client holds this version
     /// since the floor and could read it then, by `policies` (those it read
-    /// by as of the floor). A row it could not read then entered through a
+    /// by as of the floor; `then`, if it was asked for many rows at once,
+    /// [`Self::readable_then`]). A row it could not read then entered through a
     /// membership input or a policy that changed.
     async fn ships(
         &self,
@@ -7128,8 +7211,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         found: &Image,
         unwatched: bool,
         floor: Option<Floor>,
-        identity: Option<AuthorSubject>,
-        policies: &Schema,
+        (identity, policies): (Option<AuthorSubject>, &Schema),
+        then: Option<&HashSet<(RowUuid, Vec<u8>)>>,
     ) -> Result<bool, Error> {
         let Some(floor) = floor.filter(|floor| found.at <= Pos::at(floor.since)) else {
             return Ok(unwatched);
@@ -7138,16 +7221,21 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             return Ok(false);
         }
         let row = RowUuid::from_bytes(found.id);
-        Ok(!readable_version(
-            self,
-            policies,
-            table,
-            row,
-            &found.key,
-            Pos::at(floor.since),
-            identity,
-        )
-        .await?)
+        let readable = async || {
+            let at = Pos::at(floor.since);
+            readable_version(self, policies, table, row, &found.key, at, identity).await
+        };
+        let could = match then {
+            Some(then) => then.contains(&(row, found.key.clone())),
+            None => readable().await?,
+        };
+        if then.is_some() && follow_memo_oracle() {
+            assert!(
+                could == readable().await?,
+                "a row of {table} checked with others"
+            );
+        }
+        Ok(!could)
     }
 
     /// `value` as the lookup of `table.column` binds it. Values followed
@@ -7360,11 +7448,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 first.insert(depth);
             }
         }
-        for found in self
+        let images = self
             .followed_images(table, column, contains, &value, composite)
-            .await?
-            .iter()
-        {
+            .await?;
+        let then = self
+            .readable_then(
+                table,
+                &images,
+                floor,
+                follow.identity,
+                follow.then.as_deref().unwrap_or(&follow.policies),
+            )
+            .await?;
+        for found in images.iter() {
             let row = RowUuid::from_bytes(found.id);
             // Just read, nothing written since: an existing row.
             let can = readable_existing(
@@ -7403,8 +7499,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     found,
                     unwatched,
                     floor,
-                    follow.identity,
-                    follow.then.as_deref().unwrap_or(&follow.policies),
+                    (
+                        follow.identity,
+                        follow.then.as_deref().unwrap_or(&follow.policies),
+                    ),
+                    then.as_ref(),
                 )
                 .await?;
             // A row new to the client may point at rows it never had: its
@@ -7504,8 +7603,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                             &found,
                             unwatched,
                             floor,
-                            follow.identity,
-                            follow.then.as_deref().unwrap_or(&follow.policies),
+                            (
+                                follow.identity,
+                                follow.then.as_deref().unwrap_or(&follow.policies),
+                            ),
+                            None,
                         )
                         .await?
                 {
