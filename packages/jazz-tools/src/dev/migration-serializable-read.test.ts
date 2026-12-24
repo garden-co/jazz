@@ -132,7 +132,7 @@ it("repeats a serializable read of a table a migration introduced or renamed", a
       expect(await own.all(newApp.labels)).toEqual([bug]);
       expect(await own.all(newApp.labels.where({ name: "docs" }))).toEqual([]);
     }
-    await own.commit().wait({ tier: "global" });
+    await own.commit().wait();
 
     // A resumed read still counts: another writer's row conflicts with it.
     writer = await createDb(await localAccountConfig(server.appId, server.url));
