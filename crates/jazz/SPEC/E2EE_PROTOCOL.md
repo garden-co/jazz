@@ -4323,7 +4323,8 @@ Device private keys are never stored in the clear:
 
 - **Browser:** each private key is wrapped with a non-extractable WebCrypto
   key kept in IndexedDB; scripts can use the wrapping key through WebCrypto but
-  cannot export it.
+  cannot export it. Every write asks the browser to flush it to disk before
+  it counts as done (strict durability).
 - **Apple platforms:** Keychain. **Android:** Android Keystore.
 - **Other platforms:** app-supplied secure storage.
 
