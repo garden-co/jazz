@@ -23,6 +23,7 @@ import {
   workspaceDependencyInputs,
   writeManifest,
 } from "./provenance.mjs";
+import { WASM_OPT_VERSION } from "./wasm-opt.mjs";
 import { stageNapiManifests } from "./stage-napi-manifests.mjs";
 
 function fixture(parent = tmpdir()) {
@@ -134,12 +135,12 @@ const repoToolchain = /^\s*channel\s*=\s*"([^"]+)"/m.exec(
 assert.ok(repoToolchain, "rust-toolchain.toml names a channel");
 process.env.RUSTUP_TOOLCHAIN = repoToolchain;
 
-// A directory whose `wasm-opt` always fails, to put in front of PATH: the
-// direct lookup then misses whatever wasm-opt the host has installed.
-function failingWasmOptPath() {
-  const bin = mkdtempSync(join(tmpdir(), "jazz-provenance-no-wasm-opt-"));
-  writeFileSync(join(bin, "wasm-opt"), "#!/bin/sh\nexit 127\n", { mode: 0o755 });
-  writeFileSync(join(bin, "wasm-opt.cmd"), "@exit /b 127\r\n");
+// A directory whose `wasm-bindgen` always fails, to put in front of PATH: the
+// direct lookup then misses whatever wasm-bindgen the host has installed.
+function failingWasmBindgenPath() {
+  const bin = mkdtempSync(join(tmpdir(), "jazz-provenance-no-wasm-bindgen-"));
+  writeFileSync(join(bin, "wasm-bindgen"), "#!/bin/sh\nexit 127\n", { mode: 0o755 });
+  writeFileSync(join(bin, "wasm-bindgen.cmd"), "@exit /b 127\r\n");
   return `${bin}${delimiter}${process.env.PATH ?? ""}`;
 }
 
@@ -264,6 +265,7 @@ test("native fingerprints include authoritative artifact tools but not receipt o
       "stage-native-fingerprints.mjs",
       "stage-napi-manifests.mjs",
       "wasm-names.mjs",
+      "wasm-opt.mjs",
       "provenance.test.mjs",
       "correctness-artifact-producer.mjs",
     ])
@@ -285,6 +287,10 @@ test("native fingerprints include authoritative artifact tools but not receipt o
     const wasmBefore = nativeArtifactFingerprint(root, "wasm", "release");
     writeFileSync(join(artifacts, "wasm-names.mjs"), "// changed WASM post-processor\n");
     assert.notEqual(nativeArtifactFingerprint(root, "wasm", "release"), wasmBefore);
+
+    const wasmOptBefore = nativeArtifactFingerprint(root, "wasm", "release");
+    writeFileSync(join(artifacts, "wasm-opt.mjs"), "// changed wasm-opt version\n");
+    assert.notEqual(nativeArtifactFingerprint(root, "wasm", "release"), wasmOptBefore);
 
     writeFileSync(join(artifacts, "build.mjs"), "// changed authoritative builder\n");
     assert.notEqual(nativeArtifactFingerprint(root, "napi", "release"), before);
@@ -647,18 +653,29 @@ test("provenance rejects tool and root-package configuration drift", () => {
 test("missing optional tools have an explicit remediation value", () => {
   const root = fixture();
   const path = process.env.PATH;
-  delete process.env.JAZZ_ARTIFACT_TOOL_WASM_OPT;
+  delete process.env.JAZZ_ARTIFACT_TOOL_WASM_BINDGEN;
   process.env.JAZZ_ARTIFACT_DISABLE_WASM_PACK_CACHE = "1";
-  process.env.PATH = failingWasmOptPath();
+  process.env.PATH = failingWasmBindgenPath();
   try {
     assert.match(
-      expectedManifest(root, "wasm", "fast").tools.wasmOpt,
-      /unavailable: wasm-opt is supplied by wasm-pack; rebuild via pnpm --filter jazz-wasm build/,
+      expectedManifest(root, "wasm", "fast").tools.wasmBindgen,
+      /unavailable: wasm-bindgen is supplied by wasm-pack; rebuild via pnpm --filter jazz-wasm build/,
     );
   } finally {
     process.env.PATH = path;
-    process.env.JAZZ_ARTIFACT_TOOL_WASM_OPT = "wasm-opt test";
+    process.env.JAZZ_ARTIFACT_TOOL_WASM_BINDGEN = "wasm-bindgen test";
     delete process.env.JAZZ_ARTIFACT_DISABLE_WASM_PACK_CACHE;
+  }
+});
+
+test("WASM manifests record the pinned wasm-opt, whatever the host has on PATH", () => {
+  const root = fixture();
+  delete process.env.JAZZ_ARTIFACT_TOOL_WASM_OPT;
+  try {
+    assert.equal(expectedManifest(root, "wasm", "release").tools.wasmOpt, WASM_OPT_VERSION);
+    assert.equal(expectedManifest(root, "napi", "release").tools.wasmOpt, "not-applicable");
+  } finally {
+    process.env.JAZZ_ARTIFACT_TOOL_WASM_OPT = "wasm-opt test";
   }
 });
 
