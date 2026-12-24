@@ -116,6 +116,8 @@ struct Pipe {
     out: Rc<RefCell<VecDeque<SyncMessage>>>,
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
     features: WireFeatures,
+    /// Changes each message as it arrives (a dishonest server's).
+    changed: fn(&mut SyncMessage),
 }
 
 impl Transport for Pipe {
@@ -125,7 +127,9 @@ impl Transport for Pipe {
     }
 
     fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
+        let mut message = self.inbound.borrow_mut().pop_front()?;
+        (self.changed)(&mut message);
+        Some(message)
     }
 
     fn features(&self) -> WireFeatures {
@@ -134,6 +138,11 @@ impl Transport for Pipe {
 }
 
 fn link(server: &Db, client: &Db) -> Upstream {
+    link_changed(server, client, |_| {})
+}
+
+/// A link on which `changed` rewrites what the server sends.
+fn link_changed(server: &Db, client: &Db, changed: fn(&mut SyncMessage)) -> Upstream {
     let up = Rc::new(RefCell::new(VecDeque::new()));
     let down = Rc::new(RefCell::new(VecDeque::new()));
     let features = current_wire_features();
@@ -141,12 +150,14 @@ fn link(server: &Db, client: &Db) -> Upstream {
         out: up.clone(),
         inbound: down.clone(),
         features,
+        changed,
     })));
     block_on(server.accept_subscriber(
         Box::new(Pipe {
             out: down,
             inbound: up,
             features,
+            changed: |_| {},
         }),
         AuthorSubject::SYSTEM,
     ))
@@ -1959,5 +1970,93 @@ fn overlapping_annotation_saves_keep_the_newer_annotation() {
         db.received_origin_for_test("docs", row, &[], "body", 100)
             .unwrap(),
         Some(CellOrigin::Resolved(Vec::new(), 100))
+    );
+}
+
+/// Says of every earlier version of a marked cell in `message` that its
+/// value comes from that same mark: the mark's inputs then lead back to it.
+fn mark_origins_in_a_cycle(message: &mut SyncMessage) {
+    let SyncMessage::Rows { images, merges, .. } = message else {
+        return;
+    };
+    let mut cycles = Vec::new();
+    for mark in merges.iter() {
+        for image in images.iter() {
+            let at = image.at.seq;
+            if (&image.table, image.id, &image.key) == (&mark.table, mark.id, &mark.key)
+                && image.at.accepted()
+                && at < mark.at
+            {
+                let mut cycle = mark.clone();
+                cycle.at = at;
+                cycles.push(cycle);
+            }
+        }
+    }
+    merges.extend(cycles);
+}
+
+/// Contract: a server that says a merge's inputs come from the merge itself
+/// cannot make a reader order the marks forever: the read ends, and leaves
+/// the row out as `merge-pending` rather than showing it as sent. The same
+/// rows from an honest server read as the merge.
+///
+/// ```text
+/// server ──mark m, inputs' origin: m──► carol ──read──► merge-pending
+/// ```
+#[test]
+fn a_merge_whose_inputs_lead_back_to_it_ends_the_read() {
+    let net = Net::new(2, ColumnMergeStrategy::Text, false);
+    let row = net.insert(0, Some("hello world"));
+    net.sync_all();
+    net.concurrent(row, Some("hello brave world"), Some("hello world!"));
+    let read_from = |node: u8, changed: fn(&mut SyncMessage)| {
+        let (client, db) = net.device(Rc::new(MemoryStore::new()), None, node);
+        let _upstream = link_changed(&net.server, &db, changed);
+        let tick = || {
+            for _ in 0..12 {
+                block_on(db.tick()).unwrap();
+                block_on(net.server.tick()).unwrap();
+            }
+            block_on(db.tick()).unwrap();
+        };
+        tick();
+        assert!(block_on(client.prepare(&db)).unwrap());
+        let held = net.key.clone().unwrap();
+        client.record_fixture_rotation_check(held.address());
+        block_on(client.keep(held)).unwrap();
+        let query = db.prepare_query(&Query::from("docs")).unwrap();
+        let _docs = block_on(db.subscribe(&query, Default::default())).unwrap();
+        tick();
+        // The first read asks for what it lacks; the second has it.
+        for _ in 0..2 {
+            block_on(db.all(&query, common::local())).unwrap();
+            tick();
+        }
+        let bytes = postcard::to_allocvec(&Query::from("docs")).unwrap();
+        let (_, unreadable) = block_on(db.all_serialized_query_reporting(
+            &bytes,
+            ReadOpts::for_read_tier(ReadTier::LocalOnly),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+        let rows = block_on(db.all(&query, common::local())).unwrap();
+        (
+            rows.iter()
+                .find(|r| r.row_uuid() == row)
+                .and_then(|r| r.cell("body")),
+            unreadable.iter().find(|u| u.id == row).map(|u| u.code),
+        )
+    };
+    assert_eq!(
+        read_from(7, |_| {}),
+        (Some(text("hello brave world!")), None),
+        "an honest server"
+    );
+    assert_eq!(
+        read_from(8, mark_origins_in_a_cycle),
+        (None, Some("merge-pending"))
     );
 }

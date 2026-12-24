@@ -4031,6 +4031,9 @@ established:
   `LocalOnly` read does not fetch at all (§4.6). An `Effective` ref names
   a version: a replica holding only an older version of the row lacks the
   input.
+- its mark leads back to the mark being derived: marks name only earlier
+  versions, so only a server that misreports origins (§8) makes such a
+  cycle, and the row stays `merge-pending`.
 
 A replica keeps the annotations it receives in its private local state
 (§6), never in the shared store, so a restart, offline too, still knows
