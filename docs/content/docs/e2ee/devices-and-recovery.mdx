@@ -74,7 +74,9 @@ Outside the browser, use a phrase:
 
 The native clients call these `recoveryCreate`, `recoveryRegister` and `recoveryRestore`.
 `recovery.list()` shows the registered recovery keys and `recovery.retire(id)` retires one. A
-retired phrase can't be registered again. Each entry's `postQuantum` says whether that recovery key
+retired phrase can't be registered again. Someone who has it keeps the keys it could already open,
+so each of the account's spaces gets a new key before the next write by someone who can update its
+space row. Each entry's `postQuantum` says whether that recovery key
 has published its post-quantum keys; a key gets them when it is registered or next used to restore.
 
 ## Post-quantum keys

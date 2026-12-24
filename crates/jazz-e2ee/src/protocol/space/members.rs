@@ -319,15 +319,18 @@ fn lacking_at(
 }
 
 /// An envelope of the current version sealed to an account epoch that a
-/// later `remove-device` account successor superseded (§3.5): the removed
-/// device can open it.
+/// later `remove-device` or `retire-recovery-root` account successor
+/// superseded (§3.5): the removed device, or whoever holds the retired
+/// root's secret, can open it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupersededEnvelope {
     pub envelope: VersionEnvelope,
-    /// The first `remove-device` successor after the envelope's account
-    /// epoch in that account's chain.
+    /// The first such successor after the envelope's account epoch in that
+    /// account's chain.
     pub successor_id: String,
-    pub removed_device_id: String,
+    /// The successor's target (§2.8): the removed device or the retired
+    /// recovery root.
+    pub target_id: String,
 }
 
 /// The needs-rotation mark of a space (§3.5), with the evidence for it.
@@ -337,7 +340,8 @@ pub struct RotationMark {
     pub epoch_id: String,
     /// Holders of the current version that are no longer members.
     pub former_members: Vec<String>,
-    /// Envelopes of the current version a device removal superseded.
+    /// Envelopes of the current version a device removal or a recovery
+    /// root's retirement superseded.
     pub superseded: Vec<SupersededEnvelope>,
     /// Envelopes of the current version sealed to an account epoch of a
     /// generation the account has since reset (§2.11): that generation's
@@ -368,14 +372,14 @@ impl RotationMark {
 
 /// The needs-rotation mark (§3.5): the current version is held (§1.1) by an
 /// account that is no longer a member, or one of its envelopes was sealed
-/// to an account epoch that a later `remove-device` successor superseded,
-/// anywhere after that epoch in the account's chain, even with other
-/// successors in between. Derived from tables every member can read;
-/// nobody writes it. An account whose history needs a capability this
-/// client lacks is reported in [`RotationMark::unsupported`] and does not
-/// set the mark. Needs the public ledger of every account an envelope of
-/// the current version names, from the read of the whole space `chain` was
-/// replayed from.
+/// to an account epoch that a later `remove-device` or
+/// `retire-recovery-root` successor superseded, anywhere after that epoch in
+/// the account's chain, even with other successors in between. Derived from
+/// tables every member can read; nobody writes it. An account whose history
+/// needs a capability this client lacks is reported in
+/// [`RotationMark::unsupported`] and does not set the mark. Needs the public
+/// ledger of every account an envelope of the current version names, from the
+/// read of the whole space `chain` was replayed from.
 pub fn rotation_mark(
     chain: &SpaceChain,
     ledger: &SpaceLedger,
@@ -674,11 +678,11 @@ fn mark_envelopes(
             }
         };
         match removal {
-            Some(Supersession::Removal(successor_id, removed_device_id)) => {
+            Some(Supersession::Removal(successor_id, target_id)) => {
                 superseded.push(SupersededEnvelope {
                     envelope,
                     successor_id,
-                    removed_device_id,
+                    target_id,
                 });
             }
             Some(Supersession::Reset) => reset.push(envelope),
@@ -696,21 +700,22 @@ fn mark_envelopes(
 }
 
 /// Why an envelope's account epoch no longer confines it to the account's
-/// active devices.
+/// active devices and recovery roots.
 enum Supersession {
-    /// The first accepted `remove-device` successor after the epoch, and the
-    /// device it removed.
+    /// The first accepted `remove-device` or `retire-recovery-root`
+    /// successor after the epoch, and its target: the removed device or the
+    /// retired root.
     Removal(String, String),
     /// The epoch belongs to a generation the account has since reset.
     Reset,
 }
 
 /// What superseded `epoch_id` in the account's chains (§3.5): the first
-/// accepted `remove-device` successor after it, in the current generation's
-/// chain or, for an epoch of an earlier generation, in that generation's
-/// chain as it stood at the reset; failing that, for an earlier generation,
-/// the reset that ended it (§2.11). `None` when nothing superseded it, or the epoch is in
-/// none of the account's chains.
+/// accepted `remove-device` or `retire-recovery-root` successor after it, in
+/// the current generation's chain or, for an epoch of an earlier generation,
+/// in that generation's chain as it stood at the reset; failing that, for an
+/// earlier generation, the reset that ended it (§2.11). `None` when nothing
+/// superseded it, or the epoch is in none of the account's chains.
 fn supersession(
     replay: &AccountReplay<'_>,
     epoch_id: &str,
@@ -719,8 +724,8 @@ fn supersession(
     let Some(current) = replay.as_of(Position(through.0.saturating_add(1)))? else {
         return Ok(None);
     };
-    if let Some(found) = removal_in(&current, epoch_id) {
-        return Ok(found.map(|(successor, device)| Supersession::Removal(successor, device)));
+    if let Some(found) = removal_in(&current, epoch_id)? {
+        return Ok(found.map(|(successor, target)| Supersession::Removal(successor, target)));
     }
     // Each earlier generation's chain, as of the canonical root of the
     // generation after it: an epoch found there was ended by that reset.
@@ -728,9 +733,9 @@ fn supersession(
         let Some(earlier) = replay.as_of(next.position)? else {
             continue;
         };
-        match removal_in(&earlier, epoch_id) {
-            Some(Some((successor, device))) => {
-                return Ok(Some(Supersession::Removal(successor, device)));
+        match removal_in(&earlier, epoch_id)? {
+            Some(Some((successor, target))) => {
+                return Ok(Some(Supersession::Removal(successor, target)));
             }
             Some(None) => return Ok(Some(Supersession::Reset)),
             None => {}
@@ -740,24 +745,30 @@ fn supersession(
 }
 
 /// `Some(removal)` when `state`'s chain contains `epoch_id`, with the first
-/// `remove-device` successor after it, if any.
+/// successor after it that removed a device or retired a recovery root, and
+/// that target, if any. A `rotate-keys` successor has no target.
 #[allow(clippy::option_option)]
-fn removal_in(state: &AccountState, epoch_id: &str) -> Option<Option<(String, String)>> {
-    let index = state
+fn removal_in(
+    state: &AccountState,
+    epoch_id: &str,
+) -> ProtocolResult<Option<Option<(String, String)>>> {
+    let Some(index) = state
         .epochs
         .iter()
-        .position(|epoch| epoch.epoch_id == epoch_id)?;
-    Some(state.epochs[index + 1..].iter().find_map(|epoch| {
-        let successor = &epoch.successor.as_ref()?.row;
-        (successor.columns.action == AccountAction::RemoveDevice)
-            .then(|| {
-                successor
-                    .columns
-                    .removed_device_id
-                    .clone()
-                    .map(|device| (successor.columns.id.clone(), device))
-            })
-            .flatten()
+        .position(|epoch| epoch.epoch_id == epoch_id)
+    else {
+        return Ok(None);
+    };
+    let removal = state.epochs[index + 1..]
+        .iter()
+        .filter_map(|epoch| Some(&epoch.successor.as_ref()?.row.columns))
+        .find(|successor| match successor.action {
+            AccountAction::RemoveDevice | AccountAction::RetireRecoveryRoot => true,
+            AccountAction::RotateKeys => false,
+        });
+    Ok(Some(match removal {
+        Some(successor) => Some((successor.id.clone(), successor.target_id()?)),
+        None => None,
     }))
 }
 

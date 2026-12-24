@@ -1585,7 +1585,7 @@ not remove devices. Only one rotation from a given predecessor can win.
 account's next epoch keys, and so every space version sealed to the account
 from then on. It takes nothing back. The removed device keeps every account
 key and every space version it held, and space keys are not rotated by an
-account rotation; while its sign-in to the application stays valid, Jazz
+account rotation itself; while its sign-in to the application stays valid, Jazz
 keeps sending it the account's rows, and rows written under versions it holds
 stay readable to it. To cut a lost or stolen device off, the account must
 first **revoke the device's sign-in** with the application (so Jazz stops
@@ -1595,6 +1595,13 @@ device held as needing rotation (§3.5), and the next encrypted write by an
 updater rotates it, as after a member's removal. An application that
 wants it sooner calls `db.encryption.keys.rotate(space)`. Developer documentation must
 say to revoke the sign-in first.
+
+**Retiring a recovery root** also withholds future keys only. Whoever holds
+its secret can open the account keys delivered to the root before the
+retirement, and through them every space version sealed to those epochs. A
+retirement therefore marks every space whose current version was sealed to
+an account epoch before it as needing rotation, as a device removal does
+(§3.5).
 
 **What removal achieves also depends on how the account signs in.** For an
 account authenticated by the application's own sign-in, a removed device can
@@ -1860,6 +1867,7 @@ the 32 secret bytes, created and read with user verification required
 - **List active.** Valid, unretired roots, ordered by position then ID, each
   with `registeredByDeviceId = signerId`. No registration time is recorded.
 - **Retire.** An account rotation with action `retire-recovery-root` (§2.8).
+  It marks the account's spaces as needing rotation (§3.5).
   Retirement is permanent: rows are immutable, a retired root receives no
   further deliveries and approvals using it at or after its retirement are
   ignored.
@@ -2952,46 +2960,48 @@ finishes under the version it began with.
 
 **Needs rotation.** A space **needs rotation** when its current version is
 held (§1.1) by an account that is no longer a member, or was sealed to an
-account epoch that a later `remove-device` account successor (§2.8)
-superseded, so that a removed device can open it. "Later" means anywhere
+account epoch that a later `remove-device` or `retire-recovery-root` account
+successor (§2.8) superseded, so that a removed device, or whoever holds the
+retired root's secret, can open it. A `rotate-keys` successor (§2.13) names no
+device or root to cut off and does not mark. "Later" means anywhere
 after that epoch in the account's chain, even with other successors in
 between. For an epoch of an earlier generation (the account was reset since),
-the removal is looked for in that generation's chain as it stood when the
-reset happened; and such an envelope marks the space even without a
-removal, since the reset generation's devices (which a reset presumes lost)
-can still open it. A rotation answers it by delivering to the account's new
-generation. An account whose own history contradicts itself (§3.4, "A
-member this client cannot evaluate") also marks it. The mark is derived from tables every member can read (members,
-roots, successors, deliveries and the public account successors, R10, R12,
-R14); nobody writes it and nobody can forget it.
+the removal or retirement is looked for in that generation's chain as it stood
+when the reset happened; and such an envelope marks the space even without
+either, since the reset generation's devices (which a reset presumes lost) can
+still open it. A rotation answers it by delivering to the account's new
+generation. An account whose own history contradicts itself (§3.4, "A member
+this client cannot evaluate") also marks it. The mark is derived from tables
+every member can read (members, roots, successors, deliveries and the public
+account successors, R10, R12, R14); nobody writes it and nobody can forget it.
 
 The mark is conservative evidence from the accepted records' envelope
 metadata, not authenticated proof that anyone holds a key: the server checks
 no envelope (§1.4) and R17 checks only membership. A current member can
 therefore insert a delivery with a junk envelope that names the current
-version and an account epoch of another member that a `remove-device`
-successor already superseded; the space is then marked although no key was
-transferred. This reveals no key to anyone who is not a member; it costs a
-rotation, and the member can repeat it for each new version. It is a
-member-induced availability and cost limit, like bad deliveries (§3.4, §8).
-A member whose own account history contradicts itself (§3.4, "A member
-this client cannot evaluate") can do the same without naming anyone else:
-a junk delivery to itself names it for the current version, and it marks
-the space; again at most one rotation per version.
-A rotation clears the mark it answers, since the new version is delivered
-to current members' current account epochs only, unless such a record is
-written again for the new version.
+version and an account epoch of another member that a `remove-device` or
+`retire-recovery-root` successor already superseded; the space is then marked
+although no key was transferred. This reveals no key to anyone who is not a
+member; it costs a rotation, and the member can repeat it for each new
+version. It is a member-induced availability and cost limit, like bad
+deliveries (§3.4, §8). A member whose own account history contradicts itself
+(§3.4, "A member this client cannot evaluate") can do the same without naming
+anyone else: a junk delivery to itself names it for the current version, and
+it marks the space; again at most one rotation per version. A rotation clears
+the mark it answers, since the new version is delivered to current members'
+current account epochs only, unless such a record is written again for the new
+version.
 
 A member's runtime evaluates the mark when the space's members, the current
 version's deliveries or the chain change, and when the public account
 history of an account holding the current version changes (a new account
-successor, in particular a `remove-device`), even when no space table
-changed, at a cost proportional to the members and the current version's
-envelopes. Only a device that may act on the mark evaluates it: one that
-holds the current version and whose rotation of the space has not been
-refused while the client runs (below). Other
-devices do not watch the members' account histories for the mark. These are
-the subscriptions of [core hooks](E2EE_CORE_HOOKS.md) H6.
+successor, in particular a `remove-device` or `retire-recovery-root`), even
+when no space table changed, at a cost proportional to the members and the
+current version's envelopes. Only a device that may act on the mark evaluates
+it: one that holds the current version and whose rotation of the space has not
+been refused while the client runs (below). Other devices do not watch the
+members' account histories for the mark. These are the subscriptions of [core
+hooks](E2EE_CORE_HOOKS.md) H6.
 
 Reactions to the mark are bounded: it never triggers a rotation by itself.
 A marked space is rotated only on the occasions below, at most once per
@@ -2999,7 +3009,8 @@ mark of the current version, so a forged record causes at most one rotation
 per version it names and never an automatic loop.
 
 Required tests: a `remove-device` account successor of a member that holds
-the current version, with no change to any space table, marks the space;
+the current version, with no change to any space table, marks the space, and
+so does a `retire-recovery-root` one, while a `rotate-keys` one does not;
 so does one separated from the envelope's account epoch by other
 successors; a raw delivery with an invalid envelope naming a superseded
 account epoch of another member marks the space, and the next encrypted
@@ -4840,6 +4851,14 @@ Limits:
   substitutes keys pass the approval code for that one approval. Where the
   protection is bound to the device, a copy opens nothing and answers none
   (§2.5, §6.1).
+- **Older clients show another approval code.** Releases before the code
+  covered the approver's signing key (§2.5) compute it without that key. An
+  approval between such a device and a newer one shows two different codes,
+  and is refused as a substitution would be; both devices must update.
+- **Older clients do not rotate for a retired recovery root.** Releases
+  before the mark covered `retire-recovery-root` (§3.5) do not rotate a space
+  for one. If every updater of a space runs such a release, the space is not
+  rotated for that retirement until one updates.
 - **Older clients may miss a removal.** A client that cannot read a
   member's account history (a newer format) does not rotate when that
   member's device is removed, and does not deliver to it (§3.4). Clients
@@ -4851,10 +4870,6 @@ Limits:
   newest key it holds; a held key neither permits nor forbids a write
   (§5.1). If that successor rotated the key away from a removed member, the
   removed member may read the content such a client writes until the client
-- **Older clients show another approval code.** Releases before the code
-  covered the approver's signing key (§2.5) compute it without that key. An
-  approval between such a device and a newer one shows two different codes,
-  and is refused as a substitution would be; both devices must update.
   updates.
 - **Removal is detected from member rows; rotation is lazy.** Deleting a
   member's rows marks the space as needing rotation (§3.5); no `rotate`
@@ -4878,7 +4893,8 @@ Limits:
   rotation retires every recovery root the removed device registered or used
   to recover. For an externally authenticated account, if the device may
   have copied a different recovery secret, retire that root separately and
-  register a new secret (§2.8, §2.9). See the
+  register a new secret (§2.8, §2.9); the retirement marks the account's
+  spaces, as the removal does (§3.5). See the
   [device-removal test](../../jazz-e2ee/tests/protocol_account.rs#L1379-L1454).
   For a device account the recovery secret is the account
   secret, which is the account (§2.9, §2.11): removing a device does not lock

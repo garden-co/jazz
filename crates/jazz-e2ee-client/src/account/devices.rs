@@ -581,16 +581,18 @@ impl E2eeClient {
         self.rotate_account(db, RotationTarget::RemoveDevice(device_id.to_owned()))
             .await?;
         self.ensure_account(db).await?;
-        self.mark_after_device_removal(db).await;
+        self.mark_after_removal(db).await;
         Ok(())
     }
 
     /// Retires the recovery root `root_id` in an account rotation (protocol
-    /// §2.8, §2.9).
+    /// §2.8, §2.9), then marks the spaces a holder of its secret could open,
+    /// as [`E2eeClient::remove_device`] does for a removed device.
     pub async fn retire_recovery_root(&self, db: &Db, root_id: &str) -> Result<(), ClientError> {
         self.rotate_account(db, RotationTarget::RetireRecoveryRoot(root_id.to_owned()))
             .await?;
         self.ensure_account(db).await?;
+        self.mark_after_removal(db).await;
         Ok(())
     }
 
@@ -769,7 +771,7 @@ impl E2eeClient {
                 if let Err(error) = self.ensure_account(db).await {
                     return (outcomes, Err(error));
                 }
-                self.mark_after_device_removal(db).await;
+                self.mark_after_removal(db).await;
             }
         }
     }

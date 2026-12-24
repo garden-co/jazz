@@ -871,7 +871,7 @@ fn removing_a_device_of_a_holder_marks_the_space() {
     assert_eq!(mark.superseded[0].envelope.account_id, BOB);
     assert_eq!(mark.superseded[0].envelope.source, EnvelopeSource::Delivery);
     assert_eq!(mark.superseded[0].successor_id, removal);
-    assert_eq!(mark.superseded[0].removed_device_id, phone.id);
+    assert_eq!(mark.superseded[0].target_id, phone.id);
 
     world.rotate(ALICE);
     assert!(!mark_of(&world).needs_rotation(), "a rotation clears it");
@@ -886,6 +886,32 @@ fn a_removal_separated_by_other_successors_marks_the_space() {
     let phone = world.approve_device(BOB);
     world.deliver(ALICE, BOB, &v0);
     world.with_account(BOB, |entry, rng| {
+        let device = entry.device.clone();
+        entry
+            .ledger
+            .rotate(&entry.env, &device, RotationTarget::RotateKeys, rng);
+    });
+    assert!(
+        !mark_of(&world).needs_rotation(),
+        "a `rotate-keys` successor removes nobody"
+    );
+    let removal = world.remove_device(BOB, &phone.id);
+    let mark = mark_of(&world);
+    assert!(mark.needs_rotation());
+    assert_eq!(mark.superseded[0].successor_id, removal);
+}
+
+/// A `retire-recovery-root` account successor of a member holding the
+/// current version marks the space (§3.5): whoever holds the retired root's
+/// secret can open the account's keys up to it. Registering the root alone
+/// does not, a rotation clears the mark, and one made after the retirement
+/// is not marked by it.
+#[test]
+fn retiring_a_recovery_root_of_a_holder_marks_the_space() {
+    let mut world = space(17, &[ALICE, BOB]);
+    let v0 = world.current();
+    world.deliver(ALICE, BOB, &v0);
+    let root = world.with_account(BOB, |entry, rng| {
         let recovery = RecoveryKeys::derive(
             &RecoverySecret::from_bytes([7; 32]),
             &entry.env.application(),
@@ -893,24 +919,30 @@ fn a_removal_separated_by_other_successors_marks_the_space() {
         )
         .unwrap();
         let device = entry.device.clone();
-        let root = entry
+        entry
             .ledger
-            .register_recovery(&entry.env, &device, &recovery, rng);
-        entry.ledger.rotate(
-            &entry.env,
-            &device,
-            RotationTarget::RetireRecoveryRoot(root.id),
-            rng,
-        );
+            .register_recovery(&entry.env, &device, &recovery, rng)
     });
-    assert!(
-        !mark_of(&world).needs_rotation(),
-        "a retirement removes nobody"
-    );
-    let removal = world.remove_device(BOB, &phone.id);
+    assert!(!mark_of(&world).needs_rotation());
+
+    let space_rows = world.space.clone();
+    let retirement = world.with_account(BOB, |entry, rng| {
+        let device = entry.device.clone();
+        let target = RotationTarget::RetireRecoveryRoot(root.id.clone());
+        let (_, rotation) = entry.ledger.rotate(&entry.env, &device, target, rng);
+        rotation.public.columns.id
+    });
+    assert_eq!(world.space, space_rows);
     let mark = mark_of(&world);
     assert!(mark.needs_rotation());
-    assert_eq!(mark.superseded[0].successor_id, removal);
+    assert!(mark.former_members.is_empty());
+    assert_eq!(mark.superseded.len(), 1);
+    assert_eq!(mark.superseded[0].envelope.account_id, BOB);
+    assert_eq!(mark.superseded[0].successor_id, retirement);
+    assert_eq!(mark.superseded[0].target_id, root.id);
+
+    world.rotate(ALICE);
+    assert!(!mark_of(&world).needs_rotation(), "a rotation clears it");
 }
 
 /// A raw delivery with an invalid envelope that names the current version
@@ -2195,7 +2227,7 @@ fn a_removal_before_a_reset_keeps_the_mark() {
     assert_eq!(mark.superseded.len(), 1);
     assert_eq!(mark.superseded[0].envelope.account_id, BOB);
     assert_eq!(mark.superseded[0].successor_id, removal);
-    assert_eq!(mark.superseded[0].removed_device_id, phone.id);
+    assert_eq!(mark.superseded[0].target_id, phone.id);
 
     let mut world = space(61, &[ALICE, BOB]);
     let v0 = world.current();
