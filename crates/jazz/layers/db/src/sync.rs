@@ -23684,7 +23684,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 })
                 .collect()
         };
-        let echoable = echoable(&ops, &by_row, &rows, &on, &previous, &merged);
+        let mut echoable = echoable(&ops, &by_row, &rows, &on, &previous, &merged);
+        // A row written without naming its branch ships whole: its writer may
+        // hold it under another key.
+        echoable.retain(|Echoable { row, .. }| {
+            let (table, id, _) = row;
+            let branched =
+                (active_schema.by_stored(table)).is_some_and(|t| !t.branch_by.is_empty());
+            let named = |indexes: &Vec<usize>| indexes.iter().all(|&i| ops[i].names_branch());
+            !branched || by_row.get(&(table.clone(), *id)).is_some_and(named)
+        });
         self.notify().await;
         Ok((rows, echoable))
     }

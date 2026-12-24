@@ -11088,22 +11088,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
         }
-        // A replicated insert from a version without a branch column keys
-        // its row by that column's immutable default (INV-BVIEW-19).
-        if write.stored_names {
-            for column in &table.branch_by {
-                if !cells.contains_key(column)
-                    && let Some(default) = table.column(column).and_then(|c| c.default.clone())
-                {
-                    cells.insert(column.clone(), default);
-                }
+        // An insert that names no branch, or comes from a version without
+        // the branch column, keys its row by that column's immutable default
+        // (INV-BVIEW-19).
+        let as_named = table.row_branch_key(&cells);
+        for column in &table.branch_by {
+            if !cells.contains_key(column)
+                && let Some(default) = table.column(column).and_then(|c| c.default.clone())
+            {
+                cells.insert(column.clone(), default);
             }
         }
         let key = table.row_branch_key(&cells);
         let row = row_id.unwrap_or_else(|| self.ids.borrow_mut().next_row_id());
         let cells = self.merged_cells(table, row, None, None, cells).await?;
         self.refuse_withheld(table, row, &key).await?;
-        match self.existing_state(&table.stored, row, &key).await? {
+        let mut held = self.existing_state(&table.stored, row, &key).await?;
+        // A create that left a branch column out used to be stored without
+        // its default: that is this row still, not another of the same id.
+        if held.is_none() && as_named != key {
+            held = self.existing_state(&table.stored, row, &as_named).await?;
+        }
+        match held {
             Some((_, true, true)) => return Err(row_erased(&table_name.to_string(), row)),
             Some((_, true, false)) => return Err(row_already_deleted(row)),
             Some((_, false, _)) => return Err(row_already_exists(row)),
@@ -12341,6 +12347,20 @@ pub(crate) enum StagedOp {
         RestoreOptions,
     ),
     Move(String, BranchSelector, BranchSelector, RowUuid),
+}
+
+impl StagedOp {
+    /// Whether the write names the branch it is of.
+    pub(crate) fn names_branch(&self) -> bool {
+        match self {
+            StagedOp::Insert(.., opts) => opts.target != ExactWriteTarget::Root,
+            StagedOp::Restore(.., opts) => opts.target != ExactWriteTarget::Root,
+            StagedOp::Update(.., opts) => opts.target != WriteTarget::Root,
+            StagedOp::Upsert(.., opts) => opts.target != WriteTarget::Root,
+            StagedOp::Delete(.., opts) => opts.target != WriteTarget::Root,
+            StagedOp::Move(..) => true,
+        }
+    }
 }
 
 impl<Driver: SqlConnection + Send> Db<Driver> {
