@@ -11933,6 +11933,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(None);
         }
+        let owner_schema = self.owner();
+        // The read's own table, by its stored name. The query names it as
+        // the reader's version does. The owner's schema stays the one this
+        // store opened with, where a table a later version introduced or
+        // renamed has no such name, or another table has it.
+        let root = prepared
+            .source_schema(&owner_schema)
+            .stored_table(&query.table)?
+            .to_owned();
         // Membership inputs: every table the read and its policies read
         // (its own included: a filter or policy may read other rows of
         // it), and the supporting tables with their policies' inputs.
@@ -11944,7 +11953,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )?;
         // The policies that govern the read: a pinned session's bundle's,
         // as `read_dependencies_in` takes them.
-        let owner_schema = self.owner();
         let policies = prepared
             .schema
             .as_ref()
@@ -11982,7 +11990,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // otherwise it opens fresh. A row of its own table changed since
         // ships as changed, or is judged again below as any resume does.
         if read.cut.is_some() {
-            let root = self.owner().table(&query.table)?.stored.clone();
             let mut judged: BTreeSet<String> = inputs
                 .iter()
                 .filter(|table| **table != root)
@@ -12083,13 +12090,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // a table it reads besides cannot be told apart, so the read opens
         // fresh.
         let mut merged = HashSet::new();
-        let root = self
-            .owner()
-            .table(&query.table)
-            .map(|table| table.stored.clone())
-            .ok();
         for (table, row) in self.merged_since(since).await? {
-            if Some(&table) == root.as_ref() {
+            if table == root {
                 merged.insert(row);
             } else if inputs.contains(&table) {
                 return Ok(None);
