@@ -9921,7 +9921,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .await?;
             }
         }
-        crate::ix::chunks_arrived(&self.conn).await?;
+        self.index_arrived().await?;
         let parked = self
             .sessions
             .borrow()
