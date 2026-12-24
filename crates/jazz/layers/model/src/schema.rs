@@ -208,6 +208,25 @@ impl JazzSchema {
         *self.ids.version.get_or_init(|| self.runtime.version_id())
     }
 
+    /// The version id preview builds gave this schema while they counted
+    /// its sharding rules into it, or `None` without rules. Only names the
+    /// cause when such a build's store is refused.
+    pub fn version_id_with_sharding_rules(&self) -> Option<SchemaVersionId> {
+        let rules = self
+            .tables()
+            .iter()
+            .filter_map(|table| Some((table.name.as_str(), table.sharding.as_ref()?)));
+        let mut bytes = sharding_prefix(rules);
+        if bytes.is_empty() {
+            return None;
+        }
+        bytes.extend(self.runtime.canonical_bytes());
+        Some(SchemaVersionId(uuid::Uuid::new_v5(
+            &SCHEMA_VERSION_NAMESPACE,
+            &bytes,
+        )))
+    }
+
     /// This schema with each table's single-column indexes joined with those
     /// of `other`'s table of the same name: what a store that admitted two
     /// builds of one version serves, since it keeps every index either
@@ -1165,7 +1184,8 @@ const SCHEMA_ID_DOMAIN_LATEST_ONLY: &str = "jazz-schema-latest-only-tables";
 /// `merge_fn_versions_change_hashes_only_when_pinned`.
 const SCHEMA_ID_DOMAIN_MERGE_FNS: &str = "jazz-schema-merge-fn-versions";
 
-/// Both identities prefix the original encoding only for sharded schemas.
+/// The public schema hash prefixes the original encoding only for sharded
+/// schemas; the version id leaves the rules out (SPEC 2 §2.4).
 /// Explicit tags and length-prefixed names keep the format independent of serde.
 pub(crate) fn sharding_prefix<'a>(
     rules: impl Iterator<Item = (&'a str, &'a ShardingRule)>,
@@ -1192,21 +1212,9 @@ pub(crate) fn sharding_prefix<'a>(
     bytes
 }
 
+/// Leaves out each table's sharding rule: it says where rows are kept, not
+/// what a row holds, and a build that ignores it computes the same id.
 fn canonical_schema_bytes(schema: &RuntimeSchema) -> Vec<u8> {
-    let mut bytes = sharding_prefix(
-        schema
-            .tables
-            .iter()
-            .filter_map(|table| Some((table.name.as_str(), table.sharding.as_ref()?))),
-    );
-    if bytes.is_empty() {
-        return unpartitioned_schema_bytes(schema);
-    }
-    bytes.extend(unpartitioned_schema_bytes(schema));
-    bytes
-}
-
-fn unpartitioned_schema_bytes(schema: &RuntimeSchema) -> Vec<u8> {
     let mut merge_fns = schema
         .tables
         .iter()
