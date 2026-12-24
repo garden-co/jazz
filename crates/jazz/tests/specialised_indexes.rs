@@ -1070,6 +1070,76 @@ fn a_replica_indexes_a_large_value_once_its_chunks_arrive() {
     assert_eq!(ids(&bob, &search("plans")), [1]);
 }
 
+/// A live search shows a row whose match is in a large value once its chunks
+/// arrive, as a one-shot search does, whether the row was there before, came
+/// later or changed to match; one that no longer matches leaves. Only the
+/// rows the chunks complete are checked, on the device and on a relay.
+///
+/// ```text
+/// server ──row (body chunked)──► [relay] ──► bob   live "zebra": not yet
+/// server ──chunks──────────────► [relay] ──► bob   live "zebra": the row
+/// ```
+#[test]
+fn a_live_search_shows_a_large_value_once_its_chunks_arrive() {
+    let long = |word: &str| {
+        let filler = "lorem ipsum dolor sit amet ";
+        filler.repeat(jazz::large_values::INLINE_VALUE_MAX_BYTES * 4 / filler.len()) + word
+    };
+    let cell = |body: &str| Value::Nullable(Some(Box::new(Value::String(body.into()))));
+    let put = |db: &Db, id: u8, body: &str| {
+        insert(db, id, note("Plans", Some(body), "home", &[0.0, 0.0]));
+    };
+    for relayed in [false, true] {
+        let server = authority(schema());
+        put(&server, 1, "zebra");
+        put(&server, 2, &long("zebra"));
+        put(&server, 3, &long("lion"));
+        put(&server, 4, &long("zebra"));
+        let relay = relayed.then(|| client(2, schema()));
+        let bob = client(1, schema());
+        let _links = match &relay {
+            Some(relay) => vec![search_link(relay, &server), search_link(&bob, relay)],
+            None => vec![search_link(&bob, &server)],
+        };
+        let prepared = bob.prepare_query(&search("zebra")).unwrap();
+        let mut stream = block_on(bob.subscribe(&prepared, ReadOpts::default())).unwrap();
+        let mut shown = std::collections::BTreeSet::new();
+        let mut settle = || {
+            for _ in 0..5 {
+                let clients: Vec<&Db> = relay.iter().chain([&bob]).collect();
+                pump(&server, &clients);
+            }
+            while let Some(event) = stream.try_next_event() {
+                match event {
+                    SubscriptionEvent::Delta { added, removed, .. } => {
+                        for row in removed {
+                            shown.remove(&row.row_uuid.0.as_bytes()[0]);
+                        }
+                        shown.extend(added.iter().map(|row| row.row_uuid().0.as_bytes()[0]));
+                    }
+                    SubscriptionEvent::Rejected { reason, .. } => panic!("{reason}"),
+                    SubscriptionEvent::Closed => {}
+                }
+            }
+            shown.iter().copied().collect::<Vec<u8>>()
+        };
+        assert_eq!(settle(), [1, 2, 4], "there before, relayed: {relayed}");
+        put(&server, 5, &long("zebra"));
+        assert_eq!(settle(), [1, 2, 4, 5], "came later, relayed: {relayed}");
+        update(&server, 3, "body", cell(&long("a zebra")));
+        assert_eq!(settle(), [1, 2, 3, 4, 5], "now matches, relayed: {relayed}");
+        update(&server, 4, "body", cell(&long("a lion")));
+        assert_eq!(
+            settle(),
+            [1, 2, 3, 5],
+            "matches no more, relayed: {relayed}"
+        );
+        let mut once = ids(&bob, &search("zebra"));
+        once.sort_unstable();
+        assert_eq!(once, [1, 2, 3, 5], "one-shot, relayed: {relayed}");
+    }
+}
+
 /// A live text search applies a changed row by re-checking it alone and
 /// splicing it in by `(score, id)` (SPEC 20.8): unchanged rows keep their
 /// scores and places, the changed row moves to where its new score puts

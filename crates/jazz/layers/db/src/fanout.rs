@@ -939,6 +939,9 @@ pub struct FanoutStats {
 
 #[derive(Default)]
 pub(super) struct Fanout {
+    /// Rows a specialised index holds whole since chunks arrived, by stored
+    /// table, for live searches to check again ([`Store::index_arrived`]).
+    reindexed: BTreeMap<String, BTreeSet<RowUuid>>,
     next: u64,
     groups: HashMap<u64, Rc<GroupSlot>>,
     by_key: HashMap<GroupKey, u64>,
@@ -3318,8 +3321,44 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Some(Ok(keys))
     }
 
-    /// Re-run every result that waited for large-value chunks.
+    /// Chunks arrived: index the rows that waited for them by their whole
+    /// values. The live searches of their tables check them again at the
+    /// next [`Self::retry_awaiting`].
+    pub(super) async fn index_arrived(&self) -> Result<(), Error> {
+        let whole = crate::ix::chunks_arrived(&self.conn).await?;
+        let mut fan = self.fan.borrow_mut();
+        for (table, rows) in whole {
+            fan.reindexed.entry(table).or_default().extend(rows);
+        }
+        Ok(())
+    }
+
+    /// Re-check the rows indexed again ([`Self::index_arrived`]) in the live
+    /// searches of their tables: no write told of them.
+    async fn recheck_reindexed(&self) {
+        let reindexed = std::mem::take(&mut self.fan.borrow_mut().reindexed);
+        if reindexed.is_empty() {
+            return;
+        }
+        let groups: Vec<_> = self.fan.borrow().groups.values().cloned().collect();
+        for handle in groups {
+            let mut group = handle.edit();
+            if group.awaiting
+                || !group.opened
+                || crate::ix::search_of(&group.prepared.query).is_none()
+            {
+                continue;
+            }
+            if let Some(ids) = reindexed.get(&*group.root) {
+                self.refresh_group(&mut group, Some(ids)).await;
+            }
+        }
+    }
+
+    /// Re-run every result that waited for large-value chunks, and re-check
+    /// the live searches that chunks complete a row for.
     pub(super) async fn retry_awaiting(&self) {
+        self.recheck_reindexed().await;
         let awaiting: Vec<_> = self
             .fan
             .borrow()

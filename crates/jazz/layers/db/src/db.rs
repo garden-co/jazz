@@ -3563,7 +3563,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         chunks.landed(wanted);
         let inner = self.inner.without_overlay();
-        if let Err(error) = crate::ix::chunks_arrived(&inner.conn).await {
+        if let Err(error) = inner.index_arrived().await {
             first.get_or_insert(error);
         }
         inner.retry_awaiting().await;

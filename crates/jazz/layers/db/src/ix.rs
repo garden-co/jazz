@@ -973,29 +973,63 @@ async fn write_row<Driver: SqlConnection>(
 }
 
 /// Chunks arrived on this replica: every row indexed while one of its
-/// values was missing them is queued again, so it is indexed by its whole
-/// value (`INV-IX-1`). One still missing some is recorded again.
-pub(crate) async fn chunks_arrived<Driver: SqlConnection>(
+/// values was missing them is indexed again, by its whole value
+/// (`INV-IX-1`). One still missing some is recorded again. Returns the rows
+/// that are whole now, by stored table: what searches find them by changed,
+/// though the rows did not.
+pub(crate) async fn chunks_arrived<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
-) -> Result<(), Error> {
+) -> Result<BTreeMap<String, BTreeSet<crate::ids::RowUuid>>, Error> {
+    let mut whole = BTreeMap::<String, BTreeSet<_>>::new();
     if maintained(conn.key()).is_none() {
-        return Ok(());
+        return Ok(whole);
     }
-    let any: bool = conn
-        .cached_row(
-            "SELECT EXISTS (SELECT 1 FROM _jazz_ix_incomplete)",
-            [],
-            |r| r.get(0),
+    let before = incomplete(conn).await?;
+    if before.is_empty() {
+        return Ok(whole);
+    }
+    conn.scope("jazz_ix_chunks", async |conn| {
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO _jazz_ix_dirty (tbl, rid) SELECT tbl, rid FROM _jazz_ix_incomplete; \
+             DELETE FROM _jazz_ix_incomplete;",
         )
         .await
         .map_err(storage)?;
-    if !any {
-        return Ok(());
+        drain(conn).await
+    })
+    .await?;
+    let still = incomplete(conn).await?;
+    for (tbl, rid) in before.difference(&still) {
+        let id: Option<Vec<u8>> = conn
+            .cached_row(
+                &format!("SELECT id FROM {} WHERE rid = ?1", quote(tbl)),
+                [*rid],
+                |r| r.get(0),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        if let Some(id) = id.and_then(|id| <[u8; 16]>::try_from(id).ok()) {
+            whole
+                .entry(tbl.clone())
+                .or_default()
+                .insert(crate::ids::RowUuid::from_bytes(id));
+        }
     }
-    conn.execute_batch(
-        "INSERT OR IGNORE INTO _jazz_ix_dirty (tbl, rid) SELECT tbl, rid FROM _jazz_ix_incomplete; \
-         DELETE FROM _jazz_ix_incomplete;",
-    )
+    Ok(whole)
+}
+
+/// The rows indexed without a value whose chunks are missing.
+async fn incomplete<Driver: SqlConnection>(
+    conn: &Storage<Driver>,
+) -> Result<BTreeSet<(String, i64)>, Error> {
+    async {
+        conn.prepare("SELECT tbl, rid FROM _jazz_ix_incomplete", true)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .await?
+            .collect()
+            .await
+    }
     .await
     .map_err(storage)
 }
