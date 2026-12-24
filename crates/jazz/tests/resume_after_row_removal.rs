@@ -359,7 +359,8 @@ fn a_read_follows_a_removed_version_of_the_row_that_kept_another_out() {
 
 /// `lists` and their `items(list, name)`, an item listed while a row of
 /// `shown(item)` names it. The row for item 1 is erased, at once or after it
-/// was deleted, or names item 3 and has its history truncated, while Alice is offline or between two reads.
+/// was deleted, or names item 3 and has its history truncated, while Alice's
+/// live list is offline.
 /// Item 1 then leaves its list, and the other items of the list stay, also
 /// when her list last settled with an earlier release.
 ///
@@ -402,14 +403,7 @@ fn an_included_row_leaves_its_list_when_the_row_that_listed_it_is_removed() {
     let query = Query::from("lists").array_subquery(items.order_by("name", OrderDirection::Asc));
 
     for how in ["erased", "deleted, erased", "moved"] {
-        for (live, earlier, claimed) in [
-            (false, false, true),
-            (true, false, true),
-            (false, true, true),
-            (true, true, true),
-            (false, true, false),
-            (true, true, false),
-        ] {
+        for (earlier, claimed) in [(false, true), (true, true), (true, false)] {
             let server = open(0, AuthorSubject::SYSTEM);
             block_on(server.set_authority()).unwrap();
             let put = |table: &str, row, cells: BTreeMap<String, Value>| {
@@ -467,12 +461,7 @@ fn an_included_row_leaves_its_list_when_the_row_that_listed_it_is_removed() {
                 }
                 settle();
             };
-            if live {
-                client.live_across(&query, change);
-            } else {
-                change();
-                client.read(&query);
-            }
+            client.live_across(&query, change);
             let after: &[&str] = if how == "moved" {
                 &["i2", "i3"]
             } else {
@@ -481,7 +470,7 @@ fn an_included_row_leaves_its_list_when_the_row_that_listed_it_is_removed() {
             assert_eq!(
                 client.items(&query),
                 after,
-                "{how}, live {live}, earlier {earlier}, claims {claimed}"
+                "{how}, earlier {earlier}, claims {claimed}"
             );
         }
     }

@@ -5026,13 +5026,19 @@ struct Resume {
     /// holds cannot be told: every row ships, as to a client that
     /// opens fresh.
     whole: bool,
+    /// A one-time read after a table that decides access changed: telling
+    /// what the client holds by the access of `since` costs more than sending
+    /// it. The read answers in full, as a fresh one, and evicts the related
+    /// rows whose access changed ([`Store::lost_since`]).
+    afresh: bool,
 }
 
 impl Resume {
     /// Whether the client holds the version `at` of a result row: the row
     /// was in the result as of `since`, and nothing changed it since.
     fn held(&self, row: RowUuid, at: Pos) -> bool {
-        at <= Pos::at(self.since)
+        !self.afresh
+            && at <= Pos::at(self.since)
             && !self.merged.contains(&row)
             && self.prior.as_ref().is_none_or(|prior| prior.contains(&row))
     }
@@ -5081,6 +5087,8 @@ pub(crate) struct Settled<'a> {
     then: Option<&'a Then>,
     /// By a release whose results may lack rows (see [`read_context_v1`]).
     v1: bool,
+    /// For a one-time read, which may answer in full ([`Resume::afresh`]).
+    once: bool,
 }
 
 pub(crate) struct Then {
@@ -5117,10 +5125,21 @@ struct Follow<'w> {
     /// inputs changed: the client may hold them, so each ships its
     /// eviction.
     gone: &'w mut Vec<RowKey>,
+    /// The unreadable rows of a read that answers in full
+    /// ([`Resume::afresh`]), which evicts those [`Store::lost_since`] tells.
+    denied: Option<Denied>,
     /// The deepest support each key was followed with in this traversal, by
     /// whether the visit diffed against a resume floor (see
     /// [`Store::follow_value`]).
     followed: &'w mut HashMap<(NestedKind, u64, bool), usize>,
+}
+
+/// Rows a walk found unreadable, each with the rows it was reached through.
+#[derive(Default)]
+struct Denied {
+    rows: Vec<(RowKey, Rc<[(RowKey, Pos)]>)>,
+    /// The rows the walk is below, from the result's row down.
+    path: Vec<(RowKey, Pos)>,
 }
 
 /// A touched row the reader may read by its own read rule, judged on its
@@ -7103,6 +7122,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<(), Error> {
         // The keys below are reached through this row (see [`Reached`]).
         let from = follow.watch.row(&image.table, image.id);
+        if let Some(denied) = &mut follow.denied {
+            let row = RowUuid::from_bytes(image.id);
+            let row = (image.table.clone(), row, image.key.clone());
+            denied.path.push((row, image.at));
+        }
         for item in support {
             let (table, column, values, nested, policy_depth, contains) = match item {
                 Support::Reach {
@@ -7248,6 +7272,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 )
                 .await?;
             }
+        }
+        if let Some(denied) = &mut follow.denied {
+            denied.path.pop();
         }
         Ok(())
     }
@@ -7612,7 +7639,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             if !can {
                 // Access may have ended while the client was away.
-                if floor.is_some_and(|floor| floor.diff) {
+                if let Some(denied) = &mut follow.denied {
+                    let row = (table.to_owned(), row, found.key.clone());
+                    denied.rows.push((row, denied.path.as_slice().into()));
+                } else if floor.is_some_and(|floor| floor.diff) {
                     follow.gone.push((table.to_owned(), row, found.key.clone()));
                 }
                 continue;
@@ -7711,7 +7741,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         .keep(follow.owner, reach.edges, row, &found.key, can);
                 }
                 if !can {
-                    if floor.is_some_and(|floor| floor.diff) {
+                    if let Some(denied) = &mut follow.denied {
+                        let row = (reach.edges.to_owned(), row, found.key.clone());
+                        denied.rows.push((row, denied.path.as_slice().into()));
+                    } else if floor.is_some_and(|floor| floor.diff) {
                         follow
                             .gone
                             .push((reach.edges.to_owned(), row, found.key.clone()));
@@ -8069,6 +8102,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             watch: follow.watch,
             held: follow.held,
             gone: &mut gone,
+            denied: None,
             followed: follow.followed,
         };
         for support in nested {
@@ -10096,6 +10130,10 @@ impl<Driver: SqlConnection + Send> Drop for PendingFetch<'_, Driver> {
 
 type RowKey = (String, RowUuid, Vec<u8>);
 
+/// How many times a one-time read that answers in full may look at a changed
+/// access row to tell which rows to evict ([`Store::lost_since`]).
+const MAX_LOST_LOOKUPS: usize = 2_000;
+
 fn encode<T: Serialize>(value: &T) -> Vec<u8> {
     postcard::to_allocvec(value).expect("encode sync state")
 }
@@ -12086,6 +12124,110 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(false)
     }
 
+    /// Whether a row that decides what `author` may read of `inputs`, by one
+    /// of `schemas`, was written after `since`. A version that only truncated
+    /// its row's history counts while versions of then are `lost`: a change
+    /// may be among them.
+    async fn access_moved(
+        &self,
+        schemas: &[&Schema],
+        inputs: &BTreeSet<String>,
+        author: AuthorSubject,
+        (since, lost): (u64, bool),
+    ) -> Result<bool, Error> {
+        let mut access = BTreeSet::new();
+        for schema in schemas {
+            for table in inputs {
+                if schema.by_stored(table).is_some() {
+                    access.extend(self.access_tables(schema, table, author)?);
+                }
+            }
+        }
+        for table in &access {
+            if self.owner().by_stored(table).is_none() {
+                return Ok(true);
+            }
+            let truncated = STATE_HISTORY_DROPPED | STATE_NO_CONTENT;
+            let newer = match lost {
+                true => "_clock > ?1".to_owned(),
+                false => format!("_clock > ?1 AND _state <> {truncated}"),
+            };
+            let sql = format!("SELECT 1 FROM {} WHERE {newer} LIMIT 1", quote(table));
+            let newer: Option<i64> = self
+                .conn
+                .cached_row(&sql, [since as i64], |r| r.get(0))
+                .await
+                .optional()
+                .map_err(storage)?;
+            if newer.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Of the related rows `denied`, unreadable now, those the replica may
+    /// hold: as of `resume`'s position the reader could read the row, and each
+    /// it was reached through as it still is.
+    ///
+    /// Judging a row by the access of then can walk every access row changed
+    /// since. Past [`MAX_LOST_LOOKUPS`] of those walks' steps, the read
+    /// answers as a fresh one.
+    async fn lost_since(
+        &self,
+        denied: Denied,
+        resume: &Resume,
+        policies: &Schema,
+        author: AuthorSubject,
+    ) -> Result<Vec<RowKey>, Error> {
+        let since = Pos::at(resume.since);
+        let mut denied = denied.rows;
+        denied.retain(|(_, path)| path.iter().all(|(_, at)| *at <= since));
+        let mut ids: BTreeMap<&str, BTreeSet<[u8; 16]>> = BTreeMap::new();
+        for (row, path) in &denied {
+            for (table, row, _) in path.iter().map(|(row, _)| row).chain([row]) {
+                ids.entry(table).or_default().insert(*row.0.as_bytes());
+            }
+        }
+        let policies = resume.then.as_deref().unwrap_or(policies);
+        // That version of the app may lack a table: it read no row of it.
+        ids.retain(|table, _| policies.by_stored(table).is_some());
+        let mut left = MAX_LOST_LOOKUPS;
+        for (table, ids) in &ids {
+            for access in self.access_tables(policies, table, author)? {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM {} WHERE _clock > ?1 LIMIT ?2)",
+                    quote(&access)
+                );
+                let bounds = [resume.since as i64, left as i64 + 1];
+                let changed: i64 = self
+                    .conn
+                    .cached_row(&sql, bounds, |r| r.get(0))
+                    .await
+                    .map_err(storage)?;
+                match left.checked_sub(changed as usize * ids.len()) {
+                    Some(rest) => left = rest,
+                    None => return Ok(Vec::new()),
+                }
+            }
+        }
+        let mut could = HashSet::new();
+        for (table, ids) in ids {
+            let readable = self
+                .readable_as_of(table, &ids, resume.since, (policies, author))
+                .await?;
+            could.extend(
+                readable
+                    .into_iter()
+                    .map(|(row, key)| (table.to_owned(), row, key)),
+            );
+        }
+        denied.retain(|(row, path)| {
+            could.contains(row) && path.iter().all(|(row, _)| could.contains(row))
+        });
+        Ok(denied.into_iter().map(|(row, _)| row).collect())
+    }
+
     /// How a subscription resuming from `since` opens (see [`Resume`]):
     /// `None` opens it fresh, shipping the whole result.
     ///
@@ -12120,7 +12262,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         support: &[Support],
         settled: Settled<'_>,
     ) -> Result<Option<Resume>, Error> {
-        let Settled { since, then, v1 } = settled;
+        let Settled {
+            since,
+            then,
+            v1,
+            once,
+        } = settled;
         if self.e2ee_hooks().is_some() {
             return Ok(None);
         }
@@ -12285,6 +12432,32 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if moved && inputs.iter().any(|table| self.latest_only(table)) {
             return Ok(None);
         }
+        if once
+            && moved
+            && read.cut.is_none()
+            && let Some(author) = identity
+        {
+            let mut schemas = vec![policies];
+            schemas.extend(then.map(|then| then.policies.policy_schema()));
+            if self
+                .access_moved(&schemas, &inputs, author, (since, lost))
+                .await?
+            {
+                // With a version of then missing, the read opens fresh.
+                if lost {
+                    return Ok(None);
+                }
+                return Ok(Some(Resume {
+                    since,
+                    prior: None,
+                    prior_copies: None,
+                    then: then.map(|then| then.policies.clone()),
+                    merged: HashSet::new(),
+                    whole: true,
+                    afresh: true,
+                }));
+            }
+        }
         let mut prior_copies = None;
         let prior = if moved {
             let read = ReadSpec {
@@ -12362,6 +12535,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             then: then.map(|then| then.policies.clone()),
             merged,
             whole,
+            afresh: false,
         }))
     }
 
@@ -19751,6 +19925,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             watch: &mut watch,
                             held: &mut held_rows,
                             gone: &mut gone,
+                            denied: None,
                             followed: &mut followed,
                         };
                         // A shipped row may point at rows the client never had:
@@ -21278,6 +21453,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 since: since.through,
                                 then: then.as_ref(),
                                 v1,
+                                once: false,
                             },
                         )
                         .await?;
@@ -21709,6 +21885,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         since: since.through,
                                         then: then.as_ref(),
                                         v1,
+                                        once: true,
                                     },
                                 )
                                 .await?
@@ -21929,6 +22106,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     watch: &mut watch,
                     held: &mut held,
                     gone: &mut gone,
+                    denied: (resume.as_ref().is_some_and(|resume| resume.afresh))
+                        .then(Denied::default),
                     followed: &mut followed,
                 };
                 for image in &images {
@@ -21946,6 +22125,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .follow_support(&support, image, floor, &mut follow)
                         .await?;
                 }
+                let denied = follow.denied.take();
                 if resume.as_ref().is_some_and(|resume| !resume.whole) {
                     images.retain(|image| !unchanged.contains(&RowUuid::from_bytes(image.id)));
                 }
@@ -21958,6 +22138,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 images.extend(extra.into_iter().filter(|image| {
                     shipped.insert((image.table.clone(), image.id, image.key.clone(), image.at))
                 }));
+                if let Some((denied, author)) = denied.zip(policy)
+                    && let Some(resume) = &resume
+                {
+                    let policies = inner.session_policies(index);
+                    gone = inner.lost_since(denied, resume, &policies, author).await?;
+                }
                 // A dependency may have lost access since the checkpoint.
                 // Send that correction before acknowledging completeness.
                 let mut lost = Vec::new();
