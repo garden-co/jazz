@@ -5,6 +5,8 @@
  */
 import { PostcardReader, PostcardWriter } from "../runtime/native-runtime/native-codec.js";
 
+/** Thin reads run on the server, which applies m.require before sending results. */
+export const FEATURE_NULL_DEFAULTS = 1 << 24;
 /** `FEATURE_THIN_RESULTS` in `crates/jazz/layers/protocol/src/wire.rs`. */
 export const FEATURE_THIN_RESULTS = 1 << 10;
 /** `FEATURE_THIN_VIEW_PARTIAL_UPDATES`: the server serves

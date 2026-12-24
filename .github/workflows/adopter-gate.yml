@@ -393,15 +393,20 @@ jobs:
           }
         run: |
           mkdir -p results/provenance; out=results/provenance/provenance.txt; m="$RUNNER_TEMP/release-manifest"
-          # Wait for the artifacts run to finish (up to 45 min, polled every 30 s): its manifest is uploaded last, and
-          # a queued run can finish long after this gate (RC 45312279311). Then it must have succeeded, and have one.
-          end=$(( $(date +%s) + 45 * 60 ))
-          until [ "$(gh run view "$RUN" -R "$GITHUB_REPOSITORY" --json status --jq .status 2>/dev/null)" = completed ]; do
-            [ "$(date +%s)" -ge $end ] && { echo "FAIL provenance: artifacts run $RUN hasn't finished after 45 min, so its release-manifest can't be checked" > "$out"; cat "$out"; exit 0; }
-            sleep 30
-          done
-          conclusion=$(gh run view "$RUN" -R "$GITHUB_REPOSITORY" --json conclusion --jq .conclusion)
-          [ "$conclusion" = success ] || { echo "FAIL provenance: artifacts run $RUN ended $conclusion" > "$out"; cat "$out"; exit 0; }
+          # A release candidate that found no artifacts builds them itself, so the artifacts run is this one, which can't
+          # finish before this job. Its build has already succeeded (release-candidate.yml's `artifacts` job requires
+          # it), manifest included, so only the wait is skipped: the manifest must still exist and name the commit.
+          if [ "$RUN" != "$GITHUB_RUN_ID" ]; then
+            # Wait for the artifacts run to finish (up to 45 min, polled every 30 s): its manifest is uploaded last, and
+            # a queued run can finish long after this gate (RC 45312279311). Then it must have succeeded, and have one.
+            end=$(( $(date +%s) + 45 * 60 ))
+            until [ "$(gh run view "$RUN" -R "$GITHUB_REPOSITORY" --json status --jq .status 2>/dev/null)" = completed ]; do
+              [ "$(date +%s)" -ge $end ] && { echo "FAIL provenance: artifacts run $RUN hasn't finished after 45 min, so its release-manifest can't be checked" > "$out"; cat "$out"; exit 0; }
+              sleep 30
+            done
+            conclusion=$(gh run view "$RUN" -R "$GITHUB_REPOSITORY" --json conclusion --jq .conclusion)
+            [ "$conclusion" = success ] || { echo "FAIL provenance: artifacts run $RUN ended $conclusion" > "$out"; cat "$out"; exit 0; }
+          fi
           for i in 1 2 3; do timeout 60 gh run download "$RUN" -R "$GITHUB_REPOSITORY" -n release-manifest -D "$m" 2>/dev/null && break; rm -rf "$m"; sleep $((i * 10)); done
           [ -f "$m/manifest.json" ] || { echo "FAIL provenance: artifacts run $RUN succeeded without a downloadable release-manifest" > "$out"; cat "$out"; exit 0; }
           sha=$(node -p 'require(process.argv[1]).sha' "$m/manifest.json")

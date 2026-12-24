@@ -2219,8 +2219,8 @@ impl<'a> Ctx<'a> {
         let ids = self.bind(ids);
         let source = self.source(table)?;
         let sql = format!(
-            "SELECT t.id, t.{} FROM {source} AS t WHERE t.id IN (SELECT unhex(value) FROM json_each({ids}))",
-            quote(&column.stored)
+            "SELECT t.id, {} FROM {source} AS t WHERE t.id IN (SELECT unhex(value) FROM json_each({ids}))",
+            column.read_sql(format!("t.{}", quote(&column.stored)))
         );
         Ok((
             CellRead {
@@ -2248,8 +2248,8 @@ impl<'a> Ctx<'a> {
         let source = self.source(table)?;
         let id = self.bind(Sql::Blob(id.0.as_bytes().to_vec()));
         let sql = format!(
-            "SELECT t.{} FROM {source} AS t WHERE t.id = {id}",
-            quote(&column.stored)
+            "SELECT {} FROM {source} AS t WHERE t.id = {id}",
+            column.read_sql(format!("t.{}", quote(&column.stored)))
         );
         Ok(CellRead {
             sql,
@@ -3578,7 +3578,13 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn resolve(&self, rel: &Rel, column: &RelationColumnRef) -> Result<String, Error> {
+    // Resolve the source before rendering SQL. A column with a migration
+    // default renders as IFNULL(...), so its SQL need not start with the alias.
+    fn relation_source<'r>(
+        &self,
+        rel: &'r Rel,
+        column: &RelationColumnRef,
+    ) -> Result<&'r Src, Error> {
         let has = |src: &Src| match &src.table {
             Some(table) => self.schema.tables[table].has_column(&column.column),
             None => column.column == "id",
@@ -3597,6 +3603,15 @@ impl<'a> Ctx<'a> {
                 "relation column {column:?} does not exist"
             )));
         }
+        Ok(src)
+    }
+
+    fn resolve(&self, rel: &Rel, column: &RelationColumnRef) -> Result<String, Error> {
+        let src = self.relation_source(rel, column)?;
+        self.relation_sql(src, column)
+    }
+
+    fn relation_sql(&self, src: &Src, column: &RelationColumnRef) -> Result<String, Error> {
         Ok(match &src.table {
             Some(table) => column_sql(&self.schema.tables[table], &src.alias, &column.column)?,
             None if column.column == "id" => format!("{}.id", src.alias),
@@ -3606,14 +3621,9 @@ impl<'a> Ctx<'a> {
 
     /// [`Self::resolve`] as an operand.
     fn resolve_term(&self, rel: &Rel, column: &RelationColumnRef) -> Result<Term, Error> {
-        let sql = self.resolve(rel, column)?;
-        let src = rel.from.iter().find(|src| {
-            src.table.as_ref().is_some_and(|table| {
-                sql.starts_with(&format!("{}.", src.alias))
-                    && self.schema.tables[table].has_column(&column.column)
-            })
-        });
-        Ok(match src.and_then(|src| src.table.as_ref()) {
+        let src = self.relation_source(rel, column)?;
+        let sql = self.relation_sql(src, column)?;
+        Ok(match &src.table {
             Some(table) => self.large_term(&self.schema.tables[table], sql, &column.column),
             None => Term::Sql(sql),
         })
@@ -3710,14 +3720,10 @@ impl<'a> Ctx<'a> {
     /// The type of relation column `column` (nullability removed), when it
     /// resolves to a table's column.
     fn rel_column_type(&self, rel: &Rel, column: &RelationColumnRef) -> Option<ValueType> {
-        let sql = self.resolve(rel, column).ok()?;
-        rel.from.iter().find_map(|src| {
-            let table = &self.schema.tables[src.table.as_ref()?];
-            (sql.starts_with(&format!("{}.", src.alias)) && table.has_column(&column.column))
-                .then(|| table.column_type(&column.column))
-                .flatten()
-                .map(|ty| unwrap_nullable_type(ty).clone())
-        })
+        let src = self.relation_source(rel, column).ok()?;
+        self.schema.tables[src.table.as_ref()?]
+            .column_type(&column.column)
+            .map(|ty| unwrap_nullable_type(ty).clone())
     }
 
     fn rel_predicate(
@@ -4358,13 +4364,13 @@ pub(crate) fn column_sql(table: &Table, alias: &str, column: &str) -> Result<Str
     if crate::values::elided_as(column).is_some() {
         return Ok(stored_sql(alias, column));
     }
-    if table.column(column).is_none() {
+    let Some(found) = table.column(column) else {
         return Err(query_error(format!(
             "unknown column `{}.{column}`",
             table.name
         )));
-    }
-    Ok(format!("{alias}.{}", quote(table.stored_name(column))))
+    };
+    Ok(found.read_sql(format!("{alias}.{}", quote(table.stored_name(column)))))
 }
 
 /// The first deletion column a query's root selects, filters or orders by.

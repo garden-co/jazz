@@ -447,6 +447,8 @@ pub enum SessionOpenError {
     /// client predates post-quantum keys and must update
     /// ([`ENCRYPTION_UPDATE_REQUIRED`]).
     UpdateRequired,
+    /// The database has an m.require migration the peer cannot represent.
+    NullDefaultsRequired,
 }
 
 /// What a client too old for the app's encryption stage is told (E2EE
@@ -469,6 +471,7 @@ impl std::fmt::Display for SessionOpenError {
             Self::Refused(error) => write!(f, "{error}"),
             Self::Runtime(message) | Self::Busy(message) => f.write_str(message),
             Self::UpdateRequired => f.write_str(ENCRYPTION_UPDATE_REQUIRED),
+            Self::NullDefaultsRequired => f.write_str(jazz::wire::NULL_DEFAULTS_REQUIRED),
         }
     }
 }
@@ -485,16 +488,25 @@ impl SessionOpenError {
                 WireRetry::Later,
                 message.clone(),
             )),
-            Self::Refused(_) | Self::Runtime(_) | Self::UpdateRequired => None,
+            Self::Refused(_)
+            | Self::Runtime(_)
+            | Self::UpdateRequired
+            | Self::NullDefaultsRequired => None,
         }
     }
 
-    /// What every host tells a client too old for the app's encryption
-    /// stage ([`Self::UpdateRequired`]): its credential refused for
-    /// `post_quantum_required`, never retried. `None` for the other
-    /// refusals.
+    /// Both update refusals stop retries. Only the encryption refusal
+    /// concerns the credential.
     pub fn update_required(&self) -> Option<jazz::wire::WireError> {
-        matches!(self, Self::UpdateRequired).then(encryption_update_required)
+        match self {
+            Self::UpdateRequired => Some(encryption_update_required()),
+            Self::NullDefaultsRequired => Some(jazz::wire::WireError::new(
+                WireErrorCode::UnsupportedFeature,
+                WireRetry::Never,
+                self.to_string(),
+            )),
+            _ => None,
+        }
     }
 
     /// What a Durable Object host tells a client whose session was not
@@ -1784,16 +1796,18 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 crate::portable::deployment::check_stored_columns(db, kept).await
             }))
             .map_err(CatalogueApplyError::from)?;
+            ended += self.end_incompatible_sessions();
             // A new version restates every subscription in place, and a
             // sync session would ship its whole results again in one tick.
             // Ended now, before any tick serves that, its client reconnects
             // and resumes: it is sent only what changed since what it holds.
             if admits {
-                ended = self.end_sync_sessions(&schema_changed_error());
-                self.reconnects.start(ended, Instant::now());
-                if ended > 0 {
+                let reconnecting = self.end_sync_sessions(&schema_changed_error());
+                ended += reconnecting;
+                self.reconnects.start(reconnecting, Instant::now());
+                if reconnecting > 0 {
                     tracing::info!(
-                        ended,
+                        ended = reconnecting,
                         "new schema version: sync sessions reconnect and resume"
                     );
                 }
@@ -2020,6 +2034,37 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
                 self.stage_lock_checked.set(Some(checked));
             }
         }
+    }
+
+    fn admit_schema_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), SessionOpenError> {
+        if features & jazz::wire::FEATURE_NULL_DEFAULTS == 0 && self.db.requires_null_defaults() {
+            return Err(SessionOpenError::NullDefaultsRequired);
+        }
+        Ok(())
+    }
+
+    // Run immediately after admission, before a tick can process queued writes.
+    fn end_incompatible_sessions(&mut self) -> usize {
+        if !self.db.requires_null_defaults() {
+            return 0;
+        }
+        let error = SessionOpenError::NullDefaultsRequired
+            .update_required()
+            .expect("update refusal");
+        let ending: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.queues.features.get() & jazz::wire::FEATURE_NULL_DEFAULTS == 0)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in &ending {
+            let _ = self.sessions[id].output.send((Err(error.clone()), 0));
+            self.close_session(*id);
+        }
+        ending.len() + self.end_incompatible_thin_sessions(&error)
     }
 
     /// Refuses to open a sync session over a link that negotiated

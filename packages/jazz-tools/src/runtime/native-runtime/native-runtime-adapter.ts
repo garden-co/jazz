@@ -35,6 +35,7 @@ import {
   linkFailureOf,
   NO_UPLOADS,
   offlineLink,
+  stoppedLink,
   sameLinkStatus,
   sameUploadStatus,
   type LinkFailure,
@@ -2223,7 +2224,7 @@ export class NativeRuntimeAdapter implements Runtime {
         if (this.serverTransportErrorRetrying) return offlineLink("network");
         return isAuthorityChangedError(this.serverTransportError)
           ? offlineLink("authority-changed", false)
-          : offlineLink("stopped");
+          : stoppedLink(this.serverTransportError.message);
       }
       return CONNECTING;
     }

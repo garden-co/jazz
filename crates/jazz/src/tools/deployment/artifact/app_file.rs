@@ -1317,7 +1317,21 @@ fn read_migration(
                     let _ = schema;
                     Ok(ty)
                 };
-                l.operations.push(if op.get("add").is_some() {
+                l.operations.push(if op.get("require").is_some() {
+                    only_keys(fields, &["require", "default"], &op_path)?;
+                    let ty = ty_in(target, "require")?;
+                    // A null reads as it, so it can't be null.
+                    let value = match op.get("default") {
+                        Some(Json::Null) | None => {
+                            return Err(refuse(
+                                &op_path,
+                                "needs `default`: the value a null of this column reads as",
+                            ));
+                        }
+                        Some(v) => read_value(v, &ty, &format!("{op_path}.default"))?,
+                    };
+                    PublishLensOp::Require { column: column.clone(), column_type: ty, value }
+                } else if op.get("add").is_some() {
                     only_keys(fields, &["add", "default"], &op_path)?;
                     let ty = ty_in(target, "add")?;
                     let value = match op.get("default") {
@@ -1342,7 +1356,7 @@ fn read_migration(
                 } else {
                     return Err(refuse(
                         op_path,
-                        "a column change is { \"add\": <type>, \"default\": <value> }, { \"drop\": <type>, \"backwardsDefault\": <value> } or { \"renameFrom\": <old name> }",
+                        "a column change is { \"add\": <type>, \"default\": <value> }, { \"drop\": <type>, \"backwardsDefault\": <value> }, { \"renameFrom\": <old name> } or { \"require\": <type>, \"default\": <value> }",
                     ));
                 });
             }
@@ -1955,6 +1969,28 @@ fn write_migration(
             .iter()
             .map(|op| {
                 Ok(match op {
+                    PublishLensOp::Require {
+                        column,
+                        column_type,
+                        value,
+                    } => {
+                        // The file has one step per column.
+                        if lens.operations.iter().any(
+                            |op| matches!(op, PublishLensOp::Rename { value, .. } if value == column),
+                        ) {
+                            return Err(format!(
+                                "{}.{column} is renamed and made required in one migration; use two",
+                                lens.table
+                            ));
+                        }
+                        (
+                            column.clone(),
+                            Json::Object(vec![
+                                ("require".into(), write_type(column_type)?),
+                                ("default".into(), write_value(value, column_type)?),
+                            ]),
+                        )
+                    }
                     PublishLensOp::Introduce {
                         column,
                         column_type,
