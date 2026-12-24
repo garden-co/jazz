@@ -275,6 +275,8 @@ mod replica_lost_tail;
 mod required_relation_policies;
 #[path = "../resume_after_row_removal.rs"]
 mod resume_after_row_removal;
+#[path = "../resume_older_schema.rs"]
+mod resume_older_schema;
 #[path = "../row_erasure.rs"]
 mod row_erasure;
 #[path = "../same_version_bundles.rs"]
