@@ -2212,6 +2212,41 @@ pub struct CatalogueCell {
     pub default: Cell,
 }
 
+/// The `source` of a [`CatalogueCell`] that says what a version reads a null
+/// of a stored column as (`catalogue-null-default-v1`, SPEC 10.11): `since` is
+/// the version requiring the column and `default` what it reads (an enum's
+/// variant by name). No stored column's name starts with `$`. Sent only over
+/// links with [`crate::wire::FEATURE_NULL_DEFAULTS`]: an earlier Jazz would
+/// take it for a copy.
+const NULL_DEFAULT: &str = "$null-default";
+
+impl CatalogueCell {
+    fn null_default(default: &crate::null_defaults::NullDefault) -> Self {
+        Self {
+            table: default.table.clone(),
+            column: default.column.clone(),
+            since: *default.since.as_bytes(),
+            source: Some(NULL_DEFAULT.to_owned()),
+            default: Cell::from(default.default.clone()),
+        }
+    }
+
+    /// The null default this cell carries, if it is one.
+    pub(crate) fn as_null_default(
+        &self,
+    ) -> Result<Option<crate::null_defaults::NullDefault>, Error> {
+        if self.source.as_deref() != Some(NULL_DEFAULT) {
+            return Ok(None);
+        }
+        Ok(Some(crate::null_defaults::NullDefault {
+            table: self.table.clone(),
+            column: self.column.clone(),
+            since: crate::ids::SchemaVersionId::from_bytes(self.since),
+            default: Sql::try_from(&self.default)?,
+        }))
+    }
+}
+
 /// The default stored column `column` of stored table `table` was added
 /// with (`ADD COLUMN ... DEFAULT`): what rows written before it read. A
 /// lens's default for a column it adds travels only here. A value, not a
@@ -6753,14 +6788,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let bound = ctx.params.len();
         let filter = if column == "id" {
             format!("v.id = ?{bound}")
-        } else if contains {
-            format!(
-                "EXISTS (SELECT 1 FROM json_each(v.{}) AS r \
-                 WHERE unhex(replace(r.value, '-', '')) = ?{bound})",
-                quote(column)
-            )
         } else {
-            format!("v.{} = ?{bound}", quote(column))
+            self.holds_sql(table, column, contains, value, "v.", bound)
         };
         let sql = format!(
             "SELECT v.id, v._clock FROM {source} AS v WHERE {filter} \
@@ -7187,31 +7216,32 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         } else {
             self.tag_for_lookup(table, column, value)
         };
+        let named = value;
         let value = tagged.as_ref().unwrap_or(value);
         // With a composite key, every further part binds its value too.
-        let further: Vec<(&str, Sql)> = composite
+        let further: Vec<(&str, &Sql, Sql)> = composite
             .iter()
             .skip(1)
             .map(|(column, value)| {
                 let bound = self.tag_for_lookup(table, column, value);
-                (column.as_str(), bound.unwrap_or_else(|| value.clone()))
+                (
+                    column.as_str(),
+                    value,
+                    bound.unwrap_or_else(|| value.clone()),
+                )
             })
             .collect();
         let read = async || {
             let mut filter = if column == "id" {
                 "id = ?1".to_owned()
-            } else if contains {
-                format!(
-                    "EXISTS (SELECT 1 FROM json_each({}) AS r WHERE unhex(replace(r.value, '-', '')) = ?1)",
-                    quote(column)
-                )
             } else {
-                format!("{} = ?1", quote(column))
+                self.holds_sql(table, column, contains, named, "", 1)
             };
             let mut values: Vec<&dyn crate::storage::ToSql> = vec![value];
-            for (column, value) in &further {
+            for (column, named, value) in &further {
                 values.push(value);
-                filter.push_str(&format!(" AND {} = ?{}", quote(column), values.len()));
+                filter.push_str(" AND ");
+                filter.push_str(&self.holds_sql(table, column, false, named, "", values.len()));
             }
             self.images_where(table, false, &filter, &values).await
         };
@@ -7441,7 +7471,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let filter = if reach.member == "id" {
                 "id = ?1".to_owned()
             } else {
-                format!("{} = ?1", quote(reach.member))
+                self.holds_sql(reach.edges, reach.member, false, &value, "", 1)
             };
             for found in self
                 .images_where(reach.edges, false, &filter, &[&value])
@@ -7843,7 +7873,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             cells.push(("id".to_owned(), vec![Sql::Blob(row.0.as_bytes().to_vec())]));
         }
         for (column, cell) in &image.cells {
-            let forms = self.stored_forms(cell).await?;
+            let forms = self.column_forms(table, column, cell).await?;
             for form in &forms {
                 for element in array_elements(form).unwrap_or_default() {
                     keys.push(wk((table.to_owned(), column.clone(), watch_key(&element))));
@@ -7888,13 +7918,74 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .collect())
     }
 
-    /// `column`'s cell of `image` as its [`Self::stored_forms`], leaving
+    /// The [`Self::stored_forms`] of `cell`, in `column` of stored table
+    /// `table`. A null some version reads as a default (SPEC 10.11) is held
+    /// as that default too, so a row holding it is keyed, followed and
+    /// woken as one holding the default: a version that reads the null
+    /// itself only follows more than it needs.
+    async fn column_forms(
+        &self,
+        table: &str,
+        column: &str,
+        cell: &Cell,
+    ) -> Result<Vec<Sql>, Error> {
+        let mut forms = self.stored_forms(cell).await?;
+        if matches!(cell, Cell::Null) {
+            forms.extend(
+                self.names()
+                    .null_defaults()
+                    .of_column(table, column)
+                    .into_iter()
+                    .cloned(),
+            );
+        }
+        Ok(forms)
+    }
+
+    /// `column = ?param` (or, `contains`, `column`'s array holds it) over
+    /// stored cells: a null matches too when some version reads it as a
+    /// default equal to (or holding) `value`, which names an enum's variant
+    /// as images do. `at` prefixes the column (`v.`).
+    fn holds_sql(
+        &self,
+        table: &str,
+        column: &str,
+        contains: bool,
+        value: &Sql,
+        at: &str,
+        param: usize,
+    ) -> String {
+        let cell = format!("{at}{}", quote(column));
+        let holds = if contains {
+            format!(
+                "EXISTS (SELECT 1 FROM json_each({cell}) AS r \
+                 WHERE unhex(replace(r.value, '-', '')) = ?{param})"
+            )
+        } else {
+            format!("{cell} = ?{param}")
+        };
+        let names = self.names();
+        let null = names
+            .null_defaults()
+            .of_column(table, column)
+            .into_iter()
+            .any(|default| match contains {
+                true => array_elements(default).is_some_and(|items| items.contains(value)),
+                false => default == value,
+            });
+        match null {
+            true => format!("({holds} OR {cell} IS NULL)"),
+            false => holds,
+        }
+    }
+
+    /// `column`'s cell of `image` as its [`Self::column_forms`], leaving
     /// out NULL: none when the image has no such column or it is NULL.
     async fn image_values(&self, image: &Image, column: &str) -> Result<Vec<Sql>, Error> {
         let Some(cell) = image_cell(image, column) else {
             return Ok(Vec::new());
         };
-        let mut values = self.stored_forms(&cell).await?;
+        let mut values = self.column_forms(&image.table, column, &cell).await?;
         values.retain(|value| !matches!(value, Sql::Null));
         Ok(values)
     }
@@ -11540,6 +11631,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     default,
                 }
             })
+            .chain(
+                self.names()
+                    .null_defaults()
+                    .iter()
+                    .map(CatalogueCell::null_default),
+            )
             .collect();
         let defaults = self
             .added_defaults(sent_schemas.iter().map(|(jazz, names)| (jazz, names)))
@@ -18124,6 +18221,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.closed.borrow_mut().get_or_insert_with(Vec::new);
     }
 
+    /// Once any admitted version uses a null default, every subscriber must
+    /// understand it, even after the app goes back to an optional version.
+    pub fn requires_null_defaults(&self) -> bool {
+        !self
+            .inner
+            .without_overlay()
+            .names()
+            .null_defaults()
+            .is_empty()
+    }
+
     /// Serve one session's inbound messages for this tick.
     async fn serve_session(&self, index: usize) -> Result<(), Error> {
         let (inbound, failed): (Vec<SyncMessage>, bool) = {
@@ -18142,6 +18250,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 return Ok(());
             };
             let mut transport = transport.transport.borrow_mut();
+            // A relay may have learned a new version since this link opened.
+            // Check before taking writes or sending even a partial answer.
+            if transport.features() & crate::wire::FEATURE_NULL_DEFAULTS == 0
+                && self.requires_null_defaults()
+            {
+                return Err(Error::new(
+                    ErrorCode::Protocol,
+                    crate::wire::NULL_DEFAULTS_REQUIRED,
+                ));
+            }
             if let Err(TransportError::Failed(error)) = transport.flush() {
                 return Err(Error::new(ErrorCode::Protocol, error));
             }
@@ -24652,6 +24770,27 @@ fn versions_filter(count: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// How the catalogue carries null defaults (`catalogue-null-default-v1`).
+    /// Released once written; never changed.
+    #[test]
+    fn null_default_catalogue_cells_are_pinned() {
+        let default = crate::null_defaults::NullDefault {
+            table: "t".into(),
+            column: "n".into(),
+            since: crate::ids::SchemaVersionId::from_bytes([7; 16]),
+            default: crate::values::Sql::Integer(3),
+        };
+        let cell = super::CatalogueCell::null_default(&default);
+        let bytes = postcard::to_allocvec(&cell).unwrap();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "0174016e07070707070707070707070707070707010d246e756c6c2d64656661756c740106"
+        );
+        let read: super::CatalogueCell = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(read.as_null_default().unwrap(), Some(default));
+    }
+
     /// Alice's read may reach its deadline before the host arms it. Test
     /// the scheduler directly to reproduce the boundary without sleeping.
     #[test]

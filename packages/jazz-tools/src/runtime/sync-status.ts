@@ -6,6 +6,7 @@ export type OfflineReason =
   | "network"
   | "auth"
   | "stopped"
+  | "update-required"
   | "authority-changed"
   | "held-by-another-tab";
 
@@ -24,6 +25,7 @@ export type OfflineReason =
  *     one (`db.updateAuthToken(...)`, or a fresh sign-in through the app's
  *     backend). `authReason` says why, once known (`"revoked"` after
  *     `jazz.revokeUser`).
+ *   - `update-required`: update the app before syncing again. A persistent store keeps its data.
  *   - `stopped`: a failure retrying cannot fix (a protocol error or an
  *     incompatible server); only `db.reconnect()` tries again.
  *   - `authority-changed`: the server serves another history than this
@@ -174,6 +176,7 @@ export function linkFailureOf(link: LinkStatus, message: string | undefined): Li
   const said = {
     network: "The server is unreachable; retrying.",
     auth: "The server refused this client's credential.",
+    "update-required": "Update the app to resume syncing.",
     stopped: "The link stopped for good; only db.reconnect() tries again.",
     "authority-changed": "The server serves another history than this client's local store.",
     "held-by-another-tab":
@@ -203,7 +206,16 @@ export interface UpstreamLinkStatus {
     | "backoff"
     | "awaitingCredential"
     | "stopped";
+  reason?: string | null;
   outagePublished: boolean;
+}
+
+/** The server uses an existing unsupported_feature error so older clients
+ * also stop. Some transports prefix the message with the wire error code. */
+export function stoppedLink(message?: string | null): LinkStatus {
+  return offlineLink(
+    /^(unsupported_feature: )?update_required:/.test(message ?? "") ? "update-required" : "stopped",
+  );
 }
 
 export const LOCAL_ONLY: LinkStatus = Object.freeze({ state: "local-only" });
@@ -234,7 +246,7 @@ export function linkStatusFromUpstream(status: UpstreamLinkStatus | null): LinkS
     case "awaitingCredential":
       return offlineLink("auth");
     case "stopped":
-      return offlineLink("stopped");
+      return stoppedLink(status?.reason);
   }
 }
 
