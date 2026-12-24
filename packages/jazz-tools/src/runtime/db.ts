@@ -2662,6 +2662,8 @@ export class Db {
   private teardown: Promise<void> | null = null;
   /** Set once the session that owned this Db moved on to another one. */
   private replaced: DbReplacedError | null = null;
+  /** Reattach active queries when the worker replaces an invalidated replica. */
+  private readonly restartSubscriptions = new Set<() => void>();
   /** Ends each live subscription with a terminal error. */
   private readonly liveSubscriptionEnders = new Set<(error: Error) => void>();
   /** The Db this one hands its work to after the local-first upgrade. */
@@ -2910,6 +2912,9 @@ export class Db {
       enableAuthenticatedInspectorLocalReads: (physicalDbName) =>
         this.#enableAuthenticatedInspectorLocalReads(physicalDbName),
       clearAuthenticatedInspectorLocalReads: () => this.#clearAuthenticatedInspectorLocalReads(),
+      replicaReopened: () => {
+        for (const restart of [...this.restartSubscriptions]) restart();
+      },
     };
   }
 
@@ -5152,7 +5157,7 @@ export class Db {
     const { onDelta, onError } = callbacks;
     // Constructing a browser follower starts its init handshake. Do that before
     // asking whether this is a newly attaching peer.
-    const client = this.getClient(query._schema);
+    let client = this.getClient(query._schema);
     // A newly attached browser peer does not yet know whether its worker can
     // open durable storage.  Keep the native subscription installation in the
     // old immediate order (several hooks may register together), but hold its
@@ -5228,6 +5233,7 @@ export class Db {
       }
       readyAbort.abort();
       this.liveSubscriptionEnders.delete(endLive);
+      this.restartSubscriptions.delete(restart);
       this.unregisterActiveQuerySubscriptionTrace(traceId);
       manager.clear();
       notifyTerminalError(terminalError);
@@ -5384,6 +5390,7 @@ export class Db {
       if (unsubscribed) return;
       unsubscribed = true;
       this.liveSubscriptionEnders.delete(endLive);
+      this.restartSubscriptions.delete(restart);
       deliveryReady = false;
       bufferedDeltas.length = 0;
       readyAbort.abort();
@@ -5427,6 +5434,23 @@ export class Db {
     const endLive = (error: Error) => {
       if (activeSubscription !== null) terminalizeSubscription(activeSubscription, error);
     };
+    const restart = () => {
+      if (unsubscribed || terminalized || this.stopping) return;
+      // The worker retired this entire foreground, including its native
+      // subscription IDs. Keep the public handle and install a new stream.
+      client = this.getClient(query._schema);
+      bufferedDeltas.length = 0;
+      manager.clear();
+      deliveryReady = true;
+      const replacement = createSubscriptionGeneration();
+      void Promise.all([
+        this.ensureReady(requirement, readyAbort.signal),
+        this.#encryptionReadiness(wasmQuery),
+      ])
+        .then(() => startNativeSubscription(replacement))
+        .catch((error) => terminalizeSubscription(replacement, error));
+    };
+    this.restartSubscriptions.add(restart);
     this.liveSubscriptionEnders.add(endLive);
     // The native maintained stream owns both the opening snapshot and later
     // changes. Do not fabricate an empty opening or race it with a one-shot

@@ -246,7 +246,7 @@ export class BrowserConnectionManager extends ConnectionManager {
       onExplicitOfflineChange: (offline) => this.setExplicitOffline(connection, offline),
       onRemoteLinkChange: (state, link) => this.setWorkerRemoteLink(connection, state, link),
       onFailure: (error) => this.observeConnectionFailure(connection, toError(error)),
-      onStorageReset: (resetId) => this.beginStorageReset(scope, resetId),
+      onStorageReset: (resetId, reopen) => this.beginStorageReset(scope, resetId, reopen),
       onStorageInvalidated: () => this.reloadAfterStorageInvalidation(connection),
       onNewerBuild: () => this.yieldToNewerBuild(connection),
     };
@@ -753,7 +753,7 @@ export class BrowserConnectionManager extends ConnectionManager {
     return this.connection.openInspectorControlPort(signal);
   }
 
-  private beginStorageReset(scope: BrowserConnectionScope, resetId: number): void {
+  private beginStorageReset(scope: BrowserConnectionScope, resetId: number, reopen = false): void {
     if (
       scope.resetReason ||
       (this.connectionScope !== scope && this.shutdownFailure?.scope !== scope)
@@ -796,6 +796,19 @@ export class BrowserConnectionManager extends ConnectionManager {
       if (this.connectionScope === scope) this.connectionScope = null;
     });
     this.storageReset = reset;
+    const schema = this.browserConnectionInput?.schema;
+    if (reopen && schema) {
+      void reset
+        .then(() => {
+          if (this.shutdownStarted || this.dbClosing || this.storageResetError || this.storageReset)
+            return;
+          this.getClient(schema);
+          this.host.replicaReopened?.();
+        })
+        .catch((error: unknown) => {
+          this.storageResetError ??= toError(error);
+        });
+    }
     // A reset received by another tab has no direct promise consumer yet.
     // Retain its failure for subsequent synchronous client access/readiness.
     void reset.catch((error: unknown) => {

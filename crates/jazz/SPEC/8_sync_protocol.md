@@ -1229,16 +1229,34 @@ before publishing. Ordinary deployments leave the floor alone.
 **Data loss.** Upgrade clients and let them finish uploads first. A device
 that stays offline can keep editing. On reconnect, edits from the old
 generation, local-only rows, cached history, chunk data, rejections and
-read checkpoints are discarded. Device identity, keys, schema and the
-transaction counter survive. This is a logical reset. It cannot erase an
+read checkpoints are discarded. The account and device keys survive.
+The new replica gets a fresh writer node and opens with the app's schema
+and migrations. This is a logical reset. It cannot erase an
 offline device remotely, guarantee physical erasure or revoke credentials.
 
 Both ends persist the generation as exactly eight unsigned big-endian bytes
 in `_jazz_meta.replica_generation_v1` (key in the `k` column). Absence means
-zero. Stored values range from 1 through 2^53 − 1. To avoid transaction ID
-reuse after removing local fates, `replica_tx_floor_v1` records the previous
-counter in the same transaction using the metadata unsigned LEB128 encoding.
-At 300 these bytes are `00 00 00 00 00 00 01 2c` and `ac 02`, respectively.
+zero. Stored values range from 1 through 2^53 − 1. The value 300 is `00 00 00 00 00 00 01 2c`.
+
+The two storage owners handle replacement as follows.
+
+- A durable browser worker receives the local refusal
+  `replica_reset_required` only after the namespace and generation checks.
+  It retires the IndexedDB root, foreground leases and SQLite VFS through
+  the existing storage deletion path. Attached tabs obtain fresh leases
+  and reopen live queries. The new store adopts the generation on first
+  connection.
+- A Rust store replaces its Jazz schema in one SQLite transaction and
+  runs normal initialization. Tables outside Jazz and `_jazz_host_*`
+  tables sharing the connection survive. The old schema and metadata
+  disappear. The new store keeps `replica_writer_v1` in `_jazz_meta` as
+  exactly 32 bytes, the original opening node's 16 UUID bytes followed
+  by the new writer's 16 UUID bytes in network order. A reopen using the
+  same opening node uses the new writer. A host that supplies a different
+  node keeps its choice. Absence leaves the host's choice unchanged.
+  Existing handles wait by sequence, so `replica_tx_floor_v1` records
+  the previous counter in unsigned LEB128 (300 is `ac 02`). A new write
+  cannot satisfy an old wait.
 
 - Zero uses the original Join and admits existing clients. A positive floor
   requires `FEATURE_REPLICA_GENERATION` (bit 25) for sync links. Thin sessions
@@ -1252,8 +1270,9 @@ At 300 these bytes are `00 00 00 00 00 00 01 2c` and `ac 02`, respectively.
   clearing data. A previously unbound replica adopts the first generation
   and retries its initial uploads. An already bound replica resets only for
   a higher generation from the same authority.
-- The store commits deletion and generation together. An interrupted reset
-  rolls back and can retry on reconnect. Pending global waits fail with
+- An interrupted SQLite replacement rolls back and can retry on reconnect.
+  The browser discards the old runtime on storage failure. A reset ends
+  outstanding waits. Rust pending global waits fail with
   `replica_reset`. The SDK can report `link.state === "resetting"` while
   writes are blocked awaiting readmission. Live reads restart without
   checkpoints and download the rows they can still read.

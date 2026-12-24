@@ -842,6 +842,8 @@ pub enum ErrorCode {
     Closed,
     /// This replica was invalidated or could not be rebuilt.
     ReplicaReset,
+    /// The host owns the replica and must replace it before reconnecting.
+    ReplicaResetRequired,
 }
 
 impl ErrorCode {
@@ -863,6 +865,7 @@ impl ErrorCode {
             ErrorCode::NotObserved => "not_observed",
             ErrorCode::HistoricalReadRequiresServer => "historical_read_requires_server",
             ErrorCode::UnsupportedStorageCodecs => "unsupported_storage_codecs",
+            ErrorCode::ReplicaResetRequired => "replica_reset_required",
             ErrorCode::ReplicaReset => "replica_reset",
             ErrorCode::AuthorityChanged => "authority_changed",
             ErrorCode::StoreOpenedWithoutMigrations => "store_opened_without_migrations",

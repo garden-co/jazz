@@ -506,7 +506,7 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
         type: "storage-reset-observed",
         resetId: message.resetId,
       } satisfies BrowserFollowerPortRequest);
-      this.callbacks.onStorageReset?.(message.resetId);
+      this.callbacks.onStorageReset?.(message.resetId, message.reopen);
       return;
     }
     if (message.type === "newer-build-waiting") {

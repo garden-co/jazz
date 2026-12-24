@@ -791,7 +791,7 @@ export type BrowserFollowerPortEvent =
    * the tab rejects their `local` waits.
    */
   | { type: "storage-failure"; message: string | null }
-  | { type: "storage-reset"; resetId: number }
+  | { type: "storage-reset"; resetId: number; reopen?: boolean }
   | { type: "storage-invalidated" }
   /**
    * A tab of a newer build (its schema history extends this store's) wants

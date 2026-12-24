@@ -367,7 +367,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         ops: &[PreparedWrite],
         bases: Vec<(usize, WireBase)>,
     ) -> Result<Vec<(usize, WireBase)>, Error> {
-        let me = *self.identity.node.as_bytes();
+        let me = *self.writer_node.get().as_bytes();
         let pending = self.client().expect("a relay is a client").pending.clone();
         let mut out = Vec::with_capacity(bases.len());
         for (op, base) in bases {
@@ -571,7 +571,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         ops: &[PreparedWrite],
         bases: &[(usize, WireBase)],
     ) -> Result<HashMap<RowKey, Pos>, Error> {
-        let me = *self.identity.node.as_bytes();
+        let me = *self.writer_node.get().as_bytes();
         // A session commit this relay carries, by its writer's id: its
         // local tx here.
         let carried = |node: [u8; 16], tx: u64| {

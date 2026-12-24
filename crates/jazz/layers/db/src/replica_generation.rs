@@ -3,6 +3,9 @@
 use super::*;
 
 const KEY: &str = "replica_generation_v1";
+// replica-writer-v1: the host's opening UUID and the fresh writer UUID.
+// A host supplying a new writer at every open keeps that behavior.
+const WRITER: &str = "replica_writer_v1";
 const MAX: u64 = (1 << 53) - 1;
 
 pub(super) fn join(
@@ -37,6 +40,28 @@ impl<C: SqlConnection + Send> Store<C> {
         }
     }
 
+    pub(in crate::db) async fn restore_replica_writer(&self) -> Result<(), Error> {
+        let bytes = match self
+            .conn
+            .cached_row("SELECT v FROM _jazz_meta WHERE k=?1", [WRITER], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(crate::storage::SqlError::QueryReturnedNoRows) => return Ok(()),
+            Err(error) => return Err(storage(error)),
+        };
+        let ([original, writer], []) = bytes.as_chunks::<16>() else {
+            return Err(Error::new(ErrorCode::Storage, "Invalid replica_writer_v1"));
+        };
+        if original == self.identity.node.as_bytes() {
+            self.writer_node
+                .set(crate::ids::NodeUuid::from_bytes(*writer));
+        }
+        Ok(())
+    }
+
     pub(in crate::db) async fn write_replica_generation(
         &self,
         generation: u64,
@@ -58,6 +83,25 @@ impl<C: SqlConnection + Send> Store<C> {
 }
 
 impl<C: SqlConnection + Send> Db<C> {
+    /// The writer for new transactions. A fresh replica has a new node,
+    /// even when the host reuses its opening configuration.
+    pub fn writer_node(&self) -> crate::ids::NodeUuid {
+        self.inner.writer_node.get()
+    }
+
+    /// For hosts whose storage lifecycle spans multiple databases and tabs.
+    /// A validated invalidation stops sync with ReplicaResetRequired until
+    /// the host disposes this runtime and creates a fresh one.
+    pub fn use_host_replica_reset(&self) {
+        self.inner.host_resets_replica.set(true);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_next_replica_open_for_test(&self) {
+        self.inner.fail_replica_open.set(true);
+    }
+
     /// The durable generation of this replica or authority.
     pub fn replica_generation(&self) -> u64 {
         self.inner.replica_generation.get()
@@ -165,14 +209,12 @@ impl<C: SqlConnection + Send> Db<C> {
         Ok(false)
     }
 
-    // Called inside sync_tick's transaction, under the store's write lease.
-    // Keep the schema, authority identity, keys, and transaction high-water
-    // mark. Never drop arbitrary tables a host keeps in the same SQL file.
+    // Inside sync_tick's transaction, under the store's write lease.
     pub(super) async fn prepare_replica_reset(
         &self,
         generation: u64,
         namespace: [u8; 16],
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Self>, Error> {
         let inner = self.inner.without_overlay();
         if inner.authority.get()
             || inner.upstream_features() & crate::wire::FEATURE_REPLICA_GENERATION == 0
@@ -182,91 +224,160 @@ impl<C: SqlConnection + Send> Db<C> {
                 ErrorCode::Protocol,
                 "Invalid replica generation notice",
             ));
-            return Ok(());
+            return Ok(None);
         }
         let prior = inner.stored_namespace().await?;
         if prior.is_some_and(|known| known != namespace) {
             inner.refuse_upstream(authority_changed());
-            return Ok(());
+            return Ok(None);
         }
         if generation <= self.replica_generation() {
             inner.refuse_upstream(Error::new(
                 ErrorCode::ReplicaReset,
                 "Server replica generation did not advance. Check the backup before reconnecting.",
             ));
-            return Ok(());
+            return Ok(None);
         }
         // A never-bound store has no cache from a previous generation.
         // Preserve writes made before its first connection.
         let clear = prior.is_some();
+        if clear && inner.host_resets_replica.get() {
+            inner.resetting.set(true);
+            inner.refuse_upstream(Error::new(
+                ErrorCode::ReplicaResetRequired,
+                "The server invalidated this replica. Replace its local store before reconnecting.",
+            ));
+            return Ok(None);
+        }
         inner.reset_prepared.set(Some((generation, clear)));
-        inner.persist_namespace(namespace).await?;
-        inner.write_replica_generation(generation).await?;
         if !clear {
-            return Ok(());
+            inner.persist_namespace(namespace).await?;
+            inner.write_replica_generation(generation).await?;
+            return Ok(None);
         }
-        inner
-            .persist_meta("replica_tx_floor_v1", inner.seq.get())
-            .await?;
-        inner.persist_meta("known", 0).await?;
-        let mut tables = inner.names().stored_tables();
-        tables.extend(tables.iter().map(|t| format!("{t}__h")).collect::<Vec<_>>());
-        // Only these Jazz-owned tables belong to the replica. The store
-        // lazily creates some of them. A host may keep unrelated tables.
-        const STATE: &[&str] = &[
-            "_jazz_pending",
-            "_jazz_pending_cells",
-            "_jazz_pending_deltas",
-            "_jazz_pending_ops",
-            "_jazz_pending_read_rows",
-            "_jazz_pending_read_views",
-            "_jazz_pending_reads",
-            "_jazz_pending_rows",
-            "_jazz_rejected",
-            "_jazz_rejected_cells",
-            "_jazz_rejected_deltas",
-            "_jazz_rejected_ops",
-            "_jazz_transactions",
-            "_jazz_origin_entries",
-            "_jazz_refused_repairs",
-            "_jazz_withheld",
-            "_jazz_pruned_txs",
-            "_jazz_purged_v1",
-            "_jazz_counter_totals_v1",
-            "_jazz_watermarks",
-            "_jazz_lv_edge",
-            "_jazz_lv_epoch",
-            "_jazz_lv_node",
-            "_jazz_lv_offload",
-            "_jazz_lv_offload_delete",
-            "_jazz_lv_receipt",
-            "_jazz_lv_reclaim",
-            "_jazz_lv_root",
-            "_jazz_lv_unpushed",
-            "_jazz_lv_upload",
-            "_jazz_lv_upload_node",
-            "_jazz_lv_via",
-        ];
-        for name in tables
-            .iter()
-            .map(String::as_str)
-            .chain(STATE.iter().copied())
-        {
-            if crate::schema_objects::has_table(&inner.conn, name).await? {
-                inner
-                    .exec(&format!("DELETE FROM main.{}", quote(name)), [])
-                    .await
-                    .map_err(storage)?;
-            }
-        }
-        Ok(())
+        self.open_replacement(generation, namespace).await.map(Some)
     }
 
-    // Publish only after the SQL scope committed. Reissue live queries with
-    // no since point, including those whose rows never changed upstream.
-    pub(super) async fn finish_replica_reset(&self) {
+    // A live Rust Db can be shared by many handles. Keep its connection
+    // and lock, replace the entire Jazz schema inside one SQLite transaction
+    // and run the same initialization and migrations as a first install.
+    async fn open_replacement(&self, generation: u64, namespace: [u8; 16]) -> Result<Self, Error> {
         let inner = self.inner.without_overlay();
+        let conn = inner.conn.clone();
+        let mut tables = inner.names().stored_tables();
+        tables.extend(
+            tables
+                .iter()
+                .map(|name| format!("{name}__h"))
+                .collect::<Vec<_>>(),
+        );
+        // Storage reserves _jazz_* except _jazz_host_* (see format::check).
+        // Preserve other tables sharing the file, even on a managed host.
+        {
+            let mut statement = conn
+                .prepare(
+                    "SELECT name FROM main.sqlite_master WHERE type='table' \
+                 AND lower(name) GLOB '_jazz_*' AND lower(name) NOT GLOB '_jazz_host_*'",
+                    false,
+                )
+                .map_err(storage)?;
+            let internal: Vec<String> = statement
+                .query_map([], |r| r.get(0))
+                .await
+                .map_err(storage)?
+                .collect()
+                .await
+                .map_err(storage)?;
+            tables.extend(internal);
+        }
+        for table in tables {
+            inner
+                .exec(&format!("DROP TABLE IF EXISTS main.{}", quote(&table)), [])
+                .await
+                .map_err(storage)?;
+        }
+        crate::format::admit(&conn).await?;
+        let writer = crate::ids::NodeUuid::from_bytes(*uuid::Uuid::new_v4().as_bytes());
+        let mut config = DbConfig::new(
+            inner.owner().jazz.clone(),
+            DbIdentity {
+                node: writer,
+                author: inner.identity.author,
+            },
+        );
+        config.migrations = inner.migrations.borrow().clone();
+        config.chunk_store = inner.chunks.offload_store().cloned();
+        config.host_chunk_io = inner.chunks.host_io();
+        #[cfg(feature = "e2ee-client")]
+        {
+            config.e2ee = inner.e2ee.clone();
+        }
+        let fresh = Self::open_initialized(config, conn, None, inner.reopenable, false).await?;
+        let new = &fresh.inner;
+        new.persist_namespace(namespace).await?;
+        new.write_replica_generation(generation).await?;
+        new.exec(
+            "INSERT INTO _jazz_meta(k,v) VALUES (?1,?2)",
+            crate::storage::params![
+                WRITER,
+                [*inner.identity.node.as_bytes(), *writer.as_bytes()].concat()
+            ],
+        )
+        .await
+        .map_err(storage)?;
+        // Old handles wait by local sequence alone. Do not alias them to a
+        // new write, even though the upstream deduplicates by (node, seq).
+        new.persist_meta("replica_tx_floor_v1", inner.seq.get())
+            .await?;
+        new.persist_meta("client", 1).await?;
+        new.load_client().await?;
+        #[cfg(any(test, feature = "testing"))]
+        if inner.fail_replica_open.replace(false) {
+            return Err(Error::new(
+                ErrorCode::Storage,
+                "injected failure opening fresh replica",
+            ));
+        }
+        Ok(fresh)
+    }
 
+    // Install the new schema and client only after commit. Keep the host's
+    // live subscriptions, transport, identity credentials and wake hooks.
+    pub(super) async fn finish_replica_reset(&self, replacement: Self) {
+        let inner = self.inner.without_overlay();
+        let new = &replacement.inner;
+        inner.chunks.reset_replica();
+        inner.writer_node.set(new.writer_node.get());
+        inner.me.set(new.me.get());
+        inner.seq.set(new.seq.get());
+        inner.owner_version.set(new.owner_version.get());
+        inner.withheld_positioned.set(new.withheld_positioned.get());
+        inner.seq_uncovered.set(new.seq_uncovered.get());
+        inner.creator_armed.set(true);
+        inner.creator_stale.set(true);
+        inner
+            .encryption_stage_version
+            .set(inner.encryption_stage_version.get() + 1);
+        inner.encryption_stage.swap(&new.encryption_stage);
+        inner.names.swap(&new.names);
+        inner.owner.swap(&new.owner);
+        inner.physical.swap(&new.physical);
+        inner.admitted.swap(&new.admitted);
+        inner.admitted_types.swap(&new.admitted_types);
+        inner.authors.swap(&new.authors);
+        inner.facts.swap(&new.facts);
+        inner.write_layouts.swap(&new.write_layouts);
+        inner.stored_view.swap(&new.stored_view);
+        inner.version_stored_views.swap(&new.version_stored_views);
+        inner.views.swap(&new.views);
+        inner.retention.swap(&new.retention);
+        inner.retention_by_version.swap(&new.retention_by_version);
+        inner.image_inserts.swap(&new.image_inserts);
+        inner.column_codes.swap(&new.column_codes);
+        inner.purged.swap(&new.purged);
+        inner.refusals.swap(&new.refusals);
+        inner.upstream_rejections.swap(&new.upstream_rejections);
+        inner.publish_schema();
         for batch in inner.batches.take().into_values() {
             super::super::close_transaction_reads(&batch.reads_state);
         }
@@ -287,7 +398,7 @@ impl<C: SqlConnection + Send> Db<C> {
         {
             let mut guard = inner.client_mut().unwrap();
             let c = &mut *guard;
-            let mut fresh = Client::new(c.node);
+            let mut fresh = new.client.take().expect("fresh replica");
             fresh.port = c.port.clone();
             fresh.hint = c.hint.clone();
             fresh.connection = c.connection;

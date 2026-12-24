@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => {
   const loadWasmModule = vi.fn();
   const installWasmTelemetry = vi.fn();
   const openPageStore = vi.fn();
+  const destroyPageStore = vi.fn();
   const acquireBrowserPhysicalDatabaseEpoch = vi.fn();
   const openBrowser = vi.fn();
   const openBrowserWithSelfSignedProof = vi.fn();
@@ -63,6 +64,7 @@ const mocks = vi.hoisted(() => {
   };
   const wasmModule = {
     WasmDb: {
+      destroyBrowserStorage: vi.fn(),
       openBrowser,
       openBrowserWithSelfSignedProof,
       openBrowserKeyless,
@@ -72,6 +74,7 @@ const mocks = vi.hoisted(() => {
   return {
     loadWasmModule,
     installWasmTelemetry,
+    destroyPageStore,
     openPageStore,
     acquireBrowserPhysicalDatabaseEpoch,
     openBrowser,
@@ -87,6 +90,8 @@ const mocks = vi.hoisted(() => {
     createBrowserDb,
     wasmModule,
     reset() {
+      destroyPageStore.mockReset();
+      wasmModule.WasmDb.destroyBrowserStorage.mockReset();
       loadWasmModule.mockReset().mockResolvedValue(wasmModule);
       installWasmTelemetry.mockReset().mockImplementation(() => {
         const dispose = vi.fn();
@@ -142,6 +147,7 @@ const mocks = vi.hoisted(() => {
           onAuthFailure: vi.fn(),
           onMutationError: vi.fn(),
           onStorageFailure: vi.fn(),
+          onReplicaResetRequired: vi.fn(),
           onServerTransportError: vi.fn(),
           onRemoteLinkStateChange: vi.fn(),
           remoteLinkState: vi.fn(() => "connected"),
@@ -185,7 +191,7 @@ vi.mock("../runtime/wasm-loader.js", () => ({
 }));
 
 vi.mock("../runtime/indexeddb-page-store.js", () => ({
-  IndexedDbPageStore: { open: mocks.openPageStore },
+  IndexedDbPageStore: { open: mocks.openPageStore, destroy: mocks.destroyPageStore },
 }));
 
 vi.mock("../runtime/browser-physical-database-epoch.js", async (importOriginal) => ({
@@ -3330,6 +3336,54 @@ describe("broker worker context initialization", () => {
         role: "writer",
       });
     }
+  });
+
+  it("hands reconnect to the replacement when invalidation precedes admission", async () => {
+    const init = { ...options("reset-on-admission"), serverUrl: "ws://server.test" };
+    const { port } = await connect(init, "one");
+    await initializeFollower(port, 1);
+    const runtime = mocks.runtimes[0]!;
+    const reset = runtime.onReplicaResetRequired.mock.calls[0]![0] as () => void;
+    runtime.waitForUpstreamServerConnection.mockImplementationOnce(async () => {
+      reset();
+      throw Object.assign(new Error("replace store"), { code: "replica_reset_required" });
+    });
+    const result = port.waitForEvent((event) => event.type === "result" && event.id === 2);
+    const reopen = port.waitForEvent((event) => event.type === "storage-reset");
+    port.emitMessage({
+      type: "reconnect",
+      id: 2,
+      authJson: '{"jwt_token":"fresh"}',
+      sessionClaims: {},
+    });
+    expect(await result).not.toHaveProperty("error");
+    expect(await reopen).toMatchObject({ reopen: true });
+  });
+
+  it("replaces an invalidated replica once and releases both tabs to reopen", async () => {
+    const init = { ...options("server-reset"), serverUrl: "ws://server.test" };
+    const one = await connect(init, "one");
+    const two = await connect(init, "two");
+    await initializeFollower(one.port, 1);
+    await initializeFollower(two.port, 1);
+    const runtime = mocks.runtimes[0]!;
+    const reset = runtime.onReplicaResetRequired.mock.calls[0]![0] as () => void;
+    const replies = [one, two].map(({ port }) =>
+      port.waitForEvent((event) => event.type === "storage-reset"),
+    );
+    reset();
+    reset();
+    const [first, second] = await Promise.all(replies);
+    expect(first).toMatchObject({ reopen: true });
+    expect(second).toEqual(first);
+    expect(mocks.destroyPageStore).toHaveBeenCalledExactlyOnceWith(init.dbName);
+    expect(mocks.wasmModule.WasmDb.destroyBrowserStorage).toHaveBeenCalledExactlyOnceWith(
+      undefined,
+      init.dbName,
+    );
+    expect(runtime.discard).toHaveBeenCalledOnce();
+    reset();
+    expect(mocks.destroyPageStore).toHaveBeenCalledOnce();
   });
 
   it("reports the settled offline state before a late follower init succeeds", async () => {

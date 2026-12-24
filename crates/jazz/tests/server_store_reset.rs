@@ -741,7 +741,7 @@ fn replica_generation_first_bind_and_live_reset() {
 }
 
 /// Replica ──offline edit──► reset fails ──reopen──► retry
-/// An abort in the middle of deletion must leave both queue and generation
+/// An abort during initialization must leave both queue and generation
 /// untouched. Only the successful retry can expose the new generation.
 #[test]
 fn replica_generation_failed_reset_rolls_back() {
@@ -756,12 +756,10 @@ fn replica_generation_failed_reset_rolls_back() {
         drop(link);
         insert(&a, 4, 1);
     }
-    rusqlite::Connection::open(&path).unwrap().execute_batch(
-        "CREATE TRIGGER fail_delete BEFORE DELETE ON _jazz_pending BEGIN SELECT RAISE(ABORT, 'reset interrupted'); END;"
-    ).unwrap();
     advance(&server, 300);
     {
         let a = file_alice(&path);
+        a.fail_next_replica_open_for_test();
         let link = generation_link(&a, &server);
         pump(&a, &server);
         assert_eq!(
@@ -776,10 +774,6 @@ fn replica_generation_failed_reset_rolls_back() {
             ErrorCode::ReplicaReset
         );
     }
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("DROP TRIGGER fail_delete")
-        .unwrap();
     {
         let a = file_alice(&path);
         assert_eq!(a.replica_generation(), 0);
@@ -853,4 +847,111 @@ fn replica_generation_retries_first_remote_read() {
         panic!("opening read was lost")
     };
     assert_eq!(rows.len(), 2);
+}
+
+/// Alice ──sync──► server ──invalidate──► fresh replica ──restart
+/// A storage fixture is necessary to model tables introduced by another
+/// build and to pin the writer record independently from the decoder.
+#[test]
+fn replica_generation_recreates_the_database_and_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica.sqlite");
+    let server = server_with(1, 1);
+    let original = {
+        let a = file_alice(&path);
+        let _link = generation_link(&a, &server);
+        pump(&a, &server);
+        a.writer_node()
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE _jazz_future_cache (v TEXT);
+         INSERT INTO _jazz_future_cache VALUES ('obsolete');
+         INSERT INTO _jazz_meta VALUES ('future_cache',X'01');
+         CREATE TABLE _jazz_host_example (v INTEGER);
+         INSERT INTO _jazz_host_example VALUES (42);
+         CREATE TABLE example (v INTEGER);
+         INSERT INTO example VALUES (7);",
+        )
+        .unwrap();
+    advance(&server, 1);
+    let writer = {
+        let a = file_alice(&path);
+        let _link = generation_link(&a, &server);
+        let _stream = subscribe(&a);
+        pump(&a, &server);
+        assert_eq!(local_ids(&a), server_ids(&server));
+        assert_ne!(a.writer_node(), original);
+        a.writer_node()
+    };
+    {
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        assert!(!sql.table_exists(None, "_jazz_future_cache").unwrap());
+        let value: i64 = sql
+            .query_row("SELECT v FROM _jazz_host_example", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 42);
+        let value: i64 = sql
+            .query_row("SELECT v FROM example", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 7);
+        let found: bool = sql
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM _jazz_meta WHERE k='future_cache')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!found);
+        let bytes: Vec<u8> = sql
+            .query_row(
+                "SELECT v FROM _jazz_meta WHERE k='replica_writer_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bytes, [[0x61; 16], *writer.as_bytes()].concat());
+    }
+    let a = file_alice(&path);
+    assert_eq!(a.writer_node(), writer);
+    let _link = generation_link(&a, &server);
+    insert(&a, 9, 1);
+    pump(&a, &server);
+    assert!(server_ids(&server).contains(&row(9, 1)));
+}
+
+/// Alice's broker ──connect──► wrong authority (keep) / original (replace)
+/// Only the owner of the browser storage may retire the database and leases.
+#[test]
+fn replica_generation_delegates_only_verified_resets() {
+    let server = server_with(1, 1);
+    let a = alice();
+    a.use_host_replica_reset();
+    let first = generation_link(&a, &server);
+    pump(&a, &server);
+    assert!(a.detach_connection(&first));
+    insert(&a, 2, 2);
+    let other = server_with(3, 1);
+    advance(&other, 1);
+    let link = generation_link(&a, &other);
+    pump(&a, &other);
+    assert_eq!(
+        a.upstream_refusal(&link).unwrap().code,
+        ErrorCode::AuthorityChanged
+    );
+    advance(&server, 1);
+    let link = generation_link(&a, &server);
+    pump(&a, &server);
+    assert_eq!(
+        a.upstream_refusal(&link).unwrap().code,
+        ErrorCode::ReplicaResetRequired
+    );
+    assert!(a.upload_status().resetting);
+    assert_eq!(a.pending_upload_count(), 1);
+    assert_eq!(
+        block_on(a.mergeable_tx()).err().unwrap().code,
+        ErrorCode::ReplicaReset
+    );
+    assert!(!server_ids(&server).contains(&row(2, 2)));
 }

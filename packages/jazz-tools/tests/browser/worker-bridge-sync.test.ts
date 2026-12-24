@@ -24,7 +24,7 @@ import {
 } from "./support.js";
 import { createDb as createPublicDb } from "../../src/runtime/default-create-db.js";
 import { generateAuthSecret } from "../../src/runtime/auth-secret-store.js";
-import { createJazzServerTransportControl, jazzAppUser } from "./testing-server.js";
+import { createJazzServerTransportControl, jazzAppUser, jazzCore } from "./testing-server.js";
 import { type BrowserInspectorControlRequest } from "../../src/runtime/native-runtime/browser-worker-protocol.js";
 import {
   listWorkerContexts,
@@ -51,6 +51,45 @@ import {
 describe("SharedWorker bridge with IndexedDB", () => {
   const { ctx, track, trackSubscription, untrack, shutdownDbAndWorker } =
     useSharedWorkerBridgeHarness();
+
+  it("reopens the browser replica after server invalidation and restarts live queries", async () => {
+    const server = await publishSyncServerSchemaAndPermissions("invalidate-replicas");
+    const db = await createSyncedDb(ctx, "invalidate-replicas", generateAuthSecret(), server);
+    const snapshots: string[][] = [];
+    trackSubscription(
+      db.subscribe(allTodos, (rows) => snapshots.push(rows.map((row) => row.title).sort())),
+    );
+    await db.insert(todos, { title: "kept", done: false }).wait({ tier: "global" });
+    await db.disconnect();
+    await db.insert(todos, { title: "offline", done: false }).wait({ tier: "local" });
+    await waitForCondition(
+      async () => snapshots.at(-1)?.includes("offline") === true,
+      5000,
+      "offline edit is visible",
+    );
+    const core = jazzCore(server);
+    const response = await fetch(`${core.serverUrl}/apps/${core.appId}/admin/replicas/invalidate`, {
+      method: "POST",
+      headers: { "X-Jazz-Admin-Secret": core.adminSecret },
+    });
+    expect(response.status).toBe(200);
+    await db.reconnect();
+    await waitForCondition(
+      async () => snapshots.at(-1)?.join(",") === "kept",
+      15000,
+      "live query reopens with server rows",
+    );
+    await db.insert(todos, { title: "after", done: false }).wait({ tier: "global" });
+    await waitForCondition(
+      async () => snapshots.at(-1)?.join(",") === "after,kept",
+      5000,
+      "new writes reach the original listener",
+    );
+    expect((await db.all(todos, { tier: "remote" })).map((row) => row.title).sort()).toEqual([
+      "after",
+      "kept",
+    ]);
+  }, 30000);
 
   it("uploads concurrent large values through persistent browser storage", async () => {
     const server = await publishSyncServerSchemaAndPermissions("pending-large-values");

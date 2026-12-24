@@ -138,6 +138,7 @@ async function leasedManagerFixture(admissionError?: Error, inspectorAttachment 
     clearAuthError: vi.fn(),
     onMutationError: vi.fn(),
     clearAuthenticatedInspectorLocalReads: vi.fn(),
+    replicaReopened: vi.fn(),
   };
   const manager = new BrowserConnectionManager(host as unknown as DbForConnection);
   await manager.start();
@@ -363,6 +364,27 @@ describe("BrowserConnectionManager acknowledged storage reset", () => {
       }
     },
   );
+
+  it("automatically reopens an invalidated replica with a new foreground lease", async () => {
+    const fixture = await leasedManagerFixture();
+    const successor = await foregroundLeaseFixture();
+    successor.allowFinish();
+    fixture.host.runtimeSource.acquireBrowserForegroundNodeLease.mockResolvedValue(successor.lease);
+    try {
+      fixture.contexts[0]!.onStorageReset?.(1, true);
+      await vi.waitFor(() => expect(fixture.host.replicaReopened).toHaveBeenCalledOnce());
+      expect(fixture.host.runtimeSource.createClient).toHaveBeenCalledTimes(2);
+      expect(fixture.contexts).toHaveLength(2);
+      expect(fixture.host.runtimeSource.createClient).toHaveBeenLastCalledWith(
+        expect.objectContaining({ foregroundNodeLease: successor.lease }),
+      );
+    } finally {
+      fixture.allowFinish();
+      fixture.acknowledge();
+      successor.acknowledge();
+      await fixture.manager.shutdown();
+    }
+  });
 
   it("waits for a new lease before same-Db reuse and ignores an old reset callback", async () => {
     vi.useFakeTimers();

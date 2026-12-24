@@ -405,7 +405,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
       onExplicitOfflineChange: (offline) => target?.onExplicitOfflineChange?.(offline),
       onRemoteLinkChange: (state, link) => target?.onRemoteLinkChange?.(state, link),
       onFailure: (error) => target?.onFailure(error),
-      onStorageReset: (resetId) => target?.onStorageReset?.(resetId),
+      onStorageReset: (resetId, reopen) => target?.onStorageReset?.(resetId, reopen),
       onStorageInvalidated: () => target?.onStorageInvalidated?.(),
       onNewerBuild: () => target?.onNewerBuild?.(),
     };

@@ -1681,7 +1681,9 @@ fn wire_error_code<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match code {
-        ErrorCode::Closed | ErrorCode::ReplicaReset => ErrorCode::Storage,
+        ErrorCode::Closed | ErrorCode::ReplicaReset | ErrorCode::ReplicaResetRequired => {
+            ErrorCode::Storage
+        }
         code => *code,
     }
     .serialize(serializer)
@@ -6917,7 +6919,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)?;
             let seq = match recorded {
                 Some(seq) => Some(seq as u64),
-                None if node == self.identity.node => Some(tx),
+                None if node == self.writer_node.get() => Some(tx),
                 None => None,
             };
             if let Some(seq) = seq {
@@ -6986,7 +6988,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .map_err(storage)?;
             out.push(match recorded {
                 Some((node, tx)) => (Pos::at(seq), node.try_into().unwrap_or([0; 16]), tx),
-                None => (Pos::at(seq), *self.identity.node.as_bytes(), seq),
+                None => (Pos::at(seq), *self.writer_node.get().as_bytes(), seq),
             });
         }
         Ok(out)
@@ -10029,7 +10031,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let SyncMessage::Commit { id, ops, .. } = commit else {
             return Ok(Some((Vec::new(), Vec::new())));
         };
-        let relayed = id.node != self.identity.node;
+        let relayed = id.node != self.writer_node.get();
         fn large(value: &Value, out: &mut Vec<jazz_types::large_values::LargeValueRef>) {
             match value {
                 Value::Large(value) => out.push((**value).clone()),
@@ -10779,7 +10781,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         author: &AuthorSubject,
     ) -> Result<crate::db::OriginFate, Error> {
         use crate::db::OriginFate;
-        if node == *self.identity.node.as_bytes() || !self.claim_node(node, author).await? {
+        if node == *self.writer_node.get().as_bytes() || !self.claim_node(node, author).await? {
             return Err(Error::new(
                 ErrorCode::WriteRejected,
                 "this write id names a writer node another identity writes as",
@@ -10925,7 +10927,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The kind of this store's own versions as a replica ([`PENDING`]);
     /// its node is interned for the commits it records.
     async fn own_code(&self) -> Result<i64, Error> {
-        self.node_code(*self.identity.node.as_bytes()).await?;
+        self.node_code(*self.writer_node.get().as_bytes()).await?;
         Ok(PENDING)
     }
 
@@ -10933,7 +10935,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// version kept in history at, and the newest commit HLC of any pending
     /// version it holds.
     async fn own_high_water(&self) -> Result<(u64, u64), Error> {
-        let me = self.identity.node.as_bytes().to_vec();
+        let me = self.writer_node.get().as_bytes().to_vec();
         let (mut tx, mut hlc) = (0u64, 0u64);
         for table in self.physical().tables.keys() {
             let history = format!("{table}__h");
@@ -11307,7 +11309,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // A relay keeps each session commit it carries under that
         // session's order (see `authorize_commit`).
         Ok(match self.own_order.borrow().get(&seq) {
-            Some(&(_, node, tx)) if node != *self.identity.node.as_bytes() => vec![(node, tx)],
+            Some(&(_, node, tx)) if node != *self.writer_node.get().as_bytes() => vec![(node, tx)],
             _ => Vec::new(),
         })
     }
@@ -11357,7 +11359,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Where each of `own` (this replica's commits unsettled at a
     /// serializable snapshot) has since landed.
     pub(crate) async fn own_landings(&self, own: &[u64]) -> Result<HashMap<u64, Pos>, Error> {
-        let me = *self.identity.node.as_bytes();
+        let me = *self.writer_node.get().as_bytes();
         let mut landed = HashMap::new();
         for &tx in own {
             if let Some(Some(seq)) = self.settled(me, tx).await? {
@@ -11373,7 +11375,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// still pending at its local seq, or rejected (then it never happened).
     pub(crate) async fn serializable_cut(&self, snapshot: Pos, own: &[u64]) -> Result<Cut, Error> {
         let mut cut = Cut::at(snapshot);
-        let me = *self.identity.node.as_bytes();
+        let me = *self.writer_node.get().as_bytes();
         for &tx in own {
             match self.settled(me, tx).await? {
                 Some(Some(at)) => cut.extra.push(versioned(at, me, tx)),
@@ -12136,7 +12138,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         reads: Vec<WireRead>,
         own: Vec<u64>,
     ) -> Result<Kind, Error> {
-        let me = *self.identity.node.as_bytes();
+        let me = *self.writer_node.get().as_bytes();
         let client = self.client().expect("a relay is a client");
         let pending = client.pending.borrow();
         let named = reads
@@ -12175,7 +12177,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             (pos, _) if pos.accepted() => (None, pos.t() as u64),
             (_, Some((node, tx))) => (Some(node), tx),
             (pos, None) => match self.own_seq_at(at) {
-                Some(tx) => (Some(*self.identity.node.as_bytes()), tx),
+                Some(tx) => (Some(*self.writer_node.get().as_bytes()), tx),
                 None => (None, pos.t() as u64),
             },
         }
@@ -12217,7 +12219,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // A snapshot fixes which versions to read, not permission to
         // receive them. Recheck current access even without a later edit.
         let mut cut = Cut::as_of(Pos::at(snapshot.global_base.0));
-        let me = *self.identity.node.as_bytes();
+        let me = *self.writer_node.get().as_bytes();
         for dot in &snapshot.dots {
             let node = *dot.node.as_bytes();
             let tx = dot.time.0;
@@ -12264,7 +12266,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // authority dedupes away. Its file may also have lost commits it
         // uploaded (a lost tail, a restored backup): `next_seq` numbers a
         // file's commits after its wall clock too, past those (INV-EDGE-28).
-        let me = *self.identity.node.as_bytes();
+        let me = *self.writer_node.get().as_bytes();
         self.me.set(self.own_code().await?);
         let (tx, hlc) = self.own_high_water().await?;
         self.seq
@@ -12428,7 +12430,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 client.newest_foreign.insert(table.clone(), newest as u64);
             }
         }
-        let node = self.node_code(*self.identity.node.as_bytes()).await?;
+        let node = self.node_code(*self.writer_node.get().as_bytes()).await?;
         let mut statement = self
             .conn
             .prepare(
@@ -12692,7 +12694,9 @@ impl Client {
         self.refused_link().filter(|error| {
             matches!(
                 error.code,
-                ErrorCode::AuthorityChanged | ErrorCode::ReplicaReset
+                ErrorCode::AuthorityChanged
+                    | ErrorCode::ReplicaReset
+                    | ErrorCode::ReplicaResetRequired
             )
         })
     }
@@ -13175,7 +13179,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         inner
             .me
             .set(inner.own_code().await.expect("intern this replica's node"));
-        let node = *inner.identity.node.as_bytes();
+        let node = *inner.writer_node.get().as_bytes();
         let mut client = Client::new(node);
         client.stranded = stranded;
         self.inner.pending.replace(Some(client.pending.clone()));
@@ -14213,7 +14217,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// replica can read; writes still pending after that (offline) are
     /// named individually and stay readable here and at the authority.
     pub async fn capture_snapshot(&self) -> Result<SnapshotRef, Error> {
-        let node = self.inner.identity.node;
+        let node = self.inner.writer_node.get();
         let captured: Vec<u64> = {
             let _lease = self.write_operation().await;
             if !self.is_client() {
@@ -14984,7 +14988,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // when it only reads, and must leave its file as it was.
         let conn = self.inner.without_overlay().conn.clone();
         let applied = conn
-            .db_scope("sync_tick", async || self.client_apply().await)
+            .db_scope("sync_tick", async || {
+                let mut replacement = None;
+                self.client_apply(&mut replacement).await?;
+                Ok(replacement)
+            })
             .await;
         if applied.is_err() {
             // The tick's markers (their table, position column and rows)
@@ -14999,12 +15007,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         if let Some((generation, clear)) = self.inner.reset_prepared.take() {
             match applied {
-                Ok(()) => {
+                Ok(replacement) => {
                     self.inner.replica_generation.set(generation);
                     self.inner.reset_failed.set(false);
                     self.inner.resetting.set(clear);
-                    if clear {
-                        self.finish_replica_reset().await;
+                    if let Some(replacement) = replacement {
+                        self.finish_replica_reset(replacement).await;
                     } else {
                         let mut client = self.inner.client_mut().expect("client");
                         let asks = std::mem::take(&mut client.opening_reads);
@@ -15046,7 +15054,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.client_send().await
     }
 
-    async fn client_apply(&self) -> Result<(), Error> {
+    async fn client_apply(&self, replacement: &mut Option<Self>) -> Result<(), Error> {
         // What a rebase restores and replays: the rows whose baseline or
         // pending commits changed, or everything (`None`).
         let mut rebase = false;
@@ -15102,7 +15110,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
                 _ => None,
             }) {
-                self.prepare_replica_reset(generation, namespace).await?;
+                *replacement = self.prepare_replica_reset(generation, namespace).await?;
                 return Ok(());
             }
             // Chunks are not ordered with rows; everything else is applied
@@ -15785,7 +15793,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             if !relayed && !resolution && origins.is_empty() {
                                 self.inner.refusals.borrow_mut().record(error);
                             }
-                            let me = *inner.identity.node.as_bytes();
+                            let me = *inner.writer_node.get().as_bytes();
                             if let (Some(rejections), false) =
                                 (inner.upstream_rejections.borrow_mut().as_mut(), relayed)
                             {

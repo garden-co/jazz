@@ -287,6 +287,7 @@ fn classify_tick_driver_error(error: &CoreError) -> TickFailure {
         | TransactionConflict
         | NotObserved
         | ReplicaReset
+        | ReplicaResetRequired
         | AuthorityChanged
         | StoreOpenedWithoutMigrations => TickFailure::Recoverable,
         Storage
@@ -1480,7 +1481,7 @@ impl JazzClient {
     fn committed(&self, seq: u64) -> TransactionId {
         let id = TransactionId::from_committed_tx(TxId {
             time: crate::time::TxTime(seq),
-            node: self.shared.identity.node,
+            node: self.shared.db.writer_node(),
         });
         self.shared.state().writes.insert(id, seq);
         self.shared.tick_soon();
@@ -3142,7 +3143,7 @@ impl JazzClient {
     /// `Jazz::with_client`) would steal refusals from it. Not public API.
     #[doc(hidden)]
     pub fn take_mutation_errors(&self) -> Vec<MutationError> {
-        let node = self.shared.identity.node;
+        let node = self.shared.db.writer_node();
         let mut errors = Vec::new();
         for rejection in self.shared.db.take_upstream_rejections() {
             if rejection.writer != *node.as_bytes() {
@@ -3174,7 +3175,7 @@ impl JazzClient {
 #[cfg(feature = "testing")]
 impl JazzClient {
     pub fn client_id(&self) -> Option<crate::tools::ClientId> {
-        Some(crate::tools::ClientId(self.shared.identity.node.0))
+        Some(crate::tools::ClientId(self.shared.db.writer_node().0))
     }
 
     pub async fn test_client(schema: Schema) -> crate::tools::JazzClient {

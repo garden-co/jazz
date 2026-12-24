@@ -1256,7 +1256,6 @@ pub struct Binding<
     pub db: Rc<Db<Driver>>,
     /// The host's hooks.
     pub hooks: Rc<Hooks>,
-    node: NodeUuid,
     author: AuthorSubject,
     trusted_backend: bool,
     /// Open transactions a staged write was refused in for its row's
@@ -1283,7 +1282,6 @@ impl<Driver: SqlConnection + Send> Clone for Binding<Driver> {
         Self {
             db: self.db.clone(),
             hooks: self.hooks.clone(),
-            node: self.node,
             author: self.author,
             trusted_backend: self.trusted_backend,
             refused: self.refused.clone(),
@@ -1337,7 +1335,6 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         Self {
             db: Rc::new(db),
             hooks,
-            node: identity.node,
             author: identity.author,
             trusted_backend,
             refused: Rc::default(),
@@ -1566,9 +1563,9 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     }
 
     fn receipt(&self, row_id: RowUuid, seq: u64) -> HostResult<Write> {
-        let tx_id = TxId::new(TxTime(seq), self.node);
+        let tx_id = TxId::new(TxTime(seq), self.db.writer_node());
         Ok(Write {
-            node: self.node,
+            node: self.db.writer_node(),
             payload: postcard::to_allocvec(&WriteResultPayload { row_id, tx_id })
                 .map_err(|error| HostError::Argument(error.to_string()))?,
             row_id,
@@ -2335,7 +2332,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         tier: &str,
         claim: Option<Rc<Cell<bool>>>,
     ) -> HostResult<HostFuture<()>> {
-        if self.node != write.node {
+        if self.db.writer_node() != write.node {
             return Err("write belongs to a different database node".into());
         }
         let fate: HostFuture<()> = if let Some(error) = &write.rejected {
@@ -2403,7 +2400,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             Ok(())
         };
         let rejections = self.db.take_upstream_rejections();
-        let delivered = self.hooks.report(self.node, rejections);
+        let delivered = self.hooks.report(self.db.writer_node(), rejections);
         // Delivered: the retry store lets go of their payloads. One no
         // listener took stays, for the next listener or the next open.
         let discarded = async {

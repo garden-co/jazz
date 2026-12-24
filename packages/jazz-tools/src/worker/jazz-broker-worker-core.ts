@@ -1474,6 +1474,12 @@ async function initialize(context: RuntimeContext): Promise<void> {
       context.authFailureMessage = message ?? null;
       publishLinkFate(context);
     });
+    runtime.onReplicaResetRequired(() => {
+      if (context.runtime !== runtime || context.intentionalStorageReset || context.closing) return;
+      context.intentionalStorageReset = true;
+      // Let the link pump unwind before discarding its Wasm receiver.
+      queueMicrotask(() => void replaceInvalidatedReplica(context, runtime));
+    });
     context.runtime.onStorageFailure((message) => {
       // Tabs reject their writes' local waits while it lasts: the worker
       // keeps those writes in memory and acknowledges none of them.
@@ -2230,7 +2236,19 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
         const dial = carriesCredential(authJson);
         if (dial) {
           activeRuntime.connect(serverUrl, authJson);
-          await activeRuntime.waitForUpstreamServerConnection();
+          try {
+            await activeRuntime.waitForUpstreamServerConnection();
+          } catch (error) {
+            // The generation can arrive before the connection waiter settles.
+            // The replacement worker takes over the requested reconnect.
+            if (
+              !peer.context.intentionalStorageReset ||
+              (error as { code?: string } | null)?.code !== "replica_reset_required"
+            ) {
+              throw error;
+            }
+            return;
+          }
           // The server admitted this credential.
           peer.context.authFailure = null;
           publishLinkFate(peer.context);
@@ -2501,6 +2519,30 @@ function requireRuntime(context: RuntimeContext): NativeRuntimeAdapter {
   return context.runtime;
 }
 
+async function replaceInvalidatedReplica(
+  context: RuntimeContext,
+  runtime: NativeRuntimeAdapter,
+): Promise<void> {
+  if (context.runtime !== runtime || contexts.get(context.key) !== context) return;
+  const { dbName } = context.options;
+  // The versionchange listener normally releases the lock when another
+  // realm deletes the root. We own this reset. Hold it across both deletes.
+  const owner = physicalDatabaseOwners.get(dbName);
+  owner?.disposeInvalidation?.();
+  if (owner) owner.disposeInvalidation = null;
+  try {
+    await IndexedDbPageStore.destroy(dbName);
+    await finalizeContextStorageReset(context);
+    void notifyStorageReset(context, true);
+  } catch (error) {
+    // Do not let a partial reset send old foreground writes to a new store.
+    context.intentionalStorageReset = false;
+    context.storageFailure = String(error);
+    broadcast(context, { type: "storage-failure", message: context.storageFailure });
+    handleStorageInvalidation(context);
+  }
+}
+
 async function finalizeContextStorageReset(context: RuntimeContext): Promise<void> {
   context.intentionalStorageReset = false;
   for (const peer of context.peers.values()) {
@@ -2758,13 +2800,13 @@ function handleStorageInvalidation(context: RuntimeContext): void {
   setTimeout(() => closeContextPeers(context), 0);
 }
 
-async function notifyStorageReset(context: RuntimeContext): Promise<void> {
+async function notifyStorageReset(context: RuntimeContext, reopen = false): Promise<void> {
   const pending = new Set(context.peers.keys());
   if (pending.size === 0) return;
   const id = nextResetId++;
   await new Promise<void>((resolve) => {
     context.resetBarrier = { id, pending, resolve };
-    broadcast(context, { type: "storage-reset", resetId: id });
+    broadcast(context, { type: "storage-reset", resetId: id, ...(reopen && { reopen }) });
   });
 }
 
