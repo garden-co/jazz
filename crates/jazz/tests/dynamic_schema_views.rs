@@ -85,6 +85,7 @@ fn metadata_schema(
             sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
+            specialised_indexes: Vec::new(),
         },
     )]);
     if include_reference_target {

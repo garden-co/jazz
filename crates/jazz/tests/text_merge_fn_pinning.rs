@@ -108,6 +108,7 @@ fn a_deploy_refuses_a_column_pinned_to_an_unimplemented_version() {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: Default::default(),
+                specialised_indexes: Vec::new(),
                 sharding: None,
                 branch_by: Vec::new(),
                 history: Default::default(),

@@ -9211,6 +9211,7 @@ mod tests {
                 sharding: None,
                 branch_by: Vec::new(),
                 history: Default::default(),
+                specialised_indexes: Vec::new(),
             },
         )]);
         let state = ServerBuilder::new(AppId::random())
@@ -9387,6 +9388,7 @@ mod tests {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: public_table_policies(),
+                specialised_indexes: Vec::new(),
                 sharding: None,
                 branch_by: vec!["branch_id".into()],
                 history: Default::default(),

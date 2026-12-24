@@ -49,6 +49,7 @@ fn schema(strategy: ColumnMergeStrategy) -> JazzSchema {
         indexed_columns: None,
         composite_indexes: Vec::new(),
         policies: allow_all(),
+        specialised_indexes: Vec::new(),
         sharding: None,
         branch_by: Vec::new(),
         history: Default::default(),

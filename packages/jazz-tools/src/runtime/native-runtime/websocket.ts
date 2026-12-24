@@ -360,6 +360,14 @@ export const FEATURE_SERIALIZABLE_BRANCH_READS = 1 << 12;
  */
 export const FEATURE_TEXT_AFFIX_PREDICATES = 1 << 13;
 /**
+ * `FEATURE_SPECIALISED_INDEXES` in `crates/jazz/layers/protocol/src/wire.rs`:
+ * the peer understands SPEC 20 schemas (vector and point columns, index
+ * declarations) and answers index searches (SPEC 20.4). Without it, the
+ * core keeps searches local, refuses them at `Remote` tier, and sends no
+ * schema version that uses them.
+ */
+export const FEATURE_SPECIALISED_INDEXES = 1 << 25;
+/**
  * `FEATURE_ENCRYPTION_STAGE` in `crates/jazz/layers/protocol/src/wire.rs`:
  * the server tells the client its encryption stage (`encryption.classicalKeys`)
  * after `Welcome` and on each change. Without it, a client reads its core as
@@ -373,6 +381,7 @@ export const CLIENT_WIRE_FEATURES =
   FEATURE_AUXILIARY_CHUNKS |
   FEATURE_SERIALIZABLE_BRANCH_READS |
   FEATURE_TEXT_AFFIX_PREDICATES |
+  FEATURE_SPECIALISED_INDEXES |
   FEATURE_ENCRYPTION_STAGE;
 
 // The server route accepts WebSocket messages up to one MiB. Reserve enough

@@ -2727,6 +2727,11 @@ enum Phase {
     /// Refused: by the upstream (`Refused`), or by this store, which
     /// refused the link itself (see [`Store::refuse_upstream`]).
     Refused { error: Error },
+    /// Never asked: the link cannot carry it (an index search, to an
+    /// upstream without `FEATURE_SPECIALISED_INDEXES`, SPEC 20.4). A
+    /// local-first read is served by this store, unconfirmed; a relay
+    /// passes `error` on to a session's `Remote` one.
+    Unsupported { error: Error },
 }
 
 /// A live read's state on one upstream connection, tagged with that
@@ -2831,6 +2836,22 @@ impl LinkRead {
             _ => None,
         }
     }
+
+    /// `connection` cannot carry it.
+    fn unsupported(&mut self, connection: u64, error: Error) -> bool {
+        if !self.current(connection) {
+            return false;
+        }
+        self.phase = Phase::Unsupported { error };
+        true
+    }
+
+    fn unsupport(&self) -> Option<&Error> {
+        match &self.phase {
+            Phase::Unsupported { error } => Some(error),
+            _ => None,
+        }
+    }
 }
 
 /// What a live read's subscribers observe of it, shared with them (a
@@ -2848,6 +2869,8 @@ pub(crate) struct ReadSignal {
     confirmed: StdCell<Option<bool>>,
     /// Why the current connection refused it, if it did.
     refused: RefCell<Option<Error>>,
+    /// Whether the current connection cannot carry it.
+    unsupported: StdCell<bool>,
 }
 
 impl ReadSignal {
@@ -2869,6 +2892,10 @@ impl ReadSignal {
 
     pub(crate) fn refusal(&self) -> Option<Error> {
         self.refused.borrow().clone()
+    }
+
+    pub(crate) fn unsupported(&self) -> bool {
+        self.unsupported.get()
     }
 }
 
@@ -2917,6 +2944,7 @@ impl LiveRead {
         self.signal.answered.set(self.link.answer());
         self.signal.confirmed.set(self.confirmed);
         *self.signal.refused.borrow_mut() = self.link.refusal().cloned();
+        self.signal.unsupported.set(self.link.unsupport().is_some());
     }
 
     /// Its `Read` goes out again on `connection`, or the link it was on
@@ -2938,6 +2966,12 @@ impl LiveRead {
 
     fn refused(&mut self, connection: u64, error: Error) {
         if self.link.refused(connection, error) {
+            self.publish();
+        }
+    }
+
+    fn unsupported(&mut self, connection: u64, error: Error) {
+        if self.link.unsupported(connection, error) {
             self.publish();
         }
     }
@@ -3441,6 +3475,29 @@ fn listed_as_of(query: &Query, rows: &mut Vec<CurrentRow>, listed: &[[u8; 16]]) 
     }
 }
 
+/// The query that reads, here, the rows an answer to a `Remote` search
+/// `listed`: those rows by id, without the search, its order or its window,
+/// which the listing is ([`searched_rows`]). So nothing is scored here,
+/// where the index also holds this store's own pending writes, and no cap is
+/// counted twice (SPEC 20.9).
+fn searched_read(prepared: &PreparedQuery, listed: &[[u8; 16]]) -> PreparedQuery {
+    prepared.searched(listed)
+}
+
+/// The rows a `Remote` search's answer `listed`, in its order: an answer
+/// lists its result best first, or in the query's own order, with the rows
+/// before its offset ([`remote_query`]).
+fn searched_rows(query: &Query, rows: &mut Vec<CurrentRow>, listed: &[[u8; 16]]) {
+    let rank: HashMap<[u8; 16], usize> =
+        listed.iter().enumerate().map(|(n, id)| (*id, n)).collect();
+    rows.retain(|row| rank.contains_key(row.id.0.as_bytes()));
+    rows.sort_by_key(|row| rank[row.id.0.as_bytes()]);
+    rows.drain(..query.offset.min(rows.len()));
+    if let Some(limit) = query.limit {
+        rows.truncate(limit);
+    }
+}
+
 /// The query a client's read of the past runs here: without its window,
 /// if it has one ([`listed_as_of`]).
 fn past_read(prepared: &PreparedQuery) -> std::borrow::Cow<'_, PreparedQuery> {
@@ -3751,6 +3808,12 @@ impl Gate {
 
     pub(crate) fn open(&self) -> bool {
         if self.signal.answered() {
+            return true;
+        }
+        // No answer will come on this link: a local-first read opens on
+        // this store's rows.
+        // (A `Remote` search is refused where it opens, SPEC 20.4.)
+        if self.signal.unsupported() {
             return true;
         }
         let link = self.hint.get();
@@ -9871,6 +9934,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .await?;
             }
         }
+        self.index_arrived().await?;
         let parked = self
             .sessions
             .borrow()
@@ -11455,7 +11519,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The catalogue session `index` is owed: the admitted versions it
     /// keeps no names for, or other names for. Its first, after a `Join`,
     /// is always owed: it rides in the `Welcome`.
-    async fn catalogue_for(&self, index: usize) -> Result<Option<CatalogueUpdate>, Error> {
+    /// Never one the peer, which offered `features`, cannot decode.
+    async fn catalogue_for(
+        &self,
+        index: usize,
+        features: crate::wire::WireFeatures,
+    ) -> Result<Option<CatalogueUpdate>, Error> {
         if !std::mem::take(&mut self.sessions.borrow_mut()[index].catalogue_owed) {
             return Ok(None);
         }
@@ -11475,6 +11544,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut versions = Vec::new();
         let mut sent = Vec::new();
         let mut sent_schemas = Vec::new();
+        // A peer without the SPEC 20 bit cannot decode a version with a
+        // vector or point column or a specialised index: such versions (and
+        // their lens cells) are not sent it (SPEC 20.4).
+        let specialised = features & crate::wire::FEATURE_SPECIALISED_INDEXES != 0;
+        let mut withheld = BTreeSet::new();
         let admitted = self.admitted();
         for (version, names) in self.names().in_order() {
             let digest = crate::names::names_digest(names);
@@ -11497,6 +11571,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     None => continue,
                 }
             };
+            if !specialised && jazz.uses_specialised_features() {
+                withheld.insert(bytes);
+                continue;
+            }
             sent_schemas.push((jazz.clone(), names.clone()));
             versions.push(CatalogueVersion {
                 schema: CatalogueSchema::Known(crate::protocol::SchemaVersion {
@@ -11525,6 +11603,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .names()
             .cells()
             .iter()
+            .filter(|cell| !withheld.contains(cell.since.as_bytes()))
             .map(|cell| {
                 let (source, default) = match &cell.rule {
                     crate::names::LensCellRule::Copy(source) => (Some(source.clone()), Cell::Null),
@@ -11773,8 +11852,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let owner = self.owner();
         let schema = prepared.source_schema(&owner);
         let mut tables = self
-            .compile_tracked(prepared, None, read, namespace)?
-            .0
+            .compiled_tables(prepared, None, read, namespace)?
             .tables;
         let root = history_source_table(&query.table).unwrap_or(&query.table);
         tables.insert(schema.stored_table(root)?.to_owned());
@@ -11789,12 +11867,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// other read: a write to its own table makes the result as of `since`
     /// decide which unchanged rows entered or left it, and its opening lists
     /// its rows. A read at a transaction's snapshot resumes as of that
-    /// cut, from a `since` at or before it. A flat-join, aggregate,
-    /// relation or history read opens fresh, as does a `since` past the
-    /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
-    /// policies may read differently), or one below a delete this store
-    /// purged of a table the read depends on (the purged row left no
-    /// version to find). A session's claims are part of its read context:
+    /// cut, from a `since` at or before it. A flat-join, aggregate, relation,
+    /// history or index search read opens fresh, as does a `since` past the cut
+    /// or past what this store serves (a reset store), one at or before the
+    /// current schema's activation (its policies may read differently), or one
+    /// below a delete this store purged of a table the read depends on (the
+    /// purged row left no version to find). A session's claims are part of its
+    /// read context:
     /// the callers resume only from a `since` settled under the same
     /// context, so a live or one-shot read of a session with claims
     /// resumes as one without.
@@ -11829,6 +11908,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             || query.flat_join.is_some()
             || query.aggregate.is_some()
             || query.relation.is_some()
+            // An index holds the current rows only (SPEC 20.4): what a
+            // search answered as of `since` can't be read again.
+            || crate::ix::search_of(query).is_some()
             || is_history_table(&query.table)
             || crate::catalogue::activated_seq(&self.conn)
                 .await?
@@ -12618,6 +12700,40 @@ fn stranded() -> Error {
 }
 
 impl<Driver: SqlConnection + Send> Db<Driver> {
+    /// A search's caps (SPEC 20.12) are counted under the searching user's
+    /// read policy. A relay shared by several users reads upstream as
+    /// itself, so until it can search upstream as its session's user it
+    /// refuses such a search by name (read `id` of session `index`), and
+    /// says so here. A session that reads as the relay's own identity (a
+    /// user's worker or device relay) is served.
+    fn refuses_shared_relay_search(
+        &self,
+        index: usize,
+        id: u64,
+        query: &Query,
+        local: bool,
+    ) -> bool {
+        let Some(search) = crate::ix::search_of(query) else {
+            return false;
+        };
+        let inner = self.inner.without_overlay();
+        let session = &mut inner.sessions.borrow_mut()[index];
+        if local || inner.client().is_none() || session.identity == inner.identity.author {
+            return false;
+        }
+        let refused = unsupported(format!(
+            "index search through a relay shared by several users (index `{}.{}`; search \
+             through a relay that reads as you, or the server)",
+            query.table, search.index
+        ));
+        session.outbox.push(SyncMessage::Refused {
+            id,
+            code: refused.code,
+            message: refused.message,
+        });
+        true
+    }
+
     /// Connect this database to its server. Writes from now on upload, and
     /// subscriptions attach remotely.
     pub async fn connect_upstream(&self, transport: Box<dyn Transport>) -> Upstream {
@@ -12820,6 +12936,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // A history read lists versions and a flat join tuples, not the
         // rows a replica caches.
         if history_source_table(&query.table).is_some() || query.flat_join.is_some() {
+            return Ok(None);
+        }
+        // An index search reads current rows only (SPEC 20.4): it has no
+        // settled view to judge an answer's listing by.
+        if crate::ix::search_of(query).is_some() {
             return Ok(None);
         }
         // Only which rows the view holds matters: ids, not values (whose
@@ -13533,6 +13654,39 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(())
     }
 
+    /// Refuse a search that would ask the server for `reader`, when this
+    /// client's link is another identity's (SPEC 20.9). The server counts a
+    /// search's caps as the user its link is for, and only rows the search's
+    /// own reader may read may count (`INV-IX-3`). The same account with
+    /// other claims is another reader too: its policies may differ. One
+    /// reading as the system may read every row. Called before anything is
+    /// sent, so it depends on the query and its reader alone.
+    pub(crate) fn refuse_search_for_another(
+        &self,
+        prepared: &PreparedQuery,
+        reader: Option<AuthorSubject>,
+    ) -> Result<(), Error> {
+        let (Some(search), Some(reader)) = (crate::ix::search_of(&prepared.query), reader) else {
+            return Ok(());
+        };
+        let inner = self.inner.without_overlay();
+        let own = reader == inner.identity.author
+            && prepared.fixed_claims_for(reader).is_none_or(|claims| {
+                inner
+                    .claims
+                    .borrow()
+                    .get(&reader)
+                    .map_or(claims.is_empty(), |bound| bound == claims)
+            });
+        if own || reader == AuthorSubject::SYSTEM {
+            return Ok(());
+        }
+        Err(crate::ix::unsupported_for_another(
+            &prepared.query.table,
+            &search.index,
+        ))
+    }
+
     /// Attach a remote query (refcounted per query and binding): its key,
     /// and what its subscribers see of it.
     pub(crate) async fn attach_remote(
@@ -13568,6 +13722,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner
             .without_overlay()
             .release_remote(query, binding, include_deleted, view, reach);
+    }
+
+    /// Whether this replica's current upstream link offered optional
+    /// wire `feature`; `None` without a link.
+    pub(crate) fn upstream_supports(
+        &self,
+        feature: jazz_protocol::wire::WireFeatures,
+    ) -> Option<bool> {
+        let client = self.inner.client()?;
+        let transport = client.port.transport.borrow();
+        let features = transport.as_ref()?.borrow().features();
+        Some(features & feature != 0)
     }
 
     pub(crate) fn link_hint(&self) -> Option<Rc<StdCell<Link>>> {
@@ -15972,7 +16138,38 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .iter()
                 .position(|m| matches!(m, SyncMessage::Read { .. }))
                 .unwrap_or(out.len());
-            let reads = out.split_off(first_read);
+            let mut reads = out.split_off(first_read);
+            // An upstream that did not offer index search cannot decode a
+            // query using it (SPEC 20.4): such a read is never sent. It is not
+            // answered either: a local-first one reads this store, unconfirmed,
+            // and a `Remote` one fails.
+            let searchable = client
+                .port
+                .transport
+                .borrow()
+                .as_ref()
+                .is_some_and(|transport| {
+                    transport.borrow().features() & crate::wire::FEATURE_SPECIALISED_INDEXES != 0
+                });
+            if !searchable {
+                reads.retain(|message| {
+                    let SyncMessage::Read { id, query, .. } = message else {
+                        return true;
+                    };
+                    let Some(search) = crate::ix::search_of(query) else {
+                        return true;
+                    };
+                    let error = crate::ix::unsupported_upstream(&query.table, &search.index);
+                    if let Some(slot) = client.answers.get_mut(id) {
+                        *slot = Some(Err(error));
+                    } else if let Some(live) =
+                        client.reads.get_mut(id).and_then(ActiveRead::live_mut)
+                    {
+                        live.unsupported(client.connection, error);
+                    }
+                    false
+                });
+            }
             let wanted: Vec<ChunkRequest> = client
                 .port
                 .queues
@@ -16837,6 +17034,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         query,
                         binding,
                         include_deleted,
+                        tier,
                         view,
                         span: ReadSpan::Once { mode, .. },
                         ..
@@ -16844,8 +17042,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     {
                         // A read of the past judges nothing this store
                         // holds now: the session is served the rows it
-                        // lists, and nothing is evicted.
-                        if admits_by_other_rows(query) || *mode == Some(PinnedRead::Past) {
+                        // lists, and nothing is evicted. A `Remote`
+                        // search's listing is its result ([`searched_rows`]).
+                        if admits_by_other_rows(query)
+                            || *mode == Some(PinnedRead::Past)
+                            || fetch.strict
+                                && *tier == ReadTier::Remote
+                                && crate::ix::search_of(query).is_some()
+                        {
                             listings.push((*id, through.seq, listed));
                         } else {
                             answers.push((
@@ -16929,7 +17133,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .get(&settle.key)
                 .and_then(|read| client.reads.get(read))
                 .and_then(ActiveRead::live)
-                .and_then(|live| live.link.refusal().cloned());
+                .and_then(|live| live.link.refusal().or(live.link.unsupport()).cloned());
             match refusal {
                 Some(error) if !settle.refused => {
                     settle.refused = true;
@@ -19981,7 +20185,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let mut out = Vec::new();
                 // Rows travel by stored names: the versions they are stored by
                 // reach the client first, in the `Welcome` it is owed.
-                if let Some(catalogue) = inner.catalogue_for(index).await? {
+                if let Some(catalogue) = inner
+                    .catalogue_for(index, self.session_features(index))
+                    .await? {
                     let unadmitted = inner.session_unadmitted(index);
                     let context = inner.read_context(index);
                     let session = &mut inner.sessions.borrow_mut()[index];
@@ -20836,6 +21042,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 span: ReadSpan::Live,
             } => {
                 let local = tier == ReadTier::LocalOnly;
+                if self.refuses_shared_relay_search(index, id, &query, local) {
+                    return Ok(());
+                }
+                let searching = crate::ix::search_of(&query).is_some();
                 let prepared = with_claims(db.prepare_query_bound(&query, binding)?);
                 let windowed = crate::db::is_windowed(&query);
                 // The result is kept in the read's view: a branch view's
@@ -20916,7 +21126,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         ReadSpec {
                             // A Remote one leaves out this replica's pending
                             // versions: only the authority confirms them.
-                            settled_only: relayed.is_some() && tier == ReadTier::Remote,
+                            // A search reads the relay's current rows (SPEC
+                            // 20.9): it settles once the upstream answers, but
+                            // is never cut to what the upstream settled.
+                            settled_only: relayed.is_some()
+                                && tier == ReadTier::Remote
+                                && !searching,
                             ..viewed
                         },
                         match relayed {
@@ -21175,6 +21390,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 since,
                 span: ReadSpan::Once { at, mode },
             } => {
+                let local = tier == ReadTier::LocalOnly;
+                if self.refuses_shared_relay_search(index, id, &query, local) {
+                    return Ok(());
+                }
+                let searching = crate::ix::search_of(&query).is_some();
                 if mode.is_some()
                     && (at.is_none()
                         || self.session_features(index) & crate::wire::FEATURE_HIDDEN_CURRENT == 0)
@@ -21379,7 +21599,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     cut: viewed.cut.or_else(|| pinned.map(Cut::as_of)),
                     in_transaction: false,
                     include_deleted,
-                    settled_only: strict,
+                    // A search reads the current rows, unless its upstream
+                    // listed its result (SPEC 20.9).
+                    settled_only: strict
+                        && (!searching
+                            || inner.sessions.borrow()[index]
+                                .fetched_listed
+                                .contains_key(&id)),
                     view: viewed.view,
                     splices: Vec::new(),
                     local_only: false,
@@ -21453,6 +21679,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // listed ([`listed_as_of`]).
                 let past = mode == Some(PinnedRead::Past);
                 let run = match &listing {
+                    Some((_, listed)) if searching && strict => {
+                        std::borrow::Cow::Owned(searched_read(&prepared, listed))
+                    }
                     Some(_) if past => past_read(&prepared),
                     Some(_) => listed_read(&prepared),
                     None => std::borrow::Cow::Borrowed(&prepared),
@@ -21471,6 +21700,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .fetched_listed
                     .remove(&id);
                 match &listing {
+                    Some((_, listed)) if searching && strict => {
+                        searched_rows(&query, &mut rows, listed)
+                    }
                     Some((_, listed)) if past => listed_as_of(&query, &mut rows, listed),
                     Some((through, listed)) => listed_only(&query, &mut rows, *through, listed),
                     None => {}
@@ -24111,6 +24343,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok((result(rows), Vec::new(), None));
         }
         crate::db::check_as_of_query(&prepared.query, &opts)?;
+        if self.is_client()
+            && (opts.as_of.is_some()
+                || remote_reach(&opts, self.inner.non_durable.get(), false).is_some()
+                    && remote_deadline(&opts, self.inner.non_durable.get(), true).is_some())
+        {
+            self.refuse_search_for_another(&prepared, identity)?;
+        }
+        // Refused before the server is asked: its answer could be a cap's
+        // refusal, whose advice would not help.
+        let searching = crate::ix::search_of(&prepared.query).is_some();
+        if self.is_client() && opts.as_of.is_some() && searching {
+            return Err(crate::ix::unsupported_cut());
+        }
         // A branch view's head is current over a frozen base too: only a
         // snapshot read is wholly this store's.
         let frozen = matches!(opts.read_view.source, ReadViewSourceSpec::Snapshot { .. });
@@ -24219,7 +24464,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     {
                         spec.position = Position::At(*at);
                     }
+                    let searched = searching && opts.tier == ReadTier::Remote;
                     let run = match &fetched {
+                        Some((_, listed, _)) if searched => {
+                            std::borrow::Cow::Owned(searched_read(&prepared, listed))
+                        }
                         Some(_) if as_of.is_some() => past_read(&prepared),
                         Some(_) => listed_read(&prepared),
                         None => std::borrow::Cow::Borrowed(&*prepared),
@@ -24228,6 +24477,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .run_for_reader_reporting(&run, identity, &spec, false)
                         .await?;
                     match &fetched {
+                        Some((_, listed, _)) if searched => {
+                            searched_rows(&prepared.query, &mut roots, listed);
+                        }
                         Some((_, listed, _)) if as_of.is_some() => {
                             listed_as_of(&prepared.query, &mut roots, listed);
                         }

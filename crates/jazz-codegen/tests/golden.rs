@@ -48,10 +48,25 @@ fn every_app_generates_its_committed_typescript_byte_for_byte() {
 }
 
 /// The Effect Schemas companion, likewise: `jazz.effect.generated.ts`.
+/// Vector and point columns have none yet: the apps with one are refused,
+/// naming the column's type.
 #[test]
 fn every_app_generates_its_committed_effect_schemas_byte_for_byte() {
     for dir in apps() {
         let app = App::load(&std::fs::read(dir.join("jazz.app.json")).unwrap()).unwrap();
+        if let Some((_, kind)) = [("docs", "vector"), ("places", "point")]
+            .into_iter()
+            .find(|(name, _)| dir.ends_with(name))
+        {
+            let refused = jazz_codegen::effect::generate(&app).unwrap_err();
+            assert!(
+                refused.to_string().contains(&format!(
+                    "a {kind} column is not supported in Effect Schemas yet"
+                )),
+                "{refused}"
+            );
+            continue;
+        }
         let generated = jazz_codegen::effect::generate(&app)
             .unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
         let path = dir.join(jazz_codegen::effect::FILE);

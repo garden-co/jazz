@@ -134,6 +134,7 @@ mod load {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: all.clone(),
+            specialised_indexes: Vec::new(),
             sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),

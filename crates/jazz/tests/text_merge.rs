@@ -88,6 +88,7 @@ fn schema() -> JazzSchema {
             sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
+            specialised_indexes: Vec::new(),
         },
     )]))
 }

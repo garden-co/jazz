@@ -97,6 +97,7 @@ fn open_merging(node: u8, author: AuthorSubject) -> Db {
             sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
+            specialised_indexes: Vec::new(),
         },
     )]));
     let identity = DbIdentity {

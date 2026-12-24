@@ -11,6 +11,7 @@ import {
   FEATURE_HEARTBEAT,
   FEATURE_TYPED_ERROR_REASON,
   FEATURE_PAYLOAD_ZSTD,
+  FEATURE_SPECIALISED_INDEXES,
   CORE_BUSY_TIMEOUT_MS,
   HANDSHAKE_TIMEOUT_MS,
   HEARTBEAT_SILENCE_MS,
@@ -98,6 +99,17 @@ describe("admitted websocket policy claims", () => {
 });
 
 describe("websocket frame carrier", () => {
+  it("offers SPEC 20 as bit 25, which nothing else uses", () => {
+    expect(FEATURE_SPECIALISED_INDEXES).toBe(1 << 25);
+    expect(CLIENT_WIRE_FEATURES & FEATURE_SPECIALISED_INDEXES).toBe(FEATURE_SPECIALISED_INDEXES);
+    // The bits before it, as `wire.rs` numbers them.
+    const taken = Array.from({ length: 22 }, (_, i) => i + 3).reduce(
+      (bits, n) => bits | (1 << n),
+      0,
+    );
+    expect(taken & FEATURE_SPECIALISED_INDEXES).toBe(0);
+  });
+
   it("types close listeners with close event details", () => {
     type CloseListener = Parameters<BrowserWebSocket["addEventListener"]>[1];
 

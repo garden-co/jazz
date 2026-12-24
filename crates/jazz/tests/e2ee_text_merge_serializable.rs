@@ -93,6 +93,7 @@ fn schema() -> JazzSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            specialised_indexes: Vec::new(),
             sharding: None,
             branch_by: if branched {
                 vec!["branch_id".into()]

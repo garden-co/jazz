@@ -71,9 +71,6 @@ pub const FEATURE_TEXT_AFFIX_PREDICATES: WireFeatures = 1 << 13;
 /// server never advertises it (SPEC 8, "Typed error reasons").
 pub const FEATURE_TYPED_ERROR_REASON: WireFeatures = 1 << 14;
 
-/// The replica accepts the ReplaceHolds sync message (v1, tag 21) on an existing link.
-pub const FEATURE_REPLACE_HOLDS: WireFeatures = 1 << 15;
-
 /// The thin server decodes and serves
 /// [`crate::thin::ThinOp::UpdateLargeValuesWithOptions`] (partial-value
 /// updates through a branch view, thin op tag 18). A server without it
@@ -128,7 +125,17 @@ pub const FEATURE_EARLY_ACCEPT: WireFeatures = 1 << 20;
 /// Opt in explicitly. Ordinary reads retain their existing clamping rules.
 pub const FEATURE_EXACT_SNAPSHOTS: WireFeatures = 1 << 23;
 
+/// The replica accepts the ReplaceHolds sync message (v1, tag 21) on an existing link.
+pub const FEATURE_REPLACE_HOLDS: WireFeatures = 1 << 15;
+
 // `1 << 24` is reserved: it was `FEATURE_NULL_DEFAULTS` (#6845), reverted before any release.
+
+/// The peer understands SPEC 20 schemas (vector and point columns,
+/// specialised index declarations) and answers index searches
+/// (`Predicate::Search`, SPEC 20.4). A node sends a search upstream, and a
+/// schema version using any of these to a peer, only over a link that
+/// offered this; other queries and versions are byte-identical either way.
+pub const FEATURE_SPECIALISED_INDEXES: WireFeatures = 1 << 25;
 
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
@@ -698,6 +705,7 @@ fn default_transport_compression_features() -> WireFeatures {
 pub fn current_wire_features() -> WireFeatures {
     FEATURE_AUTHORIZATION_SCOPE_VIEWS
         | FEATURE_SCOPE_ISOLATED_CLIENT_RELAY
+        | FEATURE_SPECIALISED_INDEXES
         | FEATURE_SERIALIZABLE_BRANCH_READS
         | FEATURE_TEXT_AFFIX_PREDICATES
         | FEATURE_REPLACE_HOLDS
@@ -900,6 +908,45 @@ pub fn negotiate_wire(
 mod tests {
     // The entropy boundary needs a controlled internal test: a real process
     // restart cannot deterministically assert random allocation or zero retry.
+    /// SPEC 20 is wire feature bit 25, above every bit a released peer may
+    /// offer or a planned one reserves. The others' numbers are literal
+    /// here, so a merge cannot quietly share one.
+    #[test]
+    fn specialised_indexes_is_feature_bit_25_and_shares_it_with_no_other() {
+        assert_eq!(FEATURE_SPECIALISED_INDEXES, 1 << 25);
+        let taken: WireFeatures = [3, 4, 7]
+            .into_iter()
+            .chain(8..=24)
+            .fold(0, |bits, bit| bits | (1 << bit));
+        assert_eq!(taken & FEATURE_SPECIALISED_INDEXES, 0);
+        let features = [
+            FEATURE_PAYLOAD_ZSTD,
+            FEATURE_AUTHORIZATION_SCOPE_VIEWS,
+            FEATURE_SCOPE_ISOLATED_CLIENT_RELAY,
+            FEATURE_THIN_RESULTS,
+            FEATURE_HEARTBEAT,
+            FEATURE_SERIALIZABLE_BRANCH_READS,
+            FEATURE_TEXT_AFFIX_PREDICATES,
+            FEATURE_TYPED_ERROR_REASON,
+            FEATURE_REPLACE_HOLDS,
+            FEATURE_THIN_VIEW_PARTIAL_UPDATES,
+            FEATURE_ENCRYPTED_TEXT_MERGE,
+            FEATURE_ENCRYPTION_STAGE,
+            FEATURE_ROWS_V1,
+            FEATURE_EARLY_ACCEPT,
+            FEATURE_HIDDEN_CURRENT,
+            FEATURE_EXACT_SNAPSHOTS,
+            FEATURE_SPECIALISED_INDEXES,
+        ];
+        let mut seen: WireFeatures = 0;
+        for feature in features {
+            assert_eq!(feature.count_ones(), 1, "{feature:#x}");
+            assert_eq!(seen & feature, 0, "{feature:#x} is taken");
+            seen |= feature;
+        }
+        assert_ne!(current_wire_features() & FEATURE_SPECIALISED_INDEXES, 0);
+    }
+
     #[test]
     fn authority_incarnations_use_fresh_entropy_across_allocator_restarts() {
         let node = super::NodeUuid::from_bytes([91; 16]);

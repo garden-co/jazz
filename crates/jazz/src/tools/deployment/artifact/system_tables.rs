@@ -133,6 +133,7 @@ fn table(columns: &[Col], single: &[&str], composite: &[&[&str]]) -> TableSchema
             .collect(),
         policies: TablePolicies::default(),
         sharding: None,
+        specialised_indexes: Vec::new(),
         branch_by: Vec::new(),
         history: HistoryRetention::Full,
     }

@@ -68,6 +68,7 @@ fn schema() -> JazzSchema {
         indexed_columns: None,
         composite_indexes: Vec::new(),
         policies,
+        specialised_indexes: Vec::new(),
         sharding: None,
         branch_by: Vec::new(),
         history: Default::default(),

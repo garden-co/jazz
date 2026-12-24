@@ -78,6 +78,7 @@ fn schema() -> JazzSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies,
+            specialised_indexes: Vec::new(),
             sharding: None,
             branch_by: branch_by.into_iter().map(Into::into).collect(),
             history: Default::default(),

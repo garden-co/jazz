@@ -2498,6 +2498,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures",
+ "jazz-index",
  "jazz-model",
  "jazz-protocol",
  "jazz-text",
@@ -2724,6 +2725,13 @@ dependencies = [
  "uniffi",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "jazz-index"
+version = "2.0.0-beta.10"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

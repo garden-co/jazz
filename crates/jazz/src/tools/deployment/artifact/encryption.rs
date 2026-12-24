@@ -421,6 +421,10 @@ pub fn encrypted_value_type(ty: &ColumnType) -> Result<ValueType, &'static str> 
         ColumnType::TransactionId => {
             return Err("the encrypted cell type cannot encode a transaction ID");
         }
+        ColumnType::Vector { .. } => {
+            return Err("the encrypted cell type cannot encode a vector");
+        }
+        ColumnType::Point => return Err("the encrypted cell type cannot encode a point"),
     })
 }
 
@@ -458,7 +462,7 @@ fn is_empty_cell(value: &Value) -> bool {
 }
 
 /// What stops the equality format encoding values of `column_type`, if
-/// anything: a row or transaction-ID column, or an array of either (an array
+/// anything: a row, transaction-ID, vector or point column, or an array of one (an array
 /// has an encoding when its element type does). JSON and the scalar and
 /// enum types have one.
 fn without_equality_encoding(column_type: &ColumnType) -> Option<String> {
@@ -480,6 +484,8 @@ fn without_equality_encoding(column_type: &ColumnType) -> Option<String> {
         ColumnType::TransactionId => Some("transaction-ID".to_owned()),
         ColumnType::LegacyEnumPayload { .. } => Some("payload enum".to_owned()),
         ColumnType::ScalarEnum { .. } => Some("catalogue scalar enum".to_owned()),
+        ColumnType::Vector { .. } => Some("vector".to_owned()),
+        ColumnType::Point => Some("point".to_owned()),
     }
 }
 

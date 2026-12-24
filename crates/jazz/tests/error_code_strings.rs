@@ -111,6 +111,14 @@ fn pinned_reason(reason: Reason) -> &'static str {
         Reason::PredecessorRejected => "predecessor_rejected",
         Reason::SchemaVersionNotDeployed => "schema_version_not_deployed",
         Reason::IdentityMismatch => "identity_mismatch",
+        Reason::IndexServerOnly => "index_server_only",
+        Reason::IndexSearchUnsupportedUpstream => "index_search_unsupported_upstream",
+        Reason::IndexBuilding => "index_building",
+        Reason::VectorSearchUnbounded => "vector_search_unbounded",
+        Reason::VectorCandidatesOverCap => "vector_candidates_over_cap",
+        Reason::IndexDeclarationMismatch => "index_declaration_mismatch",
+        Reason::SearchQueryTooLong => "search_query_too_long",
+        Reason::SearchTooBroad => "search_too_broad",
         Reason::SchemaVersionUnsupported => "schema_version_unsupported",
         Reason::KeyPending => "key-pending",
         Reason::SpacePending => "space-pending",
@@ -202,12 +210,12 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
     );
 }
 
-/// Contract: builds recognise the same 25 refusal reasons, including the
+/// Contract: builds recognise the same 33 refusal reasons, including the
 /// names an encrypting client reports and the resolution refusals (E2EE
 /// R20).
 #[test]
 fn every_build_recognises_encryption_refusals() {
-    assert_eq!(Reason::ALL.len(), 25);
+    assert_eq!(Reason::ALL.len(), 33);
     for (name, reason) in [
         ("no-such-pending", Reason::NoSuchPending),
         ("already-resolved", Reason::AlreadyResolved),

@@ -206,6 +206,16 @@ pub(crate) fn schema(ty: &ColumnType, origin: &str) -> Result<String, CodegenErr
         ColumnType::TransactionId
         | ColumnType::Row { .. }
         | ColumnType::LegacyEnumPayload { .. } => format!("{IMPORTED}.Unknown"),
+        ColumnType::Vector { .. } | ColumnType::Point => {
+            return Err(CodegenError::unsupported(format!(
+                "{origin}: a {} column is not supported in Effect Schemas yet",
+                if matches!(ty, ColumnType::Point) {
+                    "point"
+                } else {
+                    "vector"
+                }
+            )));
+        }
     })
 }
 
