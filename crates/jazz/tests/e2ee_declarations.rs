@@ -663,6 +663,14 @@ fn a_policy_may_not_read_an_encrypted_value() {
             r#""tasks": { "read": "exists (from projects join tasks as t on t.projectId = projects.id where projects.name = null)" }"#,
             "projects.name",
         ),
+        (
+            r#""tasks": { "read": "allowedTo.read(project)", "readHistory": "exists projects(id = this.projectId, name = this.title)" }"#,
+            "projects.name",
+        ),
+        (
+            r#""tasks": { "read": "allowedTo.read(project)", "readHistory": "hasCurrentAccess() and past(exists projects(id = this.projectId, name = this.title))" }"#,
+            "projects.name",
+        ),
     ] {
         let permissions = permissions(MEMBERS_RULE).replace(
             r#""tasks": { "read": "allowedTo.read(project)", "insert": "allowedTo.update(project)" }"#,
@@ -680,6 +688,12 @@ fn a_policy_may_not_read_an_encrypted_value() {
         r#""tasks": { "read": "exists (from tasks as t where t.done = false)" }"#,
     );
     load(app.as_bytes(), plaintext.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    // So does a history rule over them.
+    let history = permissions(MEMBERS_RULE).replace(
+        r#""tasks": { "read": "allowedTo.read(project)", "insert": "allowedTo.update(project)" }"#,
+        r#""tasks": { "read": "allowedTo.read(project)", "readHistory": "hasCurrentAccess() and past(done = true)" }"#,
+    );
+    load(app.as_bytes(), history.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// The server keeps each schema version's declarations in a named,

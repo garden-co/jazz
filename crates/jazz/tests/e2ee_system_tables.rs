@@ -39,7 +39,9 @@ use jazz::tools::deployment::artifact::system_tables::{
 use jazz::tools::deployment::{
     DeploymentCatalogue, DeploymentError, DeploymentRequest, prepare_encrypted_deployment,
 };
-use jazz::tools::public_schema::{EncryptedColumn, EncryptionEntry, OperationPolicy, PlainType};
+use jazz::tools::public_schema::{
+    EncryptedColumn, EncryptionEntry, HistoryPolicy, OperationPolicy, PlainType,
+};
 use jazz::tools::{
     CmpOp, ColumnType, OpenTransactionId, PolicyExpr, PolicyValue, Schema, SchemaBuilder,
     SchemaHash, TableName, TablePolicies, TableSchemaBuilder,
@@ -1206,6 +1208,52 @@ fn deploy(
         permissions,
         schema.contains_key(&TableName::from(MEMBERS)),
     )
+}
+
+/// A raw deploy's policies are held to the rule the permissions file is: no
+/// rule of an app table, `readHistory` included, reaches a system table
+/// other than the members table.
+#[test]
+fn a_deployed_policy_may_not_reach_a_system_table() {
+    let mut fragment = with_e2ee_fragment(&app());
+    for table in fragment.values_mut() {
+        table.policies = TablePolicies::default();
+    }
+    let exists = |table: &str| PolicyExpr::Exists {
+        table: table.to_owned(),
+        condition: Box::new(PolicyExpr::True),
+    };
+    let with_history = |rule: PolicyExpr| {
+        let mut permissions = app_permissions();
+        permissions
+            .get_mut(&TableName::from("projects"))
+            .unwrap()
+            .history = HistoryPolicy::Rule(rule);
+        permissions
+    };
+    let mut read = app_permissions();
+    let select = &mut read.get_mut(&TableName::from("projects")).unwrap().select;
+    select.using = Some(PolicyExpr::And(vec![
+        select.using.clone().unwrap(),
+        exists(SPACES),
+    ]));
+    for (clause, permissions) in [
+        ("read", read),
+        ("readHistory", with_history(exists(SPACES))),
+        (
+            "readHistory, past",
+            with_history(PolicyExpr::AtVersion(Box::new(exists(SPACES)))),
+        ),
+    ] {
+        let error = deploy(&fragment, permissions)
+            .expect_err(clause)
+            .to_string();
+        assert!(
+            error.contains(&format!("a policy of projects reaches {SPACES}")),
+            "{clause}: {error}"
+        );
+    }
+    deploy(&fragment, with_history(exists(MEMBERS))).expect("a history rule may test membership");
 }
 
 /// A deployment accepts Jazz's system tables in versions that declare

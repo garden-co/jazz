@@ -30,7 +30,8 @@ use serde::{Deserialize, Serialize};
 use crate::catalogue::{BundleId, Permissions, bundle_id, permissions_of};
 use crate::schema::JazzSchema;
 use crate::tools::public_schema::{
-    ColumnType, OperationPolicy, Schema, SchemaHash, TableName, TablePolicies, TableSchema,
+    ColumnType, HistoryPolicy, OperationPolicy, PolicyExpr, Schema, SchemaHash, TableName,
+    TablePolicies, TableSchema,
 };
 
 use super::published::{
@@ -1767,13 +1768,29 @@ pub fn has_system_tables(schema: &Schema) -> bool {
         .any(|name| system_tables::is_system_table(name.as_str()))
 }
 
-pub(super) fn policy_clauses(policies: &TablePolicies) -> [(&'static str, &OperationPolicy); 4] {
+/// Every expression in a table's policies, by the operation it is written
+/// under: `using` and `with_check`, and the history rule if there is one.
+pub(super) fn policy_clauses(
+    policies: &TablePolicies,
+) -> impl Iterator<Item = (&'static str, &PolicyExpr)> {
+    let history = match &policies.history {
+        HistoryPolicy::Rule(rule) => Some(("readHistory", rule)),
+        HistoryPolicy::Omitted | HistoryPolicy::None | HistoryPolicy::All => None,
+    };
     [
         ("read", &policies.select),
         ("insert", &policies.insert),
         ("update", &policies.update),
         ("delete", &policies.delete),
     ]
+    .into_iter()
+    .flat_map(|(op, policy)| {
+        [&policy.using, &policy.with_check]
+            .into_iter()
+            .flatten()
+            .map(move |expr| (op, expr))
+    })
+    .chain(history)
 }
 
 /// The declarations the system tables of `version` follow: its own if it
