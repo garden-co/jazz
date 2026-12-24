@@ -1097,8 +1097,9 @@ pub(crate) struct MemberWatch {
     /// device that gave up, a pass a sync ran that failed, a failed pass
     /// after a member removal this client wrote, and the passes over a
     /// space whose members this client changed that gave up. The runtime
-    /// takes them at each turn.
-    pub background_requests: BTreeSet<SpaceAddress>,
+    /// takes them at each turn. `true` for a space whose keys a failed read
+    /// left unacquired: its step acquires them first.
+    pub background_requests: BTreeMap<SpaceAddress, bool>,
     /// Spaces whose last pass outside the watch (a reconnect pass, a
     /// background step or a pass the app called), or watch-driven pass over
     /// a space whose members this client did not change, wrote its most
@@ -1420,6 +1421,20 @@ pub(crate) struct Creations {
     pub(crate) dropped: BTreeSet<String>,
 }
 
+/// The check of an account whose verified state a read dropped
+/// (`E2eeClient::forget_account_on`). It ends with a check that succeeds,
+/// whoever ran it: until then the runtime goes on checking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AccountCheck {
+    /// None is owed.
+    #[default]
+    None,
+    /// Dropped, and the runtime has not planned a check yet.
+    Owed,
+    /// The runtime checks at a time it has planned.
+    Planned,
+}
+
 /// Everything the runtime and its hooks share.
 pub(crate) struct Shared {
     pub(crate) registry: Registry,
@@ -1445,6 +1460,8 @@ pub(crate) struct Shared {
     pub(crate) taken: RefCell<VecDeque<Report>>,
     pub(crate) published: RefCell<Published>,
     pub(crate) creations: RefCell<Creations>,
+    /// Whether the account is to be verified again after a read dropped it.
+    pub(crate) account_check: std::cell::Cell<AccountCheck>,
     /// Versions reads needed and did not hold, since the runtime last
     /// looked.
     pub(crate) missing: RefCell<VecDeque<Missing>>,
@@ -1558,6 +1575,7 @@ impl Shared {
             taken: Default::default(),
             published: Default::default(),
             creations: Default::default(),
+            account_check: Default::default(),
             missing: Default::default(),
             settling: Default::default(),
             waiting_reads: Default::default(),

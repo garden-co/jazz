@@ -17,7 +17,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::account::{AccountRead, AccountWatch};
-use crate::state::{RETRY_FIRST, RETRY_LAST};
+use crate::state::{AccountCheck, RETRY_FIRST, RETRY_LAST};
 use crate::{
     AccountStatus, ClientConfig, ClientError, DeviceStatus, E2eeClient, PendingApproval,
     PrivateStore, Report,
@@ -390,6 +390,7 @@ struct Gate {
     held: Cell<bool>,
     waiting: Cell<bool>,
     wake: Rc<dyn Fn()>,
+    shared: Rc<crate::state::Shared>,
 }
 
 struct Turn<'a>(&'a Gate);
@@ -397,7 +398,10 @@ struct Turn<'a>(&'a Gate);
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         self.0.held.set(false);
-        if self.0.waiting.replace(false) {
+        // A call that dropped the verified account leaves the loop, which
+        // may be asleep, its check to plan.
+        let owed = self.0.shared.account_check.get() == AccountCheck::Owed;
+        if self.0.waiting.replace(false) || owed {
             (self.0.wake)();
         }
     }
@@ -590,6 +594,7 @@ impl Encryption {
             client,
             reports,
         } = built;
+        let shared = Rc::clone(&client.shared);
         let encryption = Rc::new(Self {
             client,
             bridge_store,
@@ -597,6 +602,7 @@ impl Encryption {
                 held: Cell::new(false),
                 waiting: Cell::new(false),
                 wake: Rc::clone(&wake),
+                shared,
             },
             wake,
             db,
@@ -1192,12 +1198,16 @@ impl Encryption {
         }
     }
 
-    fn record_native_failure(&self, native: &NativeReadiness, error: ClientError) {
+    fn report_ready_failed(&self, error: &ClientError) {
         let text = describe(error.clone());
         let (code, message) = text.split_once(": ").expect("a host error has a code");
         self.reports
             .borrow_mut()
             .push(json!({ "type": "ready-failed", "code": code, "message": message }));
+    }
+
+    fn record_native_failure(&self, native: &NativeReadiness, error: ClientError) {
+        self.report_ready_failed(&error);
         native.recovery.borrow_mut().take();
         *native.result.borrow_mut() = Verification::Failed(error);
     }
@@ -1781,11 +1791,15 @@ async fn main_loop(this: Rc<Encryption>) {
     let mut spaces = None;
     let mut verify = true;
     // A verification that failed for a reason that may pass (the server is
-    // out of reach, the store failed) is tried again, later each time. A
-    // protocol refusal is reported and waits for the account to change.
+    // out of reach, the store failed) is tried again, later each time, and
+    // so are an account older than the verified one and any failure after a
+    // read dropped the verified account. Another protocol refusal is
+    // reported and waits for the account to change.
     // On the runtime clock, which a test may hold and step.
     let mut backoff = RETRY_FIRST;
     let mut retry_at: Option<web_time::Instant> = None;
+    // Whether a native host was told that its account is refused for now.
+    let mut told_refused = false;
     // A completion of another device's removal request that failed is tried
     // again with the verification that follows, after a wait of its own:
     // each successful verification resets `backoff`, so it would not grow.
@@ -1954,6 +1968,7 @@ async fn main_loop(this: Rc<Encryption>) {
             match verified {
                 Ok(Some(status)) => {
                     backoff = RETRY_FIRST;
+                    told_refused = false;
                     if this.native.is_some() {
                         retry_at = None;
                     }
@@ -2076,8 +2091,24 @@ async fn main_loop(this: Rc<Encryption>) {
                     backoff = (backoff * 2).min(RETRY_LAST);
                 }
                 Err(error) => {
+                    // An account verified before stays wanted, whatever the
+                    // server shows of it for now: a refusal is tried again
+                    // too. So is an older account than this store verified: a
+                    // server restored from a backup shows it to a device
+                    // opened again until it has caught up.
+                    let wanted = client.shared.account_check.get() != AccountCheck::None
+                        || matches!(
+                            error,
+                            ClientError::Protocol(jazz_e2ee::protocol::ProtocolError::StaleState)
+                        );
                     let retry = if let Some(native) = &this.native {
-                        if native_may_retry(&error) {
+                        let passes = native_may_retry(&error);
+                        if wanted || passes {
+                            // Its readiness is not over, but the app learns
+                            // the reason before its deadline.
+                            if !passes && !std::mem::replace(&mut told_refused, true) {
+                                this.report_ready_failed(&error);
+                            }
                             *native.result.borrow_mut() = Verification::Retry(error.clone());
                             true
                         } else {
@@ -2085,7 +2116,7 @@ async fn main_loop(this: Rc<Encryption>) {
                             false
                         }
                     } else {
-                        may_pass_later(&error)
+                        wanted || may_pass_later(&error)
                     };
                     if retry {
                         retry_at = Some(client.shared.now() + backoff);
@@ -2622,6 +2653,15 @@ async fn main_loop(this: Rc<Encryption>) {
             .filter(|_| background_now && client.waiting_reads_in_flight())
             .map(BackgroundQueue::starves_at)
             .filter(|at| *at > client.shared.now());
+        // A pass whose read contradicted the verified account dropped it, and
+        // nothing is delivered or acquired until it is verified again.
+        // A check still due, for want of the connection, runs with it.
+        if client.shared.account_check.get() != AccountCheck::None {
+            if retry_at.is_none() && !verify {
+                retry_at = Some(client.shared.now() + backoff);
+            }
+            client.shared.account_check.set(AccountCheck::Planned);
+        }
         this.set_stage(if background_now {
             "background pass"
         } else {
@@ -2684,7 +2724,15 @@ async fn main_loop(this: Rc<Encryption>) {
                 && approval.as_mut().is_some_and(|(_, watches)| {
                     watches.iter_mut().any(|rows| rows.take_in(|_| Some(())))
                 }));
+        // So is a check, or a look for a challenge, whose wait passed while
+        // this turn ran.
+        let now = client.shared.now();
+        let due = |at: Option<web_time::Instant>| at.is_some_and(|at| at <= now);
+        let retry_due = due(retry_at)
+            || (this.status.get() == Some(AccountStatus::AwaitingApproval)
+                && (due(retry_challenge_at) || (approval.is_some() && due(recheck_at))));
         if arrived
+            || retry_due
             || this.reconnected.get()
             || this.first_online.get()
             || (background_now && starves_at.is_none())
@@ -2707,7 +2755,9 @@ async fn main_loop(this: Rc<Encryption>) {
 /// rotation's rest, a pass over a space whose members this client changed,
 /// a read in back-off, a background step's retry, or a
 /// retry of the background listing, of the key watch's opening or of a
-/// failed sync. No kind of work hides another's.
+/// failed sync. No kind of work hides another's: one already due is left
+/// out, as the host drops a deadline in the past and every later one with
+/// it. The end of the turn asks for the next turn instead.
 fn pending_deadline(
     client: &E2eeClient,
     loop_retries: [Option<web_time::Instant>; 4],
@@ -2718,6 +2768,7 @@ fn pending_deadline(
     loop_retries
         .into_iter()
         .flatten()
+        .filter(|at| *at > now)
         .chain(client.next_rotation_retry())
         .chain(client.next_member_pass_retry())
         .chain(client.next_settle_retry())
@@ -2882,7 +2933,7 @@ impl BackgroundQueue {
     /// Queues `spaces` that a failed attempt elsewhere left unserved, each
     /// as a step that failed once: offline it waits for the connection,
     /// online for its first retry time. A space already queued keeps its
-    /// step.
+    /// step, which does what both were queued for.
     fn retry(
         &mut self,
         spaces: Vec<crate::spaces::BackgroundSpace>,
@@ -2890,11 +2941,12 @@ impl BackgroundQueue {
         online: bool,
     ) {
         for space in spaces {
-            if self
+            let queued = self
                 .steps
-                .iter()
-                .any(|step| step.space.space == space.space)
-            {
+                .iter_mut()
+                .find(|step| step.space.space == space.space);
+            if let Some(queued) = queued {
+                queued.space.also(&space);
                 continue;
             }
             let step = BackgroundStep {
@@ -2966,16 +3018,17 @@ impl BackgroundQueue {
         self.partial(step, lacking, now, online);
     }
 
-    /// Keeps the steps of `queued` whose space this queue lacks, behind its
-    /// own.
+    /// Keeps the steps of `queued`: those whose space this queue lacks behind
+    /// its own, the others' work in its step for the space.
     fn keep(&mut self, queued: BackgroundQueue) {
         for step in queued.steps {
-            if !self
+            let own = self
                 .steps
-                .iter()
-                .any(|own| own.space.space == step.space.space)
-            {
-                self.steps.push_back(step);
+                .iter_mut()
+                .find(|own| own.space.space == step.space.space);
+            match own {
+                Some(own) => own.space.also(&step.space),
+                None => self.steps.push_back(step),
             }
         }
     }
@@ -3424,6 +3477,57 @@ mod tests {
         );
         assert_eq!(retry_after(Some((1, later)), now), Some(later));
         assert_eq!(retry_after(None, now), None);
+    }
+
+    /// The same for the loop's own retries, such as the account's next check.
+    #[test]
+    fn a_due_check_does_not_hide_a_later_deadline() {
+        let (_, _, declarations) = jazz::tools::deployment::artifact::load_client_encrypted(
+            include_bytes!("../../../jazz-codegen/tests/apps/encrypted/jazz.app.json"),
+            jazz::tools::AppId::from_name("due-check"),
+            "test",
+        )
+        .unwrap();
+        let built = run(build_client(
+            declarations.unwrap(),
+            uuid::Uuid::new_v4().to_string(),
+            Rc::new(crate::MemoryStore::new()),
+            None,
+        ))
+        .unwrap();
+        // Holds the clock where it is.
+        built.client.advance_settle_clock(Duration::ZERO);
+        let now = built.client.shared.now();
+        let later = now + Duration::from_secs(2);
+        let deadline = |retries| pending_deadline(&built.client, retries, None, [None, None, None]);
+        assert_eq!(deadline([Some(now), Some(later), None, None]), Some(later));
+        assert_eq!(deadline([Some(now), None, None, None]), None);
+    }
+
+    /// A space queued for its delivery pass whose keys then could not be
+    /// acquired: its one step does both, whichever queue it was in.
+    #[test]
+    fn a_queued_step_takes_on_what_its_space_is_queued_for_again() {
+        let now = web_time::Instant::now();
+        let step = |newer| crate::spaces::BackgroundSpace {
+            space: jazz_e2ee::protocol::records::space::SpaceAddress {
+                scope_id: "projects".into(),
+                identifier: "plans".into(),
+            },
+            held: true,
+            newer,
+        };
+        let newer = |queue: &BackgroundQueue| -> Vec<bool> {
+            queue.steps.iter().map(|step| step.space.newer).collect()
+        };
+
+        let mut queue = BackgroundQueue::new(vec![step(false)], now);
+        queue.retry(vec![step(true)], now, true);
+        assert_eq!(newer(&queue), [true]);
+
+        let mut listed = BackgroundQueue::new(vec![step(false)], now);
+        listed.keep(queue);
+        assert_eq!(newer(&listed), [true]);
     }
 
     fn run<T>(future: impl Future<Output = T>) -> T {

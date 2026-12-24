@@ -46,7 +46,7 @@ pub use devices::{ApprovedBy, DeviceInfo, DeviceStatus, PendingApproval};
 
 use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
-use crate::state::Report;
+use crate::state::{AccountCheck, Report};
 use rows::{Row, account_id_cell, uuid_cell};
 
 /// Reads and publications that keep meeting concurrent writes give up
@@ -767,6 +767,9 @@ impl E2eeClient {
             let abandon = AbandonOnDrop(db, tx);
             let outcome = Box::pin(self.step(db, tx)).await;
             drop(abandon);
+            if matches!(outcome, Ok(Step::Done(_))) {
+                self.shared.account_check.set(AccountCheck::None);
+            }
             match outcome {
                 Ok(Step::Again) => continue,
                 Ok(Step::Done(status))
@@ -1319,7 +1322,9 @@ impl E2eeClient {
                     | ProtocolError::Unsupported(_),
             )
         ) {
-            *self.account.borrow_mut() = None;
+            if self.account.borrow_mut().take().is_some() {
+                self.shared.account_check.set(AccountCheck::Owed);
+            }
             *self.verified_read.borrow_mut() = None;
             *self.awaiting_read.borrow_mut() = None;
         }

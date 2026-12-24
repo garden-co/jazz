@@ -609,7 +609,8 @@ impl E2eeClient {
                                 .member_watch
                                 .borrow_mut()
                                 .background_requests
-                                .insert(address.clone());
+                                .entry(address.clone())
+                                .or_default();
                             marked.insert(address);
                             done.push(row);
                             continue;
@@ -1005,11 +1006,13 @@ impl E2eeClient {
                     .member_passes
                     .contains_key(&space)
             {
-                self.shared
+                *self
+                    .shared
                     .member_watch
                     .borrow_mut()
                     .background_requests
-                    .insert(space.clone());
+                    .entry(space.clone())
+                    .or_default() |= acquisition_failed;
             }
             // Rows written under a refused creation's key, now that the real
             // key may be held (protocol §3.2).

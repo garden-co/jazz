@@ -4379,7 +4379,10 @@ verifies; one that fails is skipped and reported, like a held-key record. Every 
 state is used: older evidence (an earlier cut, a lower generation, a chain
 that no longer reaches the floor's epoch) is refused with `stale-state`, and
 the runtime reads again; it never decrypts, writes or delivers with the older
-state. An account whose chain no longer contains the floor's root is
+state. A device that drops its own verified account on a refused read verifies
+it again by itself, also when that check is refused in turn, and the background
+pass (§3.4) goes on acquiring the keys that read left out, each with a back-off,
+until the evidence is current. An account whose chain no longer contains the floor's root is
 `root-not-mine`, and an own-account floor whose device is no longer active is
 `device-no-longer-active` (§2.4). Floors are wiped with the held keys (§6.4).
 Protection starts at the device's first observation of each account:

@@ -1104,6 +1104,55 @@ fn a_swapped_app_root_is_root_not_mine() {
     );
 }
 
+/// Contract: while a server shows such a swapped root, alice's runtime goes
+/// on refusing it, checking again after pauses that grow: a few times in a
+/// hundred seconds.
+#[test]
+fn checks_of_a_swapped_root_keep_their_pause() {
+    use jazz_e2ee_client::host::{bridge::JsStore, runtime};
+    let settings = EncryptionSettings::default();
+    let alice = account(0xa7);
+    let dir = tempfile::tempdir().unwrap();
+    let live = dir.path().join("server.sqlite");
+    let empty = dir.path().join("empty.sqlite");
+    empty_server_at(&live, &settings);
+    copy_database(&live, &empty);
+    let client = open_account(Rc::new(MemoryStore::new()), alice, settings.clone(), None);
+    {
+        let server = secure_authority_with(&settings, Some(&live));
+        let (db, _link) = session(&client, &server, alice, &settings, 1, None);
+        drive(&server, &[&db], client.ensure_account(&db)).unwrap();
+    }
+    let forged = secure_authority_with(&settings, Some(&empty));
+    server_root(&forged, alice, "app", 1);
+    advance_cut(&forged, 40);
+    let (db, _link) = session(&client, &forged, alice, &settings, 2, None);
+    client.advance_settle_clock(std::time::Duration::ZERO);
+    let (client, db) = (Rc::new(client), Rc::new(db));
+    let runtime = runtime::Encryption::new(
+        runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(JsStore::default()),
+        Rc::clone(&db),
+    );
+    let mut checks = 0;
+    for _ in 0..100 {
+        for _ in 0..20 {
+            runtime.drive();
+            pump(&forged, &db);
+        }
+        let error = runtime.state()["error"].to_string();
+        assert!(error.contains("root-not-mine"), "{error}");
+        assert!(client.with_account(|_| ()).is_none());
+        checks += usize::from(client.take_public_account_reads() > 0);
+        client.advance_settle_clock(std::time::Duration::from_secs(1));
+    }
+    assert!((3..=10).contains(&checks), "{checks} checks");
+}
+
 /// Contract: after alice's account was reset on her second device, a
 /// server that replays the older generation to that device (restored from
 /// before the reset) is refused as `stale-state`; the device publishes
