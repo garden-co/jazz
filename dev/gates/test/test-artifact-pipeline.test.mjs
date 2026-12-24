@@ -11,6 +11,7 @@ import {
   command,
   unlockArtifactBuildLock,
   fastWasmTargetDirectory,
+  prepareRustToolchain,
   withArtifactBuildLock,
 } from "../build-test-artifacts.mjs";
 
@@ -418,6 +419,29 @@ test("a failed runtime artifact build releases its scope", async () => {
   assert.deepEqual(aborted, ["fast WASM"]);
 });
 
+test("the Rust toolchain and its wasm32 target are installed once, before the pair", async () => {
+  const steps = async (wasmLibraries) => {
+    const calls = [];
+    await prepareRustToolchain(
+      async (executable, args) => calls.push([executable, ...args].join(" ")),
+      undefined,
+      () => wasmLibraries,
+    );
+    return calls;
+  };
+  assert.deepEqual(await steps(tmpdir()), ["cargo --version"]);
+  assert.deepEqual(await steps(join(tmpdir(), "jazz-no-such-target")), [
+    "cargo --version",
+    "rustup target add wasm32-unknown-unknown",
+  ]);
+  const pipeline = readFileSync(new URL("../build-test-artifacts.mjs", import.meta.url), "utf8");
+  assert.match(
+    pipeline,
+    /await prepareRustToolchain\(command, scope\);\n\s+await buildTestArtifacts\(/,
+    "the producer must install the toolchain before it builds",
+  );
+});
+
 test("the native pair builds at the same time, and nothing uses it before both are done", async () => {
   const started = [];
   const finish = {};
@@ -593,6 +617,8 @@ test("CI uses the correctness artifact path while package builds keep release WA
     "CARGO_NET_OFFLINE",
     "RUSTC",
     "RUSTC_WRAPPER",
+    // Without it rustup installs the toolchain again, in ~/.rustup.
+    "RUSTUP_HOME",
     "SCCACHE_*",
   ];
   const expectedLease = [
