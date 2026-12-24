@@ -1481,3 +1481,101 @@ fn null_default_tables(path: &Path) -> Vec<String> {
         .collect::<Result<_, _>>()
         .unwrap()
 }
+
+/// Bob compares a required UUID through an aliased relation. Both the claim
+/// and the literal must match a projected default as well as an explicit owner.
+#[test]
+fn required_relation_columns_keep_their_type_for_claims_and_literals() {
+    use jazz::tools::public_schema::{
+        RelationCmpOp, RelationColumnRef, RelationExpr, RelationPredicate, RelationValueRef,
+    };
+    let app = |optional: bool| {
+        let tasks = TableSchemaBuilder::new("tasks");
+        let tasks = if optional {
+            tasks.nullable_fk_column("owner", "users")
+        } else {
+            tasks.fk_column("owner", "users")
+        };
+        let policy = |right| PolicyExpr::ExistsRel {
+            rel: RelationExpr::Filter {
+                input: Box::new(RelationExpr::TableScan {
+                    table: "tasks".into(),
+                    alias: Some("job".into()),
+                }),
+                predicate: RelationPredicate::Cmp {
+                    left: RelationColumnRef {
+                        scope: Some("job".into()),
+                        column: "owner".into(),
+                    },
+                    op: RelationCmpOp::Eq,
+                    right,
+                },
+            },
+        };
+        let claim = policy(RelationValueRef::SessionRef(vec![
+            "claims".into(),
+            "owner".into(),
+        ]));
+        let literal = policy(RelationValueRef::Literal(serde_json::json!(
+            id(ANN).0.to_string()
+        )));
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(tasks.policies(allow_all_policies()))
+                .table(
+                    TableSchemaBuilder::new("users")
+                        .column("name", ColumnType::Text)
+                        .policies(allow_all_policies()),
+                )
+                .table(
+                    TableSchemaBuilder::new("by_claim")
+                        .column("title", ColumnType::Text)
+                        .policies(allow_all_writes().with_select(claim)),
+                )
+                .table(
+                    TableSchemaBuilder::new("by_literal")
+                        .column("title", ColumnType::Text)
+                        .policies(allow_all_writes().with_select(literal)),
+                )
+                .build(),
+        )
+    };
+    let (from, to) = (app(true), app(false));
+    let lens = MigrationLens::new(
+        from.version_id(),
+        to.version_id(),
+        vec![
+            table_lens("tasks", vec![require("owner", user(ANN))]),
+            table_lens("users", vec![]),
+            table_lens("by_claim", vec![]),
+            table_lens("by_literal", vec![]),
+        ],
+    )
+    .unwrap();
+    let db = open(config(&to, 0).with_migrations(vec![from.clone()], vec![lens]));
+    block_on(db.set_authority()).unwrap();
+    let old = open(config(&from, 1));
+    let _link = connect(&old, &db);
+    insert(&db, "by_claim", 2, &[("title", text("one"))]);
+    insert(&db, "by_literal", 3, &[("title", text("two"))]);
+    let bob = AuthorSubject::for_test_bytes([9; 16]);
+    block_on(db.set_identity_claims(
+        bob,
+        cells(&[("\0claims:owner", text(&id(ANN).0.to_string()))]),
+    ));
+    let counts = || {
+        ["by_claim", "by_literal"].map(|table| {
+            let query = db.prepare_query(&Query::from(table)).unwrap();
+            block_on(db.all_for_identity(&query, ReadOpts::default(), bob))
+                .unwrap()
+                .len()
+        })
+    };
+    insert(&old, "tasks", 1, &[("owner", NULL)]);
+    pump(&db, [&old]);
+    assert_eq!(counts(), [1, 1]);
+    update(&db, "tasks", 1, &[("owner", user(41))]).unwrap();
+    assert_eq!(counts(), [0, 0]);
+    update(&db, "tasks", 1, &[("owner", user(ANN))]).unwrap();
+    assert_eq!(counts(), [1, 1]);
+}
