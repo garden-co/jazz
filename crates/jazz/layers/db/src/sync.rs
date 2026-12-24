@@ -4936,6 +4936,18 @@ impl Kept {
         self.rows.get(table)
     }
 
+    /// Whether a recheck of `table` judges `row` ([`Kept::to_recheck`]):
+    /// found by key, as a written row asks it of every session.
+    fn rechecks(&self, table: &str, row: &(RowUuid, Vec<u8>)) -> bool {
+        self.rows
+            .get(table)
+            .is_some_and(|rows| rows.contains_key(row))
+            || self
+                .joined
+                .get(table)
+                .is_some_and(|rows| rows.contains_key(row))
+    }
+
     /// The rows of `table` a recheck judges: those kept, and the joined
     /// rows the reader could not read.
     fn to_recheck(&self, table: &str) -> Vec<(RowUuid, Vec<u8>)> {
@@ -18869,16 +18881,21 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     &mut written_values,
                                 )
                                 .await?;
-                        let held = inner.sessions.borrow()[index].held.to_recheck(&table);
+                        let held = &inner.sessions.borrow()[index].held;
                         if touched {
+                            let held = held.to_recheck(&table);
                             recheck.extend(
                                 held.into_iter().map(|(row, key)| (table.clone(), row, key)),
                             );
                         } else if written_tables.contains(table.as_str()) {
-                            let held: HashSet<_> = held.into_iter().collect();
                             for ((t, row, key), _) in &written_keys {
-                                if *t == table && held.contains(&(*row, key.clone())) {
-                                    recheck.push((table.clone(), *row, key.clone()));
+                                if *t != table {
+                                    continue;
+                                }
+                                let written = (*row, key.clone());
+                                if held.rechecks(&table, &written) {
+                                    let (row, key) = written;
+                                    recheck.push((table.clone(), row, key));
                                 }
                             }
                         }
