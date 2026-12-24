@@ -4272,10 +4272,6 @@ struct Watches {
     /// [`Reached`]): a deleted row's support is let go of where nothing
     /// else reaches it ([`Watches::deleted`]).
     reached: HashMap<u64, Reached>,
-    /// Per key, the owners whose [`Reached`] has edges out of it: a
-    /// written row finds who followed its support without visiting every
-    /// owner.
-    reaching: HashMap<u64, HashSet<u64>>,
 }
 
 /// One owner's support as walked: which row reached each correlation key,
@@ -4285,16 +4281,109 @@ struct Watches {
 /// of in turn, though the row stays watched (the replica holds it).
 #[derive(Default)]
 struct Reached {
-    /// Each key's edges out: a row's to the keys its support follows, a
-    /// correlation's to the rows found under it.
-    to: HashMap<u64, HashSet<u64>>,
-    /// Each key's edges in.
-    from: HashMap<u64, HashSet<u64>>,
+    /// From a row to the keys its support follows, and from a correlation
+    /// to the rows found under it.
+    edges: Edges,
     /// Rows whose support the subscription follows as its own (its result
     /// rows): reached whatever else lets go of them.
     roots: HashSet<u64>,
     /// The keys that are correlations, not rows: released once unreached.
     correlations: HashSet<u64>,
+}
+
+/// Directed edges between watch keys. Every row of every open list has
+/// several, for as long as the list is open, so they lie in one sorted list
+/// (20 bytes an edge) rather than in a set per key. Changes since it was
+/// sorted lie beside it, and are merged in once there are many
+/// ([`Edges::tidy`]).
+#[derive(Default)]
+struct Edges {
+    /// `(from, to)` in order, each once.
+    sorted: Vec<(u64, u64)>,
+    /// The places in `sorted`, in order of `to`.
+    by_to: Vec<u32>,
+    /// Edges added since, in no order; one may be here twice.
+    added: Vec<(u64, u64)>,
+    /// Edges of `sorted` removed since.
+    removed: HashSet<(u64, u64)>,
+}
+
+impl Edges {
+    /// How many changes may lie beside the sorted list: each lookup reads
+    /// those added.
+    const UNSORTED: usize = 256;
+
+    fn add(&mut self, from: u64, to: u64) {
+        if self.removed.remove(&(from, to)) {
+            return;
+        }
+        // A list's first walk finds nothing sorted and only adds. A later
+        // one adds again what it walks again: most is sorted, and of the
+        // few edges beside it none is kept twice, or they would soon seem
+        // many.
+        let known = !self.sorted.is_empty()
+            && (self.sorted.binary_search(&(from, to)).is_ok()
+                || (self.added.len() <= Self::UNSORTED && self.added.contains(&(from, to))));
+        if !known {
+            self.added.push((from, to));
+        }
+    }
+
+    fn remove(&mut self, from: u64, to: u64) {
+        self.added.retain(|edge| *edge != (from, to));
+        if self.sorted.binary_search(&(from, to)).is_ok() {
+            self.removed.insert((from, to));
+        }
+    }
+
+    /// Merge the changes in when there are many. Lookups are right either
+    /// way, only slower.
+    fn tidy(&mut self) {
+        if self.added.len() + self.removed.len() > Self::UNSORTED {
+            self.settle();
+        }
+    }
+
+    /// Merge the changes in.
+    fn settle(&mut self) {
+        let removed = std::mem::take(&mut self.removed);
+        if !removed.is_empty() {
+            self.sorted.retain(|edge| !removed.contains(edge));
+        }
+        self.sorted.append(&mut std::mem::take(&mut self.added));
+        self.sorted.sort();
+        self.sorted.dedup();
+        self.sorted.shrink_to_fit();
+        let count = u32::try_from(self.sorted.len()).expect("fewer than 2^32 edges");
+        self.by_to = (0..count).collect();
+        let sorted = &self.sorted;
+        self.by_to
+            .sort_unstable_by_key(|place| sorted[*place as usize].1);
+    }
+
+    /// The keys `from` leads to.
+    fn out_of(&self, from: u64) -> impl Iterator<Item = u64> {
+        let start = self.sorted.partition_point(|edge| edge.0 < from);
+        self.sorted[start..]
+            .iter()
+            .take_while(move |edge| edge.0 == from)
+            .filter(|edge| !self.removed.contains(edge))
+            .chain(self.added.iter().filter(move |edge| edge.0 == from))
+            .map(|edge| edge.1)
+    }
+
+    /// Whether an edge leads to `to`.
+    fn reach(&self, to: u64) -> bool {
+        let start = self
+            .by_to
+            .partition_point(|place| self.sorted[*place as usize].1 < to);
+        self.by_to[start..]
+            .iter()
+            .map(|place| &self.sorted[*place as usize])
+            .take_while(|edge| edge.1 == to)
+            .any(|edge| !self.removed.contains(edge))
+            || self.added.iter().any(|edge| edge.1 == to)
+    }
 }
 
 impl Drop for Watches {
@@ -4492,6 +4581,7 @@ impl Watches {
     /// Hold `key` for every owner that holds one of `matched`, and return
     /// those whose support of row watch `key` is not followed yet.
     fn share(&mut self, matched: &[u64], key: u64) -> Vec<u64> {
+        self.tidy();
         let owners: Vec<u64> = self
             .by_owner
             .iter()
@@ -4536,10 +4626,9 @@ impl Watches {
     /// Whether `owner` still reaches row watch `key`: a root, or an edge
     /// in left to it (see [`Reached`]).
     fn reaches(&self, owner: u64, key: u64) -> bool {
-        self.reached.get(&owner).is_some_and(|reached| {
-            reached.roots.contains(&key)
-                || reached.from.get(&key).is_some_and(|from| !from.is_empty())
-        })
+        self.reached
+            .get(&owner)
+            .is_some_and(|reached| reached.roots.contains(&key) || reached.edges.reach(key))
     }
 
     /// Record that `owner` followed the support of row watch `key`.
@@ -4555,12 +4644,7 @@ impl Watches {
             return;
         }
         let reached = self.reached.entry(owner).or_default();
-        let out = reached.to.entry(from).or_default();
-        if out.is_empty() {
-            self.reaching.entry(from).or_default().insert(owner);
-        }
-        out.insert(to);
-        reached.from.entry(to).or_default().insert(from);
+        reached.edges.add(from, to);
         if correlation {
             reached.correlations.insert(to);
         }
@@ -4580,12 +4664,12 @@ impl Watches {
     /// so a restore follows it again ([`Watches::share`]). Costs what it
     /// lets go of.
     fn deleted(&mut self, key: u64) {
+        self.tidy();
         let owners: Vec<u64> = self
-            .reaching
-            .get(&key)
-            .into_iter()
-            .flatten()
-            .copied()
+            .reached
+            .iter()
+            .filter(|(_, reached)| reached.edges.out_of(key).next().is_some())
+            .map(|(owner, _)| *owner)
             .collect();
         for owner in owners {
             if let Some(rows) = self.supported.get_mut(&owner) {
@@ -4598,24 +4682,12 @@ impl Watches {
             };
             let mut cut = vec![key];
             while let Some(node) = cut.pop() {
-                let Some(children) = reached.to.remove(&node) else {
-                    continue;
-                };
-                if let Some(owners) = self.reaching.get_mut(&node) {
-                    owners.remove(&owner);
-                    if owners.is_empty() {
-                        self.reaching.remove(&node);
-                    }
-                }
+                let children: Vec<u64> = reached.edges.out_of(node).collect();
                 for child in children {
-                    let Some(from) = reached.from.get_mut(&child) else {
-                        continue;
-                    };
-                    from.remove(&node);
-                    if !from.is_empty() || reached.roots.contains(&child) {
+                    reached.edges.remove(node, child);
+                    if reached.edges.reach(child) || reached.roots.contains(&child) {
                         continue;
                     }
-                    reached.from.remove(&child);
                     if reached.correlations.remove(&child) {
                         released.push(child);
                     } else {
@@ -4637,7 +4709,34 @@ impl Watches {
 
     /// Whether some owner followed row watch `key`'s support.
     fn reaches_from(&self, key: u64) -> bool {
-        self.reaching.contains_key(&key)
+        self.reached
+            .values()
+            .any(|reached| reached.edges.out_of(key).next().is_some())
+    }
+
+    /// Sort what each owner's walks since added to its edges, where that is
+    /// much (see [`Edges::tidy`]).
+    fn tidy(&mut self) {
+        for reached in self.reached.values_mut() {
+            reached.edges.tidy();
+        }
+    }
+
+    /// `owner`'s rows were walked: after the first walk, its opening, its
+    /// edges take the least memory. A later one, for a changed window, adds
+    /// little: sorting everything each time would cost the whole list for
+    /// each changed row.
+    fn walked(&mut self, owner: u64) {
+        let Some(reached) = self.reached.get_mut(&owner) else {
+            return;
+        };
+        if reached.edges.sorted.is_empty() {
+            reached.edges.settle();
+            reached.roots.shrink_to_fit();
+            reached.correlations.shrink_to_fit();
+        } else {
+            reached.edges.tidy();
+        }
     }
 
     /// Record that `owner` followed correlation `key` with `nested`.
@@ -4694,16 +4793,7 @@ impl Watches {
     fn release(&mut self, owner: u64) {
         self.nested.remove(&owner);
         self.supported.remove(&owner);
-        if let Some(reached) = self.reached.remove(&owner) {
-            for from in reached.to.keys() {
-                if let Some(owners) = self.reaching.get_mut(from) {
-                    owners.remove(&owner);
-                    if owners.is_empty() {
-                        self.reaching.remove(from);
-                    }
-                }
-            }
-        }
+        self.reached.remove(&owner);
         self.opened.remove(&owner);
         self.opening.remove(&owner);
         self.changes.remove(&owner);
@@ -18956,6 +19046,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // A row watch covers every branch copy of the row, as the
                 // walk follows it: the row supports nothing only once no
                 // copy is alive.
+                watch.tidy();
                 for ((table, row, _), keys) in &written_keys {
                     let row_key = keys[0];
                     if !watch.reaches_from(row_key) {
@@ -19677,6 +19768,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 .follow_support(&support, image, whole(image), &mut follow)
                                 .await?;
                         }
+                        watch.walked(id);
                         images.extend(extra);
                         touched.extend(gone);
                     }
@@ -24786,6 +24878,68 @@ fn versions_filter(count: usize) -> String {
         })
         .collect();
     crate::compile::or(&terms)
+}
+
+#[cfg(test)]
+mod edges_tests {
+    use super::{Edges, Reached, Watches};
+    use std::collections::BTreeSet;
+
+    /// Edges answer as a plain set of them would, whatever lies beside the
+    /// sorted list.
+    #[test]
+    fn edges_answer_as_a_set_of_them() {
+        let mut state = 7u64;
+        let mut next = |below: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % below
+        };
+        let (mut edges, mut model) = (Edges::default(), BTreeSet::new());
+        for step in 0..20_000 {
+            let (from, to) = (next(40), next(40));
+            match next(100) {
+                0 => edges.settle(),
+                1 => edges.tidy(),
+                2..=49 => {
+                    edges.remove(from, to);
+                    model.remove(&(from, to));
+                }
+                _ => {
+                    edges.add(from, to);
+                    model.insert((from, to));
+                }
+            }
+            let out: BTreeSet<u64> = edges.out_of(from).collect();
+            let expected = model.iter().filter(|edge| edge.0 == from);
+            assert_eq!(out, expected.map(|edge| edge.1).collect(), "step {step}");
+            assert_eq!(
+                edges.reach(to),
+                model.iter().any(|edge| edge.1 == to),
+                "step {step}"
+            );
+        }
+    }
+
+    /// An edge walked twice before it is sorted is one edge: the deleted
+    /// row's correlation is let go of, once.
+    #[test]
+    fn an_edge_added_twice_is_let_go_of_once() {
+        let (owner, row, correlation) = (1, 10, 20);
+        let mut watch = Watches::default();
+        watch.hold(owner, correlation);
+        watch.hold(2, correlation);
+        watch.root(owner, row);
+        watch.reach(owner, row, correlation, true);
+        watch.reach(owner, row, correlation, true);
+        watch.deleted(row);
+        assert!(!watch.reaches_from(row));
+        assert!(!watch.held_by_other(2, correlation));
+        assert!(watch.contains(&correlation), "the other owner holds it");
+        let Reached { correlations, .. } = &watch.reached[&owner];
+        assert!(correlations.is_empty());
+    }
 }
 
 #[cfg(test)]
