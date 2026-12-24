@@ -4908,6 +4908,8 @@ struct Resume {
     /// without changing. `prior` is the result as of `since`; a row not in
     /// it ships, and supporting rows whose access changed ship or evict.
     prior: Option<HashSet<RowUuid>>,
+    /// Of a table with branches, `prior`'s rows as they were.
+    prior_copies: Option<PriorCopies>,
     /// The policies the client's result as of `since` was read under, when
     /// they are another bundle's than the session's now (see [`Then`]):
     /// `prior` was read under them, and so is whether the client could read
@@ -4931,6 +4933,37 @@ impl Resume {
         at <= Pos::at(self.since)
             && !self.merged.contains(&row)
             && self.prior.as_ref().is_none_or(|prior| prior.contains(&row))
+    }
+}
+
+/// The rows of a prior result of a table with branches: an id can have a
+/// version on several.
+#[derive(Clone, Debug)]
+struct PriorCopies {
+    /// The branch keys of `rows`, each with its number there. Empty for a read
+    /// of one branch view: it shows an id once, so a row's version says which
+    /// copy it was.
+    branches: HashMap<Vec<u8>, u32>,
+    /// Each row's id and version, and its branch's number, sorted.
+    rows: Vec<(RowUuid, Pos, u32)>,
+    /// The read asked for deleted rows too.
+    deleted: bool,
+}
+
+impl PriorCopies {
+    /// Whether the version `at` of `row` was in the result, on any branch.
+    fn had_version(&self, row: RowUuid, at: Pos) -> bool {
+        let from = self.rows.partition_point(|prior| *prior < (row, at, 0));
+        self.rows
+            .get(from)
+            .is_some_and(|prior| (prior.0, prior.1) == (row, at))
+    }
+
+    /// Whether the version `at` of `row` on branch `key` was in the result.
+    fn had_copy(&self, row: RowUuid, at: Pos, key: &[u8]) -> bool {
+        self.branches
+            .get(key)
+            .is_some_and(|branch| self.rows.binary_search(&(row, at, *branch)).is_ok())
     }
 }
 
@@ -8530,9 +8563,100 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         rows: &HashSet<RowUuid>,
         since: u64,
     ) -> Result<HashSet<RowUuid>, Error> {
-        const SIZES: [usize; 4] = [1, 8, 64, 512];
-        let rows: Vec<&RowUuid> = rows.iter().collect();
+        let sql = |rows: &str| {
+            let table = quote(table);
+            format!("SELECT id FROM {table} WHERE _clock > ?1 AND id IN ({rows})")
+        };
         let mut newer = HashSet::new();
+        for (chunk, found) in self
+            .rows_where(rows, since, sql, |r| r.get::<_, Vec<u8>>(0))
+            .await?
+        {
+            for id in found {
+                match <[u8; 16]>::try_from(id) {
+                    Ok(id) => {
+                        newer.insert(RowUuid::from_bytes(id));
+                    }
+                    Err(_) => newer.extend(chunk.iter().copied()),
+                }
+            }
+        }
+        Ok(newer)
+    }
+
+    /// Of `versions` in a result of stored table `table` that resumes, which
+    /// `prior` had none of, though it had the row on another branch: each by
+    /// its id. Versions one commit wrote on several branches share their
+    /// position, so for those the branch decides: one `reader` may read, at
+    /// a branch `prior` had it on none of, counts.
+    async fn entered_on_a_branch(
+        &self,
+        table: &str,
+        versions: &[(RowUuid, Pos)],
+        prior: &PriorCopies,
+        since: u64,
+        reader: (&Schema, Option<AuthorSubject>),
+    ) -> Result<Vec<(RowUuid, Pos, Option<Vec<u8>>)>, Error> {
+        let mut entered: Vec<_> = versions
+            .iter()
+            .filter(|(row, at)| !prior.had_version(*row, *at))
+            .map(|(row, at)| (*row, *at, None))
+            .collect();
+        entered.sort_unstable();
+        entered.dedup();
+        if prior.branches.is_empty() {
+            return Ok(entered);
+        }
+        let versions: HashSet<(RowUuid, Pos)> = versions.iter().copied().collect();
+        let rows = versions.iter().map(|(row, _)| *row).collect();
+        let deleted_too = prior.deleted;
+        let sql = |rows: &str| {
+            let (table, history) = (quote(table), quote(&format!("{table}__h")));
+            format!(
+                "SELECT c.id, c._branch, c._clock FROM {table} AS c \
+                 WHERE c._clock <= ?1 AND c.id IN ({rows}) \
+                 AND ({deleted_too} OR (c._state & {STATE_DELETED}) = 0) AND EXISTS (\
+                 SELECT 1 FROM {table} AS o WHERE o.id = c.id AND o._branch <> c._branch \
+                 AND (o._clock = c._clock OR EXISTS (SELECT 1 FROM {history} AS h \
+                 WHERE h.id = o.id AND h._branch = o._branch AND h._clock = c._clock)))"
+            )
+        };
+        let read = |r: &crate::storage::Row<'_, Driver>| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?))
+        };
+        let (policies, identity) = reader;
+        for (_, found) in self.rows_where(&rows, since, sql, read).await? {
+            for (id, key, clock) in found {
+                let Ok(id) = <[u8; 16]>::try_from(id) else {
+                    continue;
+                };
+                let row = RowUuid::from_bytes(id);
+                let (at, key): (Pos, Vec<u8>) = (Pos::from_t(clock), key);
+                if versions.contains(&(row, at))
+                    && prior.had_version(row, at)
+                    && !prior.had_copy(row, at, &key)
+                    && readable(self, policies, table, row, &key, identity).await?
+                {
+                    entered.push((row, at, Some(key)));
+                }
+            }
+        }
+        Ok(entered)
+    }
+
+    /// What the statement `sql` returns for `rows`, given their
+    /// placeholders, by the rows each run of it named. It binds `since`
+    /// first.
+    async fn rows_where<T>(
+        &self,
+        rows: &HashSet<RowUuid>,
+        since: u64,
+        sql: impl Fn(&str) -> String,
+        read: impl Fn(&crate::storage::Row<'_, Driver>) -> crate::storage::SqlResult<T>,
+    ) -> Result<Vec<(Vec<RowUuid>, Vec<T>)>, Error> {
+        const SIZES: [usize; 4] = [1, 8, 64, 512];
+        let rows: Vec<RowUuid> = rows.iter().copied().collect();
+        let mut answers = Vec::new();
         #[allow(unused_mut)]
         let mut variables = self.conn.max_parameters().map_err(storage)?;
         #[cfg(any(test, feature = "testing"))]
@@ -8552,11 +8676,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .find(|size| **size >= chunk.len())
                 .expect("a chunk fits the largest size");
             let placeholders: Vec<String> = (2..=size + 1).map(|n| format!("?{n}")).collect();
-            let sql = format!(
-                "SELECT id FROM {} WHERE _clock > ?1 AND id IN ({})",
-                quote(table),
-                placeholders.join(", ")
-            );
+            let sql = sql(&placeholders.join(", "));
             let last = chunk.last().expect("a chunk is never empty");
             let params: Vec<crate::values::Sql> =
                 std::iter::once(crate::values::Sql::Integer(since as i64))
@@ -8571,23 +8691,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             #[cfg(any(test, feature = "testing"))]
             self.newer_version_checks.borrow_mut().push(params.len());
             let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
-            let found: Vec<Vec<u8>> = statement
-                .query_map(params_from_iter(params.iter()), |r| r.get(0))
+            let found = statement
+                .query_map(params_from_iter(params.iter()), &read)
                 .await
                 .map_err(storage)?
                 .collect()
                 .await
                 .map_err(storage)?;
-            for id in found {
-                match <[u8; 16]>::try_from(id) {
-                    Ok(id) => {
-                        newer.insert(RowUuid::from_bytes(id));
-                    }
-                    Err(_) => newer.extend(chunk.iter().copied().copied()),
-                }
-            }
+            answers.push((chunk.to_vec(), found));
         }
-        Ok(newer)
+        Ok(answers)
     }
 
     /// Whether stored table `table` holds a version of `row` on any branch.
@@ -12070,6 +12183,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         if moved && inputs.iter().any(|table| self.latest_only(table)) {
             return Ok(None);
         }
+        let mut prior_copies = None;
         let prior = if moved {
             let read = ReadSpec {
                 cut: Some(Cut {
@@ -12079,13 +12193,51 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 ..read.clone()
             };
             let prepared = then.map_or(prepared, |then| &then.prepared);
-            Some(
-                self.run(prepared, identity, &read)
-                    .await?
-                    .iter()
-                    .map(|row| row.id)
-                    .collect(),
-            )
+            let source = prepared.source_schema(&owner_schema).clone();
+            let table = source.table(&prepared.query.table)?;
+            let branched = !table.branch_by.is_empty();
+            // The rows of several branches name theirs, selected or not.
+            let every_branch = branched && read.view.is_none();
+            let named = prepared.query.select.as_ref().filter(|_| every_branch);
+            let named = named.map(|select| {
+                let mut query = prepared.query.clone();
+                let mut select = select.clone();
+                for column in &table.branch_by {
+                    if !select.contains(column) {
+                        select.push(column.clone());
+                    }
+                }
+                query.select = Some(select);
+                prepared.with_query(query, "branches")
+            });
+            let rows = self
+                .run(named.as_ref().unwrap_or(prepared), identity, &read)
+                .await?;
+            if branched {
+                let mut branches = HashMap::new();
+                let mut copies = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    let mut branch = 0;
+                    if every_branch {
+                        let cells = table
+                            .branch_by
+                            .iter()
+                            .filter_map(|column| Some((column.clone(), row.cell(column)?)))
+                            .collect();
+                        let next = branches.len() as u32;
+                        let key = table.row_branch_key(&cells);
+                        branch = *branches.entry(key).or_insert(next);
+                    }
+                    copies.push((row.id, row.seq, branch));
+                }
+                copies.sort_unstable();
+                prior_copies = Some(PriorCopies {
+                    branches,
+                    rows: copies,
+                    deleted: read.include_deleted,
+                });
+            }
+            Some(rows.iter().map(|row| row.id).collect())
         } else {
             None
         };
@@ -12104,6 +12256,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(Some(Resume {
             since,
             prior,
+            prior_copies,
             then: then.map(|then| then.policies.clone()),
             merged,
             whole,
@@ -19085,6 +19238,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     // to follow: not shipped, but their support watched for
                     // this read too (see `held_by_session`).
                     let mut session_kept = Vec::new();
+                    // The held rows' versions, for a table with branches.
+                    let (mut entered_table, mut entered) = (String::new(), Vec::new());
                     // Unchanged for a resumed client: a version it held as of
                     // `since` that was in the result then. A row whose
                     // membership inputs changed may have entered the result
@@ -19300,6 +19455,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             let session_held = history.is_none()
                                 && !unchanged
                                 && held_by_session(&watch, &table, row, reset);
+                            if unchanged
+                                && resume.as_ref().is_some_and(|r| r.prior_copies.is_some())
+                            {
+                                entered_table = row.table.to_string();
+                                entered.push((row.id, row.seq));
+                            }
                             let id_key = watch.row(&table, *row.id.0.as_bytes());
                             watch.hold(id, id_key);
                             if (unchanged || session_held) && support.is_none() {
@@ -19350,6 +19511,45 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             // A joined row may have left for its permissions.
                             for (table, joined) in joined_tables.iter().zip(&gone.joined) {
                                 touch(table, joined.row);
+                            }
+                        }
+                    }
+                    // Of a table with branches, a row held by its id may have
+                    // entered the result on another branch: that version ships,
+                    // while it is the branch's current one.
+                    if let Some((resume, prior)) = resume
+                        .as_ref()
+                        .and_then(|resume| Some((resume, resume.prior_copies.as_ref()?)))
+                        .filter(|_| !entered.is_empty())
+                    {
+                        let table = names.stored_table(&entered_table)?;
+                        let policies = inner.session_policies(index);
+                        let entered = inner
+                            .entered_on_a_branch(
+                                table,
+                                &entered,
+                                prior,
+                                resume.since,
+                                (&policies, policy),
+                            )
+                            .await?;
+                        let versions: Vec<_> =
+                            entered.iter().map(|(row, at, _)| (*row, *at)).collect();
+                        let mut found = inner.images_at(table, false, &versions).await?;
+                        for (row, at, key) in entered {
+                            for image in found.get_mut(&(row, at)).into_iter().flatten() {
+                                if image.deleted && !prior.deleted {
+                                    continue;
+                                }
+                                if match &key {
+                                    Some(key) => image.key == *key,
+                                    None => {
+                                        readable(inner, &policies, table, row, &image.key, policy)
+                                            .await?
+                                    }
+                                } {
+                                    images.push(image.clone());
+                                }
                             }
                         }
                     }
@@ -21488,6 +21688,35 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     }
                     _ => unchanged,
                 };
+                // Of a table with branches, an id can be at a version on
+                // several: it is unchanged when each of them is.
+                let mut unchanged = unchanged;
+                if let Some(resume) = &resume
+                    && let Some(prior) = &resume.prior_copies
+                    && !unchanged.is_empty()
+                {
+                    let since = Pos::at(resume.since);
+                    for row in rows.iter().filter(|row| row.seq > since) {
+                        unchanged.remove(&row.id);
+                    }
+                    let versions: Vec<_> = rows
+                        .iter()
+                        .filter(|row| unchanged.contains(&row.id))
+                        .map(|row| (row.id, row.seq))
+                        .collect();
+                    for (row, ..) in inner
+                        .entered_on_a_branch(
+                            &table,
+                            &versions,
+                            prior,
+                            resume.since,
+                            (&policies, policy),
+                        )
+                        .await?
+                    {
+                        unchanged.remove(&row);
+                    }
+                }
                 let mut images = Vec::new();
                 let reader = Reader::new(&policies, policy);
                 // Seqs of shipped history versions, for their tx ids.

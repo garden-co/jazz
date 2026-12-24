@@ -265,6 +265,8 @@ mod relayed_read_refusal;
 mod remote_read_after_bulk_writes;
 #[path = "../reopened_admitted_versions.rs"]
 mod reopened_admitted_versions;
+#[path = "../repeated_reads_across_branches.rs"]
+mod repeated_reads_across_branches;
 #[path = "../repeated_window_reads.rs"]
 mod repeated_window_reads;
 #[path = "../replica_lost_tail.rs"]
