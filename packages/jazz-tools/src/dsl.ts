@@ -16,6 +16,7 @@ import type {
   AddOp,
   DropOp,
   RenameOp,
+  RequireOp,
   ScalarSqlType,
   TSTypeFromSqlType,
   TSInitFromSqlType,
@@ -941,4 +942,25 @@ export const migrationOperations = {
     _type: "rename",
     oldName,
   }),
+  /**
+   * Make an optional column required. Stored rows stay as they are: from
+   * this version on, a null of the column reads as `default`.
+   */
+  require: <const TDefault extends NullDefaultValue>(options: {
+    default: TDefault;
+  }): RequireOp<TDefault> => ({
+    _type: "require",
+    default: options.default,
+  }),
 };
+
+/** What a null can read as: any value of a column but null itself. */
+type NullDefaultValue =
+  | string
+  | number
+  | boolean
+  | bigint
+  | unknown[]
+  | Date
+  | Uint8Array
+  | { [key: string]: unknown };
