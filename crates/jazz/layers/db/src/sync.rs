@@ -3255,8 +3255,9 @@ pub(crate) struct Relayed {
 }
 
 /// A session's commit a relay uploads: (session, the commit's id, the rows
-/// it wrote).
-type RelayedFate = (usize, TxId, Vec<(String, RowUuid, Vec<u8>)>);
+/// it wrote, the rows the session wrote over a version of its own while the
+/// relay held none, which the relay wrote no version of).
+type RelayedFate = (usize, TxId, Vec<RowKey>, Vec<RowKey>);
 
 /// As a relay: a session's Global `Fate` held back while the position its
 /// commit landed at is past what this relay knows (its `known`), with
@@ -9706,7 +9707,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// authority's inference missed a difference, such as a stamp by
     /// another author), this store has no image of it as the upstream
     /// names it (written under another schema version, or its catalogue
-    /// changed since), or it lacks the row's create stamp. Changes nothing.
+    /// changed since), it lacks the row's create stamp, or it wrote no
+    /// version of the row at all. Changes nothing.
     async fn as_written_images(
         &self,
         tx: u64,
@@ -9723,21 +9725,25 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let Some(pending) = queue.get(tx) else {
                     return Ok((images, whole));
                 };
-                let row = pending
-                    .ops
-                    .get(written.op as usize)
-                    .and_then(StagedOp::row)
-                    .and_then(|row| {
-                        pending
-                            .rows
-                            .iter()
-                            .find(|(_, r, key)| *r == row && *key == written.key)
-                    });
-                let Some((table, row, key)) = row else {
+                let op = pending.ops.get(written.op as usize);
+                let Some((op, row)) = op.and_then(|op| Some((op, op.row()?))) else {
                     return Err(unsupported(format!(
                         "fate of commit {tx} holds a row of op {} it did not write",
                         written.op
                     )));
+                };
+                let mut rows = pending.rows.iter();
+                let Some((table, row, key)) =
+                    rows.find(|(_, r, key)| *r == row && *key == written.key)
+                else {
+                    // This store no longer held the row when it relayed the
+                    // write, so it wrote no version of it.
+                    whole.push((
+                        op.table().to_owned(),
+                        *row.0.as_bytes(),
+                        written.key.clone(),
+                    ));
+                    continue;
                 };
                 let entry = match &pending.expected {
                     Some(expected) => {
@@ -16140,7 +16146,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             client.relay_ready = true;
                             let fate = client.fates.get(&tx).cloned().unwrap_or(Ok(()));
                             let known = client.known;
-                            for (index, session_id, rows) in relayed {
+                            for (index, session_id, mut rows, unheld) in relayed {
+                                // The session drops its own versions of these,
+                                // or gets the row as it now is.
+                                if accepted {
+                                    rows.extend(unheld);
+                                }
                                 let mut sessions = inner.sessions.borrow_mut();
                                 let Some(session) = sessions.get_mut(index).filter(|s| s.open)
                                 else {
@@ -17080,7 +17091,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         });
         let mut queue = client.pending.borrow_mut();
         for sessions in queue.relayed_fates.values_mut() {
-            sessions.retain(|(session, _, _)| *session != index);
+            sessions.retain(|(session, ..)| *session != index);
         }
         queue
             .relayed_fates
@@ -20722,7 +20733,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .borrow()
                         .relayed_fates
                         .iter()
-                        .filter(|(_, sessions)| sessions.iter().any(|(s, _, _)| *s == index))
+                        .filter(|(_, sessions)| sessions.iter().any(|(s, ..)| *s == index))
                         .map(|(seq, _)| *seq)
                         .collect()
                 });
@@ -22437,6 +22448,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .unwrap_or(inner.owner_version.get()),
                     )
                 };
+                let mut built_on: Vec<RowKey> = Vec::new();
+                if self.inner.without_overlay().client().is_some() {
+                    for op in &ops {
+                        let (table, row) = (op.write.table(), RowUuid::from_bytes(op.write.row()));
+                        built_on.extend(
+                            (op.bases.iter()).map(|base| (table.to_owned(), row, base.key.clone())),
+                        );
+                    }
+                }
                 let decided = (async {
                     Ok(match known {
                         // A resend's writer may not hold what the commit made of
@@ -22636,6 +22656,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .is_some_and(|c| c.pending.borrow().contains(*tx))
                     });
                 if let Some(local) = upload {
+                    built_on.retain(|row| !rows.contains(row));
                     let client = &mut *inner.client_mut().expect("client");
                     client
                         .pending
@@ -22643,7 +22664,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .relayed_fates
                         .entry(local)
                         .or_default()
-                        .push((index, id, rows));
+                        .push((index, id, rows, built_on));
                     inner.push_durability_ack(index, SyncMessage::Stored { id });
                 } else {
                     // A replica's own last word (it has no server) orders
