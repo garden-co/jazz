@@ -3579,12 +3579,13 @@ automatic attempt per space after a restart, then the automatic paths stop
 again), whatever else the transaction held; a transaction that fails for
 another reason stops nothing.
 
-After a restart the runtime reconciles each `unpublished` record by its
-stored transaction identity: accepted clears the mark (or marks it
-`refused` when another root won), refused marks it `refused`, pending and
-unknown keep it; if the identity is unknown to the store and a valid root of
-the address is readable, the mark is cleared when it is this record's root
-and set to `refused` otherwise. Reconciliation never stages another root.
+After a restart the runtime reconciles each `unpublished` record before its
+next online write to the record's space, or when it reads that space, by its
+stored transaction identity: accepted clears the mark (or marks it `refused`
+when another root won), refused marks it `refused`, pending and unknown keep
+it; if the identity is unknown to the store and a valid root of the address is
+readable, the mark is cleared when it is this record's root and set to
+`refused` otherwise. Reconciliation never stages another root.
 
 ### 5.5 Streaming large values
 

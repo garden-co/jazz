@@ -2661,6 +2661,85 @@ fn a_removed_creators_lost_key_is_refused_once_she_is_back() {
     });
 }
 
+/// Contract: a write takes as many round trips however many keys the device
+/// made in other spaces it cannot settle yet, right after it opened, with a
+/// known key and later. Those keys stay undecided until their space is used.
+///
+/// ```text
+/// carol ──n first notes, her keys──► accepted; alice removes her from each
+/// carol reopens ──note elsewhere──► as many trips for n = 0, 1, 20
+/// ```
+#[test]
+fn a_write_does_not_wait_for_undecided_keys_of_other_spaces() {
+    let trips = |undecided: usize| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let store = MemoryStore::new();
+        let carol = device(&server, account(0xc0), store.clone(), 3);
+        carol.activate(&server);
+        let new_space = |carol: &Device| {
+            let space = new_project(&server, &alice, "plans");
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            space
+        };
+        let known = new_space(&carol);
+        write_note(&server, &carol, known, "known").unwrap();
+        pump(&server, &carol.db);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        let fresh = [new_space(&carol), new_space(&carol)];
+        let left: Vec<uuid::Uuid> = (0..undecided)
+            .map(|_| {
+                let space = new_space(&carol);
+                write_note(&server, &carol, space, "first").unwrap();
+                pump(&server, &carol.db);
+                let hers = Value::Uuid(uuid::Uuid::parse_str(&carol.id()).unwrap());
+                let member = Query::from(MEMBERS)
+                    .filter(eq(col("identifier"), lit(Value::Uuid(space))))
+                    .filter(eq(col("accountId"), lit(hers)));
+                let member = all(&server, member).unwrap()[0].row_uuid();
+                block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+                pump(&server, &alice.db);
+                space
+            })
+            .collect();
+        drop(carol);
+
+        let carol = device(&server, account(0xc0), store, 4);
+        carol.activate(&server);
+        let trips = [fresh[0], known, fresh[1]].map(|space| {
+            let mut write = Box::pin(host_write(&carol.client, &carol.db, async || {
+                let cells = note(space, "new");
+                carol.db.insert("notes", cells, Default::default()).await
+            }));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            for trips in 0..2_000 {
+                if let std::task::Poll::Ready(written) = write.as_mut().poll(&mut context) {
+                    written.unwrap();
+                    return trips;
+                }
+                block_on(carol.db.tick()).unwrap();
+                block_on(server.tick()).unwrap();
+            }
+            panic!("the write did not finish");
+        });
+        for space in left {
+            assert!(matches!(
+                marks(&carol, space)[..],
+                [KeyMark::Unpublished { .. }]
+            ));
+        }
+        trips
+    };
+    within(move || {
+        let none = trips(0);
+        assert!(none[0] > 0);
+        assert_eq!(trips(1), none);
+        assert_eq!(trips(20), none);
+    });
+}
+
 /// The test app with `projects` that only their owner updates: a member
 /// who is not the owner may not create the space (R15).
 fn owned_schema() -> jazz::schema::JazzSchema {
