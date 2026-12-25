@@ -66,6 +66,20 @@ first load). Use it when the app must work offline from the first render, or whe
 sooner. With `"now"`, a loader that fails makes the session fail (`status: "error"`) instead of
 running thin, and `"now"` without `client` is refused.
 
+A deploy can give Jazz's worker file a new address: a new Jazz version does, and so does a
+`deploymentId` in Next.js, on every deploy. A tab opened after it can't use the account's local store
+while a tab of the previous deployment is open. What happens then depends on `localFirst`:
+
+- `"background"`: the new tab runs on the thin client, and moves to the local store once the other
+  tab closes or reloads. Until then `snapshot.localFirst` is `false`, and
+  `snapshot.localFirstUnavailable.error` is a `StoreHeldByAnotherTabError` (check with
+  `isStoreHeldByAnotherTabError`). The tab stores nothing on the device in the meantime, so changes
+  made offline are lost if it's closed before they've been sent.
+- `"now"`: after about 5 seconds the session's `status` is `"error"`, with a
+  `StoreHeldByAnotherTabError`: ask the user to close or reload the app's other tabs. A session from a
+  provider or `startJazzClient` starts by itself once they have. `createJazzClient` rejects with the
+  error, and your app can call it again.
+
 <Callout type="warn" title="Offline writes aren't safe until the upgrade finishes">
   With the default, an account's first visit in a browser runs on the thin client until the
   local-first client has downloaded, which can take many seconds on a slow connection. Until then,
