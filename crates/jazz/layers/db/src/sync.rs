@@ -20134,8 +20134,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // The client's write-only rows: written by this tick's accepted
                 // commits, unreadable to it now, still at one of those commits'
                 // own confirmed versions, unreadable to it (or absent) both just
-                // before and just after each of them, and in a table none of its
-                // live reads reads. Its writes took no read access away, nor did
+                // before and just after each of them, in a table none of its live
+                // reads reads, and, if one deleted it, made by one of them too
+                // (see `deletes_older`). Its writes took no read access away, nor did
                 // anything since, and no live result of its stops matching the
                 // authority's for it (INV-SYNC-14): it keeps the exact versions
                 // it wrote, as a cold copy, rather than an eviction. Any other
@@ -20185,7 +20186,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         if !own || readable(inner, &policies, &table, row, &key, policy).await? {
                             continue;
                         }
-                        for at in ats {
+                        for &at in &ats {
                             let before = Pos::at(at.seq.saturating_sub(1));
                             for cut in [before, at] {
                                 if readable_version(inner, &policies, &table, row, &key, cut, policy)
@@ -20194,6 +20195,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     continue 'rows;
                                 }
                             }
+                        }
+                        // A row it deleted goes like any row it lost, unless
+                        // these commits made it too: a relay they came
+                        // through may have let go of it before the delete,
+                        // and holds no version to confirm.
+                        if inner.deletes_older(&table, row, &key, &ats).await? {
+                            continue;
                         }
                         write_only.insert((table, row, key));
                     }
@@ -24074,6 +24082,64 @@ fn commit_who(policy: Option<AuthorSubject>, acting: &Acting) -> Result<Who, Err
 pub(super) fn fresh_advice_base() -> u64 {
     let (high, _) = uuid::Uuid::new_v4().as_u64_pair();
     (high >> 13) | 1
+}
+
+impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Whether one of the versions of `row` at `ats` deleted it, and the row
+    /// is older than all of them.
+    async fn deletes_older(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        ats: &[Pos],
+    ) -> Result<bool, Error> {
+        let of = |from: String| {
+            format!(
+                "SELECT _clock AS at, _state AS state FROM {} \
+                 WHERE id = ?1 AND _branch = ?2 AND _clock >= 0",
+                quote(&from)
+            )
+        };
+        let versions = format!(
+            "SELECT at, state FROM ({} UNION ALL {})",
+            of(format!("{table}__h")),
+            of(table.to_owned())
+        );
+        let id = row.0.as_bytes().to_vec();
+        let mut deleted = false;
+        for at in ats {
+            let state: Option<i64> = self
+                .conn
+                .cached_row(
+                    &format!("SELECT state FROM ({versions}) WHERE at = ?3 LIMIT 1"),
+                    crate::storage::params![id, key, at.t()],
+                    |r| r.get(0),
+                )
+                .await
+                .optional()
+                .map_err(storage)?;
+            deleted |= state.is_some_and(|state| state & STATE_DELETED != 0);
+        }
+        if !deleted {
+            return Ok(false);
+        }
+        // The oldest version kept: a deletion made no row, so what it
+        // deleted was there before.
+        let first: Option<(i64, i64)> = self
+            .conn
+            .cached_row(
+                &format!("{versions} ORDER BY at LIMIT 1"),
+                crate::storage::params![id, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        Ok(first.is_none_or(|(at, state)| {
+            state & STATE_DELETED != 0 || !ats.contains(&Pos::from_t(at))
+        }))
+    }
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {

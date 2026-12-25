@@ -375,6 +375,8 @@ mod sync_sessions;
 mod sync_support;
 #[path = "../sync_support_access.rs"]
 mod sync_support_access;
+#[path = "../sync_unread_delete.rs"]
+mod sync_unread_delete;
 #[path = "../sync_untrusted_clients.rs"]
 mod sync_untrusted_clients;
 #[path = "../sync_wire_corpus.rs"]

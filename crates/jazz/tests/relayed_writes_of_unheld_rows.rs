@@ -429,6 +429,15 @@ fn an_upsert_of_a_row_the_store_let_go_settles() {
 #[test]
 fn an_unanswered_request_for_a_row_is_repeated_on_the_next_connection_only() {
     let mut setup = Setup::new(&nested(), 1, false);
+    // She reads the page again, though the store has not asked for it since:
+    // the server still takes the store to hold what she wrote.
+    let back = cells(&[("handle", text("ann"))]);
+    let joined = setup
+        .server
+        .update("members", id(MEMBER, 1), back, Default::default());
+    block_on(joined).unwrap();
+    setup.settle();
+    assert_eq!(Setup::titles(&setup.store), ["first"]);
     setup.asked.deaf.set(true);
     let tx = setup.delete(0);
     setup.settle();
