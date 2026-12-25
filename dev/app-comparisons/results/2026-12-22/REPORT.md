@@ -14,13 +14,22 @@ Writes, search and label switching show no other consistent change of 5 ms or mo
 
 ## Where StagePlan's time goes
 
+**Corrected on 2026-12-25.** A follow-up on another machine swapped only the Jazz package, version by version, in alpha.66's StagePlan app. It found the cause of most of the reload slowdown, and that opening the store didn't get slower:
+
+- **The slowdown arrives in beta.11.** A `default` reload takes 262–330 ms on every version up to beta.10 and 534 on beta.11.
+- **The cause is signing the guest token** ([jazz#6569](https://github.com/garden-co/jazz/pull/6569)). The first key derivation now builds a large lookup table for Ed25519, and the new post-quantum signature adds about 17 ms.
+- **Most of the cost is indirect.** In every slow reload traced, a major garbage collection ran just before the WASM loaded, and the browser then compiled that WASM again (150–180 ms) instead of reusing the compiled code of the page before. The same signing calls added to beta.10 give 525 ms, against 313 without them.
+- **Returning users see less of it.** This harness uses private contexts and checks every file again. With a normal profile and assets cached as on a CDN, a reload settles at about 300 ms on beta.11, against 231 on beta.10 and 215 on alpha.66.
+
+The observations below are from the first measurement.
+
 StagePlan is the only hero with guest (device) accounts. Three things on beta.11, from milestone traces (`trace/`, five loads each) and one CPU profile per case (five reloads each, unminified build). Both compare alpha.66 with the Jazz-only control:
 
 - **Signing the guest's token, on every load.** The page mints a self-signed token in JavaScript on its main thread (`mintLocalFirstTokenInJs`, a composite elliptic-curve and post-quantum signature): about 62–65 ms. It doesn't show in alpha.66's profile. On a thin reload the socket opens at 149 ms instead of 77, and from there both versions need about 55 ms.
 - **More requests on a guest's first load.** Two `GET …/accounts/founding` and one `POST …/accounts/device-account-key` are new, and a new guest's sign-in starts at 287 ms instead of 163. That fits the join being 22–25% slower at 40 ms round trip.
-- **Opening the local store** (local-first only). Opening the in-memory WASM store takes about 46 ms of main-thread time instead of 10. The WASM the browser downloads grew from 2,989 to 4,020 KB gzip (8.7 to 12.3 MB raw).
+- **Opening the local store** (local-first only). Opening the in-memory WASM store took about 46 ms of main-thread time instead of 10. The follow-up measured 9–15 ms on both beta.10 and beta.11 when compiled code is reused, and 94–98 when it isn't, so the 46 most likely averages the two. The WASM the browser downloads grew from 2,989 to 4,020 KB gzip (8.7 to 12.3 MB raw).
 
-The store and WASM costs apply to every local-first app, so they are a likely cause of the Wequencer and BigLabel reload regressions. Those two apps weren't profiled. The three items don't add up to all of the roughly 300 ms on StagePlan's local-first reload; the rest isn't explained here.
+Wequencer and BigLabel have no guest accounts, so the token isn't their cause. In the follow-up, Wequencer's `default` reload got slower gradually, from 530 ms on alpha.66 to 632 on beta.10 and 630 on beta.11. The larger WASM, which it compiles again on most reloads in every version, explains roughly 40 of those 100 ms; the rest isn't explained. BigLabel wasn't part of the follow-up.
 
 ## Setup
 
