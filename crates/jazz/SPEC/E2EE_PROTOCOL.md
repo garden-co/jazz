@@ -3567,7 +3567,9 @@ absent from the store is looked up among the commits the store keeps as
 refused (a root refused after the run staged it is found without a
 restart); if it is not there and this run is still staging it, it is
 undecided; otherwise only an online read of the authority decides: the root
-shown there is accepted, its absence is `not accepted`, and offline, or with
+shown there is accepted, and its absence is `not accepted` if the same read
+shows this account as a member. The authority shows a space's roots to its
+members only, so without that, offline, or with
 rows of the address this client cannot decode, it stays undecided. The local
 store alone never makes a creation `not accepted`, since a store that lost
 the commit says nothing of the authority's decision. The authority's refusal

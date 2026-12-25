@@ -15,6 +15,7 @@
 
 use jazz::db::{Db, ErrorCode, Reason, WireWrite};
 use jazz::e2ee::{Provisional, TransactionFate};
+use jazz::query::{col, eq, lit};
 use jazz::tools::OpenTransactionId;
 use jazz_e2ee::protocol::ProtocolError;
 use jazz_e2ee::protocol::content::{CreationFate, HeldSpace};
@@ -156,7 +157,9 @@ impl E2eeClient {
     /// Whether the authority shows the root `root_id` of `address`: an
     /// online ledger read, never the local store alone. `Undecided` when
     /// it cannot be read (offline, or rows this client cannot decode may
-    /// hide the answer).
+    /// hide the answer), and when it shows neither the root nor this account
+    /// as a member: it shows a space's roots to its members only, so one it
+    /// accepted looks absent until the account is a member again.
     async fn root_at_authority(
         &self,
         db: &Db,
@@ -175,10 +178,22 @@ impl E2eeClient {
             .while_online(async {
                 db.begin_serializable(tx).await?;
                 let _abandon = crate::account::AbandonOnDrop(db, tx);
-                self.read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(
-                    db, tx, &skipped, query,
-                )
-                .await
+                let (roots, _) = self
+                    .read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(
+                        db, tx, &skipped, query,
+                    )
+                    .await?;
+                let shown = !roots.is_empty() || {
+                    let account = lit(rows::account_id_cell(&self.shared.account_id)?);
+                    let member = super::space_query(rows::SPACE_MEMBERS, address)?
+                        .filter(eq(col("accountId"), account));
+                    let read = db.tx_ref(tx).ledger_read_query(&member).await?;
+                    if !read.authority {
+                        skipped.unanswered.set(true);
+                    }
+                    !read.rows.is_empty()
+                };
+                Ok::<_, ClientError>((roots, shown))
             })
             .await;
         match read {
@@ -190,7 +205,9 @@ impl E2eeClient {
             {
                 Ok(CreationFate::Accepted)
             }
-            Ok(_) if skipped.rows.get() > 0 => Ok(CreationFate::Undecided),
+            Ok((_, shown)) if !shown || skipped.rows.get() > 0 || skipped.unanswered.get() => {
+                Ok(CreationFate::Undecided)
+            }
             Ok(_) => Ok(CreationFate::NotAccepted),
             Err(ClientError::Database(error)) if error.code == ErrorCode::NotObserved => {
                 Ok(CreationFate::Undecided)

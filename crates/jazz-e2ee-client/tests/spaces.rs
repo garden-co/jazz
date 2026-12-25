@@ -2541,6 +2541,126 @@ fn an_unknown_outcome_is_reconciled_after_a_restart() {
     });
 }
 
+/// Contract: a member whose key the authority accepted, and who is removed
+/// before anyone else has it, keeps it over a restart while removed: the
+/// authority shows a space's root to its members only, so its absence then
+/// says nothing. Added back, she writes under it, everyone reads it, and she
+/// goes on after another restart.
+///
+/// ```text
+/// carol ──note + root──► accepted; alice removes carol; carol restarts
+/// carol ──reconcile──► no root shown, and no member row ──► undecided
+/// alice adds carol ──► published ──► carol writes, alice reads
+/// ```
+#[test]
+fn a_removed_creators_key_is_not_taken_for_refused() {
+    within(|| {
+        for again in [false, true] {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+            alice.activate(&server);
+            alice.follow_notes(&server);
+            let store = MemoryStore::new();
+            let opened = |node| {
+                let carol = device(&server, account(0xc0), store.clone(), node);
+                carol.activate(&server);
+                carol.follow_notes(&server);
+                carol
+            };
+            let carol = opened(3);
+            let space = new_project(&server, &alice, "plans");
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            write_note(&server, &carol, space, "first").unwrap();
+            pump(&server, &carol.db);
+            assert_eq!((count(&server, SPACES), count(&server, "notes")), (1, 1));
+
+            let member = member_row(&server, &carol.id());
+            block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+            pump(&server, &alice.db);
+            drop(carol);
+            let mut carol = opened(4);
+            drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+            assert!(matches!(
+                marks(&carol, space)[..],
+                [KeyMark::Unpublished { .. }]
+            ));
+
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            if again {
+                drop(carol);
+                carol = opened(5);
+            }
+            write_note(&server, &carol, space, "second").unwrap();
+            pump(&server, &carol.db);
+            assert_eq!(marks(&carol, space), [KeyMark::Published]);
+            deliver(&server, &carol, &[&alice], space);
+            pump(&server, &alice.db);
+            assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 2);
+            assert_eq!(count(&server, SPACES), 1);
+        }
+    });
+}
+
+/// Contract: a key whose root the authority never accepted counts as refused
+/// once the authority shows its maker as a member without it, also if she was
+/// removed meanwhile. She never writes under it again.
+///
+/// ```text
+/// carol ──note + root, offline (lost)──► restart; alice removes carol
+/// carol ──reconcile──► not shown as a member ──► undecided
+/// alice adds carol ──► a member, and no root ──► refused; a new root
+/// ```
+#[test]
+fn a_removed_creators_lost_key_is_refused_once_she_is_back() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        alice.follow_notes(&server);
+        let store = MemoryStore::new();
+        let carol = device(&server, account(0xc0), store.clone(), 3);
+        carol.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &carol.db);
+        carol.client.set_online(false);
+        block_on(host_write(&carol.client, &carol.db, async || {
+            let cells = note(space, "lost");
+            carol.db.insert("notes", cells, Default::default()).await
+        }))
+        .unwrap();
+        let member = member_row(&server, &carol.id());
+        block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        drop(carol);
+
+        let carol = device(&server, account(0xc0), store, 4);
+        carol.activate(&server);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        assert!(matches!(
+            marks(&carol, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &carol.db);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        assert_eq!(marks(&carol, space), [KeyMark::Refused]);
+
+        write_note(&server, &carol, space, "second").unwrap();
+        pump(&server, &carol.db);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (1, 1));
+        deliver(&server, &carol, &[&alice], space);
+        pump(&server, &alice.db);
+        assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 1);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        let mut now = marks(&carol, space);
+        now.sort_by_key(|mark| format!("{mark:?}"));
+        assert_eq!(now, [KeyMark::Published, KeyMark::Refused]);
+    });
+}
+
 /// The test app with `projects` that only their owner updates: a member
 /// who is not the owner may not create the space (R15).
 fn owned_schema() -> jazz::schema::JazzSchema {
