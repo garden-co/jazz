@@ -69,8 +69,27 @@ export function normalizeAudience(audience: string): string {
   return uuidV5(DNS_NAMESPACE, utf8(audience));
 }
 
-/** @internal The Ed25519 secret key a secret derives. */
+let baseWindowSet = false;
+/**
+ * @internal Sign with a small precomputed table. Called before a key is used.
+ *
+ * noble enables an 8-bit window for the base point at import, so the first
+ * `getPublicKey`/`sign` builds a 4096-point table: about 30 ms of a page's startup,
+ * for the few signatures a load makes. A 4-bit window builds an eighth of
+ * them (a few ms) and signs a fraction of a millisecond slower, with the same
+ * results. Set on first use, not at import, so the module stays free of side
+ * effects (`sideEffects` in package.json). It applies to this noble instance,
+ * which the app may share. A process that only verifies never calls it.
+ */
+export function useSmallBaseWindow(): void {
+  if (baseWindowSet) return;
+  baseWindowSet = true;
+  ed25519.Point.BASE.precompute(4);
+}
+
+/** @internal The Ed25519 secret key a secret derives. Every signing path here starts with it. */
 export function ed25519KeyOf(secret: string): Uint8Array {
+  useSmallBaseWindow();
   const seed = parseSecret(secret);
   // SHA-512(domain || seed)[..32] is the Ed25519 secret key, as in Jazz's Rust core.
   const domain = utf8(SIGN_DOMAIN);
