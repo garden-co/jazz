@@ -4,7 +4,7 @@
 
 use crate::common;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
@@ -105,11 +105,15 @@ fn open_store(dir: &tempfile::TempDir, ruled: bool) -> Db {
 }
 
 /// What the store sends the server: counts the rows it asks for, and loses
-/// the asking while `deaf`.
+/// the asking while `deaf`. While `terse`, a deletion the server ships reaches
+/// the store named as written instead.
 #[derive(Clone, Default)]
 struct Asked {
     rows: Rc<Cell<usize>>,
     deaf: Rc<Cell<bool>>,
+    terse: Rc<Cell<bool>>,
+    /// The deletions kept back, until their fates name them.
+    named: Rc<RefCell<Vec<Image>>>,
 }
 
 struct Watched(Box<dyn Transport>, Asked);
@@ -126,7 +130,33 @@ impl Transport for Watched {
     }
 
     fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.0.try_recv()
+        let mut message = self.0.try_recv()?;
+        if self.1.terse.get() {
+            if let SyncMessage::Rows { images, .. } = &mut message {
+                let shipped = images.extract_if(.., |image| image.deleted);
+                self.1.named.borrow_mut().extend(shipped);
+            }
+            let fates: Vec<&mut Outcome> = match &mut message {
+                SyncMessage::Fate { outcome, .. } => vec![outcome],
+                SyncMessage::Rows { fates, .. } => {
+                    fates.iter_mut().map(|fate| &mut fate.1).collect()
+                }
+                _ => Vec::new(),
+            };
+            for fate in fates {
+                if let Outcome::Accepted { at, as_written, .. } = fate {
+                    let mut named = self.1.named.borrow_mut();
+                    let own = named.extract_if(.., |image| image.at.seq == *at);
+                    as_written.extend(own.map(|image| {
+                        // By the commit's first op; the store has no image
+                        // to compare the digest with.
+                        let named = (0u32, image.key, [0u8; 16]);
+                        postcard::from_bytes(&postcard::to_allocvec(&named).unwrap()).unwrap()
+                    }));
+                }
+            }
+        }
+        Some(message)
     }
 }
 
@@ -426,11 +456,14 @@ fn an_upsert_of_a_row_the_store_let_go_settles() {
 /// Without an answer to the request for the row, later writes still go out;
 /// their confirmations wait behind the write's own. The request is not
 /// repeated on the same connection, and is on the next.
+///
+/// The server ships a deletion whole where the store may not hold the row. The
+/// store must settle one that a server only names as written too, so here the
+/// transport turns the first answer into the second (`terse`).
 #[test]
 fn an_unanswered_request_for_a_row_is_repeated_on_the_next_connection_only() {
     let mut setup = Setup::new(&nested(), 1, false);
-    // She reads the page again, though the store has not asked for it since:
-    // the server still takes the store to hold what she wrote.
+    // She reads the page again, though the store has not asked for it since.
     let back = cells(&[("handle", text("ann"))]);
     let joined = setup
         .server
@@ -439,6 +472,7 @@ fn an_unanswered_request_for_a_row_is_repeated_on_the_next_connection_only() {
     setup.settle();
     assert_eq!(Setup::titles(&setup.store), ["first"]);
     setup.asked.deaf.set(true);
+    setup.asked.terse.set(true);
     let tx = setup.delete(0);
     setup.settle();
     assert_eq!(setup.accepted(0, tx), None);
@@ -448,6 +482,7 @@ fn an_unanswered_request_for_a_row_is_repeated_on_the_next_connection_only() {
     assert_eq!(Setup::titles(&setup.server), ["later"]);
     assert_eq!(setup.asked.rows.get(), 1);
     setup.asked.deaf.set(false);
+    setup.asked.terse.set(false);
     setup.disconnect();
     setup.connect();
     setup.settle();

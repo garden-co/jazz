@@ -19299,6 +19299,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         watch.deleted(row_key);
                     }
                 }
+                // The written rows a live read of the session's held until now,
+                // readable as far as the client was told: it still has them.
+                let mut listed: HashSet<RowKey> = HashSet::new();
                 for ((table, row, key), keys) in &written_keys {
                     // Merge rows travel only over a link that takes part in
                     // encrypted text merges.
@@ -19342,6 +19345,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .of(table)
                             .and_then(|rows| rows.get(&(*row, key.clone())))
                             .is_some_and(|(can, _)| !can);
+                        if !hidden
+                            && !unreadable.contains(&known)
+                            && watch.contains(&id_watch(table, *row.0.as_bytes()))
+                        {
+                            listed.insert(known.clone());
+                        }
                         // Whether the row exists undeleted, and its image if
                         // the reader may read it, once judged here.
                         let mut image = None;
@@ -20434,6 +20443,62 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if !superseded_rows.is_empty() {
                     echoes.retain(|e| {
                         !superseded_rows.contains(&(e.table.clone(), e.row, e.key.clone()))
+                    });
+                }
+                // The store a deletion came through may have dropped the row. So a
+                // deletion ships whole to a writer who could read what it
+                // deleted, just before it and now; any other is evicted. As
+                // written stay a row its own commit made, and one a live read of
+                // the session's holds, so that a usual delete costs no more.
+                if policy.is_some() && inner.authority.get() {
+                    let deletions: HashSet<(&str, [u8; 16], &[u8], Pos)> = images
+                        .iter()
+                        .filter(|image| image.deleted)
+                        .map(|image| (&*image.table, image.id, &*image.key, image.at))
+                        .collect();
+                    let mut whole: HashSet<(RowKey, Pos)> = HashSet::new();
+                    for echo in echoes.iter().filter(|echo| accepted_fates.contains(&echo.id)) {
+                        let (table, row, key) = (&*echo.table, echo.row, &*echo.key);
+                        let copy = (table.to_owned(), row, key.to_vec());
+                        if !deletions.contains(&(table, *row.0.as_bytes(), key, echo.at))
+                            || write_only.contains(&copy)
+                        {
+                            continue;
+                        }
+                        // The watch is on the id: it tells of this copy only
+                        // where the row has no other.
+                        if listed.contains(&copy)
+                            && (key.is_empty()
+                                || inner
+                                    .images_where(table, false, "id = ?1", &[&row.0.as_bytes().to_vec()])
+                                    .await?
+                                    .len()
+                                    == 1)
+                        {
+                            continue;
+                        }
+                        let before = Pos::at(echo.at.seq.saturating_sub(1));
+                        if !readable_version(inner, &policies, table, row, key, before, policy)
+                            .await?
+                        {
+                            if !inner.deletes_older(table, row, key, &[echo.at]).await? {
+                                continue;
+                            }
+                            evictions.push(SyncMessage::AccessLost {
+                                table: copy.0.clone(),
+                                id: *row.0.as_bytes(),
+                                key: copy.2.clone(),
+                                hidden: masks
+                                    .iter()
+                                    .chain(&opening_masks)
+                                    .any(|(_, mask)| mask.table == table && mask.head == key),
+                            });
+                        }
+                        whole.insert((copy, echo.at));
+                    }
+                    echoes.retain(|echo| {
+                        let copy = (echo.table.clone(), echo.row, echo.key.clone());
+                        !whole.contains(&(copy, echo.at))
                     });
                 }
                 // An eviction is the row's state as of now, after every event

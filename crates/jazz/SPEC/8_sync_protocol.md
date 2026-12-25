@@ -554,7 +554,12 @@ only if all of these hold:
    as its rows and then its fates: the writer never shows or builds on the value as sent
    of a cell its own commit left pending (`INV-E2EE-MERGE-3`), and needs no
    `ResendWhole`.
-3. The version is still the row's current one when fan-out ships the
+3. The version is not a deletion of a row that was there before the commit,
+   unless a live read of the session's holds the row: the store it came
+   through may otherwise hold the row no more. The global authority ships
+   such a deletion to a writer who may read the row now and could just before
+   the commit, and evicts it from any other (`AccessLost`).
+4. The version is still the row's current one when fan-out ships the
    session's rows.
    The writer checks the inference on every such row: each carries the
    authority's 16-byte digest of its version (everything but its seq and the
