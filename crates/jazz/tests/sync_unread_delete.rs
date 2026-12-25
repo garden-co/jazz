@@ -665,7 +665,7 @@ fn a_deletion_ships_only_to_one_who_reads_it_before_and_after() {
             } else if reads == "before" {
                 let gone = cells(&[("handle", "nobody"), ("team", "red")]);
                 let leave = client.upsert("members", row(MEMBER), gone, Default::default());
-                drop(block_on(leave).unwrap());
+                block_on(leave).unwrap();
             }
             setup.settle();
             let case = format!("{reads}, through a store: {through_store}");
@@ -850,8 +850,9 @@ fn a_delete_of_a_dropped_page_settles_with_what_goes_along() {
             }
             if case == "restore next" {
                 // The server has the delete before it hears of the restore.
-                for db in [Some(client), setup.store.as_ref(), Some(&setup.server)] {
-                    db.map(|db| block_on(db.tick()).unwrap());
+                let hosts = [Some(client), setup.store.as_ref(), Some(&setup.server)];
+                for db in hosts.into_iter().flatten() {
+                    block_on(db.tick()).unwrap();
                 }
             }
             let restored = case.starts_with("restore").then(|| {
