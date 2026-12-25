@@ -3,7 +3,6 @@
 //! written since and no others.
 
 use crate::common;
-use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
@@ -129,7 +128,7 @@ impl<'s> Reader<'s> {
             shipped: Rc::clone(&shipped),
         };
         let claims = Some(BTreeMap::new());
-        block_on(server.accept_subscriber_with_claims(Box::new(side), alice(), claims));
+        block_on(server.accept_subscriber_with_claims(Box::new(side), alice(), claims)).unwrap();
         Self {
             server,
             db,

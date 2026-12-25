@@ -187,7 +187,7 @@ fn repeats_after_an_access_change(change: Change, view: ReadOpts) {
         };
         let upstream = block_on(client.connect_upstream(Box::new(ours)));
         server
-            .accept_pinned_subscriber(Box::new(theirs), alice(), None, Some(bundle.clone()))
+            .accept_pinned_subscriber(Box::new(theirs), alice(), None, Some(bundle))
             .unwrap();
         (client, upstream)
     };
