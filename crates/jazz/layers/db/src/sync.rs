@@ -19197,6 +19197,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     let current = inner.current_image(&table, row, &key).await?;
                     let can = current.is_some()
                         && readable(inner, &policies, &table, row, &key, policy).await?;
+                    // A joined row deleted since supports nothing, so it's
+                    // forgotten. A restore keeps it again, as it joins.
+                    if current.as_ref().is_some_and(|found| found.deleted) {
+                        held_rows.forget_joined(&table, row, &key);
+                    }
                     if held_rows.recheck(&table, row, &key, can) {
                         // A row deleted while it was out of the list stays
                         // out; a restore brings it back.
