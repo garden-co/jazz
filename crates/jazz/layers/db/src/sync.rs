@@ -19181,13 +19181,49 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // not before (a read rule's input changed): their own
                 // support is followed below, as a joined row's is.
                 let mut gained: Vec<(String, RowUuid, Image)> = Vec::new();
+                let mut evictions = Vec::new();
                 for (table, row, key) in recheck {
                     let current = inner.current_image(&table, row, &key).await?;
                     let can = current.is_some()
                         && readable(inner, &policies, &table, row, &key, policy).await?;
                     if held_rows.recheck(&table, row, &key, can) {
+                        // A row deleted while it was out of the list stays
+                        // out; a restore brings it back.
+                        if let Some(found) = current.as_ref().filter(|_| can)
+                            && inner.deleted_out_of_view(&policies, found, &masks, policy).await?
+                        {
+                            held_rows.recheck(&table, row, &key, false);
+                            continue;
+                        }
                         // A deleted row supports nothing.
                         if let Some(found) = current.filter(|found| can && !found.deleted) {
+                            // A draft over this branch may have changed or
+                            // deleted the row in the meantime.
+                            for (owner, mask) in &masks {
+                                if (&mask.table, &mask.base) != (&table, &key) {
+                                    continue;
+                                }
+                                let head = &mask.head;
+                                let Some(image) = inner.current_image(&table, row, head).await? else {
+                                    continue;
+                                };
+                                if !readable(inner, &policies, &table, row, head, policy).await? {
+                                    continue;
+                                }
+                                let unseen =
+                                    inner.deleted_out_of_view(&policies, &image, &masks, policy).await?;
+                                held_rows.keep(*owner, &table, row, head, !unseen);
+                                if unseen {
+                                    evictions.push(SyncMessage::AccessLost {
+                                        table: table.clone(),
+                                        id: *row.0.as_bytes(),
+                                        key: head.clone(),
+                                        hidden: true,
+                                    });
+                                } else {
+                                    touched.insert((table.clone(), row, head.clone()));
+                                }
+                            }
                             gained.push((table.clone(), row, found));
                         }
                         touched.insert((table, row, key));
@@ -19428,7 +19464,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .await?;
                     }
                 }
-                let mut evictions = Vec::new();
                 let mut settled = Vec::new();
                 let subs: Vec<(u64, fanout::Queue, Weak<fanout::GroupSlot>, bool)> =
                     inner.sessions.borrow_mut()[index]
@@ -24018,6 +24053,42 @@ fn commit_who(policy: Option<AuthorSubject>, acting: &Acting) -> Result<Who, Err
 pub(super) fn fresh_advice_base() -> u64 {
     let (high, _) = uuid::Uuid::new_v4().as_u64_pair();
     (high >> 13) | 1
+}
+
+impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Whether `image` deletes a row that was out of the view just before, on
+    /// its own branch or, where that had no copy, on the base a view in
+    /// `masks` showed there. A relay for one user follows its upstream.
+    async fn deleted_out_of_view(
+        &self,
+        policies: &Schema,
+        image: &Image,
+        masks: &[(u64, fanout::ViewMask)],
+        identity: Option<AuthorSubject>,
+    ) -> Result<bool, Error> {
+        let own = matches!(self.identity.author, AuthorSubject::Authenticated(_));
+        if !image.deleted || (own && self.client().is_some()) {
+            return Ok(false);
+        }
+        let (table, row) = (&image.table, RowUuid::from_bytes(image.id));
+        let before = Pos::at(image.at.seq.saturating_sub(1));
+        let mut branches = vec![&image.key];
+        if self
+            .version_at(table, row, &image.key, &Cut::at(before))
+            .await?
+            .is_none()
+        {
+            let shown = masks.iter().map(|(_, mask)| mask);
+            let shown = shown.filter(|mask| (&mask.table, &mask.head) == (table, &image.key));
+            branches.extend(shown.map(|mask| &mask.base));
+        }
+        for key in branches {
+            if readable_version(self, policies, table, row, key, before, identity).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// [`readable`] for the version of the row at `at`.
