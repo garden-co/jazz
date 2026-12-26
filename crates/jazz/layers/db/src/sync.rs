@@ -19927,7 +19927,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // Losing the current version need not revoke the
                         // history this session still holds. AccessLost
                         // would also retract the listed version.
-                        Some(image) if image.at.accepted()
+                        // A pending version has no position to name, but a
+                        // relay's own marker does: it still stands under
+                        // the pending version.
+                        Some(image) if (image.at.accepted() || relayed.flatten().is_some())
                             && self.session_features(index) & crate::wire::FEATURE_HIDDEN_CURRENT != 0
                             && history_held(&table, row, &key) =>
                         {

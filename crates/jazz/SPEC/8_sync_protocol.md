@@ -837,7 +837,8 @@ current connection's `Settled`. A node with no upstream settles locally
   need (a version reads its current row's deletion and gate), under a
   `_jazz_withheld` marker that its reads of current rows skip; an older
   image keeps the marker, and an image at or after `at`, or an `AccessLost`,
-  lifts it. A relay that holds such a marker passes it on to its sessions.
+  lifts it. A relay that holds such a marker passes it on to its sessions,
+  also while a session's unsettled write lies over the version it holds.
   A store whose marker table predates `at` gains the column with its first
   positioned marker, never on open; its earlier markers have no position
   (`dev/proofs/withheld-marker-position-storage-compatibility.md`).
