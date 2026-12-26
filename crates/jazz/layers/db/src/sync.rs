@@ -14517,6 +14517,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.abort_in_seq_cover.set(true);
     }
 
+    /// Suspend the next write that covers the commit seq right after it did,
+    /// inside its transaction, so a test can drop it there.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn pause_after_seq_cover_for_test(&self) {
+        self.inner.pause_after_seq_cover.set(true);
+    }
+
     /// Fail the next withheld marker's write once it has written (its
     /// table, column and row), so the tick applying it rolls back.
     #[cfg(any(test, feature = "testing"))]

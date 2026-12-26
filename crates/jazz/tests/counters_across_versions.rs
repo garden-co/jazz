@@ -23,8 +23,8 @@ use jazz::query::Query;
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{
-    ColumnDescriptor, ColumnMergeStrategy, ColumnType, HistoryRetention, RowDescriptor, Schema,
-    TableName, TableSchema,
+    ColumnDescriptor, ColumnMergeStrategy, ColumnType, HistoryRetention, OpenTransactionId,
+    RowDescriptor, Schema, TableName, TableSchema,
 };
 
 /// Which columns an app version declares besides `docs.title`.
@@ -969,6 +969,64 @@ fn the_core_records_where_later_counters_hold_totals() {
     let core = app.core(&path);
     assert_eq!(concurrent(&app, &[&core], 0, "docs"), 18);
     assert_eq!(totals(&path), None);
+}
+
+/// A range covers the core's commit even when it noted a later position
+/// first: a transaction staged its first such update and was dropped, then
+/// the clock stepped back, so the update that commits lands below the
+/// position the dropped one was drawn at.
+///
+/// ```text
+/// clock  9 s: stage, drop      5 s: stage, commit
+/// range                        [5 s, 5 s]
+/// ```
+#[test]
+fn a_dropped_transaction_and_a_clock_set_back_leave_the_commit_in_a_range() {
+    const START_MS: u64 = 1_800_000_000_000;
+    let app = App::new(ColumnType::BigInt, &[N::Absent, N::Counter]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("core.sqlite");
+    let clock = Rc::new(std::cell::Cell::new(START_MS));
+    let read = clock.clone();
+    let core = block_on(Db::open_at(
+        config(app.versions[0].clone(), NodeUuid::from_bytes([0xc0; 16]))
+            .with_clock(move || read.get()),
+        &path,
+        FileOptions::default(),
+    ))
+    .unwrap();
+    block_on(core.set_authority()).unwrap();
+    app.admit_into(&core);
+    let later = block_on(core.register_schema_view(app.versions[1].clone())).unwrap();
+    let n = |n| BTreeMap::from([("n".to_owned(), number(&app.ty, n))]);
+    let mut cells = n(1);
+    cells.insert("title".to_owned(), Value::String("a".to_owned()));
+    let row = block_on(later.insert("later", cells, InsertOptions::default()))
+        .unwrap()
+        .row_uuid();
+    let stage = |value| {
+        let open = OpenTransactionId::new();
+        block_on(later.begin_mergeable(open)).unwrap();
+        block_on(
+            later
+                .tx_ref(open)
+                .update("later", row, n(value), Default::default()),
+        )
+        .unwrap();
+        open
+    };
+    clock.set(START_MS + 9_000);
+    later.abandon_transaction_handle(stage(2)).unwrap();
+    clock.set(START_MS + 5_000);
+    let at = block_on(later.commit_mergeable_handle(stage(3))).unwrap().0 as i64;
+    drop((later, core));
+    let ranges = totals(&path).unwrap();
+    assert!(
+        ranges
+            .iter()
+            .any(|(first, last)| (*first..=*last).contains(&at)),
+        "{at} is in none of {ranges:?}"
+    );
 }
 
 /// `counter_totals.v1` as a store holds it: the table's definition, and a
