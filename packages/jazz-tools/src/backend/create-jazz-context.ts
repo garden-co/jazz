@@ -12,13 +12,19 @@ import type { CompiledPermissionsMap as CompiledPermissions } from "../schema-pe
 import {
   JazzClient,
   type MutationErrorEvent,
+  type RejectedRow,
   type MutationErrorListenerOptions,
   type Runtime,
   type TxId,
+  unreadableUpdate,
 } from "../runtime/client.js";
 import type { AppContext, Session } from "../runtime/context.js";
 import { RuntimeSource, type RuntimeClientContext } from "../runtime/runtime-source.js";
-import { Db, type DbConfig } from "../runtime/db.js";
+import { Db, unmadeWriteEvent, type DbConfig } from "../runtime/db.js";
+import {
+  unreadableTargetDetail,
+  unreadableTargetError,
+} from "../runtime/native-runtime/native-error-code.js";
 import { NativeRuntimeAdapter } from "../runtime/native-runtime/native-runtime-adapter.js";
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { shippedMigrations, type ClientMigrations } from "../runtime/client-migrations.js";
@@ -407,6 +413,32 @@ class BackendRuntimeSource extends RuntimeSource<DbConfig> {
     const txId = event.transaction.transactionId;
     const writer = this.unsettledWriters.get(txId);
     this.unsettledWriters.delete(txId);
+    const refused = writer?.session && this.refusedWithEarlier(event, writer.session);
+    if (!refused) return this.reportMutationError(event, writer);
+    void refused.then((refusal) => this.reportMutationError(refusal, writer));
+  }
+
+  /**
+   * `event` as a refusal of its own, for a user's update refused because it
+   * was built on one the server refused: if they may not read the row.
+   */
+  private refusedWithEarlier(
+    event: MutationErrorEvent,
+    session: Session,
+  ): Promise<MutationErrorEvent> | undefined {
+    const [row] = event.rows ?? [];
+    if (!row || unreadableUpdate(event.code, event.reason) !== "earlier") return undefined;
+    const detail = unreadableTargetDetail(unreadableTargetError("Update", row.table))!;
+    return Promise.resolve(
+      this.client?.requestReadPermissionAdvice(row.table, row.id, session),
+    ).then(
+      (advice) => (advice === "denied" ? refusedByPermissions(event, detail) : event),
+      () => event,
+    );
+  }
+
+  /** @internal Hand a refusal to the facades of the `writer` that made the write, if known. */
+  reportMutationError(event: MutationErrorEvent, writer: BackendWriter | undefined): void {
     const listening = this.listeningSinks();
     // A rejection a wait reported goes only to listeners that asked for
     // handled ones (the sinks filter), and is never kept or logged.
@@ -739,6 +771,27 @@ class BackendDb extends Db implements BackendMutationErrorSink {
     };
   }
 
+  /** An update refused before it was sent is reported as one the server refused. */
+  protected override unmadeWrite(
+    error: unknown,
+    number: number,
+    observed: boolean,
+    row: RejectedRow | undefined,
+  ): void {
+    let event = unmadeWriteEvent(error, number);
+    const detail = unreadableTargetDetail(error);
+    if (detail !== undefined) {
+      event = refusedByPermissions({ ...event, rows: row ? [row] : [] }, detail);
+    }
+    this.coreSource.reportMutationError(
+      { ...event, handled: observed },
+      {
+        session: this.accessContext?.writeSession,
+        attribution: this.accessContext?.attribution,
+      },
+    );
+  }
+
   /** @internal */
   hasMutationErrorListeners(): boolean {
     return this.backendMutationErrorListeners.size > 0;
@@ -755,6 +808,24 @@ class BackendDb extends Db implements BackendMutationErrorSink {
     if (this.mutationErrorSinkRef)
       this.coreSource.detachMutationErrorSink(this.mutationErrorSinkRef);
   }
+}
+
+/** `event` in the form of a write the server's permissions refused. */
+function refusedByPermissions(event: MutationErrorEvent, detail: string): MutationErrorEvent {
+  const refusal = {
+    code: "permission_denied",
+    reason: "Write rejected by server authorization",
+  };
+  const { transactionId } = event.transaction;
+  return {
+    ...event,
+    ...refusal,
+    detail,
+    transaction: {
+      ...event.transaction,
+      latestSettlement: { kind: "rejected", transactionId, ...refusal },
+    },
+  };
 }
 
 /** @internal Count writes at risk when closing a backend client. */

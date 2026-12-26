@@ -254,6 +254,13 @@ export interface Runtime {
     values: Record<string, Value>,
     write_context_json?: string | null,
   ): MutationResult;
+  /** On a backend, for the session in `writeContextJson`; see {@link SessionRow}. */
+  sessionRow?(
+    table: string,
+    objectId: string,
+    updates: Record<string, Value>,
+    writeContextJson?: string | null,
+  ): SessionRow | undefined;
   /** Internal binding entrypoint for the typed page-edit update DSL. */
   updateLargeValues?(
     table: string,
@@ -676,6 +683,19 @@ export interface RejectedRow {
 }
 
 /**
+ * What a backend's own data says about a row one of its users updates:
+ *
+ * - `readable`: it holds the row, and the user may read it.
+ * - `unconfirmed`: it holds the row, but nothing it holds shows that the user
+ *   may read it. Only the server can tell.
+ * - `unsettled`: as `unconfirmed`, and the row's current version is still on
+ *   its way to the server.
+ * - `deleted`: it holds the row as deleted, so an update of it is refused.
+ * - `absent`: it doesn't hold the row.
+ */
+export type SessionRow = "readable" | "unconfirmed" | "unsettled" | "deleted" | "absent";
+
+/**
  * A rejected write emitted by {@link JazzClient.onMutationError}.
  *
  * By default the event is a fallback for writes whose rejection was not
@@ -946,11 +966,57 @@ function rejectionFromRuntimeWaitError(error: unknown): PersistedWriteRejectedEr
   ) {
     return null;
   }
-  return new PersistedWriteRejectedError(
+  const rejection = new PersistedWriteRejectedError(
     candidate.transactionId as TxId,
     candidate.code,
     candidate.reason,
   );
+  const { message } = error as { message?: unknown };
+  if (typeof message === "string") rejectionDiagnostics.set(rejection, message);
+  return rejection;
+}
+
+/** The core's own message for a rejection whose `reason` is a readable one. */
+const rejectionDiagnostics = new WeakMap<PersistedWriteRejectedError, string>();
+
+/** Handles whose failed wait rejects with another error than its own. */
+const waitFailures = new WeakMap<
+  WriteHandle<unknown, unknown>,
+  (error: unknown) => unknown | Promise<unknown>
+>();
+
+/**
+ * @internal Whether the server refused an update because its writer may not
+ * read the row, going by `detail`: `"itself"`, or `"earlier"` if it refused
+ * one this update was built on, which may be another writer's.
+ */
+export function unreadableUpdate(
+  code: string,
+  detail: string | undefined,
+): "itself" | "earlier" | undefined {
+  if (!detail?.includes("read policy denied UPDATE on ")) return undefined;
+  if (code === "permission_denied") return "itself";
+  return code === "write_rejected" ? "earlier" : undefined;
+}
+
+/**
+ * @internal `handle` is for an update made as a user. If the server refuses
+ * it because the user may not read the row (or no longer), its wait fails
+ * with `refusal()`, as for an update refused before it was sent. `mayRead`
+ * asks the server, for an update built on a refused one.
+ */
+export function waitAsUserUpdate<T extends WriteHandle<unknown, unknown>>(
+  handle: T,
+  refusal: () => Error,
+  mayRead: () => Promise<PermissionAdvice>,
+): T {
+  waitFailures.set(handle, async (error) => {
+    if (!(error instanceof PersistedWriteRejectedError)) return error;
+    const refused = unreadableUpdate(error.code, rejectionDiagnostics.get(error) ?? error.reason);
+    if (refused === "itself" || (refused && (await mayRead()) === "denied")) return refusal();
+    return error;
+  });
+  return handle;
 }
 
 /**
@@ -1124,19 +1190,19 @@ const heldBackWrites = new WeakMap<
  * @internal `handle` is for a write held back behind earlier ones, which may
  * run on another client than the one `handle` was made with (the local-first
  * one, after waiting for it). Its wait is the wait of the handle `written`
- * resolves to. A failure before the write ran that no wait takes goes to
- * `unobserved`, once.
+ * resolves to. A failure before the write ran goes to `failed`, once, with
+ * whether a wait takes it.
  */
 export function waitAsWritten<T extends WriteHandle<unknown, unknown>>(
   handle: T,
   written: Promise<WriteHandle<unknown, unknown>>,
-  unobserved: (error: unknown) => void,
+  failed: (error: unknown, observed: boolean) => void,
 ): T {
   const entry = { handle: written, observed: false };
   heldBackWrites.set(handle, entry);
   written.catch((error: unknown) =>
     queueMicrotask(() => {
-      if (!entry.observed) unobserved(error);
+      failed(error, entry.observed);
     }),
   );
   return handle;
@@ -1211,12 +1277,11 @@ export class WriteHandle<T = void, WaitResult = void> {
       result = (await waitForWritten(heldBack.handle, tier, options.timeoutMs)) as WaitResult;
     } else {
       const ready = writeWaitReadiness.get(this)?.(tier);
-      result = (await this.#client.waitForTransaction(
-        this.txId,
-        tier,
-        ready,
-        options.timeoutMs,
-      )) as WaitResult;
+      result = (await this.#client
+        .waitForTransaction(this.txId, tier, ready, options.timeoutMs)
+        .catch(async (error: unknown) => {
+          throw (await waitFailures.get(this)?.(error)) ?? error;
+        })) as WaitResult;
     }
     // An encrypted write that added members: the global tier also means
     // their key deliveries settled (see `KeyDeliveryPendingError`).
@@ -2370,6 +2435,19 @@ export class JazzClient {
       this.reportCommittedWrite(committedTxId(result), { session, attribution }),
       this,
     );
+  }
+
+  /** @internal What a backend's own data says about `session` and a row it updates. */
+  sessionRow(
+    table: string,
+    objectId: string,
+    updates: Record<string, Value>,
+    options: UpdateOptions | undefined,
+    session: Session,
+    attribution?: string,
+  ): SessionRow | undefined {
+    const writeContext = this.writeContext(session, attribution, undefined, options);
+    return this.runtime.sessionRow?.(table, objectId, updates, writeContext);
   }
 
   /** @internal Typed `Db.update` diff lowering; not exposed as an imperative API. */

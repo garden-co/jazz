@@ -3999,6 +3999,62 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok((compiled.sql.clone(), plan.join(" | ")))
     }
 
+    /// What this store's own data says about whether the session in `opts`
+    /// may read `row`, as an update of it with `cells` finds it. Refuses
+    /// `cells` as the update would, whatever the answer. A replica stages a
+    /// session's writes without checking policies, so a backend asks this
+    /// before it updates a row for one of its users. The authority decides
+    /// whatever this leaves open.
+    pub async fn session_row(
+        &self,
+        table: &str,
+        row: RowUuid,
+        cells: BTreeMap<String, Value>,
+        opts: UpdateOptions,
+    ) -> Result<SessionRow, Error> {
+        let _operation = self.write_operation().await;
+        let who = who(opts.identity.clone());
+        let op = StagedOp::Update(table.to_owned(), row, cells, opts);
+        let PreparedWrite { op, layout } = self.prepare_write(op)?;
+        let StagedOp::Update(_, row, cells, opts) = op else {
+            unreachable!("an update stays one");
+        };
+        let inner = self.inner.without_overlay();
+        inner.validate_write_cells(&layout, &cells)?;
+        let target = Target::of(&opts.target, inner).await?;
+        if matches!(target, Target::Root) && !layout.table.branch_by.is_empty() {
+            // On several branches the update names none: it is refused for
+            // that, once the user may read the row on one of them.
+            let branches = inner.row_branches(&layout.table, row).await?;
+            if branches.len() > 1 {
+                for branch in &branches {
+                    if inner.may_read(&layout, row, branch, &who).await? {
+                        return Ok(SessionRow::Readable);
+                    }
+                }
+                return Ok(SessionRow::Unconfirmed);
+            }
+        }
+        let (key, settled) = match inner.locate(&layout.table, row, &target).await? {
+            Located::Row {
+                key,
+                seq,
+                deleted: false,
+                ..
+            } => (key, seq.accepted()),
+            Located::Inherited { from, .. } => (from, true),
+            Located::Row { .. } => return Ok(SessionRow::Deleted),
+            Located::Absent { .. } => return Ok(SessionRow::Absent),
+        };
+        Ok(if inner.may_read(&layout, row, &key, &who).await? {
+            SessionRow::Readable
+        } else if settled {
+            SessionRow::Unconfirmed
+        } else {
+            SessionRow::Unsettled
+        })
+    }
+
     /// Diagnostics for the Inspector's `explain`: for each of `rows` of
     /// `table` (current, not deleted), which of its read policy's clauses
     /// hold for `author` with `claims` (as bound to an identity: see
@@ -8361,6 +8417,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         version.optional().map_err(storage)
     }
 
+    /// The branches `row` exists on.
+    async fn row_branches(&self, table: &Table, row: RowUuid) -> Result<Vec<Vec<u8>>, Error> {
+        let sql = format!("SELECT _branch FROM {} WHERE id = ?1", quote(&table.stored));
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
+        statement
+            .query_map([row.0.as_bytes().to_vec()], |r| r.get(0))
+            .await
+            .map_err(storage)?
+            .collect::<_>()
+            .await
+            .map_err(storage)
+    }
+
     /// Resolve which stored row a patch-style write addresses.
     async fn locate(&self, table: &Table, row: RowUuid, target: &Target) -> Result<Located, Error> {
         let at = async |key: Vec<u8>, cells: BTreeMap<String, Value>| -> Result<Located, Error> {
@@ -8380,15 +8449,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         match target {
             Target::Root if table.branch_by.is_empty() => at(Vec::new(), BTreeMap::new()).await,
             Target::Root => {
-                let sql = format!("SELECT _branch FROM {} WHERE id = ?1", quote(&table.stored));
-                let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
-                let keys: Vec<Vec<u8>> = statement
-                    .query_map([row.0.as_bytes().to_vec()], |r| r.get(0))
-                    .await
-                    .map_err(storage)?
-                    .collect::<_>()
-                    .await
-                    .map_err(storage)?;
+                let keys = self.row_branches(table, row).await?;
                 match keys.as_slice() {
                     [key] => at(key.clone(), BTreeMap::new()).await,
                     [] => Ok(Located::Absent {
@@ -11522,6 +11583,29 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
+    /// Whether this store's own data shows that `who` may read the row it
+    /// holds at `key`. Anyone but a session may.
+    async fn may_read(
+        &self,
+        write: &WriteTable,
+        row: RowUuid,
+        key: &[u8],
+        who: &Who,
+    ) -> Result<bool, Error> {
+        let Who::Session(author) = who else {
+            return Ok(true);
+        };
+        self.check(
+            &write.policies,
+            &write.source,
+            row,
+            key,
+            author,
+            Operation::Select,
+        )
+        .await
+    }
+
     /// The refusal of a write to a deleted row. At the authority, a session
     /// that may read the row is told it is deleted, and one that may not is
     /// told what it is told for a missing row, so a tombstone reveals no
@@ -12179,7 +12263,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     row.0
                 )));
             }
-            Located::Row { .. } | Located::Inherited { .. } => return Err(row_not_deleted(row)),
+            Located::Row { key, .. } | Located::Inherited { from: key, .. } => {
+                // For a user, a backend answers from what the user may read.
+                return Err(
+                    if self.client().is_some() && !self.may_read(write, row, &key, &who).await? {
+                        update_target_not_loaded("RESTORE", table_name, row)
+                    } else {
+                        row_not_deleted(row)
+                    },
+                );
+            }
         };
         // An erased row is never revived (SPEC 4 §4.11).
         if purged {
@@ -12534,6 +12627,24 @@ enum Located {
     Absent {
         cells: BTreeMap<String, Value>,
     },
+}
+
+/// What this store's own data says about a session and a row it may hold:
+/// see [`Db::session_row`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionRow {
+    /// Not held.
+    Absent,
+    /// Held as deleted: an update of it is refused here.
+    Deleted,
+    /// Held, and the session may read it.
+    Readable,
+    /// Held, but nothing held here shows that the session may read it: it
+    /// may not, or the rows that grant it access aren't held.
+    Unconfirmed,
+    /// As [`SessionRow::Unconfirmed`], for a row whose current version the
+    /// server hasn't settled yet, so the server may not know it either.
+    Unsettled,
 }
 
 /// A deleted row a write found: its branch key and whether it is erased

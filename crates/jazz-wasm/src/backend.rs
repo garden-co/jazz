@@ -151,6 +151,22 @@ impl WasmDb {
             .map_err(host_error)
     }
 
+    /// What this database's own data says about whether the user `options`
+    /// names may read a row it is about to update. (napi: `sessionRow`.)
+    #[wasm_bindgen(js_name = sessionRow)]
+    pub fn session_row(
+        &self,
+        table: String,
+        row_id: Vec<u8>,
+        patch: Vec<u8>,
+        options: JsValue,
+    ) -> Result<String, JsValue> {
+        self.binding()?
+            .session_row(&table, &row_id, &patch, &crate::options(options))
+            .map(str::to_owned)
+            .map_err(host_error)
+    }
+
     /// TS `waitForSync`: resolve once `writer`'s writes so far (a trusted
     /// session's author bytes; none for this database's own) reached
     /// `tier`, failing with a rejection of theirs, including one that

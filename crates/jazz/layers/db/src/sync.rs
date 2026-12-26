@@ -15620,9 +15620,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 // report: the writer's own, so naming them
                                 // tells it nothing it did not know.
                                 let refused_rows = settling.map_or_else(Vec::new, |p| {
-                                    p.rows
+                                    // As its writes name them, in their
+                                    // order: a delete of a row this store
+                                    // doesn't hold leaves none in `rows`.
+                                    p.ops
                                         .iter()
-                                        .map(|(table, row, _)| (table.clone(), *row))
+                                        .filter_map(|op| Some((op.table().to_owned(), op.row()?)))
+                                        .chain(p.rows.iter().map(|(t, row, _)| (t.clone(), *row)))
                                         .collect::<Vec<_>>()
                                 });
                                 let serializable = settling.is_some_and(|p| p.serializable);

@@ -36,7 +36,10 @@ interface Env {
   TEST_REFUSE_UPGRADES?: string;
 }
 
-const permissions = { format: 1, tables: { todos: { read: "true", insert: "true" } } };
+const permissions = {
+  format: 1,
+  tables: { todos: { read: "true", insert: "true", update: "true" } },
+};
 
 /** Run `work` on a client of `jazz` opened for this request alone. */
 async function withClient<T>(
@@ -76,6 +79,16 @@ function make(env: Env): JazzBackendApp {
           await withClient(jazz, (client) =>
             client.db.insert(app.todos, { title, done: false }).wait({ tier: "global" }),
           );
+          return new Response("ok");
+        }
+        if (url.pathname === "/rename" && request.method === "POST") {
+          const { from, to } = (await request.json()) as { from: string; to: string };
+          await jazz.createAccountFor("bob");
+          await withClient(jazz, async (client) => {
+            const todo = await client.db.one(app.todos.where({ title: from }));
+            const bob = await client.forUser({ userId: "bob", claims: {} });
+            await bob.update(app.todos, todo!.id, { title: to }).wait({ tier: "global" });
+          });
           return new Response("ok");
         }
         if (url.pathname === "/app-id") return new Response((await jazz.ready()).appId);

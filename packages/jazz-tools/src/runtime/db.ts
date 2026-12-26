@@ -35,6 +35,8 @@ import {
   beginClientTransactionAfter,
   type TransactionAdmission,
   type MutationErrorEvent,
+  type RejectedRow,
+  type SessionRow,
   type MutationErrorListenerOptions,
   WriteHandle,
   createOpenTransactionId,
@@ -58,6 +60,7 @@ import {
   type StreamingMutationKind,
   type StreamingValueSource,
   validateWriteWaitTimeout,
+  waitAsUserUpdate,
   waitAsWritten,
   WriteWaitTimeoutError,
 } from "./client.js";
@@ -3224,10 +3227,24 @@ export class Db {
   private heldBack<THandle extends WriteHandle<unknown, unknown>>(
     handle: THandle,
     written: Promise<WriteHandle<unknown, unknown>>,
+    row?: RejectedRow,
   ): THandle {
-    return waitAsWritten(handle, written, (error) =>
-      this.handleMutationError(unmadeWriteEvent(error, ++this.writesMade)),
+    return waitAsWritten(handle, written, (error, observed) =>
+      this.unmadeWrite(error, ++this.writesMade, observed, row),
     );
+  }
+
+  /**
+   * Report a write (of `row`, if known) that failed with `error` before it
+   * was made. `observed`: a wait already reported it to its caller.
+   */
+  protected unmadeWrite(
+    error: unknown,
+    number: number,
+    observed: boolean,
+    _row: RejectedRow | undefined,
+  ): void {
+    if (!observed) this.handleMutationError(unmadeWriteEvent(error, number));
   }
 
   /**
@@ -4405,6 +4422,7 @@ export class Db {
     if (this.writeDeferred(client)) data = { ...data };
     const context = this.getAccessContext();
     const normalized = normalizeViewOptions(table._schema, table._table, options);
+    const asked = this.writeDeferred(client) ? askAhead() : undefined;
     const result = this.runWrite(table._schema, (client, db) => db.readied(mutate(client)));
     function mutate(client: JazzClient): WriteHandle | Promise<WriteHandle> {
       const submit = (record: Record<string, unknown>) => {
@@ -4430,6 +4448,19 @@ export class Db {
       };
       const record = transformInputColumns(table, data);
       if (operation !== "Update") return submit(record);
+      const session = context?.writeSession;
+      // Partial edits as a user are refused outside a transaction anyway.
+      if (session && !stage) {
+        const refusal = () => unreadableTargetError("Update", table._table);
+        const mayRead = () => client.requestReadPermissionAdvice(table._table, id, session);
+        const update = () => waitAsUserUpdate(submit(record), refusal, mayRead);
+        const held = () => heldRow(client, session, record);
+        const row = held();
+        if (row === "readable" || row === "deleted") return update();
+        // This backend's own data doesn't settle it: ask the server.
+        if (row !== undefined)
+          return confirmed(client, row, held, update, refusal, () => ask(client, session));
+      }
       try {
         return submit(record);
       } catch (error) {
@@ -4461,6 +4492,83 @@ export class Db {
         );
       }
     }
+    /** What this backend's own data says of the row and `session`. */
+    function heldRow(client: JazzClient, session: Session, record: Record<string, unknown>) {
+      return client.sessionRow?.(
+        table._table,
+        id,
+        toWriteRecordForOperation(operation, record, table._schema, table._table),
+        normalized,
+        session,
+        context?.attribution,
+      );
+    }
+    /** Ask the server whether `session` may read the row, and load it as them. */
+    function ask(client: JazzClient, session: Session) {
+      const loading = loadRow(client, table, id, context?.readSession, normalized?.branch);
+      const advice = client.requestReadPermissionAdvice(table._table, id, session);
+      // An answer nobody waits for any more fails no one.
+      loading.catch(() => undefined);
+      advice.catch(() => undefined);
+      const queue = getOwnerPreparation(client);
+      const succeeded = queue?.succeeded;
+      // Whether writes made before this one were stored since: they may have
+      // given the user access.
+      const outdated = () => queue?.succeeded !== succeeded;
+      return { loading, advice, outdated };
+    }
+    /**
+     * An update for a user that queues behind other writes asks the server
+     * now, not in its turn: updates of many rows then wait for one round trip
+     * together, and are still stored in the order they were made.
+     */
+    function askAhead() {
+      const session = context?.writeSession;
+      if (operation !== "Update" || !session || stage) return undefined;
+      try {
+        const row = heldRow(client, session, transformInputColumns(table, data));
+        return row === "absent" || row === "unconfirmed" ? ask(client, session) : undefined;
+      } catch {
+        // The update reports it, in its turn.
+        return undefined;
+      }
+    }
+    /**
+     * An update for a user of a row this backend can't tell they may read.
+     * The server is asked, and the row is loaded as the user, at once. Only
+     * a refusal from both ends the update here: if the server can't be
+     * asked, the update is stored and sent, and the server decides then.
+     */
+    async function confirmed(
+      client: JazzClient,
+      before: SessionRow,
+      held: () => SessionRow | undefined,
+      update: () => WriteHandle,
+      refusal: () => Error,
+      askNow: () => ReturnType<typeof ask>,
+    ): Promise<WriteHandle> {
+      const refused = async ({ advice, loading }: ReturnType<typeof ask>) => {
+        const answer = await advice;
+        if (answer === "unknown" && before !== "absent") return false;
+        const loaded = (await loading).length > 0;
+        const now = held();
+        return answer === "denied" && !loaded && (now === "absent" || now === "unconfirmed");
+      };
+      if (await refused(asked ?? askNow())) {
+        // Refused before the writes ahead of it were stored: ask again.
+        if (!asked?.outdated() || (await refused(askNow()))) throw refusal();
+      }
+      // The loaded row may turn out to need a key, waited for as elsewhere.
+      return client.retryAfterKey(() => {
+        try {
+          return update();
+        } catch (error) {
+          // Still not held: the server sent no row.
+          if (!isRowNotHeld(error)) throw error;
+          throw refusal();
+        }
+      });
+    }
     return this.coverRootWrite(
       table,
       this.readied(
@@ -4471,6 +4579,7 @@ export class Db {
                 client,
               ),
               result,
+              { table: table._table, id },
             )
           : result,
       ),
@@ -6275,8 +6384,8 @@ export function holdCredentialRenewal(db: object): () => void {
 }
 
 /** `error` says the runtime closed, also when a connection wrapped it as its cause. */
-/** A write held back that failed before it was made: it was never sent. */
-function unmadeWriteEvent(error: unknown, number: number): MutationErrorEvent {
+/** @internal A write held back that failed before it was made: it was never sent. */
+export function unmadeWriteEvent(error: unknown, number: number): MutationErrorEvent {
   const transactionId = `unmade:${number}` as TxId;
   const reason = error instanceof Error ? error.message : String(error);
   return {

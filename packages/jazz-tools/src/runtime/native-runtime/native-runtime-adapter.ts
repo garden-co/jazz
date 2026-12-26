@@ -69,6 +69,7 @@ import type {
   PermissionAdvice,
   Runtime,
   RuntimeWriteWaitOptions,
+  SessionRow,
   StreamingInsertResult,
   StreamingMutationKind,
   StreamingValueSource,
@@ -460,6 +461,13 @@ type NativeDb = {
     options?: NativeInsertOptions,
   ): Uint8Array;
   update(table: string, rowId: Uint8Array, patch: Uint8Array, options?: NativeUpdateOptions): Write;
+  /** Only a backend's runtime has it: see {@link SessionRow}. */
+  sessionRow?(
+    table: string,
+    rowId: Uint8Array,
+    patch: Uint8Array,
+    options?: NativeUpdateOptions,
+  ): SessionRow;
   updateInTransaction(
     openTransactionId: OpenTransactionId,
     table: string,
@@ -2835,6 +2843,33 @@ export class NativeRuntimeAdapter implements Runtime {
       ),
     );
     return this.finishMutation(write);
+  }
+
+  sessionRow(
+    table: string,
+    objectId: string,
+    values: Record<string, Value>,
+    writeContext?: string | null,
+  ): SessionRow | undefined {
+    if (!this.trustedBackend) return undefined;
+    this.assertMutationAdmission("Update");
+    const writeSession = sessionFromWriteContext(writeContext);
+    const author = this.trustedWriteIdentity(writeSession);
+    if (!author || this.backendAttribution(writeContext)) return undefined;
+    if (!this.db.sessionRow)
+      throw new Error(
+        "Native runtime lacks sessionRow, which a backend's updates for a user need; reinstall matching Jazz package versions",
+      );
+    this.applySessionClaims(writeSession);
+    const branchView = branchViewFromWriteContext(writeContext);
+    return writeOrNormalizeRejection("Update", () =>
+      this.db.sessionRow!(
+        table,
+        parseUuid(objectId),
+        encodeCellsForPatch(this.table(table), values),
+        { author, head: branchView?.head, base: branchView?.base },
+      ),
+    );
   }
 
   updateLargeValues(

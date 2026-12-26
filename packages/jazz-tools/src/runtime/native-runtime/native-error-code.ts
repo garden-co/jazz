@@ -181,10 +181,18 @@ export function isRowNotHeld(error: unknown): boolean {
  */
 export function unreadableTargetError(operation: "Update" | "Upsert", table: string): Error {
   const verb = operation.toUpperCase();
-  return Object.assign(
-    new Error(
-      `${operation} failed: WriteError("authorization_denied: read policy denied ${verb} on table ${table}: the row does not exist or the session may not read it")`,
-    ),
+  const detail = `read policy denied ${verb} on table ${table}: the row does not exist or the session may not read it`;
+  const error = Object.assign(
+    new Error(`${operation} failed: WriteError("authorization_denied: ${detail}")`),
     { code: "permission_denied" },
   );
+  unreadableTargets.set(error, detail);
+  return error;
+}
+
+const unreadableTargets = new WeakMap<object, string>();
+
+/** What the policy check said, for an {@link unreadableTargetError}. */
+export function unreadableTargetDetail(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null ? unreadableTargets.get(error) : undefined;
 }
