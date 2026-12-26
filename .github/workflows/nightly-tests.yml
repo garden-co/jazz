@@ -10,9 +10,11 @@ name: Nightly tests
 #   runtime is measured. PR CI runs one bounded seed.
 # - browser-soak: the two JAZZ_BROWSER_SOAK worker-bridge tests, which no
 #   other workflow enables.
-# - webkit-small-stack: reads many row versions in WebKit with a small stack
-#   and its interpreter only. SQL nested one level per version overflows a
-#   Safari worker's stack (jazz#6844), and no other job runs WebKit.
+# - webkit: the only job that runs WebKit, on two suites. One reads many row
+#   versions with a small stack and the interpreter only: SQL nested one level
+#   per version overflows a Safari worker's stack (jazz#6844). The other runs
+#   the disconnect tests 20 times with normal settings: a WebKit bug crashed
+#   the SharedWorker in about 1 of 50 runs (jazz#6910).
 # - benchmark-api: benchmark-smoke.sh --compile-ci, which checks every
 #   maintained benchmark API (including `cargo check -p jazz-sim --benches`).
 #   This is its only CI home since the realistic benchmark workflow was
@@ -220,11 +222,11 @@ jobs:
           # reaching the config, would otherwise pass with every test skipped.
           grep -E "Tests +2 passed" "${RUNNER_TEMP}/browser-soak.log"
 
-  webkit-small-stack:
-    name: WebKit with a small stack
+  webkit:
+    name: WebKit (small stack, repeated disconnects)
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: blacksmith-16vcpu-ubuntu-2404
-    timeout-minutes: 45
+    timeout-minutes: 60
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
@@ -248,6 +250,7 @@ jobs:
       # Correctness artifacts hold an unoptimized WASM build, which overflows
       # this stack where the released kind of build fits.
       - name: Build the release WASM packages
+        id: build
         run: pnpm --filter jazz-wasm build
       - name: Read many row versions on a small stack
         env:
@@ -271,6 +274,47 @@ jobs:
             | tee "${RUNNER_TEMP}/webkit-small-stack.log"
           # The test skips itself when the stack is not small.
           grep -E "Tests +1 passed" "${RUNNER_TEMP}/webkit-small-stack.log"
+      # Reported on its own: it also runs when the small-stack step failed. No
+      # retries: every run counts, and one failure in 20 fails the job.
+      - name: Repeat the disconnect tests 20 times
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          JAZZ_BROWSER: webkit
+          JAZZ_CORRECTNESS_WASM_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/pkg
+          JAZZ_CORRECTNESS_WASM_PLAIN_PACKAGE: ${{ github.workspace }}/crates/jazz-wasm/plain/pkg
+          PLAYWRIGHT_BROWSERS_PATH: /tmp/playwright-webkit
+          RUNS: "20"
+          # How many tests the file had when this job was written.
+          MIN_TESTS: "18"
+          NO_COLOR: "1"
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          for run in $(seq "$RUNS"); do
+            log="${RUNNER_TEMP}/webkit-disconnect-${run}.log"
+            problem=""
+            # A run takes well under a minute; one that hangs counts as failed.
+            timeout --kill-after=10 300 \
+              pnpm --dir packages/jazz-tools exec vitest run --config vitest.config.browser.ts \
+              tests/browser/db.disconnect.test.ts > "$log" 2>&1 || problem="exited with $?"
+            # "Tests  18 passed (18)": anything skipped or failed adds to the line.
+            passed="$(sed -nE 's/^ +Tests +([0-9]+) passed \(\1\)$/\1/p' "$log")"
+            if [[ -z "$problem" ]] && (( ${passed:-0} < MIN_TESTS )); then
+              problem="passed ${passed:-an unknown number of} tests, or skipped some; expected at least ${MIN_TESTS} and none skipped"
+            fi
+            if [[ -n "$problem" ]]; then
+              failed=$((failed + 1))
+              echo "::error::WebKit disconnect run ${run} of ${RUNS} ${problem}"
+              echo "::group::Log of run ${run}"
+              cat "$log"
+              echo "::endgroup::"
+            else
+              echo "Run ${run} of ${RUNS}: ${passed} tests passed"
+            fi
+          done
+          echo "WebKit disconnect tests: ${failed} of ${RUNS} runs failed" | tee -a "$GITHUB_STEP_SUMMARY"
+          (( failed == 0 ))
 
   benchmark-api:
     name: Benchmark API compile
@@ -408,7 +452,7 @@ jobs:
         e2ee-text-merge-editors,
         e2ee-text-merge-load,
         browser-soak,
-        webkit-small-stack,
+        webkit,
         benchmark-api,
         durable-object-release-host,
         commit-seq-older-core,
