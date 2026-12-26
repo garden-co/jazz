@@ -33,6 +33,8 @@ import {
   reloadForNewerBuild,
 } from "../newer-build-reload.js";
 
+const INITIAL_WORKER_RECOVERY_DELAY_MS = 250;
+
 interface BrowserConnectionScope {
   readonly connection: BrowserWorkerConnection;
   readonly lease: BrowserForegroundNodeLease | undefined;
@@ -68,7 +70,14 @@ export class BrowserConnectionManager extends ConnectionManager {
   /** A failed follower owns no recoverable port; reconnect must mint a new one. */
   private recoverableConnectionFailure = false;
   private workerRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
-  private workerRecoveryDelayMs = 250;
+  private workerRecoveryDelayMs = INITIAL_WORKER_RECOVERY_DELAY_MS;
+  /**
+   * The worker died and its first replacement hasn't been opened yet: local
+   * reads that start now wait for it (see `ensureReady`). Not set once a
+   * replacement failed too: reads then fail with that error at once, rather
+   * than wait out the growing delay.
+   */
+  private firstReplacementDue = false;
   private observedConfigurationAdmissionFailure: BrowserWorkerConnection | null = null;
   private configurationAdmissionRetry: Promise<BrowserWorkerConnection | null> | null = null;
   private readonly readinessByConnection = new WeakMap<BrowserWorkerConnection, Promise<void>>();
@@ -314,7 +323,8 @@ export class BrowserConnectionManager extends ConnectionManager {
         this.connectionError = null;
         this.recoverableConnectionFailure = false;
         this.clearWorkerRecoveryTimer();
-        this.workerRecoveryDelayMs = 250;
+        this.settleFirstReplacement();
+        this.workerRecoveryDelayMs = INITIAL_WORKER_RECOVERY_DELAY_MS;
         this.clearHeldPatience();
       },
       (error: unknown) => {
@@ -459,12 +469,16 @@ export class BrowserConnectionManager extends ConnectionManager {
 
   /** Resolves once `failed` is no longer this tab's connection, it shuts down, or `signal` aborts. */
   private replacementOf(failed: BrowserWorkerConnection, signal?: AbortSignal): Promise<void> {
+    return this.waitForReplacement(() => this.connection !== failed || this.heldTooLong, signal);
+  }
+
+  /** Resolves once `settled` (checked on `wakeReplacementWaiters`), or nothing waits any more. */
+  private waitForReplacement(settled: () => boolean, signal?: AbortSignal): Promise<void> {
     return new Promise<void>((resolve) => {
       const check = () => {
         if (
-          this.connection === failed &&
+          !settled() &&
           !this.olderBuildError &&
-          !this.heldTooLong &&
           !this.shutdownStarted &&
           !this.dbStopping &&
           !signal?.aborted
@@ -496,6 +510,8 @@ export class BrowserConnectionManager extends ConnectionManager {
     )
       return;
     const delay = this.workerRecoveryDelayMs;
+    this.firstReplacementDue =
+      delay === INITIAL_WORKER_RECOVERY_DELAY_MS && !this.admissionRefused(failed);
     this.workerRecoveryDelayMs = Math.min(delay * 2, 30_000);
     this.workerRecoveryTimer = setTimeout(() => {
       this.workerRecoveryTimer = null;
@@ -519,11 +535,29 @@ export class BrowserConnectionManager extends ConnectionManager {
         // Worker readiness is sufficient here: recovery also works offline.
         this.reopenFailedFollower();
         await this.connectionReady;
-      }).catch((error: unknown) => {
-        this.connectionError ??= toError(error);
-        this.notifyWorkerRemoteLink();
-      });
+      })
+        .catch((error: unknown) => {
+          this.connectionError ??= toError(error);
+          this.notifyWorkerRemoteLink();
+        })
+        .finally(() => {
+          // Nothing was opened if the recovery no longer applied. A recovery
+          // scheduled meanwhile has its own timer, and isn't the first.
+          if (this.workerRecoveryTimer === null) this.settleFirstReplacement();
+        });
     }, delay);
+  }
+
+  /** The first replacement was opened, or won't be: local reads waiting for it go on. */
+  private settleFirstReplacement(): void {
+    if (!this.firstReplacementDue) return;
+    this.firstReplacementDue = false;
+    this.wakeReplacementWaiters();
+  }
+
+  /** Resolves once no first replacement is due, the Db stops, or `signal` aborts. */
+  private firstReplacement(signal?: AbortSignal): Promise<void> {
+    return this.waitForReplacement(() => !this.firstReplacementDue, signal);
   }
 
   private clearWorkerRecoveryTimer(): void {
@@ -532,6 +566,9 @@ export class BrowserConnectionManager extends ConnectionManager {
   }
 
   async ensureReady(requirement: ConnectionRequirement, signal?: AbortSignal): Promise<void> {
+    // Then the replacement's own readiness decides, within its usual limit.
+    if (requirement === "local-read" && this.firstReplacementDue)
+      await this.firstReplacement(signal);
     if (this.olderBuildError) throw this.olderBuildError;
     if (this.dbStopping || signal?.aborted) return;
     const reset = this.storageReset;
@@ -578,7 +615,7 @@ export class BrowserConnectionManager extends ConnectionManager {
     await this.connectionReady;
     if (this.dbStopping) return;
     if (this.connectionError) throw this.connectionError;
-    if (requirement !== "runtime") {
+    if (requirement === "upload" || requirement === "server") {
       for (;;) {
         while (this.disconnected) {
           await this.waitForReconnect(signal);
@@ -763,6 +800,7 @@ export class BrowserConnectionManager extends ConnectionManager {
       `Browser foreground lease released after storage reset ${resetId}`,
     );
     this.clearWorkerRecoveryTimer();
+    this.settleFirstReplacement();
     this.host.clearAuthenticatedInspectorLocalReads();
     this.connection = null;
     this.connectionReady = null;
@@ -818,7 +856,15 @@ export class BrowserConnectionManager extends ConnectionManager {
     this.connectionError = null;
     this.initialExplicitOfflineStateKnown = false;
     this.recoverableConnectionFailure = false;
-    this.openBrowserWorkerConnection();
+    try {
+      this.openBrowserWorkerConnection();
+    } catch (error) {
+      // What waited for this replacement fails with it.
+      this.connectionError = toError(error);
+      throw error;
+    } finally {
+      this.settleFirstReplacement();
+    }
   }
 
   private reloadAfterStorageInvalidation(connection: BrowserWorkerConnection): void {

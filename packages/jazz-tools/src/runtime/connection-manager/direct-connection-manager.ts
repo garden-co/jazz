@@ -102,7 +102,7 @@ export class DirectConnectionManager extends ConnectionManager {
   }
 
   async ensureReady(requirement: ConnectionRequirement, signal?: AbortSignal): Promise<void> {
-    if (requirement === "runtime") return;
+    if (requirement === "runtime" || requirement === "local-read") return;
     for (;;) {
       await this.host.runtimeSource?.nativeConnection?.waitForTransportTransition?.();
       while (this.isExplicitlyOffline()) {
