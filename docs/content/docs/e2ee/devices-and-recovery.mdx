@@ -288,5 +288,11 @@ A user who has lost every device and has no recovery key can start over. Allow t
 `await db.encryption.resetAccount()`. Device accounts can't reset.
 
 After a reset, the account's earlier devices lose access. Other members' devices send the new
-device the keys of the spaces the account still belongs to. Anyone who can sign in as the user can
-do this, so turn it on only if your sign-in is strong enough to grant that access.
+device the keys of the spaces the account still belongs to. While another member's app is open, it
+sends them by itself only for spaces it has a live subscription on. For its other spaces, it sends
+them when it next starts or reconnects, or when it calls `db.encryption.keys.deliver()`. See
+[When members get the key](/docs/e2ee/sharing-and-keys#when-members-get-the-key). In Rust, Swift,
+Kotlin and Go, [a subscription alone doesn't send them](/docs/e2ee/limits#rust-swift-kotlin-and-go).
+
+Anyone who can sign in as the user can reset the account, so turn this on only if your sign-in is
+strong enough to grant that access.

@@ -61,10 +61,11 @@ has the full list and the reasons.
 - Extra conditions in a space table's read rule decide which members Jazz sends rows to. Every
   member still gets the keys and can decrypt any encrypted value of the space they get hold of.
 - Each device remembers how much of a space's key history it has checked, and later checks only
-  what was added since. If the server shows it a history that doesn't start with the one it
-  checked, the device reports `chain-fork` and won't fetch keys for that space until the server
-  shows the checked history again. It keeps the keys it has. Only wiping the device's encryption
-  data makes it accept a different history.
+  what was added since. It never fetches keys from a history that conflicts with the one it
+  checked. It keeps the keys it has, and fetches new ones for that space once it reads the checked
+  history again. When the server answered the read, the device reports `chain-fork`. Otherwise the
+  read may be incomplete: it fails with `stale-state`, and you can try again. Only wiping the
+  device's encryption data makes it accept a different history.
 - A device doesn't notice if the server changes the part of a space's key history it has already
   checked, as long as the first and the latest entries it checked stay the same. A device that
   checks the space for the first time sees the change.
@@ -143,8 +144,8 @@ has the full list and the reasons.
 
 ## Rust, Swift, Kotlin and Go
 
-- Keys are delivered when the app starts, after a read that left rows out, and when you call
-  `keysDeliver`. A subscription alone doesn't deliver keys.
+- Keys are delivered when the app starts, when it reconnects, after a read that left rows out, and
+  when you call `keysDeliver`. A subscription alone doesn't deliver keys.
 - Only `insert`, `update`, `delete`, `upsert` and `restore` wait for a key. Transactions, partial
   edits and branch writes fail with `key-pending` at once. Call `ready` or `keysDeliver`, then
   write again.
