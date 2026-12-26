@@ -191,7 +191,7 @@ function JazzSessionView<Client extends CoreJazzClient>({
     <SessionContext.Provider value={state}>
       {state.status === "ready" && state.client ? (
         <JazzClientContextProvider client={state.client}>{children}</JazzClientContextProvider>
-      ) : state.status === "signed-out" ? (
+      ) : state.status === "signed-out" || state.status === "signing-out" ? (
         signedOut
       ) : state.status === "error" ? (
         typeof error === "function" ? (

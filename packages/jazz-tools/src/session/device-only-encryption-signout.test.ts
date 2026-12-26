@@ -57,6 +57,48 @@ it.each(["deleted", "held", "key wipe failed", "wipe disabled"] as const)(
   },
 );
 
+it.each(["deleted", "held"] as const)(
+  "signOut({ discardUnsynced }) wipes the device-only account's keys with its store (%s)",
+  async (outcome) => {
+    let accounts: string | null = null;
+    const store = memoryPrivateStore();
+    const session = await openBrowserSessionCore({
+      serverUrl: null,
+      scope: "device-only",
+      env: "test",
+      store: {
+        read: async () => accounts,
+        update: async (transform) => {
+          accounts = transform(accounts);
+        },
+      },
+      encryption: { app, store },
+      client: async () => ({
+        createClient: (config) => createDb({ ...config, driver: { type: "memory" } }),
+        deleteLocalFirstStore: async () => outcome,
+      }),
+    });
+    try {
+      const { account } = session.getSnapshot();
+      const keys = encryptionStoreScope("device-only", "test", account!.id);
+      expect(await store.list(keys)).toContain("device");
+      await session.logout({ discardUnsynced: true });
+      expect(session.getSnapshot().status).toBe("signed-out");
+      const remaining = await store.list(keys);
+      if (outcome === "deleted") {
+        expect(session.getSnapshot().error).toBeUndefined();
+        expect(remaining).toEqual([]);
+      } else {
+        // Another tab still has the store open: it keeps its keys, and this says so.
+        expect(session.getSnapshot().error).toBeDefined();
+        expect(remaining).toContain("device");
+      }
+    } finally {
+      await session.close();
+    }
+  },
+);
+
 it.each(["before teardown", "after teardown", "configuration change"] as const)(
   "handles encryption across a logout failure or client replacement (%s)",
   async (transition) => {

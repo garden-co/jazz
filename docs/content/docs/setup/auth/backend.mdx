@@ -512,12 +512,85 @@ down gracefully with its writes synced, and only then signs in and opens the new
 - If sign-in fails after shutdown, Jazz reopens the previous account when it can.
 - If sign-in succeeds but the new client fails to start, the new account stays selected and
   `retry()` retries startup without asking your backend again.
-- Overlapping account changes reject with a busy error. Sign-out and close win over in-flight work.
+- The session runs one operation at a time. A sign-in or link while another runs rejects with a
+  `JazzSessionOperationError` (`reason: "pending"`). A `refresh()` during a sign-in or link waits
+  for it, and refreshes asked while one runs share one more.
+- Sign-out and close win over in-flight work: a sign-in, link or refresh still running rejects
+  with `reason: "superseded"`, and nothing it finishes later signs anyone back in. While signing
+  out, sign-ins and `refresh()` reject with `reason: "signing-out"`.
+- If the server can't take the signed-out user's last writes (offline), the sign-out still happens
+  on this device: `signOut()` resolves and the session is `signing-out` until those writes upload.
+  **Until then nobody else can sign in on that page**, unless the app discards the writes
+  (`discardUnsynced`, below). With nothing left to upload, the session is `signed-out` at once. Jazz
+  tries again with backoff and when the connection returns (`retry()` tries now), then the session
+  is `signed-out`. `close()` meanwhile stops the upload: a persistent store keeps the writes for
+  that account's next sign-in. A reload does the same: the page starts `signed-out`, and the writes
+  upload when that account signs in again. The user's other tabs stay signed in, and upload them
+  too.
+- A [thin client](/docs/setup/web-client/thin-client) keeps those writes in memory only. An offline
+  `signOut()` waits a few seconds for the connection, then is `signing-out` the same way, but
+  **closing or reloading the page loses the writes**. While `signing-out`, ask the user to keep the
+  page open, for example with a `beforeunload` handler. If the server no longer accepts the user's
+  sign-in when it is back, the writes can't upload: the session is `signed-out` with an
+  `UnsyncedWritesLostError` as its `error` (`writes` says how many), and anyone can sign in again.
+  To avoid that, [upload before you end your own login](#upload-before-you-end-your-own-login).
+- On a connection that stalls without closing, or after `db.disconnect()`, `signOut()` waits, and the
+  session stays `transitioning` until the connection moves again or closes. To let the user leave
+  anyway, call `signOut({ discardUnsynced: true })`, also while the first `signOut()` still waits.
+- `signOut({ discardUnsynced: true })` signs out without waiting for the server. **It loses that
+  user's writes the server hasn't confirmed**: it wipes their local data from this device (in a
+  browser, their end-to-end encryption keys too), and the session is `signed-out` at once. Call it
+  while `signing-out` (still offline) to give up the upload so someone else can sign in. Writes the
+  server already has stay there, and the device forgets a device account's key with its data, so
+  `reopenDeviceAccount()` can't open it again. With `clearOnSignOut`, changes that haven't uploaded
+  within 5 seconds are deleted. Without it, a plain `signOut()` never drops a local-first client's
+  writes. In a browser, a store another tab still has open stays for that tab (which may still upload its writes): the
+  session is `signed-out` with an `error` saying so, and `retry()` finishes the wipe once that tab
+  has closed. The pending wipe is kept on the device, so the next page load (or a later sign-in or
+  sign-out in any tab) finishes it too, once no tab has the account open; signing in as that account
+  again cancels it. If the wipe itself fails, it stays pending too: the session is `signed-out` with
+  an `error` saying the data is still on the device, and `retry()` tries again. A tab that signs in
+  as the account while another tab's wipe of it finishes fails with `DiscardedDeviceAccountError`
+  (its key and data are gone); restoring it with its key brings it back. On Node, a persistent store
+  isn't deleted (only its client closes); a memory store keeps nothing.
+
+#### Upload before you end your own login
+
+A write uploads as the signed-in user, so it needs their login. A sign-out that ends your auth
+library's session first leaves nothing to upload with. A local-first client keeps such writes on the
+device for that user's next sign-in; a thin client loses them. Wait for the upload first, and let the
+user decide if it fails, for example on a shared computer:
+
+```ts
+async function signOut({ anyway = false } = {}) {
+  if (!anyway) {
+    try {
+      await db.waitForSync({ timeoutMs: 5_000 });
+    } catch {
+      // Still signed in. Offer "Try again" and "Sign out anyway".
+      return showUnsavedChanges();
+    }
+  }
+  await authClient.signOut();
+  // `discardUnsynced` gives up what couldn't upload.
+  await session.signOut({ discardUnsynced: anyway });
+}
+```
+
+`db.getSyncStatus().pendingUploads` says how many writes still wait, a transaction counted as one, if
+you want to warn before the user asks to leave.
 
 ### Reactive state
 
 `useJazzSession()` (and `getSnapshot()`/`subscribe()` without a framework) reports `starting`,
-`ready`, `signed-out`, `transitioning`, `error` or `closed`. A client exists only in `ready`.
+`ready`, `signed-out`, `transitioning`, `signing-out`, `error` or `closed`. A client exists only in
+`ready`.
+
+- `signing-out` means signed out on this device while the signed-out user's last writes wait to
+  upload (an offline sign-out; see [Switching accounts](#switching-accounts)). `error` says why it
+  waits, and `<JazzProvider>` shows its `signedOut` view. No one can sign in until it ends.
+- `signed-out` can carry an `error` too, such as an `UnsyncedWritesLostError`. Show it on your
+  sign-in screen.
 
 - A failed operation that leaves the client usable (a refused link, a sign-in that failed while the
   previous account keeps working) keeps the session `ready`, with `error` set and `recovery:
@@ -557,10 +630,11 @@ With `clearOnSignOut`, the key is forgotten and the data wiped.
 sign-out failed offline, say), Jazz signs them back in on its next answer from your backend: sign
 out of your auth first, then call `refresh()`.
 
-`signOut()` waits for the account's writes to upload. When they can't yet (offline), it rejects and
-the tab stays signed in, so you can call it again. The device already counts the account as signed
-out: a reload opens no one, and the next sign-in gets its own account. The account's key and
-unsynced writes stay on the device, and upload when it signs in again.
+The device counts the account as signed out as soon as `signOut()` starts: a reload opens no one, and
+the next sign-in gets its own account. When the account's writes can't upload yet (offline),
+`signOut()` still resolves, and the session is `signing-out` until they have (see
+[Switching accounts](#switching-accounts)). If the page closes first, the account's key and unsynced
+writes stay on the device, and upload when it signs in again.
 
 Closing a client keeps local data on the device and works offline, but doesn't guarantee that sync
 completes. Changing accounts does.

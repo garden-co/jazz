@@ -14,6 +14,9 @@ import { JazzError, toJazzError } from "../effect/errors.js";
  * - `Ready`: `accountId` is signed in and `Jazz` can be provided for it.
  *   `error` is set when an operation failed but left the client usable.
  * - `SignedOut`: no one is signed in; `error` may say why.
+ * - `SigningOut`: signed out here, but the user's last writes still wait to
+ *   upload (offline; `error` says why). Show it as signed out, without a way
+ *   to sign in: nobody can on this page until they have uploaded.
  * - `Transitioning`: signing in, out, or switching users.
  * - `Failed`: there is no usable client; `JazzSession.retry` tries again.
  * - `Closed`: the session's scope closed.
@@ -26,6 +29,7 @@ export const JazzSessionState = Schema.Union([
     error: Schema.optionalKey(Schema.String),
   }),
   Schema.TaggedStruct("SignedOut", { error: Schema.optionalKey(Schema.String) }),
+  Schema.TaggedStruct("SigningOut", { error: Schema.optionalKey(Schema.String) }),
   Schema.TaggedStruct("Transitioning", {}),
   Schema.TaggedStruct("Failed", { error: Schema.String }),
   Schema.TaggedStruct("Closed", {}),
@@ -81,6 +85,8 @@ const toState = (snapshot: JazzSessionSnapshot<JazzClient>): JazzSessionState =>
           { _tag: "Transitioning" };
     case "signed-out":
       return { _tag: "SignedOut", ...(error === undefined ? {} : { error }) };
+    case "signing-out":
+      return { _tag: "SigningOut", ...(error === undefined ? {} : { error }) };
     case "transitioning":
       return { _tag: "Transitioning" };
     case "error":

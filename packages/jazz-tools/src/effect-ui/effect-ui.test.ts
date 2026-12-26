@@ -169,7 +169,7 @@ describe("JazzSession", () => {
     const states = await Effect.runPromise(
       Effect.gen(function* () {
         const fiber = yield* sessionState((state) => state).stream.pipe(
-          Stream.take(3),
+          Stream.take(5),
           Stream.runCollect,
           Effect.forkChild,
         );
@@ -183,6 +183,13 @@ describe("JazzSession", () => {
           client: { db: {} } as JazzClient,
           error: new Error("offline"),
         });
+        fake.set({
+          status: "signing-out",
+          user: null,
+          localFirst: false,
+          error: new Error("not uploaded yet"),
+        });
+        fake.set({ status: "signing-out", user: null, localFirst: false });
         return yield* Fiber.join(fiber);
       }).pipe(Effect.provide(JazzSession.layerSession(fake.session))),
     );
@@ -190,6 +197,8 @@ describe("JazzSession", () => {
       { _tag: "Starting" },
       { _tag: "SignedOut" },
       { _tag: "Ready", accountId: "account-1", kind: "backend", error: "offline" },
+      { _tag: "SigningOut", error: "not uploaded yet" },
+      { _tag: "SigningOut" },
     ]);
     for (const state of states) expect(Schema.is(JazzSessionState)(state)).toBe(true);
     expect(fake.listeners.size).toBe(0);
