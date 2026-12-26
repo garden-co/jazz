@@ -1,0 +1,99 @@
+/// Values, schema, commits, and the per-column merge rules both sides share.
+namespace minijazz
+
+/// A column's value. The variants are in sort order: null, integers, text, sets.
+@derive(Eq, Ord)
+pub enum Value {
+    Null
+    Int(i64)
+    Str(str)
+    Set(Vec<i64>)
+}
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct RowId { pub hi: u64, pub lo: u64 }
+@derive(Copy, Eq, Hash)
+pub struct TxId { pub time: u64, pub node: u64 }
+
+/// How a column's type and concurrent writes combine.
+@derive(Copy, Eq)
+pub enum Strategy { LwwInt, LwwStr, Counter, GSet }
+
+pub struct TableDef { pub cols: Vec<Strategy>, pub owner_col: Option<u64> }
+
+/// The version of a row a write was made over: none, an accepted one, or the writer's own
+/// pending write.
+@derive(Copy, Eq)
+pub enum Base { None, Seq(u64), Own(u64) }
+@derive(Copy, Eq)
+pub enum Kind { Insert, Update, Delete, Restore }
+pub struct Cell { pub col: u32, pub val: Value }
+pub struct Op { pub kind: Kind, pub table: u32, pub row: RowId, pub base: Base, pub cells: Vec<Cell> }
+pub struct Commit { pub id: TxId, pub author: u64, pub ops: Vec<Op> }
+
+@derive(Copy, Eq)
+pub enum Reject { UnknownTable, UnknownColumn, BadType, RowExists, RowMissing, Denied, CounterRange, Predecessor }
+@derive(Copy, Eq)
+pub enum Fate { Accepted(u64), Rejected(Reject) }
+
+pub fn schema() -> Vec<TableDef> {
+    [
+        // issues: title, done, project, owner, votes, tags
+        TableDef { cols: [.LwwStr, .LwwInt, .LwwInt, .LwwInt, .Counter, .GSet], owner_col: .None },
+        // comments: body, issue, owner
+        TableDef { cols: [.LwwStr, .LwwInt, .LwwInt], owner_col: .Some(2) },
+    ]
+}
+
+/// The cells of a row nothing has been written to.
+pub fn TableDef.empty_cells(def: TableDef) -> Vec<Value> { [Value.Null for _ in def.cols] }
+
+/// Apply authored cells to a row: last-write-wins cells replace, counters add, sets union.
+pub fn TableDef.write(def: TableDef, mut row: Vec<Value>, move cells: Vec<Cell>) fails { Reject } {
+    for cell in move cells {
+        let c = cell.col.to_u64()
+        if c >= def.cols.len() { fail .UnknownColumn }
+        match def.cols[c] {
+            .LwwInt => {
+                if !(cell.val is .Int(_) | .Null) { fail .BadType }
+                row[c] = cell.val
+            }
+            .LwwStr => {
+                if !(cell.val is .Str(_) | .Null) { fail .BadType }
+                row[c] = cell.val
+            }
+            .Counter => {
+                let .Int(change) = cell.val else { fail .BadType }
+                let held: i64 = if row[c] is .Int(h) { h } else { 0 }
+                row[c] = .Int(held.checked_add(change) catch { std.Overflow { .. } => fail Reject.CounterRange })
+            }
+            .GSet => match move cell.val {
+                .Set(written) => {
+                    let merged = if row[c] is .Set(held) { union(held, move written) } else { union([], move written) }
+                    row[c] = .Set(merged)
+                }
+                _ => fail .BadType
+            }
+        }
+    }
+}
+
+/// A held canonical set with the written elements added: sorted, no duplicates.
+pub fn union(held: [i64], move written: Vec<i64>) -> Vec<i64> {
+    written.sort_unstable()
+    let out = Vec.with_capacity<i64>(held.len() + written.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < held.len() || j < written.len() {
+        let x: i64 = 0
+        if j >= written.len() || (i < held.len() && held[i] <= written[j]) {
+            x = held[i]
+            i += 1
+        } else {
+            x = written[j]
+            j += 1
+        }
+        if out.is_empty() || out[out.len() - 1] != x { out.push(x) }
+    }
+    out
+}

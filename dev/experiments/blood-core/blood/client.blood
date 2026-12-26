@@ -1,0 +1,133 @@
+/// A client replica: settled rows from the authority, with its own pending writes replayed on top.
+namespace minijazz
+
+pub struct Image { pub seq: u64, pub live: bool, pub cells: Vec<Value> }
+/// `overlay` holds the rows with pending writes, as this client sees them.
+pub struct Client {
+    pub node: u64
+    priv clock: u64
+    priv schema: Vec<TableDef>
+    pub settled: Vec<Map<RowId, Image>>
+    pub overlay: Vec<Map<RowId, Image>>
+    pub pending: Vec<Commit>
+}
+
+pub fn Client.new(node: u64, move schema: Vec<TableDef>) -> Client {
+    let settled = [Map.new<RowId, Image>() for _ in schema]
+    let overlay = [Map.new<RowId, Image>() for _ in schema]
+    Client { node, clock: 0, schema, settled, overlay, pending: [] }
+}
+
+/// The row as this client sees it, or `.None` when it is unknown or deleted.
+pub fn Client.read(c: Client, table: u64, row: RowId) -> Option<view Image> {
+    if c.overlay[table].get_view(row) is .Some(i) { return if i.live { .Some(i) } else { .None } }
+    if c.settled[table].get_view(row) is .Some(i) { return if i.live { .Some(i) } else { .None } }
+    .None
+}
+
+/// Write locally at once; `out` gets the commit to upload. A write this client can already tell
+/// is wrong fails, and leaves nothing behind.
+pub fn Client.write(mut c: Client, move ops: Vec<Op>, mut out: std.bytes.Bytes) fails { Reject } {
+    for op in mut ops {
+        if op.table.to_u64() >= c.schema.len() { fail .UnknownTable }
+        op.base = c.base_of(op.table, op.row)
+    }
+    let applied = try {
+        for op in ops {
+            let t = op.table.to_u64()
+            overlay_op(c.schema[t], mut c.overlay[t], c.settled[t], op)?
+        }
+    }
+    if applied is .Err(reason) {
+        for op in ops { c.rebuild(op.table.to_u64(), op.row) }
+        fail reason
+    }
+    c.clock += 1
+    let commit = Commit { id: TxId { time: c.clock, node: c.node }, author: c.node, ops }
+    commit.encode(mut out)
+    c.pending.push(commit)
+}
+
+priv fn Client.base_of(c: Client, table: u32, row: RowId) -> Base {
+    if c.latest_pending(table, row) is .Some(time) { return .Own(time) }
+    if c.settled[table.to_u64()].get_view(row) is .Some(img) { return .Seq(img.seq) }
+    .None
+}
+
+priv fn Client.latest_pending(c: Client, table: u32, row: RowId) -> Option<u64> {
+    let i = c.pending.len()
+    while i > 0 {
+        i -= 1
+        for o in c.pending[i].ops {
+            if o.table == table && o.row == row { return .Some(c.pending[i].id.time) }
+        }
+    }
+    .None
+}
+
+priv fn start_image(def: TableDef, settled: Map<RowId, Image>, row: RowId) -> Image {
+    settled.get_cloned(row) ?? Image { seq: 0, live: false, cells: def.empty_cells() }
+}
+
+priv fn overlay_op(def: TableDef, mut over: Map<RowId, Image>, settled: Map<RowId, Image>, op: Op) fails { Reject } {
+    let at = over.index_of_opt(op.row) ?? over.put(op.row, start_image(def, settled, op.row))
+    let images = over.values_view_mut()
+    replay(def, mut images[at], op)?
+}
+
+priv fn replay(def: TableDef, mut img: Image, op: Op) fails { Reject } {
+    match op.kind {
+        .Delete => img.live = false
+        .Insert | .Restore => img.live = true
+        .Update => {}
+    }
+    def.write(mut img.cells, op.cells.clone())?
+}
+
+/// Install authority rows. Rows with pending writes get their overlay rebuilt.
+pub fn Client.receive(mut c: Client, d: [u8]) -> u64 fails { std.Malformed } {
+    let at: u64 = 0
+    let t = get_small(d, mut at)?.to_u64()
+    if t >= c.schema.len() { fail std.Malformed { at } }
+    let width = c.schema[t].cols.len()
+    let n = get_count(d, mut at)?
+    for _ in 0..n {
+        let row = RowId.decode(d, mut at)?
+        let seq = get_var(d, mut at)?
+        let live = get_byte(d, mut at)? == 1
+        let cells: Vec<Value> = []
+        if live {
+            if get_count(d, mut at)? != width { fail std.Malformed { at } }
+            cells.reserve(width)
+            for _ in 0..width { cells.push(Value.decode(d, mut at)?) }
+        } else {
+            cells = c.schema[t].empty_cells()
+        }
+        c.settled[t].insert(row, Image { seq, live, cells })
+        if c.overlay[t].contains(row) { c.rebuild(t, row) }
+    }
+    n
+}
+
+/// The authority decided this client's commit `time`.
+pub fn Client.settle(mut c: Client, time: u64) {
+    if c.pending.find_index({ p => p.id.time == time }) is .Some(i) {
+        let done = c.pending.remove(i) catch { NotFound { .. } => return }
+        for op in done.ops { c.rebuild(op.table.to_u64(), op.row) }
+    }
+}
+
+priv fn Client.rebuild(mut c: Client, t: u64, row: RowId) {
+    let img = start_image(c.schema[t], c.settled[t], row)
+    let written = false
+    for p in c.pending {
+        for op in p.ops {
+            if op.table.to_u64() != t || op.row != row { continue }
+            written = true
+            // A write that no longer fits (a counter at its limit) shows as far as it applied,
+            // until the authority rejects it.
+            if (try replay(c.schema[t], mut img, op)) is .Err(_) { continue }
+        }
+    }
+    if written { c.overlay[t].insert(row, img) } else { let _ = c.overlay[t].remove(row) }
+}

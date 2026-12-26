@@ -1,0 +1,52 @@
+/// What is saved to SQLite, read back with SQL.
+namespace minijazz
+
+priv fn one(db: sqlite.Db, sql: std.ffi.CStr) -> i64 needs { sqlite.Native } fails { sqlite.Error } {
+    let st = db.prepare(sql)?
+    defer sqlite.Stmt.finish(move st)
+    let _ = st.step()?
+    st.column_int(0)
+}
+
+test "SQLite holds every row and version the core has" {
+    provide { sqlite.Native } {
+        let db = sqlite.Db.open(c":memory:")?
+        defer sqlite.Db.close(move db)
+        let core = Core.new(schema())
+        ingest_saved(db, mut core, commits(2000, 42))?
+        let versions: u64 = 0
+        for t in core.tables { for h in t.hist { versions += h.len() } }
+        assert one(db, c"SELECT count(*) FROM issues")? == core.tables[0].ids.len().to_i64()
+        assert one(db, c"SELECT count(*) FROM comments")? == core.tables[1].ids.len().to_i64()
+        assert one(db, c"SELECT count(*) FROM history")? == versions.to_i64()
+        assert one(db, c"SELECT max(seq) FROM history")? == core.seq.to_i64()
+        // Each row's saved position is that of its last version.
+        assert one(db, c"SELECT count(*) FROM issues i WHERE seq <> (SELECT max(seq) FROM history h WHERE h.tbl = 0 AND h.id = i.id)")? == 0
+        assert one(db, c"SELECT count(*) FROM pragma_integrity_check WHERE integrity_check <> 'ok'")? == 0
+    }
+}
+
+test "a failed save is rolled back and tried again with the next" {
+    provide { sqlite.Native } {
+        let db = sqlite.Db.open(c":memory:")?
+        defer sqlite.Db.close(move db)
+        let core = Core.new(schema())
+        let saver = Saver.open(db, mut core)?
+        defer Saver.close(move saver)
+        let _ = ingest(mut core, commits(200, 42))
+        db.exec(c"CREATE TRIGGER full BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'full'); END")?
+        assert (try saver.save(db, mut core, 0)) is .Err(_)
+        assert one(db, c"SELECT count(*) FROM issues")? == 0
+        db.exec(c"DROP TRIGGER full")?
+        saver.save(db, mut core, 0)?
+        assert one(db, c"SELECT count(*) FROM issues")? == core.tables[0].ids.len().to_i64()
+    }
+}
+
+test "an SQL mistake fails with SQLite's code" {
+    provide { sqlite.Native } {
+        let db = sqlite.Db.open(c":memory:")?
+        defer sqlite.Db.close(move db)
+        assert (try db.exec(c"SELEC 1")) is .Err(sqlite.Error { code: 1 })
+    }
+}

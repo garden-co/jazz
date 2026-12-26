@@ -1,0 +1,29 @@
+[package]
+name = "minijazz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+# Blood checks overflow in release builds too.
+overflow-checks = true
+
+# Cargo's own release settings, for compile times.
+[profile.default-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+panic = "unwind"
+
+# On its own, so Jazz's workspace and lockfile don't change.
+[workspace]
