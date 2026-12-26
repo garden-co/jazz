@@ -20,6 +20,14 @@ on:
         required: false
         type: string
         default: full
+      split-rust:
+        # Merge groups only: people wait for them, and splitting costs extra
+        # runner minutes. Either way the same tests run
+        # (dev/gates/test/local-ci-equivalent.test.mjs).
+        description: Run the workspace and Durable Object limits Rust suites as two jobs each.
+        required: false
+        type: boolean
+        default: false
 
 env:
   CACHE_SCOPE_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
@@ -84,6 +92,11 @@ jobs:
   test-rust-workspace:
     if: inputs.scope == 'full'
     # Full workspace compilation and checks exceed the four-core job budget.
+    name: test-rust-workspace (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: ${{ fromJSON(inputs.split-rust && '["rust-workspace-1", "rust-workspace-2"]' || '["rust-workspace"]') }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
@@ -120,12 +133,12 @@ jobs:
           rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent workspace Rust partition
-        run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-workspace
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition ${{ matrix.partition }}
       - name: Upload Rust test receipt
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: rust-test-receipt
+          name: rust-test-receipt-${{ matrix.partition }}
           path: target/test-receipts/*.json
           if-no-files-found: error
       - name: Report sccache statistics
@@ -204,6 +217,11 @@ jobs:
   test-durable-object-limits:
     if: inputs.scope == 'full'
     # A full workspace test build and run, like test-rust-workspace.
+    name: test-durable-object-limits (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: ${{ fromJSON(inputs.split-rust && '["durable-object-limits-1", "durable-object-limits-2"]' || '["durable-object-limits"]') }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     container:
@@ -240,7 +258,7 @@ jobs:
           rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent Durable Object SQLite limits partition
-        run: node dev/gates/local-ci-equivalent.mjs --ci-partition durable-object-limits
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition ${{ matrix.partition }}
       - name: Report sccache statistics
         if: always()
         run: sccache --show-stats

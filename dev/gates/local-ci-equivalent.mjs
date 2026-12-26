@@ -40,12 +40,18 @@ const allowedInheritedCiJazzEnv = new Set(ALLOWED_INHERITED_CI_JAZZ_ENV);
 /** The CI-suite job that invokes each named partition. */
 export const ciPartitionJobs = Object.freeze({
   lint: "lint",
+  // Merge groups run a Rust suite as its numbered shards, every other full run
+  // as the one unnumbered partition (ci-suite.yml's split-rust input).
   "rust-workspace": "test-rust-workspace",
+  "rust-workspace-1": "test-rust-workspace",
+  "rust-workspace-2": "test-rust-workspace",
   "rust-binding-encryption": "test-wasm-durable-object",
   "rust-core-plain": "test-storage-compat",
   "rust-differential": "test-storage-compat",
   "storage-compat": "test-storage-compat",
   "durable-object-limits": "test-durable-object-limits",
+  "durable-object-limits-1": "test-durable-object-limits",
+  "durable-object-limits-2": "test-durable-object-limits",
   "wasm-durable-object": "test-wasm-durable-object",
   // One test-ts matrix job per TypeScript shard (see typescriptPartitions).
   "typescript-tools-node-1": "test-ts",
@@ -235,6 +241,114 @@ const typescriptPartitions = Object.freeze({
   ]),
 });
 
+/**
+ * Merge groups run each whole-workspace Rust suite as this many jobs. Nextest's
+ * hash partitions split it: every job builds the same test binaries and runs
+ * its share of the tests, and together the shares are the whole suite, each
+ * test once (dev/gates/test/nextest-partitions.test.mjs).
+ */
+export const RUST_SHARDS = 2;
+
+/**
+ * Both layouts of a Rust suite: `name`, all of it in one job, and `name-1` to
+ * `name-n`, one job per shard. `tests(index)` is a shard's share of the tests,
+ * `tests()` all of them. `once` are the suite's other commands, which the first
+ * shard runs. Building both layouts here keeps them from running different
+ * tests; "both layouts of a Rust suite run the same tests" checks it.
+ */
+const rustSuite = (name, tests, once) => ({
+  [name]: Object.freeze([tests(), ...once]),
+  ...Object.fromEntries(
+    Array.from({ length: RUST_SHARDS }, (_, i) => [
+      `${name}-${i + 1}`,
+      Object.freeze([tests(i + 1), ...(i === 0 ? once : [])]),
+    ]),
+  ),
+});
+
+/** The workspace tests: shard `index` (from 1), or all of them. */
+const workspaceTests = (index) =>
+  command(
+    "workspace Rust tests",
+    "node",
+    [
+      "dev/gates/run-rust-tests.mjs",
+      ...(index === undefined
+        ? []
+        : ["--shard-index", String(index), "--shard-count", String(RUST_SHARDS)]),
+      "--require-nextest",
+      // These benchmark-derived correctness tests run through the broad
+      // workspace Nextest selection. Keep their exact selected inventory
+      // explicit here: the standalone smoke gate remains available to callers
+      // that do not already run this partition.
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s1_saas_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=micro_correctness_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s2_canvas_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s3_permissions_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s7_migrations_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s8_branch_views_smoke",
+      "--require-nextest-test",
+      "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
+      "--timeout-seconds",
+      "780",
+      "--nextest-profile",
+      "jazz-ci",
+      "--",
+      "--workspace",
+      "--lib",
+      "--bins",
+      "--tests",
+      "--features",
+      RUST_CI_FEATURES,
+    ],
+    // Read workers are opt-in; here every file store runs them, and each
+    // thin query a worker answers is checked against the store thread's
+    // answer.
+    {
+      env: {
+        JAZZ_READ_WORKERS: "auto",
+        JAZZ_READ_WORKERS_SHADOW: "1",
+        JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+      },
+      shadowTally: SHADOW_TALLY,
+    },
+  );
+
+/** The workspace tests under Durable Object SQLite's limits: shard `index` (from 1), or all. */
+const durableObjectLimits = (index) =>
+  command("Durable Object SQLite limits", "cargo", [
+    "nextest",
+    "run",
+    "--profile",
+    "jazz-ci",
+    ...(index === undefined ? [] : ["--partition", `hash:${index}/${RUST_SHARDS}`]),
+    "--workspace",
+    "--features",
+    "jazz-core/durable-object-limits",
+  ]);
+
 /** Local names for several partitions run in order (not used by CI). */
 export const ciPartitionGroups = Object.freeze({
   typescript: Object.freeze(Object.keys(typescriptPartitions)),
@@ -360,71 +474,7 @@ export const ciPartitions = Object.freeze({
       "cold-settle-attribution",
     ]),
   ]),
-  "rust-workspace": Object.freeze([
-    command(
-      "workspace Rust tests",
-      "node",
-      [
-        "dev/gates/run-rust-tests.mjs",
-        "--require-nextest",
-        // These benchmark-derived correctness tests run through the broad
-        // workspace Nextest selection. Keep their exact selected inventory
-        // explicit here: the standalone smoke gate remains available to callers
-        // that do not already run this partition.
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=cold_subscription_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=sync_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=validation_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=relation_include_delivery_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::core_benchmark_smoke=route_subscription_curve_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s1_saas_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=micro_correctness_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s1_saas_db_surface_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s2_canvas_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s3_permissions_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s4_order_processing_smoke_debug_profile",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s5_durable_stream_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s7_migrations_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s8_branch_views_smoke",
-        "--require-nextest-test",
-        "jazz-sim::scenario_smoke=s9_durable_execution_smoke",
-        "--timeout-seconds",
-        "780",
-        "--nextest-profile",
-        "jazz-ci",
-        "--",
-        "--workspace",
-        "--lib",
-        "--bins",
-        "--tests",
-        "--features",
-        RUST_CI_FEATURES,
-      ],
-      // Read workers are opt-in; here every file store runs them, and each
-      // thin query a worker answers is checked against the store thread's
-      // answer.
-      {
-        env: {
-          JAZZ_READ_WORKERS: "auto",
-          JAZZ_READ_WORKERS_SHADOW: "1",
-          JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
-        },
-        shadowTally: SHADOW_TALLY,
-      },
-    ),
+  ...rustSuite("rust-workspace", workspaceTests, [
     // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
     // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
     // starts with it: running it here as well only lengthened this job.
@@ -560,16 +610,7 @@ export const ciPartitions = Object.freeze({
   // another (~200s of a 260s step). Nextest skips doc tests, so the second
   // command runs exactly those. Both use the same --workspace feature
   // selection, so they share one build.
-  "durable-object-limits": Object.freeze([
-    command("Durable Object SQLite limits", "cargo", [
-      "nextest",
-      "run",
-      "--profile",
-      "jazz-ci",
-      "--workspace",
-      "--features",
-      "jazz-core/durable-object-limits",
-    ]),
+  ...rustSuite("durable-object-limits", durableObjectLimits, [
     command("Durable Object SQLite limits doc tests", "cargo", [
       "test",
       "--doc",
@@ -688,6 +729,17 @@ export const focusedCommands = Object.freeze([
   command("jazz-tools typecheck", "pnpm", ["--filter", "jazz-tools", "check"]),
 ]);
 
+/** The two Rust suites that merge groups split, with their shards in order. */
+export const rustSuiteShards = Object.freeze(
+  Object.fromEntries(
+    ["rust-workspace", "durable-object-limits"].map((name) => [
+      name,
+      Object.freeze(Array.from({ length: RUST_SHARDS }, (_, i) => `${name}-${i + 1}`)),
+    ]),
+  ),
+);
+const rustShardNames = new Set(Object.values(rustSuiteShards).flat());
+
 export function planFor({ mode, partition } = {}) {
   if (partition !== undefined) {
     if (Object.hasOwn(ciPartitionGroups, partition))
@@ -696,7 +748,13 @@ export function planFor({ mode, partition } = {}) {
     if (!commands) throw new Error(`unknown CI partition: ${partition}`);
     return commands;
   }
-  if (mode === "ci-equivalent") return Object.freeze(Object.values(ciPartitions).flat());
+  if (mode === "ci-equivalent")
+    return Object.freeze(
+      Object.entries(ciPartitions)
+        // The numbered shards only repeat their suite's unnumbered partition.
+        .filter(([name]) => !rustShardNames.has(name))
+        .flatMap(([, commands]) => commands),
+    );
   if (mode === "focused") return focusedCommands;
   throw new Error(`unknown local CI mode: ${mode}`);
 }
