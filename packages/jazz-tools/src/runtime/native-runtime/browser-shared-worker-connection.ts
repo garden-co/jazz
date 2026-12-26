@@ -945,9 +945,9 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
             onFailure: this.callbacks.onFailure,
             // Each tab that hears of a reset records it, for the tabs in the
             // back/forward cache that don't (see `storeChangedSinceLeaving`).
-            onStorageReset: (resetId) => {
+            onStorageReset: (resetId, reopen) => {
               renewBrowserStoreGeneration(this.dbName);
-              this.callbacks.onStorageReset?.(resetId);
+              this.callbacks.onStorageReset?.(resetId, reopen);
             },
             onStorageInvalidated: () => {
               renewBrowserStoreGeneration(this.dbName);

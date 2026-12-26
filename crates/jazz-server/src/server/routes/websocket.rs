@@ -1952,7 +1952,9 @@ fn session_open_wire_error(error: &crate::runtime::SessionOpenError) -> WireErro
         SessionOpenError::Runtime(message) => {
             WireError::new(WireErrorCode::Internal, WireRetry::Later, message.clone())
         }
-        SessionOpenError::UpdateRequired | SessionOpenError::NullDefaultsRequired => error
+        SessionOpenError::UpdateRequired
+        | SessionOpenError::NullDefaultsRequired
+        | SessionOpenError::ClientDbResetUnsupported => error
             .update_required()
             .expect("an update refusal names its reason"),
         // Reconnects after a schema change are paced, alike on every host.
@@ -10733,6 +10735,57 @@ mod tests {
                 ws_first_frame(addr, &state, alice, features | FEATURE_NULL_DEFAULTS).await;
             assert!(matches!(current, WireFrame::Hello(_)), "{current:?}");
         }
+    }
+
+    /// Admin ──invalidate──► server ◄──Hello── old and current clients
+    /// Only an authenticated request advances the floor. An older Jazz
+    /// cannot join once the server requires client database resets.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_client_db_generation_admission() {
+        let state = make_ws_convergence_test_state().await;
+        let addr = start_ws_test_server(state.clone()).await;
+        let identity = AuthorSubject::for_test_bytes([0xc3; 16]);
+        let old = current_wire_features() & !jazz::wire::FEATURE_CLIENT_DB_GENERATION;
+        assert!(matches!(
+            ws_first_frame(addr, &state, identity, old).await,
+            WireFrame::Hello(_)
+        ));
+        for generation in 0..=2 {
+            let answer = crate::http_client()
+                .post(format!(
+                    "http://{addr}/apps/{}/admin/client-dbs/reset",
+                    state.app_id
+                ))
+                .header(
+                    "x-jazz-admin-secret",
+                    if generation == 0 {
+                        "wrong"
+                    } else {
+                        "admin-secret"
+                    },
+                )
+                .send()
+                .await
+                .unwrap();
+            if generation == 0 {
+                assert_eq!(answer.status(), axum::http::StatusCode::UNAUTHORIZED);
+                continue;
+            }
+            assert_eq!(answer.status(), axum::http::StatusCode::OK);
+            assert_eq!(
+                answer.json::<serde_json::Value>().await.unwrap()["clientDbGeneration"],
+                generation
+            );
+        }
+        let WireFrame::Error(error) = ws_first_frame(addr, &state, identity, old).await else {
+            panic!("expected update refusal")
+        };
+        assert_eq!(error.code, WireErrorCode::UnsupportedFeature);
+        assert_eq!(error.retry, WireRetry::Never);
+        assert!(matches!(
+            ws_first_frame(addr, &state, identity, current_wire_features()).await,
+            WireFrame::Hello(_)
+        ));
     }
 
     /// A client whose link does not read the encryption stage (one from

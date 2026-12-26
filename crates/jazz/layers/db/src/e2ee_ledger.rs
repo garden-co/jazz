@@ -237,7 +237,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // id keeps one order among rows of one position.
         out.sort_by_key(|(row, mark)| (*mark, row.row_uuid()));
         Ok(ProvisionalRead {
-            owner: inner.identity.node,
+            owner: inner.writer_node.get(),
             accepted_through,
             rows: out,
         })
@@ -262,7 +262,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     pub async fn own_commit_at(&self, seq: u64) -> Result<bool, Error> {
         let _operation = self.write_operation().await;
         let inner = self.inner.without_overlay();
-        let me = *inner.identity.node.as_bytes();
+        let me = *inner.writer_node.get().as_bytes();
         inner.settled_at(me, seq).await
     }
 
@@ -271,7 +271,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     pub async fn transaction_fate(&self, tx: u64) -> Result<TransactionFate, Error> {
         let _operation = self.write_operation().await;
         let inner = self.inner.without_overlay();
-        let me = *inner.identity.node.as_bytes();
+        let me = *inner.writer_node.get().as_bytes();
         match inner.settled(me, tx).await? {
             Some(Some(at)) => return Ok(TransactionFate::Accepted(at.seq)),
             Some(None) => return Ok(TransactionFate::Refused(inner.rejected_error(tx).await?)),

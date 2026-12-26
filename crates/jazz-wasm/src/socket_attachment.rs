@@ -136,7 +136,10 @@ impl SocketAttachment {
                 requests: Vec::new(),
             }
         } else {
-            if !matches!(jazz::db::decode_message(join), Ok(SyncMessage::Join { .. })) {
+            if !matches!(
+                jazz::db::decode_message(join),
+                Ok(SyncMessage::Join { .. } | SyncMessage::JoinGeneration(..))
+            ) {
                 return Err("incomplete Join");
             }
             SavedReads::Sync(vec![join.to_vec()])
@@ -230,7 +233,9 @@ impl SocketAttachment {
             return;
         }
         match message {
-            SyncMessage::Join { .. } => self.save_encoded(None, message),
+            SyncMessage::Join { .. } | SyncMessage::JoinGeneration(..) => {
+                self.save_encoded(None, message)
+            }
             SyncMessage::Read {
                 id, since: None, ..
             } => self.save_encoded(Some(*id), message),

@@ -314,6 +314,46 @@ function assertFlagPairs(
   }
 }
 
+export async function resetClientDbs(args: string[]): Promise<void> {
+  const { appId, args: flags } = splitLeadingAppId(args);
+  const yes = flags.indexOf("--yes");
+  if (yes >= 0 && yes % 2 === 0) flags.splice(yes, 1);
+  assertFlagPairs(
+    flags,
+    ["--server-url", "--admin-secret"],
+    (arg) => `Unknown reset-client-dbs argument: ${arg}.`,
+  );
+  const options = requireMigrationServerOptions({ ...resolveMigrationOptions(flags), appId });
+  const { appScopedUrl } = await import("./runtime/url.js");
+  const { fetchFor } = await import("./runtime/in-process-transport.js");
+  const url = appScopedUrl(options.serverUrl, options.appId, "admin/client-dbs/reset");
+  console.warn(
+    `Resetting all client databases for ${options.appId} on ${new URL(url).host} permanently discards unsynced writes and local-only rows on reconnect.`,
+  );
+  if (yes < 0) {
+    if (!process.stdin.isTTY)
+      throw new Error("Pass --yes to confirm client database reset in a non-interactive shell.");
+    const { createInterface } = await import("node:readline/promises");
+    const prompt = createInterface({ input: process.stdin, output: process.stderr });
+    try {
+      if ((await prompt.question("Type the app ID to continue: ")).trim() !== options.appId)
+        throw new Error("Client database reset cancelled.");
+    } finally {
+      prompt.close();
+    }
+  }
+  const response = await fetchFor(url)(url, {
+    method: "POST",
+    redirect: "error",
+    headers: { "X-Jazz-Admin-Secret": options.adminSecret },
+  });
+  if (!response.ok) throw new Error(`Client database reset failed (HTTP ${response.status}).`);
+  const { clientDbGeneration } = (await response.json()) as { clientDbGeneration: number };
+  if (!Number.isSafeInteger(clientDbGeneration) || clientDbGeneration < 1)
+    throw new Error("Unknown client database reset result. Check the server before retrying.");
+  console.log(`Client database generation for ${options.appId} is now ${clientDbGeneration}.`);
+}
+
 function exitOnError(task: Promise<unknown>): void {
   task.catch((err) => {
     console.error(err.message);
@@ -455,6 +495,7 @@ function printHelp(): void {
   console.log(
     "  migrations create     Write a migration stub for a schema change to migrations/ (--name <name>)",
   );
+  console.log("  reset-client-dbs <appId> [--server-url URL] [--admin-secret SECRET] [--yes]");
   console.log("  migrations graph      Visualize the full migration graph");
   console.log(
     "  schema compile        Print the compiled schema jazz.generated.ts embeds, as JSON",
@@ -559,6 +600,8 @@ if (isMainModule()) {
   } else if (command === "print-ts") {
     // Hidden: the examples' TS from their JSON (src/printer/cli.ts).
     exitOnError(import("./printer/cli.js").then(({ runPrintTs }) => runPrintTs(args.slice(1))));
+  } else if (command === "reset-client-dbs") {
+    exitOnError(resetClientDbs(args.slice(1)));
   } else if (command === "store") {
     const [subcommand, path, ...rest] = args.slice(1);
     const usage =

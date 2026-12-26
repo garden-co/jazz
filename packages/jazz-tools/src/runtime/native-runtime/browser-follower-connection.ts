@@ -292,11 +292,17 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
 
   async reconnect(authJson: string, sessionClaims: Record<string, unknown>): Promise<void> {
     await this.ready();
-    await this.request({ type: "reconnect", authJson, sessionClaims });
-    // `reconnect` acknowledges that the worker started a new upstream attempt;
-    // it does not establish that attempt. Keep the original remote failure
-    // latched until the worker confirms an actual negotiated server connection.
-    await this.request({ type: "wait-server" });
+    try {
+      await this.request({ type: "reconnect", authJson, sessionClaims });
+      // Starting the attempt does not establish a negotiated connection.
+      await this.request({ type: "wait-server" });
+    } catch (error) {
+      // The server generation can arrive during either request. The worker
+      // replaces the client database and reconnects it. Leave the old error latched
+      // until that runtime is discarded.
+      if ((error as { code?: string } | null)?.code === "client_db_reset_required") return;
+      throw error;
+    }
     this.runtime.clearRemoteServerTransportError();
   }
 
@@ -506,7 +512,7 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
         type: "storage-reset-observed",
         resetId: message.resetId,
       } satisfies BrowserFollowerPortRequest);
-      this.callbacks.onStorageReset?.(message.resetId);
+      this.callbacks.onStorageReset?.(message.resetId, message.reopen);
       return;
     }
     if (message.type === "newer-build-waiting") {

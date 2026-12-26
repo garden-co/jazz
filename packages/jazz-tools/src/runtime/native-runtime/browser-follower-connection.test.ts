@@ -70,6 +70,7 @@ async function createWatchdogFollower(port = new TestPort()) {
     progressPeerTransport: vi.fn(async () => undefined),
     retirePeerTransport: vi.fn(async () => undefined),
     reportRemoteServerTransportError: vi.fn(),
+    clearRemoteServerTransportError: vi.fn(),
     flushLocalSettlements: vi.fn(async () => undefined),
   };
   const onFailure = vi.fn();
@@ -466,6 +467,25 @@ describe("MessagePortBrowserFollowerConnection", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(["reconnect", "wait-server"])(
+    "hands reconnect to the new client database when invalidation arrives during %s",
+    async (phase) => {
+      const { port, connection, runtime } = await createWatchdogFollower();
+      const reset = Object.assign(new Error("replace store"), { code: "client_db_reset_required" });
+      port.onPostMessage = (request) => {
+        if (request.type !== "reconnect" && request.type !== "wait-server") return;
+        port.emit({
+          type: "result",
+          id: request.id,
+          ...(request.type === phase && { error: serializeBrowserRelayError(reset) }),
+        });
+      };
+      await connection.reconnect("{}", {});
+      expect(runtime.clearRemoteServerTransportError).not.toHaveBeenCalled();
+      connection.detachForReconnect();
+    },
+  );
 
   it("clears a remote peer failure after the worker confirms reconnect", async () => {
     const port = new TestPort();

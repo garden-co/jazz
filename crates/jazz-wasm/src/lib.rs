@@ -1581,6 +1581,9 @@ impl WasmDb {
         )
         .map_err(|error| host_error(binding_host::HostError::Argument(error)))?;
         let (db, store) = browser::open(&spec, configure(db_config)).await?;
+        // The broker must retire every foreground and its node lease as
+        // well as the SQLite VFS. Only the broker opens the durable store.
+        db.use_host_client_db_reset();
         // Commits reach IndexedDB only after they return.
         db.defer_durability_acks();
         let owner = Self::runtime_owner(Binding::new(db, identity, trusted).await);

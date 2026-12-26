@@ -630,3 +630,328 @@ fn a_read_asked_before_the_welcome_still_sees_the_writes_held_for_it() {
     );
     assert_eq!(ids, server_ids(&server));
 }
+
+fn generation_link(client: &Db, server: &Db) -> Upstream {
+    let (up, down) = jazz::db::duplex();
+    let link = block_on(client.connect_upstream(up));
+    block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
+    link
+}
+
+fn advance(server: &Db, generation: u64) {
+    block_on(server.apply_catalogue(jazz::catalogue::CatalogueChange {
+        client_db_generation: Some(generation),
+        ..Default::default()
+    }))
+    .unwrap();
+}
+
+/// Alice keeps her live query, loses the offline change and starts syncing
+/// again. A repeated deployment and a restart don't discard later writes.
+///
+/// alice ──read──► server ──invalidate twice──► alice ──rebuild──► server
+#[test]
+fn client_db_generation_discards_only_pre_reset_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let server = server_with(1, 2);
+    {
+        let a = file_alice(&path);
+        let link = generation_link(&a, &server);
+        let _stream = subscribe(&a);
+        pump(&a, &server);
+        assert_eq!(local_ids(&a), server_ids(&server));
+        drop(link);
+        let tx = insert(&a, 3, 1);
+        advance(&server, 1);
+        advance(&server, 2);
+        let _link = generation_link(&a, &server);
+        pump(&a, &server);
+        assert_eq!(a.client_db_generation(), 2);
+        assert_eq!(
+            global_wait(&a, tx, 1, || {}).unwrap().unwrap_err().code,
+            ErrorCode::ClientDbReset
+        );
+        assert_eq!(server_ids(&server).len(), 2);
+        assert_eq!(local_ids(&a), server_ids(&server));
+        assert_eq!(a.pending_upload_count(), 0);
+        insert(&a, 4, 1);
+    }
+    advance(&server, 2);
+    let a = file_alice(&path);
+    assert_eq!(a.client_db_generation(), 2);
+    let _link = generation_link(&a, &server);
+    let _stream = subscribe(&a);
+    pump(&a, &server);
+    assert_eq!(a.pending_upload_count(), 0);
+    assert!(server_ids(&server).contains(&row(4, 1)));
+}
+
+/// A different server's higher generation never authorizes deleting Alice's
+/// data. A restored earlier generation of her own server cannot either.
+#[test]
+fn client_db_generation_refuses_other_authorities_and_rollbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("server.sqlite");
+    let backup = dir.path().join("backup.sqlite");
+    let server = file_server(&path);
+    seed_rows(&server, 1, 0..2);
+    copy_store(&path, &backup);
+    advance(&server, 1);
+    let a = alice();
+    let link = generation_link(&a, &server);
+    let _stream = subscribe(&a);
+    pump(&a, &server);
+    assert_eq!(a.client_db_generation(), 1);
+    drop(link);
+    insert(&a, 3, 1);
+    let other = server_with(2, 2);
+    advance(&other, 2);
+    for (s, code) in [
+        (&other, ErrorCode::AuthorityChanged),
+        (&file_server(&backup), ErrorCode::ClientDbReset),
+    ] {
+        let link = generation_link(&a, s);
+        pump(&a, s);
+        assert_eq!(a.upstream_refusal(&link).unwrap().code, code);
+        assert_eq!(a.pending_upload_count(), 1);
+        assert!(local_ids(&a).contains(&row(3, 1)));
+        assert!(!server_ids(s).contains(&row(3, 1)));
+    }
+}
+
+/// New client ──first offline edit──► already invalidated server
+/// The first bind preserves the edit. An active session then resets in place.
+#[test]
+fn client_db_generation_first_bind_and_live_reset() {
+    let server = server_with(1, 2);
+    advance(&server, 1);
+    let a = alice();
+    block_on(a.become_replica());
+    insert(&a, 4, 1);
+    let _stream = subscribe(&a);
+    let _link = generation_link(&a, &server);
+    pump(&a, &server);
+    assert!(server_ids(&server).contains(&row(4, 1)));
+    assert_eq!(a.client_db_generation(), 1);
+    advance(&server, 2);
+    pump(&a, &server);
+    assert_eq!(a.client_db_generation(), 2);
+    assert_eq!(local_ids(&a), server_ids(&server));
+}
+
+/// Alice ──offline edit──► reset fails ──reopen──► retry
+/// An abort during initialization must leave both queue and generation
+/// untouched. Only the successful retry can expose the new generation.
+#[test]
+fn client_db_generation_failed_reset_rolls_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client-db.sqlite");
+    let server = server_with(1, 1);
+    {
+        let a = file_alice(&path);
+        let link = generation_link(&a, &server);
+        let _stream = subscribe(&a);
+        pump(&a, &server);
+        drop(link);
+        insert(&a, 4, 1);
+    }
+    advance(&server, 300);
+    {
+        let a = file_alice(&path);
+        a.fail_next_client_db_open_for_test();
+        let link = generation_link(&a, &server);
+        pump(&a, &server);
+        assert_eq!(
+            a.upstream_refusal(&link).unwrap().code,
+            ErrorCode::ClientDbReset
+        );
+        assert_eq!(a.client_db_generation(), 0);
+        assert_eq!(a.pending_upload_count(), 1);
+        assert!(local_ids(&a).contains(&row(4, 1)));
+        assert_eq!(
+            block_on(a.mergeable_tx()).err().unwrap().code,
+            ErrorCode::ClientDbReset
+        );
+    }
+    {
+        let a = file_alice(&path);
+        assert_eq!(a.client_db_generation(), 0);
+        let _link = generation_link(&a, &server);
+        pump(&a, &server);
+        assert_eq!(a.client_db_generation(), 300);
+        assert_eq!(a.pending_upload_count(), 0);
+        assert!(!server_ids(&server).contains(&row(4, 1)));
+    }
+    let stored: Vec<u8> = rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT v FROM _jazz_meta WHERE k='replica_generation_v1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, [0, 0, 0, 0, 0, 0, 1, 44]);
+}
+
+/// Foreground ──live read──► relay ──live read──► server
+/// The relay must invalidate its own subscribers after it resets.
+#[test]
+fn client_db_generation_reaches_live_foregrounds() {
+    let server = server_with(1, 2);
+    let relay = alice();
+    let author = AuthorSubject::for_test_bytes([0x61; 16]);
+    let front = block_on(Db::open(config(0x62, author))).unwrap();
+    let _link = generation_link(&relay, &server);
+    let (up, down) = jazz::db::duplex();
+    let _front_link = block_on(front.connect_upstream(up));
+    block_on(relay.accept_subscriber(down, author)).unwrap();
+    let _stream = subscribe(&front);
+    for generation in 0..=2 {
+        if generation > 0 {
+            advance(&server, generation);
+        }
+        for _ in 0..20 {
+            block_on(front.tick()).unwrap();
+            block_on(relay.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert_eq!(relay.client_db_generation(), generation);
+        assert_eq!(front.client_db_generation(), generation);
+        assert_eq!(local_ids(&front), server_ids(&server));
+    }
+}
+
+/// First remote read ──Join + Read──► server ──generation──► rejoin
+/// One-shot reads pipelined with the original Join still need an answer.
+#[test]
+fn client_db_generation_retries_first_remote_read() {
+    let server = server_with(1, 2);
+    advance(&server, 1);
+    let a = alice();
+    let _link = generation_link(&a, &server);
+    let query = postcard::to_allocvec(&Query::from("items")).unwrap();
+    let mut read = pin!(a.all_serialized_query(
+        &query,
+        ReadOpts::for_read_tier(ReadTier::Remote),
+        None,
+        None,
+        None
+    ));
+    let waker = futures::task::noop_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    pump(&a, &server);
+    let Poll::Ready(Ok(jazz::db::SerializedReadResult::Rows(rows))) = read.as_mut().poll(&mut cx)
+    else {
+        panic!("opening read was lost")
+    };
+    assert_eq!(rows.len(), 2);
+}
+
+/// Alice ──sync──► server ──invalidate──► fresh client database ──restart
+/// A storage fixture is necessary to model tables introduced by another
+/// build and to pin the writer record independently from the decoder.
+#[test]
+fn client_db_generation_recreates_the_database_and_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client-db.sqlite");
+    let server = server_with(1, 1);
+    let original = {
+        let a = file_alice(&path);
+        let _link = generation_link(&a, &server);
+        pump(&a, &server);
+        a.writer_node()
+    };
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE _jazz_future_cache (v TEXT);
+         INSERT INTO _jazz_future_cache VALUES ('obsolete');
+         INSERT INTO _jazz_meta VALUES ('future_cache',X'01');
+         CREATE TABLE _jazz_host_example (v INTEGER);
+         INSERT INTO _jazz_host_example VALUES (42);
+         CREATE TABLE example (v INTEGER);
+         INSERT INTO example VALUES (7);",
+        )
+        .unwrap();
+    advance(&server, 1);
+    let writer = {
+        let a = file_alice(&path);
+        let _link = generation_link(&a, &server);
+        let _stream = subscribe(&a);
+        pump(&a, &server);
+        assert_eq!(local_ids(&a), server_ids(&server));
+        assert_ne!(a.writer_node(), original);
+        a.writer_node()
+    };
+    {
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        assert!(!sql.table_exists(None, "_jazz_future_cache").unwrap());
+        let value: i64 = sql
+            .query_row("SELECT v FROM _jazz_host_example", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 42);
+        let value: i64 = sql
+            .query_row("SELECT v FROM example", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(value, 7);
+        let found: bool = sql
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM _jazz_meta WHERE k='future_cache')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!found);
+        let bytes: Vec<u8> = sql
+            .query_row(
+                "SELECT v FROM _jazz_meta WHERE k='replica_writer_v1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bytes, [[0x61; 16], *writer.as_bytes()].concat());
+    }
+    let a = file_alice(&path);
+    assert_eq!(a.writer_node(), writer);
+    let _link = generation_link(&a, &server);
+    insert(&a, 9, 1);
+    pump(&a, &server);
+    assert!(server_ids(&server).contains(&row(9, 1)));
+}
+
+/// Alice's broker ──connect──► wrong authority (keep) / original (replace)
+/// Only the owner of the browser storage may retire the database and leases.
+#[test]
+fn client_db_generation_delegates_only_verified_resets() {
+    let server = server_with(1, 1);
+    let a = alice();
+    a.use_host_client_db_reset();
+    let first = generation_link(&a, &server);
+    pump(&a, &server);
+    assert!(a.detach_connection(&first));
+    insert(&a, 2, 2);
+    let other = server_with(3, 1);
+    advance(&other, 1);
+    let link = generation_link(&a, &other);
+    pump(&a, &other);
+    assert_eq!(
+        a.upstream_refusal(&link).unwrap().code,
+        ErrorCode::AuthorityChanged
+    );
+    advance(&server, 1);
+    let link = generation_link(&a, &server);
+    pump(&a, &server);
+    assert_eq!(
+        a.upstream_refusal(&link).unwrap().code,
+        ErrorCode::ClientDbResetRequired
+    );
+    assert!(a.upload_status().resetting);
+    assert_eq!(a.pending_upload_count(), 1);
+    assert_eq!(
+        block_on(a.mergeable_tx()).err().unwrap().code,
+        ErrorCode::ClientDbReset
+    );
+    assert!(!server_ids(&server).contains(&row(2, 2)));
+}

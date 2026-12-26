@@ -2743,6 +2743,7 @@ fn foreground_upload_status(binding: &Binding, authority: &Binding) -> UploadSta
             .into_iter()
             .chain(store.oldest_pending_at)
             .min(),
+        resetting: own.resetting || store.resetting,
         pending_revision: own.pending_revision + store.pending_revision,
         ..own
     }

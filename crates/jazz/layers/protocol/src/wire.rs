@@ -139,6 +139,13 @@ pub const FEATURE_NULL_DEFAULTS: WireFeatures = 1 << 24;
 pub const NULL_DEFAULTS_REQUIRED: &str =
     "update_required: update the app to sync with an m.require migration";
 
+/// `replica-generation-v1` (SPEC 8). A positive generation requires this on sync links.
+pub const FEATURE_CLIENT_DB_GENERATION: WireFeatures = 1 << 25;
+
+/// Both session admission and sync use the same update refusal.
+pub const CLIENT_DB_RESET_UNSUPPORTED: &str =
+    "update_required: update the app to support local database resets";
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -715,6 +722,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_HIDDEN_CURRENT
         | FEATURE_ENCRYPTED_TEXT_MERGE
         | FEATURE_NULL_DEFAULTS
+        | FEATURE_CLIENT_DB_GENERATION
         | runtime_transport_compression_features()
 }
 

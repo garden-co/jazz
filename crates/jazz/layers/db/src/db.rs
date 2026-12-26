@@ -2211,7 +2211,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let conn = Rc::new(file.conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
+            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable, true)
+                .await?;
             db.provision_namespace(file.authority_namespace).await?;
             db.apply_catalogue_checked(change, kept, check).await?;
             Ok(db)
@@ -2258,7 +2259,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let conn = Rc::new(conn);
         conn.db_scope("jazz_initialize", async || {
             crate::format::admit(&conn).await?;
-            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable).await?;
+            let db = Self::open_initialized(config, conn.clone(), chunk_reader, reopenable, true)
+                .await?;
             db.provision_namespace(namespace).await?;
             Ok(db)
         })
@@ -2270,6 +2272,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn: Rc<crate::storage::Storage<Driver>>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
+        install_hooks: bool,
     ) -> Result<Self, Error> {
         #[cfg(feature = "e2ee-client")]
         if let Some(hooks) = &config.e2ee {
@@ -2288,13 +2291,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Some(error) = outside_migrations(&config.migrations, &config.schema, admitted) {
                 return Err(error);
             }
-            return Self::open_named(config, conn, chunk_reader, reopenable, false).await;
+            return Self::open_named(config, conn, chunk_reader, reopenable, install_hooks, false)
+                .await;
         };
         // A store without tables yet creates them once, after the last
         // version is admitted, rather than altering them version by version.
         let defer = names.stored_tables().is_empty();
         let target = std::mem::replace(&mut config.schema, first.clone());
-        let db = Self::open_named(config, conn, chunk_reader, reopenable, defer).await?;
+        let db =
+            Self::open_named(config, conn, chunk_reader, reopenable, install_hooks, defer).await?;
         // Installing the schema: admitted along the lenses, checked against
         // the one the store opened under, and its declaration order made
         // tag order, all or nothing.
@@ -2383,6 +2388,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         conn: Rc<crate::storage::Storage<Driver>>,
         chunk_reader: Option<Storage<Driver>>,
         reopenable: bool,
+        install_hooks: bool,
         defer: bool,
     ) -> Result<Self, Error> {
         // A version this file admitted keeps its names; another one is
@@ -2429,22 +2435,26 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .await
             .map_err(storage)?;
         crate::large::open_offload(&conn, &chunks).await?;
-        // Nodes a transaction writes stay cached until it ends: until then
-        // the reader connection cannot see them.
-        let committed = chunks.clone();
-        conn.commit_hook(Some(move || {
-            committed.unpin();
-            false
-        }))
-        .map_err(storage)?;
-        let rolled_back = chunks.clone();
-        // SQLite's own rollbacks (after a full disk, say) count too.
-        let rollback_key = crate::values::rollback_key(&conn);
-        conn.rollback_hook(Some(move || {
-            rolled_back.unpin();
-            crate::values::note_rollback(rollback_key);
-        }))
-        .map_err(storage)?;
+        // Reinitializing an open client database keeps its connection and chunk
+        // reader. Its existing hooks must also survive a failed reset.
+        if install_hooks {
+            // Nodes a transaction writes stay cached until it ends: until then
+            // the reader connection cannot see them.
+            let committed = chunks.clone();
+            conn.commit_hook(Some(move || {
+                committed.unpin();
+                false
+            }))
+            .map_err(storage)?;
+            let rolled_back = chunks.clone();
+            // SQLite's own rollbacks (after a full disk, say) count too.
+            let rollback_key = crate::values::rollback_key(&conn);
+            conn.rollback_hook(Some(move || {
+                rolled_back.unpin();
+                crate::values::note_rollback(rollback_key);
+            }))
+            .map_err(storage)?;
+        }
         let owned_tables = names.stored_tables();
         let fresh = owned_tables.is_empty();
         // A reopened store keeps every column earlier schemas added; bring
@@ -2733,6 +2743,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 merge_budget: Cell::new(jazz_text::MERGE_WORK_BUDGET),
                 merge_tokens: RefCell::new(jazz_text::TokenCache::new()),
                 merge_fallbacks: Default::default(),
+                client_db_generation: Default::default(),
+                reset_failed: Default::default(),
+                reset_prepared: Default::default(),
+                host_resets_client_db: Cell::default(),
+                writer_node: Cell::new(config.identity.node),
+                #[cfg(any(test, feature = "testing"))]
+                fail_client_db_open: Cell::default(),
+                resetting: Default::default(),
                 mutation_admission_closed: Default::default(),
                 non_durable: Default::default(),
                 pins_required: Default::default(),
@@ -2760,6 +2778,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .await?;
             }
             inner.seq.set(seq);
+            inner
+                .client_db_generation
+                .set(inner.read_client_db_generation().await?);
+            if inner.client_db_generation.get() > 0 {
+                inner.restore_client_db_writer().await?;
+            }
             inner.load_client().await?;
             db.inner
                 .pending
@@ -2836,7 +2860,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if inner.upstream_rejections.borrow().is_none() {
             return Ok(());
         }
-        let writer = *inner.identity.node.as_bytes();
+        let writer = *inner.writer_node.get().as_bytes();
         let retained = inner.rejected_transactions().await?;
         let mut rejections = inner.upstream_rejections.borrow_mut();
         let queued = rejections.as_mut().expect("tracked");
@@ -5182,6 +5206,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         check: impl AsyncFnOnce(&Db<Driver>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let versions_changed = !change.admit.is_empty();
+        let generation = change
+            .client_db_generation
+            .unwrap_or(0)
+            .max(self.client_db_generation());
+        if generation > self.client_db_generation()
+            && self.inner.without_overlay().client().is_some()
+        {
+            return Err(Error::new(
+                ErrorCode::Schema,
+                "Only the authority may invalidate client databases",
+            ));
+        }
         let saved = {
             let inner = self.inner.without_overlay();
             (
@@ -5200,6 +5236,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     self.admit(schema, &lenses).await?;
                 }
                 check(&self.under_operation()).await?;
+                if generation > self.client_db_generation() {
+                    self.inner.write_client_db_generation(generation).await?;
+                }
                 for (table, key, value) in kept {
                     if let Some(existing) =
                         crate::host::put_if_absent(&conn, *table, key, value).await?
@@ -5230,8 +5269,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             inner.owner.replace(owner);
             inner.owner_version.set(owner_version);
             inner.reset_everything().await;
-        } else if versions_changed {
-            self.inner.without_overlay().publish_schema();
+        } else {
+            self.inner.client_db_generation.set(generation);
+            if versions_changed {
+                self.inner.without_overlay().publish_schema();
+            }
         }
         result
     }
@@ -6447,6 +6489,18 @@ impl<Driver: SqlConnection + Send> Drop for Store<Driver> {
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
     fn require_mutation_admission(&self) -> Result<(), Error> {
+        if self.resetting.get() {
+            return Err(Error::new(
+                ErrorCode::ClientDbReset,
+                "Client database reset in progress. Wait for the client to reconnect.",
+            ));
+        }
+        if self.reset_failed.get() {
+            return Err(Error::new(
+                ErrorCode::ClientDbReset,
+                "Client database reset failed. Reconnect to retry.",
+            ));
+        }
         if self.mutation_admission_closed.get() {
             return Err(Error::new(
                 ErrorCode::Closed,
@@ -7060,7 +7114,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     fn history_origin(&self) -> Option<[u8; 16]> {
         self.client()
             .is_none()
-            .then(|| *self.identity.node.as_bytes())
+            .then(|| *self.writer_node.get().as_bytes())
     }
 
     async fn run(
@@ -8231,7 +8285,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         let writer = match self.own_order.borrow().get(&seq) {
             Some(&(_, node, tx)) => (node, tx),
-            None => (*self.identity.node.as_bytes(), seq),
+            None => (*self.writer_node.get().as_bytes(), seq),
         };
         (at, Some(writer))
     }
@@ -13440,6 +13494,15 @@ struct Store<
     /// Images a replica dropped since the last dispatch (evictions and
     /// rebases), for keyed invalidation.
     gone: RefCell<Vec<sync::Image>>,
+    /// The last committed generation. Zero until the first invalidation.
+    client_db_generation: Cell<u64>,
+    reset_failed: Cell<bool>,
+    reset_prepared: Cell<Option<(u64, bool)>>,
+    host_resets_client_db: Cell<bool>,
+    writer_node: Cell<crate::ids::NodeUuid>,
+    #[cfg(any(test, feature = "testing"))]
+    fail_client_db_open: Cell<bool>,
+    resetting: Cell<bool>,
     /// One-way, owner-wide fence for new application mutations during close.
     mutation_admission_closed: Cell<bool>,
     /// Shared so a scope can run while the store is borrowed afresh
@@ -14379,7 +14442,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // §8.14).
         if origin.is_some() || !self.own_order.borrow().contains_key(&seq) {
             let hlc = self.next_hlc();
-            let (node, tx) = origin.unwrap_or((*self.identity.node.as_bytes(), seq));
+            let (node, tx) = origin.unwrap_or((*self.writer_node.get().as_bytes(), seq));
             self.own_order.borrow_mut().insert(seq, (hlc, node, tx));
         }
     }
@@ -14396,7 +14459,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     fn own_writer(&self, seq: u64) -> Vec<u8> {
         match self.own_order.borrow().get(&seq) {
             Some(&(_, node, tx)) => sync::writer_bytes(node, tx),
-            None => sync::writer_bytes(*self.identity.node.as_bytes(), seq),
+            None => sync::writer_bytes(*self.writer_node.get().as_bytes(), seq),
         }
     }
 

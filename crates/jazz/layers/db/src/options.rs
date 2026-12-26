@@ -838,9 +838,12 @@ pub enum ErrorCode {
     /// the close. Writes already made are kept and sync on the next open.
     ///
     /// Local only: the sync wire carries it as [`ErrorCode::Storage`] (see
-    /// `SyncMessage::Refused`), so peers that predate it decode it. Last, so
-    /// every earlier variant keeps its postcard index.
+    /// `SyncMessage::Refused`), so peers that predate it decode it.
     Closed,
+    /// This client database was invalidated or could not be rebuilt.
+    ClientDbReset,
+    /// The host owns the client database and must replace it before reconnecting.
+    ClientDbResetRequired,
 }
 
 impl ErrorCode {
@@ -862,6 +865,8 @@ impl ErrorCode {
             ErrorCode::NotObserved => "not_observed",
             ErrorCode::HistoricalReadRequiresServer => "historical_read_requires_server",
             ErrorCode::UnsupportedStorageCodecs => "unsupported_storage_codecs",
+            ErrorCode::ClientDbResetRequired => "client_db_reset_required",
+            ErrorCode::ClientDbReset => "client_db_reset",
             ErrorCode::AuthorityChanged => "authority_changed",
             ErrorCode::StoreOpenedWithoutMigrations => "store_opened_without_migrations",
             ErrorCode::Closed => "closed",

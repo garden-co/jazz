@@ -761,30 +761,41 @@ impl Chunks {
         host_io: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State {
-                nodes: HashMap::new(),
-                epochs: HashMap::new(),
-                bytes: 0,
-                budget: reader.as_ref().map(|_| CACHE_BYTES),
-                clock: 0,
-                reader,
-                demand: BTreeSet::new(),
-                refused: BTreeSet::new(),
-                spans: HashMap::new(),
-                fetch: BTreeSet::new(),
-                in_flight: BTreeSet::new(),
-                failed: BTreeMap::new(),
-                batch: None,
-                answered: 0,
-                validated_tails: HashMap::new(),
-                validated_count: 0,
-                logical: HashMap::new(),
-                values: VecDeque::new(),
-                values_bytes: 0,
-            }),
+            state: Mutex::new(Self::empty_state(reader)),
             store,
             host_io,
         })
+    }
+
+    fn empty_state(reader: Option<Arc<dyn ChunkReader>>) -> State {
+        State {
+            nodes: HashMap::new(),
+            epochs: HashMap::new(),
+            bytes: 0,
+            budget: reader.as_ref().map(|_| CACHE_BYTES),
+            clock: 0,
+            reader,
+            demand: BTreeSet::new(),
+            refused: BTreeSet::new(),
+            spans: HashMap::new(),
+            fetch: BTreeSet::new(),
+            in_flight: BTreeSet::new(),
+            failed: BTreeMap::new(),
+            batch: None,
+            answered: 0,
+            validated_tails: HashMap::new(),
+            validated_count: 0,
+            logical: HashMap::new(),
+            values: VecDeque::new(),
+            values_bytes: 0,
+        }
+    }
+
+    /// Discard cached bytes, requests and validation results together with
+    /// the old client database. Keep the host's reader connection.
+    pub(crate) fn reset_client_db(&self) {
+        let mut state = self.state.lock().unwrap();
+        *state = Self::empty_state(state.reader.clone());
     }
 
     /// How many leading edits of `value`'s tail need no replay: the longest

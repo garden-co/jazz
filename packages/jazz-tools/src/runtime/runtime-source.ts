@@ -127,7 +127,7 @@ export interface BrowserWorkerConnectionContext<RuntimeConfig extends DbConfig =
   /** The worker's live upstream server reachability changed. */
   onRemoteLinkChange?: (state: RemoteLinkState, link?: LinkStatus) => void;
   onFailure: (error: unknown) => void;
-  onStorageReset?: (resetId: number) => void;
+  onStorageReset?: (resetId: number, reopen?: boolean) => void;
   onStorageInvalidated?: () => void;
   /**
    * A tab of a newer build of the app (its schema history extends this
@@ -169,7 +169,7 @@ export interface BrowserFollowerConnectionContext<RuntimeConfig extends DbConfig
   /** The worker's live upstream server reachability changed. */
   onRemoteLinkChange?: (state: RemoteLinkState, link?: LinkStatus) => void;
   onFailure: (error: unknown) => void;
-  onStorageReset?: (resetId: number) => void;
+  onStorageReset?: (resetId: number, reopen?: boolean) => void;
   onStorageInvalidated?: () => void;
   /**
    * A tab of a newer build of the app (its schema history extends this
