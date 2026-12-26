@@ -1,0 +1,41 @@
+{
+  "runs": 5,
+  "unit": "ms from navigation start, median",
+  "join": {
+    "page: POST /jazz/apps/<id>/accounts/backend-user start": 163,
+    "page: POST /jazz/apps/<id>/accounts/backend-user end": 165,
+    "page: ws created": 166,
+    "page: ws open": 168,
+    "page: ws out #1": 168,
+    "page: ws out #2": 168,
+    "page: ws in #1": 177,
+    "page: ws out #3": 178,
+    "page: ws in #2": 181,
+    "page: ws out #4": 182,
+    "page: ws out #5": 182,
+    "page: ws in #3": 185,
+    "page: ws out #6": 187,
+    "page: ws in #4": 190,
+    "page: ws in #5": 192,
+    "page: ws in #6": 192,
+    "cards shown": 266
+  },
+  "reload": {
+    "page: ws created": 76,
+    "page: ws open": 77,
+    "page: ws out #1": 77,
+    "page: ws out #2": 78,
+    "page: POST /jazz/apps/<id>/accounts/backend-user start": 78,
+    "page: POST /jazz/apps/<id>/accounts/backend-user end": 84,
+    "page: ws in #1": 84,
+    "page: ws out #3": 84,
+    "page: ws in #2": 85,
+    "page: ws out #4": 86,
+    "page: ws out #5": 86,
+    "page: ws in #3": 88,
+    "page: ws in #4": 89,
+    "page: ws out #6": 95,
+    "page: ws in #5": 98,
+    "cards shown": 129
+  }
+}

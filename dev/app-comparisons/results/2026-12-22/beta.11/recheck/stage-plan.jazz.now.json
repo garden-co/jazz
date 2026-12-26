@@ -1,0 +1,51 @@
+{
+  "hero": "stage-plan",
+  "stack": "jazz",
+  "variant": "now",
+  "date": "2026-12-22T22:51:07.827Z",
+  "where": "local (Jazz backend in the Vite preview server)",
+  "runs": 7,
+  "samples": 20,
+  "sp_join_board": {
+    "median": 1011,
+    "p95": 1064,
+    "min": 931,
+    "n": 7
+  },
+  "sp_reload_board": {
+    "median": 667,
+    "p95": 720,
+    "min": 461,
+    "n": 7
+  },
+  "loaded_js_gzip_kb": 466,
+  "sp_add_task": {
+    "median": 14,
+    "p95": 21.4,
+    "min": 11,
+    "n": 20
+  },
+  "sp_move_done": {
+    "median": 18.6,
+    "p95": 22.2,
+    "min": 17.4,
+    "n": 20
+  },
+  "sp_cross_client": {
+    "median": 32,
+    "p95": 37.1,
+    "min": 26.1,
+    "n": 20
+  },
+  "bundle": {
+    "raw_kb": 2194,
+    "gzip_kb": 636,
+    "wasm_gzip_kb": 10131,
+    "worker_js_gzip_kb": 130
+  },
+  "rtt_ms": 1,
+  "lost_samples": 0,
+  "settle_ms": 5000,
+  "self_reloads": 0,
+  "self_reload_phases": {}
+}

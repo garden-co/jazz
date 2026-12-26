@@ -2,7 +2,7 @@
 // Auth, then the session creator writes through Jazz as themselves (policies
 // apply), as the app's createSession does. Prints the harness's ids as JSON.
 import { auth } from "@/lib/auth";
-import { jazz } from "@/lib/jazz.server";
+import { jazz, jazzClient } from "@/lib/jazz.server";
 import { ensureProfile } from "@/lib/bootstrap";
 import { INSTRUMENTS, instrumentForPosition, trackColor } from "@/lib/instruments";
 import { stepRow } from "@/lib/session-setup";
@@ -12,7 +12,8 @@ import { wequencerFixture, BENCH_SESSION } from "../../../../../dev/app-comparis
 const fixture = wequencerFixture();
 const origin = process.env.NEXT_PUBLIC_APP_ORIGIN!;
 const j = await jazz();
-type UserDb = Awaited<ReturnType<typeof j.forReqUser>>;
+const client = await jazzClient();
+type UserDb = Awaited<ReturnType<typeof client.forUser>>;
 const users: Record<string, { db: UserDb; author: string }> = {};
 for (const [key, user] of Object.entries(fixture.users)) {
   const { headers, response } = await auth.api.signUpEmail({
@@ -22,9 +23,10 @@ for (const [key, user] of Object.entries(fixture.users)) {
   await j.createAccountFor(response.user.id);
   const cookie = headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
   const request = new Request(origin, { headers: { cookie } });
-  const author = (await j.accountFor(request))!;
+  const session = (await j.sessionFor(request))!;
+  const author = session.user!;
   await ensureProfile(author, user.name);
-  users[key] = { db: await j.forReqUser(request), author };
+  users[key] = { db: await client.forUser(session), author };
 }
 
 const seed = users.seed.db;

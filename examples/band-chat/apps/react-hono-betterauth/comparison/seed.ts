@@ -2,15 +2,16 @@
 // Auth, then writes through Jazz as that user (policies apply), the way the
 // app would. Prints the ids the harness needs as JSON.
 import { auth } from "../server/auth";
-import { jazz } from "../server/jazz";
+import { jazz, jazzClient } from "../server/jazz";
 import { app } from "../jazz.generated";
 import { bandChatFixture, BUSY_ROOM } from "../../../../../dev/app-comparisons/fixtures/band-chat.mjs";
 
 const fixture = bandChatFixture();
 const origin = process.env.APP_ORIGIN ?? "http://127.0.0.1:3000";
 const j = await jazz();
+const client = await jazzClient();
 
-const users: Record<string, { db: Awaited<ReturnType<typeof j.forReqUser>>; author: string; profileId: string }> = {};
+const users: Record<string, { db: Awaited<ReturnType<typeof client.forUser>>; author: string; profileId: string }> = {};
 for (const [key, user] of Object.entries(fixture.users)) {
   const { headers, response } = await auth.api.signUpEmail({
     body: { name: user.name, email: user.email, password: user.password },
@@ -20,8 +21,9 @@ for (const [key, user] of Object.entries(fixture.users)) {
   // The app's sign-in creates the Jazz account on first use; do it here.
   await j.createAccountFor(response.user.id);
   const request = new Request(origin, { headers: { cookie } });
-  const db = await j.forReqUser(request);
-  const author = (await j.accountFor(request))!;
+  const session = (await j.sessionFor(request))!;
+  const db = await client.forUser(session);
+  const author = session.user!;
   const profile = await db.insert(app.profiles, { author, displayName: user.name }).wait({ tier: "local" });
   users[key] = { db, author, profileId: profile.id };
 }
