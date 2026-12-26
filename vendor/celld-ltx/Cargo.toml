@@ -1,0 +1,65 @@
+# celld-ltx: in-process SQLite→object-store replication for celld.
+#
+# Vendored 2026-08-03 from rustyriver (github.com/mikenomitch/rustyriver,
+# Apache-2.0), itself a Rust reimplementation of Litestream v0.5
+# (github.com/benbjohnson/litestream, Apache-2.0) and the LTX format
+# (github.com/superfly/ltx, Apache-2.0). See README.md. celld owns and evolves
+# this snapshot; it does not track an upstream branch. It serves celld's RPO=0
+# durability goal for every cell write.
+[package]
+name = "celld-ltx"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "In-process SQLite WAL replication to object storage (LTX format) for celld."
+readme = "README.md"
+publish = false
+
+[lib]
+test = false
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+check-cfg = ["cfg(celld_internal_tests)"]
+
+[lints.clippy]
+disallowed_macros = "forbid"
+
+[features]
+default = ["s3"]
+s3 = ["object_store/aws"]
+gcs = ["object_store/gcp"]
+azure = ["object_store/azure"]
+
+[dependencies]
+# Jazz: celld resolves these from its workspace; the versions here are
+# celld's at 8702f6d1, except rusqlite (see JAZZ_PATCH.md).
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "sync", "time"] }
+# Jazz: moved from celld's rusqlite 0.31 to Jazz's 0.40; libsqlite3-sys
+# carries links="sqlite3", so the workspace cannot hold two versions.
+rusqlite = { version = "0.40", features = ["bundled", "hooks"] }
+object_store = { version = "0.12", default-features = false }
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+thiserror = "2"
+tracing = "0.1"
+async-trait = "0.1"
+futures-util = "0.3"
+lz4_flex = { version = "0.11", features = ["frame"] }
+crc-fast = { version = "1.10", default-features = false, features = ["std"] }
+# Jazz: without ureq's default `rustls` feature. That feature needs
+# rustls >= 0.23.46, which deprecates the ring provider Jazz's own TLS
+# configures. ureq only serves the paged VFS's signed range reads
+# (`S3RangeReader`), which Jazz doesn't use yet; see JAZZ_PATCH.md.
+ureq = { version = "3.4.0", default-features = false, features = ["gzip"] }
+http = "1"
+percent-encoding = "2"
+tempfile = "3"
+
+# Jazz: the Litestream round-trip test (tests/litestream_roundtrip.rs).
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# SigV4 for the test's CreateBucket call.
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
