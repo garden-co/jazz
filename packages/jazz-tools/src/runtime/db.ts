@@ -78,6 +78,8 @@ import {
   getOwnerPreparation,
   ownerPreparation,
   runAfterPreparation,
+  takePreparationTurn,
+  type PreparationTurn,
   WritePreparation,
 } from "./write-preparation.js";
 import {
@@ -1539,6 +1541,8 @@ type DbTransactionHandleBinding = {
   preparation: WritePreparation;
   committing?: boolean;
   begun: boolean;
+  /** Its place among the writes that wait, taken when a commit has to wait. */
+  turn?: PreparationTurn;
 };
 
 const dbTxHandleBindings = new WeakMap<Transaction, DbTransactionHandleBinding>();
@@ -1999,6 +2003,24 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     return this.requireBinding("table operation");
   }
 
+  /**
+   * Stage a write once the writes made before it are stored. After the commit
+   * was requested, that is in the commit's own place among them.
+   */
+  private stageInOrder<T>(client: JazzClient, stage: () => T | Promise<T>): T | Promise<T> {
+    const turn = dbTxHandleBindings.get(this)?.turn;
+    return turn
+      ? turn.started.then(() => client.retryAfterKey(stage) as T | Promise<T>)
+      : runAfterPreparation(client, stage);
+  }
+
+  /** What is written after the commit was requested is stored after this transaction. */
+  private takeTurn(binding: DbTransactionHandleBinding): void {
+    // A read still in flight may take any time: nobody else waits for it.
+    if (!binding.preparation.pending || this.pendingReads.size > 0) return;
+    binding.turn ??= takePreparationTurn(binding.ownerClient);
+  }
+
   private bindQuery<T>(query: QueryBuilder<T>): DbTransactionHandleBinding {
     return this.bindTable(query as unknown as TableProxy<T, never>);
   }
@@ -2077,21 +2099,28 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { ownerClient, openTransactionId, preparation } = binding;
     if (binding.committing) throw new Error("Transaction commit has already been requested.");
     if (preparation.pending || preparation.failed) binding.committing = true;
+    this.takeTurn(binding);
     let txId: Promise<TxId>;
     if (this.memberAddRefusal) {
       void this.rollback().catch(() => {});
       txId = Promise.reject(this.memberAddRefusal);
     } else {
-      txId =
-        preparation.pending || preparation.failed || this.pendingReads.size > 0
-          ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
-              () => ownerClient.commitTransaction(openTransactionId).txId,
-            )
-          : ownerClient.commitTransaction(openTransactionId).txId;
+      try {
+        txId =
+          preparation.pending || preparation.failed || this.pendingReads.size > 0
+            ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
+                () => ownerClient.commitTransaction(openTransactionId).txId,
+              )
+            : ownerClient.commitTransaction(openTransactionId).txId;
+      } catch (error) {
+        binding.turn?.end();
+        throw error;
+      }
     }
     this.committing = true;
     const finishCommit = () => {
       this.committing = false;
+      binding.turn?.end();
     };
     txId.then(finishCommit, finishCommit);
     if (this.kind === "serializable") {
@@ -2111,7 +2140,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    */
   async commitUnlessEmpty(): Promise<TransactionCommitHandle<TKind> | "empty"> {
     if (this.kind !== "mergeable") return this.commit();
-    const { ownerClient, openTransactionId, preparation } = this.requireBinding("commit");
+    const binding = this.requireBinding("commit");
+    const { ownerClient, openTransactionId, preparation } = binding;
+    this.takeTurn(binding);
     // Staged, or this runtime can't tell: commit at once, as `commit` does
     // (reads still in flight settle through the commit's `txId`).
     if (ownerClient.hasStagedTransactionWrites(openTransactionId) !== false) return this.commit();
@@ -2146,7 +2177,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    * When using {@link Db.transaction}, throw an error inside the callback to roll back.
    */
   rollback(): Promise<boolean> {
-    const { ownerClient, openTransactionId, preparation, begun } = this.requireBinding("rollback");
+    const binding = this.requireBinding("rollback");
+    const { ownerClient, openTransactionId, preparation, begun } = binding;
+    binding.turn?.end();
     if (!begun) {
       preparation.cancelled = true;
       return Promise.resolve(true);
@@ -2241,7 +2274,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     return Promise.resolve(
       preparation.run(() =>
-        runAfterPreparation(client, () => (preparation.cancelled ? undefined : stage())),
+        this.stageInOrder(client, () => (preparation.cancelled ? undefined : stage())),
       ),
     ).then((staged) => {
       if (!staged) throw new Error("Transaction was rolled back before the stream was staged");
@@ -2277,7 +2310,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     if (preparation.cancelled) stage();
     else
       preparation.run(() =>
-        runAfterPreparation(client, () => {
+        this.stageInOrder(client, () => {
           if (!preparation.cancelled) stage();
         }),
       );
@@ -2329,7 +2362,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     if (preparation.cancelled) stage();
     else
       preparation.run(() =>
-        runAfterPreparation(client, () => {
+        this.stageInOrder(client, () => {
           if (!preparation.cancelled) stage();
         }),
       );
@@ -2476,7 +2509,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       return;
     }
     preparation.run(() =>
-      runAfterPreparation(ownerClient, () => {
+      this.stageInOrder(ownerClient, () => {
         if (preparation.cancelled) return;
         let record: Record<string, unknown>;
         try {
@@ -2517,7 +2550,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     if (preparation.cancelled) stage();
     else
       preparation.run(() =>
-        runAfterPreparation(client, () => {
+        this.stageInOrder(client, () => {
           if (!preparation.cancelled) stage();
         }),
       );

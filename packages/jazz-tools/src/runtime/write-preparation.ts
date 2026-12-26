@@ -57,6 +57,29 @@ export function ownerPreparation(
   return preparation;
 }
 
+/**
+ * A place among the writes that wait on `client`: `started` once those before
+ * it ran, and those after it wait until `end` is called.
+ */
+export interface PreparationTurn {
+  readonly started: Promise<void>;
+  end(): void;
+}
+
+export function takePreparationTurn(
+  client: object & { preparationOwner?: () => object },
+): PreparationTurn {
+  let end!: () => void;
+  const ended = new Promise<void>((resolve) => (end = resolve));
+  const started = new Promise<void>((start) => {
+    void ownerPreparation(client).run(() => {
+      start();
+      return ended;
+    });
+  });
+  return { started, end };
+}
+
 /** Ordinary synchronous operations need no preparation object. */
 export function runAfterPreparation<T>(
   client: object & {
