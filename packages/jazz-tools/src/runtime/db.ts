@@ -59,6 +59,8 @@ import {
   type StreamingValueSource,
   validateWriteWaitTimeout,
   waitAsWritten,
+  reportUnwaited,
+  shareWaits,
   WriteWaitTimeoutError,
 } from "./client.js";
 import { assertBacklogRows } from "./backlog-rows.js";
@@ -86,6 +88,13 @@ import {
   unreadableTargetError,
 } from "./native-runtime/native-error-code.js";
 import { writeRow } from "./write-row.js";
+import { WriteBase } from "./write-base.js";
+import {
+  WRITE_BASE_CHANGED_ERROR_CODE,
+  WriteBaseChangedError,
+  loggableMutationEvent,
+  unstoredWrite,
+} from "./write-base-changed-error.js";
 import {
   ComputedReadState,
   MissingComputedDependency,
@@ -641,6 +650,15 @@ type LoweredUpdateOptions = UpdateOptions & {
   editedFrom?: { readonly [column: string]: string | undefined };
 };
 
+/** How an update that also edits parts of values is stored. */
+interface PartialUpdate {
+  stage: (values: ReturnType<typeof toWriteRecord>, client: JazzClient) => WriteHandle;
+  /** See {@link placedEdits}. */
+  placed: Record<string, unknown>;
+  /** What the app passed as the update's data. */
+  values: Record<string, unknown>;
+}
+
 export interface DeleteOptions extends TimestampOverrideOptions {
   branch?: Branch;
   base?: BranchBase;
@@ -1042,6 +1060,13 @@ function lowerUpdate(
     descriptors.push({ kind: "text_edit", column, text, edited_from: from });
   }
   return { replacements, descriptors };
+}
+
+/** The edits at positions in a value, by column: they fit only the value they were made for. */
+function placedEdits(descriptors: readonly WireLargeValueUpdate[]): Record<string, unknown> {
+  return Object.fromEntries(
+    descriptors.filter((edit) => edit.kind !== "text_edit").map((edit) => [edit.column, edit]),
+  );
 }
 
 /** `options` without `editedFrom`, which {@link lowerUpdate} turned into descriptors. */
@@ -1640,6 +1665,25 @@ function loadRow(
 }
 
 /**
+ * Fail a write whose row changed while it waited. This store may hold a row
+ * a session can't read, and that it changed is only for a session the server
+ * sends the row to: any other gets the refusal it gets for a missing row.
+ */
+function refuseChanged(
+  error: WriteBaseChangedError,
+  client: JazzClient,
+  table: TableProxy<any, any>,
+  operation: "Update" | "Upsert",
+  row: { id: string; branch?: BranchView },
+  context: DbAccessContext | null,
+): Promise<never> {
+  if (!context?.writeSession) throw error;
+  return loadRow(client, table, row.id, context.readSession, row.branch).then((rows) => {
+    throw rows.length > 0 ? error : unreadableTargetError(operation, table._table);
+  });
+}
+
+/**
  * @internal The row an insert or restore of `data` as row `id` writes, as
  * the table's schema alone decides it: for writes made before a client
  * exists (`createJazz`'s `db` while its store opens).
@@ -1878,9 +1922,9 @@ export async function runInTransaction<TResult, TKind extends TransactionKind>(
     }
     throw error;
   });
-  return transaction.withMemberDeliveries(
-    createTransactionWriteResult(transaction, resolvedValue, txId, resultClient()),
-  );
+  const result = createTransactionWriteResult(transaction, resolvedValue, txId, resultClient());
+  shareWaits(committed, result);
+  return transaction.withMemberDeliveries(result);
 }
 
 /**
@@ -1909,6 +1953,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
   private readonly addedMembers: MemberRow[] = [];
   /** @internal The runtime call that answers for the added members' key deliveries, if this database has one. */
   memberDeliveries?: () => ReturnType<typeof keyDeliveriesOf>;
+  /** @internal Told the error of a commit nobody waits on, if a row changed under a waiting write. */
+  reportUnstored?: (error: WriteBaseChangedError) => void;
 
   /** @internal Make a wait at the global tier on `handle` also wait for the added members' key deliveries. */
   withMemberDeliveries<T extends WriteHandle<unknown, unknown>>(handle: T): T {
@@ -1979,6 +2025,12 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
 
   private readonly pendingReads = new Set<Promise<unknown>>();
   private committing = false;
+  /** What the writes that waited to be staged were made from. */
+  private readonly waitedBases: WriteBase[] = [];
+
+  private releaseBases(): void {
+    for (const base of this.waitedBases.splice(0)) base.release();
+  }
 
   constructor(
     readonly kind: TKind,
@@ -2078,30 +2130,37 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     if (binding.committing) throw new Error("Transaction commit has already been requested.");
     if (preparation.pending || preparation.failed) binding.committing = true;
     let txId: Promise<TxId>;
+    const commitStaged = () => {
+      try {
+        for (const base of this.waitedBases) base.checkStaged(ownerClient);
+        return ownerClient.commitTransaction(openTransactionId).txId;
+      } finally {
+        this.releaseBases();
+      }
+    };
     if (this.memberAddRefusal) {
       void this.rollback().catch(() => {});
       txId = Promise.reject(this.memberAddRefusal);
     } else {
       txId =
         preparation.pending || preparation.failed || this.pendingReads.size > 0
-          ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
-              () => ownerClient.commitTransaction(openTransactionId).txId,
-            )
-          : ownerClient.commitTransaction(openTransactionId).txId;
+          ? Promise.all([preparation.drain(), ...this.pendingReads]).then(commitStaged)
+          : commitStaged();
     }
     this.committing = true;
     const finishCommit = () => {
       this.committing = false;
+      this.releaseBases();
     };
     txId.then(finishCommit, finishCommit);
-    if (this.kind === "serializable") {
-      return this.withMemberDeliveries(
-        new SerializableWriteHandle(txId, ownerClient),
-      ) as TransactionCommitHandle<TKind>;
-    }
-    return this.withMemberDeliveries(
-      new WriteHandle(txId, ownerClient),
-    ) as TransactionCommitHandle<TKind>;
+    const handle =
+      this.kind === "serializable"
+        ? new SerializableWriteHandle(txId, ownerClient)
+        : new WriteHandle(txId, ownerClient);
+    reportUnwaited(handle, (error) => {
+      if (error instanceof WriteBaseChangedError) this.reportUnstored?.(error);
+    });
+    return this.withMemberDeliveries(handle) as TransactionCommitHandle<TKind>;
   }
 
   /**
@@ -2146,6 +2205,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    * When using {@link Db.transaction}, throw an error inside the callback to roll back.
    */
   rollback(): Promise<boolean> {
+    this.releaseBases();
     const { ownerClient, openTransactionId, preparation, begun } = this.requireBinding("rollback");
     if (!begun) {
       preparation.cancelled = true;
@@ -2380,7 +2440,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const client = this.resolveClient(table._schema);
     const { openTransactionId, session, attribution } = this.requireBinding("upsert");
     this.noteWritten(table, id);
-    this.prepareMutation(table, data as Record<string, unknown>, "Upsert", (values) => {
+    const { branch } = normalizeViewOptions(table._schema, table._table, options) ?? {};
+    const made = { id, branch, values: data as Record<string, unknown> };
+    this.prepareMutation(table, data as Record<string, unknown>, "Upsert", made, (values) => {
       client.upsertInternal(
         table._table,
         id,
@@ -2434,7 +2496,13 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { openTransactionId, session, attribution } = this.requireBinding("update");
     this.noteWritten(table, id);
     const normalizedOptions = normalizeViewOptions(table._schema, table._table, options);
-    this.prepareMutation(table, replacements, "Update", (updates) => {
+    const made = {
+      id,
+      branch: normalizedOptions?.branch,
+      placed: placedEdits(descriptors),
+      values: data,
+    };
+    this.prepareMutation(table, replacements, "Update", made, (updates) => {
       if (descriptors.length > 0) {
         client.updateLargeValuesInternal(
           table._table,
@@ -2466,29 +2534,74 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     table: TableProxy<any, any>,
     data: Record<string, unknown>,
     operation: "Update" | "Upsert",
+    made: {
+      id: string;
+      branch?: BranchView;
+      placed?: Record<string, unknown>;
+      values: Record<string, unknown>;
+    },
     stage: (values: ReturnType<typeof toWriteRecord>) => void,
   ): void {
-    const { ownerClient, preparation } = this.requireBinding(operation);
+    const { ownerClient, preparation, begun, session, attribution } =
+      this.requireBinding(operation);
     rejectComputedWrites(table, data);
-    if (preparation.pending || getOwnerPreparation(ownerClient)?.pending) data = { ...data };
+    const deferred = !!(preparation.pending || getOwnerPreparation(ownerClient)?.pending);
+    if (deferred) data = { ...data };
     if (preparation.cancelled) {
       stage({});
       return;
     }
-    preparation.run(() =>
-      runAfterPreparation(ownerClient, () => {
-        if (preparation.cancelled) return;
-        let record: Record<string, unknown>;
-        try {
-          record = transformInputColumns(table, data);
-        } catch (error) {
-          preparation.failure = error;
-          throw error;
-        }
-        if (preparation.failed) throw preparation.failure;
-        stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
-      }),
+    // As in Db.prepareMutation, for a write that waits to be staged. The
+    // server refuses a serializable transaction for what changed since it began.
+    const compares = !(this.kind === "serializable" && begun);
+    let base: WriteBase | undefined;
+    const takeBase = () => {
+      if (!compares) return;
+      base ??= WriteBase.capture(ownerClient, {
+        operation,
+        table: table._table,
+        id: made.id,
+        branch: made.branch,
+        writer: { session, attribution },
+        columns: plainSchema(table._schema)[table._table]?.columns ?? [],
+        replaces: { ...data, ...made.placed },
+        values: made.values,
+      });
+    };
+    if (deferred) takeBase();
+    const attempt = (write: () => void): void | Promise<void> => {
+      try {
+        return write();
+      } catch (error) {
+        if (error instanceof WriteBaseChangedError)
+          return refuseChanged(error, ownerClient, table, operation, made, this.context);
+        takeBase();
+        throw error;
+      }
+    };
+    const run = preparation.run(() =>
+      runAfterPreparation(ownerClient, () =>
+        attempt(() => {
+          if (preparation.cancelled) return;
+          let record: Record<string, unknown>;
+          try {
+            record = transformInputColumns(table, data);
+          } catch (error) {
+            preparation.failure = error;
+            throw error;
+          }
+          if (preparation.failed) throw preparation.failure;
+          base?.check(ownerClient);
+          stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
+        }),
+      ),
     );
+    // Kept until the commit, which is when the staged values are stored.
+    const keep = () => base && this.waitedBases.push(base);
+    if (run instanceof Promise)
+      run.then(keep, () => {
+        base?.release();
+      });
   }
 
   /**
@@ -3226,8 +3339,13 @@ export class Db {
     written: Promise<WriteHandle<unknown, unknown>>,
   ): THandle {
     return waitAsWritten(handle, written, (error) =>
-      this.handleMutationError(unmadeWriteEvent(error, ++this.writesMade)),
+      this.reportUnmadeWrite(unmadeWriteEvent(error, ++this.writesMade)),
     );
+  }
+
+  /** Report a write that failed before it was made. BackendDb keeps its listeners elsewhere. */
+  protected reportUnmadeWrite(event: MutationErrorEvent): void {
+    this.handleMutationError(event);
   }
 
   /**
@@ -3633,7 +3751,7 @@ export class Db {
       return;
     }
     if (this.mutationErrorListeners.size === 0) {
-      if (!logged) console.error("Unhandled Jazz mutation error", event);
+      if (!logged) console.error("Unhandled Jazz mutation error", loggableMutationEvent(event));
       this.pendingMutationErrorEvents.push(event);
       return;
     }
@@ -4398,18 +4516,55 @@ export class Db {
     data: Record<string, unknown>,
     operation: "Update" | "Upsert",
     options?: UpdateOptions,
-    stage?: (values: ReturnType<typeof toWriteRecord>, client: JazzClient) => WriteHandle,
+    partial?: PartialUpdate,
   ): WriteHandle {
     const client = this.getClient(table._schema);
     rejectComputedWrites(table, data);
-    if (this.writeDeferred(client)) data = { ...data };
+    const deferred = this.writeDeferred(client);
+    if (deferred) data = { ...data };
     const context = this.getAccessContext();
     const normalized = normalizeViewOptions(table._schema, table._table, options);
-    const result = this.runWrite(table._schema, (client, db) => db.readied(mutate(client)));
+    // The version the write is made from, if it has to wait: taken now,
+    // before anything can change it, or in the step its first attempt is refused.
+    let base: WriteBase | undefined;
+    const takeBase = (client: JazzClient) => {
+      base ??= WriteBase.capture(client, {
+        operation,
+        table: table._table,
+        id,
+        branch: normalized?.branch,
+        writer: { session: context?.writeSession, attribution: context?.attribution },
+        columns: plainSchema(table._schema)[table._table]?.columns ?? [],
+        replaces: partial ? { ...data, ...partial.placed } : data,
+        values: partial?.values ?? data,
+      });
+    };
+    if (deferred) takeBase(client);
+    const attempt = (client: JazzClient, write: () => WriteHandle | Promise<WriteHandle>) => {
+      try {
+        return write();
+      } catch (error) {
+        if (!(error instanceof WriteBaseChangedError)) {
+          takeBase(client);
+          throw error;
+        }
+        const row = { id, branch: normalized?.branch };
+        return refuseChanged(error, client, table, operation, row, context);
+      }
+    };
+    const result = this.runWrite(table._schema, (client, db) =>
+      db.readied(attempt(client, () => mutate(client))),
+    );
+    if (base) {
+      const release = () => base?.release();
+      if (result instanceof Promise) result.then(release, release);
+      else release();
+    }
     function mutate(client: JazzClient): WriteHandle | Promise<WriteHandle> {
       const submit = (record: Record<string, unknown>) => {
+        base?.check(client);
         const values = toWriteRecordForOperation(operation, record, table._schema, table._table);
-        if (stage) return stage(values, client);
+        if (partial) return partial.stage(values, client);
         return operation === "Upsert"
           ? client.upsert(
               table._table,
@@ -4445,20 +4600,24 @@ export class Db {
         // access, and only the authority decides whether the session may
         // write it. Stage again whatever came back, waiting here for a key
         // the loaded row turns out to need.
-        return loadRow(client, table, id, context?.readSession, normalized?.branch).then(() =>
-          client.retryAfterKey(() => {
-            try {
-              return submit(record);
-            } catch (retryError) {
-              // Still not held: the server sent no row, so it does not exist
-              // or the session may not read it, and the two are refused alike,
-              // with the denial's code, as the authority answers. Any other
-              // failure says nothing about the row and is thrown as it is.
-              if (!isRowNotHeld(retryError)) throw retryError;
-              throw unreadableTargetError("Update", table._table);
-            }
-          }),
-        );
+        takeBase(client);
+        return loadRow(client, table, id, context?.readSession, normalized?.branch).then(() => {
+          base?.loaded(client);
+          return client.retryAfterKey(() =>
+            attempt(client, () => {
+              try {
+                return submit(record);
+              } catch (retryError) {
+                // Still not held: the server sent no row, so it does not exist
+                // or the session may not read it, and the two are refused alike,
+                // with the denial's code, as the authority answers. Any other
+                // failure says nothing about the row and is thrown as it is.
+                if (!isRowNotHeld(retryError)) throw retryError;
+                throw unreadableTargetError("Update", table._table);
+              }
+            }),
+          ) as WriteHandle | Promise<WriteHandle>;
+        });
       }
     }
     return this.coverRootWrite(
@@ -4516,17 +4675,21 @@ export class Db {
     options = withoutEditedFrom(options);
     const context = this.getAccessContext();
     if (descriptors.length > 0) {
-      return this.prepareMutation(table, id, replacements, "Update", options, (updates, client) =>
-        client.updateLargeValues(
-          table._table,
-          id,
-          updates,
-          descriptors,
-          normalizeViewOptions(table._schema, table._table, options),
-          context?.writeSession,
-          context?.attribution,
-        ),
-      );
+      return this.prepareMutation(table, id, replacements, "Update", options, {
+        stage: (updates, client) =>
+          client.updateLargeValues(
+            table._table,
+            id,
+            updates,
+            descriptors,
+            normalizeViewOptions(table._schema, table._table, options),
+            context?.writeSession,
+            context?.attribution,
+          ),
+        // A text edit names what it was made from, and merges over the rest.
+        placed: placedEdits(descriptors),
+        values: data,
+      });
     }
     return this.prepareMutation(table, id, data, "Update", options);
   }
@@ -4632,6 +4795,8 @@ export class Db {
     );
     // Members a transaction adds: its wait at the global tier also covers
     // their key deliveries, through this database's encryption runtime.
+    transaction.reportUnstored = (error) =>
+      this.reportUnmadeWrite(unmadeWriteEvent(error, ++this.writesMade));
     transaction.memberDeliveries = () => {
       try {
         return keyDeliveriesOf(this.encryption);
@@ -6279,9 +6444,11 @@ export function holdCredentialRenewal(db: object): () => void {
 function unmadeWriteEvent(error: unknown, number: number): MutationErrorEvent {
   const transactionId = `unmade:${number}` as TxId;
   const reason = error instanceof Error ? error.message : String(error);
+  const write = unstoredWrite(error);
   return {
-    code: "not_sent",
+    code: write ? WRITE_BASE_CHANGED_ERROR_CODE : "not_sent",
     reason,
+    ...(write && { write }),
     transaction: {
       transactionId,
       kind: "mergeable",
