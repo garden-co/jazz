@@ -321,6 +321,8 @@ mod shared_sqlite;
 mod sibling_builds;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
+#[path = "../snapshot_resume_versions.rs"]
+mod snapshot_resume_versions;
 #[path = "../snapshots.rs"]
 mod snapshots;
 #[path = "../staged_transaction_cancellation.rs"]
