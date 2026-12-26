@@ -3192,6 +3192,11 @@ pub(crate) struct Client {
     /// A live read's position, the connection's, or an own commit past
     /// them moved since results last ran.
     visibility_moved: bool,
+    /// The positions whose transactions the last [`SyncMessage::Rows`] with
+    /// any `tx_ids` named: the first message of a split answer names them
+    /// for all of it ([`rows_messages`]). The names belong to one answer:
+    /// its settle clears them, as do a failed tick and a new connection.
+    named: HashSet<Pos>,
     /// One-shot reads asked upstream, by id: `None` until answered. An
     /// answer is the position it is complete through, the rows it listed,
     /// and whether the global authority answered it
@@ -9238,7 +9243,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .push((image.table.clone(), row, image.key.clone()));
             }
             Some((held, current)) if held == at => {
-                if image.history_state() & !current.history_state() != 0 {
+                let marked = image.history_state() & !current.history_state() != 0;
+                if marked {
                     self.exec(
                         &format!(
                             "UPDATE {} SET _state = _state | ?3 WHERE id = ?1 AND _branch = ?2",
@@ -9253,6 +9259,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .await
                     .map_err(storage)?;
                     self.forget_current(&image.table, row, &image.key);
+                }
+                // Held since before its transaction was known: history reads
+                // list the version only from now on.
+                let named = self
+                    .client()
+                    .is_some_and(|client| client.named.contains(&image.at));
+                if marked || named {
                     self.changed
                         .borrow_mut()
                         .push((image.table.clone(), row, image.key.clone()));
@@ -12625,6 +12638,7 @@ impl Client {
             reseals: Default::default(),
             newest_foreign: HashMap::new(),
             visibility_moved: false,
+            named: HashSet::new(),
             answers: HashMap::new(),
             answered_removals: HashMap::new(),
             advice: HashMap::new(),
@@ -12753,6 +12767,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // starts over on it (a transport swapped without a detach
             // included), and nothing an older link sends moves it on.
             client.connection += 1;
+            client.named.clear();
             client.reset_reads(Some(client.connection));
             let resubscribe: Vec<SyncMessage> = client
                 .reads
@@ -14951,6 +14966,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .db_scope("sync_tick", async || self.client_apply().await)
             .await;
         if applied.is_err() {
+            if let Some(mut client) = self.inner.without_overlay().client_mut() {
+                client.named.clear();
+            }
             // The tick's markers (their table, position column and rows)
             // rolled back with it.
             if let Err(error) = self.inner.without_overlay().reload_withheld().await {
@@ -15109,6 +15127,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         }
                         // A history version is listed once its transaction
                         // is known.
+                        if !tx_ids.is_empty() {
+                            inner.client_mut().expect("client").named =
+                                tx_ids.iter().map(|&(at, ..)| at).collect();
+                        }
                         for (at, node, tx) in tx_ids {
                             inner.record_settled(node, tx, Some(at)).await?;
                         }
@@ -15353,6 +15375,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         let at = Pos::at(through);
                         let live_watermark = {
                             let client = &mut *inner.client_mut().expect("client");
+                            client.named.clear();
                             let resumable = client.whole.is_empty();
                             let mut live_watermark = None;
                             let mut once = false;
