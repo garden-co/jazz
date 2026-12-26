@@ -8361,6 +8361,162 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         version.optional().map_err(storage)
     }
 
+    /// The branches `row` exists on.
+    async fn row_branches(&self, table: &Table, row: RowUuid) -> Result<Vec<Vec<u8>>, Error> {
+        let sql = format!("SELECT _branch FROM {} WHERE id = ?1", quote(&table.stored));
+        let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
+        statement
+            .query_map([row.0.as_bytes().to_vec()], |r| r.get(0))
+            .await
+            .map_err(storage)?
+            .collect::<_>()
+            .await
+            .map_err(storage)
+    }
+
+    /// Whether a write that names no branch addresses a row on several, none
+    /// of which `who` may read, or delete if `delete`: the authority answers
+    /// it as for a missing row, not by asking for a branch.
+    async fn only_unreadable_branches(
+        &self,
+        write: &WriteTable,
+        row: RowUuid,
+        target: &Target,
+        who: &Who,
+        seq: u64,
+        delete: bool,
+    ) -> Result<bool, Error> {
+        let table = &write.table;
+        let Some(author) = self.checked(who) else {
+            return Ok(false);
+        };
+        if table.branch_by.is_empty() || !matches!(target, Target::Root) {
+            return Ok(false);
+        }
+        let branches = self.row_branches(table, row).await?;
+        if branches.len() < 2 {
+            return Ok(false);
+        }
+        let operations: &[Operation] = if delete {
+            &[Operation::Select, Operation::Delete]
+        } else {
+            &[Operation::Select]
+        };
+        for key in &branches {
+            for &operation in operations {
+                if self
+                    .holds_before_unit(write, row, key, seq, &author, operation)
+                    .await?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `author` may `operation` the current version of `row`, live
+    /// or deleted, on committed state: a unit being decided vouches for none
+    /// of its own checks (see [`Store::holds_on_acted_row`]).
+    async fn holds_before_unit(
+        &self,
+        write: &WriteTable,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+        author: &Principal,
+        operation: Operation,
+    ) -> Result<bool, Error> {
+        let (policies, source) = (&write.policies, &write.source);
+        if self.deferred.borrow().is_none() {
+            return self
+                .check(policies, source, row, key, author, operation)
+                .await;
+        }
+        let session = self.session_of(author);
+        let cut = self.before_unit(seq);
+        self.holds_as_of(policies, source, row, key, Some(cut), |ctx| {
+            ctx.operation_policy(source, operation, "a", &session)
+        })
+        .await
+    }
+
+    /// Whether `author` may delete `row`, which a commit before the unit at
+    /// `seq` deleted: by its DELETE policy on committed state, or if it could
+    /// but for the commit that deleted the row, so that of two transactions
+    /// deleting a row with what grants access to it, the later one applies
+    /// too.
+    ///
+    /// That is asked of committed state with the deleting commit undone, not
+    /// of the past itself: only that commit's rows are read at an older
+    /// version, so the check costs the same however much changed since.
+    /// A latest-only table may have dropped those versions (`INV-HIST-27`).
+    async fn may_delete_again(
+        &self,
+        write: &WriteTable,
+        row: RowUuid,
+        key: &[u8],
+        seq: u64,
+        author: &Principal,
+    ) -> Result<bool, Error> {
+        let (policies, source) = (&write.policies, &write.source);
+        if self
+            .holds_before_unit(write, row, key, seq, author, Operation::Delete)
+            .await?
+        {
+            return Ok(true);
+        }
+        let history = quote(&format!("{}__h", write.table.stored));
+        let id = row.0.as_bytes().to_vec();
+        let live: Option<i64> = self
+            .conn
+            .cached_row(
+                &format!(
+                    "SELECT MAX(_clock) FROM {history} WHERE id = ?1 AND _branch = ?2 \
+                     AND (_state & {STATE_DELETED}) = 0"
+                ),
+                crate::storage::params![id.clone(), key],
+                |r| r.get(0),
+            )
+            .await
+            .map_err(storage)?;
+        let Some(live) = live else {
+            return Ok(false);
+        };
+        let deletion: Option<i64> = self
+            .conn
+            .cached_row(
+                &format!(
+                    "SELECT MIN(_clock) FROM (\
+                     SELECT _clock FROM {history} WHERE id = ?1 AND _branch = ?2 \
+                     UNION ALL SELECT _clock FROM {} WHERE id = ?1 AND _branch = ?2) \
+                     WHERE _clock > ?3",
+                    quote(&write.table.stored)
+                ),
+                crate::storage::params![id, key, live],
+                |r| r.get(0),
+            )
+            .await
+            .map_err(storage)?;
+        let Some(deletion) = deletion else {
+            return Ok(false);
+        };
+        let session = self.session_of(author);
+        let undone = Cut {
+            without: Some(Pos::from_t(deletion)),
+            ..self.before_unit(seq)
+        };
+        let mut exact = !self.latest_only(&write.table.stored);
+        let held = self
+            .holds_as_of(policies, source, row, key, Some(undone), |ctx| {
+                let policy = ctx.operation_policy(source, Operation::Delete, "a", &session)?;
+                exact &= !ctx.tables.iter().any(|table| self.latest_only(table));
+                Ok(policy)
+            })
+            .await?;
+        Ok(held && exact)
+    }
+
     /// Resolve which stored row a patch-style write addresses.
     async fn locate(&self, table: &Table, row: RowUuid, target: &Target) -> Result<Located, Error> {
         let at = async |key: Vec<u8>, cells: BTreeMap<String, Value>| -> Result<Located, Error> {
@@ -8380,15 +8536,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         match target {
             Target::Root if table.branch_by.is_empty() => at(Vec::new(), BTreeMap::new()).await,
             Target::Root => {
-                let sql = format!("SELECT _branch FROM {} WHERE id = ?1", quote(&table.stored));
-                let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
-                let keys: Vec<Vec<u8>> = statement
-                    .query_map([row.0.as_bytes().to_vec()], |r| r.get(0))
-                    .await
-                    .map_err(storage)?
-                    .collect::<_>()
-                    .await
-                    .map_err(storage)?;
+                let keys = self.row_branches(table, row).await?;
                 match keys.as_slice() {
                     [key] => at(key.clone(), BTreeMap::new()).await,
                     [] => Ok(Located::Absent {
@@ -8429,7 +8577,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     let base_key = table.selector_key(base)?;
                     if base_key != head_key
                         && let Some((_, false)) = self
-                            .existing_at(&table.stored, row, &base_key, at.as_ref())
+                            .existing_at(&table.stored, row, &base_key, at.as_deref())
                             .await?
                     {
                         return Ok(Located::Inherited {
@@ -8610,6 +8758,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let own = self.own_rank(self.seq.get() + 1);
         let cut = Cut {
             kind: CutKind::Snapshot,
+            without: None,
             unsettled: false,
             seq: self.own_pos(self.seq.get()),
             own,
@@ -9103,6 +9252,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         loop {
             let cut = Cut {
                 kind: CutKind::Snapshot,
+                without: None,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -9439,6 +9589,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             let cut = Cut {
                 kind: CutKind::Snapshot,
+                without: None,
                 unsettled: false,
                 seq: self.own_pos(seq.saturating_sub(1)),
                 own: self.own_rank(seq),
@@ -9521,6 +9672,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let before = seq.saturating_sub(1);
         let cut = Cut {
             kind: CutKind::Snapshot,
+            without: None,
             unsettled: false,
             seq: self.own_pos(before),
             own: self.own_rank(before),
@@ -9592,16 +9744,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 _ => return Ok(None),
             }
         };
-        let cut = Cut {
+        Ok(Some((acted, self.before_unit(seq))))
+    }
+
+    /// Committed state, as a check of the unit at `seq` reads it: without
+    /// the unit's own writes.
+    fn before_unit(&self, seq: u64) -> Cut {
+        Cut {
             kind: CutKind::Snapshot,
+            without: None,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),
             extra: Vec::new(),
             overlay: Some(CutOverlay::Grounded(Arc::default())),
             inserted: Arc::default(),
-        };
-        Ok(Some((acted, cut)))
+        }
     }
 
     /// Whether the space key delivery `row` of `deliveries`, on branch
@@ -11641,6 +11799,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let table = &write.table;
         let table_name = &write.source.name;
         self.validate_write_cells(write, &cells)?;
+        if self
+            .only_unreadable_branches(write, row, target, &who, seq, false)
+            .await?
+        {
+            return Err(unreadable_target(verb, table_name));
+        }
         let located = self.locate(table, row, target).await?;
         // An erased row is never written again, merged edits and upserts
         // included (SPEC 4 §4.11).
@@ -11822,10 +11986,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let cells = self
                     .merged_cells(table, row, Some(&from), Some((&to, seq)), cells)
                     .await?;
-                self.note_copy(table, row, (&from, &to), at.as_ref(), &cells, seq)
+                self.note_copy(table, row, (&from, &to), at.as_deref(), &cells, seq)
                     .await?;
-                self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
-                    .await?;
+                self.copy_on_write(
+                    stamp,
+                    table,
+                    row,
+                    &from,
+                    &to,
+                    &head_cells,
+                    at.as_deref(),
+                    seq,
+                )
+                .await?;
                 self.set_cells(
                     stamp,
                     table,
@@ -12021,6 +12194,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             Ok(())
         };
+        if self
+            .only_unreadable_branches(write, row, target, &who, seq, true)
+            .await?
+        {
+            return Err(delete_denied(table_name));
+        }
         let located = self.locate(table, row, target).await?;
         // A merged delete of an erased row is refused too: it is never
         // written again (SPEC 4 §4.11).
@@ -12081,10 +12260,26 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 // The tombstone carries the base version's cells as stored:
                 // an encrypted text cell whose origin there is a mark keeps
                 // it through a copy row (E2EE §5.7, "Inherited cells").
-                self.note_copy(table, row, (&from, &to), at.as_ref(), &BTreeMap::new(), seq)
-                    .await?;
-                self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
-                    .await?;
+                self.note_copy(
+                    table,
+                    row,
+                    (&from, &to),
+                    at.as_deref(),
+                    &BTreeMap::new(),
+                    seq,
+                )
+                .await?;
+                self.copy_on_write(
+                    stamp,
+                    table,
+                    row,
+                    &from,
+                    &to,
+                    &head_cells,
+                    at.as_deref(),
+                    seq,
+                )
+                .await?;
                 self.set_cells(
                     stamp,
                     table,
@@ -12102,8 +12297,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             // As for a patch: a replica leaves an unknown row to the authority.
             Located::Absent { .. } if self.client().is_some() => {}
             // A merged delete of a deleted row changes nothing: concurrent
-            // deletes of one row all apply.
-            Located::Row { deleted: true, .. } if self.merging.get() => {}
+            // deletes of one row all apply, by those who may delete it.
+            Located::Row {
+                deleted: true,
+                seq: deleted_at,
+                key,
+                ..
+            } if self.merging.get() => {
+                if deleted_at == self.own_pos(seq) {
+                    // This unit's own delete, repeated.
+                    check(self, &key).await?;
+                } else if let Some(author) = self.checked(&who)
+                    && !self
+                        .may_delete_again(write, row, &key, seq, &author)
+                        .await?
+                {
+                    return Err(delete_denied(table_name));
+                }
+            }
             Located::Row {
                 deleted: true,
                 key,
@@ -12478,7 +12689,7 @@ enum Target {
         head: BranchSelector,
         base: Option<BranchSelector>,
         /// A frozen base's cut.
-        at: Option<Cut>,
+        at: Option<Box<Cut>>,
     },
 }
 
@@ -12502,7 +12713,7 @@ impl Target {
                     Some(BranchViewBase::Current(base)) => (Some(base.clone()), None),
                     Some(BranchViewBase::Snapshot { branch, snapshot }) => (
                         Some(branch.clone()),
-                        Some(inner.resolve_snapshot(snapshot).await?),
+                        Some(Box::new(inner.resolve_snapshot(snapshot).await?)),
                     ),
                 };
                 Self::View {
@@ -12529,7 +12740,7 @@ enum Located {
         to: Vec<u8>,
         head_cells: BTreeMap<String, Value>,
         /// A frozen base's cut.
-        at: Option<Cut>,
+        at: Option<Box<Cut>>,
     },
     Absent {
         cells: BTreeMap<String, Value>,

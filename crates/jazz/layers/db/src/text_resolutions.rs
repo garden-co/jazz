@@ -366,6 +366,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // depending on that order.
         let cut = Cut {
             kind: CutKind::Snapshot,
+            without: None,
             unsettled: false,
             seq: self.own_pos(seq.saturating_sub(1)),
             own: self.own_rank(seq),

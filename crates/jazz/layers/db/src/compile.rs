@@ -349,6 +349,10 @@ pub struct Cut {
     /// of its subscription's settled position still shows this replica's
     /// own pending writes, which no server position covers.
     pub(crate) unsettled: bool,
+    /// The versions at this accepted position are left out: every row its
+    /// commit wrote is read at the version before, unless a later commit in
+    /// the cut wrote it again. The state is the cut's with that commit undone.
+    pub(crate) without: Option<Pos>,
     /// A write check's evidence (SPEC 7, WITH CHECK): which of the
     /// versions at `own` are overlaid. `None` overlays them all.
     pub(crate) overlay: Option<Overlay>,
@@ -445,10 +449,11 @@ impl Cut {
     /// known matches a named one by position alone.
     pub(crate) fn sees(&self, at: Rank) -> bool {
         let named = |v: &Rank| v.0 == at.0 && (v.1.is_none() || at.1.is_none() || v.1 == at.1);
-        at.0 <= self.seq
-            || named(&self.own)
-            || self.extra.iter().any(named)
-            || (self.unsettled && !at.0.accepted())
+        self.without != Some(at.0)
+            && (at.0 <= self.seq
+                || named(&self.own)
+                || self.extra.iter().any(named)
+                || (self.unsettled && !at.0.accepted()))
     }
 }
 
@@ -753,7 +758,13 @@ impl<'a> Ctx<'a> {
             visible.push(format!("_clock >= {unsettled}"));
             newer.push(format!("c._clock < {unsettled}"));
         }
-        let (visible, h_visible, newer) = (or(&visible), or(&h_visible), and(&newer));
+        let (mut visible, mut h_visible, mut newer) = (or(&visible), or(&h_visible), and(&newer));
+        if let Some(without) = cut.without {
+            let without = self.bind(Sql::Integer(without.t()));
+            visible = format!("({visible} AND _clock <> {without})");
+            h_visible = format!("({h_visible} AND h2._clock <> {without})");
+            newer = format!("({newer} OR c._clock = {without})");
+        }
         // Both arms must let SQLite search by a correlated predicate (a
         // policy EXISTS's `m.band = a.band`), or every read through a cut
         // scans the whole table (#4298). History rows have no `rid`, and its
