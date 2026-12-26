@@ -301,7 +301,7 @@ impl SyncTracker {
                 self.link_failure = Some(failure);
             }
         }
-        let uploads = client.upload_status();
+        let uploads = crate::users::with_uploads(client.upload_status());
         let rejection = uploads.last_rejection.map(|refusal| SyncError::Rejected {
             code: refusal.code,
             message: refusal.message,
@@ -358,14 +358,21 @@ fn link_failure(reason: Offline, message: Option<String>) -> Option<SyncError> {
 
 /// Publishes the client's sync status as it changes, until the client
 /// shuts down.
+/// How often the uploads of the users a client acts for are looked at.
+const USERS_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
 pub(crate) fn watch_sync(client: JazzClient) -> watch::Receiver<SyncStatus> {
     let mut tracker = SyncTracker::default();
     let mut changes = client.status_changes();
     let (sender, receiver) = watch::channel(tracker.status(&client));
     tokio::task::spawn_local(async move {
         loop {
-            if changes.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() {
+                    return;
+                },
+                // The clients of the users it acts for aren't in `changes`.
+                () = tokio::time::sleep(USERS_POLL), if crate::users::any() => {}
             }
             let status = tracker.status(&client);
             sender.send_if_modified(|current| {
@@ -533,6 +540,18 @@ impl Session {
             .send(Command::Refresh(reply))
             .map_err(|_| Error::Stopped)?;
         done.await.map_err(|_| Error::Stopped)?
+    }
+
+    /// Asks for a fresh credential as [`Session::refresh`] does, without
+    /// waiting for it and without keeping the session going.
+    pub(crate) fn renewer(&self) -> impl Fn() + 'static {
+        let commands = self.commands.downgrade();
+        move || {
+            if let Some(commands) = commands.upgrade() {
+                let (reply, _) = oneshot::channel();
+                let _ = commands.send(Command::Refresh(reply));
+            }
+        }
     }
 
     /// Links this device account to the user the app's backend names from
@@ -934,6 +953,7 @@ impl Machine {
         if let Credential::Bearer { token, .. } = &mut self.credential
             && *token != verified
         {
+            crate::users::update_bearer(&verified);
             if self.client.update_bearer(verified.clone()).is_err() {
                 self.sign_out();
                 return ControlFlow::Break(());
@@ -1056,6 +1076,7 @@ impl Machine {
                 // An unchanged bearer needs no new connection, unless it was
                 // asked for because the last one was refused.
                 let renewed = if reason.is_fresh() || next != *token {
+                    crate::users::update_bearer(&next);
                     self.client.update_bearer(next.clone()).map_err(Error::from)
                 } else {
                     Ok(())

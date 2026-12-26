@@ -361,6 +361,8 @@ type NativeDb = {
   serveThinTransaction?(request: Uint8Array): NativeReadResult;
   /** End the thin session's open transactions. */
   releaseThinTransactions?(): NativeReadResult;
+  /** NAPI: once the server answered every write made before the call; nothing when it has. */
+  pendingWritesAnswered?(): PendingNativeRead | null;
   /** WASM settles its promise-shaped wait early once `cancelled` settles. */
   waitForPendingWrites?(
     tier: string,
@@ -1146,6 +1148,7 @@ export class NativeRuntimeAdapter implements Runtime {
   private readonly scopeIsolatedRelay: boolean;
   private readonly schemaHash: string;
   private readonly trustedBackend: boolean;
+  private readonly reportsConnecting: boolean;
   private readonly transactionOwner: TransactionOwnerState;
   private readonly pendingTxs: Map<string, PendingTx>;
   private readonly completedTxs: Map<string, CompletedTx>;
@@ -1533,6 +1536,11 @@ export class NativeRuntimeAdapter implements Runtime {
       scopeIsolatedRelay?: boolean;
       readAuthorizationHost?: ReadAuthorizationHost;
       backendMode?: boolean;
+      /**
+       * No connection manager reports this runtime's link: it tells its core
+       * Db itself while the link connects (always so for `backendMode`).
+       */
+      reportsConnecting?: boolean;
       /** The node a backend's SYSTEM provenance names, when not `node`. */
       systemNode?: Uint8Array;
       owner?: NativeRuntimeAdapter;
@@ -1574,6 +1582,7 @@ export class NativeRuntimeAdapter implements Runtime {
     this.writes = this.transactionOwner.writes;
     this.schemaBytes = encodeSchema(schema);
     this.trustedBackend = (opts?.owner?.trustedBackend ?? opts?.backendMode) === true;
+    this.reportsConnecting = this.trustedBackend || opts?.reportsConnecting === true;
     this.selfSignedClientProof = opts?.selfSignedClientProof;
     this.scopeIsolatedRelay = opts?.scopeIsolatedRelay === true;
     this.webSocket = opts?.webSocket;
@@ -2130,14 +2139,14 @@ export class NativeRuntimeAdapter implements Runtime {
   }
 
   /**
-   * A backend's runtime has no connection manager to report its link
+   * A backend's runtime, or one of its users', has no connection manager to report its link
    * ({@link setRemoteLinkHint}), and its core Db learns of a link only once
    * it is up. Tell it while the link connects, so a read with
    * `firstLoadRemoteWaitMs` waits for the connection, and stops when the
    * attempt fails. No other read is affected.
    */
   private reportBackendConnecting(): void {
-    if (!this.trustedBackend || this.closed) return;
+    if (!this.reportsConnecting || this.closed) return;
     const connecting = this.readRemoteLinkState() === "connecting";
     if (connecting === this.reportedConnecting) return;
     this.reportedConnecting = connecting;
@@ -2579,6 +2588,11 @@ export class NativeRuntimeAdapter implements Runtime {
       ),
     );
     return this.finishInsert(table, suppliedRowId ?? write.rowId, values, write);
+  }
+
+  /** @internal Whether a streamed write is still taking in its source. */
+  streaming(): boolean {
+    return this.ownerRuntime.pendingStreamingMutations.size > 0;
   }
 
   async streamingMutation(
@@ -3538,6 +3552,7 @@ export class NativeRuntimeAdapter implements Runtime {
     sessionJson?: string | null,
     tier?: string | null,
     optionsJson?: string | null,
+    opensWith?: Promise<string | undefined>,
   ): number {
     assertSupportedReadOptions(tier, optionsJson);
     this.noteFirstLoadWait(optionsJson);
@@ -3545,7 +3560,7 @@ export class NativeRuntimeAdapter implements Runtime {
     const readContext = this.nativeReadContext(session);
     assertNoUnsupportedPermissionIntrospection(queryJson);
     const handle = this.nextSubscriptionId++;
-    const opts = readOptions(tier, queryIncludesDeleted(queryJson), optionsJson);
+    let opts = readOptions(tier, queryIncludesDeleted(queryJson), optionsJson);
     this.subscriptions.set(handle, {
       openingAbort: new AbortController(),
       reading: false,
@@ -3589,7 +3604,12 @@ export class NativeRuntimeAdapter implements Runtime {
         : native;
     };
     try {
-      const claims = this.ensureClientSessionClaims(session);
+      const admitted = this.ensureClientSessionClaims(session);
+      const claims = opensWith
+        ? Promise.all([opensWith, admitted]).then(([json]) => {
+            opts = readOptions(tier, queryIncludesDeleted(queryJson), json);
+          })
+        : admitted;
       const opening = claims instanceof Promise ? claims.then(open) : open();
       if (opening instanceof Promise) void opening.then(install).catch(fail);
       else install(opening);
@@ -4366,6 +4386,34 @@ export class NativeRuntimeAdapter implements Runtime {
       signal?.removeEventListener("abort", forwardAbort);
       stop.abort(new Error("waitForPendingWrites ended"));
     }
+  }
+
+  /**
+   * How to wait until the server answered every write made before this call,
+   * accepted or refused: `undefined` when it has them all. The wait reports
+   * no refusal, and fails with a reported outage or `signal`'s reason.
+   */
+  /** The writes made here that the server hasn't answered. Reports none of their refusals. */
+  async unansweredWrites(): Promise<TxId[]> {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.unansweredWrites();
+    const unanswered = new Set([...this.writes.keys()] as TxId[]);
+    for (const [id, write] of this.writes) {
+      const answered = () => unanswered.delete(id as TxId);
+      void write.wait("global", true).then(answered, answered);
+    }
+    // The answered ones say so in the next turns.
+    for (let turn = 0; turn < 50 && unanswered.size > this.uploadStatus().pending; turn++)
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    return [...unanswered];
+  }
+
+  pendingWritesAnswered(): ((signal: AbortSignal) => Promise<void>) | undefined {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.pendingWritesAnswered();
+    const pending = this.db.pendingWritesAnswered?.();
+    if (!pending) return undefined;
+    return async (signal) => {
+      await this.awaitNativeRead(pending, "global", signal);
+    };
   }
 
   async flushLocalSettlements(): Promise<void> {

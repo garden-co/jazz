@@ -262,12 +262,18 @@ impl Jazz {
     /// exactly `claims` (`{}` for `Value::Null`). `user_id` is the id the
     /// main backend's `authenticate` names them by.
     ///
-    /// Their writes are checked by the core, against the permissions the
-    /// main backend serves. Their reads are evaluated by this client,
-    /// against the permissions it was opened with (as TS's): open it with
-    /// the app's published `jazz.permissions.json`. A main backend that
-    /// names the bundle it serves (`X-Jazz-Bundle` on `backend/admit`) is
-    /// checked: with other permissions, `for_user` fails with
+    /// Reads and writes go over a connection of the user's own, which the
+    /// server admits as them and answers by the permissions the main
+    /// backend serves. Handles for the same user and claims share it, with
+    /// a store in memory; it closes when unused
+    /// ([`crate::UserConnections`]). As that store starts empty, a
+    /// local-first read that names no wait waits up to 5 s for the server.
+    /// Writes not yet uploaded are lost if the process stops:
+    /// [`Jazz::wait_for_sync`] or [`Jazz::durable`] wait for them.
+    ///
+    /// Open the client with the app's published `jazz.permissions.json`: a
+    /// main backend names the bundle it serves (`X-Jazz-Bundle` on
+    /// `backend/admit`), and with other permissions `for_user` fails with
     /// [`Error::BundleMismatch`] naming both bundles (jazz#5808).
     ///
     /// Never creates an account: a user who has none yet fails with
@@ -314,13 +320,16 @@ impl Jazz {
                 }
             })
             .await?;
-        Ok(self.scoped(session))
+        self.scoped(session).warmed().await
     }
 }
 
 /// How long [`Jazz::close`] waits for writes by default, as TypeScript's
 /// `close()`.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often `close` looks at its users' pending writes.
+const USERS_POLL: Duration = Duration::from_millis(20);
 
 impl Jazz {
     /// Closes the client once the writes it holds have reached the server,
@@ -334,6 +343,10 @@ impl Jazz {
     /// Calls waiting on the server go on while it waits for the writes,
     /// then fail with [`Error::Stopped`] as [`Jazz::shutdown`] says: `close`
     /// takes about `timeout`, plus local work already started.
+    ///
+    /// Writes made for users ([`Jazz::for_user`]) are kept in memory
+    /// whatever the storage: this waits for them, and counts them, on a
+    /// persistent store too.
     ///
     /// A handle acting for a user ([`Jazz::for_user`]) closes nothing: the
     /// client is its trusted client's.
@@ -351,6 +364,7 @@ impl Jazz {
         // itself, so the client stops and lets go of its store.
         let (stop, stopped) = oneshot::channel();
         let commands = self.commands.clone();
+        let memory = self.info.memory;
         let pending = self
             .with_client(move |client| async move {
                 if drains {
@@ -363,10 +377,19 @@ impl Jazz {
                     // the client's thread too, so shutting down does not
                     // wait for it in turn.
                     let mut changes = client.status_changes();
+                    crate::users::drain();
                     let drained = async {
-                        while client.pending_uploads() > 0 {
-                            if changes.changed().await.is_err() {
+                        loop {
+                            let users = crate::users::pending_uploads() > 0;
+                            if !users && client.pending_uploads() == 0 {
                                 break;
+                            }
+                            tokio::select! {
+                                changed = changes.changed() => if changed.is_err() {
+                                    break;
+                                },
+                                // Its users' clients aren't in `changes`.
+                                () = tokio::time::sleep(USERS_POLL), if users => {}
                             }
                         }
                     };
@@ -376,7 +399,10 @@ impl Jazz {
                         () = client.waits_ended() => {}
                     }
                 }
-                let pending = client.pending_uploads();
+                // What the client's store doesn't keep: its users' are in
+                // memory whatever its own storage.
+                let own = if memory { client.pending_uploads() } else { 0 };
+                let pending = own + crate::users::pending_uploads();
                 // Ending the client's HTTP stream sessions gets what is left
                 // of `timeout`: nothing at all for `Duration::ZERO`. Once
                 // the client stops, nothing takes this: `stopped` reads it.
@@ -404,7 +430,7 @@ impl Jazz {
             // of.
             Err(_) => self.info.life.ended().await,
         }
-        if pending > 0 && self.info.memory && !self.info.serverless && !timeout.is_zero() {
+        if pending > 0 && !self.info.serverless && !timeout.is_zero() {
             return Err(Error::Unsynced { pending });
         }
         Ok(())

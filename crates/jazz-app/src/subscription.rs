@@ -2,18 +2,24 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_core::Stream;
+use jazz::db::ReadOpts;
+use jazz::query::Query;
 use jazz::tools::{
-    ObjectId, OrderedRowDelta, ResultKey, SubscriptionStream, SubscriptionStreamItem,
+    JazzClient, JazzError, ObjectId, OrderedRowDelta, ResultKey, SubscriptionStream,
+    SubscriptionStreamItem,
 };
 use tokio::sync::mpsc;
 
+use crate::branch::BranchView;
 use crate::error::{Error, Result};
 use crate::handle::Jazz;
 use crate::include::Row;
 use crate::table::{self, Implementations, Table};
+use crate::users::{self, ActsFor, SessionEnd};
 
 /// A change to a subscribed query's rows, applied by [`Rows::apply`].
 /// Removed rows carry their index before the delta; updated and added ones
@@ -217,32 +223,98 @@ impl<T> Stream for Subscription<T> {
 /// subscriber to read.
 pub(crate) const SUBSCRIPTION_ITEMS: usize = 16;
 
-/// Runs on the client's thread: forwards `stream`'s deltas, typed, until
-/// either side ends.
-pub(crate) async fn forward<T: Row>(
-    mut stream: SubscriptionStream,
-    sender: mpsc::Sender<Result<Delta<T>>>,
-    implementations: Implementations,
-) {
-    loop {
-        let item = tokio::select! {
-            item = stream.next() => item,
-            () = sender.closed() => return,
-        };
-        let delta = match item {
-            None => return,
-            Some(SubscriptionStreamItem::Delta(delta)) => typed::<T>(delta, &implementations),
-            Some(SubscriptionStreamItem::Rejected { reason }) => {
-                Err(Error::Rejected(format!("{reason:?}")))
+/// What a live read reads, and as whom.
+pub(crate) struct LiveRead {
+    pub(crate) query: Query,
+    pub(crate) opts: ReadOpts,
+    pub(crate) branch: Option<BranchView>,
+    /// The user a trusted client reads as.
+    pub(crate) user: Option<Arc<ActsFor>>,
+}
+
+impl LiveRead {
+    async fn open(&self, client: JazzClient) -> Result<(SubscriptionStream, Option<SessionEnd>)> {
+        let end = self.user.as_deref().and_then(users::session_end);
+        let client = BranchView::scope(self.branch.as_ref(), client)?;
+        let (query, opts) = (self.query.clone(), self.opts.clone());
+        Ok((client.subscribe_with_opts(query, opts).await?, end))
+    }
+
+    /// Runs on the client's thread: opens the read on `client` and forwards
+    /// its deltas, typed, until either side ends.
+    pub(crate) async fn start<T: Row>(
+        self,
+        client: JazzClient,
+        sender: mpsc::Sender<Result<Delta<T>>>,
+        implementations: Implementations,
+    ) -> Result<()> {
+        let opened = self.open(client).await?;
+        tokio::task::spawn_local(self.forward(opened, sender, implementations));
+        Ok(())
+    }
+
+    async fn forward<T: Row>(
+        self,
+        (mut stream, mut end): (SubscriptionStream, Option<SessionEnd>),
+        sender: mpsc::Sender<Result<Delta<T>>>,
+        implementations: Implementations,
+    ) {
+        let mut delivered = false;
+        loop {
+            let item = tokio::select! {
+                biased;
+                () = sender.closed() => return,
+                item = stream.next() => item,
+                why = ended(&mut end) => {
+                    // A newer sign-in only shared that session: its read
+                    // starts over on its own, if it has shown nothing yet.
+                    let again = match &self.user {
+                        Some(user) if !delivered && users::moved_on(user) => {
+                            match users::reopen(user).await {
+                                Ok(client) => self.open(client).await,
+                                Err(error) => Err(error),
+                            }
+                        }
+                        _ => Err(JazzError::Connection(why.to_string()).into()),
+                    };
+                    match again {
+                        Ok(opened) => (stream, end) = opened,
+                        Err(error) => {
+                            let _ = sender.send(Err(error)).await;
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            };
+            let delta = match item {
+                None => return,
+                Some(SubscriptionStreamItem::Delta(delta)) => typed::<T>(delta, &implementations),
+                Some(SubscriptionStreamItem::Rejected { reason }) => {
+                    Err(Error::Rejected(format!("{reason:?}")))
+                }
+            };
+            let failed = delta.is_err();
+            delivered = true;
+            // Waits while the subscriber's stream is full: deltas then wait
+            // in the core, which coalesces a backlog past its limit.
+            if sender.send(delta).await.is_err() || failed {
+                return;
             }
-        };
-        let failed = delta.is_err();
-        // Waits while the subscriber's stream is full: deltas then wait
-        // in the core, which coalesces a backlog past its limit.
-        if sender.send(delta).await.is_err() || failed {
-            return;
         }
     }
+}
+
+/// Why the session `end` watches ended, once it did.
+async fn ended(end: &mut Option<SessionEnd>) -> Arc<str> {
+    if let Some(end) = end
+        && let Ok(why) = end.wait_for(Option::is_some).await
+        && let Some(why) = why.clone()
+    {
+        return why;
+    }
+    // It closed while idle, or belongs to nobody's session.
+    std::future::pending().await
 }
 
 fn row_id<T: Row>(key: &ResultKey) -> Result<ObjectId> {

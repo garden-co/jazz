@@ -408,7 +408,8 @@ Your main backend reads and writes through a client of its Jazz,
 instead, `await jazz.sessionFor(request)` runs `authenticate` on the request and names its user (or
 returns `null` when signed out or missing a Jazz account).
 
-- `await client.forUser(session)` returns a scope with that user's policies and authorship.
+- `await client.forUser(session)` returns a database with that user's policies and authorship. It
+  reads and writes over [its own connection as that user](/docs/setup/backend-client#connections-for-users).
 - `await client.withAttribution(session)` keeps backend access but records the request's user as
   author. Use it only after your own code has made the authorization decision.
 - `await client.forUser({ userId, claims })` returns a user-scoped database for a user your

@@ -1,7 +1,7 @@
 import { mintLocalFirstTokenFromSeed } from "./local-first-token.js";
 import type { ClientMigrations } from "./client-migrations.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
-import type { LinkStatus } from "./sync-status.js";
+import type { LinkStatus, UploadStatus } from "./sync-status.js";
 import type { WasmSchema } from "../drivers/types.js";
 import type { JazzClient } from "./client.js";
 import type { DbConfig } from "./db.js";
@@ -202,6 +202,18 @@ export abstract class RuntimeSource<RuntimeConfig extends DbConfig = DbConfig> {
    * instead of each `Db`'s connection manager (a backend's).
    */
   sharedClient?(): JazzClient | undefined;
+
+  /**
+   * The uploads a `Db` of this source reports, where they aren't only those
+   * of its client: a backend's include its users'.
+   */
+  uploadStatus?(): UploadStatus;
+
+  /** As {@link uploadStatus}, the rows of `table` with a write not decided yet. */
+  pendingUploadRows?(table: string): readonly string[] | null;
+
+  /** Call `listener` when the link or the uploads this source reports may have changed. */
+  onSyncStatusChange?(listener: () => void, signal: AbortSignal): void;
 
   /** Native hosts own their transport before a schema client is materialized. */
   nativeConnection?: {

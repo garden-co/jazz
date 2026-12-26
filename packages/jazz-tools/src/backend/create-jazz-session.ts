@@ -67,6 +67,7 @@ import {
   type BackendContextConfig,
   type BackendNodeClock,
   type BackendSchemaInput,
+  type PendingBackendUploads,
 } from "./create-jazz-context.js";
 import { randomNodeUuidBytes } from "../runtime/runtime-entropy.js";
 import { deterministicBytes } from "../runtime/deterministic-bytes.js";
@@ -148,14 +149,25 @@ export interface JazzClient extends SharedJazzClient {
    * backend client (one the main backend trusts with `trustWorkload(..., as:
    * "backend")`).
    *
-   * The user's reads are evaluated by this client, against the permissions
-   * it was opened with, so they must be the ones the main backend publishes.
-   * When opened with a jazz.permissions.json, it checks that: a client whose
-   * app and permissions make another bundle than the one the main backend
-   * publishes throws (`code: "bundle_mismatch"`, naming both bundle ids)
-   * rather than read with stale or laxer policies. A main backend from
-   * before this check names none, and a client opened with compiled engine
-   * policies has no bundle to compare; neither is checked.
+   * Reads and writes go over a connection of the user's own, into a store of
+   * their own in memory, so the server decides both. Calls for the same user
+   * with the same claims share them. They close 30 s after their last use and
+   * open again on the next; `userConnections` sets that time and how many
+   * stay open. When every one is in use, a read waits for one and then throws
+   * a {@link UserConnectionLimitError}; a write stays queued, in memory only,
+   * so wait for it (`.wait({ tier: "global", timeoutMs })`) when it must not
+   * be lost.
+   *
+   * A `local-first` read waits up to 5 s for the server when it loads first,
+   * unless it says otherwise with `firstLoadRemoteWaitMs`. With no server in
+   * reach it answers from the user's store, which is empty until their first
+   * read from the server.
+   *
+   * When opened with a jazz.permissions.json, a client whose app and
+   * permissions make another bundle than the one the main backend publishes
+   * throws (`code: "bundle_mismatch"`, naming both bundle ids). A main backend
+   * from before this check names none, and a client opened with compiled
+   * engine policies has no bundle to compare; neither is checked.
    *
    * Throws a {@link NoJazzAccountError} (`code: "no_account"`) for a user
    * who has no account yet (the main backend's `jazz.createAccountFor`
@@ -372,7 +384,8 @@ export interface BackendClientSession extends Omit<JazzSession<JazzClient>, "clo
    * With the memory driver, writes that didn't reach the server are lost:
    * then it rejects, saying how many, once closed (unless `timeoutMs` is 0,
    * which accepts that). A persistent driver keeps them for the next open,
-   * and it says so on the console instead.
+   * and it says so on the console instead; writes made through `forUser`
+   * live in memory whatever the driver, so they count as lost.
    */
   close(options?: BackendClientCloseOptions): Promise<void>;
   /** The open client's {@link JazzClient.forUser}. */
@@ -388,7 +401,12 @@ export type HostedClientConfig = {
    * Privileged queries must still filter by partition. Use separate persistent
    * data paths for different partitions. */
   experimental_partition?: string;
-} & Partial<Pick<JazzClientConfig, "driver" | "slowQueryThresholdMs" | "subscriptionBacklogRows">> &
+} & Partial<
+  Pick<
+    JazzClientConfig,
+    "driver" | "slowQueryThresholdMs" | "subscriptionBacklogRows" | "userConnections"
+  >
+> &
   (Pick<JazzClientConfig, "app" | "permissions"> | { app?: never; permissions?: never });
 
 const HOSTED_OPTIONS = {
@@ -396,6 +414,7 @@ const HOSTED_OPTIONS = {
   driver: true,
   slowQueryThresholdMs: true,
   subscriptionBacklogRows: true,
+  userConnections: true,
   app: true,
   permissions: true,
 } as const satisfies Record<keyof HostedClientConfig, true>;
@@ -422,6 +441,7 @@ const BACKEND_SESSION_OPTIONS = {
   bundle: true,
   slowQueryThresholdMs: true,
   subscriptionBacklogRows: true,
+  userConnections: true,
   encryption: true,
 } as const satisfies Record<keyof JazzClientConfig, true>;
 
@@ -601,7 +621,7 @@ async function closeAfterUploads(
   timeoutMs: number,
 ): Promise<void> {
   const db = session.getSnapshot().client?.db;
-  let left: { pending: number; why: unknown } | undefined;
+  let left: { pending: PendingBackendUploads; why: unknown } | undefined;
   if (db && timeoutMs > 0) {
     const uploaded = db.shutdown({ waitForSync: true }).then(
       () => undefined,
@@ -636,9 +656,12 @@ async function closeAfterUploads(
       why: "close() was asked not to wait",
     };
   }
-  const notUploaded = left && left.pending > 0 ? left : undefined;
-  const lost =
-    notUploaded && !keeps ? lostOnClose(notUploaded.pending, notUploaded.why) : undefined;
+  // Its driver keeps the client's own writes; those made for users live in
+  // memory whatever the driver.
+  const pending = left?.pending ?? NOTHING_PENDING;
+  const kept = keeps ? pending.own : 0;
+  const gone = pending.own + pending.users - kept;
+  const lost = gone > 0 ? lostOnClose(gone, left!.why) : undefined;
   try {
     await session.close();
   } catch (error) {
@@ -646,17 +669,17 @@ async function closeAfterUploads(
       throw new Error(`createJazzClient: close() failed after: ${lost.message}`, { cause: error });
     throw error;
   }
-  if (!notUploaded) return;
-  if (keeps) {
+  if (kept > 0) {
     console.warn(
-      `createJazzClient: closed with ${notUploaded.pending} write${notUploaded.pending === 1 ? "" : "s"} not uploaded yet (${reasonOf(notUploaded.why)}); this client's driver keeps them and uploads them when it opens again.`,
+      `createJazzClient: closed with ${kept} write${kept === 1 ? "" : "s"} not uploaded yet (${reasonOf(left!.why)}); this client's driver keeps them and uploads them when it opens again.`,
     );
-  } else if (timeoutMs > 0) {
-    throw lost;
-  } else {
-    console.warn(lost!.message);
   }
+  if (!lost) return;
+  if (timeoutMs > 0) throw lost;
+  console.warn(lost.message);
 }
+
+const NOTHING_PENDING: PendingBackendUploads = { own: 0, users: 0 };
 
 function authError(db: Db): string | undefined {
   try {
@@ -678,12 +701,12 @@ function reasonOf(why: unknown): string {
   return why instanceof Error ? why.message : String(why);
 }
 
-function pendingUploads(db: Db | undefined): number {
+function pendingUploads(db: Db | undefined): PendingBackendUploads {
   try {
-    return db ? pendingBackendUploads(db) : 0;
+    return db ? pendingBackendUploads(db) : NOTHING_PENDING;
   } catch {
     // A db already shutting down has nothing left to upload.
-    return 0;
+    return NOTHING_PENDING;
   }
 }
 
@@ -916,9 +939,9 @@ export async function openJazzSession(
         getBackendAuth(account, registry);
       };
       const userSessionUrl = `${registry.slice(0, -"/accounts".length)}/backend/user-session`;
-      // A user's reads are evaluated here, against this client's
-      // permissions: refuse when they aren't the ones the main backend
-      // publishes (jazz#5808). Unchecked when either side names no bundle:
+      // A user's store opens with this client's app and permissions: refuse
+      // when they aren't the ones the main backend publishes (jazz#5808).
+      // Unchecked when either side names no bundle:
       // an older main backend, or compiled engine policies instead of a
       // jazz.permissions.json.
       const checkScope = (method: string) => {
@@ -1012,6 +1035,7 @@ export async function openJazzSession(
       serverDemand.set(backendClient, {
         needsServer: () => context.needsServer(),
         onServerDemand: (listener) => context.onServerDemand(listener),
+        userSessionsEnded: (user) => context.userSessionsEnded(user),
       });
       return backendClient;
     },
@@ -1053,7 +1077,11 @@ export async function openJazzSession(
 
 const serverDemand = new WeakMap<
   object,
-  { needsServer(): boolean; onServerDemand(listener: () => void): () => void }
+  {
+    needsServer(): boolean;
+    onServerDemand(listener: () => void): () => void;
+    userSessionsEnded(user: { issuer: string; subject: string }): void;
+  }
 >();
 
 /**
@@ -1076,4 +1104,15 @@ export function onBackendServerDemand(client: JazzClient, listener: () => void):
   const demand = serverDemand.get(client);
   if (!demand) throw new Error("onBackendServerDemand: not a backend client");
   return demand.onServerDemand(listener);
+}
+
+/**
+ * The server ended `user`'s sessions so far: a backend client's next
+ * `forUser` for them opens another connection. Not part of the public API.
+ */
+export function backendUserSessionsEnded(
+  client: JazzClient,
+  user: { issuer: string; subject: string },
+): void {
+  serverDemand.get(client)?.userSessionsEnded(user);
 }

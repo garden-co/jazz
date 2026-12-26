@@ -14266,6 +14266,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
     }
 
+    /// The local transactions whose rejection no caller heard of yet, oldest
+    /// first.
+    pub fn unreported_rejections(&self) -> Vec<u64> {
+        self.inner.client().map_or_else(Vec::new, |client| {
+            client.unreported_rejections.keys().copied().collect()
+        })
+    }
+
     /// Like [`Db::wait_for_transaction`], but a rejection it sees stays
     /// unreported: a later [`Db::wait_for_sync`] reports it. For
     /// waits that only watch a write (a host routing its mutation errors).
@@ -14567,6 +14575,30 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .borrow()
             .as_ref()
             .map_or(0, |queue| queue.borrow().len())
+    }
+
+    /// The commits pending upload now, oldest first, for
+    /// [`Self::writes_answered`].
+    pub fn pending_writes(&self) -> Vec<u64> {
+        self.inner
+            .pending
+            .borrow()
+            .as_ref()
+            .map(|queue| {
+                let queue = queue.borrow();
+                let own = queue.iter().filter(|p| !resolution_commit(&p.ops));
+                own.map(|p| p.tx).collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Wait until the server answered each of `writes`, accepted or refused.
+    /// It observes only: a refusal neither fails the wait nor counts as
+    /// reported (see [`Self::wait_for_sync`]).
+    pub async fn writes_answered(&self, writes: Vec<u64>) {
+        for tx in writes {
+            let _ = self.observe_transaction(tx, DurabilityTier::Global).await;
+        }
     }
 
     /// This store's commits pending upload that write `table`'s row `row`,

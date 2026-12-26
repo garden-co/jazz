@@ -1434,18 +1434,31 @@ impl Core {
             self.open_jazz()?;
             return Ok(());
         }
-        self.wait_answer(self.open_jazz()?.with_client(|client| async move {
+        let jazz = self.open_jazz()?;
+        // A handle acting for a user checks its own client's; the one it
+        // came from, every user's too.
+        let for_user = jazz.refuse_for_user("waitForSync").is_err();
+        self.wait_answer(jazz.with_client(move |client| async move {
             // Taken first, so a refusal is reported by one call only.
-            let writes = UNSYNCED.with(|unsynced| std::mem::take(&mut *unsynced.borrow_mut()));
+            let (writes, others) = UNSYNCED
+                .with(|unsynced| std::mem::take(&mut *unsynced.borrow_mut()))
+                .into_iter()
+                .partition(|&write| !for_user || client.committed_here(write));
+            let writes: std::collections::VecDeque<_> = writes;
+            unchecked(others);
             let checked = async {
                 // Every pending write reaches the server (or is refused)...
                 client.wait_for_sync().await?;
                 // ...and each write since the last sync is checked on its own:
                 // a refusal followed by an accepted write still fails here.
                 for &write in &writes {
-                    client
-                        .wait_for_transaction(write, DurabilityTier::GlobalServer)
-                        .await?;
+                    if client.committed_here(write) {
+                        client
+                            .wait_for_transaction(write, DurabilityTier::GlobalServer)
+                            .await?;
+                    } else {
+                        jazz_app_support::confirm_users_write(write).await?;
+                    }
                 }
                 Ok(())
             }
@@ -1958,7 +1971,7 @@ async fn read_back(
         q::lit(jazz_app_support::jazz::records::Value::Uuid(*id.uuid())),
     ));
     let row = client
-        .query(query, ReadTier::LocalFirst)
+        .query_local_first(query, std::time::Duration::ZERO)
         .await?
         .into_iter()
         .next()

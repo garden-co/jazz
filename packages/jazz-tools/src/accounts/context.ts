@@ -43,6 +43,7 @@ export type AccountDbConfig = Omit<
   | "accountId"
   | "accountRegistryAuthority"
   | "localFirstFounding"
+  | "localFirstWaitsMs"
 > & {
   account: AccountHandle;
 };
@@ -69,6 +70,7 @@ function accountContextScope(config: AccountDbConfig): string {
     "accountId",
     "accountRegistryAuthority",
     "localFirstFounding",
+    "localFirstWaitsMs",
   ]) {
     if (Object.hasOwn(config, key)) throw new AccountAuthError("account_handle_required");
   }

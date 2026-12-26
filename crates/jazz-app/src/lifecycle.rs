@@ -120,26 +120,33 @@ pub(crate) fn heard(client: &JazzClient, written: TransactionId) {
 pub(crate) async fn report_mutation_errors(client: JazzClient) {
     loop {
         tokio::time::sleep(POLL).await;
-        let errors = client.take_mutation_errors();
-        if errors.is_empty() {
-            continue;
-        }
-        REPORTS.with(|reports| {
-            let mut reports = reports.borrow_mut();
-            for error in errors {
-                match reports.claimed.get_mut(&error.transaction) {
-                    // Its wait's, unless its caller turns out to be gone.
-                    Some(claim @ Claim::Waiting) => *claim = Claim::Taken(error),
-                    Some(Claim::Heard) => {
-                        reports.claimed.remove(&error.transaction);
-                    }
-                    // Taken twice: reported once.
-                    Some(Claim::Taken(_)) => {}
-                    None => reports.deliver(error),
-                }
-            }
-        });
+        report(client.take_mutation_errors());
+        // Those of the users it acts for, too.
+        report(crate::users::take_mutation_errors());
+        crate::users::check_refusals();
     }
+}
+
+/// Hands refused writes to the waits that claimed them, or the listeners.
+pub(crate) fn report(errors: Vec<MutationError>) {
+    if errors.is_empty() {
+        return;
+    }
+    REPORTS.with(|reports| {
+        let mut reports = reports.borrow_mut();
+        for error in errors {
+            match reports.claimed.get_mut(&error.transaction) {
+                // Its wait's, unless its caller turns out to be gone.
+                Some(claim @ Claim::Waiting) => *claim = Claim::Taken(error),
+                Some(Claim::Heard) => {
+                    reports.claimed.remove(&error.transaction);
+                }
+                // Taken twice: reported once.
+                Some(Claim::Taken(_)) => {}
+                None => reports.deliver(error),
+            }
+        }
+    });
 }
 
 /// Refused writes nothing waited on, as they arrive: see
@@ -183,9 +190,9 @@ pub(crate) async fn run_before_stop(client: &JazzClient) {
 impl Jazz {
     /// A handle acting for a user ([`Jazz::for_user`] on a trusted backend
     /// client, or `Endpoint::for_user` with the `unstable-endpoint` feature)
-    /// shares its trusted client with every other user: its link, store and
-    /// refusals are that client's, not this user's to manage or see, and so
-    /// is its session. For bindings too; not public API.
+    /// belongs to its trusted client, which manages every user's connection,
+    /// store and refusals: they are not this handle's to manage or see, and
+    /// neither is the session. For bindings too; not public API.
     #[doc(hidden)]
     pub fn refuse_for_user(&self, what: &str) -> Result<()> {
         if self.for_user {
@@ -236,11 +243,12 @@ impl Jazz {
     /// does nothing.
     ///
     /// Refused with [`Error::Unsupported`] on a handle acting for a user
-    /// ([`Jazz::for_user`]), whose link every user shares.
+    /// ([`Jazz::for_user`]): its connection follows the trusted client's.
     pub async fn disconnect(&self) -> Result<()> {
         self.refuse_for_user("disconnect")?;
         self.with_client(|client| async move {
             client.disconnect();
+            crate::users::set_offline(true);
             Ok(())
         })
         .await
@@ -254,6 +262,7 @@ impl Jazz {
     pub async fn reconnect(&self) -> Result<()> {
         self.refuse_for_user("reconnect")?;
         self.with_client(|client| async move {
+            crate::users::set_offline(false);
             client.reconnect().await?;
             Ok(())
         })
@@ -272,7 +281,7 @@ impl Jazz {
     /// the store now.
     ///
     /// Refused with [`Error::Unsupported`] on a handle acting for a user
-    /// ([`Jazz::for_user`]): it has no store of its own.
+    /// ([`Jazz::for_user`]): its store is in memory, and closes when unused.
     pub async fn delete_client_storage(&self) -> Result<()> {
         self.refuse_for_user("delete_client_storage")?;
         let Some(dir) = &self.info.storage_dir else {

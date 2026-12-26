@@ -225,6 +225,8 @@ export interface Runtime {
   lastLinkFailure?(): LinkFailure | null;
   /** @internal Observe changes of the link status or the upload status. */
   onSyncStatusChange?(listener: () => void, signal: AbortSignal): void;
+  /** @internal Whether a streamed write is still taking in its source. */
+  streaming?(): boolean;
   /** @internal Construct a provisional row without staging or accepting a write. */
   previewInsert?(table: string, values: InsertValues, objectId?: string): Row;
   insert(
@@ -319,11 +321,13 @@ export interface Runtime {
     tier?: string | null,
     options_json?: string | null,
   ): Promise<any>;
+  /** `opensWith`: it opens once this resolves, with those options. */
   createSubscription(
     query_json: string,
     session_json?: string | null,
     tier?: string | null,
     options_json?: string | null,
+    opensWith?: Promise<string | undefined>,
   ): number;
   /** Install the subscription's callback and start delivery. May only be called once per handle. */
   executeSubscription(
@@ -615,6 +619,8 @@ export type InternalQueryExecutionOptions = Omit<QueryExecutionOptions, "tier"> 
   backlogRows?: number;
   /** A one-shot read of the database as it was at this time, in Unix ms (see `QueryOptions.asOf`). */
   asOfMs?: number;
+  /** What {@link JazzClient.earlierWrites} gave when the read started; absent: it starts now. */
+  after?: EarlierWrites | null;
 };
 
 export interface ResolvedQueryExecutionOptions {
@@ -785,14 +791,41 @@ export interface SubscriptionCallbacks {
 }
 
 export interface ConnectRuntimeOptions {
-  onAuthFailure?: (reason: AuthFailureReason) => void;
+  onAuthFailure?: (reason: AuthFailureReason, message?: string) => void;
   /** The server admitted this client's link (again), so an earlier refusal no longer holds. */
   onAuthRestored?: () => void;
 }
 
 type QueryExecutionDefaultsContext = {
   serverUrl?: string;
+  /** See {@link AppContext.localFirstWaitsMs}. */
+  localFirstWaitsMs?: number;
 };
+
+/**
+ * @internal How a client whose connection has to wait its turn gets one: the
+ * users a backend acts for share a limited number of connections.
+ */
+export interface ConnectionTurn {
+  /**
+   * Resolves once the connection may be used; `undefined` when nothing has to
+   * wait. `patient`: without a time limit.
+   */
+  admission(options?: { signal?: AbortSignal; patient?: boolean }): Promise<void> | undefined;
+  /** Connect when there is a place; `keep`: wait for one, else only if there is one now. */
+  request(keep: boolean): void;
+}
+
+/** @internal The writes other clients of the same backend made before a read. */
+export interface EarlierWrites {
+  /**
+   * Resolves once the server answered them, accepted or refused, or they no
+   * longer hold the read up: a lost connection, or the limit on the wait. It
+   * never rejects. `withinMs` is for a read that shows local data after that
+   * long, or as soon as its own link is down.
+   */
+  answered(options: { signal?: AbortSignal; withinMs?: number }): Promise<void>;
+}
 
 export function resolveEffectiveQueryExecutionOptions(
   context: QueryExecutionDefaultsContext,
@@ -811,7 +844,7 @@ export function resolveEffectiveQueryExecutionOptions(
   const defaultWaitMs =
     options?.tier === undefined && context.serverUrl && clientRuntime
       ? DEFAULT_CLIENT_FIRST_LOAD_REMOTE_WAIT_MS
-      : undefined;
+      : context.localFirstWaitsMs;
   const requestedWaitMs =
     tier === ReadTier.LocalFirst
       ? (normalizeFirstLoadRemoteWaitMs(options?.firstLoadRemoteWaitMs) ?? defaultWaitMs)
@@ -1406,6 +1439,14 @@ export class JazzClient {
   /** Facade-owned subscription releases, fenced against terminal reentrancy. */
   private activeSubscriptionReleases = new Map<number, () => void>();
 
+  /** Ends each live subscription with an error its app hears. */
+  private subscriptionEnds = new Map<number, (error: Error) => void>();
+
+  /** @internal End every live subscription with `error`. */
+  endSubscriptions(error: Error): void {
+    for (const end of [...this.subscriptionEnds.values()]) end(error);
+  }
+
   private registerSubscriptionRelease(handle: number, release: () => void): void {
     this.activeSubscriptionReleases.set(handle, release);
     this.serverDemanded();
@@ -1414,6 +1455,139 @@ export class JazzClient {
   /** Reads at the remote tier under way on this client (see {@link readingFromServer}). */
   private serverReads = 0;
   private readonly serverDemandListeners = new Set<() => void>();
+  /** One-shot reads of any tier under way, and those of them past their turn. */
+  private reads = 0;
+  private admittedReads = 0;
+  private turn: ConnectionTurn | undefined;
+  /** Set once the client closed with every write decided: what the server refused. */
+  private refusedWrites: ReadonlyMap<TxId, Error> | undefined;
+  private refusalsForgotten = false;
+  /** @internal On a user's client: the writes whose failure a wait reported. */
+  readonly reportedWrites = new Set<TxId>();
+  /** Writes committed once it was shutting down: the server never decided them. */
+  private readonly lateWrites = new Set<TxId>();
+
+  /** @internal Wait for `turn` before work that needs the server. */
+  takeTurns(turn: ConnectionTurn): void {
+    this.turn = turn;
+  }
+
+  private writesBefore: (() => EarlierWrites | undefined) | undefined;
+
+  /** @internal Reads from the server wait for `writes`, those other clients made before them. */
+  readAfter(writes: () => EarlierWrites | undefined): void {
+    this.writesBefore = writes;
+  }
+
+  /**
+   * @internal The writes a read that starts now with `options` waits for:
+   * `null` when there are none, `undefined` when this client never waits.
+   */
+  earlierWrites(
+    options?: Pick<InternalQueryExecutionOptions, "tier" | "firstLoadRemoteWaitMs">,
+  ): EarlierWrites | null | undefined {
+    if (!this.writesBefore) return undefined;
+    const { tier, firstLoadRemoteWaitMs = 0 } = this.normalizeQueryExecutionOptions(options);
+    const waits = tier === ReadTier.Remote || (tier !== "local-only" && firstLoadRemoteWaitMs > 0);
+    return (waits && this.writesBefore()) || null;
+  }
+
+  /** Waits for `earlier`, and returns `options` with what is left of their time limit. */
+  private async afterWrites(
+    earlier: EarlierWrites,
+    options: ResolvedInternalQueryExecutionOptions,
+    signal?: AbortSignal,
+  ): Promise<ResolvedInternalQueryExecutionOptions> {
+    const { tier, firstLoadRemoteWaitMs } = options;
+    if (tier === ReadTier.Remote || firstLoadRemoteWaitMs === undefined) {
+      await earlier.answered({ signal });
+      return options;
+    }
+    const started = Date.now();
+    await earlier.answered({ signal, withinMs: firstLoadRemoteWaitMs });
+    const left = Math.max(0, firstLoadRemoteWaitMs - (Date.now() - started));
+    return { ...options, firstLoadRemoteWaitMs: left };
+  }
+
+  /** @internal Whether transaction `id` is open: neither committed nor rolled back. */
+  hasOpenTransaction(id: OpenTransactionId): boolean {
+    const state = this.transactionPreparations.get(id);
+    return state !== undefined && !state.committing;
+  }
+
+  /**
+   * @internal Whether closing this client now would cut off work on it. Its
+   * uploads don't count once the server `ended` its session: they can't end.
+   */
+  busy(ended = false): boolean {
+    if (this.reads > 0 || this.working()) return true;
+    return !ended && (this.runtime.streaming?.() === true || this.uploading());
+  }
+
+  private working(): boolean {
+    return (
+      this.serverReads > 0 ||
+      this.activeSubscriptionReleases.size > 0 ||
+      this.transactionPreparations.size > 0
+    );
+  }
+
+  private uploading(): boolean {
+    return (this.runtime.uploadStatus?.().pending ?? 0) > 0;
+  }
+
+  /** @internal The work the connection carries now that is hardest to interrupt. */
+  carries(ended = false): "writes" | "live reads" | "reads" | "nothing" {
+    if (
+      this.transactionPreparations.size > 0 ||
+      (!ended && (this.runtime.streaming?.() || this.uploading()))
+    )
+      return "writes";
+    if (this.activeSubscriptionReleases.size > 0) return "live reads";
+    return this.admittedReads > 0 ? "reads" : "nothing";
+  }
+
+  private turnFor(
+    { tier, firstLoadRemoteWaitMs }: ResolvedQueryExecutionOptions,
+    live?: AbortSignal,
+  ): Promise<void> | undefined {
+    if (!this.turn || tier === "local-only") return undefined;
+    if (tier === ReadTier.Remote || firstLoadRemoteWaitMs !== undefined)
+      return this.turn.admission({ signal: live });
+    // It shows local data at once: a live one still follows the server.
+    if (live) return this.turn.admission({ signal: live, patient: true });
+    this.turn.request(false);
+    return undefined;
+  }
+
+  private async inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const earlier = this.writesBefore?.();
+    if (!this.turn && !earlier) return work();
+    const ended = this.readingFromServer();
+    try {
+      await this.turn?.admission();
+      await earlier?.answered({});
+      this.admittedReads++;
+      try {
+        return await work();
+      } finally {
+        this.admittedReads--;
+      }
+    } finally {
+      ended();
+    }
+  }
+
+  /**
+   * @internal Shut down a client whose every write the server decided:
+   * waits on those writes still answer, with `refused` for those it refused.
+   * `forgotten`: it refused more, so one not among them has no known answer.
+   */
+  async retire(refused: ReadonlyMap<TxId, Error>, forgotten = false): Promise<void> {
+    this.refusedWrites = refused;
+    this.refusalsForgotten = forgotten;
+    await this.shutdown();
+  }
 
   /**
    * @internal Whether work on this client needs its server now: a live
@@ -1423,12 +1597,7 @@ export class JazzClient {
    * demand (`vercel()`) reconnects only while this holds.
    */
   needsServer(): boolean {
-    return (
-      this.serverReads > 0 ||
-      this.activeSubscriptionReleases.size > 0 ||
-      this.transactionPreparations.size > 0 ||
-      (this.runtime.uploadStatus?.().pending ?? 0) > 0
-    );
+    return this.working() || this.uploading();
   }
 
   /**
@@ -1470,6 +1639,7 @@ export class JazzClient {
   }
 
   private releaseSubscription(handle: number): void {
+    this.subscriptionEnds.delete(handle);
     const release = this.activeSubscriptionReleases.get(handle);
     // Subscription ids are opaque facade results. Once their owner is gone,
     // duplicate public calls are intentionally no-ops rather than raw native
@@ -1538,7 +1708,8 @@ export class JazzClient {
       // named only in the server's message.
       const reason = authFailureReasonOf(rawReason, message);
       this.handleCredentialRefusal(reason);
-      onAuthFailure?.(reason);
+      if (message === undefined) onAuthFailure?.(reason);
+      else onAuthFailure?.(reason, message);
     });
     const onAuthRestored = runtimeOptions?.onAuthRestored;
     if (onAuthRestored) this.runtime.onAuthRestored?.(onAuthRestored);
@@ -1670,8 +1841,18 @@ export class JazzClient {
     txId: T,
     writer?: { session?: Session; attribution?: string },
   ): T {
-    // A committed write is on its way to the server.
-    this.serverDemanded();
+    if (this.refusedWrites) {
+      if (typeof txId === "string") this.lateWrites.add(txId);
+      else
+        txId.then(
+          (committed) => this.lateWrites.add(committed),
+          () => undefined,
+        );
+    } else {
+      // A committed write is on its way to the server.
+      this.serverDemanded();
+      this.turn?.request(true);
+    }
     const observer = this.committedWriteObserver;
     if (!observer) return txId;
     const session = writer?.session;
@@ -2335,14 +2516,31 @@ export class JazzClient {
     const sessionJson = effectiveSession
       ? JSON.stringify(serializeRuntimeSession(effectiveSession))
       : undefined;
-    const optionsJson = encodeQueryExecutionOptions(normalizedOptions);
-    const results = await this.runtime.query(
-      query,
-      sessionJson,
-      normalizedOptions.tier,
-      optionsJson,
-    );
-    return results as Row[];
+    let optionsJson = encodeQueryExecutionOptions(normalizedOptions);
+    this.reads++;
+    try {
+      const earlier = options?.after === undefined ? this.earlierWrites(options) : options.after;
+      const turn = this.turnFor(normalizedOptions);
+      if (turn) await turn;
+      this.admittedReads++;
+      try {
+        if (earlier)
+          optionsJson = encodeQueryExecutionOptions(
+            await this.afterWrites(earlier, normalizedOptions),
+          );
+        const results = await this.runtime.query(
+          query,
+          sessionJson,
+          normalizedOptions.tier,
+          optionsJson,
+        );
+        return results as Row[];
+      } finally {
+        this.admittedReads--;
+      }
+    } finally {
+      this.reads--;
+    }
   }
 
   /**
@@ -2525,12 +2723,13 @@ export class JazzClient {
     values: InsertValues,
     session?: Session,
   ): Promise<PermissionAdvice> {
-    return (
-      this.runtime.requestInsertPermissionAdvice?.(
-        table,
-        values,
-        session ?? this.resolvedSession ?? undefined,
-      ) ?? Promise.resolve("unknown")
+    return this.inTurn(
+      () =>
+        this.runtime.requestInsertPermissionAdvice?.(
+          table,
+          values,
+          session ?? this.resolvedSession ?? undefined,
+        ) ?? Promise.resolve("unknown"),
     );
   }
 
@@ -2547,12 +2746,13 @@ export class JazzClient {
     objectId: string,
     session?: Session,
   ): Promise<PermissionAdvice> {
-    return (
-      this.runtime.requestReadPermissionAdvice?.(
-        table,
-        objectId,
-        session ?? this.resolvedSession ?? undefined,
-      ) ?? Promise.resolve("unknown")
+    return this.inTurn(
+      () =>
+        this.runtime.requestReadPermissionAdvice?.(
+          table,
+          objectId,
+          session ?? this.resolvedSession ?? undefined,
+        ) ?? Promise.resolve("unknown"),
     );
   }
 
@@ -2562,13 +2762,14 @@ export class JazzClient {
     values: Record<string, Value>,
     session?: Session,
   ): Promise<PermissionAdvice> {
-    return (
-      this.runtime.requestUpdatePermissionAdvice?.(
-        table,
-        objectId,
-        values,
-        session ?? this.resolvedSession ?? undefined,
-      ) ?? Promise.resolve("unknown")
+    return this.inTurn(
+      () =>
+        this.runtime.requestUpdatePermissionAdvice?.(
+          table,
+          objectId,
+          values,
+          session ?? this.resolvedSession ?? undefined,
+        ) ?? Promise.resolve("unknown"),
     );
   }
 
@@ -2577,12 +2778,13 @@ export class JazzClient {
     objectId: string,
     session?: Session,
   ): Promise<PermissionAdvice> {
-    return (
-      this.runtime.requestDeletePermissionAdvice?.(
-        table,
-        objectId,
-        session ?? this.resolvedSession ?? undefined,
-      ) ?? Promise.resolve("unknown")
+    return this.inTurn(
+      () =>
+        this.runtime.requestDeletePermissionAdvice?.(
+          table,
+          objectId,
+          session ?? this.resolvedSession ?? undefined,
+        ) ?? Promise.resolve("unknown"),
     );
   }
 
@@ -2640,11 +2842,21 @@ export class JazzClient {
       : undefined;
     const optionsJson = encodeQueryExecutionOptions(normalizedOptions);
 
+    const earlier = this.earlierWrites(options) ?? undefined;
+    const ended = this.turn || earlier ? new AbortController() : undefined;
+    let begin!: () => void;
+    const begun = new Promise<void>((resolve) => (begin = resolve));
+    let turn: Promise<void> | undefined;
     const handle = this.runtime.createSubscription(
       query,
       sessionJson,
       normalizedOptions.tier,
       optionsJson,
+      earlier &&
+        begun
+          .then(() => turn)
+          .then(() => this.afterWrites(earlier, normalizedOptions, ended!.signal))
+          .then(encodeQueryExecutionOptions),
     );
 
     let terminal = false;
@@ -2652,6 +2864,7 @@ export class JazzClient {
     const releaseNativeHandle = () => {
       if (nativeHandleReleased) return;
       nativeHandleReleased = true;
+      ended?.abort();
       if (this.activeSubscriptionReleases.get(handle) === releaseSubscription) {
         this.activeSubscriptionReleases.delete(handle);
       }
@@ -2667,6 +2880,7 @@ export class JazzClient {
     const terminate = (error: Error, unsubscribe: boolean) => {
       if (terminal) return;
       terminal = true;
+      this.subscriptionEnds.delete(handle);
       if (unsubscribe) this.releaseSubscription(handle);
       if (!onError) {
         console.error("Unhandled Jazz subscription error", error);
@@ -2703,6 +2917,12 @@ export class JazzClient {
       this.releaseSubscription(handle);
       throw error;
     }
+    if (ended && !terminal) {
+      turn = this.turnFor(normalizedOptions, ended.signal);
+      turn?.catch((error) => terminate(toError(error), true));
+    }
+    begin();
+    if (!terminal) this.subscriptionEnds.set(handle, (error) => terminate(error, true));
 
     return handle;
   }
@@ -2757,6 +2977,17 @@ export class JazzClient {
     timeoutMs?: number,
   ): Promise<void> {
     validateWriteWaitTimeout(timeoutMs);
+    if (this.refusedWrites) {
+      const committed = await txId;
+      const refused = this.refusedWrites.get(committed);
+      if (refused) throw refused;
+      if (this.lateWrites.has(committed))
+        throw new Error("The write didn't reach the server: its connection had closed");
+      if (this.refusalsForgotten)
+        throw new Error("Whether the server accepted this write is no longer known: wait sooner");
+      await ready;
+      return;
+    }
     // A timeout ends the wait here and in the runtime, so an abandoned wait
     // leaves no runtime work behind.
     const control = new AbortController();
@@ -2784,6 +3015,7 @@ export class JazzClient {
       await Promise.race([Promise.all([ready, completion]), ended]);
     } catch (error) {
       if (control.signal.aborted && error === control.signal.reason) throw error;
+      if (this.turn) this.reportedWrites.add(await txId);
       throw this.normalizeTransactionWaitError(error);
     } finally {
       clearTimeout(timer);

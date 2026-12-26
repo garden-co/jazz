@@ -1,6 +1,7 @@
 import { installNodeEngine } from "../backend/node-native.js";
 import { createJazzContext, type JazzContext } from "../backend/create-jazz-context.js";
 import { Db } from "../runtime/db.js";
+import { nativeCoreErrorCode } from "../runtime/native-runtime/native-error-code.js";
 import { localFirstAccountId } from "../accounts/local-first.js";
 import { createHash } from "node:crypto";
 import { mintLocalFirstTokenFromSeed } from "../runtime/local-first-token.js";
@@ -87,7 +88,8 @@ export async function settlePolicySeedForSessionReads<T>(write: SeedWrite<T>): P
 export type TestDb = Db & {
   /**
    * Assert that the callback does not throw while staging its write locally.
-   * Write operations performed inside the callback are not persisted.
+   * Write operations performed inside the callback are not persisted. It may
+   * run twice, when it updates a seeded row this session hasn't read.
    */
   expectAllowed(callback: TestDbMethodCallback): void;
 
@@ -167,18 +169,30 @@ function throwUnlessDenial(error: unknown): void {
   throw error;
 }
 
-function asTestDb(db: Db, expect: ExpectLike): TestDb {
+function asTestDb(db: Db, seededBy: Db, expect: ExpectLike): TestDb {
   const testDb = db as TestDb;
+  const stage = (on: Db, callback: TestDbMethodCallback) => {
+    const tx = on.beginTransaction();
+    try {
+      callback(tx as unknown as Db);
+    } finally {
+      tx.rollback();
+    }
+  };
 
   Object.defineProperties(testDb, {
     expectAllowed: {
       value: (callback: TestDbMethodCallback) => {
-        const tx = db.beginTransaction();
-        try {
-          expect(() => callback(tx as unknown as Db)).not.toThrow();
-        } finally {
-          tx.rollback();
-        }
+        expect(() => {
+          try {
+            stage(db, callback);
+          } catch (error) {
+            // The session's own store holds only what it read or wrote. A
+            // seeded row is in the store that seeded it.
+            if (nativeCoreErrorCode(error) !== "not_observed") throw error;
+            stage(seededBy, callback);
+          }
+        }).not.toThrow();
       },
     },
     expectDenied: {
@@ -234,7 +248,7 @@ export class PolicyTestApp {
    */
   as(session: PolicyTestSession): TestDb {
     const db = this.jazzContext.forSession(this.policySession(session));
-    return asTestDb(db, this.expect);
+    return asTestDb(db, this.jazzContext.asBackend(), this.expect);
   }
 
   /**

@@ -269,6 +269,8 @@ export type DbConfig = {
    * can set its own with `backlogRows`.
    */
   subscriptionBacklogRows?: number;
+  /** @internal See {@link AppContext.localFirstWaitsMs}. */
+  localFirstWaitsMs?: number;
 } & (
   | {
       /** Local-first auth via a local seed. */
@@ -388,7 +390,7 @@ export interface AsOfRow<T> {
   asOf: Date;
 }
 
-type InternalDbQueryOptions = Omit<QueryOptions, "tier"> & {
+export type InternalDbQueryOptions = Omit<QueryOptions, "tier"> & {
   tier?: InternalQueryExecutionOptions["tier"];
   visibility?: InternalQueryExecutionOptions["visibility"];
   asOfMs?: number;
@@ -1614,8 +1616,10 @@ const LOAD_ROW_WAIT_MS = 10_000;
  * replica holds it before a write stages against it. The read waits for the
  * server at most {@link LOAD_ROW_WAIT_MS}: offline, it finds no row and the
  * update fails instead of hanging, with the writes queued behind it.
+ *
+ * @internal
  */
-function loadRow(
+export function loadRow(
   client: JazzClient,
   table: TableProxy<any, any>,
   id: string,
@@ -2642,7 +2646,8 @@ export type DbPhase = "open" | "closing" | "closed";
 
 export class Db {
   private config: DbConfig;
-  private readonly runtimeSource: AnyRuntimeSource;
+  /** @internal */
+  protected runtimeSource: AnyRuntimeSource;
   private readonly authStateStore;
   private connection: ConnectionManager;
   private _localFirstSecret: string | null = null;
@@ -2662,8 +2667,8 @@ export class Db {
   private teardown: Promise<void> | null = null;
   /** Set once the session that owned this Db moved on to another one. */
   private replaced: DbReplacedError | null = null;
-  /** Ends each live subscription with a terminal error. */
-  private readonly liveSubscriptionEnders = new Set<(error: Error) => void>();
+  /** Ends each live subscription: with a terminal error, or without one quietly. */
+  private readonly liveSubscriptionEnders = new Set<(error?: Error) => void>();
   /** The Db this one hands its work to after the local-first upgrade. */
   private successor: Db | null = null;
   /** Queries and listeners that move to the successor with the upgrade. */
@@ -4833,8 +4838,7 @@ export class Db {
    * A client returns only the rows the server's answer lists. It refuses,
    * with an error naming https://github.com/garden-co/jazz/issues/6702, a
    * read that includes or nests related rows, filters through another table,
-   * aggregates or flat-joins, or is made for another user
-   * (`client.forUser()`), and one its server is too old to answer. A Db
+   * aggregates or flat-joins, and one its server is too old to answer. A Db
    * with no server (`serverUrl`) refuses every read of the past.
    *
    * @param asOf A `Date`, or Unix milliseconds.
@@ -4918,6 +4922,8 @@ export class Db {
     encryptionDeadline?: number,
   ): Promise<T[]> {
     const client = this.getClient(query._schema);
+    // Writes made from here on don't hold it up.
+    const after = client.earlierWrites?.(options);
     const preparation = getOwnerPreparation(client);
     // A write waiting for the local-first client isn't made yet, so this
     // read couldn't see it anyway: it doesn't wait behind it.
@@ -4949,6 +4955,7 @@ export class Db {
       const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
       const prepared = prepareTransformRead(query, builtQuery, outputTable);
       const queryOptions = normalizeQueryOptions(query._schema, builtQuery.table, options);
+      const firstOptions = after === undefined ? queryOptions : { ...queryOptions, after };
       const wasmQuery = translateQuery(builderJson, planningSchema, prepared.physical);
       const usesRelationTraversal = queryUsesRelationTraversal(builtQuery);
       const context = this.getAccessContext();
@@ -4985,12 +4992,12 @@ export class Db {
       await this.ensureReady(effectiveTier === "remote" ? "server" : "runtime");
       const rows =
         context || usesRelationTraversal
-          ? await client.queryInternal(wasmQuery, queryOptions, context?.readSession)
-          : await client.queryInternal(wasmQuery, queryOptions);
+          ? await client.queryInternal(wasmQuery, firstOptions, context?.readSession)
+          : await client.queryInternal(wasmQuery, firstOptions);
       return await finishRead(query, builtQuery, outputTable, prepared, rows, (physical) =>
         client.queryInternal(
           translateQuery(builderJson, planningSchema, physical),
-          queryOptions,
+          after === undefined ? queryOptions : { ...queryOptions, after: null },
           context?.readSession,
         ),
       );
@@ -5143,7 +5150,7 @@ export class Db {
     return handle;
   }
 
-  private subscribeDeltaHere<T extends { id: string }>(
+  protected subscribeDeltaHere<T extends { id: string }>(
     query: QueryBuilder<T>,
     callbacks: DbDeltaSubscriptionCallbacks<T>,
     options?: InternalDbQueryOptions,
@@ -5424,8 +5431,9 @@ export class Db {
     // and public Db.subscribe callers are not required to consume it.
     if (ready) void ready.catch(() => undefined);
     const initialSubscription = createSubscriptionGeneration();
-    const endLive = (error: Error) => {
-      if (activeSubscription !== null) terminalizeSubscription(activeSubscription, error);
+    const endLive = (error?: Error) => {
+      if (!error) unsubscribe();
+      else if (activeSubscription !== null) terminalizeSubscription(activeSubscription, error);
     };
     this.liveSubscriptionEnders.add(endLive);
     // The native maintained stream owns both the opening snapshot and later
@@ -5760,7 +5768,7 @@ export class Db {
       (async () => {
         try {
           await Promise.race([
-            this.runtimeSource.waitForPendingWrites?.(syncAbort.signal) ??
+            this.drainRuntime(syncAbort.signal) ??
               this.connection.waitForPendingWrites({
                 inFlightStreams: this.streamsMayFinish?.signal,
               }),
@@ -5851,8 +5859,23 @@ export class Db {
     try {
       await this.connection.shutdown();
     } finally {
-      await this.runtimeSource.shutdown();
+      await this.closeRuntime();
     }
+  }
+
+  /** @internal How a graceful shutdown waits for this Db's writes, where its source says how. */
+  protected drainRuntime(signal: AbortSignal): Promise<void> | undefined {
+    return this.runtimeSource.waitForPendingWrites?.(signal);
+  }
+
+  /** @internal Let go of the runtime; a backend's user shares theirs with other `Db`s. */
+  protected closeRuntime(): Promise<void> {
+    return this.runtimeSource.shutdown();
+  }
+
+  /** @internal End this Db's live queries, as if each were unsubscribed. */
+  protected endLiveQueries(): void {
+    for (const end of Array.from(this.liveSubscriptionEnders)) end();
   }
 
   private notifyActiveQuerySubscriptionTraceListeners(): void {

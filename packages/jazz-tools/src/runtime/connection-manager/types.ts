@@ -299,7 +299,7 @@ export abstract class ConnectionManager {
     const runtime = this.statusClient?.getRuntime();
     return syncStatus(
       link,
-      runtime?.uploadStatus?.() ?? NO_UPLOADS,
+      this.host.runtimeSource?.uploadStatus?.() ?? runtime?.uploadStatus?.() ?? NO_UPLOADS,
       runtime?.lastLinkFailure?.() ?? null,
     );
   }
@@ -310,6 +310,8 @@ export abstract class ConnectionManager {
    * report): never an empty answer for "unknown".
    */
   pendingUploadRows(table: string): readonly string[] | null {
+    const { runtimeSource } = this.host;
+    if (runtimeSource?.pendingUploadRows) return runtimeSource.pendingUploadRows(table);
     return this.statusClient?.getRuntime()?.pendingUploadRows?.(table) ?? null;
   }
 
@@ -356,11 +358,14 @@ export abstract class ConnectionManager {
 
   /** Follow the current client's runtime while anyone listens. */
   private bindSyncStatus(): void {
+    const { runtimeSource } = this.host;
     const client = this.statusClient;
     if (this.syncStatusBinding || !client || this.syncStatusListeners.size === 0) return;
     const binding = new AbortController();
     this.syncStatusBinding = binding;
-    client.getRuntime().onSyncStatusChange?.(() => this.notifySyncStatus(), binding.signal);
+    const notify = () => this.notifySyncStatus();
+    if (runtimeSource?.onSyncStatusChange) runtimeSource.onSyncStatusChange(notify, binding.signal);
+    else client.getRuntime().onSyncStatusChange?.(notify, binding.signal);
     // The client's arrival may already change the status (a recovered
     // pending write, a transport that is now being requested).
     this.notifySyncStatus();

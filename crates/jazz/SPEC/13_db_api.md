@@ -264,7 +264,13 @@ Product reads have two tiers, `LocalFirst` and `Remote`. `LocalFirst` takes an
 optional server-wait timeout (TypeScript `firstLoadRemoteWaitMs`;
 Rust `JazzClient::query_local_first` / `subscribe_local_first` with a
 `Duration`; host JSON read-option field `first_load_remote_wait_ms`). Zero means plain
-`LocalFirst`; `Remote` ignores the timeout. These are the only product read
+`LocalFirst`; `Remote` ignores the timeout. A `LocalFirst` read that names no
+timeout waits up to 5 s on a backend client's `forUser` handle: it reads through
+a connection and an in-memory store of its own, admitted as that user, which
+start empty and close when unused. A read there from the server, and one on the
+backend's own handle, first waits for the verdicts of the writes the backend's
+other connections made before it, for a bounded time and only while their
+connections are up. These are the only product read
 tiers: the product read options reject every other name, including the
 removed `local-first-unless-empty`, `remote-if-possible` and `edge` tiers and
 the former read aliases `local`, `global` and `core` (write waits keep the

@@ -75,6 +75,7 @@ import { DeploymentError } from "../dev/catalogue-api.js";
 import type { PublicSession, Session } from "../runtime/context.js";
 import {
   backendNeedsServer,
+  backendUserSessionsEnded,
   onBackendServerDemand,
   openHostedClient,
   type BackendClientSession,
@@ -109,6 +110,7 @@ import {
   startTimer,
   withCheckedExpiry,
 } from "./session-expiry.js";
+import { noteEstablished } from "./session-times.js";
 import { NoJazzAccountError } from "./no-account-error.js";
 import {
   deviceAccountSession,
@@ -4477,8 +4479,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
     createClient,
     linkIdentity,
     async sessionFor(request, options) {
+      const asked = Date.now();
       const session = await requestSession(request, options);
-      return session && requestSessionOf(appId, session);
+      if (!session) return null;
+      noteEstablished(session, asked);
+      return requestSessionOf(appId, session);
     },
     async createAccountFor(userId) {
       if (typeof userId !== "string" || userId === "")
@@ -4532,6 +4537,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
         if ((error as { status?: number }).status !== 404) throw error;
         warnNoCoreRevocation();
       }
+      for (const client of linked.keys()) backendUserSessionsEnded(client, identity(userId));
       return ended;
     },
     close() {

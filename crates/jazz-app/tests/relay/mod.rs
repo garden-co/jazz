@@ -20,7 +20,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
-const BACKEND_ISSUER: &str = "jazz:backend";
+pub const BACKEND_ISSUER: &str = "jazz:backend";
 
 #[derive(Clone)]
 struct Backend {
