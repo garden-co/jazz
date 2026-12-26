@@ -1334,8 +1334,11 @@ landed at (`INV-SYNC-56`): its sessions read through it, and it answers them at
 that position, so a session told `Global` earlier could read at a cut without
 its own write. The fate waits, with the rows that ship with it, for the
 `ConnectionSettled` that follows (normally in the same batch), and so does the
-answer to a resend of a commit it settled before a restart. Held fates outlive
-a detach. A link that delivers nothing sends no position, so a relay still
+answer to a resend of a commit it settled before a restart. The upstream's
+answer to one of that session's one-shot reads waits with a held fate it
+covers: a `Remote` read leaves out the session's pending writes, so answered
+first it would miss a write the answer has. Other sessions' reads don't wait.
+Held fates outlive a detach. A link that delivers nothing sends no position, so a relay still
 holding fates after its tick asks the link for one, with an empty one-shot
 read, and asks again after a wait (doubling from 100 ms to 5 s, and to a
 minute once it has held them a minute, when it also logs it once) while the

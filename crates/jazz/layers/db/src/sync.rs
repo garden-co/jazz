@@ -16896,9 +16896,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             }
             // An answer whose left-out rows are owed whole is served once
-            // they arrived.
-            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)))
-                && !client.owes(fetch.upstream);
+            // they arrived. One that covers a commit of the session whose
+            // fate is still held (see [`HeldFate`]) goes with that fate:
+            // told first, the session would leave its own write out of a
+            // Remote read as still pending.
+            let answered = match client.answers.get(&fetch.upstream) {
+                Some(Some(Ok((through, ..)))) => !client
+                    .held_fates
+                    .iter()
+                    .any(|held| held.session == index && held.at <= through.seq),
+                Some(Some(Err(_))) => true,
+                _ => false,
+            } && !client.owes(fetch.upstream);
             let given_up =
                 !fetch.strict && (!can_wait || fetch.until.is_some_and(|until| now >= until));
             if fetch.session != index || !answered && !given_up {
