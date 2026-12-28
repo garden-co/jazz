@@ -1237,16 +1237,7 @@ jobs:
   finalize:
     name: Publish the GitHub release
     needs:
-      [
-        resolve,
-        npm,
-        crates,
-        maven,
-        go,
-        inspector-preflight,
-        inspector-promote,
-        rivet-image-publish,
-      ]
+      [resolve, npm, crates, maven, go, inspector-preflight, inspector-promote, rivet-image-publish]
     if: >-
       ${{ !cancelled() &&
           (needs.rivet-image-publish.result == 'success' || needs.resolve.outputs.mode == 'legacy') &&
