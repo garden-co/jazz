@@ -78,6 +78,14 @@ pub(crate) struct BackgroundSpace {
     pub newer: bool,
 }
 
+impl BackgroundSpace {
+    /// One step for the same space does what `other` was queued for too.
+    pub(crate) fn also(&mut self, other: &Self) {
+        self.held |= other.held;
+        self.newer |= other.newer;
+    }
+}
+
 /// What a pass over a space did, for a space whose members this client
 /// changed (protocol §3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1402,7 +1410,7 @@ impl E2eeClient {
                 // its step over the space resumes this rotation's rest from
                 // what it reads, retrying with a back-off and never giving up.
                 watch.pending_deliveries.remove(space);
-                watch.background_requests.insert(space.clone());
+                watch.background_requests.entry(space.clone()).or_default();
             }
         }
         drop(watch);
@@ -1481,10 +1489,10 @@ impl E2eeClient {
     pub(crate) fn take_background_requests(&self) -> Vec<BackgroundSpace> {
         std::mem::take(&mut self.shared.member_watch.borrow_mut().background_requests)
             .into_iter()
-            .map(|space| BackgroundSpace {
+            .map(|(space, newer)| BackgroundSpace {
                 space,
                 held: true,
-                newer: false,
+                newer,
             })
             .collect()
     }
@@ -1518,7 +1526,7 @@ impl E2eeClient {
             Some(wait) => pending.retry_at = Some(now + wait),
             None => {
                 watch.member_passes.remove(space);
-                watch.background_requests.insert(space.clone());
+                watch.background_requests.entry(space.clone()).or_default();
                 // Whoever waits for the space's added members is told: the
                 // background pass goes on with them.
                 self.shared.added_members.borrow_mut().settle_space(

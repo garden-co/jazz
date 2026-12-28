@@ -706,7 +706,8 @@ impl E2eeHooks for Hooks {
                         .member_watch
                         .borrow_mut()
                         .background_requests
-                        .insert(space.address().clone());
+                        .entry(space.address().clone())
+                        .or_default();
                 }
             }
         }
