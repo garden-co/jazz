@@ -29,12 +29,17 @@ type Config struct {
 	Permissions string `json:"permissions,omitempty"`
 	// ServerURL is the sync server; empty keeps the app local.
 	ServerURL string `json:"serverUrl,omitempty"`
-	// DataDir is where persistent storage lives. An end user's store (or a
+	// DataDir is where the app keeps its data on disk, unless Storage is
+	// StorageMemory. One open app at a time can use a store: another Open of
+	// it is refused (ErrRefused). An end user's store (or a
 	// scoped backend client's) is in DataDir/<account>/, so each user of one
 	// directory has their own; an app without a user refuses a store in
 	// DataDir itself that a signed-in user wrote.
 	DataDir string `json:"dataDir,omitempty"`
-	// Storage is StorageMemory or StoragePersistent (the default).
+	// Storage is StoragePersistent, which needs a DataDir and an AppID, or
+	// StorageMemory. Left empty, it is StoragePersistent with a DataDir and
+	// StorageMemory without. In memory, closing the app loses every write the
+	// server doesn't have yet.
 	Storage Storage `json:"storage,omitempty"`
 	// Computed is the app's implementation of its generated Computed
 	// interface (jazzapp.Open sets it).
@@ -92,6 +97,15 @@ func (c Config) checkTransport() error {
 			": use https:// or wss://, or set AllowPlaintext for a trusted private network"}
 	}
 	return &Error{Kind: KindRefused, Message: "config.ServerURL must be http(s):// or ws(s)://"}
+}
+
+// withStorage is c with the Storage an empty one stands for: jazz-ffi takes
+// a missing "storage" for memory, whatever the dataDir.
+func (c Config) withStorage() Config {
+	if c.Storage == "" && c.DataDir != "" {
+		c.Storage = StoragePersistent
+	}
+	return c
 }
 
 // Storage is where an app keeps its rows.
@@ -218,7 +232,7 @@ func open(ctx context.Context, cfg Config) (*DB, error) {
 		AuthJSON           map[string]any `json:"auth,omitempty"`
 		Environment        string         `json:"environment,omitempty"`
 		AddCreatorAsMember *bool          `json:"addCreatorAsMember,omitempty"`
-	}{cfg, 2, auth, environment, addCreatorAsMember})
+	}{cfg.withStorage(), 2, auth, environment, addCreatorAsMember})
 	if err != nil {
 		return nil, err
 	}
