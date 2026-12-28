@@ -3975,11 +3975,12 @@ pub(crate) struct Session {
     /// Refused targets refresh only when currently readable. A refusal
     /// does not create a read owner or imply an access-loss event.
     refused: BTreeSet<(String, RowUuid, Vec<u8>)>,
-    /// On a relay, rows a one-shot answer shipped at one of this store's
-    /// unsettled versions (by its position), which no watch keeps
-    /// current: each ships again once uploads settle and that version is no
-    /// longer the row's, since a refused write leaves the replica holding a
-    /// version no later answer replaces (SPEC 8 §8.5).
+    /// On a relay, rows shipped at one of this store's unsettled versions
+    /// (by its position): each ships again once uploads settle and that
+    /// version is no longer the row's. No watch need keep it current until
+    /// then: a one-shot answer has none, and one that shipped it may have
+    /// ended. The replica would hold a version no later answer replaces
+    /// (SPEC 8 §8.5).
     unsettled: BTreeMap<(String, RowUuid, Vec<u8>), Pos>,
     /// When (this store's clock, ms) each recent position this session's
     /// one-shot answers settled through was last served to it: a
@@ -4143,6 +4144,38 @@ struct FirstLoadWait {
 }
 
 impl Session {
+    /// Note which of the shipped `images` are unsettled versions
+    /// ([`Self::unsettled`]).
+    fn note_unsettled(&mut self, images: &[Image]) {
+        self.unsettled.extend(images.iter().filter_map(|image| {
+            let row = RowUuid::from_bytes(image.id);
+            let key = (image.table.clone(), row, image.key.clone());
+            (!image.at.accepted()).then_some((key, image.at))
+        }));
+    }
+
+    /// `row` was written and is at `now` (`None`: gone). If the session was
+    /// shipped an unsettled version of it that has settled since, or was
+    /// withdrawn, the row ships again as it is now, accepted or evicted. A
+    /// newer unsettled version waits: the row is written again when that one
+    /// settles, and a read asks for the row anyway.
+    ///
+    /// Whatever replaces a row's version writes the row (a verdict, an
+    /// upstream's image, a withdrawn or resent write, an eviction), so looking
+    /// at the written rows alone misses none.
+    fn reconcile_unsettled(&mut self, row: &RowKey, now: Option<Pos>) {
+        let Some(&shipped) = self.unsettled.get(row) else {
+            return;
+        };
+        match now {
+            Some(now) if !now.accepted() && now >= shipped => {}
+            _ => {
+                self.unsettled.remove(row);
+                self.touched.insert(row.clone());
+            }
+        }
+    }
+
     /// Note that this session was told, at `ms`, that a read was settled
     /// through position `through`.
     fn note_served(&mut self, through: u64, ms: u64) {
@@ -15911,7 +15944,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         if rebase {
             self.rebase(changed, None).await?;
-            self.inner.without_overlay().reconcile_unsettled().await?;
         }
         if !merge_tables.is_empty() {
             let inner = self.inner.without_overlay();
@@ -16631,41 +16663,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 remote.refuse_link(error.clone());
             }
         }
-    }
-
-    /// After uploads settled: rows sessions were shipped at an unsettled
-    /// version that is no longer current here ship again as they are now,
-    /// accepted or evicted (see [`Session::unsettled`]).
-    async fn reconcile_unsettled(&self) -> Result<(), Error> {
-        let count = self.sessions.borrow().len();
-        for index in 0..count {
-            if !self.sessions.borrow()[index].open
-                || self.sessions.borrow()[index].unsettled.is_empty()
-            {
-                continue;
-            }
-            let rows = std::mem::take(&mut self.sessions.borrow_mut()[index].unsettled);
-            let mut still = BTreeMap::new();
-            let mut moved = Vec::new();
-            for ((table, row, key), shipped) in rows {
-                let current = self
-                    .current_image(&table, row, &key)
-                    .await?
-                    .map(|image| image.at)
-                    .filter(|at| !at.accepted());
-                if current != Some(shipped) {
-                    moved.push((table.clone(), row, key.clone()));
-                }
-                // Shipped again below while still unsettled: tracked anew.
-                if let Some(current) = current {
-                    still.insert((table, row, key), current);
-                }
-            }
-            let session = &mut self.sessions.borrow_mut()[index];
-            session.unsettled = still;
-            session.touched.extend(moved);
-        }
-        Ok(())
     }
 
     /// Drop the upstream link: reads stop waiting, writes queue.
@@ -18680,6 +18677,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             composite_sets.insert(table, sets);
         }
         let mut written_keys: Vec<((String, RowUuid, Vec<u8>), Vec<u64>)> = Vec::new();
+        // Where each written row is now, for the sessions that may hold an
+        // unsettled version of it.
+        let mut now_at: Vec<Option<Pos>> = Vec::new();
         // Gathered before anything is fanned out: if that fails, the rows
         // go back for the next tick rather than being lost to every
         // session.
@@ -18690,10 +18690,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     "id".to_owned(),
                     watch_key(&Sql::Blob(row.0.as_bytes().to_vec())),
                 ))];
-                if let Some(image) = inner.current_image(table, *row, key).await? {
+                let image = inner.current_image(table, *row, key).await?;
+                if let Some(image) = &image {
                     let sets = &composite_sets[table.as_str()];
-                    keys.extend(inner.image_watch_keys(table, *row, &image, sets).await?);
+                    keys.extend(inner.image_watch_keys(table, *row, image, sets).await?);
                 }
+                now_at.push(image.map(|image| image.at));
                 written_keys.push(((table.clone(), *row, key.clone()), keys));
             }
             Ok::<(), Error>(())
@@ -18706,6 +18708,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Err(error);
         }
         drop(composite_sets);
+        for session in inner.sessions.borrow_mut().iter_mut() {
+            if !session.open || session.unsettled.is_empty() {
+                continue;
+            }
+            for ((row, _), now) in written_keys.iter().zip(&now_at) {
+                session.reconcile_unsettled(row, *now);
+            }
+        }
+        drop(now_at);
         let written_tables: BTreeSet<&str> = written_keys
             .iter()
             .map(|((table, ..), _)| table.as_str())
@@ -20488,6 +20499,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 for message in &mut out {
                     if let SyncMessage::Rows { images, .. } = message {
                         inner.mark_written(images).await?;
+                        // The watch may end before the version settles.
+                        inner.sessions.borrow_mut()[index].note_unsettled(images);
                     }
                 }
                 // Chunked cells go as deltas over the version of their row the
@@ -21917,11 +21930,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if at.is_none() {
                     session.note_served(through, served);
                 }
-                session.unsettled.extend(images.iter().filter_map(|image| {
-                    let row = RowUuid::from_bytes(image.id);
-                    let key = (image.table.clone(), row, image.key.clone());
-                    (!image.at.accepted()).then_some((key, image.at))
-                }));
+                session.note_unsettled(&images);
                 session.outbox.extend(lost);
                 session.outbox.extend(hidden);
                 // Ahead of the rows: the replica files them as history.
