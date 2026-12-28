@@ -30,11 +30,27 @@ Leave it out to use the workspace packages after `pnpm build:core`, with
 `--server-bin` pointing at a server built from the workspace
 (`cargo build --release -p jazz-cli --bin jazz-tools`).
 
-`.github/workflows/memory-ceiling.yml` runs it nightly against
-GitHub's latest release and on demand against any version whose GitHub release
-is public (the server comes from there, so a draft can't be measured). It is
-not a CodSpeed workload: the answer is a count of app units from a search that runs
-for up to an hour, not a timed function.
+## The weekly check
+
+`.github/workflows/memory-ceiling.yml` runs `--check` every week against
+GitHub's latest release. Instead of searching for a ceiling, it loads each
+scenario once at the fixed size in the adapter's `check` and compares the most
+memory the server and the client used with the limits there. It fails, and
+opens an issue, when a side is over its limit, when anything times out or
+fails, or when a size wasn't fully measured. **It measures published releases,
+so it finds a problem only after the release that has it.**
+
+The limits are about twice what beta.10 used, not what a tenant may use: they
+are there to notice growth. If a release needs more memory for a good reason,
+raise them in the adapter.
+
+Started by hand, the workflow takes any version whose GitHub release is public
+(the server comes from there, so a draft can't be measured), and `mode: search`
+runs the search described below. On 2.0.0-beta.10 the search found no ceiling
+in 70 minutes: with 7,065 labels the server peaked at 46 MiB, and with 985,518
+releases in one label at 118 MiB, of 1 GiB. The client grew by at most 67 MiB
+of 512 MiB. The search is not a CodSpeed workload: its answer is a count of app
+units, not a timed function.
 
 ## Budgets
 
@@ -47,7 +63,7 @@ The server's RSS is what the kernel's OOM killer compares with the pod
 limit, so that is what is measured (sampled every 50 ms, and `VmHWM` for the
 true peak of a fresh process).
 
-## What a run does
+## What a search does
 
 For each scenario the adapter declares:
 
@@ -81,7 +97,9 @@ For each scenario the adapter declares:
 
 `--max-minutes` (120) bounds the whole run: each scenario gets an even share
 of the time left when it starts. A worker request may take at most what is
-left of its scenario's share, and fails as soon as the server exits. The
+left of its scenario's share (at least a minute), and fails as soon as the
+server exits. If time runs out while data is being written, the search ends as
+**Run failed** although no budget was crossed. The
 budgets are measured, not enforced, so a server that exits has crashed: that
 is an error, never a ceiling. A run
 that cannot measure a scenario (a rejected edit, a failed read, a server
@@ -110,6 +128,7 @@ export default {
     labels: {
       unit: "labels",                    // what the ceiling is counted in
       start: 16,                         // first step
+      check: { size: 2093, server: "96MiB", client: "72MiB" }, // the weekly check
       describe: (n) => ({ labels: n, releases: … }), // domain counts at n
       *transactions(from, to) { … },     // growth from n=from to n=to
       signIn: (actor) => [query, …],     // what the app loads first for a user

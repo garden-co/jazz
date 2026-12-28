@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { register } from "node:module";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
+import { checkProblems } from "./check.mjs";
 import { sampleMemory, startServer, startWorker } from "./processes.mjs";
 import { summarizeHeap } from "./pprof.mjs";
 import { fmt, renderSummary } from "./report.mjs";
@@ -43,6 +44,8 @@ const { values: args } = parseArgs({
   options: {
     app: { type: "string" },
     scenario: { type: "string", default: "" },
+    // Measure each scenario once, at its fixed size and against its own limits.
+    check: { type: "boolean", default: false },
     "server-bin": { type: "string" },
     packages: { type: "string" },
     // The default tenant pod limit (garden-co/infra tenant-manager
@@ -68,7 +71,7 @@ const { values: args } = parseArgs({
 
 if (!args.app) {
   console.error(
-    "usage: run.mjs --app <adapter.ts> [--scenario name] [--server-bin path] [--packages node_modules]\n" +
+    "usage: run.mjs --app <adapter.ts> [--check] [--scenario name] [--server-bin path] [--packages node_modules]\n" +
       "       [--server-budget 1GiB] [--client-budget 512MiB] [--growth 1.5] [--out dir]",
   );
   process.exit(2);
@@ -96,7 +99,7 @@ if (!existsSync(serverBin)) {
       "asset of the GitHub release (see README.md).",
   );
 }
-const budgets = {
+const searchBudgets = {
   server: parseBytes(args["server-budget"]),
   client: parseBytes(args["client-budget"]),
 };
@@ -139,6 +142,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function runScenario(name, scenariosLeft) {
   const scenario = adapter.scenarios[name];
+  if (args.check && !scenario.check) throw new Error(`${name} has no fixed size to check`);
+  const budgets = args.check
+    ? {
+        server: parseBytes(scenario.check.server),
+        client: parseBytes(scenario.check.client),
+      }
+    : searchBudgets;
+  const check = args.check ? { size: scenario.check.size, ...budgets } : null;
   const deadline = Date.now() + Math.max(0, runDeadline - Date.now()) / scenariosLeft;
   // A worker request may take at most what is left of this scenario's share
   // (and at least a minute), and fails at once if the server exits.
@@ -401,8 +412,8 @@ async function runScenario(name, scenariosLeft) {
     }));
 
     let scale = 0;
-    let next = Number(args.start ?? scenario.start);
-    while (next <= maxScale) {
+    let next = check?.size ?? Number(args.start ?? scenario.start);
+    while (next <= (check?.size ?? maxScale)) {
       if (Date.now() > deadline) {
         log("time limit reached");
         break;
@@ -456,6 +467,7 @@ async function runScenario(name, scenariosLeft) {
         failure = { at: step.scale, error };
         break;
       }
+      if (check) break;
       // Keep the last data under budget, to bisect from.
       await server.stop();
       rmSync(okDir, { recursive: true, force: true });
@@ -471,7 +483,7 @@ async function runScenario(name, scenariosLeft) {
     // the first over it. Every side starts from its own copy of the last good
     // data, which advances only with that side's under-budget probes, so the
     // data at hand always matches `lo`.
-    if (over) {
+    if (over && !check) {
       // Ingest: the chunk at which the server first crossed is the answer
       // (within a tenth of the step), no re-run needed.
       if (over.over.serverImport) {
@@ -575,6 +587,14 @@ async function runScenario(name, scenariosLeft) {
     writes: args.writes,
     budgets,
     error: failure,
+    check: check && {
+      size: check.size,
+      problems: checkProblems(
+        check,
+        steps.at(-1),
+        failure?.error ?? (over && stepError(over.ingest, over.cold)) ?? null,
+      ),
+    },
     reached:
       over || failure
         ? null
@@ -597,7 +617,7 @@ async function runScenario(name, scenariosLeft) {
           // Sessions of this user the server can absorb, from idle, before
           // retained per-session memory alone crosses the budget.
           sessionsToBudget:
-            steps.at(-1).cold?.churn?.rssPerSession > 0
+            !check && steps.at(-1).cold?.churn?.rssPerSession > 0
               ? Math.floor(
                   (budgets.server - steps.at(-1).cold.serverIdle) /
                     steps.at(-1).cold.churn.rssPerSession,
@@ -615,7 +635,7 @@ async function runScenario(name, scenariosLeft) {
     for (const dir of [dataDir, okDir]) rmSync(dir, { recursive: true, force: true });
   }
   log(
-    `summary: ${JSON.stringify({ firstToCross: summary.firstToCross, ceilings: Object.fromEntries(Object.entries(summary.ceilings).map(([k, v]) => [k, v.units])), reached: summary.reached, error: summary.error?.error ?? null })}`,
+    `summary: ${JSON.stringify({ ...(check && { problems: summary.check.problems }), firstToCross: summary.firstToCross, ceilings: Object.fromEntries(Object.entries(summary.ceilings).map(([k, v]) => [k, v.units])), reached: summary.reached, error: summary.error?.error ?? null })}`,
   );
   return summary;
 }
@@ -624,6 +644,8 @@ const summaries = [];
 for (const [i, name] of scenarioNames.entries()) {
   summaries.push(await runScenario(name, scenarioNames.length - i));
 }
-// A run that could not measure a scenario fails, after writing what it has.
-if (summaries.some((summary) => summary.error)) process.exitCode = 1;
+// A run that could not measure a scenario, or a check that didn't pass, fails
+// after writing what it has.
+if (summaries.some((summary) => summary.error || summary.check?.problems.length))
+  process.exitCode = 1;
 writeFileSync(join(outRoot, "summary.json"), JSON.stringify(summaries, null, 2));

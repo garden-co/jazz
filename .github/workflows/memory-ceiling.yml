@@ -1,13 +1,15 @@
 name: Example memory ceiling
 
-# How much data each example app can hold, in its own units, before the sync
-# server or a client crosses a fixed memory budget. See
-# dev/benchmarks/memory-ceiling/README.md.
+# How much memory the sync server and a client need for an example app's data.
+# See dev/benchmarks/memory-ceiling/README.md.
 #
-# Not CodSpeed: a ceiling is a search that answers in app units (labels,
-# releases), not a timed function, and one run takes up to an hour of
-# growing data, restarting the server and bisecting. It runs nightly and on
-# demand, never per merge.
+# - Weekly: loads fixed sizes, and fails when the server or the client uses more
+#   than the limit the app's adapter sets for that size, when anything times out
+#   or when a size wasn't fully measured. A failure opens (or reopens) an issue.
+#   It measures published releases, so it finds a problem only after a release.
+# - By hand, with `mode: search`: grows the data until a memory budget is
+#   crossed, and answers in the app's own units (labels, releases). Takes over
+#   an hour.
 #
 # It measures shipped builds: the npm release installed as published, the
 # `jazz-tools server` binary from that version's GitHub release (an asset since
@@ -19,9 +21,14 @@ name: Example memory ceiling
 
 on:
   schedule:
-    - cron: "41 2 * * *"
+    - cron: "41 2 * * 1"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "check: the fixed sizes and limits of the weekly run (about 10 minutes). search: grow until a budget below is crossed (over an hour)"
+        type: choice
+        options: [check, search]
+        default: check
       jazz-tools:
         description: "npm version or dist-tag of jazz-tools; its GitHub release must be public, for the server (blank: GitHub's latest release)"
         default: ""
@@ -32,10 +39,10 @@ on:
         description: "Space-separated adapter paths"
         default: examples/big-label/benchmarks/memory-ceiling.ts
       server-budget:
-        description: "Server memory budget (default tenant pod limit)"
+        description: "search only: server memory budget (default tenant pod limit)"
         default: 1GiB
       client-budget:
-        description: "Client memory budget"
+        description: "search only: client memory budget"
         default: 512MiB
 
 permissions:
@@ -53,6 +60,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 180
     env:
+      MODE: ${{ inputs.mode || 'check' }}
       JAZZ_TOOLS_SPEC: ${{ inputs.jazz-tools || '' }}
       JAZZ_NAPI_SPEC: ${{ inputs.jazz-napi || '' }}
       ADAPTERS: ${{ inputs.adapters || 'examples/big-label/benchmarks/memory-ceiling.ts' }}
@@ -93,14 +101,19 @@ jobs:
           # jazz-napi's exports don't include its package.json.
           napi=$(node -p 'JSON.parse(fs.readFileSync("node_modules/jazz-napi/package.json", "utf8")).version')
           echo "jazz-tools $version, jazz-napi $napi" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Find each app's ceiling
+      - name: Measure each app
         run: |
+          # The minutes bound a call that hangs: it times out, which fails.
+          case "$MODE" in
+            search) mode=(--max-minutes 75) ;;
+            *) mode=(--check --max-minutes 40) ;;
+          esac
           for adapter in $ADAPTERS; do
             node dev/benchmarks/memory-ceiling/run.mjs \
               --app "$adapter" \
               --packages "$RUNNER_TEMP/jazz-release/node_modules" \
               --server-bin "$RUNNER_TEMP/jazz-release/jazz-tools-linux-x64" \
-              --max-minutes 75 \
+              "${mode[@]}" \
               --out "$RUNNER_TEMP/memory-ceiling/$(basename "$(dirname "$(dirname "$adapter")")")"
           done
       - name: Summarize
@@ -119,3 +132,34 @@ jobs:
             ${{ runner.temp }}/memory-ceiling/**/*.log
             ${{ runner.temp }}/memory-ceiling/**/*.pb.gz
           retention-days: 30
+
+  report:
+    name: Report a failed weekly run
+    if: ${{ always() && github.event_name == 'schedule' && needs.ceiling.result != 'success' }}
+    needs: ceiling
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # One issue, opened or reopened, as nightly-tests.yml does for its jobs.
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          RESULT: ${{ needs.ceiling.result }}
+        with:
+          script: |
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const marker = "<!-- memory-ceiling:weekly -->";
+            const title = "Weekly memory test failing";
+            const body = `🤖 The weekly memory test of the latest public release ended \`${process.env.RESULT}\`. The run's summary says which version it measured and what failed.\n${marker}\n\n[Run](${url})`;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo,
+              state: "all",
+              per_page: 100,
+            });
+            const existing = issues.find((issue) => issue.body?.includes(marker));
+            if (existing) {
+              await github.rest.issues.update({ ...context.repo, issue_number: existing.number, title, body, state: "open" });
+            } else {
+              await github.rest.issues.create({ ...context.repo, title, body });
+            }
