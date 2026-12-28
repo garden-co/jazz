@@ -306,8 +306,9 @@ pub(crate) struct Ctx<'a> {
     cut_seq_sql: Option<String>,
     /// Compiling a `past` condition: no other may nest in it.
     in_past: bool,
-    /// Whether rules make the rows changed since a snapshot once per
-    /// statement ([`past_once`]).
+    /// Whether rules read past rows in the forms that take less work: those
+    /// changed since a snapshot made once per statement ([`past_once`]), and
+    /// a row's parents by their id ([`Ctx::past_by_id`]).
     past_once: bool,
     /// Whether the storage takes no longer statements than managed storage
     /// ([`STATEMENT_MAX`]), so that one may have to be compiled in another
@@ -569,7 +570,7 @@ fn past_rows_once() -> bool {
 thread_local! {
     static LEFT_OUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static LEFT_OUT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static PAST_FORMS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static PAST_FORMS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
     static COMPILED_AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -584,11 +585,12 @@ pub fn leave_out_past_column(nth: Option<usize>) -> usize {
 }
 
 /// How often a rule read a table as of a snapshot on this thread since the
-/// last call: with the rows changed since made once, and as before that.
+/// last call: with the rows changed since made once, with rows found by their
+/// id, and as before both.
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub fn take_past_forms() -> [usize; 2] {
-    PAST_FORMS.replace([0; 2])
+pub fn take_past_forms() -> [usize; 3] {
+    PAST_FORMS.replace([0; 3])
 }
 
 /// How many statements were compiled again because they were too long
@@ -749,7 +751,7 @@ impl<'a> Ctx<'a> {
         judging: Option<&[&Column]>,
     ) -> String {
         let name = quote(&table.stored);
-        match self.cut_arms(table, columns, cut, judging) {
+        match self.cut_arms(table, columns, cut, judging, false) {
             None => self.unwithheld(table, name),
             Some(CutArms { visible, history }) => {
                 format!("(SELECT {columns} FROM {name} WHERE {visible} UNION ALL {history})")
@@ -762,13 +764,15 @@ impl<'a> Ctx<'a> {
     /// of the history images standing in for rows changed since. `None`
     /// without a cut, when the table is read as it is. `judging` names the
     /// stored columns in `columns` when a rule reads the rows
-    /// ([`Ctx::rule_source`]).
+    /// ([`Ctx::rule_source`]). `by_id` when one row is looked up at a time
+    /// ([`Ctx::past_by_id`]).
     fn cut_arms(
         &mut self,
         table: &Table,
         columns: &str,
         cut: Option<Cut>,
         judging: Option<&[&Column]>,
+        by_id: bool,
     ) -> Option<CutArms> {
         let name = quote(&table.stored);
         let cut = cut?;
@@ -907,14 +911,14 @@ impl<'a> Ctx<'a> {
             )
         };
         const NEWEST: &str = "ORDER BY h2._clock DESC, h2._writer DESC LIMIT 1";
-        // Made once, a row's version is found from the current row and sought
-        // by the whole key. Found from each of its
+        // Reached by its id or made once, a row's version is found from the
+        // current row and sought by the whole key. Found from each of its
         // history rows, a row that changed often would have all its versions
         // gone through, for each of them. So it would where one condition takes
         // both the versions up to the cut and named ones, which are sought
         // apart.
         let once = judging.filter(|_| self.reads_past_once(&cut));
-        let sought = once.is_some();
+        let sought = by_id || once.is_some();
         let version = match h_visible.split_first() {
             Some((settled, named)) if sought && !named.is_empty() => format!(
                 "SELECT * FROM ({} {NEWEST}) UNION ALL {} ORDER BY 1 DESC, 2 DESC LIMIT 1",
@@ -968,7 +972,7 @@ impl<'a> Ctx<'a> {
             columns.push_str(&format!(", {}", quote(&column.stored)));
         }
         let cut = self.cut.clone();
-        self.cut_arms(table, &columns, cut, None)
+        self.cut_arms(table, &columns, cut, None, false)
     }
 
     /// Whether [`Ctx::source`] reads `table`'s stored table itself, not
@@ -1018,21 +1022,11 @@ impl<'a> Ctx<'a> {
         conditions: &[&str],
     ) -> Result<String, Error> {
         if !self.keeps_past_rows() {
-            self.count_form(1);
+            self.count_form(2);
             return self.source(table);
         }
         self.count_form(0);
-        // A condition must name a column at the alias: one left out here is
-        // then an error, where a bare name could mean another table's column.
-        let read = table
-            .stored()
-            .filter(|column| {
-                let named = format!("{alias}.{}", quote(&column.stored));
-                conditions.iter().any(|sql| sql.contains(&named))
-            })
-            .collect::<Vec<_>>();
-        #[cfg(any(test, feature = "testing"))]
-        let read = past_columns_for_test(read, conditions);
+        let read = self.columns_named(table, alias, conditions);
         self.source_of(table, Some(&read))
     }
 
@@ -1053,6 +1047,27 @@ impl<'a> Ctx<'a> {
         let _ = form;
     }
 
+    /// The stored columns of `table` that `conditions` name at `alias`.
+    fn columns_named<'t>(
+        &self,
+        table: &'t Table,
+        alias: &str,
+        conditions: &[&str],
+    ) -> Vec<&'t Column> {
+        // A condition must name a column at the alias: one left out here is
+        // then an error, where a bare name could mean another table's column.
+        let read = table
+            .stored()
+            .filter(|column| {
+                let named = format!("{alias}.{}", quote(&column.stored));
+                conditions.iter().any(|sql| sql.contains(&named))
+            })
+            .collect::<Vec<_>>();
+        #[cfg(any(test, feature = "testing"))]
+        let read = past_columns_for_test(read, conditions);
+        read
+    }
+
     /// Whether [`Ctx::rule_source`] keeps the rows changed since the cut.
     fn keeps_past_rows(&self) -> bool {
         self.cut
@@ -1068,10 +1083,7 @@ impl<'a> Ctx<'a> {
             Some(read) => read.to_vec(),
             None => table.stored().collect(),
         };
-        let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
-        for column in &stored {
-            columns.push_str(&format!(", {}", quote(&column.stored)));
-        }
+        let columns = column_list(&stored);
         let view = self.view.clone().filter(|_| !table.branch_by.is_empty());
         let Some(view) = view else {
             return Ok(self.rows_at(table, &columns, self.cut.clone(), judging));
@@ -1400,8 +1412,7 @@ impl<'a> Ctx<'a> {
     /// managed storage, and may fit when compiled again without making past
     /// rows once ([`Ctx::with_past_once`]).
     pub(crate) fn fits_otherwise(&self, length: usize) -> bool {
-        let again =
-            self.short_statements && length > STATEMENT_MAX && self.past_once && self.cut.is_some();
+        let again = self.short_statements && length > STATEMENT_MAX && self.past_once;
         #[cfg(any(test, feature = "testing"))]
         COMPILED_AGAIN.set(COMPILED_AGAIN.get() + usize::from(again));
         again
@@ -3667,22 +3678,88 @@ impl<'a> Ctx<'a> {
             step.push(self.policy_expr(guard, table, &p, None, session, 0)?);
         }
         let step = and(&step);
-        let steps = self.rule_source(table, &p, &[&parent, &step])?;
-        let cte = format!(
-            "{c}(id, d) AS (SELECT {seed}, 1 UNION SELECT {parent}, {c}.d + 1 FROM {steps} AS {p} \
-             JOIN {c} ON {p}.id = {c}.id WHERE {step})"
-        );
+        let hop = |from: &str| {
+            format!("SELECT {parent}, {c}.d + 1 FROM {from} ON {p}.id = {c}.id WHERE {step}")
+        };
         let base = chain
             .base
             .iter()
             .map(|part| self.policy_expr(part, table, &a, None, session, 0))
             .collect::<Result<Vec<_>, _>>()?;
+        // Known never to hold, as for a claim the reader lacks: said outside
+        // the chain, which SQLite then skips.
+        let never = if base.iter().all(|part| part == "0") {
+            "0 AND "
+        } else {
+            ""
+        };
         let base = or(&base);
+        let live = format!("({a}._state & {STATE_DELETED}) = 0 AND {base}");
+        let steps = self.past_by_id(table, &p, &[&parent, &step]);
+        let last = self.past_by_id(table, &a, &[&base]);
+        let (steps, reached) = match (steps, last) {
+            // SQLite takes the parts of a `UNION ALL` apart and would make the
+            // chain for each. An `EXISTS` around them would make it once, but
+            // nest the rule deeper than the form for any table does. So the
+            // chain looks itself, and a row that passes adds one at no depth,
+            // whose id no row has. That makes five parts, the most managed
+            // storage takes in one statement's `UNION`, whatever the rule.
+            (Some(steps), Some(last)) => {
+                let mut chain = Vec::new();
+                for rows in [&steps.now, &steps.before] {
+                    chain.push(hop(&format!("{c} CROSS JOIN {rows} AS {p}")));
+                }
+                for rows in [&last.now, &last.before] {
+                    chain.push(format!(
+                        "SELECT NULL, -1 FROM {c} CROSS JOIN {rows} AS {a} ON {a}.id = {c}.id \
+                         WHERE {live}"
+                    ));
+                }
+                (chain.join(" UNION "), format!("{c} WHERE {never}{c}.d < 0"))
+            }
+            _ => {
+                let steps = self.rule_source(table, &p, &[&parent, &step])?;
+                let last = self.rule_source(table, &a, &[&base])?;
+                (
+                    hop(&format!("{steps} AS {p} JOIN {c}")),
+                    format!("{last} AS {a} JOIN {c} ON {a}.id = {c}.id WHERE {live}"),
+                )
+            }
+        };
         Ok(format!(
-            "EXISTS (WITH RECURSIVE {cte} SELECT 1 FROM {} AS {a} JOIN {c} ON {a}.id = {c}.id \
-             WHERE ({a}._state & {STATE_DELETED}) = 0 AND {base})",
-            self.rule_source(table, &a, &[&base])?
+            "EXISTS (WITH RECURSIVE {c}(id, d) AS (SELECT {seed}, 1 UNION {steps}) \
+             SELECT 1 FROM {reached})"
         ))
+    }
+
+    /// `table`'s rows as of a past position, for a rule that reaches them by
+    /// their id: a parent chain reads one row per step, so it seeks each
+    /// rather than going through the rows changed since. `None` where it
+    /// reads them as any rule does: as they are, for a write check, or
+    /// through a branch view.
+    ///
+    /// SQLite searches neither part of a `UNION ALL` in a recursive step: it
+    /// makes all of its rows for every step. So each part takes the step by
+    /// itself, joined after the ids (`CROSS JOIN`), or SQLite may go through
+    /// all rows and look for each among the ids.
+    fn past_by_id(&mut self, table: &Table, alias: &str, conditions: &[&str]) -> Option<Past> {
+        let cut = self.cut.clone()?;
+        let past = cut.kind == CutKind::AsOf || self.cut_seq_sql.is_some();
+        if !self.past_once || !past || (self.view.is_some() && !table.branch_by.is_empty()) {
+            return None;
+        }
+        self.count_form(1);
+        let read = self.columns_named(table, alias, conditions);
+        let columns = column_list(&read);
+        let CutArms { visible, history } = self.cut_arms(table, &columns, Some(cut), None, true)?;
+        let now = format!(
+            "SELECT {columns} FROM {} WHERE {visible}",
+            quote(&table.stored)
+        );
+        Some(Past {
+            now: format!("({now})"),
+            before: format!("({history})"),
+        })
     }
 
     // ---- relation IR ----------------------------------------------------
@@ -4601,6 +4678,15 @@ fn literal_type(value: &Value) -> Option<ValueType> {
         }
         _ => return None,
     })
+}
+
+/// A stored table's own columns, then `stored`.
+fn column_list(stored: &[&Column]) -> String {
+    let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
+    for column in stored {
+        columns.push_str(&format!(", {}", quote(&column.stored)));
+    }
+    columns
 }
 
 /// The history arm of [`Ctx::cut_arms`] for a rule, `images` being the
@@ -5838,6 +5924,14 @@ fn recursive_base<'p>(
             guards,
             depth,
         })
+}
+
+/// Rows as of a past position ([`Ctx::past_by_id`]).
+struct Past {
+    /// Those not changed since.
+    now: String,
+    /// The images of those changed since.
+    before: String,
 }
 
 struct ParentChain<'p> {

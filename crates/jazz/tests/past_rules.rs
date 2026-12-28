@@ -8,6 +8,8 @@
 //! - A read that lacks a column its rules name fails, rather than show other
 //!   rows.
 //! - A rule that fits managed storage's limits without that form still does.
+//! - Both hold for rules that follow a row's parents, which find each past
+//!   parent by its id (`Ctx::past_by_id`).
 //! - The work grows with the rows read plus the rows changed, not with their
 //!   product, counted in SQLite's steps.
 
@@ -458,8 +460,9 @@ impl Connected {
 /// What the reads in transactions over connections compared.
 #[derive(Debug, Default)]
 struct Compared {
-    /// Reads whose rules made the changed rows once.
+    /// Reads whose rules made the changed rows once, and found rows by id.
     once: usize,
+    by_id: usize,
     shown: usize,
     refused: BTreeMap<String, usize>,
     /// Reads whose rule reads no table as of the snapshot, so there is one form.
@@ -483,16 +486,16 @@ fn compare_transactions(
                 let rows = with_past_rows_once(once, || connected.read(server, table));
                 (rows, take_past_forms(), take_compiled_again())
             };
-            let (before, [no_once, each], _) = read(false);
-            let (now, [once, _], again) = read(true);
-            assert_eq!(no_once, 0, "{table}: the form before");
+            let (before, [no_once, no_by_id, each], _) = read(false);
+            let (now, [once, by_id, _], again) = read(true);
+            assert_eq!((no_once, no_by_id), (0, 0), "{table}: the form before");
             let what = format!("{table}, user {}", connected.user);
             let refused = before == Err(ErrorCode::Storage);
             if !(cfg!(feature = "durable-object-limits") && refused) {
                 assert_eq!(now, before, "{what}");
             }
             // Both forms were compiled, or the rule has just one.
-            assert_eq!(once > 0, each > 0, "{what}: {once} {each}");
+            assert_eq!(once + by_id > 0, each > 0, "{what}: {once} {by_id} {each}");
             match now {
                 Err(code) => *done.refused.entry(format!("{code:?}")).or_insert(0) += 1,
                 Ok(_) if each == 0 => done.one_form += 1,
@@ -500,6 +503,7 @@ fn compare_transactions(
                 Ok(rows) => {
                     done.shown += rows.len();
                     done.once += usize::from(once > 0);
+                    done.by_id += usize::from(by_id > 0);
                 }
             }
         }
@@ -601,9 +605,9 @@ fn a_transaction_sees_what_its_rules_read_when_it_began() {
         [false, true].map(|once| {
             take_past_forms();
             let read = with_past_rows_once(once, || connected.read(&db, table));
-            let [made_once, each] = take_past_forms();
+            let [made_once, by_id, each] = take_past_forms();
             if read.is_ok() {
-                assert_eq!(made_once > 0, once, "{table}");
+                assert_eq!(made_once + by_id > 0, once, "{table}");
                 assert_eq!(each > 0, !once, "{table}");
             }
             read.map(|read| {
@@ -861,6 +865,27 @@ fn work_schema() -> JazzSchema {
                 ]))
                 .with_history(jazz::tools::HistoryPolicy::All),
             ),
+        )
+        // Folders whose replaced versions are judged each as of its own moment.
+        .table(
+            TableSchemaBuilder::new("shelves")
+                .fk_column("org", "orgs")
+                .nullable_column("name", ColumnType::Text)
+                .nullable_fk_column("parent", "shelves")
+                .policies(read_and_allow_all_writes(PolicyExpr::or(vec![
+                    session_eq("name", &ME),
+                    PolicyExpr::inherits(Operation::Select, "parent"),
+                ]))),
+        )
+        // The same for a claim the reader lacks: no parent can show a row.
+        .table(
+            TableSchemaBuilder::new("cellars")
+                .fk_column("org", "orgs")
+                .nullable_fk_column("parent", "cellars")
+                .policies(read_and_allow_all_writes(PolicyExpr::or(vec![
+                    session_eq("org", &["claims", "org"]),
+                    PolicyExpr::inherits(Operation::Select, "parent"),
+                ]))),
         );
     JazzSchema::new(&builder.build()).unwrap()
 }
@@ -889,14 +914,15 @@ fn steps(table: &str, judged: usize, changed: usize, once: bool) -> (u64, usize)
     }
     for n in 0..judged {
         // Folders in chains of four.
-        let parent = (table == "folders" && n % 4 != 0).then(|| Value::Uuid(id(3, n - 1).0));
+        let parent = (matches!(table, "folders" | "shelves" | "cellars") && n % 4 != 0)
+            .then(|| Value::Uuid(id(3, n - 1).0));
         let cells = BTreeMap::from([org(n % orgs), ("parent".to_owned(), maybe(parent))]);
         insert(&db, table, id(3, n), cells);
     }
     let past = moment();
     for n in 0..changed {
         let (table, row, cells) = match table {
-            "folders" => (table, id(3, n), BTreeMap::from([org(0)])),
+            "folders" | "shelves" | "cellars" => (table, id(3, n), BTreeMap::from([org(0)])),
             _ => ("members", id(2, n), BTreeMap::from([name(USERS - 1)])),
         };
         block_on(db.update(table, row, cells, UpdateOptions::default())).unwrap();
@@ -924,8 +950,15 @@ fn a_rule_goes_through_the_changed_rows_once() {
         ("letters", 1_000, 100, 90_000),
         ("letters", 2_000, 200, 175_000),
         ("folders", 1_000, 0, 300_000),
-        ("folders", 1_000, 100, 460_000),
-        ("folders", 2_000, 200, 920_000),
+        ("folders", 1_000, 100, 315_000),
+        ("folders", 2_000, 200, 630_000),
+        // Making the table's rows for each step up takes 1,600,000 steps for
+        // 100 changed of 1,000.
+        ("shelves", 1_000, 0, 235_000),
+        ("shelves", 1_000, 100, 246_000),
+        ("shelves", 1_000, 200, 258_000),
+        ("shelves", 4_000, 100, 950_000),
+        ("cellars", 1_000, 100, 19_000),
     ];
     for (table, judged, changed, most) in cases {
         let (steps, _) = steps(table, judged, changed, true);
@@ -936,6 +969,13 @@ fn a_rule_goes_through_the_changed_rows_once() {
         );
     }
     assert_eq!(take_compiled_again(), 0);
+    // Finding parents by their id costs little extra while none of them
+    // changed.
+    for table in ["folders", "shelves", "cellars"] {
+        let [before, now] = [false, true].map(|quick| steps(table, 1_000, 0, quick).0);
+        println!("{table}: none changed, {before} steps before, {now} now");
+        assert!(now <= before + before / 5, "{table}: {now}, not {before}");
+    }
     // The form it replaces shows the same rows, for far more work.
     let (each, shown) = steps("tasks", 1_000, 25, false);
     let (once, now) = steps("tasks", 1_000, 25, true);
@@ -1253,7 +1293,7 @@ fn a_frozen_base_names_a_later_write_in_a_transaction() {
         connected.read(&db, "orgs").unwrap();
         take_past_forms();
         let rows = with_past_rows_once(once, || connected.read_in(&db, "pages", &view)).unwrap();
-        let [made_once, each] = take_past_forms();
+        let [made_once, _, each] = take_past_forms();
         assert_eq!((made_once > 0, each > 0), (once, !once));
         let shows = |n: &usize| {
             let row = format!("{:?} ", id(8, *n));
@@ -1513,4 +1553,683 @@ fn settle<T>(server: &Db, client: &Db, read: impl Future<Output = Result<T, Erro
         block_on(server.tick()).unwrap();
     }
     None
+}
+
+/// Folders in folders, shown to who may read the folder above, up to a few or
+/// the default number of steps, some only past folders that meet a condition;
+/// and tasks in them. Shelves are folders on branches.
+fn chain_schema(rng: &mut Rng) -> JazzSchema {
+    let member = || {
+        exists(
+            "members",
+            vec![outer_eq("org", "org"), session_eq("name", &ME)],
+        )
+    };
+    let base = |rng: &mut Rng| match rng.next(4) {
+        0 => session_eq("name", &ME),
+        1 => member(),
+        _ => PolicyExpr::or(vec![session_eq("name", &ME), member()]),
+    };
+    let chain = |rng: &mut Rng, base: PolicyExpr| {
+        let up = match rng.next(3) {
+            0 => PolicyExpr::inherits(Operation::Select, "parent"),
+            _ => PolicyExpr::inherits_with_depth(Operation::Select, "parent", 1 + rng.next(4)),
+        };
+        let rank = jazz::tools::Value::BigInt(rng.next(3) as i64);
+        let open = PolicyExpr::not(PolicyExpr::eq_literal("rank", rank));
+        let up = match rng.next(4) {
+            0 => PolicyExpr::and(vec![open, up]),
+            1 => PolicyExpr::and(vec![PolicyExpr::not(member()), open, up]),
+            _ => up,
+        };
+        PolicyExpr::or(vec![base, up])
+    };
+    let columns = |table: &str, parent: &str| {
+        TableSchemaBuilder::new(table)
+            .nullable_fk_column("org", "orgs")
+            .nullable_fk_column("parent", parent)
+            .nullable_column("name", ColumnType::Text)
+            .column("rank", ColumnType::BigInt)
+    };
+    let own = base(rng);
+    let mut folders = read_and_allow_all_writes(chain(rng, own));
+    match rng.next(4) {
+        0 => folders = folders.with_history(jazz::tools::HistoryPolicy::All),
+        1 => {
+            let own = base(rng);
+            let rule = chain(rng, own);
+            folders = folders.with_history(jazz::tools::HistoryPolicy::Rule(rule));
+        }
+        _ => {}
+    }
+    let own = base(rng);
+    let shelves = read_and_allow_all_writes(chain(rng, own));
+    let task = PolicyExpr::or(vec![
+        session_eq("name", &ME),
+        PolicyExpr::inherits(Operation::Select, "parent"),
+    ]);
+    let builder = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("orgs")
+                .column("name", ColumnType::Text)
+                .policies(allow_all_policies()),
+        )
+        .table(
+            TableSchemaBuilder::new("members")
+                .nullable_fk_column("org", "orgs")
+                .nullable_column("name", ColumnType::Text)
+                .policies(read_and_allow_all_writes(session_eq("name", &ME))),
+        )
+        .table(columns("folders", "folders").policies(folders))
+        .table(columns("tasks", "folders").policies(read_and_allow_all_writes(task)))
+        .table(
+            columns("shelves", "shelves")
+                .column("branch_id", ColumnType::Uuid)
+                .branch_by("branch_id")
+                .policies(shelves),
+        );
+    JazzSchema::new(&builder.build()).unwrap()
+}
+
+/// How often each kind of change was made.
+#[derive(Debug, Default)]
+struct Changes {
+    moved: usize,
+    loops: usize,
+    deleted: usize,
+    restored: usize,
+}
+
+/// One change to a folder, task, membership or shelf: a new one, or another
+/// parent, owner or organization for one there is. Folders are few, so they
+/// change again and again, and their parents make loops.
+fn change(db: &Db, rng: &mut Rng, gone: &mut [bool; FOLDERS], done: &mut Changes) {
+    let name = |rng: &mut Rng| {
+        (rng.next(3) == 0).then(|| Value::String(user(rng.next(USERS)).principal_parts().1))
+    };
+    let org = |rng: &mut Rng| (rng.next(2) == 0).then(|| Value::Uuid(id(1, rng.next(ORGS)).0));
+    let cells = |rng: &mut Rng, parent: Option<usize>, kind: u8| {
+        BTreeMap::from([
+            ("name".to_owned(), maybe(name(rng))),
+            ("org".to_owned(), maybe(org(rng))),
+            ("rank".to_owned(), Value::I64(rng.next(3) as i64)),
+            (
+                "parent".to_owned(),
+                maybe(parent.map(|n| Value::Uuid(id(kind, n).0))),
+            ),
+        ])
+    };
+    let options = |row, target| InsertOptions {
+        row_id: Some(row),
+        target,
+        ..Default::default()
+    };
+    match rng.next(10) {
+        0 => {
+            let member = BTreeMap::from([
+                ("name".to_owned(), maybe(name(rng))),
+                ("org".to_owned(), maybe(org(rng))),
+            ]);
+            block_on(db.update(
+                "members",
+                id(2, rng.next(USERS)),
+                member,
+                Default::default(),
+            ))
+            .unwrap();
+        }
+        1 => {
+            let parent = Some(rng.next(FOLDERS));
+            let task = cells(rng, parent, 3);
+            block_on(db.update("tasks", id(4, rng.next(FOLDERS)), task, Default::default()))
+                .unwrap();
+        }
+        2 | 3 => {
+            let to = on(1 + rng.next(2) as u8);
+            let n = rng.next(SHELVES);
+            let parent = (rng.next(4) > 0).then(|| rng.next(SHELVES));
+            let shelf = cells(rng, parent, 5);
+            let target = ExactWriteTarget::Branch(to.clone());
+            let new = db.insert("shelves", shelf.clone(), options(id(5, n), target));
+            if block_on(new).is_err() {
+                let target = WriteTarget::BranchView {
+                    head: to,
+                    base: None,
+                };
+                if rng.next(4) == 0 {
+                    let options = DeleteOptions {
+                        target,
+                        ..Default::default()
+                    };
+                    let _ = block_on(db.delete("shelves", id(5, n), options));
+                } else {
+                    let options = UpdateOptions {
+                        target,
+                        ..Default::default()
+                    };
+                    let _ = block_on(db.update("shelves", id(5, n), shelf, options));
+                }
+            }
+        }
+        kind => {
+            let n = rng.next(FOLDERS);
+            let row = id(3, n);
+            if gone[n] {
+                block_on(db.restore("folders", row, None, RestoreOptions::default())).unwrap();
+                gone[n] = false;
+                done.restored += 1;
+            } else if kind == 4 {
+                block_on(db.delete("folders", row, DeleteOptions::default())).unwrap();
+                gone[n] = true;
+                done.deleted += 1;
+            } else {
+                // Mostly the folder before it, so that chains get long.
+                let parent = match rng.next(6) {
+                    0 => None,
+                    1 | 2 => Some(rng.next(FOLDERS)),
+                    _ => n.checked_sub(1),
+                };
+                done.moved += 1;
+                done.loops += usize::from(parent.is_some_and(|parent| parent >= n));
+                let folder = cells(rng, parent, 3);
+                block_on(db.update("folders", row, folder, UpdateOptions::default())).unwrap();
+            }
+        }
+    }
+}
+
+const FOLDERS: usize = 24;
+const SHELVES: usize = 8;
+
+#[test]
+fn rules_over_past_parents_show_the_same() {
+    let body = std::thread::Builder::new().stack_size(16 << 20);
+    body.spawn(compare_chains).unwrap().join().unwrap();
+}
+
+fn compare_chains() {
+    let number = |name| std::env::var(name).ok().map(|n| n.parse::<u64>().unwrap());
+    let one = number("JAZZ_SEED");
+    let schemas = number("JAZZ_PAST_RULES_SCHEMAS").unwrap_or(30);
+    let seeds = one.map_or(0..schemas, |seed| seed..seed + 1);
+    let (mut shown, mut hidden, mut in_transaction, mut shelves) = (0, 0, 0, 0);
+    let mut only_by_id = 0;
+    let mut refused = BTreeMap::new();
+    let mut done = Changes::default();
+    let mut connected = Compared::default();
+    for seed in seeds {
+        let mut rng = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        let schema = chain_schema(&mut rng);
+        let db = authority(schema.clone());
+        let device = Device::new(&db, schema.clone());
+        for org in 0..ORGS {
+            let cells = BTreeMap::from([("name".to_owned(), Value::String("org".into()))]);
+            insert(&db, "orgs", id(1, org), cells);
+        }
+        for n in 0..USERS {
+            let member = BTreeMap::from([
+                ("org".to_owned(), maybe(Some(Value::Uuid(id(1, n).0)))),
+                (
+                    "name".to_owned(),
+                    maybe(Some(Value::String(user(n).principal_parts().1))),
+                ),
+            ]);
+            insert(&db, "members", id(2, n), member);
+        }
+        for n in 0..FOLDERS {
+            // Chains of up to twelve, past the default depth, each under one
+            // user's folder.
+            let owner = (n % 12 == 0).then(|| Value::String(user(n / 12).principal_parts().1));
+            let parent = (n % 12 != 0).then(|| Value::Uuid(id(3, n - 1).0));
+            let cells = BTreeMap::from([
+                ("name".to_owned(), maybe(owner)),
+                ("org".to_owned(), maybe(None)),
+                ("rank".to_owned(), Value::I64((n % 5) as i64)),
+                ("parent".to_owned(), maybe(parent)),
+            ]);
+            insert(&db, "folders", id(3, n), cells.clone());
+            let mut task = cells;
+            let parent = Value::Uuid(id(3, n).0);
+            task.insert("parent".to_owned(), maybe(Some(parent)));
+            task.insert("name".to_owned(), maybe(None));
+            insert(&db, "tasks", id(4, n), task);
+        }
+        for n in 0..SHELVES {
+            let owner = (n % 4 == 0).then(|| Value::String(user(n / 4).principal_parts().1));
+            let parent = (n % 4 != 0).then(|| Value::Uuid(id(5, n - 1).0));
+            let cells = BTreeMap::from([
+                ("name".to_owned(), maybe(owner)),
+                ("org".to_owned(), maybe(None)),
+                ("rank".to_owned(), Value::I64(3)),
+                ("parent".to_owned(), maybe(parent)),
+            ]);
+            let options = InsertOptions {
+                row_id: Some(id(5, n)),
+                target: ExactWriteTarget::Branch(on(1 + (n % 2) as u8)),
+                ..Default::default()
+            };
+            block_on(db.insert("shelves", cells, options)).unwrap();
+        }
+        let mut gone = [false; FOLDERS];
+        for _ in 0..20 {
+            change(&db, &mut rng, &mut gone, &mut done);
+        }
+        let past = moment();
+        let transactions = Connected::open(&db, &schema);
+        for connected in &transactions {
+            // Folders of their own, above and below others.
+            for n in 0..3 {
+                let name = Value::String(user(connected.user).principal_parts().1);
+                let parent = Value::Uuid(id(3, rng.next(FOLDERS)).0);
+                let cells = BTreeMap::from([
+                    ("name".to_owned(), maybe((n == 0).then_some(name))),
+                    ("org".to_owned(), maybe(None)),
+                    ("rank".to_owned(), Value::I64(rng.next(3) as i64)),
+                    ("parent".to_owned(), maybe((n > 0).then_some(parent))),
+                ]);
+                connected.insert("folders", id(0x33, n), cells);
+            }
+        }
+        let mut named = Vec::new();
+        for n in 0..60 {
+            change(&db, &mut rng, &mut gone, &mut done);
+            let folder = rng.next(FOLDERS);
+            if n % 10 == 9 && !gone[folder] {
+                // Mostly changed before and after this too.
+                let parent = maybe(Some(Value::Uuid(id(3, rng.next(FOLDERS)).0)));
+                let cells = BTreeMap::from([("parent".to_owned(), parent)]);
+                named.push(device.update(&db, "folders", id(3, folder), cells));
+            }
+        }
+        compare_transactions(&db, &transactions, &["folders", "tasks"], &mut connected);
+        let plain = ["folders", "tasks"].map(|table| (table, None));
+        let branched = [None, Some(BranchViewBase::current(on(2)))].map(|b| ("shelves", Some(b)));
+        for (table, view) in plain.into_iter().chain(branched) {
+            let query = db.prepare_query(&Query::from(table)).unwrap();
+            let options = || {
+                let options = ReadOpts::for_read_tier(ReadTier::LocalOnly);
+                match &view {
+                    Some(base) => options.branch_view(on(1), base.clone()),
+                    None => options,
+                }
+                .as_of(past)
+            };
+            let all = db.all_for_identity(&query, options(), AuthorSubject::SYSTEM);
+            let all = block_on(all).unwrap().len();
+            for reader in 0..USERS {
+                let read = |reading: Reading| {
+                    let rows = block_on(async {
+                        match reading {
+                            Reading::AsOf => {
+                                db.all_for_identity(&query, options(), user(reader)).await
+                            }
+                            Reading::Within => {
+                                let options = within(past, &named);
+                                db.all_for_identity(&query, options, user(reader)).await
+                            }
+                        }
+                    });
+                    let row = |row: &CurrentRow| {
+                        format!("{:?} {:?}", row.row_uuid(), row.cells().collect::<Vec<_>>())
+                    };
+                    rows.map(|rows| rows.iter().map(row).collect::<Vec<_>>())
+                        .map_err(|error| error.code)
+                };
+                let readings: &[_] = match view {
+                    None => &[Reading::AsOf, Reading::Within],
+                    Some(_) => &[Reading::AsOf],
+                };
+                for &reading in readings {
+                    let each = with_past_rows_once(false, || read(reading));
+                    let by_id = with_past_rows_once(true, || read(reading));
+                    if cfg!(feature = "durable-object-limits") && each == Err(ErrorCode::Storage) {
+                        only_by_id += usize::from(by_id.is_ok());
+                    } else {
+                        let what = format!("{table} {view:?}, reader {reader}, {reading:?}");
+                        assert_eq!(by_id, each, "seed {seed}: {what}");
+                    }
+                    match by_id {
+                        Ok(rows) => {
+                            shown += rows.len();
+                            match reading {
+                                Reading::AsOf => hidden += all.saturating_sub(rows.len()),
+                                Reading::Within => in_transaction += rows.len(),
+                            }
+                            if view.is_some() {
+                                shelves += rows.len();
+                            }
+                        }
+                        Err(code) => *refused.entry(format!("{code:?}")).or_insert(0) += 1,
+                    }
+                }
+            }
+        }
+    }
+    let found = format!(
+        "{shown} shown ({in_transaction} in transactions, {shelves} shelves), {hidden} hidden, {done:?}, \
+         {refused:?} refused, {only_by_id} only by id"
+    );
+    println!("{found}");
+    println!("over connections: {connected:?}");
+    assert!(
+        one.is_some() || (in_transaction > 80 && shelves > 20 && hidden > 500 && done.loops > 50),
+        "too little compared: {found}"
+    );
+}
+
+/// The forms that take less work can be longer: a rule that follows parents
+/// names its conditions on the way up twice. Where that takes a statement past
+/// the length managed storage allows, the rule is compiled as before.
+#[cfg(feature = "durable-object-limits")]
+#[test]
+fn a_long_rule_that_follows_parents_keeps_fitting() {
+    let body = std::thread::Builder::new().stack_size(16 << 20);
+    body.spawn(long_chains).unwrap().join().unwrap();
+}
+
+#[cfg(feature = "durable-object-limits")]
+fn long_chains() {
+    let column = |n: usize| format!("{}{n}", "long".repeat(75));
+    let mut fitted = 0;
+    for conditions in (40..).step_by(5) {
+        // Conditions that hold and bind no value.
+        let group = |of: &[usize]| {
+            let empty = |n: &usize| PolicyExpr::IsNull {
+                column: column(n % 4),
+            };
+            PolicyExpr::or(of.iter().map(empty).collect())
+        };
+        let all: Vec<usize> = (0..conditions).collect();
+        let mut up: Vec<_> = all.chunks(20).map(group).collect();
+        up.push(PolicyExpr::inherits(Operation::Select, "parent"));
+        let rule = PolicyExpr::or(vec![session_eq("name", &ME), PolicyExpr::and(up)]);
+        let mut folders = TableSchemaBuilder::new("folders")
+            .nullable_fk_column("parent", "folders")
+            .nullable_column("name", ColumnType::Text);
+        for n in 0..4 {
+            folders = folders.nullable_column(&column(n), ColumnType::Text);
+        }
+        let folders = folders.policies(
+            read_and_allow_all_writes(rule).with_history(jazz::tools::HistoryPolicy::All),
+        );
+        let db = authority(JazzSchema::new(&SchemaBuilder::new().table(folders).build()).unwrap());
+        let folder = |n: usize| {
+            let name = (n == 0).then(|| Value::String(user(0).principal_parts().1));
+            let parent = (n > 0).then(|| Value::Uuid(id(3, n - 1).0));
+            BTreeMap::from([
+                ("name".to_owned(), maybe(name)),
+                ("parent".to_owned(), maybe(parent)),
+            ])
+        };
+        for n in 0..3 {
+            insert(&db, "folders", id(3, n), folder(n));
+        }
+        let past = moment();
+        for n in 0..3 {
+            block_on(db.update("folders", id(3, n), folder(n), Default::default())).unwrap();
+        }
+        let query = db.prepare_query(&Query::from("folders")).unwrap();
+        let [before, now] = [false, true].map(|by_id| {
+            with_past_rows_once(by_id, || {
+                let options = ReadOpts::for_read_tier(ReadTier::LocalOnly).as_of(past);
+                let rows = block_on(db.all_for_identity(&query, options, user(0)));
+                rows.map(|rows| rows.len()).map_err(|error| error.code)
+            })
+        });
+        if before.is_err() {
+            break;
+        }
+        assert_eq!((before, now), (Ok(3), Ok(3)), "{conditions} conditions");
+        fitted = conditions;
+    }
+    assert!(fitted > 40, "a rule that fits was not among them");
+    println!("{fitted} conditions fit");
+}
+
+/// Managed storage limits how long and how deep a statement is, and how many
+/// values it takes. A rule that follows parents and fits all three where past
+/// rows are read as for any table still does where they are found by their id:
+/// every combination of [`Large`], in growing sizes until none fits.
+/// `JAZZ_PAST_RULES_SCHEMAS` is how many of them (default 8), `JAZZ_SEED` picks
+/// one.
+#[cfg(feature = "durable-object-limits")]
+#[test]
+fn a_large_rule_that_follows_parents_keeps_fitting() {
+    let number = |name| {
+        std::env::var(name)
+            .ok()
+            .map(|n| n.parse::<usize>().unwrap())
+    };
+    let some = number("JAZZ_PAST_RULES_SCHEMAS").unwrap_or(8).min(LARGE);
+    let chosen: Vec<_> = match number("JAZZ_SEED") {
+        Some(one) => vec![one % LARGE],
+        // Prime to their number, so that they come from all over.
+        None => (0..some).map(|n| n * 101 % LARGE).collect(),
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Fitted::default());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let worker = std::thread::Builder::new().stack_size(64 << 20);
+            let work = || {
+                while let Some(n) =
+                    chosen.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    large_chains(&Large::nth(*n), &done);
+                }
+            };
+            worker.spawn_scoped(scope, work).unwrap();
+        }
+    });
+    let done = done.into_inner().unwrap();
+    println!("{done:?}");
+    if chosen.len() >= 8 {
+        assert!(done.fit > 200 && done.by_id > 200, "{done:?}");
+        assert!(done.limits.len() > 1, "{done:?}");
+    }
+}
+
+/// What a rule that follows parents is made of, for each size.
+#[cfg(feature = "durable-object-limits")]
+#[derive(Debug)]
+struct Large {
+    /// Which of the [`LARGE`] it is, for `JAZZ_SEED`.
+    n: usize,
+    /// Conditions on a column being set, unset or equal to a value, or that
+    /// the reader is a member.
+    condition: usize,
+    /// All of them, any, by turns inside each other, in groups, or negated.
+    joined: usize,
+    /// Before the parent's rule, beside it as ways in, or both.
+    place: usize,
+    long_names: bool,
+    /// Whether the history rule shows everything, not the default.
+    all_history: bool,
+}
+
+#[cfg(feature = "durable-object-limits")]
+const LARGE: usize = 4 * 5 * 3 * 2 * 2;
+
+/// How many reads fitted before, and of these by id, too long for that, and
+/// how many fit only now; what the ones that no longer fitted ran into.
+#[cfg(feature = "durable-object-limits")]
+#[derive(Debug, Default)]
+struct Fitted {
+    fit: usize,
+    by_id: usize,
+    fell_back: usize,
+    only_now: usize,
+    limits: BTreeMap<String, usize>,
+}
+
+#[cfg(feature = "durable-object-limits")]
+impl Large {
+    fn nth(n: usize) -> Self {
+        Self {
+            n,
+            condition: n % 4,
+            joined: n / 4 % 5,
+            place: n / 20 % 3,
+            long_names: n / 60 % 2 == 1,
+            all_history: n / 120 == 1,
+        }
+    }
+
+    fn column(&self, n: usize) -> String {
+        let long = if self.long_names { "long" } else { "" };
+        format!("c{}{}", long.repeat(30), n % 8)
+    }
+
+    fn rule(&self, size: usize) -> PolicyExpr {
+        let one = |n: usize| {
+            let column = self.column(n);
+            match self.condition {
+                0 => PolicyExpr::IsNotNull { column },
+                1 => PolicyExpr::not(PolicyExpr::IsNull { column }),
+                2 => {
+                    let value = jazz::tools::Value::Text(format!("set{}", n % 2));
+                    PolicyExpr::eq_literal(column, value)
+                }
+                _ => exists(
+                    "members",
+                    vec![outer_eq("org", "org"), session_eq("name", &ME)],
+                ),
+            }
+        };
+        let conditions = || match self.joined {
+            0 => PolicyExpr::and((0..size).map(one).collect()),
+            1 => PolicyExpr::or((0..size).map(one).collect()),
+            2 => (1..size).fold(one(0), |inner, n| match n % 2 {
+                0 => PolicyExpr::and(vec![inner, one(n)]),
+                _ => PolicyExpr::or(vec![inner, one(n)]),
+            }),
+            3 => {
+                let all: Vec<_> = (0..size).collect();
+                let any = |of: &[usize]| PolicyExpr::or(of.iter().map(|n| one(*n)).collect());
+                PolicyExpr::and(all.chunks(4).map(any).collect())
+            }
+            _ => (1..size).fold(one(0), |inner, n| {
+                PolicyExpr::not(PolicyExpr::and(vec![inner, one(n)]))
+            }),
+        };
+        let up = PolicyExpr::inherits(Operation::Select, "parent");
+        let mut ways = vec![session_eq("name", &ME)];
+        if self.place > 0 {
+            ways.push(conditions());
+        }
+        ways.push(match self.place {
+            1 => up,
+            _ => PolicyExpr::and(vec![conditions(), up]),
+        });
+        PolicyExpr::or(ways)
+    }
+
+    fn schema(&self, size: usize) -> JazzSchema {
+        let mut folders = TableSchemaBuilder::new("folders")
+            .column("org", ColumnType::BigInt)
+            .column("name", ColumnType::Text)
+            .nullable_fk_column("parent", "folders");
+        for n in 0..8 {
+            folders = folders.nullable_column(&self.column(n), ColumnType::Text);
+        }
+        let mut policies = read_and_allow_all_writes(self.rule(size));
+        if self.all_history {
+            policies = policies.with_history(jazz::tools::HistoryPolicy::All);
+        }
+        let members = TableSchemaBuilder::new("members")
+            .column("org", ColumnType::BigInt)
+            .column("name", ColumnType::Text);
+        let orgs = TableSchemaBuilder::new("orgs").column("name", ColumnType::Text);
+        let builder = SchemaBuilder::new()
+            .table(orgs.policies(allow_all_policies()))
+            .table(members.policies(allow_all_policies()))
+            .table(folders.policies(policies));
+        JazzSchema::new(&builder.build()).unwrap()
+    }
+}
+
+#[cfg(feature = "durable-object-limits")]
+fn large_chains(large: &Large, done: &std::sync::Mutex<Fitted>) {
+    // A schema keeps each combination of ways into such groups as a rule of its
+    // own: 4,096 of them at this size, and four times as many a group later.
+    let most = match (large.condition, large.joined) {
+        (3, 3) => 24,
+        _ => 200,
+    };
+    for size in 1..=most {
+        let schema = large.schema(size);
+        let db = authority(schema.clone());
+        let name = |n: usize| {
+            let name = Value::String(user(n).principal_parts().1);
+            ("name".to_owned(), name)
+        };
+        let org = || ("org".to_owned(), Value::I64(1));
+        insert(&db, "members", id(2, 0), BTreeMap::from([org(), name(0)]));
+        // Two chains, the first below the user's folder.
+        for n in 0..6 {
+            let parent = (n > 1).then(|| Value::Uuid(id(3, n - 2).0));
+            let mut cells = BTreeMap::from([org(), name(usize::from(n > 0))]);
+            cells.insert("parent".to_owned(), maybe(parent));
+            for n in 0..8 {
+                let set = maybe(Some(Value::String(format!("set{}", n % 2))));
+                cells.insert(large.column(n), set);
+            }
+            insert(&db, "folders", id(3, n), cells);
+        }
+        let own = Connected::begin(&db, &schema, 0);
+        let past = moment();
+        let mut any = false;
+        let mut compare = |what: &str, read: &dyn Fn() -> Result<Vec<String>, ErrorCode>| {
+            let before = with_past_rows_once(false, read);
+            take_past_forms();
+            take_compiled_again();
+            let now = with_past_rows_once(true, read);
+            let ([_, by_id, _], again) = (take_past_forms(), take_compiled_again());
+            let mut done = done.lock().unwrap();
+            match (&before, &now) {
+                (Ok(_), _) => {
+                    assert_eq!(now, before, "{large:?}, size {size}, {what}");
+                    any = true;
+                    done.fit += 1;
+                    done.by_id += usize::from(by_id > 0 && again == 0);
+                    done.fell_back += usize::from(again > 0);
+                }
+                (Err(_), Ok(_)) => done.only_now += 1,
+                (Err(_), Err(_)) => {}
+            }
+        };
+        compare("a transaction", &|| own.read(&db, "folders"));
+        let query = db.prepare_query(&Query::from("folders")).unwrap();
+        let error = std::cell::RefCell::new(None);
+        let as_of = |options: &dyn Fn() -> ReadOpts| {
+            let rows = block_on(db.all_for_identity(&query, options(), user(0)));
+            let rows = rows.map_err(|failed| {
+                let limit = ["too large", "too long", "variable number", "parser stack"];
+                let limit = limit.iter().find(|limit| failed.message.contains(**limit));
+                let limit = limit.map_or(failed.message.clone(), |limit| (*limit).to_owned());
+                *error.borrow_mut() = Some(limit);
+                failed.code
+            })?;
+            let row = |row: &CurrentRow| format!("{:?}", row.row_uuid());
+            Ok(rows.iter().map(row).collect())
+        };
+        // One change the past doesn't see, and one it names.
+        let moved =
+            |n| BTreeMap::from([("parent".to_owned(), maybe(Some(Value::Uuid(id(3, n).0))))]);
+        block_on(db.update("folders", id(3, 4), moved(1), UpdateOptions::default())).unwrap();
+        let named = Device::new(&db, schema).update(&db, "folders", id(3, 3), moved(0));
+        compare("the past", &|| {
+            as_of(&|| ReadOpts::for_read_tier(ReadTier::LocalOnly).as_of(past))
+        });
+        compare("a snapshot", &|| as_of(&|| within(past, &[named])));
+        if !any {
+            let mut done = done.lock().unwrap();
+            let limit = error.take().unwrap_or_default();
+            *done.limits.entry(limit).or_insert(0) += 1;
+            return;
+        }
+    }
+    assert!(most < 200, "{large:?} always fits");
+    let mut done = done.lock().unwrap();
+    *done.limits.entry("too many ways".to_owned()).or_insert(0) += 1;
 }
