@@ -3567,7 +3567,9 @@ absent from the store is looked up among the commits the store keeps as
 refused (a root refused after the run staged it is found without a
 restart); if it is not there and this run is still staging it, it is
 undecided; otherwise only an online read of the authority decides: the root
-shown there is accepted, its absence is `not accepted`, and offline, or with
+shown there is accepted, and its absence is `not accepted` if the same read
+shows this account as a member. The authority shows a space's roots to its
+members only, so without that, offline, or with
 rows of the address this client cannot decode, it stays undecided. The local
 store alone never makes a creation `not accepted`, since a store that lost
 the commit says nothing of the authority's decision. The authority's refusal
@@ -3577,12 +3579,13 @@ automatic attempt per space after a restart, then the automatic paths stop
 again), whatever else the transaction held; a transaction that fails for
 another reason stops nothing.
 
-After a restart the runtime reconciles each `unpublished` record by its
-stored transaction identity: accepted clears the mark (or marks it
-`refused` when another root won), refused marks it `refused`, pending and
-unknown keep it; if the identity is unknown to the store and a valid root of
-the address is readable, the mark is cleared when it is this record's root
-and set to `refused` otherwise. Reconciliation never stages another root.
+After a restart the runtime reconciles each `unpublished` record before its
+next online write to the record's space, or when it reads that space, by its
+stored transaction identity: accepted clears the mark (or marks it `refused`
+when another root won), refused marks it `refused`, pending and unknown keep
+it; if the identity is unknown to the store and a valid root of the address is
+readable, the mark is cleared when it is this record's root and set to
+`refused` otherwise. Reconciliation never stages another root.
 
 ### 5.5 Streaming large values
 
@@ -4379,7 +4382,10 @@ verifies; one that fails is skipped and reported, like a held-key record. Every 
 state is used: older evidence (an earlier cut, a lower generation, a chain
 that no longer reaches the floor's epoch) is refused with `stale-state`, and
 the runtime reads again; it never decrypts, writes or delivers with the older
-state. An account whose chain no longer contains the floor's root is
+state. A device that drops its own verified account on a refused read verifies
+it again by itself, also when that check is refused in turn, and the background
+pass (§3.4) goes on acquiring the keys that read left out, each with a back-off,
+until the evidence is current. An account whose chain no longer contains the floor's root is
 `root-not-mine`, and an own-account floor whose device is no longer active is
 `device-no-longer-active` (§2.4). Floors are wiped with the held keys (§6.4).
 Protection starts at the device's first observation of each account:

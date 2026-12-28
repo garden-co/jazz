@@ -9,7 +9,7 @@ mod common;
 #[path = "../../jazz-e2ee/tests/common/mechanisms.rs"]
 mod mechanisms;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -2538,6 +2538,205 @@ fn an_unknown_outcome_is_reconciled_after_a_restart() {
         drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
         assert_eq!(count(&server, SPACES), 1, "one root, never a second");
         assert_eq!(marks(&alice, space), [KeyMark::Published]);
+    });
+}
+
+/// Contract: a member whose key the authority accepted, and who is removed
+/// before anyone else has it, keeps it over a restart while removed: the
+/// authority shows a space's root to its members only, so its absence then
+/// says nothing. Added back, she writes under it, everyone reads it, and she
+/// goes on after another restart.
+///
+/// ```text
+/// carol ──note + root──► accepted; alice removes carol; carol restarts
+/// carol ──reconcile──► no root shown, and no member row ──► undecided
+/// alice adds carol ──► published ──► carol writes, alice reads
+/// ```
+#[test]
+fn a_removed_creators_key_is_not_taken_for_refused() {
+    within(|| {
+        for again in [false, true] {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+            alice.activate(&server);
+            alice.follow_notes(&server);
+            let store = MemoryStore::new();
+            let opened = |node| {
+                let carol = device(&server, account(0xc0), store.clone(), node);
+                carol.activate(&server);
+                carol.follow_notes(&server);
+                carol
+            };
+            let carol = opened(3);
+            let space = new_project(&server, &alice, "plans");
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            write_note(&server, &carol, space, "first").unwrap();
+            pump(&server, &carol.db);
+            assert_eq!((count(&server, SPACES), count(&server, "notes")), (1, 1));
+
+            let member = member_row(&server, &carol.id());
+            block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+            pump(&server, &alice.db);
+            drop(carol);
+            let mut carol = opened(4);
+            drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+            assert!(matches!(
+                marks(&carol, space)[..],
+                [KeyMark::Unpublished { .. }]
+            ));
+
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            if again {
+                drop(carol);
+                carol = opened(5);
+            }
+            write_note(&server, &carol, space, "second").unwrap();
+            pump(&server, &carol.db);
+            assert_eq!(marks(&carol, space), [KeyMark::Published]);
+            deliver(&server, &carol, &[&alice], space);
+            pump(&server, &alice.db);
+            assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 2);
+            assert_eq!(count(&server, SPACES), 1);
+        }
+    });
+}
+
+/// Contract: a key whose root the authority never accepted counts as refused
+/// once the authority shows its maker as a member without it, also if she was
+/// removed meanwhile. She never writes under it again.
+///
+/// ```text
+/// carol ──note + root, offline (lost)──► restart; alice removes carol
+/// carol ──reconcile──► not shown as a member ──► undecided
+/// alice adds carol ──► a member, and no root ──► refused; a new root
+/// ```
+#[test]
+fn a_removed_creators_lost_key_is_refused_once_she_is_back() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        alice.follow_notes(&server);
+        let store = MemoryStore::new();
+        let carol = device(&server, account(0xc0), store.clone(), 3);
+        carol.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &carol.db);
+        carol.client.set_online(false);
+        block_on(host_write(&carol.client, &carol.db, async || {
+            let cells = note(space, "lost");
+            carol.db.insert("notes", cells, Default::default()).await
+        }))
+        .unwrap();
+        let member = member_row(&server, &carol.id());
+        block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        drop(carol);
+
+        let carol = device(&server, account(0xc0), store, 4);
+        carol.activate(&server);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        assert!(matches!(
+            marks(&carol, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &carol.db);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        assert_eq!(marks(&carol, space), [KeyMark::Refused]);
+
+        write_note(&server, &carol, space, "second").unwrap();
+        pump(&server, &carol.db);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (1, 1));
+        deliver(&server, &carol, &[&alice], space);
+        pump(&server, &alice.db);
+        assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 1);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        let mut now = marks(&carol, space);
+        now.sort_by_key(|mark| format!("{mark:?}"));
+        assert_eq!(now, [KeyMark::Published, KeyMark::Refused]);
+    });
+}
+
+/// Contract: a write takes as many round trips however many keys the device
+/// made in other spaces it cannot settle yet, right after it opened, with a
+/// known key and later. Those keys stay undecided until their space is used.
+///
+/// ```text
+/// carol ──n first notes, her keys──► accepted; alice removes her from each
+/// carol reopens ──note elsewhere──► as many trips for n = 0, 1, 20
+/// ```
+#[test]
+fn a_write_does_not_wait_for_undecided_keys_of_other_spaces() {
+    let trips = |undecided: usize| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let store = MemoryStore::new();
+        let carol = device(&server, account(0xc0), store.clone(), 3);
+        carol.activate(&server);
+        let new_space = |carol: &Device| {
+            let space = new_project(&server, &alice, "plans");
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            space
+        };
+        let known = new_space(&carol);
+        write_note(&server, &carol, known, "known").unwrap();
+        pump(&server, &carol.db);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        let fresh = [new_space(&carol), new_space(&carol)];
+        let left: Vec<uuid::Uuid> = (0..undecided)
+            .map(|_| {
+                let space = new_space(&carol);
+                write_note(&server, &carol, space, "first").unwrap();
+                pump(&server, &carol.db);
+                let hers = Value::Uuid(uuid::Uuid::parse_str(&carol.id()).unwrap());
+                let member = Query::from(MEMBERS)
+                    .filter(eq(col("identifier"), lit(Value::Uuid(space))))
+                    .filter(eq(col("accountId"), lit(hers)));
+                let member = all(&server, member).unwrap()[0].row_uuid();
+                block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+                pump(&server, &alice.db);
+                space
+            })
+            .collect();
+        drop(carol);
+
+        let carol = device(&server, account(0xc0), store, 4);
+        carol.activate(&server);
+        let trips = [fresh[0], known, fresh[1]].map(|space| {
+            let mut write = Box::pin(host_write(&carol.client, &carol.db, async || {
+                let cells = note(space, "new");
+                carol.db.insert("notes", cells, Default::default()).await
+            }));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            for trips in 0..2_000 {
+                if let std::task::Poll::Ready(written) = write.as_mut().poll(&mut context) {
+                    written.unwrap();
+                    return trips;
+                }
+                block_on(carol.db.tick()).unwrap();
+                block_on(server.tick()).unwrap();
+            }
+            panic!("the write did not finish");
+        });
+        for space in left {
+            assert!(matches!(
+                marks(&carol, space)[..],
+                [KeyMark::Unpublished { .. }]
+            ));
+        }
+        trips
+    };
+    within(move || {
+        let none = trips(0);
+        assert!(none[0] > 0);
+        assert_eq!(trips(1), none);
+        assert_eq!(trips(20), none);
     });
 }
 
@@ -11550,6 +11749,648 @@ fn a_refusal_tells_an_app_that_never_went_offline() {
         host.runtime.drive();
         host.settle(&server);
         host.stop_at_rest();
+    });
+}
+
+/// Bob's device, whose runtime follows a server that shows `alice`'s account
+/// at an earlier state than the device has verified (§6.3a), with a space
+/// of hers ("second") whose key was sent to Bob and that he never opened.
+struct Behind {
+    server: Db,
+    who: AuthorSubject,
+    store: MemoryStore,
+    client: Rc<E2eeClient>,
+    db: Rc<Db>,
+    link: jazz::db::Upstream,
+    runtime: Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    second: uuid::Uuid,
+    alice: String,
+    told: Rc<RefCell<Vec<Report>>>,
+    /// How often a native runtime asked its host to be driven.
+    wakes: Rc<Cell<usize>>,
+    asleep: Option<Rc<Asleep>>,
+    _dir: tempfile::TempDir,
+}
+
+/// What a host that runs the app only when asked knows of it.
+struct Asleep {
+    asked: Cell<bool>,
+    deadline: Cell<Option<std::time::Instant>>,
+    /// What the server sent, and how much of it the app was run for.
+    wire: Rc<RefCell<Vec<u8>>>,
+    seen: Cell<usize>,
+}
+
+impl Behind {
+    fn new() -> Self {
+        Self::with(false)
+    }
+
+    /// With `own`, the server is behind on Bob's own account too.
+    fn with(own: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("server.sqlite");
+        let old = dir.path().join("old.sqlite");
+        let settings = EncryptionSettings::default();
+        let store = MemoryStore::new();
+        let (alice, bob, first, second) = {
+            let server = secure_authority_with(&settings, Some(&live));
+            let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+            alice.activate(&server);
+            let bob = device(&server, account(0xb0), store.clone(), 2);
+            bob.activate(&server);
+            let [first, second] = ["first", "second"].map(|name| {
+                let space = new_project(&server, &alice, name);
+                add_member(&server, &alice, space, &bob.id());
+                write_note(&server, &alice, space, SECRET).unwrap();
+                pump(&server, &alice.db);
+                let sent = drive(&server, &[&alice.db], alice.client.deliver_keys(&alice.db));
+                sent.unwrap();
+                space
+            });
+            (alice.id(), bob, first, second)
+        };
+        copy_database(&live, &old);
+        {
+            let server = secure_authority_with(&settings, Some(&live));
+            let (db, _link) = session(&bob.client, &server, bob.who, &settings, 3, None);
+            for _ in 0..5 {
+                project(&db, "a later write");
+            }
+            pump(&server, &db);
+            let at = space_address(&bob, first);
+            drive(&server, &[&db], bob.client.acquire(&db, &at)).unwrap();
+            if own {
+                drive(&server, &[&db], bob.client.ensure_account(&db)).unwrap();
+            }
+        }
+        let who = bob.who;
+        let server = secure_authority_with(&settings, Some(&old));
+        let told = Rc::default();
+        let (client, db, link, runtime) = Self::start(&server, who, bob.client, 4, &told);
+        Self {
+            server,
+            who,
+            store,
+            client,
+            db,
+            link,
+            runtime,
+            second,
+            alice,
+            told,
+            wakes: Rc::default(),
+            asleep: None,
+            _dir: dir,
+        }
+    }
+
+    fn start(
+        server: &Db,
+        who: AuthorSubject,
+        client: E2eeClient,
+        node: u8,
+        told: &Rc<RefCell<Vec<Report>>>,
+    ) -> (
+        Rc<E2eeClient>,
+        Rc<Db>,
+        jazz::db::Upstream,
+        Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    ) {
+        use jazz_e2ee_client::host::{bridge::JsStore, runtime};
+        let settings = EncryptionSettings::default();
+        let (db, link) = session(&client, server, who, &settings, node, None);
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        let sink = Rc::clone(told);
+        client.on_report(move |report| sink.borrow_mut().push(report.clone()));
+        let (client, db) = (Rc::new(client), Rc::new(db));
+        let runtime = runtime::Encryption::new(
+            runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            Rc::clone(&db),
+        );
+        (client, db, link, runtime)
+    }
+
+    /// Closes the app and opens it again, on the same private store.
+    fn restart(mut self, node: u8) -> Self {
+        drop((self.runtime, self.link, self.db, self.client));
+        let settings = EncryptionSettings::default();
+        let client = open_account(Rc::new(self.store.clone()), self.who, settings, None);
+        self.told.borrow_mut().clear();
+        (self.client, self.db, self.link, self.runtime) =
+            Self::start(&self.server, self.who, client, node, &self.told);
+        self
+    }
+
+    /// As [`Self::restart`], with the runtime of a native host.
+    fn restart_native(mut self, node: u8) -> Self {
+        use jazz_e2ee_client::host::runtime;
+        drop((self.runtime, self.link, self.db, self.client));
+        let settings = EncryptionSettings::default();
+        let built = block_on(runtime::build_native(
+            declarations_with(settings.clone()),
+            account_id(self.who),
+            Rc::new(self.store.clone()),
+            None,
+        ))
+        .unwrap();
+        let (db, link) = session(
+            built.client(),
+            &self.server,
+            self.who,
+            &settings,
+            node,
+            None,
+        );
+        built
+            .client()
+            .advance_settle_clock(std::time::Duration::ZERO);
+        (self.db, self.link) = (Rc::new(db), link);
+        let wakes = Rc::clone(&self.wakes);
+        let wake = Rc::new(move || wakes.set(wakes.get() + 1));
+        self.runtime = runtime::Encryption::new_native(built, None, Rc::clone(&self.db), wake);
+        self.client = Rc::clone(&self.runtime.client);
+        self
+    }
+
+    /// As [`Self::restart`], in real time, with a host that runs the app only
+    /// when asked ([`Self::asked`]).
+    fn restart_asleep(mut self, node: u8) -> Self {
+        use jazz_e2ee_client::host::bridge::{JsStore, StoreWake};
+        use jazz_e2ee_client::host::runtime;
+        use std::time::{Duration, Instant};
+        drop((self.runtime, self.link, self.db, self.client));
+        self.told.borrow_mut().clear();
+        let settings = EncryptionSettings::default();
+        let client = open_account(
+            Rc::new(self.store.clone()),
+            self.who,
+            settings.clone(),
+            None,
+        );
+        let (db, link, wire) =
+            recorded_session(&client, &self.server, self.who, &settings, node, None);
+        let sink = Rc::clone(&self.told);
+        client.on_report(move |report| sink.borrow_mut().push(report.clone()));
+        (self.client, self.db, self.link) = (Rc::new(client), Rc::new(db), link);
+        let asleep = Rc::new(Asleep {
+            asked: Cell::new(true),
+            deadline: Cell::new(None),
+            wire,
+            seen: Cell::new(0),
+        });
+        let store = Rc::new(JsStore::default());
+        let host = Rc::clone(&asleep);
+        store.set_wake(Box::new(move || host.asked.set(true)));
+        let host = Rc::clone(&asleep);
+        store.set_store_wake(Some(Box::new(move |wake| match wake {
+            StoreWake::Deadline(after) => host
+                .deadline
+                .set(after.map(|after| Instant::now() + after + Duration::from_millis(1))),
+            _ => host.asked.set(true),
+        })));
+        self.runtime = runtime::Encryption::new(
+            runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&self.client),
+                reports: Rc::default(),
+            },
+            store,
+            Rc::clone(&self.db),
+        );
+        self.runtime.set_online(true);
+        self.asleep = Some(asleep);
+        self
+    }
+
+    /// Whether the app asked to run, or its deadline passed.
+    fn asked(&self, now: std::time::Instant) -> bool {
+        let host = self.asleep.as_ref().unwrap();
+        if host.deadline.get().is_some_and(|at| now >= at) {
+            host.deadline.set(None);
+            host.asked.set(true);
+        }
+        host.asked.replace(false)
+    }
+
+    /// The server took a turn: the app runs if something arrived.
+    fn arrived(&self) {
+        let host = self.asleep.as_ref().unwrap();
+        let sent = host.wire.borrow().len();
+        if host.seen.replace(sent) != sent {
+            host.asked.set(true);
+        }
+    }
+
+    /// The `ready-failed` reports since the last call.
+    fn ready_failures(&self) -> usize {
+        let reports = self.runtime.take_reports();
+        let failed = |report: &&String| report.contains("ready-failed");
+        reports.iter().filter(failed).count()
+    }
+
+    /// Turns of the runtime with the clock still, more than it has work for.
+    fn turns(&self) {
+        for _ in 0..40 {
+            self.runtime.drive();
+            pump(&self.server, &self.db);
+        }
+    }
+
+    /// As [`Self::turns`], after a wait of a minute.
+    fn later(&self) {
+        self.client
+            .advance_settle_clock(std::time::Duration::from_secs(60));
+        self.turns();
+    }
+
+    /// The server catches up with what the device has verified.
+    fn catch_up(&self) {
+        for _ in 0..40 {
+            project(&self.server, "later");
+        }
+    }
+
+    /// Whether the device holds a verified state of its own account.
+    fn account_verified(&self) -> bool {
+        self.client.with_account(|_| ()).is_some()
+    }
+
+    fn holds_second(&self) -> bool {
+        let at = address(&self.db, self.second);
+        self.client.with_held(|held| !held.roots_of(&at).is_empty())
+    }
+
+    /// What the device has verified of `alice`'s account, and how many
+    /// spaces it holds keys of.
+    fn verified(&self) -> (String, usize) {
+        let floor = block_on(self.client.floor(&self.alice));
+        let held = self.client.with_held(|held| held.spaces().len());
+        (format!("{floor:?}"), held)
+    }
+
+    fn told(&self, reason: &str) -> bool {
+        self.told.borrow().iter().any(|report| {
+            matches!(report, Report::DeliveryFailed { reason: told, .. } if told.starts_with(reason))
+        })
+    }
+}
+
+/// Bob's device reads Alice's account from a server that is behind what the
+/// device has verified, and drops its own verified account with that read.
+/// Once the server has caught up, the device checks its account again by
+/// itself and acquires the key it could not acquire before.
+///
+/// ```text
+/// server (behind) ──alice's account──► bob    stale-state, told to the app
+/// server (caught up) ──────────────► bob      account checked, key acquired
+/// ```
+#[test]
+fn a_device_goes_on_receiving_space_keys_after_its_account_is_checked_again() {
+    within(|| {
+        let bob = Behind::new();
+        bob.turns();
+        assert!(!bob.holds_second());
+        assert!(bob.told("stale-state"), "{:?}", bob.told.borrow());
+
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert!(bob.holds_second());
+        assert!(bob.account_verified());
+    });
+}
+
+/// The server goes on showing the earlier state, also to the app opened
+/// again: in fifty checks before and fifty after, the device refuses that
+/// state, takes no key from it, and keeps what it has verified. It recovers
+/// once the server has caught up.
+#[test]
+fn an_account_state_older_than_the_verified_one_is_never_accepted() {
+    within_for(std::time::Duration::from_secs(300), || {
+        let mut bob = Behind::new();
+        let verified = bob.verified();
+        for restarted in [false, true] {
+            if restarted {
+                bob = bob.restart(5);
+            }
+            for _ in 0..50 {
+                bob.client.take_public_account_reads();
+                bob.later();
+                assert!(bob.client.take_public_account_reads() > 0);
+                assert!(!bob.holds_second());
+                assert_eq!(bob.verified(), verified);
+            }
+            assert!(bob.told("stale-state"), "{:?}", bob.told.borrow());
+        }
+
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert!(bob.holds_second());
+    });
+}
+
+/// As above, for a server that has caught up and shows Alice's account with
+/// a second, different keys row of the device it was created on: nothing
+/// that account made counts, so the space has no root for the device,
+/// however often it asks.
+#[test]
+fn an_account_state_contradicting_the_verified_one_is_never_accepted() {
+    within_for(std::time::Duration::from_secs(300), || {
+        let mut bob = Behind::new();
+        bob.catch_up();
+        contradict_history(&bob.server, &bob.alice);
+        let verified = bob.verified();
+        for restarted in [false, true] {
+            if restarted {
+                bob = bob.restart(5);
+            }
+            let second = address(&bob.db, bob.second);
+            let second = jazz::e2ee::SpaceAddress {
+                scope_id: second.scope_id.to_string(),
+                identifier: second.identifier.clone(),
+            };
+            for _ in 0..50 {
+                bob.later();
+                let acquired = bob.client.acquire(&bob.db, &second);
+                assert_eq!(
+                    drive(&bob.server, &[&bob.db], acquired).unwrap(),
+                    SpaceKeyState::NoRoot
+                );
+                assert!(!bob.holds_second());
+                assert_eq!(bob.verified(), verified);
+            }
+        }
+    });
+}
+
+/// While the state stays wrong, each check waits for its pause, and the
+/// pauses grow: with the clock still the device does not check again, and in
+/// a hundred seconds it checks a few times for each of the two spaces.
+#[test]
+fn checks_of_an_account_keep_their_pause_while_the_server_is_behind() {
+    within(|| {
+        let bob = Behind::new();
+        bob.turns();
+        bob.client.take_public_account_reads();
+        bob.turns();
+        assert_eq!(bob.client.take_public_account_reads(), 0);
+
+        let mut checks = 0;
+        for _ in 0..100 {
+            bob.client
+                .advance_settle_clock(std::time::Duration::from_secs(1));
+            bob.turns();
+            checks += usize::from(bob.client.take_public_account_reads() > 0);
+        }
+        assert!((3..=20).contains(&checks), "{checks} checks");
+        assert!(!bob.holds_second());
+    });
+}
+
+/// As above, with a server that is behind on Bob's own account too: his
+/// device's check of it is refused as well, and is tried again until the
+/// server has caught up, also by an app opened again meanwhile.
+#[test]
+fn a_device_checks_its_own_account_until_the_server_has_caught_up() {
+    within(|| {
+        for restarted in [false, true] {
+            let mut bob = Behind::with(true);
+            let floor = |bob: &Behind| block_on(bob.client.floor(&account_id(bob.who)));
+            let verified = format!("{:?}", floor(&bob));
+            if restarted {
+                bob = bob.restart(5);
+            }
+            for _ in 0..20 {
+                bob.later();
+                let error = bob.runtime.state()["error"].to_string();
+                assert!(error.contains("stale-state"), "{error}");
+                assert!(!bob.account_verified());
+                assert_eq!(format!("{:?}", floor(&bob)), verified);
+            }
+
+            bob.catch_up();
+            bob.later();
+            bob.later();
+            assert!(bob.account_verified());
+            assert!(bob.holds_second());
+            assert!(bob.runtime.state()["error"].is_null());
+        }
+    });
+}
+
+/// The pauses between those checks grow: with the clock still the device
+/// does not check again, and in a hundred seconds it checks a few times.
+#[test]
+fn checks_of_the_own_account_keep_their_pause_while_the_server_is_behind() {
+    within(|| {
+        let bob = Behind::with(true);
+        bob.turns();
+        assert!(!bob.account_verified());
+        bob.client.take_public_account_reads();
+        bob.turns();
+        assert_eq!(bob.client.take_public_account_reads(), 0);
+
+        let mut checks = 0;
+        for _ in 0..100 {
+            bob.client
+                .advance_settle_clock(std::time::Duration::from_secs(1));
+            bob.turns();
+            checks += usize::from(bob.client.take_public_account_reads() > 0);
+        }
+        assert!((3..=10).contains(&checks), "{checks} checks");
+    });
+}
+
+/// A device whose verified account a read dropped checks it after a pause,
+/// not at once: with the clock still the account stays dropped.
+#[test]
+fn a_dropped_account_is_checked_again_after_a_pause() {
+    within(|| {
+        let bob = Behind::new();
+        bob.turns();
+        assert!(bob.told("stale-state"), "{:?}", bob.told.borrow());
+        assert!(!bob.account_verified());
+        bob.turns();
+        assert!(!bob.account_verified());
+
+        // Alice's account is no longer in the way of a check that succeeds.
+        bob.catch_up();
+        bob.turns();
+        assert!(!bob.account_verified());
+        bob.later();
+        assert!(bob.account_verified());
+    });
+}
+
+/// The server shows Bob's own account with a second, different keys row of
+/// the device it was created on. Such a row is never deleted, so his device
+/// goes on refusing that account however often it looks, and keeps what it
+/// has verified.
+#[test]
+fn an_own_account_that_contradicts_itself_is_never_accepted() {
+    within(|| {
+        let bob = Behind::new();
+        bob.turns();
+        assert!(bob.told("stale-state"), "{:?}", bob.told.borrow());
+        let floor = || format!("{:?}", block_on(bob.client.floor(&account_id(bob.who))));
+        let verified = floor();
+        contradict_history(&bob.server, &account_id(bob.who));
+        bob.catch_up();
+        for _ in 0..50 {
+            bob.client.take_public_account_reads();
+            bob.later();
+            assert!(bob.client.take_public_account_reads() > 0);
+            assert!(!bob.account_verified());
+            assert!(!bob.holds_second());
+            assert!(!bob.runtime.state()["error"].is_null());
+            assert_eq!(floor(), verified);
+        }
+    });
+}
+
+/// On a native host too: the device that was ready goes on checking, so a
+/// waiting `ready` is not over and answers the refusal at its deadline.
+#[test]
+fn a_native_device_goes_on_checking_an_account_that_was_refused() {
+    within(|| {
+        let bob = Behind::new().restart_native(5);
+        bob.turns();
+        assert_eq!(bob.runtime.native_ready_at_deadline(), Ok("active"));
+
+        contradict_history(&bob.server, &account_id(bob.who));
+        bob.catch_up();
+        for _ in 0..5 {
+            bob.client.take_public_account_reads();
+            bob.later();
+            assert!(bob.client.take_public_account_reads() > 0);
+            assert!(!bob.account_verified());
+            assert_eq!(bob.runtime.foreground_ready_outcome(0, false), None);
+            assert!(bob.runtime.native_ready_at_deadline().is_err());
+        }
+        assert_eq!(bob.ready_failures(), 1);
+    });
+}
+
+/// A native app opened again while the server is behind on the device's own
+/// account checks it again by itself, tells the app why once, and is ready
+/// once the server has caught up.
+#[test]
+fn a_native_app_opened_again_while_its_account_is_behind_becomes_ready() {
+    within(|| {
+        let bob = Behind::with(true).restart_native(5);
+        for _ in 0..5 {
+            bob.client.take_public_account_reads();
+            bob.later();
+            assert!(bob.client.take_public_account_reads() > 0);
+            assert!(!bob.account_verified());
+            assert_eq!(bob.runtime.foreground_ready_outcome(0, false), None);
+            let ready = bob.runtime.native_ready_at_deadline();
+            assert!(ready.unwrap_err().starts_with("stale-state"));
+        }
+        assert_eq!(bob.ready_failures(), 1);
+
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert_eq!(bob.runtime.native_ready_at_deadline(), Ok("active"));
+        assert!(bob.holds_second());
+        assert_eq!(bob.ready_failures(), 0);
+    });
+}
+
+/// The server answers slowly, and the host runs the app only when it asks,
+/// when its deadline passes or when something arrives. A turn that waits for
+/// the server may outlast the pause before the next check, and the device
+/// still goes on checking, in real time.
+#[test]
+fn an_account_is_checked_again_after_a_turn_that_outlasts_its_pause() {
+    use std::time::{Duration, Instant};
+    within_for(Duration::from_secs(120), || {
+        for delay in [100, 200] {
+            let delay = Duration::from_millis(delay);
+            let bob = Behind::new().restart_asleep(5);
+            let mut turn = Instant::now();
+            let mut run = |bob: &Behind, until: &dyn Fn(&Behind) -> bool| {
+                let end = Instant::now() + Duration::from_secs(25);
+                while !until(bob) {
+                    assert!(Instant::now() < end, "{:?}", bob.runtime.state());
+                    let now = Instant::now();
+                    if now >= turn {
+                        turn = now + delay;
+                        block_on(bob.server.tick()).unwrap();
+                        bob.arrived();
+                    }
+                    if bob.asked(now) {
+                        block_on(bob.db.tick()).unwrap();
+                        bob.runtime.drive();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            run(&bob, &|bob| bob.told("stale-state"));
+            // It refuses the older state a few more times.
+            let refused = Instant::now();
+            run(&bob, &|_| refused.elapsed() > Duration::from_secs(4));
+            assert!(!bob.holds_second());
+
+            bob.catch_up();
+            run(&bob, &|bob| bob.holds_second());
+            assert!(bob.account_verified());
+        }
+    });
+}
+
+/// On a native host, a device whose own account was dropped with a read of
+/// Alice's checks it again by itself and is ready again.
+#[test]
+fn a_native_device_goes_on_receiving_space_keys_after_its_account_is_checked_again() {
+    within(|| {
+        let bob = Behind::new().restart_native(5);
+        bob.turns();
+        assert!(!bob.holds_second());
+        assert!(!bob.account_verified());
+        bob.later();
+
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert!(bob.holds_second());
+        assert_eq!(bob.runtime.native_ready_at_deadline(), Ok("active"));
+    });
+}
+
+/// A call of the app reads the account and is refused while the runtime has
+/// nothing to do: the runtime asks its host to be driven, and checks the
+/// account again after a pause.
+#[test]
+fn a_call_that_drops_the_account_wakes_the_runtime_to_check_it() {
+    within(|| {
+        let bob = Behind::new().restart_native(5);
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert!(bob.account_verified());
+
+        contradict_history(&bob.server, &account_id(bob.who));
+        let asked = bob.wakes.get();
+        let devices = bob.runtime.call("devices".into(), serde_json::json!({}));
+        assert!(drive(&bob.server, &[&bob.db], devices).is_err());
+        assert!(!bob.account_verified());
+        assert!(bob.wakes.get() > asked);
+
+        bob.turns();
+        bob.client.take_public_account_reads();
+        bob.turns();
+        assert_eq!(bob.client.take_public_account_reads(), 0);
+        bob.later();
+        assert!(bob.client.take_public_account_reads() > 0);
     });
 }
 

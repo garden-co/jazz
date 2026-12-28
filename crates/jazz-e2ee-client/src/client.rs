@@ -223,8 +223,8 @@ pub struct E2eeClient {
     /// follows that verification may run on instead of a read of its own
     /// ([`Self::take_awaiting_read`]).
     pub(crate) awaiting_read: RefCell<Option<Rc<crate::account::AccountRead>>>,
-    /// Whether this run reconciled the creations it found stored.
-    pub(crate) reconciled: Cell<bool>,
+    /// The spaces whose stored creations this run reconciled.
+    pub(crate) reconciled: RefCell<BTreeSet<jazz_e2ee::protocol::records::space::SpaceAddress>>,
     /// Whether the core refused this device's post-quantum keys or a
     /// rotation to them in this run: not tried again until the next run.
     pub(crate) post_quantum_refused: Cell<bool>,
@@ -416,7 +416,7 @@ impl E2eeClient {
             account: RefCell::new(None),
             verified_read: RefCell::new(None),
             awaiting_read: RefCell::new(None),
-            reconciled: Cell::new(false),
+            reconciled: Default::default(),
             post_quantum_refused: Cell::new(false),
             documents: Mutex::new(Documents::default()),
         };
@@ -2755,7 +2755,7 @@ impl E2eeClient {
         self.shared.missing.borrow_mut().clear();
         // Its reports, and the spaces watched for them.
         self.shared.reset_reports();
-        self.reconciled.set(false);
+        self.reconciled.borrow_mut().clear();
         *self.account.borrow_mut() = None;
         *self.verified_read.borrow_mut() = None;
         *self.awaiting_read.borrow_mut() = None;

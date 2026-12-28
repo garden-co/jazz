@@ -1723,9 +1723,9 @@ impl E2eeClient {
             return Ok(false);
         }
         let call = WritePreparation::enter(&self.shared);
-        self.reconcile_once(db).await?;
-        self.begin_attempt(db).await?;
         let address = protocol_address(space)?;
+        self.reconcile_once(db, &address).await?;
+        self.begin_attempt(db).await?;
         if !self
             .make_ready(db, &address, Some(call.id), deadline)
             .await?
