@@ -165,7 +165,13 @@ gh workflow run release-publish.yml --ref main \
 - Every publish leg (npm, crates.io, Go tag, Swift mirror, and Maven while
   Kotlin's channel is `central`)
   waits on `publish` at the same moment: approve them together. Inspector
-  stages and promotes after npm; the draft is published as Latest last.
+  stages and promotes after npm; the draft is published as Latest after every
+  leg but Swift.
+- The Swift leg starts with the others, but pushes its tag only once the public
+  release serves the library its package downloads (up to 45 min). If another
+  leg fails, the release stays a draft and Swift gives up with nothing pushed.
+  If only Swift fails, the release is public without its Swift version until
+  the re-run.
 - Each leg skips what is already published: after a partial failure, use
   "Re-run failed jobs" (the re-run waits for approval again).
 - While Maven Central is paused ([Kotlin](#kotlin)), the Maven leg needs no
