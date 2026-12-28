@@ -1588,3 +1588,90 @@ fn a_tabs_pinned_read_leaves_out_a_row_revoked_before_the_snapshot() {
     net.finish(tab, open)
         .expect("the read-only transaction commits");
 }
+
+/// The holders a one-shot `Remote` read of the seats shows in `tab`, as the
+/// bindings run it.
+fn remote_holders(net: &Net, tab: &Db) -> Vec<Option<Value>> {
+    let query = postcard::to_allocvec(&Query::from("seats")).unwrap();
+    let opts = ReadOpts::for_read_tier(jazz::db::ReadTier::Remote);
+    match net
+        .drive(tab.all_serialized_query(&query, opts, None, None, None))
+        .unwrap()
+    {
+        jazz::db::SerializedReadResult::Rows(rows) => {
+            rows.iter().map(|row| row.cell("holder")).collect()
+        }
+        _ => panic!("the seats are a row query"),
+    }
+}
+
+/// A tab deletes or books a seat while the worker is offline. Another tab,
+/// which watches the seats, gets that version as one that waits. The authority
+/// accepts it once the worker is back. The other tab hears of that too, also if
+/// it closed its watch meanwhile: its reads through the server show the seat as
+/// it is now.
+///
+/// ```text
+/// tab 0 ─delete─► worker (offline) ─waits─► tab 1, closes its watch
+/// worker online ─► core ✓ accepted ─► worker ─accepted─► tab 1
+/// ```
+#[test]
+fn a_tab_that_closed_its_watch_hears_that_another_tabs_write_was_accepted() {
+    let mut wrong = Vec::new();
+    for deletes in [true, false] {
+        for closes_watch in [false, true] {
+            let mut net = Net::new(2);
+            let seat = net.seed_seats(1)[0];
+            let mut watches = vec![net.watch_seats(net.tab(1)), net.watch_seats(net.tab(0))];
+            net.worker_offline();
+            let write = if deletes {
+                block_on(net.tab(0).delete("seats", seat, Default::default()))
+            } else {
+                block_on(
+                    net.tab(0)
+                        .update("seats", seat, holder("alice"), Default::default()),
+                )
+            }
+            .unwrap()
+            .mergeable_tx_id();
+            for _ in 0..4 {
+                net.pump();
+            }
+            let now = if deletes {
+                vec![]
+            } else {
+                vec![Some(Value::String("alice".to_owned()))]
+            };
+            let tab = net.tab(1);
+            let seats = tab.prepare_query(&Query::from("seats")).unwrap();
+            let shown = block_on(tab.all(&seats, ReadOpts::default())).unwrap();
+            let shown: Vec<_> = shown.iter().map(|row| row.cell("holder")).collect();
+            assert_eq!(shown, now, "the version that waits shows");
+            if closes_watch {
+                watches.clear();
+                net.pump();
+            }
+            net.worker_online();
+            net.settle(net.tab(0), write).expect("the write lands");
+            for _ in 0..4 {
+                net.pump();
+            }
+
+            let tab = net.tab(1);
+            let open = net.begin_pinned(tab);
+            let read = net.drive(tab.tx_ref(open).all_prepared(&seats)).unwrap();
+            let read: Vec<_> = read.iter().map(|row| row.cell("holder")).collect();
+            for (what, read) in [
+                ("serializable", read),
+                ("remote", remote_holders(&net, tab)),
+            ] {
+                if read != now {
+                    wrong.push(format!(
+                        "{what}, deletes: {deletes}, closes watch: {closes_watch}: {read:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
