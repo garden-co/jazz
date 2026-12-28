@@ -23,6 +23,19 @@ final class KeyDeliveryTests: XCTestCase {
         XCTAssertEqual(result.failures, [])
     }
 
+    func testWaitingWritesDecodeTheRuntimesNames() throws {
+        let writes = try Coding.decode(
+            [WaitingWrite].self,
+            #"[{"id":"7-n","rows":[{"table":"notes","id":"a"}],"waitsFor":{"type":"space-key","space":{"scopeId":"s","id":"p","table":"projects"}}},{"id":"8-n","rows":[{"table":"notes","id":"a"}],"waitsFor":{"type":"earlier-write"}}]"#
+        )
+        XCTAssertEqual(writes.map(\.id), ["7-n", "8-n"])
+        XCTAssertEqual(writes[0].rows, [WaitingRow(table: "notes", id: "a")])
+        XCTAssertEqual(writes[0].waitsFor.type, "space-key")
+        XCTAssertEqual(writes[0].waitsFor.space, DeliverySpace(scopeId: "s", id: "p"))
+        XCTAssertEqual(writes[1].waitsFor.type, "earlier-write")
+        XCTAssertNil(writes[1].waitsFor.space)
+    }
+
     func testMergeResolutionMetricsDecodeTheRuntimesNames() throws {
         let metrics = try Coding.decode(
             MergeResolutionMetrics.self,

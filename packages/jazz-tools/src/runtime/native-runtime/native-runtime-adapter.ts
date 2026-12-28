@@ -6997,6 +6997,7 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   branch_move: "write_rejected",
   missing_chunks: "write_rejected",
   predecessor_rejected: "write_rejected",
+  write_discarded: "write_rejected",
   schema_version_not_deployed: "write_rejected",
   // A refused subscriber, never a write's fate.
   identity_mismatch: "write_rejected",

@@ -120,6 +120,28 @@ interface ReportSpace {
   table?: string;
 }
 
+/**
+ * A write to encrypted columns that Jazz keeps on this device until the
+ * space's key is settled, or a write that builds on one. The app shows it like
+ * any other local write; no one else has it yet.
+ */
+export interface WaitingWrite {
+  /** Names it for {@link WaitingWrites.discard}. */
+  id: string;
+  /** The rows it writes. */
+  rows: { table: string; id: string }[];
+  /**
+   * - `space-key`: the key of `space`, which the server or another member
+   *   must settle first.
+   * - `earlier-write`: a waiting write it builds on.
+   * - `unknown-key`: a key this device no longer holds.
+   */
+  waitsFor:
+    | { type: "space-key"; space: ReportSpace }
+    | { type: "earlier-write" }
+    | { type: "unknown-key" };
+}
+
 /** What Jazz reports about encrypted data, as it happens. */
 export type EncryptionReport =
   | {
@@ -151,6 +173,22 @@ export type EncryptionReport =
    * Told once per space, account and reason.
    */
   | { type: "undeliverable-member"; space: ReportSpace; account: string; reason: string }
+  /**
+   * What this device writes in `space` waits here: the space has no key yet,
+   * and only another member may make it. Jazz sends the writes once that
+   * member has written to the space and its key has arrived. See
+   * {@link WaitingWrites}. Told once until they go on.
+   */
+  | { type: "writes-wait-for-space-key"; space: ReportSpace }
+  /**
+   * `account`, a member, made the key of `space`, and this device can't check
+   * that key, because the account's own data contradicts itself or hasn't all
+   * arrived. If this device already used the key, what it writes there goes on
+   * under it, but the key can't be changed meanwhile. If not, the writes wait
+   * here until the data can be checked, another member's key arrives, or the
+   * account is no longer a member. Told again if it happens again.
+   */
+  | { type: "unchecked-space-key"; space: ReportSpace; account: string }
   /**
    * A pass could not deliver keys to members of the space: one the runtime
    * runs itself, or {@link Keys.deliver}. `reason` is `"<code>: <message>"`.
@@ -408,6 +446,7 @@ export class Encryption {
   readonly recovery: Recovery;
   readonly keys: Keys;
   readonly members: Members;
+  readonly waitingWrites: WaitingWrites;
   private readonly listeners = new Set<(report: EncryptionReport) => void>();
   private readonly stateWaiters = new Set<() => void>();
   private readonly stopStateChanges: (() => void) | undefined;
@@ -429,6 +468,7 @@ export class Encryption {
     this.recovery = new Recovery(call, options, this.assertOpen);
     this.keys = new Keys(call);
     this.members = new Members((space) => call("spaceRow", { ...space }));
+    this.waitingWrites = new WaitingWrites(call);
     keyDeliveries.set(this, (rows, timeoutMs, tx) =>
       call<MembersDelivered>("membersDelivered", {
         rows,
@@ -927,6 +967,31 @@ export class Devices {
    */
   completeRemovals(): Promise<RemovalOutcome[]> {
     return this.call("completeRemovals");
+  }
+}
+
+/** The writes this device keeps until a space's key is settled. */
+export class WaitingWrites {
+  constructor(private readonly call: Call) {}
+
+  /**
+   * The writes waiting now, oldest first. A write to a space that is new shows
+   * here for a moment too, until the server has answered. After a restart,
+   * writes are listed once the device is connected.
+   */
+  list(): Promise<WaitingWrite[]> {
+    return this.call("waitingWrites");
+  }
+
+  /**
+   * Takes back a waiting write and those that build on it: their rows go back
+   * to what they were, for good, and no one else ever sees them. `false` if it
+   * no longer waits or may already have been sent, and then nothing is taken back. The app's mutation error
+   * listener is told of each, with the reason `write_discarded` or, for one
+   * that built on it, `predecessor_rejected`.
+   */
+  discard(id: string): Promise<boolean> {
+    return this.call("discardWaitingWrite", { id });
   }
 }
 

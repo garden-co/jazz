@@ -15,6 +15,7 @@ import {
   EncryptionError,
   Keys,
   Members,
+  WaitingWrites,
   type Encryption,
   type Recovery,
 } from "./index.js";
@@ -132,6 +133,7 @@ export function keylessEncryption(
     members,
     devices: new Devices(reject),
     keys: new Keys(reject),
+    waitingWrites: new WaitingWrites(reject),
     recovery,
     deviceId: reject,
     resetAccount: reject,

@@ -437,6 +437,30 @@ pub(crate) async fn write<Driver: SqlConnection + Send>(
     Ok(())
 }
 
+/// Stores `ops` as commit `tx`'s, in place of those it was stored with.
+#[cfg(feature = "e2ee-client")]
+pub(crate) async fn replace_ops<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    tx: u64,
+    ops: &[WireOp],
+) -> Result<(), Error> {
+    let tx = tx as i64;
+    for table in [
+        "_jazz_pending_ops",
+        "_jazz_pending_cells",
+        "_jazz_pending_deltas",
+    ] {
+        let sql = format!("DELETE FROM {table} WHERE tx = ?1");
+        async { conn.prepare(&sql, true)?.execute([tx]).await }
+            .await
+            .map_err(storage)?;
+    }
+    for (n, op) in ops.iter().enumerate() {
+        write_op(conn, tx, n as i64, op).await?;
+    }
+    Ok(())
+}
+
 /// Has op `n` of pending commit `tx` built on `bases`.
 pub(crate) async fn replace_bases<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,

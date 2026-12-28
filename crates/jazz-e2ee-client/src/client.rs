@@ -552,6 +552,30 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Loads the held-key documents the store has and this runtime does not
+    /// know. Returns their spaces.
+    pub(crate) async fn load_added_keys(&self) -> Result<BTreeSet<SpaceAddress>, ClientError> {
+        let mut documents = self.documents.lock().await;
+        let mut added = BTreeSet::new();
+        for name in self.store.list(&self.scope).await? {
+            let Some(root_id) = name.strip_prefix(HELD_PREFIX) else {
+                continue;
+            };
+            if documents.held.contains_key(root_id) || documents.unrecognised.contains(&name) {
+                continue;
+            }
+            let Some(stored) = self.store.load(&self.scope, &name).await? else {
+                continue;
+            };
+            self.accept_document(&mut documents, &name, stored, &mut None)
+                .await?;
+            if let Some(space) = self.shared.keys.borrow().held.space(root_id) {
+                added.insert(space.address().clone());
+            }
+        }
+        Ok(added)
+    }
+
     async fn accept_document<'a>(
         &'a self,
         documents: &mut Documents,
@@ -1074,6 +1098,11 @@ impl E2eeClient {
                 .borrow_mut()
                 .invalidate_rotation_checks(&mut keys);
         }
+        if online != keys.online {
+            let mut uploads = self.shared.uploads.borrow_mut();
+            uploads.forget_shared(None);
+            uploads.link_changed();
+        }
         keys.online = online;
         keys.link_reported = true;
         drop(keys);
@@ -1218,7 +1247,12 @@ impl E2eeClient {
             let Some(root) = self.shared.added_members.borrow().root_of(*row) else {
                 continue;
             };
-            if !Self::stored_in(db, &root.root_id, tx).await? {
+            let waits = if root.alone {
+                root.tx.as_deref() == Some(tx)
+            } else {
+                Self::stored_in(db, &root.root_id, tx).await?
+            };
+            if !waits {
                 continue;
             }
             let members = crate::spaces::local_members(db, &root.space).await?;
@@ -1447,6 +1481,13 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// Drops the verified account as a pass whose read contradicts it does.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn contradict_account_for_test(&self) {
+        self.forget_account_on(jazz_e2ee::protocol::error::ProtocolError::StaleState.into());
+    }
+
     /// The full acquisitions (`"acquire"`), passes (`"pass"`), repair
     /// transactions (`"repair"`, as each attempt begins) and steps of
     /// the session's background pass (`"background"`, before that step's
@@ -1502,6 +1543,7 @@ impl E2eeClient {
                 column: "body".to_owned(),
                 space: crate::state::unchecked_address(space),
                 epoch_id: epoch_id.to_owned(),
+                accepted: true,
             });
         }
     }
@@ -2008,6 +2050,14 @@ impl E2eeClient {
     #[cfg(any(test, feature = "testing"))]
     pub fn take_chain_read_counts(&self) -> crate::state::ChainReadCounts {
         std::mem::take(&mut self.shared.member_watch.borrow_mut().chain_read_counts)
+    }
+
+    /// Has reads show none of the device keys of `account` from now on, as if
+    /// they had not arrived (`None`: what the server holds).
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn hide_device_keys_for_test(&self, account: Option<String>) {
+        self.shared.member_watch.borrow_mut().keys_not_shown_of = account;
     }
 
     /// Rewrites what the server shows of space roots and successors to
@@ -2759,6 +2809,7 @@ impl E2eeClient {
         *self.account.borrow_mut() = None;
         *self.verified_read.borrow_mut() = None;
         *self.awaiting_read.borrow_mut() = None;
+        *self.shared.account_dropped.borrow_mut() = None;
         *documents = Documents::default();
         // Once the old incarnation is deleted, the runtime has no device
         // until the new one is stored: any failure from here closes it, so

@@ -543,8 +543,10 @@ impl E2eeClient {
     }
 
     /// Tells the app which rows of `table` in `space` no other device can
-    /// read, once per row and `repair` while the client runs. A failed read
-    /// of the store tells nothing: the next natural moment reads it again.
+    /// read, once per row and `repair` while the client runs. One the
+    /// server has not accepted is not such a row: it waits here for the key
+    /// (protocol §5.4). A failed read of the store tells nothing: the next
+    /// natural moment reads it again.
     async fn tell_unreadable_to_others(
         &self,
         db: &Db,
@@ -552,9 +554,19 @@ impl E2eeClient {
         table: &str,
         repair: RepairState,
     ) {
-        let Ok(noted) = self.noted_rows(db, space, table).await else {
+        let Ok(mut noted) = self.noted_rows(db, space, table).await else {
             return;
         };
+        let pending = db.pending_upload_rows(table).unwrap_or_default();
+        // In a tab, another tab's too.
+        let held = db.held_uploads().into_iter().flat_map(|held| held.rows);
+        for (table, row) in pending
+            .into_iter()
+            .map(|row| (table.to_owned(), row))
+            .chain(held)
+        {
+            noted.remove(&(table, row));
+        }
         for ((_, row), (_, columns)) in noted {
             self.shared
                 .row_unreadable_to_others(space, table, row, columns, repair);

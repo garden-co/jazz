@@ -139,6 +139,12 @@ pub const FEATURE_NULL_DEFAULTS: WireFeatures = 1 << 24;
 pub const NULL_DEFAULTS_REQUIRED: &str =
     "update_required: update the app to sync with an m.require migration";
 
+/// The replica says which of its commits its relay may send (sync messages
+/// tag 28 and 29, E2EE protocol §5.4): a relay that holds no encryption keys
+/// asks it about every sealed commit, and sends those of a replica without
+/// this at once.
+pub const FEATURE_HOLDS_UPLOADS: WireFeatures = 1 << 27;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -714,6 +720,7 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_ROWS_V1
         | FEATURE_HIDDEN_CURRENT
         | FEATURE_ENCRYPTED_TEXT_MERGE
+        | FEATURE_HOLDS_UPLOADS
         | FEATURE_NULL_DEFAULTS
         | runtime_transport_compression_features()
 }

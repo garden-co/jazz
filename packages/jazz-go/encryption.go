@@ -490,6 +490,49 @@ func (e *Encryption) KeysRotate(ctx context.Context, table, id string) error {
 	return e.Call(ctx, "keysRotate", map[string]any{"table": table, "id": id}, nil)
 }
 
+// WaitingRow is a row a waiting write writes.
+type WaitingRow struct {
+	Table string `json:"table"`
+	ID    string `json:"id"`
+}
+
+// WaitingFor is what a waiting write waits for: Type "space-key" with the
+// space, "earlier-write" (a waiting write it builds on), or "unknown-key" (a
+// key this device no longer holds).
+type WaitingFor struct {
+	Type  string         `json:"type"`
+	Space *DeliverySpace `json:"space,omitempty"`
+}
+
+// WaitingWrite is a write to encrypted columns that Jazz keeps on this device
+// until the space's key is settled, or a write that builds on one. The app
+// shows it like any other local write; no one else has it yet. ID names it for
+// DiscardWaitingWrite.
+type WaitingWrite struct {
+	ID       string       `json:"id"`
+	Rows     []WaitingRow `json:"rows"`
+	WaitsFor WaitingFor   `json:"waitsFor"`
+}
+
+// WaitingWrites are the writes this device keeps until a space's key is
+// settled, oldest first. After a restart, they are listed once the device is
+// connected.
+func (e *Encryption) WaitingWrites(ctx context.Context) ([]WaitingWrite, error) {
+	var writes []WaitingWrite
+	err := e.Call(ctx, "waitingWrites", nil, &writes)
+	return writes, err
+}
+
+// DiscardWaitingWrite takes back a waiting write and those that build on it:
+// their rows go back to what they were, for good, and no one else ever sees
+// them. False if it no longer waits or may already have been sent, and then
+// nothing is taken back.
+func (e *Encryption) DiscardWaitingWrite(ctx context.Context, id string) (bool, error) {
+	var discarded bool
+	err := e.Call(ctx, "discardWaitingWrite", map[string]any{"id": id}, &discarded)
+	return discarded, err
+}
+
 // RecoveryCreate makes a recovery phrase (24 words) to keep. It registers
 // nothing: RecoveryRegister does. Only for an account the app signs in itself
 // (a device account's recovery is its account key).

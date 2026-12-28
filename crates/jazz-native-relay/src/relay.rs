@@ -634,6 +634,13 @@ impl NativeRelay {
         })
     }
 
+    /// How many sealed commits the relay's own store holds back.
+    #[cfg(test)]
+    pub(crate) fn held_uploads(&self) -> usize {
+        self.run(|worker| Ok(worker.persistent.db.held_uploads().len()))
+            .unwrap()
+    }
+
     /// The encryption stage each attached foreground holds.
     #[cfg(test)]
     pub(crate) fn foreground_stages(&self) -> Vec<Option<jazz::db::EncryptionStage>> {
@@ -1216,9 +1223,9 @@ pub(crate) struct RelayWorker {
     redrive: bool,
     /// When time-bound waits were last evaluated.
     timed: Instant,
-    /// The keyless hooks an encrypted relay's databases open with unless a
-    /// device UI peer brings the runtime's.
-    keyless: Option<Rc<dyn jazz::e2ee::E2eeHooks>>,
+    /// An encrypted relay's: its store opens with the relay's hooks, a UI
+    /// peer with keyless ones unless a device brings the runtime's.
+    declarations: Option<Declarations>,
 }
 
 /// The owner services immediate ticks and the earliest delayed tick per binding.
@@ -1301,29 +1308,42 @@ fn relay_db_config(schema: JazzSchema, identity: DbIdentity, migrations: &Migrat
         .with_migrations(migrations.schemas.clone(), migrations.lenses.clone())
 }
 
+/// The config of a relay's own store.
+fn store_config(
+    schema: JazzSchema,
+    identity: DbIdentity,
+    migrations: &Migrations,
+    declarations: Option<&Declarations>,
+) -> DbConfig {
+    let config = relay_db_config(schema, identity, migrations);
+    match declarations {
+        Some(declarations) => config.with_e2ee(crate::encryption::relay(declarations.clone())),
+        None => config,
+    }
+}
+
 impl RelayWorker {
-    /// The config of one of this relay's databases, with the keyless hooks
-    /// of an encrypted relay.
-    fn db_config(&self, schema: JazzSchema, identity: DbIdentity) -> DbConfig {
-        let config = relay_db_config(schema, identity, &self.migrations);
-        if let Some(hooks) = &self.keyless {
-            return config.with_e2ee(Rc::clone(hooks));
+    /// The config of a UI peer's database.
+    fn peer_config(&self, identity: DbIdentity) -> DbConfig {
+        let config = relay_db_config(self.schema.clone(), identity, &self.migrations);
+        match self.declarations.clone() {
+            Some(declarations) => config.with_e2ee(crate::encryption::keyless(declarations)),
+            None => config,
         }
-        config
     }
 
     fn open(config: RelayOpenConfig) -> Result<Self, RelayError> {
-        let keyless = config.declarations.clone().map(crate::encryption::keyless);
         ensure_sqlite_store(&config.sqlite_path)?;
         if let Some(parent) = config.sqlite_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| RelayError::Storage(error.to_string()))?;
         }
-        let mut db_config =
-            relay_db_config(config.schema.clone(), config.identity, &config.migrations);
-        if let Some(hooks) = &keyless {
-            db_config = db_config.with_e2ee(Rc::clone(hooks));
-        }
+        let db_config = store_config(
+            config.schema.clone(),
+            config.identity,
+            &config.migrations,
+            config.declarations.as_ref(),
+        );
         let db = block_on(binding_host::open_file(
             db_config,
             &config.sqlite_path,
@@ -1352,7 +1372,7 @@ impl RelayWorker {
             rebuilt: false,
             redrive: false,
             timed: Instant::now(),
-            keyless,
+            declarations: config.declarations,
         })
     }
 
@@ -1483,7 +1503,7 @@ impl RelayWorker {
     ) -> Result<(), RelayError> {
         // A device brings the runtime's hooks; any other peer of an
         // encrypted relay is keyless like the relay.
-        let mut db_config = self.db_config(self.schema.clone(), identity);
+        let mut db_config = self.peer_config(identity);
         if let Some(runtime) = &runtime {
             db_config = db_config.with_e2ee(runtime.built.client().hooks());
             db_config.add_creator_as_member = runtime.add_creator_as_member;
@@ -1510,6 +1530,8 @@ impl RelayWorker {
                 Rc::new(move || wake_store.request_wake()),
             )
         });
+        // Reads that wait for the server acquire the keys they lack.
+        binding.set_waiting_reader(encryption.as_ref().map(|runtime| runtime.waiting_reader()));
         let mutation_errors = Rc::new(RefCell::new(Vec::new()));
         let reports = Rc::clone(&mutation_errors);
         *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
@@ -1777,7 +1799,12 @@ impl RelayWorker {
         block_on(self.persistent.close()).map_err(|error| error.to_string())?;
         delete_store_files(&self.sqlite_path).map_err(|error| error.to_string())?;
         let db = block_on(binding_host::open_file(
-            self.db_config(self.schema.clone(), self.identity),
+            store_config(
+                self.schema.clone(),
+                self.identity,
+                &self.migrations,
+                self.declarations.as_ref(),
+            ),
             &self.sqlite_path,
             FileOptions::default(),
         ))
