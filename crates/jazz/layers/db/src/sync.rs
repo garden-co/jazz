@@ -6810,27 +6810,38 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             None => crate::compile::Session::system(),
         };
         let binding = BTreeMap::new();
-        let mut ctx = Ctx::new(reader.policies, None, &session, &binding)
-            .with_cut(Some(Cut::as_of(at)), false);
-        let source = ctx.source(schema)?;
-        let readable = ctx.read_policy(schema, "v", &session)?;
-        let tagged = (!contains)
-            .then(|| self.tag_for_lookup(table, column, value))
-            .flatten();
-        ctx.params.push(tagged.unwrap_or_else(|| value.clone()));
-        let bound = ctx.params.len();
-        let filter = if column == "id" {
-            format!("v.id = ?{bound}")
-        } else {
-            self.holds_sql(table, column, contains, value, "v.", bound)
-        };
-        let sql = format!(
-            "SELECT v.id, v._clock FROM {source} AS v WHERE {filter} \
+        // Again without making past rows once, when that takes too long a
+        // statement.
+        let mut past_once = true;
+        let (sql, params) = loop {
+            let mut ctx = Ctx::new(reader.policies, None, &session, &binding)
+                .with_short_statements(self.short_statements())
+                .with_cut(Some(Cut::as_of(at)), false)
+                .with_past_once(past_once);
+            let source = ctx.source(schema)?;
+            let readable = ctx.read_policy(schema, "v", &session)?;
+            let tagged = (!contains)
+                .then(|| self.tag_for_lookup(table, column, value))
+                .flatten();
+            ctx.params.push(tagged.unwrap_or_else(|| value.clone()));
+            let bound = ctx.params.len();
+            let filter = if column == "id" {
+                format!("v.id = ?{bound}")
+            } else {
+                self.holds_sql(table, column, contains, value, "v.", bound)
+            };
+            let sql = format!(
+                "SELECT v.id, v._clock FROM {source} AS v WHERE {filter} \
              AND (v._state & {STATE_DELETED}) = 0 AND ({readable})"
-        );
+            );
+            if !ctx.fits_otherwise(sql.len()) {
+                break (sql, ctx.params);
+            }
+            past_once = false;
+        };
         let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let rows: Vec<(Vec<u8>, i64)> = statement
-            .query_map(params_from_iter(ctx.params.iter()), |r| {
+            .query_map(params_from_iter(params.iter()), |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .await
@@ -11749,14 +11760,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                  yet. Retry the transaction"
             ))
         };
-        for stored in tables {
+        // Each table, and whether its check may make past rows once: again
+        // without, when that takes too long a statement.
+        let mut tables: VecDeque<_> = tables.into_iter().map(|table| (table, true)).collect();
+        while let Some((stored, past_once)) = tables.pop_front() {
             let Some(table) = schema.by_stored(&stored) else {
                 // Internal tables have no row policy.
                 continue;
             };
             let mut ctx = Ctx::new(schema, None, &session, &binding)
+                .with_short_statements(self.short_statements())
                 .with_namespace(namespace)
-                .with_cut(Some(cut.clone()), false);
+                .with_cut(Some(cut.clone()), false)
+                .with_past_once(past_once);
             let visible = ctx.operation_policy(table, Operation::Select, "v", &session)?;
             let consulted = ctx.tables.clone();
             let Some(allowed) = ctx.history_gate(table, "v", &session)? else {
@@ -11802,6 +11818,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     written.insert(dep.clone());
                 }
             }
+            let written_since = writes;
             let source = ctx.source(table)?;
             let seq = ctx.params.len() + 1;
             ctx.params.push(Sql::Integer(cut.seq.t()));
@@ -11872,6 +11889,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 candidates.join(" UNION ALL "),
                 conditions.join(" AND ")
             );
+            if ctx.fits_otherwise(sql.len()) {
+                writes = written_since;
+                tables.push_front((stored, false));
+                continue;
+            }
             let withheld: Option<i64> = self
                 .conn
                 .cached_row(&sql, params_from_iter(ctx.params.iter()), |r| r.get(0))
