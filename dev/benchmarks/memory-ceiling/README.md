@@ -30,9 +30,10 @@ Leave it out to use the workspace packages after `pnpm build:core`, with
 `--server-bin` pointing at a server built from the workspace
 (`cargo build --release -p jazz-cli --bin jazz-tools`).
 
-`.github/workflows/memory-ceiling.yml` runs it nightly against the `alpha`
-dist-tag and on demand against any published version. It is not a
-CodSpeed workload: the answer is a count of app units from a search that runs
+`.github/workflows/memory-ceiling.yml` runs it nightly against
+GitHub's latest release and on demand against any version whose GitHub release
+is public (the server comes from there, so a draft can't be measured). It is
+not a CodSpeed workload: the answer is a count of app units from a search that runs
 for up to an hour, not a timed function.
 
 ## Budgets
