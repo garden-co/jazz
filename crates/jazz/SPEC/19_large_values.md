@@ -437,6 +437,9 @@ from a row it holds only partly) is fetched first, and the commit waits. A
 session's commit never waits at its relay, which may lack the version the
 commit names or hold only part of its trees: the relay pushes the nodes the
 session pushed, and the authority rejects the commit if it lacks another.
+A client keeps the trees its waiting commits name until they settle, also
+when its rows hold them no more, so that it can send them again on a new
+link.
 
 **Relays.** A relay resolves its sessions' deltas against its own store and
 re-encodes against what its upstream link knows, per direction, as above. A
@@ -595,6 +598,8 @@ learns from them which stored columns can hold a chunked cell.
 
 An epoch whose `refs` reaches 0 is deleted, releasing its root; a root at 0
 releases its tree; a node no edge, root, lease or receipt holds is reclaimed.
+On a client, a tree that a commit yet to settle names is kept until it does
+(§19.8).
 Reclamation is queued in the transaction that released the last reference and
 runs on tick, so a version's value is retained exactly as long as the version.
 An update retains every new cell's epoch before it releases any old one, so an

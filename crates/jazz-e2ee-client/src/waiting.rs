@@ -15,9 +15,13 @@ use std::task::Poll;
 use std::time::Duration;
 
 use futures::future::LocalBoxFuture;
-use jazz::db::{Db, Error, OpeningHold, UnreadableRow, WaitingAnswer, WaitingReader, WaitingRun};
+use jazz::db::{
+    Db, Error, HeldFor, OpeningHold, UnreadableRow, WaitingAnswer, WaitingReader, WaitingRun,
+};
 use jazz::e2ee::UnreadableCode;
 use jazz::ids::RowUuid;
+use jazz::tx::TxId;
+use jazz_e2ee::protocol::records::space::SpaceAddress;
 use web_time::Instant;
 
 use crate::client::E2eeClient;
@@ -217,9 +221,56 @@ impl E2eeClient {
     }
 }
 
+impl Shared {
+    /// The app's writes held back while their space's key is settling.
+    fn settling_writes(&self, db: &Db) -> BTreeSet<TxId> {
+        let uploads = self.uploads.borrow();
+        db.held_uploads()
+            .into_iter()
+            .filter(|write| match &write.held_for {
+                HeldFor::Key(space) => uploads.settling(&SpaceAddress {
+                    scope_id: space.scope_id.clone(),
+                    identifier: space.identifier.clone(),
+                }),
+                HeldFor::UnknownKey => uploads.unsought,
+                HeldFor::Dependent | HeldFor::Replica => false,
+            })
+            .map(|write| write.id)
+            .collect()
+    }
+}
+
 impl WaitingReads {
     fn upgrade(&self) -> Option<(Rc<E2eeClient>, Rc<Db>)> {
         Some((self.client.upgrade()?, self.db.upgrade()?))
+    }
+
+    /// Waits while writes made before are held back until the authority
+    /// answers for their space's key (protocol §5.4), so a read that runs
+    /// after this sees them, as it sees every earlier write. Not for one that
+    /// waits for another member, and for each write in one read at most.
+    async fn await_uploads(&self, client: &E2eeClient, db: &Db) {
+        let shared = &client.shared;
+        let mut writes = shared.settling_writes(db);
+        writes.retain(|id| !shared.outwaited.borrow().contains(id));
+        let deadline = Some(bounded(None));
+        poll_fn(|_| {
+            if writes.is_empty() {
+                return Poll::Ready(());
+            }
+            let settling = shared.settling_writes(db);
+            writes.retain(|id| settling.contains(id));
+            tick_if_owed(db, self.wake.as_ref());
+            if writes.is_empty() {
+                Poll::Ready(())
+            } else if db.may_keep_waiting(deadline) {
+                Poll::Pending
+            } else {
+                shared.outwaited.borrow_mut().append(&mut writes);
+                Poll::Ready(())
+            }
+        })
+        .await;
     }
 }
 
@@ -239,14 +290,31 @@ impl WaitingReader for WaitingReads {
         run: &'a WaitingRun<'a>,
     ) -> LocalBoxFuture<'a, Result<WaitingAnswer, Error>> {
         Box::pin(async move {
-            let _in_flight = self
-                .client
-                .upgrade()
-                .map(|client| InFlight::start(&client, self.wake.clone()));
+            let in_flight = || {
+                let client = self.client.upgrade()?;
+                Some(InFlight::start(&client, self.wake.clone()))
+            };
+            let mut counted = in_flight();
+            // Only a `Remote` read has no deadline, and only it leaves out what
+            // this device has not sent.
+            let sent = match (deadline, self.upgrade()) {
+                (None, Some((_, db))) => Some(db.held_uploads_sent()),
+                _ => None,
+            };
             let mut answer = run(false).await?;
             let Some((client, db)) = self.upgrade() else {
                 return Ok(answer);
             };
+            if let Some(sent) = sent {
+                // The background pass is what settles their keys.
+                drop(counted.take());
+                self.await_uploads(&client, &db).await;
+                counted = in_flight();
+                if db.held_uploads_sent() != sent {
+                    answer = run(true).await?;
+                }
+            }
+            let _counted = counted;
             let deadline = Some(bounded(deadline));
             // Keys are acquired on the first wait; merge inputs on each,
             // since a derivation's inputs are found a mark at a time (a

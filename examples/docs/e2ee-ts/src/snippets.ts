@@ -67,6 +67,16 @@ export async function deliverKeysNow(db: Db) {
 }
 // #endregion e2ee-deliver-keys-ts
 
+// #region e2ee-waiting-writes-ts
+export async function readTasksWithStatus(db: Db, projectId: string) {
+  const tasks = await db.all(app.tasks.where({ projectId }));
+  const writes = await db.encryption.waitingWrites.list();
+  const waiting = new Set(writes.flatMap((write) => write.rows.map((row) => row.id)));
+  // Mark these in your UI, for example "Waiting for the project's owner".
+  return tasks.map((task) => ({ task, waiting: waiting.has(task.id) }));
+}
+// #endregion e2ee-waiting-writes-ts
+
 // #region e2ee-key-delivery-pending-ts
 export async function addMemberWithKey(db: Db, projectId: string, otherAccountId: string) {
   try {

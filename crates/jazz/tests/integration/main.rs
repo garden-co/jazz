@@ -432,6 +432,9 @@ mod transaction_read_prefix;
 #[path = "../listed_view_required_relations.rs"]
 mod listed_view_required_relations;
 
+#[path = "../waiting_large_values.rs"]
+mod waiting_large_values;
+
 #[path = "../relay_missing_rows.rs"]
 mod relay_missing_rows;
 

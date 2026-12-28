@@ -330,6 +330,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             let client = &mut *self.client_mut().expect("client");
             let queues = client.port.queues.clone();
+            // Held ones too: the next send looks at them again.
+            #[cfg(feature = "e2ee-client")]
+            queues.recheck_held();
             for commit in queues.unsent.borrow_mut().iter_mut() {
                 let SyncMessage::Commit { id, kind, ops, .. } = commit else {
                     continue;

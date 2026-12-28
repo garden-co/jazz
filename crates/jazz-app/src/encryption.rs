@@ -559,7 +559,8 @@ mod plan {
 /// and browser bindings make (`ready`, `devices`, `challenge`, `answer`,
 /// `approvalCode`, `approve`, `remove`, `requestRemoval`, `completeRemovals`,
 /// `recoveryRegister`, `recoveryRestore`, `recoveryRetire`, `recoveryList`,
-/// `keysDeliver`, `keysRotate`, `deviceId`, `mergeResolutionMetrics`);
+/// `keysDeliver`, `keysRotate`, `deviceId`, `waitingWrites`,
+/// `discardWaitingWrite`, `mergeResolutionMetrics`);
 /// [`Encryption::ready`] also registers or uses the account secret's
 /// recovery.
 #[derive(Clone)]

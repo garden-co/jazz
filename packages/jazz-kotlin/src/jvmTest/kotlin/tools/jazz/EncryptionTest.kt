@@ -97,6 +97,32 @@ class EncryptionTest {
     }
 
     @Test
+    fun waiting_writes_are_listed_and_discarded() = runTest {
+        val native = object : Native by FakeNative() {
+            override fun encryptionCall(op: String, argsJson: String): String =
+                if (op == "waitingWrites") {
+                    """[{"id":"7-n","rows":[{"table":"notes","id":"a"}],""" +
+                        """"waitsFor":{"type":"space-key","space":{"scopeId":"s","id":"p","table":"projects"}}},""" +
+                        """{"id":"8-n","rows":[{"table":"notes","id":"a"}],"waitsFor":{"type":"earlier-write"}}]"""
+                } else {
+                    assertEquals("discardWaitingWrite", op)
+                    assertEquals("""{"id":"7-n"}""", argsJson)
+                    "true"
+                }
+        }
+        val encryption = Encryption(native) { it() }
+        val rows = listOf(WaitingRow("notes", "a"))
+        assertEquals(
+            listOf(
+                WaitingWrite("7-n", rows, WaitingFor("space-key", DeliverySpace("s", "p"))),
+                WaitingWrite("8-n", rows, WaitingFor("earlier-write")),
+            ),
+            encryption.waitingWrites(),
+        )
+        assertEquals(true, encryption.discardWaitingWrite("7-n"))
+    }
+
+    @Test
     fun merge_resolution_metrics_decode_the_runtimes_names() = runTest {
         var answer =
             """{"unresolved":2,"oldestUnresolvedMs":1500,"inFlight":1,"resolvedByWriter":3,""" +

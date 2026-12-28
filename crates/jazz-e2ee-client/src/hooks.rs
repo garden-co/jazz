@@ -12,14 +12,14 @@ use std::rc::Rc;
 
 use jazz::db::{CurrentRow, Error, ErrorCode, Reason, WireOp, WireWrite};
 use jazz::e2ee::{
-    E2eeDeclarations, E2eeHooks, E2eeRefusal, EpochSetId, MergeCell, OpenOutcome, QueryPlan,
-    ReadSite, Residual, ResidualPred, SealError, StreamSealer, StreamTarget, Unreadable,
-    UnreadableCode, WriteCells, WriteKind,
+    AppNames, E2eeDeclarations, E2eeHooks, E2eeRefusal, EpochSetId, MergeCell, OpenOutcome,
+    QueryPlan, ReadSite, Residual, ResidualPred, SealError, StreamSealer, StreamTarget, Unreadable,
+    UnreadableCode, Upload, WriteCells, WriteKind,
 };
 use jazz::ids::RowUuid;
 use jazz::query::{Operand, Predicate, Query};
 use jazz::records::Value;
-use jazz::tools::deployment::artifact::encryption::equality_column;
+use jazz::tools::deployment::artifact::encryption::{equality_column, is_equality_token_column};
 use jazz_e2ee::Zeroizing;
 use jazz_e2ee::agility::StreamWriter;
 use jazz_e2ee::primitives::hash::sha256;
@@ -35,11 +35,11 @@ use jazz_e2ee::protocol::content::{
 use jazz_e2ee::protocol::records::space::SpaceAddress;
 use jazz_e2ee::records::{EqualityValue, RecordKind, read_stored_record};
 
-use crate::account::rows::{Row, SPACE_ROOTS, unwrap_optional};
+use crate::account::rows::{Row, SPACE_MEMBERS, SPACE_ROOTS, unwrap_optional};
 use crate::merges::{Deriver, Effective, Notice};
 use crate::state::{
-    Catalogue, KeyState, Missing, Report, Shared, TablePlan, db_address, not_observed,
-    push_bounded, unchecked_address,
+    Catalogue, KeyState, Missing, Report, Shared, TablePlan, WaitsFor, db_address, not_observed,
+    push_bounded, unchecked_address, writes_wait_event,
 };
 use crate::values::ColumnCodec;
 
@@ -316,9 +316,14 @@ pub(crate) fn waits_for_rotation(shared: &Shared, keys: &KeyState, address: &Spa
 /// (protocol §3.2, §5.1). The key of a root whose staging was `dropped`, or
 /// whose transaction was `refused`, is not used: the runtime abandons or
 /// settles that creation first.
+///
+/// Where `commits_wait` for a settled key (§5.4), a creation the authority
+/// refused still takes writes: they stay here until the space has a key, as
+/// those made before the refusal do.
 pub(crate) fn write_key<'k>(
     keys: &'k KeyState,
     creations: &crate::state::Creations,
+    commits_wait: bool,
     address: &SpaceAddress,
 ) -> Result<WriteKey<'k>, SealError> {
     let space = || db_address(address);
@@ -339,27 +344,40 @@ pub(crate) fn write_key<'k>(
             if matches!(key.mark(), KeyMark::Unpublished { .. })
                 && let Some(error) = creations.refused.get(key.root_id()) =>
         {
-            Err(SealError::Pending(
-                if error.reason == Some(Reason::AuthorizationDenied) {
-                    E2eeRefusal::SpacePending { space: space() }
-                } else {
-                    E2eeRefusal::NeedsKey { space: space() }
-                },
-            ))
+            if error.reason != Some(Reason::AuthorizationDenied) {
+                Err(SealError::Pending(E2eeRefusal::NeedsKey { space: space() }))
+            } else if commits_wait {
+                Ok(key)
+            } else {
+                Err(SealError::Pending(E2eeRefusal::SpacePending {
+                    space: space(),
+                }))
+            }
         }
         WriteChoice::Key(key) => Ok(key),
         WriteChoice::NeedsKey => Err(SealError::Pending(E2eeRefusal::NeedsKey { space: space() })),
-        WriteChoice::SpacePending => Err(SealError::Pending(E2eeRefusal::SpacePending {
-            space: space(),
-        })),
-        // Competing roots: the runtime reads the chain and tries again;
-        // offline it cannot, and the write waits (protocol §3.2).
-        WriteChoice::NeedsChainRead if keys.online => {
-            Err(SealError::Pending(E2eeRefusal::NeedsKey { space: space() }))
-        }
-        WriteChoice::NeedsChainRead => Err(SealError::Pending(E2eeRefusal::SpacePending {
-            space: space(),
-        })),
+        WriteChoice::SpacePending => keys
+            .held
+            .refused_key(address)
+            .filter(|_| commits_wait)
+            .ok_or_else(|| SealError::Pending(E2eeRefusal::SpacePending { space: space() })),
+        // Competing roots. If none is settled, the write waits here for the
+        // one that counts. Otherwise the runtime reads the chain and tries
+        // again; offline it cannot, and the write waits here under the one
+        // that was accepted, if that is certain (protocol §3.2, §5.4).
+        WriteChoice::NeedsChainRead => keys
+            .held
+            .undecided_key(address)
+            .or_else(|| (keys.held.accepted_key(address)).filter(|_| !keys.online))
+            .filter(|_| commits_wait)
+            .ok_or_else(|| {
+                let space = space();
+                SealError::Pending(if keys.online {
+                    E2eeRefusal::NeedsKey { space }
+                } else {
+                    E2eeRefusal::SpacePending { space }
+                })
+            }),
     }
 }
 
@@ -399,6 +417,307 @@ impl StreamSealer for Sealer {
             .map_err(|error| failed(error.into()))?;
         Ok(out)
     }
+}
+
+/// The space root `op` inserts.
+fn root_of(op: &WireOp) -> Option<String> {
+    match &op.write {
+        WireWrite::Insert { table, row, .. } if logical(table) == SPACE_ROOTS => {
+            Some(uuid::Uuid::from_bytes(*row).to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Why a commit that waited for the key of `space` is refused.
+fn no_member(space: &SpaceAddress) -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        Reason::AuthorizationDenied,
+        format!(
+            "the write waited for the key of a space this account is not a member of: `{}`",
+            space.identifier
+        ),
+    )
+}
+
+/// The rows `ops` write.
+fn written_rows(ops: &[WireOp]) -> BTreeSet<[u8; 16]> {
+    ops.iter()
+        .filter_map(|op| match &op.write {
+            WireWrite::Insert { row, .. }
+            | WireWrite::Update { row, .. }
+            | WireWrite::Restore { row, .. }
+            | WireWrite::Upsert { row, .. } => Some(*row),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Hooks {
+    /// As before a write ([`Self::check_rotation`]): the spaces whose key
+    /// `ops` may be sealed again under join the watch of their members, and a
+    /// change the runtime has not served yet is taken now.
+    fn notice_before_reseal(&self, ops: &[WireOp], names: &AppNames<'_>) {
+        let spaces: BTreeSet<SpaceAddress> = {
+            let keys = self.shared.keys.borrow();
+            ops.iter()
+                .flat_map(|op| self.epochs(&op.write, names))
+                .filter_map(|epoch| held_epoch(&keys, epoch))
+                .filter(|(space, depth)| space.mark(*depth) == Some(&KeyMark::Refused))
+                .map(|(space, _)| space.address().clone())
+                .collect()
+        };
+        if spaces.is_empty() {
+            return;
+        }
+        for space in &spaces {
+            self.shared.note_write(space);
+        }
+        self.shared.notice_member_changes();
+    }
+
+    /// The keys the sealed cells of `write` name.
+    fn epochs<'w>(&self, write: &'w WireWrite, names: &AppNames<'_>) -> BTreeSet<&'w str> {
+        let (table, lists) = match write {
+            WireWrite::Insert { table, cells, .. }
+            | WireWrite::Update { table, cells, .. }
+            | WireWrite::Restore {
+                table,
+                cells: Some(cells),
+                ..
+            } => (table, vec![cells]),
+            WireWrite::Upsert {
+                table,
+                cells,
+                created,
+                ..
+            } => (table, vec![cells, created]),
+            _ => return BTreeSet::new(),
+        };
+        let Some(plan) = names.table(table).and_then(|table| self.plan(table)) else {
+            return BTreeSet::new();
+        };
+        lists
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| {
+                names
+                    .column(table, name)
+                    .is_some_and(|name| plan.columns.contains_key(name))
+            })
+            .filter_map(|(_, value)| match unwrap_optional(value) {
+                Some(Value::Bytes(stored)) => read_stored_record(stored).ok(),
+                _ => None,
+            })
+            .map(|record| record.epoch_id)
+            .collect()
+    }
+
+    /// What becomes of a commit of `ops` now: see [`E2eeHooks::upload`].
+    fn verdict(&self, ops: &[WireOp], names: &AppNames<'_>, may_have_gone: bool) -> Upload {
+        let keys = self.shared.keys.borrow();
+        let creations = self.shared.creations.borrow();
+        let mut uploads = self.shared.uploads.borrow_mut();
+        let own: BTreeSet<String> = ops.iter().filter_map(root_of).collect();
+        // A root another tab of this device made.
+        if !uploads.loopless
+            && let Some(root) = own.iter().find(|root| keys.held.space(root).is_none())
+        {
+            uploads.seek(root);
+            return Upload::WaitForUnknownKey;
+        }
+        let (mut wait, mut reseal, mut free) = (None, None, BTreeSet::new());
+        // Spaces only another member can make a key for.
+        let mut told = BTreeSet::new();
+        let epochs: BTreeSet<&str> = ops
+            .iter()
+            .flat_map(|op| self.epochs(&op.write, names))
+            .collect();
+        for epoch in epochs {
+            let Some((space, depth)) = held_epoch(&keys, epoch) else {
+                // Whether anyone else has the key cannot be told: its record
+                // was lost, or the local keys were erased.
+                if uploads.loopless {
+                    continue;
+                }
+                uploads.seek(epoch);
+                return Upload::WaitForUnknownKey;
+            };
+            let address = space.address();
+            match space.mark(depth) {
+                // One that goes up with this commit lost while it waited.
+                Some(KeyMark::Refused) if !uploads.loopless || !own.contains(space.root_id()) => {}
+                // One another tab may still hand over, but nobody here waits
+                // for: what is sealed under it gets the key the space has by
+                // then.
+                _ if keys.held.is_given_up(space) && !own.contains(space.root_id()) => {}
+                // The root goes up with this commit, which may create its
+                // space.
+                _ if own.contains(space.root_id()) => {
+                    uploads.with_rows.insert(space.root_id().to_owned());
+                    continue;
+                }
+                Some(KeyMark::Unpublished { .. }) if !uploads.loopless => {
+                    if uploads.untold.contains(space.root_id()) {
+                        let rows = written_rows(ops);
+                        if uploads.refused_in(address, space.root_id(), rows) == Some(true) {
+                            return Upload::Refuse(no_member(address));
+                        }
+                    }
+                    // A root of this run asks once it has its fate.
+                    if !creations.staged.contains(space.root_id()) {
+                        uploads.wait(address, space.root_id(), WaitsFor::Fate);
+                    }
+                    wait.get_or_insert(address);
+                    continue;
+                }
+                _ => {
+                    if !uploads.loopless && self.shared.unshared(space, &uploads) {
+                        uploads.wait(address, space.root_id(), WaitsFor::Member);
+                        wait.get_or_insert(address);
+                    } else {
+                        free.insert(address);
+                    }
+                    continue;
+                }
+            }
+            let refused = uploads.refused_in(address, space.root_id(), written_rows(ops));
+            if refused == Some(false) {
+                wait.get_or_insert(address);
+                continue;
+            }
+            if refused == Some(true) {
+                return Upload::Refuse(no_member(address));
+            }
+            match real_key(&keys, address) {
+                Some(key)
+                    if uploads.loopless
+                        || !keys
+                            .held
+                            .space(key.root_id())
+                            .is_some_and(|space| self.shared.unshared(space, &uploads)) =>
+                {
+                    // Sealing is a new use of the key: a rotation goes first
+                    // where one goes ahead of a write.
+                    if !uploads.loopless
+                        && (!keys.online || waits_for_rotation(&self.shared, &keys, address))
+                        && !uploads.rotation_failed.contains(address)
+                    {
+                        uploads.wait(address, key.root_id(), WaitsFor::Rotation);
+                        wait.get_or_insert(address);
+                    } else {
+                        reseal.get_or_insert(address);
+                    }
+                }
+                key => {
+                    // The space's own root may be this account's, made on
+                    // another device: then it lacks a member.
+                    match key {
+                        Some(key) => uploads.wait(address, key.root_id(), WaitsFor::Member),
+                        None => {
+                            uploads.wait(address, space.root_id(), WaitsFor::Key);
+                            if keys.creation_refused.contains(address) {
+                                told.insert(address);
+                            }
+                        }
+                    }
+                    wait.get_or_insert(address);
+                }
+            }
+        }
+        // Those that lost go up with their commit all the same: until it is
+        // accepted, a read of the space's roots leaves them out.
+        if !uploads.loopless {
+            for root in &own {
+                if let Some(space) = keys.held.space(root)
+                    && space.mark(0) == Some(&KeyMark::Refused)
+                {
+                    let lost = uploads.lost_roots.entry(space.address().clone());
+                    lost.or_default().insert(root.clone());
+                }
+            }
+        }
+        for space in told {
+            if !uploads.unchecked.contains_key(space) {
+                self.shared.tell_writes_wait(space);
+            }
+        }
+        if !uploads.loopless
+            && let Some(space) = own
+                .iter()
+                .filter_map(|root| keys.held.space(root))
+                .find(|root| {
+                    !creates_space(ops, root.address())
+                        && !uploads.looked.contains(root.root_id())
+                        && root.mark(0) != Some(&KeyMark::Refused)
+                })
+        {
+            let (address, root) = (space.address(), space.root_id());
+            if may_have_gone {
+                uploads.may_have_gone.insert(root.to_owned());
+            }
+            let unlooked = uploads.unlooked.entry(address.clone()).or_default();
+            unlooked.insert(root.to_owned());
+            uploads.wait(address, root, WaitsFor::Look);
+            return Upload::Wait(db_address(address));
+        }
+        if let Some(space) = wait {
+            return Upload::Wait(db_address(space));
+        }
+        for space in free {
+            uploads.waiting.retain(|(waits, ..)| waits != space);
+            let mut published = self.shared.published.borrow_mut();
+            published.forget_event(&writes_wait_event(space));
+        }
+        reseal.map_or(Upload::Send, |space| Upload::Reseal(db_address(space)))
+    }
+}
+
+/// Whether `ops` create the row that is `space`: nobody else can have made a
+/// key for it.
+fn creates_space(ops: &[WireOp], space: &SpaceAddress) -> bool {
+    ops.iter().any(|op| {
+        matches!(&op.write, WireWrite::Insert { table, row, .. }
+            if logical(table) != SPACE_ROOTS
+                && uuid::Uuid::from_bytes(*row).to_string() == space.identifier)
+    })
+}
+
+/// A name as the app's schema has it: a stored one may end in `~hash`.
+pub(crate) fn logical(name: &str) -> &str {
+    name.split_once('~').map_or(name, |(name, _)| name)
+}
+
+/// The held space of version `epoch`, and the version's depth in it.
+fn held_epoch<'k>(
+    keys: &'k KeyState,
+    epoch: &str,
+) -> Option<(&'k jazz_e2ee::protocol::content::HeldSpace, usize)> {
+    keys.held
+        .spaces()
+        .iter()
+        .find_map(|space| Some((space, space.depth_of(epoch)?)))
+}
+
+/// The key of the space's own chain a write to `address` seals under, if
+/// this device holds one the authority accepted.
+fn real_key<'k>(keys: &'k KeyState, address: &SpaceAddress) -> Option<WriteKey<'k>> {
+    match keys.held.write_key(address, true) {
+        WriteChoice::Key(key) if *key.mark() == KeyMark::Published => Some(key),
+        _ => None,
+    }
+}
+
+/// Puts `bytes` where `cell` holds its own, in the same wrappers.
+fn replace_bytes(cell: Option<&mut Value>, bytes: Vec<u8>) {
+    let Some(mut cell) = cell else {
+        return;
+    };
+    while let Value::Nullable(Some(inner)) = cell {
+        cell = inner;
+    }
+    *cell = Value::Bytes(bytes);
 }
 
 impl E2eeHooks for Hooks {
@@ -443,6 +762,8 @@ impl E2eeHooks for Hooks {
                     bound,
                 );
             }
+            // Whether another member holds the key is looked at again.
+            (self.shared.uploads.borrow_mut()).forget_shared(Some(&space));
             let mut changes = self.shared.member_changes.borrow_mut();
             push_bounded(&mut changes, (write.row, space, self.shared.now()), bound);
         }
@@ -456,6 +777,8 @@ impl E2eeHooks for Hooks {
         if write.table == crate::account::rows::SPACE_MEMBERS
             && matches!(write.kind, WriteKind::Delete)
         {
+            // Whose member row it was is read later.
+            self.shared.uploads.borrow_mut().forget_shared(None);
             self.shared
                 .member_removals
                 .borrow_mut()
@@ -531,7 +854,15 @@ impl E2eeHooks for Hooks {
             return Ok(());
         }
         let row_id = write.row.0.to_string();
-        let identifier = space.ok_or_else(|| refused("an encrypted write names its space"))?;
+        let identifier = space.ok_or_else(|| {
+            refused(match (&write.kind, write.stored_space) {
+                (WriteKind::Update, None) => {
+                    "the row to update is not on this device: it was never stored here, or was \
+                     deleted"
+                }
+                _ => "an encrypted write names its space",
+            })
+        })?;
         let address = Self::address(&self.shared.keys.borrow(), plan, &identifier)
             .map_err(SealError::Refused)?;
         // An encrypted upload checked for rotation before consuming its source.
@@ -539,7 +870,12 @@ impl E2eeHooks for Hooks {
             self.check_rotation(&address)?;
         }
         let keys = self.shared.keys.borrow();
-        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
+        let key = write_key(
+            &keys,
+            &self.shared.creations.borrow(),
+            self.shared.commits_wait(),
+            &address,
+        )?;
         let catalogue = keys
             .catalogue
             .as_ref()
@@ -607,7 +943,25 @@ impl E2eeHooks for Hooks {
         let mark = |root_id: String| crate::state::RootWrite {
             space: address.clone(),
             root_id,
+            alone: false,
+            tx: None,
         };
+        // Its root went up alone, ahead of it.
+        if self
+            .shared
+            .creations
+            .borrow_mut()
+            .alone
+            .remove(key.root_id())
+        {
+            self.shared.added_members.borrow_mut().root_written(
+                write.row,
+                crate::state::RootWrite {
+                    alone: true,
+                    ..mark(key.root_id().to_owned())
+                },
+            );
+        }
         if write.streamed_column.is_some() {
             if matches!(key.mark(), KeyMark::Unpublished { .. })
                 && self
@@ -655,7 +1009,12 @@ impl E2eeHooks for Hooks {
             .ok_or_else(|| SealError::Refused(rejected("an encrypted write names its space")))?;
         let address = Self::address(&keys, self.plan(table).expect("sealed table"), &id)
             .map_err(SealError::Refused)?;
-        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
+        let key = write_key(
+            &keys,
+            &self.shared.creations.borrow(),
+            self.shared.commits_wait(),
+            &address,
+        )?;
         if key.root_id() != root {
             return Err(SealError::Refused(rejected(
                 "the space root changed during the upload",
@@ -700,17 +1059,233 @@ impl E2eeHooks for Hooks {
                     .filter(|space| crate::spaces::has_unpublished(space))
                 {
                     creations.refused.insert(id, error.clone());
-                    // Writes already sealed under its key may be accepted:
-                    // the background pass repairs them, or tells the app.
-                    self.shared
-                        .member_watch
-                        .borrow_mut()
-                        .background_requests
-                        .entry(space.address().clone())
-                        .or_default();
+                    // Commits sealed under its key wait for the space's own:
+                    // the runtime gets it, or tells the app.
+                    self.shared.uploads.borrow_mut().request(space.address());
                 }
             }
         }
+    }
+
+    fn committed(&self, tx: jazz::tx::TxId, rows: &[RowUuid]) {
+        let id = || jazz::model::transaction::TransactionId::from_committed_tx(tx).to_string();
+        let mut added = self.shared.added_members.borrow_mut();
+        for row in rows {
+            added.root_write_committed(*row, id);
+        }
+    }
+
+    fn insert_accepted(&self, table: &str, row: RowUuid) {
+        let mut uploads = self.shared.uploads.borrow_mut();
+        match logical(table) {
+            SPACE_ROOTS => {
+                let row = row.0.to_string();
+                let keys = self.shared.keys.borrow();
+                if let Some(space) = keys.held.space(&row) {
+                    uploads.request(space.address());
+                    uploads.went(space.address(), &row);
+                    if let Some(lost) = uploads.lost_roots.get_mut(space.address()) {
+                        lost.remove(&row);
+                    }
+                }
+            }
+            SPACE_MEMBERS => {
+                // Passes over the space left the member out.
+                if let Some(space) = uploads.members.remove(&row) {
+                    uploads.request(&space);
+                    uploads.members_went.insert(space);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn asked_no_longer(&self, ops: &[WireOp]) {
+        let keys = self.shared.keys.borrow();
+        let mut uploads = self.shared.uploads.borrow_mut();
+        for root in ops.iter().filter_map(root_of) {
+            if let Some(space) = keys.held.space(&root)
+                && uploads.went(space.address(), &root)
+            {
+                uploads.request(space.address());
+            }
+        }
+    }
+
+    fn may_hold_uploads(&self) -> bool {
+        let keys = self.shared.keys.borrow();
+        let uploads = self.shared.uploads.borrow();
+        // Any commit may name a key this device does not hold.
+        !uploads.loopless
+            || keys
+                .held
+                .spaces()
+                .iter()
+                .any(|space| space.held().any(|(_, mark)| *mark != KeyMark::Published))
+    }
+
+    fn seals(&self, table: &str, column: &str) -> bool {
+        self.plan(table).is_some_and(|plan| {
+            plan.columns.contains_key(column) || is_equality_token_column(Some(&plan.entry), column)
+        })
+    }
+
+    fn upload(&self, ops: &[WireOp], names: &AppNames<'_>, may_have_gone: bool) -> Upload {
+        self.notice_before_reseal(ops, names);
+        self.verdict(ops, names, may_have_gone)
+    }
+
+    fn reseal(&self, ops: &mut [WireOp], names: &AppNames<'_>) -> Result<bool, Error> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let mut uploads = self.shared.uploads.borrow_mut();
+            if uploads.fail_reseals > 0 {
+                uploads.fail_reseals -= 1;
+                let told = "sealing again failed for the test";
+                return Err(Error::new(ErrorCode::NotObserved, told));
+            }
+        }
+        let keys = self.shared.keys.borrow();
+        let Some(catalogue) = keys.catalogue.as_ref() else {
+            return Ok(false);
+        };
+        let suite = self
+            .shared
+            .registry
+            .select(&self.shared.selected)
+            .map_err(|error| failed(ContentError::from(error)))?;
+        let mut lookups = KeyLookups::new(&keys.held);
+        let mut resealed = BTreeSet::new();
+        for op in ops {
+            let (table, row, lists) = match &mut op.write {
+                WireWrite::Insert {
+                    table, row, cells, ..
+                }
+                | WireWrite::Update {
+                    table, row, cells, ..
+                }
+                | WireWrite::Restore {
+                    table,
+                    row,
+                    cells: Some(cells),
+                    ..
+                } => (table, row, vec![cells]),
+                WireWrite::Upsert {
+                    table,
+                    row,
+                    cells,
+                    created,
+                    ..
+                } => (table, row, vec![cells, created]),
+                _ => continue,
+            };
+            let stored_table = &*table;
+            let Some((table, plan)) = names
+                .table(stored_table)
+                .and_then(|table| Some((table, self.plan(table)?)))
+            else {
+                continue;
+            };
+            let row_id = uuid::Uuid::from_bytes(*row).to_string();
+            let table_id = catalogue.table(table)?;
+            for cells in lists {
+                let columns: Vec<String> = cells.keys().cloned().collect();
+                for stored_name in columns {
+                    let Some((name, codec)) = names
+                        .column(stored_table, &stored_name)
+                        .and_then(|name| Some((name, plan.columns.get(name)?)))
+                    else {
+                        continue;
+                    };
+                    let Some(Value::Bytes(stored)) =
+                        cells.get(&stored_name).and_then(unwrap_optional)
+                    else {
+                        continue;
+                    };
+                    let Ok(record) = read_stored_record(stored) else {
+                        continue;
+                    };
+                    let Some((space, depth)) = held_epoch(&keys, record.epoch_id) else {
+                        continue;
+                    };
+                    if space.mark(depth) == Some(&KeyMark::Published) {
+                        continue;
+                    }
+                    let Some(key) = real_key(&keys, space.address()) else {
+                        return Ok(false);
+                    };
+                    resealed.insert(space.address());
+                    let target = RowTarget {
+                        domain: &self.shared.content,
+                        space: space.address(),
+                        table_id,
+                        row_id: &row_id,
+                    };
+                    let sealed_as = column(catalogue, table, name, codec)?;
+                    let streamed = record.kind == RecordKind::Stream;
+                    let Opened::Value(value) = open_cell_with(
+                        &mut lookups,
+                        &self.shared.registry,
+                        &target,
+                        &sealed_as,
+                        stored,
+                    )
+                    .map_err(failed)?
+                    else {
+                        return Err(rejected(format!(
+                            "`{table}.{name}` cannot be opened to encrypt it again"
+                        )));
+                    };
+                    let decoded = if streamed {
+                        Some(Value::Bytes(value.to_vec()))
+                    } else {
+                        codec.decode(&value)
+                    }
+                    .ok_or_else(|| {
+                        rejected(format!("`{table}.{name}` does not hold its column's type"))
+                    })?;
+                    let value = if streamed {
+                        Zeroizing::new(codec.encode(&decoded).ok_or_else(|| {
+                            rejected(format!("`{table}.{name}` does not hold its column's type"))
+                        })?)
+                    } else {
+                        value
+                    };
+                    let equality = codec.equality.and_then(|_| codec.equality_value(&decoded));
+                    let sealed = seal_cells(
+                        &suite,
+                        &key,
+                        &target,
+                        &[CellInput {
+                            column: sealed_as,
+                            value: &value,
+                            equality: equality.as_ref(),
+                        }],
+                        &mut **self.shared.random.borrow_mut(),
+                    )
+                    .map_err(failed)?;
+                    let cell = sealed
+                        .cells
+                        .into_iter()
+                        .next()
+                        .expect("one cell was sealed");
+                    replace_bytes(cells.get_mut(&stored_name), cell.stored);
+                    if let Some(token) = cell.equality_token {
+                        let column = equality_column(name);
+                        let at = cells
+                            .keys()
+                            .find(|key| names.column(stored_table, key) == Some(&column))
+                            .cloned();
+                        replace_bytes(at.and_then(|at| cells.get_mut(&at)), token);
+                    }
+                }
+            }
+        }
+        let mut uploads = self.shared.uploads.borrow_mut();
+        for space in resealed {
+            uploads.rotation_failed.remove(space);
+        }
+        Ok(true)
     }
 
     fn open_rows(
@@ -747,6 +1322,7 @@ impl E2eeHooks for Hooks {
         for mut row in rows.drain(..) {
             let row_uuid: RowUuid = row.row_uuid();
             let row_id = row_uuid.0.to_string();
+            let accepted = row.seq().accepted();
             // A read that selects no encrypted column has nothing to open
             // and needs no space.
             if !plan.columns.keys().any(|name| row.cell(name).is_some()) {
@@ -936,6 +1512,7 @@ impl E2eeHooks for Hooks {
                             column: name.clone(),
                             space: address.clone(),
                             epoch_id: epoch_id.clone(),
+                            accepted,
                         });
                         outcome
                             .missing_reports
@@ -1233,7 +1810,12 @@ impl E2eeHooks for Hooks {
             .map_err(SealError::Refused)?;
         self.check_rotation(&address)?;
         let keys = self.shared.keys.borrow();
-        let key = write_key(&keys, &self.shared.creations.borrow(), &address)?;
+        let key = write_key(
+            &keys,
+            &self.shared.creations.borrow(),
+            self.shared.commits_wait(),
+            &address,
+        )?;
         let catalogue = keys
             .catalogue
             .as_ref()

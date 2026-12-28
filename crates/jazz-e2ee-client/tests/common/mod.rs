@@ -440,6 +440,55 @@ pub fn link_pinned_with(
     (link, session, wire)
 }
 
+/// Publish `app` to `server` through the deploy pipeline the server runs,
+/// returning its bundle, which is the one the loader computed.
+pub fn deploy(
+    server: &Db,
+    app: &jazz::tools::deployment::artifact::LoadedApp,
+) -> jazz::catalogue::BundleId {
+    use jazz::catalogue::{CatalogueLens, CataloguePut, Permissions, bundle_id};
+    use jazz::tools::SchemaHash;
+    use jazz::tools::deployment::{
+        DeploymentCatalogue, prepare_catalogue_change, prepare_encrypted_deployment,
+    };
+
+    let rows = block_on(server.catalogue()).unwrap();
+    let stored = DeploymentCatalogue {
+        schemas: rows.schemas.iter().map(|s| s.schema.clone()).collect(),
+        ..Default::default()
+    };
+    let (prepared, _) =
+        prepare_encrypted_deployment(&stored, app.deployment_request(false), app.encryption())
+            .unwrap();
+    let source = prepared.active_schema().public_schema();
+    let hash = SchemaHash::compute(source);
+    let permissions: Permissions = source
+        .iter()
+        .filter(|(_, table)| table.policies != TablePolicies::default())
+        .map(|(name, table)| (*name, table.policies.clone()))
+        .collect();
+    let put = CataloguePut {
+        schemas: prepared.schemas().iter().map(|s| (s.clone(), 1)).collect(),
+        lenses: prepared
+            .migrations()
+            .iter()
+            .map(|lens| CatalogueLens {
+                source: lens.source_hash,
+                target: lens.target_hash,
+                published_at: 1,
+                forward: lens.forward.clone(),
+            })
+            .collect(),
+        bundles: vec![(hash, permissions.clone(), 1)],
+        ..Default::default()
+    };
+    let change = prepare_catalogue_change(&prepared, &rows, put).unwrap();
+    block_on(server.apply_catalogue(change)).unwrap();
+    let bundle = bundle_id(&hash, &permissions).unwrap();
+    assert_eq!(bundle, app.bundle());
+    bundle
+}
+
 pub fn pump(server: &Db, client: &Db) {
     for _ in 0..10 {
         block_on(client.tick()).unwrap();

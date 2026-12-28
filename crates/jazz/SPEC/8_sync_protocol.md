@@ -164,6 +164,8 @@ Messages, with their postcard variant tags:
 | 23  | `MergeRows`          | server → client | Legacy row batch with merge annotations and fates (§8.3, §8.4.1), only with `FEATURE_ENCRYPTED_TEXT_MERGE`                                |
 | 24  | `EncryptionStage`    | server → client | The encryption stage the authority holds, after `Welcome` and on each change (§8.1.1), only with `FEATURE_ENCRYPTION_STAGE`               |
 | 25  | `CurrentHidden`      | server → client | Ahead of a history or past read's rows: a listed row's current version the reader may not read (§8.4), only with `FEATURE_HIDDEN_CURRENT` |
+| 28  | `HeldUploads`        | server → client | What a relay holds for a replica with the keys (§8.13), only with `FEATURE_HOLDS_UPLOADS`                                                 |
+| 29  | `SettleUpload`       | client → server | What a replica says of such a commit (§8.13), only with `FEATURE_HOLDS_UPLOADS`                                                           |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a
@@ -494,7 +496,14 @@ in `_jazz_rejected_ops`, `_jazz_rejected_cells` and `_jazz_rejected_deltas`
 repair is kept in `_jazz_refused_repairs (node, tx, beneath)`, `beneath`
 being what each of their rows was built on (ch. 4 §4.6): the postcard encoding
 of a list of `((table, row id, branch key), version)`, ordered by row, with the
-version as a base names it. The first refused repair creates the table. A build
+version as a base names it. The first refused repair creates the table. With
+encryption hooks, a pending commit that writes sealed cells, or that is sent
+while another is held (E2EE §5.4), is noted in `_jazz_sent_uploads (tx)`
+before it is sent, and forgotten with its fate; the first creates the table.
+`_jazz_meta`'s `uploads_unnoted_through` is the last commit that was pending
+when a build that notes them first opened the store: those up to it may have
+been sent as well (fixture: `crates/jazz/fixtures/sent_uploads_store_v1.json`).
+A build
 from before this layout cannot open a store written by one after it, nor the
 other way around. That is acceptable only because the SQLite store format
 has not shipped (alpha.60).
@@ -1375,6 +1384,37 @@ and ships it again once it arrives with its annotations.
 A `FetchMergeInputs` it cannot answer whole from its store goes upstream,
 and the relay answers its session once the inputs arrived, or after 5 s
 with what it holds.
+
+#### 8.13.1 Uploads a relay holds for its replicas
+
+A relay that holds no encryption keys cannot tell which key a cell is sealed
+under, so it holds each commit that writes a sealed cell or a space's root
+until a replica of the same account, over a link with
+`FEATURE_HOLDS_UPLOADS` (`1 << 27`), says what becomes of it (E2EE §5.4).
+
+- A replica that knows a commit may go up says so right behind it:
+  `SettleUpload { id, Send }`. There is no round trip, and the commit does
+  not wait if the replica closes. A commit it sends again on a new link it
+  leaves to the relay's question: only the relay knows whether it went on.
+- For any other, the relay sends `HeldUploads { held, gone, refused }` to
+  each such replica: the commits it holds, in the order they will go up,
+  with their writes and whether each may have been sent before; those it holds
+  no longer; and those that replica had it refuse, with whether that was in
+  time. Each message has the changes
+  since the last one. A sealed cell longer than the prefix that names its
+  key is cut to that, unless the replica asked for it whole.
+- The replica answers each commit once it can: `Send`; `Whole`, to be sent
+  the cells whole; `Resealed(ops)`, the same writes sealed again; or
+  `Refused(error)`. The relay stores resealed writes before it sends them,
+  and takes only the sealed cells from them. Any replica of the account may
+  answer for another's commit, also for one that is gone.
+- A discard by the app is a `Refused` too. The replica repeats it on a new
+  link until the relay names it in `refused`.
+- What the relay was told is in memory: opened again, it asks again. The
+  commits themselves are stored as every pending commit.
+- A replica without the feature is not asked, and its commits go up at once.
+- A replica that holds no keys itself (a backend's) answers nothing.
+- The refusal of a commit that may have been sent is too late.
 
 ### 8.14 Thin clients
 

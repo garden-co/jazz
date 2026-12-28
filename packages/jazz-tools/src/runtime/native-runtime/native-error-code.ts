@@ -87,6 +87,7 @@ export type NativeCoreErrorReason =
   | "branch_move"
   | "missing_chunks"
   | "predecessor_rejected"
+  | "write_discarded"
   | "schema_version_not_deployed"
   | "identity_mismatch"
   | "schema_version_unsupported"
@@ -132,6 +133,7 @@ export const NATIVE_CORE_ERROR_REASONS: ReadonlySet<string> = new Set<NativeCore
   "branch_move",
   "missing_chunks",
   "predecessor_rejected",
+  "write_discarded",
   "schema_version_not_deployed",
   "identity_mismatch",
   "schema_version_unsupported",

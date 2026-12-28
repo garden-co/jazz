@@ -2332,18 +2332,22 @@ creator generates the root epoch and `K₀`, and writes the root with
 by delivery (§3.4).
 
 **When a space is created.** Inserting a space row creates nothing. The first
-encrypted write that needs the space stages its root in the **same
-transaction** as the write ([core hooks](E2EE_CORE_HOOKS.md) H2). The
-encrypted rows and their space are accepted or refused together. Online, the
-runtime first reads the address's roots to check for an existing valid root.
+encrypted write that needs the space makes its root. The runtime commits the
+root **alone**, ahead of the write, and the write waits until the root is
+settled (§5.4), so a root that is refused or lost takes no row with it. If the
+write's own transaction creates the space row, the root is staged in that
+transaction instead, unless the look below shows the account as a member there ([core hooks](E2EE_CORE_HOOKS.md) H2): the authority would refuse a root that
+comes before the row, and nobody else can have made a key for a space that
+did not exist. Online, the runtime first reads the address's roots to check
+for an existing valid root.
 
 **Creation is optimistic.** A Jazz replica evaluates no write policy, and
 the runtime does not try to predict the authority's decision: it stages a
 root whenever it needs a space that has none, online or offline, and the
 authority decides (R15). Before a root is staged, the runtime prepares it:
 online it reads the address's roots, and it generates `K₀`, writes the root
-and stores `K₀` as an `unpublished` held key (§5.4). The write then stages
-the prepared root. Inside a transaction callback the staging call awaits
+and stores `K₀` as an `unpublished` held key (§5.4). It then commits the
+prepared root, or the write stages it. Inside a transaction callback the staging call awaits
 this like an acquisition (§5.6). If a root was missed (offline, or not yet
 synced), the new one is a lost creation (below). A member that may not
 update the space row cannot create it.
@@ -2369,20 +2373,74 @@ update the space row cannot create it.
 Whatever the outcome, a key whose root did not become the space's root
 follows §5.4 and is repaired as below.
 
+**A root that cannot be checked yet.** Whether a root is valid may need more
+of its creator's account history than this device can verify: rows of it
+contradict each other, or have not arrived. If a read of the address shows no
+valid root, but one like that whose creator is a member, that root may be the
+space's. The device then sends up neither a root of its own nor a write under
+one, and tells the app `unchecked-space-key` `{space, account}` for each such
+creator. It looks again in the background pass (§3.4), on each reconnect and
+after a restart. The wait ends when the root can be checked, when a valid root
+counts, or when the creator is no longer a member. A root proven invalid,
+or of an account that is no member, makes nobody wait. The device's other
+spaces are not affected.
+
+A valid root accepted after such a root does not count at once: the two may
+have crossed. It counts once the authority shows a delivery of its key to
+another account, or a successor: its maker then took it for the space's. Until
+then every device treats the space as one without a valid root. The device that
+made the valid root sends nobody its key and holds back the writes under it,
+and tells the app the same. So a member whose account contradicts itself can
+hold up what the other members newly write in a space without a settled key,
+until the account is in order or no longer a member.
+
+An earlier version may have stored rows under such a valid root all the same.
+Any device of its maker's account opens them: a device that was sent the
+root's key keeps it in memory to open cells with (§4.2), and for nothing else.
+It seals no write under it, does not take the root for the space's, and what
+it writes waits as above. The case is that of a space with two members, whose
+other member cannot be checked: with a third one, the key was sent to that
+one, and the root counts. After a restart the device opens the rows once it
+has read the space again.
+
+If the other member's account is in order again, its root is the space's. A
+device that took the later root for the space's with an earlier version then
+refuses the first one as a fork (§3.3), so it and the devices that use the
+first root do not open each other's rows. If another device of the later
+root's maker edited an older row meanwhile and the edit waited, the edited
+columns are sealed under the first root and the others stay under the later
+one: only a device that holds both keys opens the row, so it disappears for
+that first device, and the other member still does not open it.
+
+**A root in use that cannot be checked any more.** Whether a root that cannot
+be checked holds writes back depends on one thing: whether this device took it,
+or another, for the space's before (it has a record of the space's chain, §3.3,
+that begins with a root the authority still shows).
+
+- **It did:** the root stays in use. Writes under its newest key that the
+  device holds go up, though nobody can tell which members hold it (§5.4). The
+  device tells the app `unchecked-space-key` for the root's creator while that
+  is a member. No rotation can follow such a root: one that is due, as after
+  the creator's removal, is tried before the write as always (§3.5) and fails,
+  the app is told `rotation-failed`, and the write goes up under the old key.
+- **It did not:** the root, and any valid one accepted after it that does not
+  count yet, hold the writes back, as above.
+
 **After a refusal.** Once a creation is refused, the runtime's automatic
 path (the first encrypted write) stages no root for that space on this device while the
-client runs. Encrypted writes fail with `space-pending`, and reads report
-it `space-pending` (§4.3), until a valid root exists. The client keeps the
+client runs. Writes to the space wait on this device until a valid root
+exists (§5.4), and reads report it `space-pending` (§4.3). The runtime tells
+the app once, with `writes-wait-for-space-key` `{space}`. The client keeps the
 refusal in memory, so the first encrypted write after a restart may try
 again. Only someone who may update the space row can create the space.
 A member who may not update the row reports
 the space `space-pending` until then. A session that is not a member is
 refused (R15) and reports `space-create-refused`; it would get no key
-anyway. Rotation follows the
+anyway, and its writes fail (§5.4). Rotation follows the
 same rule (§3.5).
 
-Required tests include a creation refusal followed by a write that fails
-with `space-pending` without staging a root. After a restart, the client
+Required tests include a creation refusal followed by a write that waits
+without staging a root. After a restart, the client
 makes at most one automatic attempt per space before automatic attempts stop again; a transaction that fails because
 another of its rows is refused, and a cancellation before submission, do
 not stop automatic attempts. An encrypted write while an earlier creation's
@@ -2403,13 +2461,14 @@ that is not the space's root is a **lost creation**.
 **Refused and lost creations.** A creation whose root does not become the
 space's root (refused, failed, cancelled before possible submission, or
 accepted but lost) leaves this device with a key no one else will use. The
-transaction that carried a root that was not accepted wrote nothing. Later
-transactions that encrypted under its key, which do not depend on the
-creation, may have been accepted by Jazz; their cells name an epoch that is
+transaction that carried a root that was not accepted wrote nothing. Other
+transactions encrypted under its key wait on this device and are sealed again
+(§5.4). Clients before that rule sent them, and Jazz may have accepted them;
+their cells name an epoch that is
 not in the space's chain, so every other member reports them
 `invalid-ciphertext`. The device keeps the key for good, marked `refused`
-(§6.2): it is never used for a new write, and always opens the cells this
-device wrote under it. It repairs its own rows:
+(§6.2): no write goes up under it, and it always opens the cells this
+device wrote under it. It repairs its own accepted rows:
 
 - if its account is a member, the runtime obtains the space's real key (by
   delivery, §3.4, once a valid root exists), then repairs the rows it wrote
@@ -2417,7 +2476,7 @@ device wrote under it. It repairs its own rows:
 - if it is not a member, or the session can no longer read the space row,
   those rows stay unreadable to everyone else.
 
-The runtime tells the app each row it holds with a cell under such a key,
+The runtime tells the app each accepted row it holds with a cell under such a key,
 `row-unreadable-to-others` `{table, id, columns, space, repair}`: `repair` is
 `waiting-for-key` while the device holds no real key of the space, `refused`
 once the authority refused the row's repair, and `repaired` once it is
@@ -3131,12 +3190,11 @@ rotate (§2.8, §2.12). Members deliver again to a reset account (§2.11, §3.4)
 
 Provisional operations replay over a provisional snapshot (§0), keeping the
 author's account-history predicate (active device, not removed, keys and
-mechanisms matching). Space creation may be offline, staged in the same
-transaction as the encrypted write that needs it, exactly as online (§3.2,
+mechanisms matching). Space creation may be offline, exactly as online (§3.2,
 §5.4). Member rows written offline are ordinary writes, submitted on
 reconnection. Deliveries, rotation and repair are online only. On
-reconnection, Jazz permissions decide acceptance; a refused or lost creation
-is repaired as in §3.2 once the device is online and holds the real key.
+reconnection, Jazz permissions decide acceptance; what was written under a
+refused or lost creation waits and is sealed again (§5.4).
 
 ### 3.8 Supported size and costs
 
@@ -3318,7 +3376,9 @@ large-value format carries the stream mechanism's header once.
 ### 4.2 Key selection
 
 - A read decrypts with **any** key this device holds for the space, online or
-  offline. Reads perform **no** access check of their own.
+  offline. Reads perform **no** access check of their own. That includes the
+  key of a root that does not count yet (§3.2), if this account was sent it;
+  such a key never decides that a cell is invalid.
 - Each cell names its version; the reader uses the held key of that version.
 - A key is acquired (§3.3) only when the device holds no key for the space at
   all, or holds keys but a row needs a version it does not hold; at most once
@@ -3489,7 +3549,8 @@ rules.
 A held key permits encrypting and submitting an ordinary Jazz write. The
 content-write path adds no check of access, device approval, version
 freshness or Global acceptance; only Jazz permissions accept or reject
-the write. Key binding, session lifetime and cancellation still apply. When no
+the write. The one exception is a key that is not settled yet: writes under
+it wait on the device (§5.4). Key binding, session lifetime and cancellation still apply. When no
 key is held, key acquisition (§3.3) happens before the write proceeds, and a
 write that needs a key its member account lacks waits for a delivery within
 its own deadline. A write to a space that needs rotation may first rotate
@@ -3506,7 +3567,8 @@ coordinate.
 ### 5.2 Which version
 
 A write uses the newest authenticated key available to this device: the held
-key with the greatest chain depth, never one marked `refused` (§5.4). A held key's `position` always means its
+key with the greatest chain depth, one marked `refused` only for a write that
+waits (§5.4). A held key's `position` always means its
 version's depth in the chain (root = 0); one chain orders by depth alone, so
 the ledger position is not needed. When acquiring, the device starts from
 the current version and, if it cannot open that version's key (its delivery
@@ -3528,20 +3590,129 @@ creation keeps the author's device-active predicate (§3.7).
 
 ### 5.4 Space creation, including offline
 
-An encrypted write to a space with no known valid root stages the root in
-the same transaction (§3.2), online or offline; the authority accepts it
-only from an updater (R15), and a refusal fails that transaction alone. The
+An encrypted write to a space with no known valid root makes the root
+(§3.2), online or offline; the authority accepts it
+only from an updater (R15), and a refusal fails the root's transaction alone. The
 new key is stored as a held key before commit, with a persisted
 `unpublished` mark (§6.2) carrying the creation's durable transaction
 identity, and the mark is cleared once the creation is accepted as the
 space's root. An unpublished key is never chosen over a key of another root:
 a device holding both writes only after it has read the space's chain, and
-then only under the chain's root (§5.2), including after a restart.
+then only under the chain's root (§5.2), including after a restart. Offline,
+where it cannot read the chain, it writes under the newest key of the one root
+it knows was accepted; the commit is held as below. A device
+does not stage a second root for a space while it holds an unpublished key for
+it.
 
-Later writes under an unpublished key are ordinary transactions of their
-own. They do not depend on the creation and are not held back or refused
-with it: Jazz permissions alone accept them (§5.1). A device does not stage
-a second root for a space while it holds an unpublished key for it.
+**Writes wait for a settled key.** A transaction with a cell sealed under a
+key of the space is an ordinary local commit: stored and visible to the app at
+once. It is **held**, that is, not sent, until:
+
+1. its key belongs to the space's root, accepted by the authority, and
+2. a check answered by the authority shows that another **current** member was
+   sent the space's **newest** key (§3.4), or that no other current member can
+   be sent it yet. Otherwise the authority could hold rows that only this
+   device can open. Keys sent to an account that is no longer a member, or
+   earlier versions of the key, do not count.
+
+The device keeps the answer to 2 in memory only, for that version of the key.
+It forgets it when it learns that the space's members changed, and when its
+connection goes or comes back. A check during which one of these happened, or one of whose reads the authority did not
+answer, shows nothing and is repeated while a commit waits for it. The check
+and the commit are not one step at the authority: a change made between them is
+served like any later one (§3.4), by a device that holds the key.
+
+A root is held too, until the device has looked for another member's root
+(§3.2, "A root that cannot be checked yet"). A transaction that carries the
+root and inserts the space row goes up without waiting: it settles its own
+key. One that upserts or restores the row may find it there, so it waits for
+that look too. If the look shows the space's root, or none in a space the
+account is a member of at the authority, the root in the transaction counts as
+lost: it still travels with it, but its cells wait for the space's own key, as
+below. In the second case the runtime makes that key, alone, and neither it nor
+its deliveries wait for the transaction. Only a transaction that may have been
+sent before is not decided this way. If the account is no member there, the
+transaction goes up as it is.
+
+A look counts only if the authority answered it: what the local store or a
+relay lacks shows neither that a space has no root nor that this device's was
+not accepted. Until it answers, a new root waits as offline.
+
+A look counts only for the roots that waited when it began, and only until the
+connection goes or comes back: others may have made a root meanwhile. A root
+that did not go up before then waits for a new look over the new connection. So
+does one that may have gone up, whose answer was lost: that look leaves it out,
+and it is then sent again under its own transaction.
+
+A tab may also hold the key of a root another tab made, whose commit has not
+reached their relay: that tab may stand still for any time and go on. Such a
+root counts as lost only if the authority refused it or the space has another
+one; the authority not showing it settles nothing. Once the authority has shown
+none for 5 s, the tab **gives it up for now**: it seals nothing under it, and
+what waits here gets a new root. The key stays `unpublished`, and only the
+running tab remembers that it stopped waiting. If the authority accepts that
+root first after all, it is the space's in every tab, and what was sealed under
+the other key is sealed again. A tab that takes over such a key for a space
+whose key it knows reads the space once, so that a spare key ends as `refused`.
+
+- **What depends on a held commit is held too**: a later commit that writes
+  one of its rows, that names a row it creates, in any table, or that read
+  one in a serializable transaction. Commits to other rows and spaces go
+  ahead.
+- **The key was accepted**: the held commits go up as they are, in order.
+- **The key was refused or lost**: they stay until the device holds a key of
+  the space's own root. The cells are then sealed again under it with fresh
+  equality tokens, stored that way, and only then sent, under the commit's
+  own ID. The commit's bases stay (ch. 4 §4.6), so the authority merges it
+  from what the app saw. Later writes to the space are sealed under the
+  refused key and held as well.
+  Sealing again uses the key anew: where a new write would wait for a
+  rotation (§3.5), these commits do too, and as before a write, a rotation
+  the authority refuses, or that fails otherwise while online, leaves them
+  the current version. Offline they stay held.
+- **One ID never names two contents.** A commit that was sent is never sealed
+  again: it is resent as it was, and the authority knows it by its ID.
+  The store notes such a commit before it sends it, so that holds after a
+  restart too (ch. 8 §8.2).
+  Nor is a commit asked about again that was let go when the connection
+  dropped: it goes up at the next connection, however much later. The
+  authority then decides by the members of that time, and this device's next
+  pass delivers the key to members who lack it (§3.4).
+- **If this device made a key and lost it to nobody**, for example since the
+  rules changed or the creator was removed, the runtime makes a new root for
+  the commits that wait, at most once per run if the authority refuses it.
+- **A commit under a key this device no longer holds** stays held: whether
+  anyone else has the key cannot be told.
+- **A look that fails here**, since the store failed or part of a large cell
+  is missing, holds that commit alone, and is repeated.
+- **The wait has no time limit.** It ends as above, when the authority shows
+  that the account is no longer a member (the commits are refused with
+  `authorization_denied`), or when the app discards a commit. Only a read that
+  began after a commit was stored refuses it: what the device knew before does
+  not count, since the account may have been added back. While commits wait
+  for a key that another member must make, the device watches the space's
+  members, so that it hears of its own removal. That holds too for commits
+  under a key this device made whose fate it cannot learn: the authority shows
+  a space's roots to its members only. In a browser tab those stay held, since
+  another tab may still hand over the commit that makes the space. A discard refuses
+  the commit with `write_discarded` and what depends on it with
+  `predecessor_rejected`; their rows go back to what they were. A commit that
+  may have been sent is not discarded.
+- **Waiting for the authority**: a global wait on a held commit ends with the
+  commit's own fate. If it times out, the commit stays held.
+- **Reads**: local reads show held commits. A one-shot remote read made by the
+  same device waits, within its bound (§4.6), for commits whose key the
+  authority is deciding, so it shows them as it shows every earlier write. It
+  does not wait for a key that another member must make or deliver.
+
+The app can list the held commits, with their rows and what each waits for.
+
+Tables and columns are recognised by the names the app has for them now, so a
+rename (ch. 10 §10.7) changes nothing for the commits that wait.
+
+**A relay without keys** (a browser's worker, a native relay) holds every
+commit with a sealed cell or a root until a replica that has the keys says
+what becomes of it (ch. 8 §8.13).
 
 The creation's outcome decides the key's fate:
 
@@ -3553,9 +3724,9 @@ The creation's outcome decides the key's fate:
   submission, §3.2), or **accepted but lost** to an earlier valid root: the
   record is rewritten with the mark `refused`. Only a refusal of the root
   itself also stops automatic creation of the space (§3.2). The key stays usable
-  by this device for reading its own rows and for the repair of §3.2
-  (obtaining the real key and rewriting the cells it wrote under this one),
-  and is never used for a new write. The record is kept (§3.2).
+  by this device for reading its own rows, for the repair of §3.2
+  (obtaining the real key and rewriting the cells it wrote under this one)
+  and for writes that wait here. The record is kept (§3.2).
 - **Unknown**: the mark is kept.
 
 The transaction identity the runtime stores is the ID of the root row it
@@ -3568,10 +3739,10 @@ refused (a root refused after the run staged it is found without a
 restart); if it is not there and this run is still staging it, it is
 undecided; otherwise only an online read of the authority decides: the root
 shown there is accepted, and its absence is `not accepted` if the same read
-shows this account as a member. The authority shows a space's roots to its
-members only, so without that, offline, or with
-rows of the address this client cannot decode, it stays undecided. The local
-store alone never makes a creation `not accepted`, since a store that lost
+shows this account as a member (in a tab, only given up for now, above). The
+authority shows a space's roots to its members only, so without that, offline,
+or with rows of the address this client cannot decode, it stays undecided. The
+local store alone never makes a creation `not accepted`, since a store that lost
 the commit says nothing of the authority's decision. The authority's refusal
 names no row: a refusal (`authorization-denied`) of a transaction that
 carries this device's root is taken as the refusal of the root (§3.2, one
@@ -3607,7 +3778,8 @@ A rowless upload rejects named encrypted cells at begin and checks the mutation 
   anything commits. After the local-first client loads, Jazz runs the callback
   once more on it. Keep external side effects out of transaction callbacks.
   See the [thin transaction test](../../../packages/jazz-tools/src/session/create-jazz-session.thin-encrypted.test.ts#L625-L644).
-- Space creation commits with the first encrypted rows that need it (§3.2).
+- Space creation commits ahead of the first encrypted rows that need it, or
+  with them if they create the space row (§3.2).
 - **Keys inside a callback transaction.** A staging call that needs a key
   this device does not hold returns "needs key". Core's `Db::transaction`
   takes an asynchronous callback, so the staging call awaits acquisition
@@ -4470,7 +4642,7 @@ resolution does not decrypt, so the mark is derived from its inputs) are diagnos
 data errors. The encryption status events (not data errors) are
 `account-reset` (§2.11), `invalid-delivery` (§3.4), `broken-history` (§3.4),
 `chain-fork` (§3.3),
-`conflicting-account-key` and `unsupported-account-key` (§2.12), `undeliverable-member` (§3.4), `row-unreadable-to-others` (§3.2) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
+`conflicting-account-key` and `unsupported-account-key` (§2.12), `undeliverable-member` (§3.4), `row-unreadable-to-others`, `unchecked-space-key` and `writes-wait-for-space-key` (§3.2) and `space-over-member-limit` (§3.8). Account roots that do not count are reported with
 `root-malformed`, `root-foreign-account`, `root-key-mismatch`,
 `root-device-keys-missing`, `root-signature-invalid`, `root-kind-mismatch`
 or `root-unchained` (§2.4 step 1); they never fail replay.
@@ -4489,7 +4661,7 @@ state the device already verified.
 | Key pending                 | `key-pending`                                                                                                                                                                                    | Report the space `key-pending`; acquire the key (reads that wait: within their bound first, §4.6) and add the rows          | Poll, fail the read, or report each row `key-unavailable`                                      |
 | Merge pending               | `merge-pending`                                                                                                                                                                                  | Leave the row out and fetch the inputs (ordinary reads), or fail (strict reads); derive and return the row once they arrive | Return the value as sent                                                                       |
 | Key unavailable             | `key-unavailable`                                                                                                                                                                                | Return what held keys decrypt; report the rest                                                                              | Write plaintext, or wait for a delivery                                                        |
-| Space pending               | `space-pending`                                                                                                                                                                                  | Refuse the write `space-pending`; report the read; watch for the root (§3.2)                                                | Retry a refused creation automatically in the same run, or write plaintext                     |
+| Space pending               | `space-pending`                                                                                                                                                                                  | Hold the write (§5.4); report the read; watch for the root (§3.2)                                                           | Retry a refused creation automatically in the same run, or write plaintext                     |
 | Stale space                 | `stale-space`                                                                                                                                                                                    | Report; return the row                                                                                                      | Report it as `invalid-ciphertext`                                                              |
 | Permission refusal          | Publication outcome `refused`, with its specific code                                                                                                                                            | Report; reflect in local state                                                                                              | Treat key possession as overriding it                                                          |
 | Authentication failure      | `invalid-ciphertext`                                                                                                                                                                             | Leave the row out (ordinary reads) or fail (strict reads)                                                                   | Return unverified plaintext                                                                    |
@@ -4545,35 +4717,35 @@ browser callback rerun in §5.6 applies only to a refusal before commit.
 
 Refusal codes:
 
-| Code                               | Refusal                                                                                                                                                        |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `account-has-history`              | Bootstrap found existing account evidence (§2.3).                                                                                                              |
-| `device-keys-mismatch`             | The device's keys do not match its accepted request.                                                                                                           |
-| `no-device-request`                | Bootstrap or reset found no request (or more than one) for this device (§2.3, §2.11).                                                                          |
-| `reset-device-active`              | An account reset by a device that is still active in the current generation (§2.11).                                                                           |
-| `device-not-active`                | The acting device is not an active device of the account.                                                                                                      |
-| `device-removed`                   | The device was removed and needs a new device ID.                                                                                                              |
-| `stale-challenge`                  | The challenge is unknown, for another device, or not of the current account epoch (§2.5).                                                                      |
-| `invalid-possession-proof`         | The requesting device's possession proof failed (§2.5).                                                                                                        |
-| `invalid-challenge`                | A challenge not signed, over the requesting device's own keys, by an active device of the account (§2.5).                                                      |
-| `target-not-active`                | The device or recovery root to remove or retire is not active (§2.8).                                                                                          |
-| `self-removal`                     | A device tried to remove itself; another active device must remove it (§2.8).                                                                                  |
-| `no-other-device`                  | A removal request with no other active device to complete it (§2.8).                                                                                           |
-| `device-account-root-required`     | Retiring the device account's own recovery root would prevent recovery with its account secret (§2.9).                                                         |
-| `device-account-secret-required`   | A linked device needs the account secret to distinguish other derived roots from the device account's own (§2.9).                                              |
-| `unsupported-recipient`            | A recipient device, recovery root or account has no key of the selected mechanism (§0, §2.12).                                                                 |
-| `account-reset-not-allowed`        | An account reset by a device-account session, or where the application has not enabled `allowAccountReset` (§2.11).                                            |
-| `space-pending`                    | A write to a space with no valid root after this device's creation was refused in this run (§3.2), or offline with competing roots before a chain read (§5.2). |
-| `space-create-refused`             | The authority refused the root itself, staged with a write (§3.2); only that transaction fails, and the device stops automatic creation of the space.          |
-| `rotation-needs-key`               | No confirmed current key, or no held version for recovery (§3.5). Ordinary rotation returns zero when an active member confirms the space has no root.         |
-| `no-account`                       | The device has no verified account, including a device awaiting approval that asks to rotate a space (§3.5).                                                   |
-| `not-a-member`                     | The account asking to rotate the space has no current member row (§3.5).                                                                                       |
-| `device-account-identity-mismatch` | A device-account root written with an identity whose key does not derive the account ID (§2.3).                                                                |
-| `authorization-denied`             | Jazz's permission refusal. For a resolution: the session fails the target row's update policy for the column (§1.4 R20, §5.7), checked first.                  |
-| `no-such-pending`                  | A resolution of a mark that does not exist (§5.7).                                                                                                             |
-| `already-resolved`                 | A resolution of a mark that already has one; the resolver adopts the stored one (§5.7).                                                                        |
-| `stale-inputs`                     | A resolution whose inputs digest differs from the mark's (§5.7).                                                                                               |
-| `malformed`                        | A resolution whose value is missing for `merged`, present for `unreadable`, or not a framed cell record (§5.7).                                                |
+| Code                               | Refusal                                                                                                                                                                                                      |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `account-has-history`              | Bootstrap found existing account evidence (§2.3).                                                                                                                                                            |
+| `device-keys-mismatch`             | The device's keys do not match its accepted request.                                                                                                                                                         |
+| `no-device-request`                | Bootstrap or reset found no request (or more than one) for this device (§2.3, §2.11).                                                                                                                        |
+| `reset-device-active`              | An account reset by a device that is still active in the current generation (§2.11).                                                                                                                         |
+| `device-not-active`                | The acting device is not an active device of the account.                                                                                                                                                    |
+| `device-removed`                   | The device was removed and needs a new device ID.                                                                                                                                                            |
+| `stale-challenge`                  | The challenge is unknown, for another device, or not of the current account epoch (§2.5).                                                                                                                    |
+| `invalid-possession-proof`         | The requesting device's possession proof failed (§2.5).                                                                                                                                                      |
+| `invalid-challenge`                | A challenge not signed, over the requesting device's own keys, by an active device of the account (§2.5).                                                                                                    |
+| `target-not-active`                | The device or recovery root to remove or retire is not active (§2.8).                                                                                                                                        |
+| `self-removal`                     | A device tried to remove itself; another active device must remove it (§2.8).                                                                                                                                |
+| `no-other-device`                  | A removal request with no other active device to complete it (§2.8).                                                                                                                                         |
+| `device-account-root-required`     | Retiring the device account's own recovery root would prevent recovery with its account secret (§2.9).                                                                                                       |
+| `device-account-secret-required`   | A linked device needs the account secret to distinguish other derived roots from the device account's own (§2.9).                                                                                            |
+| `unsupported-recipient`            | A recipient device, recovery root or account has no key of the selected mechanism (§0, §2.12).                                                                                                               |
+| `account-reset-not-allowed`        | An account reset by a device-account session, or where the application has not enabled `allowAccountReset` (§2.11).                                                                                          |
+| `space-pending`                    | A write offline with competing roots before a chain read (§5.2). One after a refused creation waits instead (§5.4).                                                                                          |
+| `space-create-refused`             | The authority refused the root itself, staged with a write (§3.2); only that transaction fails, and the device stops automatic creation of the space.                                                        |
+| `rotation-needs-key`               | No confirmed current key, or no held version for recovery (§3.5). Ordinary rotation returns zero when an active member confirms the space has no root.                                                       |
+| `no-account`                       | The device has no verified account, including a device awaiting approval that asks to rotate a space (§3.5), and one that checks its account again after a read failed: the message then names that failure. |
+| `not-a-member`                     | The account asking to rotate the space has no current member row (§3.5).                                                                                                                                     |
+| `device-account-identity-mismatch` | A device-account root written with an identity whose key does not derive the account ID (§2.3).                                                                                                              |
+| `authorization-denied`             | Jazz's permission refusal. For a resolution: the session fails the target row's update policy for the column (§1.4 R20, §5.7), checked first.                                                                |
+| `no-such-pending`                  | A resolution of a mark that does not exist (§5.7).                                                                                                                                                           |
+| `already-resolved`                 | A resolution of a mark that already has one; the resolver adopts the stored one (§5.7).                                                                                                                      |
+| `stale-inputs`                     | A resolution whose inputs digest differs from the mark's (§5.7).                                                                                                                                             |
+| `malformed`                        | A resolution whose value is missing for `merged`, present for `unreadable`, or not a framed cell record (§5.7).                                                                                              |
 
 ## 8. Security properties and limits
 

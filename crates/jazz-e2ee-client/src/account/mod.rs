@@ -412,6 +412,12 @@ impl E2eeClient {
         let mut accounts = self.read_public_rows(db, tx, skipped, account_ids).await?;
         self.read_public_device_keys(db, tx, skipped, &mut accounts)
             .await?;
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(hidden) = &self.shared.member_watch.borrow().keys_not_shown_of
+            && let Some((account, ..)) = accounts.get_mut(hidden)
+        {
+            account.keys.clear();
+        }
         Ok(account_ids
             .iter()
             .map(|id| accounts.remove(id).expect("every account has a ledger").0)
@@ -769,6 +775,7 @@ impl E2eeClient {
             drop(abandon);
             if matches!(outcome, Ok(Step::Done(_))) {
                 self.shared.account_check.set(AccountCheck::None);
+                *self.shared.account_dropped.borrow_mut() = None;
             }
             match outcome {
                 Ok(Step::Again) => continue,
@@ -1324,11 +1331,20 @@ impl E2eeClient {
         ) {
             if self.account.borrow_mut().take().is_some() {
                 self.shared.account_check.set(AccountCheck::Owed);
+                *self.shared.account_dropped.borrow_mut() = Some(error.clone());
             }
             *self.verified_read.borrow_mut() = None;
             *self.awaiting_read.borrow_mut() = None;
         }
         error
+    }
+
+    /// Why this device has no verified account now.
+    pub(crate) fn no_account(&self) -> ClientError {
+        match &*self.shared.account_dropped.borrow() {
+            Some(error) => ClientError::AccountDropped(Box::new(error.clone())),
+            None => ClientError::NoAccount,
+        }
     }
 
     /// Calls `f` with the last verified account while this device is active

@@ -1,0 +1,9 @@
+{
+  "table": "CREATE TABLE _jazz_sent_uploads (tx INTEGER PRIMARY KEY) WITHOUT ROWID",
+  "meta_key": "uploads_unnoted_through",
+  "meta_values": [
+    { "tx": 0, "stored": "X'00'" },
+    { "tx": 300, "stored": "X'AC02'" },
+    { "tx": 63983517804544, "stored": "X'80D0E69695C60E'" }
+  ]
+}
