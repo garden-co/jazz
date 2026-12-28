@@ -112,7 +112,8 @@ const DefaultShutdownTimeout = 10 * time.Second
 // until ctx's deadline (DefaultShutdownTimeout without one), then closes
 // as Close does: calls still waiting for the server end with ErrClosed. It
 // closes in every case; with memory storage, writes still pending then are
-// lost and it returns ErrUnsynced (Error.Pending counts them).
+// lost and it returns ErrUnsynced (Error.Pending counts them), also when
+// ctx has already ended.
 func (db *DB) Shutdown(ctx context.Context) error {
 	timeout := DefaultShutdownTimeout
 	if deadline, ok := ctx.Deadline(); ok {
@@ -121,7 +122,10 @@ func (db *DB) Shutdown(ctx context.Context) error {
 	if ctx.Err() != nil {
 		timeout = 0
 	}
-	ms := uint64(timeout.Milliseconds())
+	// jazz-ffi takes whole milliseconds, and for 0 closes without counting
+	// the writes that are lost: round up, to 1 at least.
+	timeout = max(timeout, time.Millisecond)
+	ms := uint64((timeout + time.Millisecond - 1) / time.Millisecond)
 	return db.closeAndFree(timeout,
 		func(h uintptr) error {
 			return callClose(ffi.call, h, fmt.Sprintf(`{"timeoutMs":%d}`, ms))

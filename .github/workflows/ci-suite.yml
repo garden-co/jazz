@@ -36,7 +36,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -66,6 +66,7 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
 
       # This named partition is also the local source of truth. Do not copy
@@ -86,7 +87,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -116,6 +117,7 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent workspace Rust partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-workspace
@@ -143,7 +145,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 30
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -173,6 +175,7 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent native storage compatibility partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition storage-compat
@@ -185,6 +188,12 @@ jobs:
       - name: Run CI-equivalent differential oracle partition
         if: ${{ !cancelled() }}
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-differential
+      # jazz-core's integration tests without the client encryption hooks: a
+      # build of its own, here because this job finishes early. It still runs
+      # when a step above fails so every result is reported.
+      - name: Run CI-equivalent jazz-core without encryption partition
+        if: ${{ !cancelled() }}
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-core-plain
       - name: Report sccache statistics
         if: always()
         run: sccache --show-stats
@@ -198,7 +207,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -228,6 +237,7 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent Durable Object SQLite limits partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition durable-object-limits
@@ -245,7 +255,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -275,9 +285,15 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent jazz-wasm Durable Object partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition wasm-durable-object
+      # The bindings' encryption tests and jazz-e2ee's wasm32 vectors: builds of
+      # their own, here because this job finishes early.
+      - name: Run CI-equivalent binding encryption partition
+        if: ${{ !cancelled() }}
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-binding-encryption
       - name: Report sccache statistics
         if: always()
         run: sccache --show-stats
@@ -345,7 +361,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 30
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -375,6 +391,7 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Package and verify the crates published to crates.io
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition crates-package
@@ -517,7 +534,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -547,6 +564,7 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Build and test the Go bindings and the StagePlan Go example
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition go
@@ -568,7 +586,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -613,6 +631,7 @@ jobs:
       # this partition builds jazz-tools for its TS main-backend e2e.
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Test the StagePlan Go example against its TypeScript main backend
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition go-ts-backend
@@ -650,7 +669,7 @@ jobs:
     # (root cause TBD; see dev/CI_NOTES.md). Release builds load fine.
 
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -712,6 +731,7 @@ jobs:
             jazz-native-builds-v1-${{ runner.os }}-${{ runner.arch }}-
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
 
       # Builds provenance-checked test artifacts, then runs the parallel Node /
@@ -745,7 +765,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -786,6 +806,7 @@ jobs:
             jazz-native-builds-v1-${{ runner.os }}-${{ runner.arch }}-
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Build the native correctness builds for main's tree
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition warm-native-builds
@@ -812,7 +833,7 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -850,6 +871,7 @@ jobs:
       - uses: ./.github/actions/setup-blacksmith
         if: steps.decide.outputs.run == 'true'
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
 
       - name: Run Next.js trace partition
@@ -873,7 +895,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -915,6 +937,7 @@ jobs:
           audience: https://github.com/garden-co
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent React Native bridge partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition react-native
@@ -932,7 +955,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 15
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -962,6 +985,7 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent Kotlin partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition kotlin
@@ -979,7 +1003,7 @@ jobs:
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
     container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:876077e2099226423646748686e4a383e586d8b673df15e51d9cffffaee536c1
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
       credentials:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
@@ -1009,6 +1033,7 @@ jobs:
           echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
       - uses: ./.github/actions/setup-blacksmith
         with:
+          rust-cache: "false"
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent Kotlin Android partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition kotlin-android

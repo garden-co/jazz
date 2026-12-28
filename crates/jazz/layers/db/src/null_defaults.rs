@@ -184,12 +184,6 @@ impl NullDefaults {
             .iter()
             .any(|d| d.table == table && d.column == column)
     }
-
-    /// Whether `version` reads some column by a default, which only a Jazz
-    /// that has them can do.
-    pub(crate) fn read_by(&self, version: &SchemaVersionId) -> bool {
-        self.entries.iter().any(|d| d.since == *version)
-    }
 }
 
 /// A default, for an error message.

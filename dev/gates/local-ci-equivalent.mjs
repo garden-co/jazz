@@ -41,6 +41,8 @@ const allowedInheritedCiJazzEnv = new Set(ALLOWED_INHERITED_CI_JAZZ_ENV);
 export const ciPartitionJobs = Object.freeze({
   lint: "lint",
   "rust-workspace": "test-rust-workspace",
+  "rust-binding-encryption": "test-wasm-durable-object",
+  "rust-core-plain": "test-storage-compat",
   "rust-differential": "test-storage-compat",
   "storage-compat": "test-storage-compat",
   "durable-object-limits": "test-durable-object-limits",
@@ -423,6 +425,22 @@ export const ciPartitions = Object.freeze({
         shadowTally: SHADOW_TALLY,
       },
     ),
+    // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
+    // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
+    // starts with it: running it here as well only lengthened this job.
+    // Runs after the workspace tests with the same feature selection, so its
+    // `cargo nextest list` reuses the test binaries that were just built.
+    command("ignored-test inventory", "node", ["dev/gates/ignored-tests.mjs"]),
+    command("Nextest partition coverage", "node", [
+      "--test",
+      "dev/gates/test/nextest-partitions.test.mjs",
+    ]),
+  ]),
+  // The encryption tests of the two bindings and jazz-e2ee's vectors on wasm32.
+  // They build without sccache and share nothing with rust-workspace's build,
+  // so they run on test-wasm-durable-object's runner, which finishes early,
+  // rather than after the workspace tests on the slowest Rust job.
+  "rust-binding-encryption": Object.freeze([
     command("jazz-napi encryption tests", "bash", [
       "-lc",
       "unset RUSTC_WRAPPER; exec cargo test -p jazz-napi --lib --features rn-test-bridge",
@@ -447,8 +465,12 @@ export const ciPartitions = Object.freeze({
       "-lc",
       "unset RUSTC_WRAPPER; exec dev/ci/wasm-cargo-test.sh -p jazz-e2ee --test composite_signature",
     ]),
+  ]),
+  // Beside the storage corpora, on a runner that finishes early, rather than
+  // after the workspace tests: its feature selection needs its own build.
+  "rust-core-plain": Object.freeze([
     // Run jazz-core's integration tests without the client encryption hooks,
-    // which the workspace run above unifies on through its binding crates.
+    // which rust-workspace's run unifies on through its binding crates.
     command("jazz-core integration tests without e2ee-client", "node", [
       "dev/gates/run-rust-tests.mjs",
       "--require-nextest",
@@ -464,16 +486,6 @@ export const ciPartitions = Object.freeze({
       "--no-default-features",
       "--features",
       "jazz-core/testing",
-    ]),
-    // jazz-ffi's C ABI test and UniFFI generation (dev/gates/jazz-ffi.sh) run
-    // in the jazz-ffi-bindings partition, whose jazz-ffi-compile-bindings.sh
-    // starts with it: running it here as well only lengthened this job.
-    // Runs after the workspace tests with the same feature selection, so its
-    // `cargo nextest list` reuses the test binaries that were just built.
-    command("ignored-test inventory", "node", ["dev/gates/ignored-tests.mjs"]),
-    command("Nextest partition coverage", "node", [
-      "--test",
-      "dev/gates/test/nextest-partitions.test.mjs",
     ]),
   ]),
   "rust-differential": Object.freeze([differentialCommand]),

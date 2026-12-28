@@ -267,6 +267,43 @@ fn settling_a_commit_replays_only_the_commits_sharing_its_rows() {
     assert_eq!(titles(&server), expect(&mine));
 }
 
+/// The most statements one verdict costs a worker with `waiting` writes and a
+/// second tab that watches them, when the verdicts arrive one per tick.
+fn statements_per_verdict(waiting: u16) -> u64 {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let worker = open(1, user(1));
+    let tab = open(2, user(1));
+    block_on(tab.set_non_durable_client());
+    let link = connect(&server, &worker, user(1));
+    let _tab_link = connect(&worker, &tab, user(1));
+    let _watch = subscribe(&tab);
+    pump(&server, &[&worker, &tab]);
+    link.hold_fates();
+    for n in 0..waiting {
+        insert(&worker, n, "waits");
+    }
+    pump(&server, &[&worker, &tab]);
+    pump(&worker, &[&tab]);
+    assert_eq!(link.held(), waiting as usize);
+    assert_eq!(titles(&tab).len(), waiting as usize, "the tab shows them");
+    let mut most = 0;
+    while link.held() > 0 {
+        jazz::db::take_statements_for_test();
+        link.release_one(&worker);
+        most = most.max(jazz::db::take_statements_for_test());
+        block_on(tab.tick()).unwrap();
+    }
+    most
+}
+
+/// A relay remembers the unsettled versions it shipped to its sessions, to ship
+/// their rows again once they settle. A verdict looks at the rows it settled,
+/// not at every row that still waits.
+#[test]
+fn a_verdict_costs_a_relay_the_same_however_many_writes_wait() {
+    assert_eq!(statements_per_verdict(20), statements_per_verdict(200));
+}
+
 /// A commit writing two rows links them: when one of them changes, the
 /// commits on the other replay too, and each row keeps showing this
 /// replica's newest pending write until its last pending commit settles.

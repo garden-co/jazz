@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   acquireArtifactBuildLock,
   buildTestArtifacts,
   command,
   unlockArtifactBuildLock,
+  fastWasmTargetDirectory,
+  prepareRustToolchain,
   withArtifactBuildLock,
 } from "../build-test-artifacts.mjs";
 
@@ -325,7 +328,12 @@ test("test artifact pipeline builds only runtime consumers and repairs NAPI afte
   for (const call of calls.filter(({ label }) =>
     ["fast WASM", "release NAPI", "repair release NAPI"].includes(label),
   ))
-    assert.equal(call.options.env?.CARGO_TARGET_DIR, undefined, call.label);
+    // Wasm builds beside NAPI, so it must not share (and wait for) its Cargo directory.
+    assert.equal(
+      call.options.env?.CARGO_TARGET_DIR,
+      call.label === "fast WASM" ? fastWasmTargetDirectory() : undefined,
+      call.label,
+    );
 });
 
 test("aggregate CI lock selection reaches every Turbo artifact producer", async () => {
@@ -407,7 +415,108 @@ test("a failed runtime artifact build releases its scope", async () => {
     }),
     /simulated NAPI failure/,
   );
-  assert.deepEqual(aborted, []);
+  // Wasm was building beside it, and nothing after the pair started.
+  assert.deepEqual(aborted, ["fast WASM"]);
+});
+
+test("the Rust toolchain and its wasm32 target are installed once, before the pair", async () => {
+  const steps = async (wasmLibraries) => {
+    const calls = [];
+    await prepareRustToolchain(
+      async (executable, args) => calls.push([executable, ...args].join(" ")),
+      undefined,
+      () => wasmLibraries,
+    );
+    return calls;
+  };
+  assert.deepEqual(await steps(tmpdir()), ["cargo --version"]);
+  assert.deepEqual(await steps(join(tmpdir(), "jazz-no-such-target")), [
+    "cargo --version",
+    "rustup target add wasm32-unknown-unknown",
+  ]);
+  const pipeline = readFileSync(new URL("../build-test-artifacts.mjs", import.meta.url), "utf8");
+  assert.match(
+    pipeline,
+    /await prepareRustToolchain\(command, scope\);\n\s+await buildTestArtifacts\(/,
+    "the producer must install the toolchain before it builds",
+  );
+});
+
+test("the native pair builds at the same time, and nothing uses it before both are done", async () => {
+  const started = [];
+  const finish = {};
+  const building = buildTestArtifacts((unusedCommand, unusedArgs, label) => {
+    started.push(label);
+    if (label !== "release NAPI" && label !== "fast WASM") return Promise.resolve();
+    return new Promise((resolve) => (finish[label] = resolve));
+  });
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(started, ["release NAPI", "fast WASM"]);
+  finish["fast WASM"]();
+  await settle();
+  assert.deepEqual(started, ["release NAPI", "fast WASM"], "used Wasm before NAPI was done");
+  finish["release NAPI"]();
+  await building;
+  assert.equal(started[2], "derive local artifact expectations");
+});
+
+test("a failed half keeps the lock until the other half's compilers have exited", async () => {
+  const fixture = mkdtempSync(join(tmpdir(), "jazz-native-pair-drain-"));
+  const lockPath = join(fixture, "artifact.lock");
+  const ready = join(fixture, "ready");
+  const stopped = join(fixture, "stopped");
+  // A compiler that takes a while to stop. Turbo runs it in a process group of
+  // its own and does not wait for it, as it does with the real Wasm build.
+  const compiler = [
+    "const fs=require('node:fs')",
+    `const stop=()=>setTimeout(()=>{fs.writeFileSync(${JSON.stringify(stopped)},String(fs.existsSync(${JSON.stringify(lockPath)})));process.exit()},1500)`,
+    "for(const signal of ['SIGINT','SIGTERM'])process.once(signal,stop)",
+    `fs.writeFileSync(${JSON.stringify(ready)},'')`,
+    "setInterval(()=>{},1000)",
+  ].join(";");
+  const workspace = join(fixture, "workspace");
+  mkdirSync(workspace);
+  writeFileSync(join(workspace, "compiler.cjs"), compiler);
+  writeFileSync(
+    join(workspace, "package.json"),
+    JSON.stringify({
+      name: "fixture",
+      private: true,
+      packageManager: "pnpm@10.14.0",
+      scripts: { compile: "node compiler.cjs" },
+    }),
+  );
+  writeFileSync(
+    join(workspace, "turbo.json"),
+    JSON.stringify({ tasks: { compile: { cache: false } } }),
+  );
+  const turbo = fileURLToPath(new URL("../../../node_modules/.bin/turbo", import.meta.url));
+  try {
+    await assert.rejects(
+      withArtifactBuildLock(
+        (scope, lease) =>
+          buildTestArtifacts(
+            async (unusedCommand, unusedArgs, label, options) => {
+              if (label === "fast WASM")
+                return command(turbo, ["run", "compile", "--cwd", workspace], label, {
+                  ...options,
+                  env: { ...options.env, TURBO_TELEMETRY_DISABLED: "1" },
+                });
+              await waitFor(() => existsSync(ready), "the other half did not start");
+              throw new Error("simulated NAPI failure");
+            },
+            scope,
+            lease,
+          ),
+        lockPath,
+      ),
+      /simulated NAPI failure/,
+    );
+    assert.equal(existsSync(lockPath), false);
+    assert.equal(readFileSync(stopped, "utf8"), "true", "the lock was released too early");
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
 });
 
 test("real subprocess inherits the caller's cache-compatible Cargo target", async () => {
@@ -508,6 +617,8 @@ test("CI uses the correctness artifact path while package builds keep release WA
     "CARGO_NET_OFFLINE",
     "RUSTC",
     "RUSTC_WRAPPER",
+    // Without it rustup installs the toolchain again, in ~/.rustup.
+    "RUSTUP_HOME",
     "SCCACHE_*",
   ];
   const expectedLease = [

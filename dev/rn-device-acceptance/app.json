@@ -13,7 +13,8 @@
       "bundleIdentifier": "dev.jazz.rndeviceacceptance"
     },
     "experiments": {
-      "autolinkingModuleResolution": true
+      "autolinkingModuleResolution": true,
+      "tsconfigPaths": false
     }
   }
 }

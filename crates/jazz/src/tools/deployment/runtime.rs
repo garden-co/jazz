@@ -192,9 +192,13 @@ pub fn prepare_catalogue_change(
                     return Err(format!(
                         "schema {target} is already published with different predecessors: this \
                          store has the migration {migrations}, and the app has {other}-{target}. \
-                         If the file in migrations/ whose name ends with {migrations} was deleted, \
-                         restore it and its snapshots from version control, and remove the one that \
-                         ends with {other}-{target}. Otherwise publish a new convergent target"
+                         A store takes no second migration into a version it has, and a newer \
+                         version doesn't change that. If the file in migrations/ whose name ends \
+                         with {migrations} was deleted, restore it and every other file deleted from \
+                         migrations/ and its snapshots from version control. Only if \
+                         {other}-{target} was never deployed to another store, remove the one that \
+                         ends with {other}-{target}. If it was, keep it for that store, and deploy \
+                         to this one from a branch without it"
                     ));
                 };
                 if !stored.contains(lens) {

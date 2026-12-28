@@ -14,7 +14,6 @@ import {
 } from "jazz-tools/testing";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 import { app } from "../jazz.generated";
-import { memoryAccountStore } from "../../../../testing/accounts";
 
 describe("Better Auth storage boundary", () => {
   let server: LocalJazzServerHandle | undefined;
@@ -70,7 +69,6 @@ describe("Better Auth storage boundary", () => {
       permissions,
       serverUrl: front.url,
       initial: "device",
-      store: memoryAccountStore(),
       driver: { type: "memory" },
     });
     await expect(client.db.all(app.better_auth_user, { tier: "remote" })).resolves.toEqual([]);

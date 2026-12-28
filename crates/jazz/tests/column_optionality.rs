@@ -1390,37 +1390,49 @@ impl Transport for Pipe {
     }
 }
 
-/// A client whose Jazz lacks null defaults isn't told of a version that reads
-/// by them, which it would read wrongly, and goes on syncing its own.
+/// Alice's older link cannot upload or receive rows after a require step.
+/// Updating Jazz alone lets her sync the pending write on her optional schema.
+///
+/// ```text
+/// alice (old) ──insert──╳ server
+/// alice (same file, updated Jazz) ──retry──► server ──rows──► alice
+/// ```
 #[test]
-fn an_older_jazz_is_not_told_of_a_version_it_would_misread() {
+fn a_required_column_stops_only_subscribers_without_null_defaults() {
     let (from, to) = (small("n", true, false), small("n", false, false));
     let lens = small_lens(&from, &to, vec![require("n", Value::I32(3))]);
     let server = core(&from, 0);
     block_on(server.admit_schema_with_lenses(to.clone(), &[lens])).unwrap();
-    let current = jazz::wire::current_wire_features();
-    let older = current & !jazz::wire::FEATURE_NULL_DEFAULTS;
-    assert_ne!(current, older);
-    for (node, features) in [(1, older), (2, current)] {
-        let client = open(config(&from, node));
+    insert(&server, "t", 2, &[("title", text("b")), ("n", NULL)]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("alice.sqlite");
+    let reopen = || block_on(Db::open_at(config(&from, 1), &path, FileOptions::default())).unwrap();
+    {
+        let alice = reopen();
         let (up, down) = (Rc::default(), Rc::default());
         let pipe = |out: &Rc<_>, inbound: &Rc<_>| Pipe {
-            features,
+            features: jazz::wire::current_wire_features() & !jazz::wire::FEATURE_NULL_DEFAULTS,
             out: Rc::clone(out),
             inbound: Rc::clone(inbound),
         };
-        let _link = block_on(client.connect_upstream(Box::new(pipe(&up, &down))));
+        let _link = block_on(alice.connect_upstream(Box::new(pipe(&up, &down))));
         block_on(server.accept_subscriber(Box::new(pipe(&down, &up)), AuthorSubject::SYSTEM))
             .unwrap();
-        let mut live = Live::open(&client, &Query::from("t"));
-        insert(&client, "t", node, &[("title", text("a")), ("n", NULL)]);
-        pump(&server, [&client]);
-        assert_eq!(live.rows().len(), usize::from(node));
-        assert_eq!(
-            block_on(client.register_schema_view(to.clone())).is_ok(),
-            features == current
-        );
+        let mut live = Live::open(&alice, &Query::from("t"));
+        insert(&alice, "t", 1, &[("title", text("a")), ("n", NULL)]);
+        pump(&server, [&alice]);
+        assert_eq!(server.open_subscribers(), 0);
+        assert_eq!(alice.upload_status().pending, 1);
+        assert_eq!(live.rows().len(), 1);
     }
+    let alice = reopen();
+    assert_eq!(alice.upload_status().pending, 1);
+    let _link = connect(&alice, &server);
+    let mut live = Live::open(&alice, &Query::from("t"));
+    pump(&server, [&alice]);
+    assert_eq!(alice.upload_status().pending, 0);
+    assert_eq!(live.rows().len(), 2);
+    block_on(alice.register_schema_view(to)).unwrap();
 }
 
 /// The default is recorded as pinned here, in a table made with the first
@@ -1468,4 +1480,102 @@ fn null_default_tables(path: &Path) -> Vec<String> {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap()
+}
+
+/// Bob compares a required UUID through an aliased relation. Both the claim
+/// and the literal must match a projected default as well as an explicit owner.
+#[test]
+fn required_relation_columns_keep_their_type_for_claims_and_literals() {
+    use jazz::tools::public_schema::{
+        RelationCmpOp, RelationColumnRef, RelationExpr, RelationPredicate, RelationValueRef,
+    };
+    let app = |optional: bool| {
+        let tasks = TableSchemaBuilder::new("tasks");
+        let tasks = if optional {
+            tasks.nullable_fk_column("owner", "users")
+        } else {
+            tasks.fk_column("owner", "users")
+        };
+        let policy = |right| PolicyExpr::ExistsRel {
+            rel: RelationExpr::Filter {
+                input: Box::new(RelationExpr::TableScan {
+                    table: "tasks".into(),
+                    alias: Some("job".into()),
+                }),
+                predicate: RelationPredicate::Cmp {
+                    left: RelationColumnRef {
+                        scope: Some("job".into()),
+                        column: "owner".into(),
+                    },
+                    op: RelationCmpOp::Eq,
+                    right,
+                },
+            },
+        };
+        let claim = policy(RelationValueRef::SessionRef(vec![
+            "claims".into(),
+            "owner".into(),
+        ]));
+        let literal = policy(RelationValueRef::Literal(serde_json::json!(
+            id(ANN).0.to_string()
+        )));
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(tasks.policies(allow_all_policies()))
+                .table(
+                    TableSchemaBuilder::new("users")
+                        .column("name", ColumnType::Text)
+                        .policies(allow_all_policies()),
+                )
+                .table(
+                    TableSchemaBuilder::new("by_claim")
+                        .column("title", ColumnType::Text)
+                        .policies(allow_all_writes().with_select(claim)),
+                )
+                .table(
+                    TableSchemaBuilder::new("by_literal")
+                        .column("title", ColumnType::Text)
+                        .policies(allow_all_writes().with_select(literal)),
+                )
+                .build(),
+        )
+    };
+    let (from, to) = (app(true), app(false));
+    let lens = MigrationLens::new(
+        from.version_id(),
+        to.version_id(),
+        vec![
+            table_lens("tasks", vec![require("owner", user(ANN))]),
+            table_lens("users", vec![]),
+            table_lens("by_claim", vec![]),
+            table_lens("by_literal", vec![]),
+        ],
+    )
+    .unwrap();
+    let db = open(config(&to, 0).with_migrations(vec![from.clone()], vec![lens]));
+    block_on(db.set_authority()).unwrap();
+    let old = open(config(&from, 1));
+    let _link = connect(&old, &db);
+    insert(&db, "by_claim", 2, &[("title", text("one"))]);
+    insert(&db, "by_literal", 3, &[("title", text("two"))]);
+    let bob = AuthorSubject::for_test_bytes([9; 16]);
+    block_on(db.set_identity_claims(
+        bob,
+        cells(&[("\0claims:owner", text(&id(ANN).0.to_string()))]),
+    ));
+    let counts = || {
+        ["by_claim", "by_literal"].map(|table| {
+            let query = db.prepare_query(&Query::from(table)).unwrap();
+            block_on(db.all_for_identity(&query, ReadOpts::default(), bob))
+                .unwrap()
+                .len()
+        })
+    };
+    insert(&old, "tasks", 1, &[("owner", NULL)]);
+    pump(&db, [&old]);
+    assert_eq!(counts(), [1, 1]);
+    update(&db, "tasks", 1, &[("owner", user(41))]).unwrap();
+    assert_eq!(counts(), [0, 0]);
+    update(&db, "tasks", 1, &[("owner", user(ANN))]).unwrap();
+    assert_eq!(counts(), [1, 1]);
 }

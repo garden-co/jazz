@@ -1731,7 +1731,8 @@ fn check_history(file: &app_file::AppFile) -> Result<History, ArtifactError> {
             stranded.push(format!(
                 "{APP_FILE}: history.{name}: no migration leads from it to the current `tables`, \
                  directly or through other versions, so clients holding its rows couldn't open; \
-                 add one (`npx jazz-tools migrations create` writes it) or remove the version"
+                 if its migration was deleted, restore it from version control; otherwise add one \
+                 (`npx jazz-tools migrations create` writes it)"
             ));
             stranded_hashes.push(*hash);
             continue;

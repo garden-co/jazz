@@ -320,7 +320,14 @@ describe("removing an index again", () => {
     await project.deploy({ title: "2" });
 
     await project.edit(base);
+    const files = await project.files();
+    await expect(project.generate()).rejects.toThrow(/the schema changed since/);
+    // It records the version the app goes back from, and changes nothing else.
     await project.create("undo");
+    const kept = await project.files();
+    expect(kept).toEqual(expect.arrayContaining(files));
+    expect((await project.create("again")).changed).toBe(false);
+    expect(await project.files()).toEqual(kept);
     const message = await project.generate();
     expect(await project.deploy({ title: "3" })).toHaveLength(3);
     await project.deployFresh();
@@ -380,6 +387,7 @@ describe("undoing edits around an index", () => {
       expect(await project.files()).toEqual(files);
 
       const undone = await project.branch();
+      expect(await project.generate()).toBe(back);
       await follow(undone, back!, before);
       expect(await undone.deploy({ title: "2" })).toHaveLength(2);
 

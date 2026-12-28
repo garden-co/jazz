@@ -585,6 +585,59 @@ export const permissions = definePermissions({
       expect((await createAppMigration({ cwd: root, name: "again" })).changed).toBe(false);
     });
 
+    // beta.11 wrote only a snapshot for the index, so no migration leads from
+    // the first version to the encrypted one.
+    it("refuses going back past encryption where a version has only a snapshot", async () => {
+      const { root } = await createWorkspace();
+      const write = (fields: string, indexes = "", encrypts = false) =>
+        writeFile(
+          join(root, "schema.ts"),
+          `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ ${fields} }, {}${encrypts ? ', { space: "id" }' : ""})${indexes},
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: ${encrypts ? '(note) => isMember("notes", note.id)' : "true"} },
+});
+`,
+        );
+      const step = async (name: string) => {
+        await createAppMigration({ cwd: root, name });
+        await generateApp({ cwd: root });
+      };
+      const FIRST = "title: s.string()";
+      const SECOND = `${FIRST}, n: s.string().optional()`;
+      const INDEX = '.compositeIndex(["n", "title"])';
+      await write(FIRST);
+      await step("initial");
+      await write(SECOND);
+      await step("add-n");
+      await write(SECOND, INDEX);
+      await step("index");
+      await write(`${SECOND}, secret: s.string().optional().encrypted()`, INDEX, true);
+      await step("add-secret");
+      // As beta.11 wrote it: no step for the index, and the next one leads on
+      // from the version with it.
+      const dir = join(root, "migrations");
+      const [, index, secret] = (await stubs(root)).filter((file) => /-\w{12}\.ts$/.test(file));
+      const [, before, indexed] = /-(\w{12})-(\w{12})\.ts$/.exec(index!)!;
+      const text = await readFile(join(dir, secret!), "utf8");
+      expect(text).toContain(`fromHash: "${before}"`);
+      await rm(join(dir, index!));
+      await rm(join(dir, secret!));
+      await writeFile(
+        join(dir, secret!.replace(before!, indexed!)),
+        text.replace(before!, indexed!),
+      );
+      await generateApp({ cwd: root });
+
+      await write(FIRST);
+      const message = await refusal(createAppMigration({ cwd: root, name: "undo" }));
+      expect(message).toContain("An app can't go back to a version from before it had encryption");
+      expect(await refusal(generateApp({ cwd: root }))).toBe(message);
+    });
+
     it("keeps a snapshot from before the undone edit", async () => {
       const root = await baseline({ todos: TODOS });
       // An index added and removed again: a snapshot each, no migration.

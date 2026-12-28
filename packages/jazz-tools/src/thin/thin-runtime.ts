@@ -36,6 +36,7 @@ import {
   CONNECTING,
   linkFailureOf,
   offlineLink,
+  stoppedLink,
   type LinkFailure,
   type LinkStatus,
   type OfflineReason,
@@ -86,6 +87,7 @@ import {
   type WireError,
 } from "../runtime/native-runtime/websocket.js";
 import {
+  FEATURE_NULL_DEFAULTS,
   FEATURE_THIN_RESULTS,
   FEATURE_THIN_VIEW_PARTIAL_UPDATES,
   decodeThinResponse,
@@ -518,7 +520,10 @@ export class ThinRuntime implements Runtime {
       // Offered so the server's answer says whether it decodes the text
       // prefix/suffix predicates (`refuseUnservedAffix`).
       features:
-        FEATURE_THIN_RESULTS | FEATURE_THIN_VIEW_PARTIAL_UPDATES | FEATURE_TEXT_AFFIX_PREDICATES,
+        FEATURE_THIN_RESULTS |
+        FEATURE_THIN_VIEW_PARTIAL_UPDATES |
+        FEATURE_TEXT_AFFIX_PREDICATES |
+        FEATURE_NULL_DEFAULTS,
       authJson: this.authJson,
       WebSocket: this.WebSocketImpl,
       onFrame: (frame) => this.receive(carrier, frame),
@@ -527,7 +532,11 @@ export class ThinRuntime implements Runtime {
       // ahead of its close: handle it as the connection's end, so a refusal
       // says why (`revoked`) rather than reading as a dropped connection.
       onError: (error) => {
-        if (isReauthenticateWireError(error) || wireAuthFailureReason(error))
+        if (
+          isReauthenticateWireError(error) ||
+          wireAuthFailureReason(error) ||
+          error.code === "unsupported_feature"
+        )
           this.lost(carrier, error);
       },
       onTerminal: (error) => this.lost(carrier, error),
@@ -1649,7 +1658,7 @@ export class ThinRuntime implements Runtime {
 
   /** The upstream link as the app sees it (see `linkStatusFromUpstream`). */
   upstreamLinkStatus(): LinkStatus {
-    if (this.stopped) return offlineLink("stopped");
+    if (this.stopped) return stoppedLink(this.failure?.message);
     if (this.refused) return offlineLink("auth");
     if (this.bound || this.reauthenticating) return CONNECTED;
     return this.outagePublished ? offlineLink("network") : CONNECTING;

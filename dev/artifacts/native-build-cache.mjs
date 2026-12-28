@@ -195,7 +195,11 @@ function storeNativeBuild(cacheRoot, key, staging) {
   }
   const receipts = readdirSync(cacheRoot)
     .filter((name) => /^[a-f0-9]{64}\.json$/.test(name))
-    .map((name) => ({ name, mtime: statSync(join(cacheRoot, name)).mtimeMs }))
+    // The pair's other half builds at the same time and may have just dropped one.
+    .map((name) => ({
+      name,
+      mtime: statSync(join(cacheRoot, name), { throwIfNoEntry: false })?.mtimeMs ?? 0,
+    }))
     .sort((a, b) => b.mtime - a.mtime);
   for (const { name } of receipts.slice(KEEP_ENTRIES)) {
     rmSync(join(cacheRoot, name), { force: true });

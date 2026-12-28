@@ -133,7 +133,9 @@ fn delayed_store_replies_wake_account_verification() {
 }
 
 /// Alice creates a project and locally settles its first encrypted note
-/// while offline. Her private store answers the key work on later tasks.
+/// while offline. Her private store answers the key work on later tasks. The
+/// relay, which has no keys, holds the note until the project's key is
+/// accepted, and then sends it.
 #[test]
 fn an_offline_foreground_settles_its_first_encrypted_write() {
     use jazz::records::{OwnedRecord, RecordDescriptor, ValueType};
@@ -158,7 +160,7 @@ fn an_offline_foreground_settles_its_first_encrypted_write() {
         let execute = |command| leased_execute(&*lease, foreground, command).unwrap();
         finish_store_open(&execute, &store);
         let relay = foreground_relay(&*lease, foreground);
-        let (pump, _) = connect_authority(&relay, &app, author, true);
+        let (pump, server) = connect_authority(&relay, &app, author, true);
         assert_eq!(
             settle(&execute, execute(start_ready(10_000)), || {
                 pump();
@@ -296,6 +298,56 @@ fn an_offline_foreground_settles_its_first_encrypted_write() {
         });
         assert_eq!(settled, Response::TransactionSettled { tx_id });
         assert!(started.elapsed() < Duration::from_secs(5));
+
+        let step = || {
+            relay.pump().unwrap();
+            answer_store(&execute, &store);
+        };
+        let waiting = Instant::now();
+        while relay.held_uploads() == 0 {
+            step();
+            assert!(waiting.elapsed() < Duration::from_secs(30), "none waits");
+        }
+        relay.set_remote_link_hint(RemoteLinkHint::Live).unwrap();
+        call("setOnline", json!({"online": true}));
+        // A server read shows the note, which goes up once its key may.
+        let read = execute(Request::All {
+            query: postcard::to_allocvec(&jazz::query::Query::from("notes")).unwrap(),
+            options_json: r#"{"tier": "remote"}"#.to_owned(),
+            transaction: None,
+        });
+        let read = settle(&execute, read, || {
+            pump();
+            step();
+        });
+        let Response::Rows { rows } = read else {
+            panic!("the read answers: {read:?}");
+        };
+        let rows = jazz::binding_codec::decode_rows(&rows).unwrap();
+        assert_eq!(rows.iter().map(|batch| batch.rows.len()).sum::<usize>(), 1);
+        let notes = server
+            .db
+            .prepare_query(&jazz::query::Query::from("notes"))
+            .unwrap();
+        while block_on(server.db.all(&notes, Default::default()))
+            .unwrap()
+            .is_empty()
+        {
+            pump();
+            step();
+            assert!(waiting.elapsed() < Duration::from_secs(60), "never stored");
+        }
+        let roots = server
+            .db
+            .prepare_query(&jazz::query::Query::from("__e2ee_spaces"))
+            .unwrap();
+        let roots = block_on(server.db.all(&roots, Default::default())).unwrap();
+        assert_eq!(roots.len(), 1);
+        while relay.held_uploads() != 0 {
+            pump();
+            step();
+            assert!(waiting.elapsed() < Duration::from_secs(60), "still waits");
+        }
         jazz_native_relay_host_lease_free(lease);
         jazz_native_relay_host_free(host);
     }
@@ -1281,8 +1333,16 @@ fn connect_authority_unreported(
     {
         schema.get_mut(&table).unwrap().policies = policies;
     }
+    use jazz::tools::public_schema::{OperationPolicy, PolicyExpr, TableName};
+    // Anyone may read and write the app's own tables.
+    for table in ["projects", "notes"] {
+        if let Some(table) = schema.get_mut(&TableName::new(table)) {
+            table.policies.select = OperationPolicy::using(PolicyExpr::True);
+            table.policies.insert = OperationPolicy::with_check(PolicyExpr::True);
+            table.policies.update = OperationPolicy::using(PolicyExpr::True);
+        }
+    }
     if !allow_registration {
-        use jazz::tools::public_schema::{OperationPolicy, PolicyExpr, TableName};
         schema
             .get_mut(&TableName::new(system_tables::RECOVERY_ROOTS))
             .unwrap()

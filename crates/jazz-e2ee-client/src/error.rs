@@ -86,6 +86,11 @@ pub enum ClientError {
     /// its keys for spaces cannot be acquired or made without it.
     #[error("the account is not verified on this device: verify it first")]
     NoAccount,
+    /// This device had verified its account, and a read since was refused
+    /// with this error, so the account is checked again. As
+    /// [`Self::NoAccount`] until then.
+    #[error("the account is being checked again because a read failed: {0}")]
+    AccountDropped(#[source] Box<ClientError>),
     /// A rotation made before a write ran past the write's deadline before
     /// it was published: nothing was written, and the space still needs
     /// rotation. Unlike a space with no key to rotate, which is no failure.
@@ -158,7 +163,7 @@ impl ClientError {
             ClientError::ApprovalCodeMismatch => "approval-code-mismatch",
             ClientError::Store(_) => "store",
             ClientError::Closed => "closed",
-            ClientError::NoAccount => "no-account",
+            ClientError::NoAccount | ClientError::AccountDropped(_) => "no-account",
             ClientError::RotationTimedOut => "rotation-timed-out",
             ClientError::ChainFork => "chain-fork",
             ClientError::ChainWithheld | ClientError::ChainUnconfirmed => "stale-state",

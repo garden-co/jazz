@@ -20,7 +20,7 @@
     "vue": "^3.5.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.58.2",
+    "@playwright/test": "^1.66.1",
     "@types/markdown-it": "14.2.0",
     "@vitejs/plugin-vue": "catalog:default",
     "@vitest/browser-playwright": "catalog:default",

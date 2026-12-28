@@ -11,6 +11,9 @@
     },
     "ios": {
       "bundleIdentifier": "dev.jazz.todo.localfirstexpo"
+    },
+    "experiments": {
+      "tsconfigPaths": false
     }
   }
 }

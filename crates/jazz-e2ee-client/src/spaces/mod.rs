@@ -10,19 +10,21 @@ mod compact;
 mod creation;
 mod delivery;
 mod repair;
+mod uploads;
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use jazz::db::{Db, Error, ErrorCode};
 use jazz::e2ee::{SpaceAddress as DbSpaceAddress, Unreadable, UnreadableCode};
-use jazz::query::{Operand, OrderDirection, Predicate, Query, col, eq, lit};
+use jazz::query::{Operand, OrderDirection, Predicate, Query, col, eq, lit, ne};
 use jazz::tools::OpenTransactionId;
 use jazz_e2ee::protocol::account::{AccountFloor, PublicAccountLedger};
 use jazz_e2ee::protocol::content::{HeldSpace, KeyMark, MissingKey};
 use jazz_e2ee::protocol::error::UnsupportedCapability;
 use jazz_e2ee::protocol::records::space::{SpaceAddress, SpaceDelivery, SpaceSuccessor};
 use jazz_e2ee::protocol::space::build::SpaceWriter;
+use jazz_e2ee::protocol::space::chain::{InvalidSpaceRoot, select_root};
 use jazz_e2ee::protocol::space::members::{CurrentVersion, DeliveryChain, ReplayedSpaceChain};
 use jazz_e2ee::protocol::space::{
     AccountDirectory, SpaceChain, SpaceLedger, VerifiedPrefix, acquire,
@@ -94,7 +96,7 @@ pub(crate) struct Acquired {
 /// One space's rows and the public histories of the accounts they name, at
 /// one cut.
 pub(crate) struct SpaceRead {
-    chain: Option<ReplayedSpaceChain>,
+    pub(super) chain: Option<ReplayedSpaceChain>,
     acquisition: Option<jazz_e2ee::protocol::space::Acquisition>,
     pub(crate) ledger: SpaceLedger,
     pub(crate) accounts: Vec<PublicAccountLedger>,
@@ -104,6 +106,19 @@ pub(crate) struct SpaceRead {
     /// accounts' histories are not counted: they make an account invalid,
     /// not the space incomplete.
     pub(crate) skipped: usize,
+    /// The members who made a root that this read cannot check, of a space
+    /// without a valid one that counts ([`unchecked_creators`]).
+    pub(super) unchecked: BTreeSet<String>,
+    /// It left out a root of this device that may be the server's.
+    left_out: bool,
+    /// The roots of this device the read left out.
+    waiting: BTreeSet<String>,
+    /// The authority answered the read of the roots.
+    roots_answered: bool,
+    /// The rows whose commits waited for the space's key when it began.
+    asked: BTreeSet<[u8; 16]>,
+    /// The connection it began over ([`crate::state::Uploads::link`]).
+    link: u64,
 }
 
 pub(super) enum SpaceReadPurpose<'a, 'registry> {
@@ -261,6 +276,9 @@ impl E2eeClient {
         mut purpose: SpaceReadPurpose<'_, 'registry>,
     ) -> Result<SpaceRead, ClientError> {
         let skipped = ReadTally::default();
+        let asked = self.shared.uploads.borrow().asking.get(address).cloned();
+        let asked = asked.unwrap_or_default();
+        let link = self.link();
         let own = self.shared.account_id.clone();
         uuid_cell(&address.scope_id).ok_or(ProtocolError::InvalidRecord(
             "the space's scope is not a UUID",
@@ -269,17 +287,38 @@ impl E2eeClient {
             "the space's identifier is not a UUID",
         ))?;
         let account = account_id_cell(&own)?;
-        let (mut roots, through) = self
-            .read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(
-                db,
-                tx,
-                &skipped,
-                space_query(rows::SPACE_ROOTS, address)?,
-            )
+        let mut roots_query = space_query(rows::SPACE_ROOTS, address)?;
+        // A root of this device that has not gone up is not the server's.
+        let waiting = self.waiting_roots(address);
+        let left_out = waiting.iter().any(|root| self.may_have_gone(root));
+        for root in &waiting {
+            let root = uuid_cell(root).ok_or(ProtocolError::InconsistentEvidence)?;
+            roots_query = roots_query.filter(ne(col("id"), lit(root)));
+        }
+        type Root = jazz_e2ee::protocol::records::space::SpaceRoot;
+        let mut read = self
+            .read_rows::<Root>(db, tx, &skipped, roots_query.clone())
             .await?;
+        // Checks who holds the key, which only the authority can tell.
+        let checks = !matches!(purpose, SpaceReadPurpose::Acquire);
+        if skipped.unanswered.get()
+            && (checks
+                || self.shared.authority_reads.borrow().contains(&tx)
+                || self.lacks_settled_key(address))
+        {
+            // A tab's worker says so of any read of a table one of its own
+            // commits waits in, such as this device's root. The first read
+            // pinned the transaction's cut, and as of a cut it can answer.
+            skipped.unanswered.set(false);
+            skipped.rows.set(0);
+            read = self
+                .read_rows::<Root>(db, tx, &skipped, roots_query)
+                .await?;
+        }
+        let (mut roots, through) = read;
         let roots_answered = !skipped.unanswered.get();
         self.server_view(&mut roots, &mut Vec::new());
-        let mut members_query = space_query(rows::SPACE_MEMBERS, address)?;
+        let mut members_query = self.members_query(db, address).await?;
         let rotating = matches!(
             purpose,
             SpaceReadPurpose::Rotate
@@ -315,7 +354,15 @@ impl E2eeClient {
         // The full read of the successors, which the withheld check judges:
         // apart from the reads that do not decide it.
         let versions_skipped = ReadTally::default();
-        let (successors, members, early_accounts) = futures::join!(
+        // The key a pass brings to its first member is that of the root this
+        // device made: its deliveries are read with the members, not after
+        // them and their accounts.
+        let known_epochs = if delivering {
+            self.epochs_to_share(address)
+        } else {
+            BTreeSet::new()
+        };
+        let (successors, members, early_accounts, known_deliveries) = futures::join!(
             async {
                 match &prefix {
                     Some(prefix) => self.read_suffix(db, tx, &skipped, address, prefix).await,
@@ -333,10 +380,20 @@ impl E2eeClient {
                 self.read_public_many(db, tx, &account_skipped, &early_ids)
                     .await
             },
+            async {
+                let Some(query) = epochs_deliveries_query(address, &known_epochs, None)? else {
+                    return Ok::<_, ClientError>(Vec::new());
+                };
+                let (rows, _) = self
+                    .read_rows::<SpaceDelivery>(db, tx, &skipped, query)
+                    .await?;
+                Ok(rows)
+            },
         );
         let (mut successors, (members, _)) = (successors?, members?);
         let mut read_accounts: BTreeMap<String, PublicAccountLedger> =
             early_ids.into_iter().zip(early_accounts?).collect();
+        let known_deliveries = known_deliveries?;
         let mut ledger = if all_members {
             SpaceLedger::whole_space(address.clone(), Position(through))
         } else {
@@ -502,9 +559,60 @@ impl E2eeClient {
         .with_stage_history(stage, &earlier_stages);
         let acquire_read = |chain: &ReplayedSpaceChain, ledger: &SpaceLedger| {
             let own = self.account.borrow();
-            let own = own.as_ref().ok_or(ClientError::NoAccount)?;
+            let own = own.as_ref().ok_or_else(|| self.no_account())?;
             Ok::<_, ClientError>(acquire(chain, ledger, &directory, &own.epoch_keys)?)
         };
+        // A valid root after one that cannot be checked counts once its maker
+        // sent its key to another member, or rotated it: before that, only
+        // its maker can have used it, and it waits too.
+        let undecided = match &chain {
+            None => !ledger.roots.is_empty(),
+            Some(chain) => {
+                let keys = self.shared.keys.borrow();
+                let held = keys.held.space(&chain.root.row.id);
+                ledger.roots.len() > 1
+                    && chain.versions.len() == 1
+                    && prefix.is_none()
+                    && self.shared.commits_wait()
+                    && held.map_or(!all_members, has_unpublished)
+            }
+        };
+        let mut unchecked = if undecided {
+            let missing = account_skipped.rows.get() > 0 || account_skipped.unanswered.get();
+            let creators = unchecked_creators(&ledger, &directory, &accounts, &own, missing)?;
+            if creators.is_empty() || all_members {
+                let members = ledger.member_accounts();
+                creators.intersection(&members).cloned().collect()
+            } else {
+                let (members, _) = self
+                    .read_rows::<jazz_e2ee::protocol::records::space::SpaceMember>(
+                        db,
+                        tx,
+                        &skipped,
+                        self.members_query(db, address).await?,
+                    )
+                    .await?;
+                members
+                    .into_iter()
+                    .map(|member| member.row.account_id)
+                    .filter(|id| creators.contains(id))
+                    .collect()
+            }
+        } else {
+            BTreeSet::new()
+        };
+        if let Some(chain) = &chain
+            && !unchecked.is_empty()
+        {
+            let root = &chain.root.row;
+            let query = epoch_deliveries_query(address, &root.epoch_id, None)?;
+            let (sent, _) = self
+                .read_rows::<SpaceDelivery>(db, tx, &skipped, query)
+                .await?;
+            if (sent.iter()).any(|sent| sent.row.recipient_account_id != root.creator_account_id) {
+                unchecked.clear();
+            }
+        }
         let mut acquisition = None;
         let mut rotation_epochs = None;
         if rotating {
@@ -551,13 +659,26 @@ impl E2eeClient {
             let mut epochs = BTreeSet::new();
             // One read for all the epochs, however many versions behind.
             let epoch_deliveries = async |epochs: &BTreeSet<String>, own_only: bool| {
+                if !epochs.is_empty() && epochs.is_subset(&known_epochs) {
+                    let own = &self.shared.account_id;
+                    return Ok::<_, ClientError>(
+                        known_deliveries
+                            .iter()
+                            .filter(|delivery| {
+                                epochs.contains(&delivery.row.key_epoch_id)
+                                    && (!own_only || delivery.row.recipient_account_id == *own)
+                            })
+                            .cloned()
+                            .collect(),
+                    );
+                }
                 let Some(query) = epochs_deliveries_query(
                     address,
                     epochs,
                     own_only.then_some(&self.shared.account_id),
                 )?
                 else {
-                    return Ok::<_, ClientError>(Vec::new());
+                    return Ok(Vec::new());
                 };
                 Ok(self.read_rows(db, tx, &skipped, query).await?.0)
             };
@@ -638,11 +759,20 @@ impl E2eeClient {
             // Only these epochs were read for every recipient.
             ledger = ledger.for_epochs(epochs);
         }
+        if checks {
+            self.checks_who_shares(&[&skipped, &versions_skipped, &account_skipped]);
+        }
         Ok(SpaceRead {
             chain,
             acquisition,
             ledger,
             accounts,
+            unchecked,
+            left_out,
+            waiting,
+            roots_answered,
+            asked,
+            link,
             skipped: skipped.rows.get() + versions_skipped.rows.get(),
         })
     }
@@ -895,6 +1025,10 @@ impl E2eeClient {
         } else {
             db.tx_ref(tx).ledger_read(&probe).await?
         };
+        if !read.authority {
+            skipped.unanswered.set(true);
+        }
+        self.checks_who_shares(&[&skipped]);
         Ok(read.rows.is_empty())
     }
 
@@ -912,6 +1046,7 @@ impl E2eeClient {
         // Going offline ends the check's wait for the authority; the write's
         // preparation then fails closed (the space is marked), as on any
         // failed check.
+        let asked = self.asks_who_shares(space);
         self.while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
             let by_space = |table: &str| space_query(table, space).expect("validated address");
             let cached = self
@@ -976,6 +1111,7 @@ impl E2eeClient {
             named.insert(version.root().row.creator_account_id.clone());
             let named: Vec<_> = named.into_iter().collect();
             let accounts = self.read_public_many(db, tx, &skipped, &named).await?;
+            self.checks_who_shares(&[&skipped]);
             if skipped.rows.get() != 0 {
                 return Err(ProtocolError::InconsistentEvidence.into());
             }
@@ -1017,6 +1153,7 @@ impl E2eeClient {
                 .map(|row| row.row.account_id.clone())
                 .collect();
             let holders: BTreeSet<_> = holders.intersection(&members).cloned().collect();
+            self.shared.members_seen(space, &members);
             let removals = holders
                 .iter()
                 .any(|account| match directory.current(account) {
@@ -1024,7 +1161,10 @@ impl E2eeClient {
                     Ok(None) => false,
                     Err(_) => true,
                 });
+            let more = members.len() > 1;
+            let others = holders.iter().any(|id| *id != self.shared.account_id);
             let covered = self.shared.member_watch.borrow().covered.contains(space);
+            let epoch = version.epoch().to_owned();
             if let Some(deps) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
                 deps.version = covered.then_some(version);
                 deps.waiting.retain(|account| members.contains(account));
@@ -1035,6 +1175,11 @@ impl E2eeClient {
                 .keys
                 .borrow_mut()
                 .mark_rotation(space, marked, Some(removals));
+            if others && !marked {
+                self.key_shared(space, &asked, Some(&epoch));
+            } else if marked || more {
+                self.shared.uploads.borrow_mut().forget_shared(Some(space));
+            }
             Ok(true)
         }))
         .await
@@ -1096,7 +1241,7 @@ impl E2eeClient {
         let member = ledger.is_member(own);
         let replayed = {
             let account = self.account.borrow();
-            let account = account.as_ref().ok_or(ClientError::NoAccount)?;
+            let account = account.as_ref().ok_or_else(|| self.no_account())?;
             match chain.take() {
                 None => Replayed {
                     chain: None,
@@ -1230,7 +1375,12 @@ impl E2eeClient {
         }
         // A creation of this device that is neither accepted nor refused
         // yet has rows no ledger read can show: its own key serves.
-        if self.settle_creations(db, space, None).await? {
+        if self.settle_creations(db, space, None).await?
+            && !self.root_waits(space)
+            && !self.only_prepared(space)
+            && !self.awaits_other_tab(space)
+            && !self.holds_a_spare(space)
+        {
             return Ok(Acquired {
                 state: SpaceKeyState::Held,
                 chain: None,
@@ -1244,6 +1394,9 @@ impl E2eeClient {
         // delivery pass.
         let read = self
             .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
+                let _authority = self
+                    .lacks_settled_key(space)
+                    .then(|| crate::account::AuthorityReads::new(&self.shared, tx));
                 self.read_space_of(db, tx, space, SpaceReadPurpose::Acquire)
                     .await
                     .map_err(|error| self.forget_account_on(error))
@@ -1260,6 +1413,23 @@ impl E2eeClient {
         space: &SpaceAddress,
         mut read: SpaceRead,
     ) -> Result<Acquired, ClientError> {
+        // What this store holds may lack a root the authority has, and so may
+        // an answer from before the connection was lost: neither shows that
+        // there is none, nor that one of this device is first.
+        if (!read.roots_answered || read.link != self.link()) && self.lacks_settled_key(space) {
+            return Err(ClientError::Database(jazz::db::Error::new(
+                ErrorCode::NotObserved,
+                "the authority has not said which key the space has",
+            )));
+        }
+        // One of this device's roots went up meanwhile (another tab may let
+        // it go): it may be the space's, and the read left it out.
+        if !read.waiting.is_subset(&self.waiting_roots(space)) {
+            return Err(ClientError::Database(jazz::db::Error::new(
+                ErrorCode::NotObserved,
+                "a key of this device went up while the space was read",
+            )));
+        }
         let (
             Replayed {
                 chain,
@@ -1307,18 +1477,61 @@ impl E2eeClient {
             }
         }
         let incomplete = read.skipped > 0;
+        let asked = std::mem::take(&mut read.asked);
+        self.record_unchecked(space, std::mem::take(&mut read.unchecked));
+        // Not taken for the space's root yet. One made here goes on holding
+        // its rows back; for any other, the space has none.
+        let undecided = self.is_unchecked(space);
+        let made_here = |chain: &ReplayedSpaceChain| {
+            let keys = self.shared.keys.borrow();
+            keys.held.space(&chain.root.row.id).is_some()
+        };
+        let not_taken = undecided && chain.as_ref().is_some_and(|chain| !made_here(chain));
+        // Its key may have been sent to this account, whose own devices
+        // stored rows under it with an earlier version. Reading them decides
+        // nothing about which key the space has.
+        let reads_more = not_taken
+            && held.as_ref().is_some_and(|held| {
+                let mut keys = self.shared.keys.borrow_mut();
+                keys.held.open_with(held.clone())
+            });
+        let chain = chain.filter(|_| !not_taken);
+        if undecided && chain.is_some() {
+            self.record_space_read(space, SpaceKeyState::Held, member, asked);
+            db.recheck_held_uploads();
+            return Ok(Acquired {
+                state: SpaceKeyState::Held,
+                chain: None,
+                member,
+            });
+        }
         let Some(chain) = chain else {
-            self.settle_creations(db, space, None).await?;
+            if !incomplete && self.root_should_go_alone(space, member) {
+                self.waiting_roots_with_rows_lost(space).await?;
+            }
+            let undecided = self.settle_creations(db, space, None).await?;
             let state = if incomplete {
                 SpaceKeyState::Incomplete
             } else {
                 SpaceKeyState::NoRoot
             };
-            if self.record_space_read(space, state, member) {
+            if self.record_space_read(space, state, member, asked) {
                 self.update_unreadable_reasons(db, space).await;
             }
+            if !incomplete {
+                self.let_roots_go(space, &read.waiting);
+            }
+            db.recheck_held_uploads();
+            if reads_more {
+                self.refresh_reads_of_space(db, space).await?;
+            }
             return Ok(Acquired {
-                state,
+                // Its own key serves until its root is decided.
+                state: if undecided {
+                    SpaceKeyState::Held
+                } else {
+                    state
+                },
                 chain: None,
                 member,
             });
@@ -1332,6 +1545,22 @@ impl E2eeClient {
                 .sum::<usize>()
         };
         let before = known(self);
+        if !read.left_out {
+            // The space has a root: what waits here cannot become it.
+            self.waiting_roots_lost(space).await?;
+            self.prepared_root_lost(space).await?;
+        }
+        self.let_roots_go(space, &read.waiting);
+        if read.left_out {
+            // The space's root may be the one left out. That goes up, or is
+            // answered for, and then the space is read again.
+            db.recheck_held_uploads();
+            return Ok(Acquired {
+                state: SpaceKeyState::Held,
+                chain: None,
+                member,
+            });
+        }
         self.shared.keys.borrow_mut().held.observe_chain(&chain);
         if let Some(held) = held {
             self.keep(held).await?;
@@ -1367,12 +1596,10 @@ impl E2eeClient {
             }
             other => other,
         };
-        let reason_changed = self.record_space_read(space, state, member);
+        let reason_changed = self.record_space_read(space, state, member, asked);
+        db.recheck_held_uploads();
         if known(self) != before {
-            self.shared.forget_missing_keys(space);
-            let tables = self.tables_of(space);
-            let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
-            db.refresh_reads_of(&tables).await?;
+            self.refresh_reads_of_space(db, space).await?;
         } else if reason_changed {
             self.update_unreadable_reasons(db, space).await;
         }
@@ -1383,17 +1610,42 @@ impl E2eeClient {
         })
     }
 
+    /// Reads left rows of `space` out for want of keys that arrived.
+    async fn refresh_reads_of_space(
+        &self,
+        db: &Db,
+        space: &SpaceAddress,
+    ) -> Result<(), ClientError> {
+        self.shared.forget_missing_keys(space);
+        let tables = self.tables_of(space);
+        let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+        Ok(db.refresh_reads_of(&tables).await?)
+    }
+
     /// Records the read's reason for missing keys and whether it changed.
     /// Withdraws the waiting reports of `space` that the acquisition's
     /// `state` no longer gives (protocol §4.3): a space with a root is no
     /// longer `space-pending`, one whose key arrived is neither
     /// `key-pending` nor `key-unavailable`, a member is no longer
     /// `key-unavailable`.
-    fn record_space_read(&self, space: &SpaceAddress, state: SpaceKeyState, member: bool) -> bool {
+    fn record_space_read(
+        &self,
+        space: &SpaceAddress,
+        state: SpaceKeyState,
+        member: bool,
+        asked: BTreeSet<[u8; 16]>,
+    ) -> bool {
         let (incomplete, reason_changed, current) = {
             let mut keys = self.shared.keys.borrow_mut();
             let previous = keys.missing_key_code(space);
             keys.space_reads.insert(space.clone(), (state, member));
+            {
+                let mut uploads = self.shared.uploads.borrow_mut();
+                // While a root of this device waits, the row that makes it a
+                // member may be on its way.
+                let member = member || uploads.root_waits(space);
+                uploads.showed_member(space, member, asked);
+            }
             let incomplete = keys
                 .held
                 .incomplete(space)
@@ -1561,6 +1813,21 @@ impl E2eeClient {
         }
         let mut invalid_epoch = false;
         for entry in entries {
+            // Only what the authority accepted is final: a version sealed
+            // under a key it refused is sealed again before it goes up.
+            if !entry.accepted
+                && acquired.member
+                && !(self.shared.keys.borrow().held).holds(space, &entry.epoch_id)
+            {
+                reports.push(unreadable_report(
+                    entry.table.clone(),
+                    None,
+                    None,
+                    UnreadableCode::KeyPending,
+                    space,
+                ));
+                continue;
+            }
             let settled = self.shared.keys.borrow_mut().held.settle_missing(
                 space,
                 &entry.epoch_id,
@@ -1723,9 +1990,9 @@ impl E2eeClient {
             return Ok(false);
         }
         let call = WritePreparation::enter(&self.shared);
-        self.reconcile_once(db).await?;
-        self.begin_attempt(db).await?;
         let address = protocol_address(space)?;
+        self.reconcile_once(db, &address).await?;
+        self.begin_attempt(db).await?;
         if !self
             .make_ready(db, &address, Some(call.id), deadline)
             .await?
@@ -1781,7 +2048,13 @@ impl E2eeClient {
             || keys.needs_evaluation(&address)
             || !self.shared.member_removals.borrow().is_empty();
         if !pending
-            || crate::hooks::write_key(&keys, &self.shared.creations.borrow(), &address).is_err()
+            || crate::hooks::write_key(
+                &keys,
+                &self.shared.creations.borrow(),
+                self.shared.commits_wait(),
+                &address,
+            )
+            .is_err()
         {
             return Ok(false);
         }
@@ -1818,24 +2091,29 @@ impl E2eeClient {
         Ok(())
     }
 
+    /// The table `space` is a row of.
+    fn space_table(&self, space: &SpaceAddress) -> Result<String, ClientError> {
+        let keys = self.shared.keys.borrow();
+        let catalogue = keys
+            .catalogue
+            .as_ref()
+            .ok_or_else(crate::state::not_observed)?;
+        Ok(self
+            .shared
+            .plans
+            .values()
+            .map(|plan| &plan.entry.scope)
+            .find(|table| catalogue.table(table).is_ok_and(|id| id == space.scope_id))
+            .ok_or_else(crate::state::not_observed)?
+            .clone())
+    }
+
     /// Only an observed tombstone ends administration. A missing row can
     /// simply be outside the local store's subscriptions.
     async fn space_deleted(&self, db: &Db, space: &SpaceAddress) -> Result<bool, ClientError> {
-        let table = {
-            let keys = self.shared.keys.borrow();
-            let catalogue = keys
-                .catalogue
-                .as_ref()
-                .ok_or_else(crate::state::not_observed)?;
-            self.shared
-                .plans
-                .values()
-                .map(|plan| &plan.entry.scope)
-                .find(|table| catalogue.table(table).is_ok_and(|id| id == space.scope_id))
-                .ok_or_else(crate::state::not_observed)?
-        };
+        let table = self.space_table(space)?;
         let id = uuid_cell(&space.identifier).ok_or(ProtocolError::InconsistentEvidence)?;
-        let query = Query::from(table)
+        let query = Query::from(&table)
             .select(["id"])
             .filter(eq(col("id"), lit(id)));
         let mut opts = jazz::db::ReadOpts::for_read_tier(jazz::db::ReadTier::LocalOnly);
@@ -1950,7 +2228,13 @@ impl E2eeClient {
             // below: told to try again now, it would fail the same way.
             let holds_current = {
                 let keys = self.shared.keys.borrow();
-                crate::hooks::write_key(&keys, &self.shared.creations.borrow(), space).is_ok()
+                crate::hooks::write_key(
+                    &keys,
+                    &self.shared.creations.borrow(),
+                    self.shared.commits_wait(),
+                    space,
+                )
+                .is_ok()
             };
             // Granted the held key without a save: checked for a wipe as
             // an acquisition is.
@@ -1966,9 +2250,23 @@ impl E2eeClient {
             self.ensure_not_wiped().await?;
             return Ok(true);
         }
+        let (mut exists, mut looked) = (false, false);
+        let link = self.link();
         if online {
-            let acquired = self.acquire_full(db, space).await?;
-            match acquired.state {
+            let acquired = match self.acquire_full(db, space).await {
+                // The authority did not answer, as before this device is
+                // told that its connection is gone: as offline, a root made
+                // now waits for the next look.
+                Err(ClientError::Database(error))
+                    if error.code == ErrorCode::NotObserved && self.shared.commits_wait() =>
+                {
+                    None
+                }
+                acquired => Some(acquired?),
+            };
+            looked = acquired.is_some();
+            exists = acquired.as_ref().is_some_and(|acquired| acquired.member);
+            match acquired.map_or(SpaceKeyState::NoRoot, |acquired| acquired.state) {
                 SpaceKeyState::Held => return Ok(true),
                 SpaceKeyState::NoRoot => {}
                 _ => return Ok(false),
@@ -1983,6 +2281,10 @@ impl E2eeClient {
             return Ok(false);
         }
         self.prepare_creation(space).await?;
+        if looked {
+            self.root_was_looked_for(space, link);
+        }
+        self.commit_root(db, space, exists).await?;
         Ok(true)
     }
 
@@ -2090,6 +2392,36 @@ impl Drop for Settling<'_> {
             }
         }
     }
+}
+
+/// Who created the roots of a space without a valid one that this read
+/// cannot check (protocol §3.2, "A root that cannot be checked yet"): the
+/// creator's account history contradicts itself, or it is not all there. A
+/// root that is proven invalid is not among them.
+fn unchecked_creators(
+    ledger: &SpaceLedger,
+    directory: &AccountDirectory<'_>,
+    accounts: &[PublicAccountLedger],
+    own: &str,
+    missing: bool,
+) -> Result<BTreeSet<String>, ProtocolError> {
+    Ok(select_root(ledger, directory)?
+        .lost
+        .into_iter()
+        .filter(|root| match root.invalid {
+            Some(InvalidSpaceRoot::AccountBroken) => true,
+            Some(InvalidSpaceRoot::NoAccountRoot) => {
+                missing
+                    || accounts.iter().any(|account| {
+                        account.account_id == root.creator_account_id && account.roots.is_empty()
+                    })
+            }
+            Some(InvalidSpaceRoot::NotActive) => missing,
+            _ => false,
+        })
+        .map(|root| root.creator_account_id)
+        .filter(|creator| creator != own)
+        .collect())
 }
 
 /// Refuses as `stale-state` ([`ClientError::ChainWithheld`], which leaves

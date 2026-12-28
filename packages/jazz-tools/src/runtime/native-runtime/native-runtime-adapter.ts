@@ -35,6 +35,7 @@ import {
   linkFailureOf,
   NO_UPLOADS,
   offlineLink,
+  stoppedLink,
   sameLinkStatus,
   sameUploadStatus,
   type LinkFailure,
@@ -2223,7 +2224,7 @@ export class NativeRuntimeAdapter implements Runtime {
         if (this.serverTransportErrorRetrying) return offlineLink("network");
         return isAuthorityChangedError(this.serverTransportError)
           ? offlineLink("authority-changed", false)
-          : offlineLink("stopped");
+          : stoppedLink(this.serverTransportError.message);
       }
       return CONNECTING;
     }
@@ -6996,6 +6997,7 @@ const REJECTION_CODES_BY_REASON: Readonly<Record<NativeCoreErrorReason, string>>
   branch_move: "write_rejected",
   missing_chunks: "write_rejected",
   predecessor_rejected: "write_rejected",
+  write_discarded: "write_rejected",
   schema_version_not_deployed: "write_rejected",
   // A refused subscriber, never a write's fate.
   identity_mismatch: "write_rejected",

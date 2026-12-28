@@ -67,6 +67,16 @@ export async function deliverKeysNow(db: Db) {
 }
 // #endregion e2ee-deliver-keys-ts
 
+// #region e2ee-waiting-writes-ts
+export async function readTasksWithStatus(db: Db, projectId: string) {
+  const tasks = await db.all(app.tasks.where({ projectId }));
+  const writes = await db.encryption.waitingWrites.list();
+  const waiting = new Set(writes.flatMap((write) => write.rows.map((row) => row.id)));
+  // Mark these in your UI, for example "Waiting for the project's owner".
+  return tasks.map((task) => ({ task, waiting: waiting.has(task.id) }));
+}
+// #endregion e2ee-waiting-writes-ts
+
 // #region e2ee-key-delivery-pending-ts
 export async function addMemberWithKey(db: Db, projectId: string, otherAccountId: string) {
   try {
@@ -110,8 +120,11 @@ export function watchEncryptionFailures(db: Db) {
       console.warn("key not rotated", report.space, report.reason);
     if (report.type === "delivery-failed")
       console.warn("key delivery failed", report.space, report.reason);
-    if (report.type === "row-unreadable-to-others")
-      console.warn("only this device can read", report.table, report.id, report.repair);
+    if (report.type === "row-unreadable-to-others") {
+      if (report.repair === "repaired")
+        console.info("others can read this again", report.table, report.id);
+      else console.warn("only this device can read", report.table, report.id, report.repair);
+    }
     if (report.type === "compaction-failed")
       console.warn("old key deliveries not removed", report.space, report.reason);
   });

@@ -44,6 +44,17 @@ describe("linkStatusFromUpstream", () => {
     });
   });
 
+  it("distinguishes a required app update from other terminal failures", () => {
+    for (const prefix of ["", "unsupported_feature: "]) {
+      const reason = prefix + "update_required: update the app to sync with an m.require migration";
+      expect(linkStatusFromUpstream({ ...upstream("stopped"), reason })).toEqual({
+        state: "offline",
+        reason: "update-required",
+        retrying: false,
+      });
+    }
+  });
+
   it("shows a retried drop as connecting until the outage is published", () => {
     expect(linkStatusFromUpstream(upstream("backoff"))).toEqual({
       state: "connecting",

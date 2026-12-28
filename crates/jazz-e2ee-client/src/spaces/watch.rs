@@ -551,6 +551,10 @@ impl E2eeClient {
             .member_changes
             .borrow_mut()
             .retain(|(row, _, _)| !done.contains(row));
+        // A check that began before them did not see them.
+        for space in &ready {
+            self.shared.uploads.borrow_mut().forget_shared(Some(space));
+        }
         Ok(ready)
     }
 
@@ -609,7 +613,8 @@ impl E2eeClient {
                                 .member_watch
                                 .borrow_mut()
                                 .background_requests
-                                .insert(address.clone());
+                                .entry(address.clone())
+                                .or_default();
                             marked.insert(address);
                             done.push(row);
                             continue;
@@ -739,6 +744,7 @@ impl E2eeClient {
         self.ensure_open()?;
         let mut interest = self.shared.published.borrow().pending_spaces();
         interest.extend(watch.uses.keys().cloned());
+        interest.extend(self.shared.uploads.borrow().awaiting_key().cloned());
         let early = async {
             self.refresh_shared(db, watch, &interest).await?;
             #[cfg(any(test, feature = "testing"))]
@@ -1005,17 +1011,19 @@ impl E2eeClient {
                     .member_passes
                     .contains_key(&space)
             {
-                self.shared
+                *self
+                    .shared
                     .member_watch
                     .borrow_mut()
                     .background_requests
-                    .insert(space.clone());
+                    .entry(space.clone())
+                    .or_default() |= acquisition_failed;
             }
             // Rows written under a refused creation's key, now that the real
             // key may be held (protocol §3.2).
             if state.is_ok()
                 && self.may_need_repair(&space)
-                && let Err(error) = self.repair_auto(db, &space).await
+                && let Err(error) = self.repair_auto(db, &space, false).await
             {
                 state = Err(error);
             }

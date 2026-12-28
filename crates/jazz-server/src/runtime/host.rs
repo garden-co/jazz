@@ -33,7 +33,7 @@ pub(super) enum Job {
         Option<jazz::catalogue::BundleId>,
         tokio_mpsc::UnboundedSender<Outbound>,
         Arc<Egress>,
-        JobReply<Result<(), jazz::db::Error>>,
+        JobReply<Result<(), SessionOpenError>>,
     ),
     PublishLens(JazzSchema, MigrationLens, JobReply<SchemaVersionId>),
     ContainsSchema(SchemaVersionId, JobReply<bool>),
@@ -83,16 +83,22 @@ impl Job {
                 negotiated_features,
                 reply,
             ) => {
-                let _ = reply.send(Ok(owner.paced(paced).and_then(|()| {
-                    owner.admit_encryption_features(negotiated_features)?;
-                    owner.open_session(session, served_as, claims, bundle, output, egress)?;
-                    owner.set_session_features(session, negotiated_features);
-                    Ok(())
-                })));
+                let _ = reply.send(Ok(owner
+                    .admit_schema_features(negotiated_features)
+                    .and_then(|()| {
+                        owner.paced(paced)?;
+                        owner.admit_encryption_features(negotiated_features)?;
+                        owner.open_session(session, served_as, claims, bundle, output, egress)?;
+                        owner.set_session_features(session, negotiated_features);
+                        Ok(())
+                    })));
             }
             Self::OpenThin(session, features, served_as, claims, bundle, output, egress, reply) => {
-                let opened =
-                    owner.open_thin_session(session, served_as, claims, bundle, output, egress);
+                let opened = owner.admit_schema_features(features).and_then(|()| {
+                    owner
+                        .open_thin_session(session, served_as, claims, bundle, output, egress)
+                        .map_err(SessionOpenError::Refused)
+                });
                 if opened.is_ok() {
                     owner.set_session_features(session, features);
                 }
@@ -113,6 +119,7 @@ impl Job {
                     // (and without) it becoming current.
                     block_on(owner.db.admit_schema_with_lenses(schema, &lenses))
                         .map_err(|error| error.to_string())?;
+                    owner.end_incompatible_sessions();
                     owner.reload_catalogue()?;
                     owner.catalogue.admit_lens(id, lens);
                     Ok(id)
@@ -2323,10 +2330,7 @@ impl ServerRuntimeHandle {
                 )
             })
             .await;
-        self.settle_open(
-            session,
-            opened.map(|opened| opened.map_err(SessionOpenError::Refused)),
-        )
+        self.settle_open(session, opened)
     }
 
     /// Wait for room for a thin request `bytes` long on the wire, before
