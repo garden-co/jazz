@@ -102,7 +102,8 @@ first sync.
 The first encrypted write to a space creates its key. A new member's devices get the key from a
 device that already holds it, so one of those has to be online. Until the key arrives, the new
 member's reads [leave the encrypted rows out](/docs/e2ee/getting-started#rows-this-device-cannot-read),
-and a write to the space waits up to ten seconds for the key, then fails with `key-pending`.
+and an update to the space waits up to ten seconds for the key, then fails with `key-pending`. A new
+row doesn't: Jazz stores it at once and sends it [once the key is there](#writes-that-wait-for-a-key).
 
 Jazz delivers keys when the app starts, when it reconnects, and while it has a subscription on
 the space. To deliver straight away:
@@ -127,6 +128,16 @@ encrypts them again and sends them. This has no time limit, and lasts through re
 other spaces go ahead, except those to a waiting row or that refer to a row created by a waiting
 write.
 
+New rows are always stored first, also in a space that has had its key for long. Jazz then asks the
+server whether the key is still the right one, where the device can't tell by itself: after the app
+starts or reconnects, and when a member was removed. The row is sent after that. If the key was
+replaced, Jazz encrypts the row again under the new one. If the user was removed from the space, the
+row is refused although the insert succeeded, and disappears from the device: `wait({ tier: "global" })`
+on the insert rejects with `permission_denied`. Updates wait for that check before they are stored.
+
+In a browser, a new row goes out while a tab of the app is open. If the only tab closes before the
+check is done, the row stays on the device and goes out when the app is opened again.
+
 Jazz tells the app with `onReport`:
 
 - `writes-wait-for-space-key`: only another member can create the key of `space`. The writes go on
@@ -145,6 +156,20 @@ If the key is already in use, nothing waits, but the key can't be changed anymor
 check it. After you remove that member, writes still use the old key, and `onReport` tells you with
 `rotation-failed`. Let only members read the space's rows: the server then no longer sends new ones
 to someone who was removed.
+
+Someone who joins while the key can't be checked doesn't get it until it can be. If you remove the
+member whose key it is first, the new member's writes go out under a second key. The others keep
+using the old one, and the two sides can't read each other's new rows. So if you can, add people
+only once the key can be checked again. If someone has already joined and the removal can wait,
+remove the member whose key it is only once the key can be checked again. If that member has to lose
+access now, don't wait: remove them, then move to a new space as described next. To bring everyone
+together again, create a new space with the remaining members, and copy the rows into it from
+devices that can still read them.
+
+Rarely, a new row keeps waiting even after you remove that member: the device had the key but lost its
+record that it had used it, for example because saving that record failed, and then restarted. The user
+still sees the row, and it's in `waitingWrites.list()`. Copy what it says, then take it back with
+`waitingWrites.discard(id)`.
 
 `db.encryption.waitingWrites.list()` returns the writes that wait, each with its `rows` and what it
 `waitsFor`. `db.encryption.waitingWrites.discard(id)` takes one back, with the waiting writes that

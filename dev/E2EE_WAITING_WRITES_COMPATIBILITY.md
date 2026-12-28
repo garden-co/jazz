@@ -25,6 +25,11 @@ commit at once, as it is. If the key a write is sealed under then turns out not
 to be the space's, only the writer can open that row. That is for good: a later
 update does not repair it.
 
+New rows are stored before their space's key is checked, also in spaces that
+have had a key for long. An older version sends such a row without the check.
+If a member was removed meanwhile, the row goes up under a key that member may
+still hold. The server refuses rows of someone who was removed themselves.
+
 **Go back only once no write waits on the device.** On each device, an app can
 check that:
 

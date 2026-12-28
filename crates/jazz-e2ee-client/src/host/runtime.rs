@@ -2528,6 +2528,7 @@ async fn main_loop(this: Rc<Encryption>) {
                                 {
                                     client.tell_delivery_failed(&address, &error);
                                     failed.push(crate::spaces::BackgroundSpace {
+                                        for_uploads: false,
                                         space: address,
                                         held: true,
                                         newer: false,
@@ -2701,6 +2702,9 @@ async fn main_loop(this: Rc<Encryption>) {
                         // no failure to tell. One whose read showed no
                         // member row of this account is done.
                         StepOutcome::Done(Ok(false)) => {
+                            if client.awaits_other_tab_now(&step.space.space) {
+                                step.failures = 0;
+                            }
                             let online = client.shared.keys.borrow().online;
                             queue.failed(step, client.shared.now(), online);
                         }
@@ -3115,6 +3119,7 @@ impl BackgroundQueue {
             Some(at) => self.steps.remove(at).expect("the step is there"),
             None => BackgroundStep {
                 space: crate::spaces::BackgroundSpace {
+                    for_uploads: false,
                     space,
                     held: true,
                     newer: false,
@@ -3642,6 +3647,7 @@ mod tests {
     fn a_queued_step_takes_on_what_its_space_is_queued_for_again() {
         let now = web_time::Instant::now();
         let step = |newer| crate::spaces::BackgroundSpace {
+            for_uploads: false,
             space: jazz_e2ee::protocol::records::space::SpaceAddress {
                 scope_id: "projects".into(),
                 identifier: "plans".into(),

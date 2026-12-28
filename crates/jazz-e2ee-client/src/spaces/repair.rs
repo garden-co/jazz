@@ -535,6 +535,7 @@ impl E2eeClient {
             }
         }
         let step = |space| BackgroundSpace {
+            for_uploads: false,
             space,
             held: true,
             newer: false,

@@ -1450,6 +1450,9 @@ pub(crate) struct Creations {
     /// Roots committed alone whose first write is not sealed yet: a wait
     /// for that write also waits for the space's members.
     pub(crate) alone: BTreeSet<String>,
+    /// Spaces a new row was refused for since this device holds no key: it
+    /// gets one made here, before the authority is asked for the space's.
+    pub(crate) for_rows: BTreeSet<SpaceAddress>,
 }
 
 /// What decides whether a commit goes up yet (protocol §5.4).
@@ -1524,9 +1527,20 @@ pub(crate) struct Uploads {
     /// Spaces whose root, which this device took for the space's before, the
     /// last pass could not check, and its maker if a member.
     pub(crate) unchecked_in_use: BTreeMap<SpaceAddress, BTreeSet<String>>,
-    /// Spaces whose rotation was tried and failed: the next commit is sealed
-    /// again under the current version, as a write is (protocol §3.5).
-    pub(crate) rotation_failed: BTreeSet<SpaceAddress>,
+    /// The rows whose commits waited when a rotation of their space was tried
+    /// and failed: those go under the current version, as a write does
+    /// (protocol §3.5). A later one has it tried again.
+    pub(crate) rotation_failed: BTreeMap<SpaceAddress, BTreeSet<[u8; 16]>>,
+    /// New rows this runtime stored itself: it knew then of no member change
+    /// that calls for a check of the key, and hears of a later one. What it
+    /// lets go up for another tab it checks each time.
+    pub(crate) stored_here: BTreeSet<[u8; 16]>,
+    /// New rows whose space's key was checked since they were stored. A check
+    /// lasts for later rows, of this tab or another, only where the space's
+    /// members are watched.
+    pub(crate) checked: BTreeMap<SpaceAddress, BTreeSet<[u8; 16]>>,
+    /// New rows whose commits asked for such a check since the last one began.
+    pub(crate) unproven: BTreeMap<SpaceAddress, BTreeSet<[u8; 16]>>,
 }
 
 /// What a root lacks before commits sealed under it may go up.
@@ -1563,8 +1577,14 @@ impl Uploads {
         match space {
             Some(space) => {
                 self.shared.remove(space);
+                self.rotation_failed.remove(space);
+                self.checked.remove(space);
             }
-            None => self.shared.clear(),
+            None => {
+                self.shared.clear();
+                self.rotation_failed.clear();
+                self.checked.clear();
+            }
         }
         // What waits for the answer asks again.
         let waiting = self.waiting.iter().filter(|(waits, _, what)| {
@@ -1583,6 +1603,30 @@ impl Uploads {
         if self.waiting.insert(waits) {
             self.request(space);
         }
+    }
+
+    /// Whether the key of `space` was checked since all of `rows` were stored.
+    /// Asked about, they are part of the next check too.
+    pub(crate) fn checked_for(&mut self, space: &SpaceAddress, rows: &BTreeSet<[u8; 16]>) -> bool {
+        let unproven = self.unproven.entry(space.clone()).or_default();
+        unproven.extend(rows);
+        (self.checked.get(space)).is_some_and(|checked| rows.is_subset(checked))
+    }
+
+    /// Whether a rotation of `space` failed since all of `rows` were stored.
+    /// If not, they are part of the next try.
+    pub(crate) fn rotation_failed_for(
+        &mut self,
+        space: &SpaceAddress,
+        rows: &BTreeSet<[u8; 16]>,
+    ) -> bool {
+        self.unproven.entry(space.clone()).or_default().extend(rows);
+        (self.rotation_failed.get(space)).is_some_and(|failed| rows.is_subset(failed))
+    }
+
+    /// Whether commits wait for `space`, whatever for.
+    pub(crate) fn awaits_any(&self, space: &SpaceAddress) -> bool {
+        self.waiting.iter().any(|(waits, ..)| waits == space)
     }
 
     /// Whether commits wait to hear that another member holds the key of

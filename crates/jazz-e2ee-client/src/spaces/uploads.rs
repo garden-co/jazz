@@ -32,6 +32,10 @@ use crate::client::E2eeClient;
 use crate::error::ClientError;
 use crate::state::{Report, Uploads, WaitsFor, db_address};
 
+/// How long the background pass looks often for a key another tab may have
+/// made: well over the time until that key is given up.
+const TAB_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// What a check of who holds a space's key is about.
 pub(crate) struct Asked {
     unshared: u64,
@@ -98,6 +102,7 @@ impl E2eeClient {
             // A failed look is the background pass's to try again.
             if !matches!(settled, Ok(true)) || members_went.contains(&space) {
                 due.push(BackgroundSpace {
+                    for_uploads: !members_went.contains(&space),
                     space,
                     held: true,
                     newer: true,
@@ -154,7 +159,17 @@ impl E2eeClient {
         if !self.shared.uploads.borrow().awaits_rotation(space) {
             return Ok(());
         }
+        // The check below says nothing about rows stored while it runs.
+        let rows = (self.shared.uploads.borrow().unproven.get(space))
+            .cloned()
+            .unwrap_or_default();
         self.serve_removals(db).await?;
+        if !rows.is_subset(&self.shared.uploads.borrow().stored_here) {
+            // Another tab stored some of them, which may know more.
+            let mut keys = self.shared.keys.borrow_mut();
+            keys.rotation_evaluated.remove(space);
+            keys.space_removals.insert(space.clone(), true);
+        }
         if self.shared.keys.borrow().needs_evaluation(space) {
             self.evaluate_mark(db, space).await;
         }
@@ -182,8 +197,16 @@ impl E2eeClient {
             let keys = self.shared.keys.borrow();
             let waits = crate::hooks::waits_for_rotation(&self.shared, &keys, space);
             let mut uploads = self.shared.uploads.borrow_mut();
-            if waits {
-                uploads.rotation_failed.insert(space.clone());
+            // Read, and nothing to rotate, though the mark may not last.
+            let checked = !keys.rotation_pending.contains_key(space)
+                && self.shared.member_removals.borrow().is_empty();
+            if checked {
+                if let Some(unproven) = uploads.unproven.get_mut(space) {
+                    unproven.retain(|row| !rows.contains(row));
+                }
+                uploads.checked.insert(space.clone(), rows);
+            } else if waits {
+                uploads.rotation_failed.insert(space.clone(), rows);
             }
             uploads
                 .waiting
@@ -248,6 +271,23 @@ impl E2eeClient {
         (roots.into_iter()).any(|root| {
             uploads.absent_since.contains_key(root.root_id()) && !keys.held.is_given_up(root)
         })
+    }
+
+    /// Whether commits wait for a key of `space` that another tab may still
+    /// hand over, and that was missing for no longer than [`TAB_WAIT`]. It is
+    /// given up or settled soon, so the background pass looks again soon.
+    pub(crate) fn awaits_other_tab_now(&self, space: &SpaceAddress) -> bool {
+        let now = self.shared.now();
+        let recent = {
+            let keys = self.shared.keys.borrow();
+            let uploads = self.shared.uploads.borrow();
+            let roots = keys.held.roots_of(space);
+            uploads.awaits_any(space)
+                && (roots.into_iter())
+                    .filter_map(|root| uploads.absent_since.get(root.root_id()))
+                    .any(|since| now < *since + TAB_WAIT)
+        };
+        recent && self.awaits_other_tab(space)
     }
 
     /// Whether every root held of `space` is settled.

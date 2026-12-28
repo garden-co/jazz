@@ -263,8 +263,11 @@ impl Hooks {
             .map_err(|_| rejected("an encrypted row's space is not a row ID"))
     }
 
-    /// Ask the binding to serve pending removals and rotate before choosing the write key.
-    fn check_rotation(&self, address: &SpaceAddress) -> Result<(), SealError> {
+    /// Ask the binding to serve pending removals and rotate before choosing
+    /// the write key. A write that `creates` its row is stored first where
+    /// this device holds a key for it: its commit waits for the same check
+    /// (protocol §5.4).
+    fn check_rotation(&self, address: &SpaceAddress, creates: bool) -> Result<(), SealError> {
         // The space joins the watch of its member accounts, and an update
         // of theirs the runtime has not served yet is taken now.
         self.shared.note_write(address);
@@ -272,11 +275,34 @@ impl Hooks {
         let mut keys = self.shared.keys.borrow_mut();
         let tried = keys.rotation_tried.remove(&(None, address.clone()));
         if !tried && waits_for_rotation(&self.shared, &keys, address) {
+            if creates && self.shared.commits_wait() && self.row_key(&keys, address).is_ok() {
+                return Ok(());
+            }
             return Err(SealError::Pending(E2eeRefusal::NeedsKey {
                 space: db_address(address),
             }));
         }
         Ok(())
+    }
+
+    /// The key a new row of `address` is stored under. Its commit waits
+    /// until the authority was asked about that key, so one that may not be
+    /// the space's does online too, as offline ([`write_key`]).
+    fn row_key<'k>(
+        &self,
+        keys: &'k KeyState,
+        address: &SpaceAddress,
+    ) -> Result<WriteKey<'k>, SealError> {
+        let commits_wait = self.shared.commits_wait();
+        write_key(keys, &self.shared.creations.borrow(), commits_wait, address).or_else(|error| {
+            let creations = self.shared.creations.borrow();
+            (keys.held.accepted_key(address))
+                .or_else(|| keys.held.undecided_key(address))
+                .or_else(|| keys.held.refused_key(address))
+                // The runtime abandons a root whose write failed first.
+                .filter(|key| commits_wait && !creations.dropped.contains(key.root_id()))
+                .ok_or(error)
+        })
     }
 }
 
@@ -520,6 +546,7 @@ impl Hooks {
         let creations = self.shared.creations.borrow();
         let mut uploads = self.shared.uploads.borrow_mut();
         let own: BTreeSet<String> = ops.iter().filter_map(root_of).collect();
+        let new_rows = stored_rows(ops);
         // A root another tab of this device made.
         if !uploads.loopless
             && let Some(root) = own.iter().find(|root| keys.held.space(root).is_none())
@@ -573,9 +600,33 @@ impl Hooks {
                     continue;
                 }
                 _ => {
-                    if !uploads.loopless && self.shared.unshared(space, &uploads) {
-                        uploads.wait(address, space.root_id(), WaitsFor::Member);
+                    let checks = !uploads.loopless && !may_have_gone && !new_rows.is_empty();
+                    let from_elsewhere = checks && !new_rows.is_subset(&uploads.stored_here);
+                    if checks
+                        && (!keys.online
+                            || from_elsewhere
+                            || waits_for_rotation(&self.shared, &keys, address))
+                        && !uploads.rotation_failed_for(address, &new_rows)
+                        && (!uploads.checked_for(address, &new_rows)
+                            || keys.rotation_pending.contains_key(address))
+                    {
+                        // The row was stored before its key was checked.
+                        uploads.wait(address, space.root_id(), WaitsFor::Rotation);
+                        // The same pass tells who holds the key.
+                        if self.shared.unshared(space, &uploads) {
+                            uploads.wait(address, space.root_id(), WaitsFor::Member);
+                        }
                         wait.get_or_insert(address);
+                    } else if !uploads.loopless && self.shared.unshared(space, &uploads) {
+                        uploads.wait(address, space.root_id(), WaitsFor::Member);
+                        // Not sent yet, it need not go up under a key whose
+                        // rotation failed: that is tried again.
+                        if let Some(failed) = uploads.rotation_failed.get_mut(address) {
+                            failed.retain(|row| !new_rows.contains(row));
+                        }
+                        wait.get_or_insert(address);
+                    } else if checks && depth < newest_held(space) {
+                        reseal.get_or_insert(address);
                     } else {
                         free.insert(address);
                     }
@@ -602,7 +653,7 @@ impl Hooks {
                     // where one goes ahead of a write.
                     if !uploads.loopless
                         && (!keys.online || waits_for_rotation(&self.shared, &keys, address))
-                        && !uploads.rotation_failed.contains(address)
+                        && !uploads.rotation_failed_for(address, &written_rows(ops))
                     {
                         uploads.wait(address, key.root_id(), WaitsFor::Rotation);
                         wait.get_or_insert(address);
@@ -682,6 +733,22 @@ fn creates_space(ops: &[WireOp], space: &SpaceAddress) -> bool {
             if logical(table) != SPACE_ROOTS
                 && uuid::Uuid::from_bytes(*row).to_string() == space.identifier)
     })
+}
+
+/// The depth of the newest key of `space` this device holds.
+fn newest_held(space: &jazz_e2ee::protocol::content::HeldSpace) -> usize {
+    let live = space.held().filter(|(_, mark)| **mark != KeyMark::Refused);
+    live.map(|(depth, _)| depth).max().unwrap_or(0)
+}
+
+/// The rows `ops` store that may be new to the authority.
+fn stored_rows(ops: &[WireOp]) -> BTreeSet<[u8; 16]> {
+    ops.iter()
+        .filter_map(|op| match &op.write {
+            WireWrite::Insert { row, .. } | WireWrite::Upsert { row, .. } => Some(*row),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A name as the app's schema has it: a stored one may end in `~hash`.
@@ -867,15 +934,28 @@ impl E2eeHooks for Hooks {
             .map_err(SealError::Refused)?;
         // An encrypted upload checked for rotation before consuming its source.
         if !encrypted_stream {
-            self.check_rotation(&address)?;
+            self.check_rotation(&address, creates)?;
+            if creates && self.shared.commits_wait() {
+                let mut uploads = self.shared.uploads.borrow_mut();
+                uploads.stored_here.insert(*write.row.0.as_bytes());
+            }
         }
         let keys = self.shared.keys.borrow();
-        let key = write_key(
-            &keys,
-            &self.shared.creations.borrow(),
-            self.shared.commits_wait(),
-            &address,
-        )?;
+        let key = if creates && !encrypted_stream {
+            self.row_key(&keys, &address).inspect_err(|error| {
+                if matches!(error, SealError::Pending(E2eeRefusal::NeedsKey { .. })) {
+                    let mut creations = self.shared.creations.borrow_mut();
+                    creations.for_rows.insert(address.clone());
+                }
+            })
+        } else {
+            write_key(
+                &keys,
+                &self.shared.creations.borrow(),
+                self.shared.commits_wait(),
+                &address,
+            )
+        }?;
         let catalogue = keys
             .catalogue
             .as_ref()
@@ -1132,7 +1212,20 @@ impl E2eeHooks for Hooks {
 
     fn upload(&self, ops: &[WireOp], names: &AppNames<'_>, may_have_gone: bool) -> Upload {
         self.notice_before_reseal(ops, names);
-        self.verdict(ops, names, may_have_gone)
+        let mut verdict = self.verdict(ops, names, may_have_gone);
+        let rows = stored_rows(ops);
+        if !rows.is_empty() && matches!(verdict, Upload::Send | Upload::Reseal(_)) {
+            // This runtime may have received a change of the members and not
+            // served it yet. Only now: taken in during a check, one would
+            // have that check repeated.
+            self.shared.notice_member_changes();
+            verdict = self.verdict(ops, names, may_have_gone);
+        }
+        if matches!(verdict, Upload::Send) {
+            let mut uploads = self.shared.uploads.borrow_mut();
+            uploads.stored_here.retain(|row| !rows.contains(row));
+        }
+        verdict
     }
 
     fn reseal(&self, ops: &mut [WireOp], names: &AppNames<'_>) -> Result<bool, Error> {
@@ -1155,7 +1248,9 @@ impl E2eeHooks for Hooks {
             .select(&self.shared.selected)
             .map_err(|error| failed(ContentError::from(error)))?;
         let mut lookups = KeyLookups::new(&keys.held);
+        let stores_a_row = !stored_rows(ops).is_empty();
         let mut resealed = BTreeSet::new();
+        let rows = written_rows(ops);
         for op in ops {
             let (table, row, lists) = match &mut op.write {
                 WireWrite::Insert {
@@ -1208,7 +1303,9 @@ impl E2eeHooks for Hooks {
                     let Some((space, depth)) = held_epoch(&keys, record.epoch_id) else {
                         continue;
                     };
-                    if space.mark(depth) == Some(&KeyMark::Published) {
+                    if space.mark(depth) == Some(&KeyMark::Published)
+                        && !(stores_a_row && depth < newest_held(space))
+                    {
                         continue;
                     }
                     let Some(key) = real_key(&keys, space.address()) else {
@@ -1283,7 +1380,9 @@ impl E2eeHooks for Hooks {
         }
         let mut uploads = self.shared.uploads.borrow_mut();
         for space in resealed {
-            uploads.rotation_failed.remove(space);
+            if let Some(failed) = uploads.rotation_failed.get_mut(space) {
+                failed.retain(|row| !rows.contains(row));
+            }
         }
         Ok(true)
     }
@@ -1808,7 +1907,7 @@ impl E2eeHooks for Hooks {
         .ok_or_else(|| refused("a streamed value names its space"))?;
         let address = Self::address(&self.shared.keys.borrow(), plan, &identifier)
             .map_err(SealError::Refused)?;
-        self.check_rotation(&address)?;
+        self.check_rotation(&address, false)?;
         let keys = self.shared.keys.borrow();
         let key = write_key(
             &keys,

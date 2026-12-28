@@ -76,6 +76,8 @@ pub(crate) struct BackgroundSpace {
     pub held: bool,
     /// A stored delivery to this account is of a version it does not hold.
     pub newer: bool,
+    /// Only since commits wait for its key.
+    pub for_uploads: bool,
 }
 
 impl BackgroundSpace {
@@ -83,6 +85,7 @@ impl BackgroundSpace {
     pub(crate) fn also(&mut self, other: &Self) {
         self.held |= other.held;
         self.newer |= other.newer;
+        self.for_uploads &= other.for_uploads;
     }
 }
 
@@ -1074,6 +1077,7 @@ impl E2eeClient {
             .into_keys()
             .filter(|space| held.contains(space) || newer.contains(space))
             .map(|space| BackgroundSpace {
+                for_uploads: false,
                 held: held.contains(&space),
                 newer: newer.contains(&space),
                 space,
@@ -1119,8 +1123,24 @@ impl E2eeClient {
         }
         let mut held = step.held;
         // Another tab's undecided key beside the space's is settled by a read.
-        let newer = step.newer || self.holds_a_spare(space);
+        let mut newer = step.newer || self.holds_a_spare(space);
         let mut acquired = Ok(());
+        // New rows wait for a check of their key: its read brings the newest
+        // one and tells who holds it, so often nothing else is left to ask.
+        if step.for_uploads
+            && self.shared.uploads.borrow().awaits_rotation(space)
+            && !self.lacks_settled_key(space)
+            && !self.holds_a_spare(space)
+            && self.rotate_for_uploads(db, space).await.is_ok()
+            && !self.lacks_settled_key(space)
+            && !self.holds_a_spare(space)
+        {
+            if !self.shared.uploads.borrow().awaits_member(space) {
+                return Ok(!self.repair_untried(db, space));
+            }
+            // The pass tells whether anyone else can be sent the key.
+            newer = false;
+        }
         // A pass reads all an acquisition does, for every member. Where this
         // device's own root turns out not to be the space's current key, the
         // acquisition follows.
@@ -1584,6 +1604,7 @@ impl E2eeClient {
         std::mem::take(&mut self.shared.member_watch.borrow_mut().background_requests)
             .into_iter()
             .map(|(space, newer)| BackgroundSpace {
+                for_uploads: false,
                 space,
                 held: true,
                 newer,
