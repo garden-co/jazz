@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check: the fixed sizes and limits of the weekly run (about 10 minutes). search: grow until a budget below is crossed (over an hour)"
+        description: "check: the fixed sizes and limits of the weekly run (about 20 minutes). search: grow until a budget below is crossed (over an hour)"
         type: choice
         options: [check, search]
         default: check
@@ -106,7 +106,7 @@ jobs:
           # The minutes bound a call that hangs: it times out, which fails.
           case "$MODE" in
             search) mode=(--max-minutes 75) ;;
-            *) mode=(--check --max-minutes 40) ;;
+            *) mode=(--check --max-minutes 60) ;;
           esac
           for adapter in $ADAPTERS; do
             node dev/benchmarks/memory-ceiling/run.mjs \

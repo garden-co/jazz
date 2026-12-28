@@ -128,7 +128,7 @@ export default {
     labels: {
       unit: "labels",                    // what the ceiling is counted in
       start: 16,                         // first step
-      check: { size: 2093, server: "96MiB", client: "72MiB" }, // the weekly check
+      check: { size: 2093, server: "92MiB", client: "68MiB" }, // the weekly check
       describe: (n) => ({ labels: n, releases: … }), // domain counts at n
       *transactions(from, to) { … },     // growth from n=from to n=to
       signIn: (actor) => [query, …],     // what the app loads first for a user
