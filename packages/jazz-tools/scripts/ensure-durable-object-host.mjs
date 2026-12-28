@@ -17,7 +17,7 @@
 // build and the wasm-opt level), the tools and the build environment. The
 // build itself is the same `build:durable-object` or `build:backend`; CI
 // restores those entries from the main branch's warm-native-builds job.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -48,8 +48,8 @@ const builds = [
   },
 ];
 
-for (const { profile, what, pkg, wasm } of builds) {
-  if (existsSync(join(pkg, wasm))) continue;
+async function ensure({ profile, what, pkg, wasm }, run) {
+  if (existsSync(join(pkg, wasm))) return;
   const command = ["pnpm", "--filter", "jazz-wasm", `build:${profile}`, ...args];
   const cache = nativeBuildCache(
     root,
@@ -61,9 +61,37 @@ for (const { profile, what, pkg, wasm } of builds) {
   if (!cache?.restore(pkg)) {
     rmSync(pkg, { recursive: true, force: true });
     console.log(`jazz-tools: building jazz-wasm's ${what} for the Durable Object tests`);
-    execFileSync(command[0], command.slice(1), { stdio: "inherit" });
+    await run(command, profile);
     if (!existsSync(join(pkg, wasm)) || !readdirSync(pkg).length)
       throw new Error(`jazz-tools: build:${profile} produced no ${what}`);
     cache?.capture(pkg).commit();
   }
+}
+
+if (process.env.JAZZ_PARALLEL_HOST_BUILDS === "1") {
+  // Each in its own Cargo target directory, or they would take turns on its
+  // lock. Both end before a failure is reported.
+  const target = resolve(root, process.env.CARGO_TARGET_DIR ?? "target");
+  const run = (command, profile) =>
+    new Promise((done, fail) => {
+      const child = spawn(command[0], command.slice(1), {
+        stdio: "inherit",
+        env: { ...process.env, CARGO_TARGET_DIR: join(target, profile) },
+      });
+      child.once("error", fail);
+      child.once("close", (code, signal) =>
+        code === 0
+          ? done()
+          : fail(new Error(`build:${profile} failed with ${signal ?? `exit ${code}`}`)),
+      );
+    });
+  const failures = (await Promise.allSettled(builds.map((build) => ensure(build, run)))).filter(
+    ({ status }) => status === "rejected",
+  );
+  if (failures.length) throw new Error(failures.map(({ reason }) => reason.message).join("; "));
+} else {
+  for (const build of builds)
+    await ensure(build, (command) =>
+      execFileSync(command[0], command.slice(1), { stdio: "inherit" }),
+    );
 }
