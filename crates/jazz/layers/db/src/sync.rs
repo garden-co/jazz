@@ -9946,10 +9946,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let Some((_, node, tx)) = image.written.filter(|_| !image.at.accepted()) else {
             return false;
         };
-        self.own_order
-            .borrow()
-            .values()
-            .any(|&(_, n, t)| (n, t) == (node, tx))
+        // A store's own commit is kept under its writer's tx, so try that
+        // entry first: the map holds every commit since the store opened,
+        // and searching all of it per echoed row slows long imports down.
+        let own_order = self.own_order.borrow();
+        own_order
+            .get(&tx)
+            .is_some_and(|&(_, n, t)| (n, t) == (node, tx))
+            || own_order.values().any(|&(_, n, t)| (n, t) == (node, tx))
             || self.client().is_some_and(|client| {
                 client.pending.borrow().iter().any(|p| {
                     let (_, n, t) = p.order();
