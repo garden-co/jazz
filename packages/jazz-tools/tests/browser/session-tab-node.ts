@@ -42,11 +42,12 @@ export function insertInSessionTab(id: string, title: string): Promise<void> {
 /** Run one of the tab's actions (see session-tab-harness.ts). */
 export function runInSessionTab(
   id: string,
-  action: "insertLocally" | "signOut" | "reconnect",
+  action: "insertLocally" | "deleteLocally" | "signOut" | "reconnect",
   title?: string,
 ): Promise<void> {
   const operation = {
     insertLocally: "insertLocallyInSessionTab",
+    deleteLocally: "deleteLocallyInSessionTab",
     signOut: "signOutInSessionTab",
     reconnect: "reconnectSessionTab",
   }[action];
