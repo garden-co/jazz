@@ -109,6 +109,7 @@ fn pinned_reason(reason: Reason) -> &'static str {
         Reason::BranchMove => "branch_move",
         Reason::MissingChunks => "missing_chunks",
         Reason::PredecessorRejected => "predecessor_rejected",
+        Reason::WriteDiscarded => "write_discarded",
         Reason::SchemaVersionNotDeployed => "schema_version_not_deployed",
         Reason::IdentityMismatch => "identity_mismatch",
         Reason::SchemaVersionUnsupported => "schema_version_unsupported",
@@ -207,7 +208,7 @@ fn a_public_api_error_keeps_its_display_text_and_exposes_the_stable_code() {
 /// R20).
 #[test]
 fn every_build_recognises_encryption_refusals() {
-    assert_eq!(Reason::ALL.len(), 25);
+    assert_eq!(Reason::ALL.len(), 26);
     for (name, reason) in [
         ("no-such-pending", Reason::NoSuchPending),
         ("already-resolved", Reason::AlreadyResolved),

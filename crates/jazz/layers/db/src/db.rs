@@ -121,15 +121,19 @@ pub use purge::purge_rows_walked_for_test;
 use row_history::row_erased;
 pub use row_history::{HistoryTruncation, RowErasure};
 pub use sync::{
-    AccessProof, Acting, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
+    AccessProof, Acting, AskedUpload, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
     CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner,
-    HiddenCurrent, Image, MAX_SEQ, MergeAnnotation, Outcome, PinnedRead, Pos, ReadSpan,
-    RejectedTransaction, RelationSnapshot, RemoteLinkHint, SerializedReadResult, Since,
-    SubscriberId, SyncMessage, Transport, TransportError, TxName, UnreadableRow, UploadRefusal,
-    UploadStatus, Upstream, WireBase, WireChunk, WireChunkRef, WireDelta, WireError, WireKind,
-    WireOp, WirePull, WireTarget, WireTransport, WireTransportAdapter, WireWrite, decode_message,
-    duplex, encode_frames, encode_frames_for_peer, validate_frame_batch_for_corpus,
+    HeldUploads, HiddenCurrent, Image, MAX_SEQ, MergeAnnotation, Outcome, PinnedRead, Pos,
+    ReadSpan, RejectedTransaction, RelationSnapshot, RemoteLinkHint, SerializedReadResult,
+    SettledUpload, Since, SubscriberId, SyncMessage, Transport, TransportError, TxName,
+    UnreadableRow, UploadRefusal, UploadStatus, UploadVerdict, Upstream, WireBase, WireChunk,
+    WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget, WireTransport,
+    WireTransportAdapter, WireWrite, decode_message, duplex, encode_frames, encode_frames_for_peer,
+    validate_frame_batch_for_corpus,
 };
+
+#[cfg(feature = "e2ee-client")]
+pub use sync::{HeldFor, HeldUpload};
 
 /// Shape identity: equal for bindings of one query against one schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -13758,6 +13762,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
         self.reclaimed_at.set(None);
         self.release_dropped_uploads(conn).await?;
+        // The commits yet to settle name trees they still need. They are
+        // read back as the store gets its upstream: until then nothing is
+        // reclaimed.
+        let pending = self.pending.borrow().clone();
+        if pending.is_none() && self.has_pending_commits().await? {
+            return Ok(0);
+        }
         // Most changed rows hold no large value: then the pass would find
         // nothing, so it doesn't open its transaction.
         if !crate::large::reclaim_pending(conn).await? {
@@ -13770,7 +13781,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         let deleted = conn
             .scope("reclaim", async |conn| {
-                crate::large::reclaim(conn, &self.chunks, budget).await
+                crate::large::reclaim_unnamed(conn, &self.chunks, budget, |root| {
+                    pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.borrow().names_root(root))
+                })
+                .await
             })
             .await?;
         // A pass inside an open transaction may yet roll back, and one

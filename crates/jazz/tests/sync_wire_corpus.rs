@@ -1357,6 +1357,77 @@ fn merge_message_tags_follow_replace_holds() {
     ));
 }
 
+/// Pin the messages between a relay that holds back sealed commits and its
+/// replicas: `HeldUploads` is postcard variant 28, `SettleUpload` 29 (SPEC 8
+/// §8.1.1), with every verdict (append-only).
+#[test]
+fn held_upload_messages_v1_bytes() {
+    use jazz::db::{AskedUpload, HeldUploads, SettledUpload, UploadVerdict, WireOp, WireWrite};
+    let id = |tx| jazz::tx::TxId::new(jazz::time::TxTime(tx), NodeUuid::from_bytes([0x51; 16]));
+    let ops = || {
+        vec![WireOp::from(WireWrite::Insert {
+            table: "notes".to_owned(),
+            row: [1; 16],
+            cells: BTreeMap::from([("body".to_owned(), Value::Bytes(vec![7, 8]))]),
+            target: jazz::db::WireTarget::Root,
+            at: None,
+        })]
+    };
+    // The commit (3, node 0x51…), and one insert of `body` = [7, 8] into row
+    // 0x01… of `notes`, with neither base, proof nor delta.
+    let named = |tx: &str| format!("{tx}10{}", "51".repeat(16));
+    let insert = format!(
+        "01{}{}{}{}",
+        "00056e6f746573",
+        "01".repeat(16),
+        "0104626f6479",
+        "070207080000000000"
+    );
+    let (three, four, five) = (named("03"), named("04"), named("05"));
+    let held = SyncMessage::HeldUploads(HeldUploads {
+        held: vec![AskedUpload {
+            id: id(3),
+            ops: ops(),
+            whole: true,
+            may_have_gone: true,
+        }],
+        gone: vec![id(4)],
+        refused: vec![(id(5), true)],
+    });
+    let settled = |verdict| SyncMessage::SettleUpload(SettledUpload { id: id(3), verdict });
+    for (name, message, bytes) in [
+        (
+            "held",
+            held,
+            format!("1c01{three}{insert}010101{four}01{five}01"),
+        ),
+        ("send", settled(UploadVerdict::Send), format!("1d{three}00")),
+        (
+            "whole",
+            settled(UploadVerdict::Whole),
+            format!("1d{three}01"),
+        ),
+        (
+            "resealed",
+            settled(UploadVerdict::Resealed(ops())),
+            format!("1d{three}02{insert}"),
+        ),
+        (
+            "refused",
+            settled(UploadVerdict::Refused(SyncWireError::Rejected {
+                reason: Some("write-discarded".to_owned()),
+                message: "no".to_owned(),
+            })),
+            format!("1d{three}0301010f77726974652d646973636172646564026e6f"),
+        ),
+    ] {
+        let frame = encode_frames(message).unwrap().remove(0);
+        assert_eq!(hex(&frame), bytes, "{name}");
+        let decoded = jazz::db::decode_message(&frame).unwrap();
+        assert_eq!(encode_frames(decoded).unwrap(), [frame], "{name}");
+    }
+}
+
 /// AccessLost (hidden): a draft's row over a base row alice reads, whose
 /// draft version she may not read, hides the row in her view of the draft.
 fn hidden_in_a_view(recorded: &Recorded) {

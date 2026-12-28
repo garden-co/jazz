@@ -1198,7 +1198,9 @@ export class WriteHandle<T = void, WaitResult = void> {
    *
    * Rejects with a {@link PersistedWriteRejectedError} if the write is rejected,
    * or a {@link WriteWaitTimeoutError} once `timeoutMs` passes. Without
-   * `timeoutMs`, a Global wait lasts through network outages and reconnects.
+   * `timeoutMs`, a Global wait lasts through network outages and reconnects,
+   * and while an encrypted write waits on this device for its space's key.
+   * After a timeout the write stays queued.
    */
   async wait(options: WriteWaitOptions): Promise<WaitResult> {
     const tier = resolveWriteWaitTier(options.tier);
@@ -1243,7 +1245,9 @@ export class WriteResult<T> extends WriteHandle<T, T> {
    * Wait for the write to be persisted at a given durability tier.
    *
    * Rejects with a {@link PersistedWriteRejectedError} if the write is rejected,
-   * or a {@link WriteWaitTimeoutError} once `timeoutMs` passes.
+   * or a {@link WriteWaitTimeoutError} once `timeoutMs` passes; the write then
+   * stays queued. An encrypted write that waits on this device for its space's
+   * key reaches the global tier once the server has accepted the row.
    * @returns the inserted row.
    */
   override async wait(options: WriteWaitOptions): Promise<T> {

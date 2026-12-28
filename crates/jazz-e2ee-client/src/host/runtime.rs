@@ -23,9 +23,12 @@ use crate::{
     PrivateStore, Report,
 };
 use futures::future::LocalBoxFuture;
-use jazz::db::{Db, ErrorCode};
+use jazz::db::{Db, ErrorCode, HeldFor};
 use jazz::e2ee::SpaceAddress;
+use jazz::ids::NodeUuid;
+use jazz::time::TxTime;
 use jazz::tools::public_schema::E2eeDeclarations;
+use jazz::tx::TxId;
 use jazz_e2ee::OsRandom;
 use jazz_e2ee::protocol::account::AccountState;
 use jazz_e2ee::protocol::derive::RecoverySecret;
@@ -385,19 +388,50 @@ pub enum ApprovalWatchFault {
 
 /// One runtime call at a time: two calls that each hold a database
 /// transaction open across awaits would lock one another out (the store is
-/// busy), so the loop and the calls from JavaScript take turns.
+/// busy), so the loop and the calls from JavaScript take turns. After a turn
+/// of the loop, a call that waits goes first, however the host orders its
+/// polls: the loop would otherwise take turn after turn before the call is
+/// polled.
 struct Gate {
     held: Cell<bool>,
     waiting: Cell<bool>,
+    /// The calls that wait for a turn.
+    calls: Cell<usize>,
+    /// The loop had its turn while a call waited: a call has the next one.
+    owed: Cell<bool>,
     wake: Rc<dyn Fn()>,
     shared: Rc<crate::state::Shared>,
 }
 
-struct Turn<'a>(&'a Gate);
+struct Turn<'a>(&'a Gate, Turns);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turns {
+    Loop,
+    Call,
+}
+
+/// A call that waits for its turn, until it has it or is abandoned.
+struct Queued<'a>(&'a Gate, bool);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.calls.set(self.0.calls.get() - 1);
+            // The loop waits for no call that is gone.
+            if self.0.calls.get() == 0 && self.0.owed.replace(false) {
+                (self.0.wake)();
+            }
+        }
+    }
+}
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         self.0.held.set(false);
+        if self.1 == Turns::Loop {
+            self.0.owed.set(self.0.calls.get() > 0);
+        }
         // A call that dropped the verified account leaves the loop, which
         // may be asleep, its check to plan.
         let owed = self.0.shared.account_check.get() == AccountCheck::Owed;
@@ -408,9 +442,29 @@ impl Drop for Turn<'_> {
 }
 
 impl Gate {
+    /// A call's turn.
     async fn enter(&self) -> Turn<'_> {
+        let mut queued = Queued(self, false);
         std::future::poll_fn(|_| {
             if self.held.replace(true) {
+                if !std::mem::replace(&mut queued.1, true) {
+                    self.calls.set(self.calls.get() + 1);
+                }
+                self.waiting.set(true);
+                Poll::Pending
+            } else {
+                self.owed.set(false);
+                Poll::Ready(())
+            }
+        })
+        .await;
+        Turn(self, Turns::Call)
+    }
+
+    /// The loop's turn.
+    async fn enter_loop(&self) -> Turn<'_> {
+        std::future::poll_fn(|_| {
+            if self.owed.get() || self.held.replace(true) {
                 self.waiting.set(true);
                 Poll::Pending
             } else {
@@ -418,7 +472,7 @@ impl Gate {
             }
         })
         .await;
-        Turn(self)
+        Turn(self, Turns::Loop)
     }
 }
 
@@ -601,6 +655,8 @@ impl Encryption {
             gate: Gate {
                 held: Cell::new(false),
                 waiting: Cell::new(false),
+                calls: Cell::new(0),
+                owed: Cell::new(false),
                 wake: Rc::clone(&wake),
                 shared,
             },
@@ -791,6 +847,33 @@ impl Encryption {
     }
 
     /// The address of the space `id` of the space table `table`.
+    /// The app's writes that wait for a space's key, oldest first.
+    fn waiting_writes(&self) -> Value {
+        let keys = self.client.shared.keys.borrow();
+        let named = |scope: &str| keys.catalogue.as_ref()?.table_names.get(scope).cloned();
+        let writes = self.db.held_uploads().into_iter().map(|write| {
+            let rows: Vec<Value> = write
+                .rows
+                .iter()
+                .filter(|(table, _)| !table.starts_with("__"))
+                .map(|(table, id)| json!({ "table": table, "id": id.0.to_string() }))
+                .collect();
+            let waits_for = match &write.held_for {
+                HeldFor::Key(space) => {
+                    json!({ "type": "space-key", "space": space_json(space, named) })
+                }
+                HeldFor::Dependent => json!({ "type": "earlier-write" }),
+                HeldFor::UnknownKey | HeldFor::Replica => json!({ "type": "unknown-key" }),
+            };
+            json!({
+                "id": format!("{}-{}", write.id.time.0, write.id.node.0),
+                "rows": rows,
+                "waitsFor": waits_for,
+            })
+        });
+        writes.collect()
+    }
+
     async fn space_address(&self, table: &str, id: &str) -> Result<SpaceAddress, String> {
         let cached = self
             .client
@@ -1073,16 +1156,18 @@ impl Encryption {
             return outcome.map_err(describe);
         }
         match outcome {
-            Err(ClientError::NoAccount) => match &self.native {
-                Some(native) => match &*native.result.borrow() {
-                    Verification::Pending
-                    | Verification::AwaitingRecovery
-                    | Verification::Retry(_) => Ok(false),
-                    Verification::Failed(error) => Err(describe(error.clone())),
-                    Verification::Complete => Err(describe(ClientError::NoAccount)),
-                },
-                None => Err(describe(ClientError::NoAccount)),
-            },
+            Err(error @ (ClientError::NoAccount | ClientError::AccountDropped(_))) => {
+                match &self.native {
+                    Some(native) => match &*native.result.borrow() {
+                        Verification::Pending
+                        | Verification::AwaitingRecovery
+                        | Verification::Retry(_) => Ok(false),
+                        Verification::Failed(error) => Err(describe(error.clone())),
+                        Verification::Complete => Err(describe(error)),
+                    },
+                    None => Err(describe(error)),
+                }
+            }
             outcome => outcome.map_err(describe),
         }
     }
@@ -1360,6 +1445,9 @@ impl Encryption {
             | "retryWrite"
             | "prepareSpace"
             | "retryWithCurrentKey"
+            | "waitingWrites"
+            // It may wait for the browser's worker.
+            | "discardWaitingWrite"
             | "spaceRow" => None,
             _ => Some(self.gate.enter().await),
         };
@@ -1516,7 +1604,7 @@ impl Encryption {
                             })
                             .collect::<Vec<_>>()
                     })
-                    .ok_or_else(|| describe(ClientError::NoAccount))?
+                    .ok_or_else(|| describe(client.no_account()))?
             ),
             "keysDeliver" => {
                 let (reply, answer) = futures::channel::oneshot::channel();
@@ -1675,6 +1763,12 @@ impl Encryption {
                     json!(self.prepare_host_write(&space, deadline).await?)
                 }
             }
+            "waitingWrites" => self.waiting_writes(),
+            "discardWaitingWrite" => {
+                let id = waiting_write_id(&text("id")?).ok_or("`id` is not a waiting write's")?;
+                let discarded = db.discard_held_upload(id).await;
+                json!(discarded.map_err(|error| describe(error.into()))?)
+            }
             "spaceRow" => {
                 let space = self.space_address(&text("table")?, &text("id")?).await?;
                 json!({ "scopeId": space.scope_id, "identifier": space.identifier })
@@ -1687,7 +1781,7 @@ impl Encryption {
                     client.rotate(db, &space).await
                 }
                 .map_err(|error| match error {
-                    ClientError::NoAccount
+                    ClientError::NoAccount | ClientError::AccountDropped(_)
                         if self.status.get() == Some(AccountStatus::AwaitingApproval) =>
                     {
                         "no-account: This device is waiting for approval".to_owned()
@@ -1739,6 +1833,7 @@ async fn main_loop(this: Rc<Encryption>) {
     }
     // The runtime needs the catalogue identities, known after one sync.
     this.set_stage("waiting for the app's table identities from the server");
+    client.serve_uploads_from_now();
     loop {
         match Box::pin(client.prepare(&db)).await {
             Ok(true) => {
@@ -1847,7 +1942,7 @@ async fn main_loop(this: Rc<Encryption>) {
         // not spin.
         let mut synced_ok = false;
         this.set_stage("waiting for its turn");
-        let turn = this.gate.enter().await;
+        let turn = this.gate.enter_loop().await;
         // Told offline after an outage, they wait for the connection, as
         // the loop's other account steps do (see `told_offline`):
         // their reads would wait for it inside the loop.
@@ -2391,6 +2486,20 @@ async fn main_loop(this: Rc<Encryption>) {
                         .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
                         .retry(requested, now, online);
                 }
+                // Spaces commits wait for, first: what the local store
+                // settles goes up at once, the rest is due at once.
+                if client.uploads_requested() {
+                    match Box::pin(client.serve_uploads(&db)).await {
+                        Ok(due) if !due.is_empty() => {
+                            let now = client.shared.now();
+                            background
+                                .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                                .add(due, now);
+                        }
+                        Ok(_) => {}
+                        Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
+                    }
+                }
                 // So do spaces whose pass outside the watch (a reconnect
                 // pass, or one the app called) stopped at its most batches
                 // with members left: due again at once while each such pass
@@ -2742,6 +2851,7 @@ async fn main_loop(this: Rc<Encryption>) {
                 && spaces.is_some()
                 && (!this.uses.borrow().is_empty()
                     || client.background_work_untaken()
+                    || client.uploads_requested()
                     || client.repair_due(&db)))
             || (synced_ok && client.author_step_due())
         {
@@ -2916,7 +3026,7 @@ impl BackgroundQueue {
     }
 
     /// Queues `spaces` as steps due at once. A space already queued keeps
-    /// its step, due at once too.
+    /// its step, due at once too, which does what both were queued for.
     fn add(&mut self, spaces: Vec<crate::spaces::BackgroundSpace>, now: web_time::Instant) {
         for step in Self::new(spaces, now).steps {
             let queued = self
@@ -2924,7 +3034,10 @@ impl BackgroundQueue {
                 .iter_mut()
                 .find(|queued| queued.space.space == step.space.space);
             match queued {
-                Some(queued) => (queued.retry_at, queued.waits_online) = (None, false),
+                Some(queued) => {
+                    (queued.retry_at, queued.waits_online) = (None, false);
+                    queued.space.also(&step.space);
+                }
                 None => self.steps.push_back(step),
             }
         }
@@ -3273,15 +3386,28 @@ fn secret(hex: &str) -> Result<RecoverySecret, String> {
     Ok(RecoverySecret::from_bytes(*bytes))
 }
 
+/// The ID [`Encryption::waiting_writes`] gives a write: its commit's time and
+/// node.
+fn waiting_write_id(id: &str) -> Option<TxId> {
+    let (time, node) = id.split_once('-')?;
+    Some(TxId {
+        time: TxTime(time.parse().ok()?),
+        node: NodeUuid(node.parse().ok()?),
+    })
+}
+
+/// A space as the JS events carry it.
+fn space_json(at: &SpaceAddress, table_name: impl Fn(&str) -> Option<String>) -> Value {
+    let mut value = json!({ "scopeId": at.scope_id, "id": at.identifier });
+    if let Some(table) = table_name(&at.scope_id) {
+        value["table"] = Value::String(table);
+    }
+    value
+}
+
 /// A report as the JS events carry it.
 fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> Value {
-    let space = |at: &SpaceAddress| {
-        let mut value = json!({ "scopeId": at.scope_id, "id": at.identifier });
-        if let Some(table) = table_name(&at.scope_id) {
-            value["table"] = Value::String(table);
-        }
-        value
-    };
+    let space = |at: &SpaceAddress| space_json(at, &table_name);
     match report {
         Report::Unreadable(unreadable) => json!({
             "type": "unreadable",
@@ -3421,6 +3547,12 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         } => json!({
             "type": "undeliverable-member", "space": space(at), "account": account, "reason": reason,
         }),
+        Report::UncheckedSpaceKey { space: at, account } => json!({
+            "type": "unchecked-space-key", "space": space(at), "account": account,
+        }),
+        Report::WritesWaitForSpaceKey { space: at } => {
+            json!({ "type": "writes-wait-for-space-key", "space": space(at) })
+        }
         Report::Withdrawn {
             table,
             id,
@@ -3954,7 +4086,7 @@ mod tests {
         let running = Rc::clone(&runtime);
         let loading = Rc::clone(&store);
         *runtime.main.borrow_mut() = Some(Box::pin(async move {
-            let _turn = running.gate.enter().await;
+            let _turn = running.gate.enter_loop().await;
             assert!(loading.load("alice", "keys").await.unwrap().is_none());
         }));
         runtime.drive();
@@ -3989,6 +4121,66 @@ mod tests {
         );
         runtime.drive();
         assert_eq!(wakes.get(), 1, "the freed gate schedules no idle wakes");
+        runtime.stop();
+    }
+
+    /// A call that waits behind the loop has the next turn, also on a host
+    /// that polls it only after another drive let the loop go on. One that
+    /// is abandoned holds the loop back no longer. The loop is replaced by
+    /// one that always wants another turn, each two drives long.
+    ///
+    /// ```text
+    /// drive     1      2      3        4      5       6
+    /// loop    turn───────┘   waits   waits  turn────────┘
+    /// call        asks           turn┘
+    /// ```
+    #[test]
+    fn a_waiting_call_has_its_turn_before_the_loop_has_another() {
+        let store = Rc::new(JsStore::default());
+        let wakes = Rc::new(Cell::new(0));
+        let count = Rc::clone(&wakes);
+        store.set_wake(Box::new(move || count.set(count.get() + 1)));
+        let runtime = native_runtime(true, true, Some(store));
+        let running = Rc::clone(&runtime);
+        let turns = Rc::new(Cell::new(0));
+        let taken = Rc::clone(&turns);
+        *runtime.main.borrow_mut() = Some(Box::pin(async move {
+            loop {
+                let turn = running.gate.enter_loop().await;
+                taken.set(taken.get() + 1);
+                yield_now().await;
+                drop(turn);
+                yield_now().await;
+            }
+        }));
+        let mut context = Context::from_waker(Waker::noop());
+        let mut call = Box::pin(runtime.gate.enter());
+
+        runtime.drive();
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        runtime.drive();
+        runtime.drive();
+        assert_eq!(turns.get(), 1, "the loop lets the call go first");
+        let Poll::Ready(turn) = call.as_mut().poll(&mut context) else {
+            panic!("the call has its turn");
+        };
+        wakes.set(0);
+        drop(turn);
+        assert_eq!(wakes.get(), 1, "the loop is asked for again");
+        runtime.drive();
+        assert_eq!(turns.get(), 2);
+
+        let mut abandoned = Box::pin(runtime.gate.enter());
+        assert!(abandoned.as_mut().poll(&mut context).is_pending());
+        runtime.drive();
+        runtime.drive();
+        assert_eq!(turns.get(), 2);
+        wakes.set(0);
+        drop(abandoned);
+        assert_eq!(wakes.get(), 1, "the loop is asked for again");
+        runtime.drive();
+        assert_eq!(turns.get(), 3);
+        drop(call);
         runtime.stop();
     }
 

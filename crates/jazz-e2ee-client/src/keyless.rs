@@ -2,13 +2,13 @@
 //! worker instead serves a tab's physical queries over sealed rows. The
 //! tab holds the keys and opens the rows it receives through sync.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use jazz::db::{CurrentRow, Error, ErrorCode};
+use jazz::db::{CurrentRow, Error, ErrorCode, WireOp, WireWrite};
 use jazz::e2ee::{
-    E2eeDeclarations, E2eeHooks, OpenOutcome, QueryPlan, ReadSite, SealError, StreamSealer,
-    StreamTarget, WriteCells,
+    AppNames, E2eeDeclarations, E2eeHooks, OpenOutcome, QueryPlan, ReadSite, SealError,
+    StreamSealer, StreamTarget, Upload, WriteCells,
 };
 use jazz::query::{Operand, Predicate, Query};
 use jazz::records::Value;
@@ -16,6 +16,7 @@ use jazz::tools::deployment::artifact::encryption::{
     EQUALITY_PREFIX, equality_column, is_equality_token_column,
 };
 
+use crate::account::rows::SPACE_ROOTS;
 use crate::hooks::{unsupported_query, write_space};
 
 /// The hooks of a keyless database, built from the app's own declarations.
@@ -82,6 +83,58 @@ impl E2eeHooks for KeylessHooks {
                 if is_equality_token_column(self.declarations.tables.get(table), name)
                     && !tokens.is_empty()
                     && tokens.iter().all(|token| matches!(token, Operand::Literal(Value::Bytes(_)))))
+    }
+
+    fn may_hold_uploads(&self) -> bool {
+        self.relay
+    }
+
+    fn relays_uploads(&self) -> bool {
+        self.relay
+    }
+
+    /// Only a replica with the keys can say what becomes of a sealed commit.
+    /// A relay asks this of the commits it does not ask its replicas about;
+    /// a replica without keys is asked about those of the others.
+    fn upload(&self, ops: &[WireOp], names: &AppNames<'_>, _may_have_gone: bool) -> Upload {
+        let sealed = |table: &str, cells: &BTreeMap<String, Value>| {
+            names.table(table).is_some_and(|app| {
+                let sealed = self.sealed(app);
+                cells.iter().any(|(column, value)| {
+                    !matches!(value, Value::Nullable(None))
+                        && names
+                            .column(table, column)
+                            .is_some_and(|column| sealed.contains(column))
+                })
+            })
+        };
+        let waits = ops.iter().any(|op| match &op.write {
+            WireWrite::Insert { table, cells, .. } => {
+                names.table(table) == Some(SPACE_ROOTS) || sealed(table, cells)
+            }
+            WireWrite::Update { table, cells, .. }
+            | WireWrite::Restore {
+                table,
+                cells: Some(cells),
+                ..
+            } => sealed(table, cells),
+            WireWrite::Upsert {
+                table,
+                cells,
+                created,
+                ..
+            } => sealed(table, cells) || sealed(table, created),
+            _ => false,
+        });
+        if waits {
+            Upload::WaitForUnknownKey
+        } else {
+            Upload::Send
+        }
+    }
+
+    fn seals(&self, table: &str, column: &str) -> bool {
+        self.relay && self.sealed(table).contains(column)
     }
 
     fn seal_write(&self, write: &mut WriteCells<'_>) -> Result<(), SealError> {

@@ -49,6 +49,7 @@ export type {
   Encryption,
   EncryptionReport,
   MergeResolutionMetrics,
+  WaitingWrite,
   PrivateStore,
   StoredDocument,
 } from "../encryption/index.js";

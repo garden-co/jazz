@@ -51,6 +51,7 @@ export type {
   Encryption,
   EncryptionReport,
   MergeResolutionMetrics,
+  WaitingWrite,
   UnreadableCode,
   UnreadableRow,
   PrivateStore,

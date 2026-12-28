@@ -1134,6 +1134,8 @@ async fn a_store_callbacks_close_reports_the_writes_it_loses() {
 
 /// Alice's host receives a refusal when her device has no key for the project,
 /// whether she edits a task directly or stages the write in a transaction.
+/// Once the server has refused the project's key, both name the task that her
+/// device does not have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_refusal_on_transaction_write_and_edit() {
     let app = start().await;
@@ -1177,7 +1179,7 @@ async fn key_refusal_on_transaction_write_and_edit() {
         ));
         assert_eq!(
             alice
-                .encryption_call("prepareSpace".into(), space.clone())
+                .encryption_call("prepareSpace".into(), space)
                 .unwrap(),
             "false"
         );
@@ -1191,16 +1193,20 @@ async fn key_refusal_on_transaction_write_and_edit() {
             )
             .unwrap_err();
         tx.rollback().unwrap();
-        let address = parse(&space);
-        let expected = JazzError::Refused {
-            reason: format!(
-                "write rejected (write_rejected): space {}/{} has no valid root",
-                address["scopeId"].as_str().unwrap(),
-                project
-            ),
-        };
-        assert_eq!(staged, expected);
-        assert_eq!(edit().unwrap_err(), expected);
+        // The server refused the root. A write waits for the key from then
+        // on (E2EE protocol §5.4), so what is wrong with these is told: her
+        // device has no such task.
+        for refused in [staged, edit().unwrap_err()] {
+            match refused {
+                JazzError::Refused { reason } => assert!(
+                    reason.starts_with(&format!(
+                        "configuration: no tasks row {task} (NotObserved: UPDATE on table tasks needs the current row"
+                    )),
+                    "{reason}"
+                ),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
         alice.shutdown().unwrap();
     })
     .await

@@ -2492,6 +2492,33 @@ fn delivery_chain_reuse_refuses_changed_author_history() {
     );
 }
 
+/// Nor may they once that account's history contradicts itself, though every
+/// row before its signed records is as it was.
+#[test]
+fn delivery_chain_reuse_refuses_an_author_who_contradicts_herself_later() {
+    let world = space(70, &[ALICE, BOB]);
+    let mut read = world.read();
+    let cached =
+        DeliveryChain::replay(&read.space, &read.directory(&world), &world.shared.registry)
+            .unwrap()
+            .unwrap();
+    let alice = (read.ledgers.iter_mut())
+        .find(|ledger| ledger.account_id == ALICE)
+        .unwrap();
+    let mut other = alice.keys[0].clone();
+    other.position = read.space.through;
+    other.row.id = "00000000-0000-4000-8000-000000000001".to_owned();
+    other.row.keys.signing_public_key = vec![8; 32];
+    alice.keys.push(other);
+    assert!(read.chain(&world).is_none());
+    assert!(
+        cached
+            .reuse(&read.space, &read.directory(&world))
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// Alice's current-epoch read covers its holders, mark and rotation
 /// recipients. A different epoch cannot cover those recipients, and the
 /// bounded read cannot stand in for the whole history.

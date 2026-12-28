@@ -50,6 +50,7 @@ const MEMBERS: { [name: string]: readonly string[] | true } = {
   recovery: ["create", "enable", "restoreFromPasskey", "register", "restore", "list", "retire"],
   keys: ["deliver", "rotate", "recoverRotation", "compact"],
   members: ["row", "where", "add", "list", "remove"],
+  waitingWrites: ["list", "discard"],
 };
 /** For the test that keeps the table in step with the real class. */
 export const PENDING_HANDLE_MEMBERS: Readonly<Record<string, readonly string[] | true>> = MEMBERS;

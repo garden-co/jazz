@@ -27,7 +27,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::*;
-use jazz::catalogue::{BundleId, CatalogueLens, CataloguePut, Permissions, bundle_id};
+use jazz::catalogue::BundleId;
 use jazz::db::{Db, DbConfig, DbIdentity, SubscriberId, SyncMessage, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
@@ -38,12 +38,8 @@ use jazz::tools::deployment::artifact::system_tables::{
     COMPACTION_SYSTEM_POLICIES, MEMBERS, SPACE_DELIVERIES, test_fixture_system_tables_version,
 };
 use jazz::tools::deployment::artifact::{
-    LoadedApp, declared_history_version, load, load_app, load_client_encrypted,
+    declared_history_version, load, load_app, load_client_encrypted,
 };
-use jazz::tools::deployment::{
-    DeploymentCatalogue, prepare_catalogue_change, prepare_encrypted_deployment,
-};
-use jazz::tools::{SchemaHash, TablePolicies};
 use jazz_e2ee::OsRandom;
 use jazz_e2ee::registry::Registry;
 use jazz_e2ee_client::host::bridge::JsStore;
@@ -116,46 +112,6 @@ fn later_app() -> String {
         ),
     ]);
     json::print(&Json::Object(fields))
-}
-
-/// Publish `app` to `server` through the deploy pipeline the server runs,
-/// returning its bundle, which is the one the loader computed.
-fn deploy(server: &Db, app: &LoadedApp) -> BundleId {
-    let rows = block_on(server.catalogue()).unwrap();
-    let stored = DeploymentCatalogue {
-        schemas: rows.schemas.iter().map(|s| s.schema.clone()).collect(),
-        ..Default::default()
-    };
-    let (prepared, _) =
-        prepare_encrypted_deployment(&stored, app.deployment_request(false), app.encryption())
-            .unwrap();
-    let source = prepared.active_schema().public_schema();
-    let hash = SchemaHash::compute(source);
-    let permissions: Permissions = source
-        .iter()
-        .filter(|(_, table)| table.policies != TablePolicies::default())
-        .map(|(name, table)| (*name, table.policies.clone()))
-        .collect();
-    let put = CataloguePut {
-        schemas: prepared.schemas().iter().map(|s| (s.clone(), 1)).collect(),
-        lenses: prepared
-            .migrations()
-            .iter()
-            .map(|lens| CatalogueLens {
-                source: lens.source_hash,
-                target: lens.target_hash,
-                published_at: 1,
-                forward: lens.forward.clone(),
-            })
-            .collect(),
-        bundles: vec![(hash, permissions.clone(), 1)],
-        ..Default::default()
-    };
-    let change = prepare_catalogue_change(&prepared, &rows, put).unwrap();
-    block_on(server.apply_catalogue(change)).unwrap();
-    let bundle = bundle_id(&hash, &permissions).unwrap();
-    assert_eq!(bundle, app.bundle());
-    bundle
 }
 
 /// One user's device: its runtime, and its database on its own app file,
@@ -653,6 +609,8 @@ fn stuck_notes(count: usize) -> (Db, Device, Device, uuid::Uuid, BundleId) {
     let bundle = deploy(&server, &app);
     let alice = device(&server, account(0xa1), APP, bundle, 1);
     let mut bob = device(&server, account(0xb0), APP, bundle, 2);
+    // Rows only bob reads come of an earlier version's writes.
+    bob.client.write_like_an_older_client_for_test();
     bob.reconnect(&server, bundle, None);
     let room = alice.new_room(&server, None);
     alice.add_member(&server, room, bob.account(), None);

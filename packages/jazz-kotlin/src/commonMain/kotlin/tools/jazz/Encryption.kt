@@ -6,6 +6,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
@@ -113,6 +114,25 @@ public data class KeyDeliveryResult(
     val failed: Long,
     val failures: List<DeliveryFailure> = emptyList(),
 )
+
+/** A row a waiting write writes. */
+@Serializable
+public data class WaitingRow(val table: String, val id: String)
+
+/**
+ * What a waiting write waits for: `space-key` with the [space], `earlier-write` (a waiting write
+ * it builds on), or `unknown-key` (a key this device no longer holds).
+ */
+@Serializable
+public data class WaitingFor(val type: String, val space: DeliverySpace? = null)
+
+/**
+ * A write to encrypted columns that Jazz keeps on this device until the space's key is settled, or
+ * a write that builds on one. The app shows it like any other local write; no one else has it yet.
+ * [id] names it for [Encryption.discardWaitingWrite].
+ */
+@Serializable
+public data class WaitingWrite(val id: String, val rows: List<WaitingRow>, val waitsFor: WaitingFor)
 
 /**
  * How saving merged values of encrypted text columns is going on a device
@@ -248,6 +268,21 @@ public class Encryption internal constructor(
     public suspend fun keysRotate(table: String, id: String) {
         call("keysRotate", buildJsonObject { put("table", table); put("id", id) })
     }
+
+    /**
+     * The writes this device keeps until a space's key is settled, oldest first. After a restart,
+     * they are listed once the device is connected.
+     */
+    public suspend fun waitingWrites(): List<WaitingWrite> =
+        jazzJson.decodeFromJsonElement(ListSerializer(WaitingWrite.serializer()), call("waitingWrites"))
+
+    /**
+     * Takes back a waiting write and those that build on it: their rows go back to what they were,
+     * for good, and no one else ever sees them. `false` if it no longer waits or may already have
+     * been sent, and then nothing is taken back.
+     */
+    public suspend fun discardWaitingWrite(id: String): Boolean =
+        call("discardWaitingWrite", buildJsonObject { put("id", id) }).jsonPrimitive.boolean
 
     /**
      * A new recovery phrase (24 words) to keep. It registers nothing: [recoveryRegister] does.

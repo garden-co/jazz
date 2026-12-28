@@ -2804,14 +2804,43 @@ pub(crate) async fn reclaim_pending(conn: &Storage<impl SqlConnection>) -> Resul
     .map_err(storage)
 }
 
-/// Delete up to `budget` unreferenced nodes. A root is reclaimed once no
-/// epoch references it and no parent branch holds it; deleting a branch
-/// releases its children, which are reclaimed in turn. Returns the number
-/// of nodes deleted.
+/// [`reclaim_unnamed`] where no commit is yet to settle.
+#[cfg(test)]
 pub(crate) async fn reclaim<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     chunks: &Chunks,
     budget: usize,
+) -> Result<usize, Error> {
+    reclaim_unnamed(conn, chunks, budget, |_| false).await
+}
+
+/// Trees a settled commit no longer needs sent: reclaimed unless a cell
+/// or another tree holds them.
+pub(crate) async fn release<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    roots: &[[u8; 32]],
+) -> Result<(), Error> {
+    for root in roots {
+        conn.execute(
+            "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) VALUES (?1)",
+            [root.as_slice()],
+        )
+        .await
+        .map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Delete up to `budget` unreferenced nodes. A root is reclaimed once no
+/// epoch references it, no commit yet to settle names it (`named`; it is
+/// queued again as that settles) and no parent branch holds it; deleting a
+/// branch releases its children, which are reclaimed in turn. Returns the
+/// number of nodes deleted.
+pub(crate) async fn reclaim_unnamed<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    chunks: &Chunks,
+    budget: usize,
+    named: impl Fn(&[u8; 32]) -> bool,
 ) -> Result<usize, Error> {
     // An epoch interned for a write that then stored another cell is named
     // by none: free it, releasing its root.
@@ -2869,6 +2898,9 @@ pub(crate) async fn reclaim<Driver: SqlConnection + Send>(
             .as_slice()
             .try_into()
             .map_err(|_| corrupt(lv::Error::MalformedNode))?;
+        if named(&key) {
+            continue;
+        }
         let bytes = node(conn, &key).await?;
         (async {
             let _ = conn
