@@ -54,7 +54,9 @@ const workloadSpecs = {
   "band-chat": {
     ...nativeExample("band-chat"),
     // The band after years of use: 11 cases, each seeding 303,695 messages.
-    nightly: { benches: ["nightly"], env: {}, timeout: 40 },
+    // Seeding is most of the time: 46 s each on 2026-11-23, 66 s on 2026-12-10,
+    // 53 s on 2026-12-28.
+    nightly: { benches: ["nightly"], env: {}, timeout: 60 },
   },
   "band-book": {
     ...nativeExample("band-book"),
