@@ -13199,9 +13199,16 @@ fn stranded() -> Error {
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Connect this database to its server. Writes from now on upload, and
     /// subscriptions attach remotely.
+    ///
+    /// # Panics
+    ///
+    /// If the store is no replica yet and cannot record that it is one: see
+    /// [`Self::become_replica`].
     pub async fn connect_upstream(&self, transport: Box<dyn Transport>) -> Upstream {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease()
+            .await
+            .expect("become a replica");
         let inner = self.inner.without_overlay();
         let (port, resubscribe) = {
             let client = &mut *inner.client_mut().expect("client");
@@ -13630,41 +13637,42 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// the authority's positions, which its upstream numbers its own versions
     /// by, and was never recorded for upload, so such a store keeps it and
     /// refuses every upstream (see [`stranded`]).
-    pub async fn become_replica(&self) {
+    ///
+    /// Fails if the store cannot record it (a full disk, a locked store): the
+    /// store is then as it was, and a later call tries again. Connecting or a
+    /// remote link hint does the same for a store that is no replica yet, but
+    /// panics where this fails: a host calls this first.
+    pub async fn become_replica(&self) -> Result<(), Error> {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease().await
     }
 
-    async fn become_replica_under_lease(&self) {
+    async fn become_replica_under_lease(&self) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
         if inner.client().is_some() {
-            return;
+            return Ok(());
         }
-        let stranded =
-            !inner.authority.get() && inner.holds_rows().await.expect("read the store's tables");
-        inner
-            .me
-            .set(inner.own_code().await.expect("intern this replica's node"));
-        let node = *inner.identity.node.as_bytes();
-        let mut client = Client::new(node);
+        let me = inner.own_code().await?;
+        let stranded = !inner.authority.get() && inner.holds_rows().await?;
+        let mut client = Client::new(*inner.identity.node.as_bytes());
         client.stranded = stranded;
-        #[cfg(feature = "e2ee-client")]
+        // All or nothing: a replica that forgot it is stranded would upload.
         inner
-            .load_sent_uploads(&client, None)
-            .await
-            .expect("note that no commit was sent");
+            .conn
+            .db_scope("become_replica", async || {
+                if stranded {
+                    inner.persist_meta("stranded", 1).await?;
+                }
+                inner.persist_meta("client", 1).await?;
+                #[cfg(feature = "e2ee-client")]
+                inner.load_sent_uploads(&client, None).await?;
+                Ok(())
+            })
+            .await?;
+        inner.me.set(me);
         self.inner.pending.replace(Some(client.pending.clone()));
         inner.client.replace(Some(client));
-        if stranded {
-            inner
-                .persist_meta("stranded", 1)
-                .await
-                .expect("persist stranded flag");
-        }
-        inner
-            .persist_meta("client", 1)
-            .await
-            .expect("persist replica flag");
+        Ok(())
     }
 
     /// Report ready work or its deadline to the host without reentering the database.
@@ -13679,7 +13687,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
     pub async fn set_remote_link_hint(&self, hint: RemoteLinkHint) {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease()
+            .await
+            .expect("become a replica");
         let inner = self.inner.without_overlay();
         let client = inner.client().expect("client");
         let link = client.hint.get();
