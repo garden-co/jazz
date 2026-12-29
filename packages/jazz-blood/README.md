@@ -25,7 +25,8 @@ columns yourself (`Query.new`, `Column.new`, `insert`, `update`, `delete`).
   already there; only when it would wait does the call fail with `Interrupted`.
 - **`live.next` takes a timeout** and returns `.None` when nothing arrives in time. Changes
   wait in memory until you take them. An error ends the live query, except `Interrupted`:
-  that says the task was cancelled, and the live query goes on.
+  that says the task was cancelled, and the live query goes on. Cancelling a task leaves
+  remote reads and `db.wait_for_sync` running until they finish or reach `timeout_ms`.
 - **A write succeeding does not mean the server accepted it.** Call `db.wait_for_sync` to
   learn that the server refused one: `close` doesn't report it. If the wait runs out of time,
   the write is still sent later; a timeout of `0` always runs out.

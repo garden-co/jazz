@@ -82,3 +82,101 @@ test "remote reads require a server" {
         }
     }
 }
+
+@tag("relay")
+test "a live query follows the server by default and stays on this device with Local" {
+    provide { std.sys.Host, Native } {
+        let key = generate_device_key()?
+        let first = open_relay(.DeviceKey { key: key.clone() })?
+        defer first.close(0)?
+        let sent: Task = insert(first, "todos", NewTask { title: "live on another device" })?
+        first.wait_for_sync(10_000)?
+        let q = tasks().filter(title().eq("live on another device"))
+        let db = open_relay(.DeviceKey { key })?
+        defer db.close(0)?
+        let local = db.subscribe(q, tier: .Local)?
+        defer local.close()
+        let initial = change(local)?
+        assert initial.reset && initial.added.len() == 0
+        assert local.next(300)? is .None
+
+        let live = db.subscribe(q)?
+        defer live.close()
+        let initial = change(live)?
+        assert initial.reset && initial.added.len() == 0
+        let rows = change(live)?.added
+        assert rows.len() == 1
+        assert rows[0].id == sent.id
+        // Once the row reaches this device, even a local query sees it.
+        assert change(local)?.added.len() == 1
+    }
+}
+
+test "a remote read in a cancelled task ends at its limit and frees it" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let db = open(fixture()?, Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key: generate_device_key()? } })?
+        defer db.close(0)?
+        let before = next_limit(db)?
+        let start = std.sys.Clock.now()
+        scope {
+            std.tasks.scope_token().cancel()
+            assert try { db.all(tasks(), tier: .Remote, timeout_ms: 200)? } is .Err(Error { kind: .Interrupted, .. })
+        }
+        assert ms_since(start) >= 200 && ms_since(start) < 5_000
+        assert_limit_freed(db, before)?
+    }
+}
+
+@tag("relay")
+test "a remote read times out and frees its limit while Jazz waits for a token" {
+    provide { std.sys.Host, Native } {
+        let dir = kept_folder("connect")?
+        let token = jwt("waiting", HOUR)
+        let first = open_relay(.Bearer { token: token.clone() }, .Some(dir.clone()))?
+        let saved = try { let _: Task = insert(first, "todos", NewTask { title: "waiting for a token" })? }
+        first.close(5_000)?
+        let _ = saved?
+
+        // Open the signed-in device again with its server out of reach.
+        let db = open(fixture()?, Config { server_url: NOWHERE, ..relay(.Bearer { token: token.clone() }, .Some(dir))? })?
+        defer db.close(0)?
+        assert db.token_request(10_000)? is .Some(.Connect)
+        let before = next_limit(db)?
+        let start = std.sys.Clock.now()
+        let q = tasks().filter(title().eq("waiting for a token"))
+        assert try { db.one(q, tier: .Remote, timeout_ms: 250)? } is .Err(Error { kind: .Interrupted, .. })
+        assert ms_since(start) >= 250 && ms_since(start) < 5_000
+        assert_limit_freed(db, before)?
+        db.answer_token(token)
+    }
+}
+
+test "a remote read through the app can time out while a transaction holds writes" {
+    provide { std.sys.Host, Native } {
+        let db = open(fixture()?, Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key: generate_device_key()? } })?
+        defer db.close(0)?
+        // Starting a transaction takes one number from the same sequence as the limits.
+        let before = next_limit(db)?
+        let start = std.sys.Clock.now()
+        let result = try { db.transaction { tx => try {
+            let _: Task = insert(tx, "todos", NewTask { title: "rolled back" })?
+            let _ = db.all(tasks(), tier: .Remote, timeout_ms: 200)?
+        } }? }
+        assert result is .Err(Error { kind: .Interrupted, .. })
+        assert ms_since(start) >= 200 && ms_since(start) < 5_000
+        assert_limit_freed(db, before + 1)?
+        assert db.all(tasks())?.len() == 0
+
+        let before = next_limit(db)?
+        db.transaction { tx => try {
+            let _: Task = insert(tx, "todos", NewTask { title: "before" })?
+            let start = std.sys.Clock.now()
+            assert try { db.all(tasks(), tier: .Remote, timeout_ms: 200)? } is .Err(Error { kind: .Interrupted, .. })
+            assert ms_since(start) >= 200 && ms_since(start) < 5_000
+            assert tx.one(tasks())? is .Some(_)
+            let _: Task = insert(tx, "todos", NewTask { title: "after" })?
+        } }?
+        assert_limit_freed(db, before + 1)?
+        assert titles(db, tasks().order_by(title().asc()))? == "after before"
+    }
+}

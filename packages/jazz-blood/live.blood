@@ -80,7 +80,8 @@ priv fn subscribe_json<R>(handle: std.ffi.Ptr<u8>, query: str) -> Live<R> needs 
 }
 
 /// The next change, or `.None` when none comes within `timeout_ms`.
-/// A failure ends the live query: later calls fail with `Closed`.
+/// Cancelling the task interrupts its wait with `Interrupted` and the live query goes on.
+/// Other failures end the live query: later calls fail with `Closed`.
 pub fn Live.next<R: std.Json>(live: Live<R>, timeout_ms: u64) -> Option<Delta<R>> fails { Error } {
     let timeout_ns = std.num.min(timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000
     match live.events.recv_timeout(timeout_ns) {
