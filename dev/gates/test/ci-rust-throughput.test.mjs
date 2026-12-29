@@ -1342,14 +1342,14 @@ test("CodSpeed caches the root-workspace Cargo target", () => {
   );
 });
 
-test("CodSpeed baselines every main merge and runs only for benchmark-labeled PRs", () => {
+test("CodSpeed baselines every main merge and runs once per benchmark label on PRs", () => {
   // Every main merge queues a CodSpeed run. Otherwise PR reports compare
   // against a stale main run and attribute intervening merges to the PR
   // (#3488).
   const document = parse(codspeedWorkflow);
   assert.deepEqual(document.on.push, { branches: ["main"] });
   assert.deepEqual(document.on.pull_request, {
-    types: ["labeled", "synchronize", "reopened"],
+    types: ["labeled"],
   });
   // One daily schedule, and it runs only the nightly suite (the nightly
   // extras, never a per-merge case). It is not a main baseline: merges still
@@ -1369,8 +1369,7 @@ test("CodSpeed baselines every main merge and runs only for benchmark-labeled PR
     assert.equal(job.env?.JAZZ_CODSPEED_SUITE, undefined, `${name} must not override the suite`);
   }
   // Every root job carries the label gate; dependent jobs inherit its skip.
-  const labelGate =
-    "github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')";
+  const labelGate = "github.event_name != 'pull_request' || github.event.label.name == 'benchmark'";
   const rootJobsAreGated = (jobs) => {
     for (const [name, job] of Object.entries(jobs)) {
       if (!job.needs) assert.equal(job.if, labelGate, `${name} must carry the label gate`);
@@ -1378,11 +1377,11 @@ test("CodSpeed baselines every main merge and runs only for benchmark-labeled PR
   };
   rootJobsAreGated(document.jobs);
   // Main runs share one group and are never cancelled mid-run, so a burst of
-  // merges coalesces to the running commit plus the latest. PR runs cancel
-  // superseded pushes. Nightly runs get a separate group, so a merge never
+  // merges coalesces to the running commit plus the latest. Adding the
+  // label again cancels the PR's run before. Nightly runs get a separate group, so a merge never
   // replaces a pending nightly run and a nightly run never holds up a merge.
   assert.deepEqual(document.concurrency, {
-    group: `codspeed-example-benchmarks-\${{ github.event.pull_request.number || github.ref }}\${{ ${nightly} && '-nightly' || '' }}`,
+    group: `codspeed-example-benchmarks-\${{ github.event.pull_request.number || github.ref }}\${{ ${nightly} && '-nightly' || '' }}\${{ github.event_name == 'pull_request' && github.event.label.name != 'benchmark' && '-other-label' || '' }}`,
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
   });
   assert.throws(() => {
@@ -1410,7 +1409,7 @@ test("CodSpeed baselines every main merge and runs only for benchmark-labeled PR
   assert.throws(() => {
     const unsafe = parse(
       codspeedWorkflow.replace(
-        "github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')",
+        "github.event_name != 'pull_request' || github.event.label.name == 'benchmark'",
         "true",
       ),
     );
@@ -1424,7 +1423,7 @@ test("CodSpeed measures route fan-out through BandChat's live-rooms case", () =>
   const measure = document.jobs["native-workloads-walltime"];
   assert.equal(
     plan.if,
-    "github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')",
+    "github.event_name != 'pull_request' || github.event.label.name == 'benchmark'",
   );
   assert.deepEqual(measure.needs, ["native-workloads-plan", "native-workloads-build"]);
   assert.equal(measure["runs-on"], "codspeed-macro");

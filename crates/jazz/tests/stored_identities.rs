@@ -955,7 +955,7 @@ fn a_pending_write_under_a_retyped_column_lands_where_the_authority_stores_it() 
             .with_migrations(vec![tasks(ColumnType::Boolean)], vec![retype]),
     ))
     .unwrap();
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     let doing = Value::Nullable(Some(Box::new(text("doing"))));
     block_on(client.insert(
         "tasks",

@@ -52,7 +52,9 @@ layers, WASM + NAPI + React Native bindings.
 - Before a perf trial, read `dev/benchmarks/rejected-experiments.md` and
   search PRs for the same mechanism.
 - Don't claim an end-to-end win from a local phase or fewer allocations.
-  Compare same-base CodSpeed runs (`benchmark` label).
+  Compare same-base CodSpeed runs. Adding the `benchmark` label to a PR starts
+  one run; later pushes don't. Add it once, after the review. To measure again,
+  remove it and add it again.
 
 ## Pull requests
 

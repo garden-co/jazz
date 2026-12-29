@@ -74,10 +74,15 @@ import type { AuthFailureReason } from "./auth-state.js";
 import { translateQuery } from "./query-adapter.js";
 import { resolveQueryOutputTable } from "./query-output-table.js";
 import { applyColumnTransforms, createRowTransformer, transformRow } from "./row-transformer.js";
+import { noticeSilence } from "./streaming-source.js";
 import {
   getOwnerPreparation,
+  limitTurns,
   ownerPreparation,
   runAfterPreparation,
+  SILENT_STREAM_TURN_MS,
+  takePreparationTurn,
+  type PreparationTurn,
   WritePreparation,
 } from "./write-preparation.js";
 import {
@@ -578,6 +583,7 @@ const FORWARDED_TO_SUCCESSOR = [
   "upgradeToLocalFirst",
   "deleteClientStorage",
   "storePendingUploads",
+  "uploadStoredWrites",
   "logout",
   "all",
   "allInternal",
@@ -1539,6 +1545,10 @@ type DbTransactionHandleBinding = {
   preparation: WritePreparation;
   committing?: boolean;
   begun: boolean;
+  /** Whether a write was asked for, staged or not yet. */
+  writes?: boolean;
+  /** Its place among the writes that wait, taken when a commit has to wait. */
+  turn?: PreparationTurn;
 };
 
 const dbTxHandleBindings = new WeakMap<Transaction, DbTransactionHandleBinding>();
@@ -1999,6 +2009,27 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     return this.requireBinding("table operation");
   }
 
+  /**
+   * Stage a write once the writes made before it are stored. After the commit
+   * was requested, that is in the commit's own place among them.
+   */
+  private stageInOrder<T>(client: JazzClient, stage: () => T | Promise<T>): T | Promise<T> {
+    const binding = this.requireBinding("write");
+    binding.writes = true;
+    return binding.preparation.run(() =>
+      binding.turn
+        ? binding.turn.started.then(() => client.retryAfterKey(stage) as T | Promise<T>)
+        : runAfterPreparation(client, stage),
+    );
+  }
+
+  /** What is written after the commit was requested is stored after this transaction. */
+  private takeTurn(binding: DbTransactionHandleBinding): void {
+    // A read still in flight may take any time: nobody else waits for it.
+    if (!binding.preparation.pending || this.pendingReads.size > 0) return;
+    binding.turn ??= takePreparationTurn(binding.ownerClient);
+  }
+
   private bindQuery<T>(query: QueryBuilder<T>): DbTransactionHandleBinding {
     return this.bindTable(query as unknown as TableProxy<T, never>);
   }
@@ -2077,11 +2108,13 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { ownerClient, openTransactionId, preparation } = binding;
     if (binding.committing) throw new Error("Transaction commit has already been requested.");
     if (preparation.pending || preparation.failed) binding.committing = true;
+    this.takeTurn(binding);
     let txId: Promise<TxId>;
     if (this.memberAddRefusal) {
       void this.rollback().catch(() => {});
       txId = Promise.reject(this.memberAddRefusal);
     } else {
+      // One that throws here is rolled back by its caller, which ends the turn.
       txId =
         preparation.pending || preparation.failed || this.pendingReads.size > 0
           ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
@@ -2092,6 +2125,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     this.committing = true;
     const finishCommit = () => {
       this.committing = false;
+      binding.turn?.end();
     };
     txId.then(finishCommit, finishCommit);
     if (this.kind === "serializable") {
@@ -2111,10 +2145,29 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    */
   async commitUnlessEmpty(): Promise<TransactionCommitHandle<TKind> | "empty"> {
     if (this.kind !== "mergeable") return this.commit();
-    const { ownerClient, openTransactionId, preparation } = this.requireBinding("commit");
+    const binding = this.requireBinding("commit");
+    const { ownerClient, openTransactionId, preparation } = binding;
+    // Still waiting to begin, and nothing in it needs that.
+    if (
+      !binding.begun &&
+      !binding.writes &&
+      !preparation.failed &&
+      !this.memberAddRefusal &&
+      this.pendingReads.size === 0
+    ) {
+      await this.rollback();
+      return "empty";
+    }
+    this.takeTurn(binding);
     // Staged, or this runtime can't tell: commit at once, as `commit` does
-    // (reads still in flight settle through the commit's `txId`).
-    if (ownerClient.hasStagedTransactionWrites(openTransactionId) !== false) return this.commit();
+    // (reads still in flight settle through the commit's `txId`). One that
+    // still waits to begin can't be told either, unless it asked for no write.
+    if (
+      (binding.begun || binding.writes) &&
+      ownerClient.hasStagedTransactionWrites(openTransactionId) !== false
+    ) {
+      return this.commit();
+    }
     // Nothing staged yet, but a write still being prepared may stage. Reads
     // stage nothing, so only preparations are waited for, and the
     // transaction takes no more operations meanwhile.
@@ -2146,7 +2199,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    * When using {@link Db.transaction}, throw an error inside the callback to roll back.
    */
   rollback(): Promise<boolean> {
-    const { ownerClient, openTransactionId, preparation, begun } = this.requireBinding("rollback");
+    const binding = this.requireBinding("rollback");
+    const { ownerClient, openTransactionId, preparation, begun } = binding;
+    binding.turn?.end();
     if (!begun) {
       preparation.cancelled = true;
       return Promise.resolve(true);
@@ -2214,6 +2269,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
     const stage = async () => {
+      // The stream may itself wait for something written after the commit.
+      const turn = dbTxHandleBindings.get(this)?.turn;
       const record = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(operation, record, table._schema, table._table);
       const branch =
@@ -2231,7 +2288,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
         table._table,
         values,
         column,
-        source,
+        turn ? noticeSilence(source, SILENT_STREAM_TURN_MS, () => turn.end()) : source,
         openTransactionId,
         normalized,
         session,
@@ -2240,9 +2297,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       );
     };
     return Promise.resolve(
-      preparation.run(() =>
-        runAfterPreparation(client, () => (preparation.cancelled ? undefined : stage())),
-      ),
+      this.stageInOrder(client, () => (preparation.cancelled ? undefined : stage())),
     ).then((staged) => {
       if (!staged) throw new Error("Transaction was rolled back before the stream was staged");
       this.noteWritten(table, staged.id);
@@ -2276,11 +2331,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
     // Not staged yet (waiting for preparation, or for its space's key): the
     // later staging reads `id`, so it commits the row returned here.
     if (!row && !id) id = reserveRowId();
@@ -2328,11 +2381,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
     return value!;
   }
 
@@ -2475,20 +2526,18 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       stage({});
       return;
     }
-    preparation.run(() =>
-      runAfterPreparation(ownerClient, () => {
-        if (preparation.cancelled) return;
-        let record: Record<string, unknown>;
-        try {
-          record = transformInputColumns(table, data);
-        } catch (error) {
-          preparation.failure = error;
-          throw error;
-        }
-        if (preparation.failed) throw preparation.failure;
-        stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
-      }),
-    );
+    this.stageInOrder(ownerClient, () => {
+      if (preparation.cancelled) return;
+      let record: Record<string, unknown>;
+      try {
+        record = transformInputColumns(table, data);
+      } catch (error) {
+        preparation.failure = error;
+        throw error;
+      }
+      if (preparation.failed) throw preparation.failure;
+      stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
+    });
   }
 
   /**
@@ -2516,11 +2565,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
   }
 
   /**
@@ -2708,6 +2755,17 @@ export class Db {
    */
   openClientFor(schema: WasmSchema): void {
     this.getClient(schema);
+  }
+
+  /** @internal Opens a store that may hold unsent writes, without failing if it can't. */
+  openStoredWrites(schema: WasmSchema): void {
+    this.clientSchema ??= schema;
+    this.connection.openStoredWrites(schema);
+  }
+
+  /** @internal Whether {@link openStoredWrites} couldn't open the store so far. */
+  storeUnopened(): boolean {
+    return this.connection.storeUnopened();
   }
 
   /**
@@ -4068,6 +4126,11 @@ export class Db {
    *
    * Local reads and writes can continue while disconnected. Call
    * {@link reconnect} to resume sync using the same Db instance.
+   *
+   * In the browser, this also takes the app's other tabs offline that share
+   * this Db's persistent store. As long as their shared worker keeps running,
+   * the last successful `disconnect()` or `reconnect()` in any of them counts
+   * for all.
    */
   async disconnect(): Promise<void> {
     if (this.stopping) {
@@ -4080,7 +4143,8 @@ export class Db {
 
   /**
    * Reconnect this Db to its configured Jazz sync server after
-   * {@link disconnect}.
+   * {@link disconnect}, and with it the browser tabs that share its
+   * persistent store, whichever of them disconnected.
    */
   async reconnect(): Promise<void> {
     // Sync recovery is safe before teardown starts; it must remain available
@@ -4784,6 +4848,39 @@ export class Db {
   }
 
   /**
+   * @internal Before a sign-out wipes this Db's store: open it if nothing
+   * did yet, and give the writes it holds, every tab's and earlier visits',
+   * up to `timeoutMs` to upload. Never rejects. Resolves how many the server
+   * still hasn't confirmed, or `undefined` if the store couldn't be read.
+   */
+  async uploadStoredWrites(timeoutMs: number): Promise<number | undefined> {
+    const deadline = Date.now() + timeoutMs;
+    const expired = Symbol("expired");
+    let left: number | undefined;
+    try {
+      const inWorker = this.connection.openStoreToUpload();
+      for (;;) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const inStore = await Promise.race([
+          inWorker ? this.connection.storePendingUploads() : 0,
+          new Promise<typeof expired>((resolve) => {
+            timer = setTimeout(() => resolve(expired), Math.max(0, deadline - Date.now()));
+          }),
+        ]).finally(() => clearTimeout(timer));
+        if (inStore === expired) return left;
+        const { link, pendingUploads } = this.getSyncStatus();
+        // A write of this tab may not have reached the store yet.
+        if (inStore !== undefined) left = Math.max(inStore, pendingUploads);
+        const stopped = link.state === "local-only" || (link.state === "offline" && !link.retrying);
+        if (left === 0 || (left !== undefined && stopped) || Date.now() >= deadline) return left;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    } catch {
+      return left;
+    }
+  }
+
+  /**
    * @internal Whether this Db still reads and writes: it isn't shutting down
    * or replaced, and its storage wasn't reset under it. A session whose
    * sign-out or sign-in failed keeps a usable Db rather than ending in error.
@@ -5484,6 +5581,7 @@ export class Db {
     // `next` from now on.
     const ownClient = this.getCurrentClient();
     const heldBack = ownClient ? getOwnerPreparation(ownClient)?.pending : undefined;
+    if (ownClient) limitTurns(ownClient);
     if (heldBack && this.clientSchema)
       void ownerPreparation(next.getClient(this.clientSchema)).run(() => heldBack);
     // Writes held behind a refused callback transaction: those made on

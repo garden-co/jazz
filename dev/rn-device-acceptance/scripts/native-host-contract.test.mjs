@@ -1175,7 +1175,16 @@ test("dispatch device workflow uses Blacksmith KVM while source jobs remain chea
     /android-device-acceptance:[\s\S]*runs-on: blacksmith-16vcpu-ubuntu-2404[\s\S]*Grant the runner user access to KVM[\s\S]*setfacl -m "u:\$\{USER\}:rw" \/dev\/kvm/,
   );
   assert.match(workflow, /android-source-scaffold:[\s\S]*runs-on: blacksmith-4vcpu-ubuntu-2404/);
-  assert.match(workflow, /ios-source-scaffold:[\s\S]*runs-on: blacksmith-6vcpu-macos-15/);
+  // Pull requests on GitHub's free machines, a release candidate on Blacksmith's.
+  const iosScaffold = workflow.slice(
+    workflow.indexOf("  ios-source-scaffold:"),
+    workflow.indexOf("  ios-simulator:"),
+  );
+  assert.ok(
+    iosScaffold.includes(
+      "runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-6vcpu-macos-15' }}\n",
+    ),
+  );
   assert.match(workflow, /\[\[ -r \/dev\/kvm && -w \/dev\/kvm \]\]/);
   assert.match(
     workflow,

@@ -1192,6 +1192,9 @@ impl JazzClient {
             }
             _ => JazzError::Storage(error.to_string()),
         })?;
+        // Its writes queue for a server from the start, connected or not.
+        crate::db::block_on(db.become_replica())
+            .map_err(|error| JazzError::Storage(error.to_string()))?;
         if let Some(session) = default_session.as_ref() {
             crate::db::block_on(
                 db.set_identity_claims(identity.author, session_claims_to_core_claims(session)?),
