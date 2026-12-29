@@ -245,7 +245,7 @@ fn without_app() -> (Db, u64) fails { Error } {
 }
 
 fn free_without_app(move db: Db) {
-    let Db { handle: _, tokens } = move db
+    let Db { handle: _, has_server: _, tokens } = move db
     match move tokens { .Some(t) => free_tokens(move t), .None => {} }
 }
 

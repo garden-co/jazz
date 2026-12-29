@@ -1,0 +1,106 @@
+/// Reading from a device and from the server.
+namespace jazz
+
+/// The read between the two numbered limits got its own, and Jazz has already freed it.
+fn assert_limit_freed(db: Db, before: u64) needs { Native, std.test.Asserts } fails { Error, std.Malformed, std.Overflow } {
+    assert next_limit(db)? == before + 2
+    let limit = SyncCall { call: "${before + 1}" }
+    match try { call(db.handle, "cancel", std.json.encode(limit))? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.kind == .Refused; assert e.message.contains("ended") }
+    }
+}
+
+@tag("relay")
+test "remote reads find a write on a fresh device and free their limits" {
+    provide { std.sys.Host, Native } {
+        let key = generate_device_key()?
+        let first = open_relay(.DeviceKey { key: key.clone() })?
+        defer first.close(0)?
+        let sent: Task = insert(first, "todos", NewTask { title: "second device" })?
+        first.wait_for_sync(10_000)?
+        let q = tasks().filter(title().eq("second device"))
+        for many in [true, false] {
+            let db = open_relay(.DeviceKey { key: key.clone() })?
+            defer db.close(0)?
+            assert db.all(q, tier: .Local)?.len() == 0
+            let before = next_limit(db)?
+            if many {
+                let rows = db.all(q, tier: .Remote)?
+                assert rows.len() == 1
+                assert rows[0].id == sent.id
+            } else {
+                let .Some(row) = db.one(q, tier: .Remote)? else { assert false; return }
+                assert row.id == sent.id
+            }
+            assert_limit_freed(db, before)?
+        }
+        let db = open_relay(.DeviceKey { key })?
+        defer db.close(0)?
+        let live = db.subscribe(q, tier: .Remote)?
+        defer live.close()
+        let first_change = change(live)?
+        assert first_change.reset
+        assert first_change.added.len() == 1
+        assert first_change.added[0].id == sent.id
+    }
+}
+
+test "remote reads offline time out, free their limits and leave unsent writes on the device" {
+    provide { std.sys.Host, Native } {
+        let db = open(fixture()?, Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key: generate_device_key()? } })?
+        defer db.close(0)?
+        let _: Task = insert(db, "todos", NewTask { title: "unsent" })?
+        assert db.all(tasks())?.len() == 1
+        assert db.one(tasks(), tier: .LocalFirst, timeout_ms: 0)? is .Some(_)
+        assert db.all(tasks(), tier: .Local)?.len() == 1
+        let before = next_limit(db)?
+        let start = std.sys.Clock.now()
+        assert try { db.one(tasks(), tier: .Remote, timeout_ms: 300)? } is .Err(Error { kind: .Interrupted, .. })
+        assert ms_since(start) >= 300
+        assert ms_since(start) < 5_000
+        assert_limit_freed(db, before)?
+        assert try { db.all(tasks(), tier: .Remote, timeout_ms: 0)? } is .Err(Error { kind: .Interrupted, .. })
+        let live = db.subscribe(tasks(), tier: .Remote)?
+        defer live.close()
+        assert live.next(100)? is .None
+        assert db.one(tasks())? is .Some(_)
+    }
+}
+
+test "remote reads require a server" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        match try { db.all(tasks(), tier: .Remote, timeout_ms: 500)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message.contains("server") }
+        }
+        match try { db.subscribe(tasks(), tier: .Remote)? } {
+            .Ok(live) => { live.close(); assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message.contains("server") }
+        }
+    }
+}
+
+@tag("relay")
+test "remote reads in a transaction find a write on a fresh device" {
+    provide { std.sys.Host, Native } {
+        let key = generate_device_key()?
+        let first = open_relay(.DeviceKey { key: key.clone() })?
+        defer first.close(0)?
+        let sent: Task = insert(first, "todos", NewTask { title: "in a transaction" })?
+        first.wait_for_sync(10_000)?
+        let db = open_relay(.DeviceKey { key })?
+        defer db.close(0)?
+        db.transaction { tx => try {
+            let q = tasks().filter(title().eq("in a transaction"))
+            assert tx.all(q, tier: .Local)?.len() == 0
+            let rows = tx.all(q, tier: .Remote)?
+            assert rows.len() == 1
+            assert rows[0].id == sent.id
+            let _: Task = insert(tx, "todos", NewTask { title: "staged" })?
+            assert tx.one(tasks().filter(title().eq("staged")), tier: .Remote)? is .Some(_)
+        } }?
+    }
+}

@@ -7,7 +7,7 @@ fn fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed 
 
 /// In memory, and without a server.
 fn open_local(app: str) -> Db needs { Native } fails { Error } {
-    Db { handle: native_open(std.json.encode(WireConfig { app: app.clone(), app_id: APP_ID, storage: "memory" }))? }
+    Db { has_server: false, handle: native_open(std.json.encode(WireConfig { app: app.clone(), app_id: APP_ID, storage: "memory" }))? }
 }
 
 const APP_ID: str = "0198c1f0-5a0e-7000-8000-000000000001"
