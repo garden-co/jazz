@@ -419,3 +419,116 @@ fn an_offline_worker_refuses_an_edit_to_a_table_switched_to_latest_only() {
         }
     }
 }
+
+/// Alice types on while a worker that lost its store connects. Her second
+/// edit was made on her first, which only the server has.
+///
+/// ```text
+/// Alice's tab ──first──► worker ✗ ──► server
+/// Alice's tab ──second, on the first──► new worker ··· its list ··· ──► server
+/// ```
+fn alice_types_on(notes: Notes, wait: Duration) -> Net {
+    let mut net = Net::new(notes);
+    write(
+        &net.alice,
+        net.row,
+        &notes.text(["one alice", "two", "three", "four"]),
+    );
+    block_on(net.alice.tick()).unwrap();
+    pump(&[&net.worker, &net.server]);
+    write(
+        &net.alice,
+        net.row,
+        &notes.text(["one alice", "two alice", "three", "four"]),
+    );
+    net.worker_offline();
+    pump(&[&net.alice, &net.worker]);
+    assert_eq!(net.alice.pending_upload_count(), 1, "{notes:?}");
+    net.lose_the_worker(4);
+    net.worker.set_base_wait_for_test(wait);
+    net.links.push(connect(&net.alice, &net.worker));
+    net.sync();
+    net
+}
+
+/// Her second edit waits until the new worker has heard from the server, and
+/// a third behind it: both land in order, and count as not uploaded until
+/// then. In a table that keeps only the latest version both are refused.
+#[test]
+fn an_edit_on_the_tab_s_own_waits_for_the_server_s_list() {
+    for notes in [Notes::Merged, Notes::Long, Notes::LatestOnly] {
+        let mut net = alice_types_on(notes, Duration::from_secs(600));
+        let third = notes.text(["one alice", "two alice", "three alice", "four"]);
+        write(&net.alice, net.row, &third);
+        net.sync();
+        assert_eq!(net.alice.pending_upload_count(), 2, "{notes:?}");
+        assert_eq!(net.worker.pending_upload_count(), 0, "{notes:?}: held");
+        assert_eq!(told(&net.alice), 0, "{notes:?}");
+
+        net.worker_online();
+        net.sync();
+        let (end, refused) = match notes {
+            Notes::LatestOnly => (notes.text(["one alice", "two", "three", "four"]), 2),
+            _ => (third, 0),
+        };
+        assert_eq!(told(&net.alice), refused, "{notes:?}");
+        assert_eq!(net.alice.pending_upload_count(), 0, "{notes:?}");
+        for db in [&net.server, &net.worker, &net.alice] {
+            assert!(body(db) == end, "{notes:?}");
+        }
+    }
+}
+
+/// The worker sends the edit on in the same tick that brings it the server's
+/// list: nothing else wakes it before the wait is over.
+#[test]
+fn an_edit_that_waited_goes_up_with_the_server_s_list() {
+    let mut net = alice_types_on(Notes::Merged, Duration::from_secs(600));
+    net.worker_online();
+    for db in [&net.worker, &net.server, &net.worker, &net.server] {
+        block_on(db.tick()).unwrap();
+    }
+    let end = net.notes.text(["one alice", "two alice", "three", "four"]);
+    assert_eq!(body(&net.server), end);
+}
+
+/// Alice's tab loses the worker during the wait. Her edit still counts as not
+/// uploaded, and lands once she is back.
+#[test]
+fn an_edit_that_waits_is_not_lost_with_its_link() {
+    let mut net = alice_types_on(Notes::Merged, Duration::from_secs(600));
+    let link = net.links.pop().unwrap();
+    assert!(net.alice.detach_connection(&link));
+    net.worker_online();
+    net.sync();
+    assert_eq!(net.alice.pending_upload_count(), 1);
+    assert_eq!(told(&net.alice), 0);
+
+    net.links.push(connect(&net.alice, &net.worker));
+    net.sync();
+    assert_eq!(net.alice.pending_upload_count(), 0);
+    assert_eq!(told(&net.alice), 0);
+    let end = net.notes.text(["one alice", "two alice", "three", "four"]);
+    assert_eq!(body(&net.server), end);
+}
+
+/// A worker that stays offline refuses her edit once the wait is over; one
+/// that has no server at all does so at once.
+#[test]
+fn an_edit_on_the_tab_s_own_waits_no_longer_than_it_helps() {
+    let net = alice_types_on(Notes::Merged, WAIT);
+    assert_eq!(told(&net.alice), 0, "it waits");
+    std::thread::sleep(2 * WAIT);
+    net.sync();
+    assert_eq!(told(&net.alice), 1);
+    assert_eq!(net.alice.pending_upload_count(), 0);
+
+    let mut net = alice_types_on(Notes::Merged, Duration::from_secs(600));
+    assert_eq!(told(&net.alice), 0, "it waits");
+    net.lose_the_worker(5);
+    net.worker.set_base_wait_for_test(Duration::from_secs(600));
+    block_on(net.worker.set_remote_link_hint(RemoteLinkHint::NoServer));
+    net.links.push(connect(&net.alice, &net.worker));
+    net.sync();
+    assert_eq!(told(&net.alice), 1, "at once");
+}

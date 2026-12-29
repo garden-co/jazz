@@ -382,7 +382,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The session's commit `base` names, with its writer's node: `sender`'s
     /// own, or another session's. `None` for a version or a commit of this
     /// relay's own.
-    fn session_commit(&self, sender: ([u8; 16], u64), base: &WireBase) -> Option<([u8; 16], u64)> {
+    pub(super) fn session_commit(
+        &self,
+        sender: ([u8; 16], u64),
+        base: &WireBase,
+    ) -> Option<([u8; 16], u64)> {
         match base.on {
             BuiltOn::Own { back } => Some((sender.0, sender.1.checked_sub(back)?)),
             BuiltOn::Commit { node, tx } if node != *self.identity.node.as_bytes() => {

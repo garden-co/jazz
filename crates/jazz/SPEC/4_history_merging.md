@@ -703,11 +703,13 @@ base on a commit the relay rejected rejects the write there
 reached the relay (its store came back without it) may still come: that
 session sends its unanswered commits again once it connects. So the relay holds
 the commit built on it, and what its session sent after it (§8.2.1), for up to
-5 seconds, once per node the session names.
+5 seconds, once per node the session names. A base on one of the
+session's own commits that the relay does not know waits as long at most, for
+the upstream's catalogue on a live connection (below); not in a relay that has
+no server.
 
-What became of a commit the relay does not know, after that wait or at once
-for one of the session's own, only the upstream can tell: it may have landed
-before the relay lost its store. So the relay leaves that base as the session
+What became of a commit the relay does not know, only the upstream can tell:
+it may have landed before the relay lost its store. So the relay leaves that base as the session
 named it, and uploads the write without applying it, as it does one whose rows
 it lacks (§8.2). It refuses the write instead (`predecessor_rejected`) from a
 session of another identity than its own, and where Core would take any base,
