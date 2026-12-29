@@ -46,6 +46,27 @@ the library from. Blood asks you to allow two things:
 - `allow_callbacks`, for a Git dependency, because Jazz calls two functions of the package: one with
   changes, and one to ask for a token.
 
+Pin the compiler, and lock the package:
+
+```bash
+blood toolchain use 0.0.26    # pins Blood 0.0.26
+blood pkg lock                # fetches the jazz package and writes package.lock
+```
+
+The first command writes `toolchain: "0.0.26"` in your `workspace.blood`, or in your `package.blood`
+if you have no workspace. In a workspace, Blood refuses it in `package.blood`.
+
+`blood build` stops until a Git dependency is locked. Commit `package.lock`: it pins the exact commit
+and contents. When you change the tag, run `blood pkg lock` again.
+
+Once you have [the bindings](#generate-the-bindings) and a `main`, build or run your app by its
+`entry`. These lines are for the example app, whose `key` command prints a new device key:
+
+```bash
+blood build todo.main -o ./todo && ./todo key
+blood run todo.main -- key
+```
+
 ## Generate the bindings
 
 Write your app's schema and permissions in TypeScript, in a `schema.ts` beside your `package.blood`.
