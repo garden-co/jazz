@@ -1521,6 +1521,18 @@ test("React Native artifact builds are explicit same-repository label opt-ins", 
   }, /label removal/);
 });
 
+test("the stack-sensitive tests run nightly with third-party code unoptimised", () => {
+  const { jobs } = parse(nightlyWorkflow);
+  const job = jobs["unoptimised-stack"];
+  assert.equal(job.steps.at(-1).run, "dev/gates/unoptimised-stack-tests.sh");
+  assert.ok(jobs.report.needs.includes("unoptimised-stack"), "a failure opens an issue");
+  const setup = job.steps.find(({ uses }) => uses === "./.github/actions/setup-blacksmith");
+  assert.equal(setup.with["rust-cache"], "false", "it saves no build cache");
+  assert.equal(setup.with["sccache-s3"], false, "it does not use the shared compile cache");
+  const script = fs.readFileSync(path.join(root, "dev/gates/unoptimised-stack-tests.sh"), "utf8");
+  assert.ok(script.includes(`--config 'profile.dev.package."*".opt-level=0'`));
+});
+
 test("at most two full runs of ordinary branches go at a time, and nothing else waits", () => {
   const { concurrency, jobs } = parse(workflow);
   const limit = jobs.untrusted.concurrency;
