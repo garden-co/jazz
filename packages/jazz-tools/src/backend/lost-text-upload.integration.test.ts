@@ -205,7 +205,7 @@ describe("a waiting write whose long text the store no longer holds", () => {
       const copied = copies.map(([id]) => id).sort();
       const news = [...local].filter(([, row]) => row.title.startsWith("new ")).map(([id]) => id);
       expect(copied).toEqual([id, renamed, dropped, restored, ...news].sort());
-      expect(waiting?.toSorted()).toEqual(copied);
+      expect([...(waiting ?? [])].sort()).toEqual(copied);
       await device.close();
       await rm(folder, { recursive: true });
 
