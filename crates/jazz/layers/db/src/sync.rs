@@ -3255,8 +3255,9 @@ pub(crate) struct Relayed {
 }
 
 /// A session's commit a relay uploads: (session, the commit's id, the rows
-/// it wrote).
-type RelayedFate = (usize, TxId, Vec<(String, RowUuid, Vec<u8>)>);
+/// it wrote, the rows the session wrote over a version of its own while the
+/// relay held none, which the relay wrote no version of).
+type RelayedFate = (usize, TxId, Vec<RowKey>, Vec<RowKey>);
 
 /// As a relay: a session's Global `Fate` held back while the position its
 /// commit landed at is past what this relay knows (its `known`), with
@@ -9706,7 +9707,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// authority's inference missed a difference, such as a stamp by
     /// another author), this store has no image of it as the upstream
     /// names it (written under another schema version, or its catalogue
-    /// changed since), or it lacks the row's create stamp. Changes nothing.
+    /// changed since), it lacks the row's create stamp, or it wrote no
+    /// version of the row at all. Changes nothing.
     async fn as_written_images(
         &self,
         tx: u64,
@@ -9723,21 +9725,25 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 let Some(pending) = queue.get(tx) else {
                     return Ok((images, whole));
                 };
-                let row = pending
-                    .ops
-                    .get(written.op as usize)
-                    .and_then(StagedOp::row)
-                    .and_then(|row| {
-                        pending
-                            .rows
-                            .iter()
-                            .find(|(_, r, key)| *r == row && *key == written.key)
-                    });
-                let Some((table, row, key)) = row else {
+                let op = pending.ops.get(written.op as usize);
+                let Some((op, row)) = op.and_then(|op| Some((op, op.row()?))) else {
                     return Err(unsupported(format!(
                         "fate of commit {tx} holds a row of op {} it did not write",
                         written.op
                     )));
+                };
+                let mut rows = pending.rows.iter();
+                let Some((table, row, key)) =
+                    rows.find(|(_, r, key)| *r == row && *key == written.key)
+                else {
+                    // This store no longer held the row when it relayed the
+                    // write, so it wrote no version of it.
+                    whole.push((
+                        op.table().to_owned(),
+                        *row.0.as_bytes(),
+                        written.key.clone(),
+                    ));
+                    continue;
                 };
                 let entry = match &pending.expected {
                     Some(expected) => {
@@ -16140,7 +16146,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             client.relay_ready = true;
                             let fate = client.fates.get(&tx).cloned().unwrap_or(Ok(()));
                             let known = client.known;
-                            for (index, session_id, rows) in relayed {
+                            for (index, session_id, mut rows, unheld) in relayed {
+                                // The session drops its own versions of these,
+                                // or gets the row as it now is.
+                                if accepted {
+                                    rows.extend(unheld);
+                                }
                                 let mut sessions = inner.sessions.borrow_mut();
                                 let Some(session) = sessions.get_mut(index).filter(|s| s.open)
                                 else {
@@ -17080,7 +17091,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         });
         let mut queue = client.pending.borrow_mut();
         for sessions in queue.relayed_fates.values_mut() {
-            sessions.retain(|(session, _, _)| *session != index);
+            sessions.retain(|(session, ..)| *session != index);
         }
         queue
             .relayed_fates
@@ -19186,6 +19197,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     let current = inner.current_image(&table, row, &key).await?;
                     let can = current.is_some()
                         && readable(inner, &policies, &table, row, &key, policy).await?;
+                    // A joined row deleted since supports nothing, so it's
+                    // forgotten. A restore keeps it again, as it joins.
+                    if current.as_ref().is_some_and(|found| found.deleted) {
+                        held_rows.forget_joined(&table, row, &key);
+                    }
                     if held_rows.recheck(&table, row, &key, can) {
                         // A row deleted while it was out of the list stays
                         // out; a restore brings it back.
@@ -19288,6 +19304,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         watch.deleted(row_key);
                     }
                 }
+                // The written rows a live read of the session's held until now,
+                // readable as far as the client was told: it still has them.
+                let mut listed: HashSet<RowKey> = HashSet::new();
                 for ((table, row, key), keys) in &written_keys {
                     // Merge rows travel only over a link that takes part in
                     // encrypted text merges.
@@ -19331,6 +19350,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .of(table)
                             .and_then(|rows| rows.get(&(*row, key.clone())))
                             .is_some_and(|(can, _)| !can);
+                        if !hidden
+                            && !unreadable.contains(&known)
+                            && watch.contains(&id_watch(table, *row.0.as_bytes()))
+                        {
+                            listed.insert(known.clone());
+                        }
                         // Whether the row exists undeleted, and its image if
                         // the reader may read it, once judged here.
                         let mut image = None;
@@ -20123,8 +20148,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // The client's write-only rows: written by this tick's accepted
                 // commits, unreadable to it now, still at one of those commits'
                 // own confirmed versions, unreadable to it (or absent) both just
-                // before and just after each of them, and in a table none of its
-                // live reads reads. Its writes took no read access away, nor did
+                // before and just after each of them, in a table none of its live
+                // reads reads, and, if one deleted it, made by one of them too
+                // (see `deletes_older`). Its writes took no read access away, nor did
                 // anything since, and no live result of its stops matching the
                 // authority's for it (INV-SYNC-14): it keeps the exact versions
                 // it wrote, as a cold copy, rather than an eviction. Any other
@@ -20174,7 +20200,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         if !own || readable(inner, &policies, &table, row, &key, policy).await? {
                             continue;
                         }
-                        for at in ats {
+                        for &at in &ats {
                             let before = Pos::at(at.seq.saturating_sub(1));
                             for cut in [before, at] {
                                 if readable_version(inner, &policies, &table, row, &key, cut, policy)
@@ -20183,6 +20209,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     continue 'rows;
                                 }
                             }
+                        }
+                        // A row it deleted goes like any row it lost, unless
+                        // these commits made it too: a relay they came
+                        // through may have let go of it before the delete,
+                        // and holds no version to confirm.
+                        if inner.deletes_older(&table, row, &key, &ats).await? {
+                            continue;
                         }
                         write_only.insert((table, row, key));
                     }
@@ -20415,6 +20448,62 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if !superseded_rows.is_empty() {
                     echoes.retain(|e| {
                         !superseded_rows.contains(&(e.table.clone(), e.row, e.key.clone()))
+                    });
+                }
+                // The store a deletion came through may have dropped the row. So a
+                // deletion ships whole to a writer who could read what it
+                // deleted, just before it and now; any other is evicted. As
+                // written stay a row its own commit made, and one a live read of
+                // the session's holds, so that a usual delete costs no more.
+                if policy.is_some() && inner.authority.get() {
+                    let deletions: HashSet<(&str, [u8; 16], &[u8], Pos)> = images
+                        .iter()
+                        .filter(|image| image.deleted)
+                        .map(|image| (&*image.table, image.id, &*image.key, image.at))
+                        .collect();
+                    let mut whole: HashSet<(RowKey, Pos)> = HashSet::new();
+                    for echo in echoes.iter().filter(|echo| accepted_fates.contains(&echo.id)) {
+                        let (table, row, key) = (&*echo.table, echo.row, &*echo.key);
+                        let copy = (table.to_owned(), row, key.to_vec());
+                        if !deletions.contains(&(table, *row.0.as_bytes(), key, echo.at))
+                            || write_only.contains(&copy)
+                        {
+                            continue;
+                        }
+                        // The watch is on the id: it tells of this copy only
+                        // where the row has no other.
+                        if listed.contains(&copy)
+                            && (key.is_empty()
+                                || inner
+                                    .images_where(table, false, "id = ?1", &[&row.0.as_bytes().to_vec()])
+                                    .await?
+                                    .len()
+                                    == 1)
+                        {
+                            continue;
+                        }
+                        let before = Pos::at(echo.at.seq.saturating_sub(1));
+                        if !readable_version(inner, &policies, table, row, key, before, policy)
+                            .await?
+                        {
+                            if !inner.deletes_older(table, row, key, &[echo.at]).await? {
+                                continue;
+                            }
+                            evictions.push(SyncMessage::AccessLost {
+                                table: copy.0.clone(),
+                                id: *row.0.as_bytes(),
+                                key: copy.2.clone(),
+                                hidden: masks
+                                    .iter()
+                                    .chain(&opening_masks)
+                                    .any(|(_, mask)| mask.table == table && mask.head == key),
+                            });
+                        }
+                        whole.insert((copy, echo.at));
+                    }
+                    echoes.retain(|echo| {
+                        let copy = (echo.table.clone(), echo.row, echo.key.clone());
+                        !whole.contains(&(copy, echo.at))
                     });
                 }
                 // An eviction is the row's state as of now, after every event
@@ -20722,7 +20811,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .borrow()
                         .relayed_fates
                         .iter()
-                        .filter(|(_, sessions)| sessions.iter().any(|(s, _, _)| *s == index))
+                        .filter(|(_, sessions)| sessions.iter().any(|(s, ..)| *s == index))
                         .map(|(seq, _)| *seq)
                         .collect()
                 });
@@ -22437,6 +22526,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .unwrap_or(inner.owner_version.get()),
                     )
                 };
+                let mut built_on: Vec<RowKey> = Vec::new();
+                if self.inner.without_overlay().client().is_some() {
+                    for op in &ops {
+                        let (table, row) = (op.write.table(), RowUuid::from_bytes(op.write.row()));
+                        built_on.extend(
+                            (op.bases.iter()).map(|base| (table.to_owned(), row, base.key.clone())),
+                        );
+                    }
+                }
                 let decided = (async {
                     Ok(match known {
                         // A resend's writer may not hold what the commit made of
@@ -22636,6 +22734,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .is_some_and(|c| c.pending.borrow().contains(*tx))
                     });
                 if let Some(local) = upload {
+                    built_on.retain(|row| !rows.contains(row));
                     let client = &mut *inner.client_mut().expect("client");
                     client
                         .pending
@@ -22643,7 +22742,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         .relayed_fates
                         .entry(local)
                         .or_default()
-                        .push((index, id, rows));
+                        .push((index, id, rows, built_on));
                     inner.push_durability_ack(index, SyncMessage::Stored { id });
                 } else {
                     // A replica's own last word (it has no server) orders
@@ -24053,6 +24152,64 @@ fn commit_who(policy: Option<AuthorSubject>, acting: &Acting) -> Result<Who, Err
 pub(super) fn fresh_advice_base() -> u64 {
     let (high, _) = uuid::Uuid::new_v4().as_u64_pair();
     (high >> 13) | 1
+}
+
+impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Whether one of the versions of `row` at `ats` deleted it, and the row
+    /// is older than all of them.
+    async fn deletes_older(
+        &self,
+        table: &str,
+        row: RowUuid,
+        key: &[u8],
+        ats: &[Pos],
+    ) -> Result<bool, Error> {
+        let of = |from: String| {
+            format!(
+                "SELECT _clock AS at, _state AS state FROM {} \
+                 WHERE id = ?1 AND _branch = ?2 AND _clock >= 0",
+                quote(&from)
+            )
+        };
+        let versions = format!(
+            "SELECT at, state FROM ({} UNION ALL {})",
+            of(format!("{table}__h")),
+            of(table.to_owned())
+        );
+        let id = row.0.as_bytes().to_vec();
+        let mut deleted = false;
+        for at in ats {
+            let state: Option<i64> = self
+                .conn
+                .cached_row(
+                    &format!("SELECT state FROM ({versions}) WHERE at = ?3 LIMIT 1"),
+                    crate::storage::params![id, key, at.t()],
+                    |r| r.get(0),
+                )
+                .await
+                .optional()
+                .map_err(storage)?;
+            deleted |= state.is_some_and(|state| state & STATE_DELETED != 0);
+        }
+        if !deleted {
+            return Ok(false);
+        }
+        // The oldest version kept: a deletion made no row, so what it
+        // deleted was there before.
+        let first: Option<(i64, i64)> = self
+            .conn
+            .cached_row(
+                &format!("{versions} ORDER BY at LIMIT 1"),
+                crate::storage::params![id, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        Ok(first.is_none_or(|(at, state)| {
+            state & STATE_DELETED != 0 || !ats.contains(&Pos::from_t(at))
+        }))
+    }
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {

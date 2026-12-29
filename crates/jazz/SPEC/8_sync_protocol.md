@@ -554,7 +554,12 @@ only if all of these hold:
    as its rows and then its fates: the writer never shows or builds on the value as sent
    of a cell its own commit left pending (`INV-E2EE-MERGE-3`), and needs no
    `ResendWhole`.
-3. The version is still the row's current one when fan-out ships the
+3. The version is not a deletion of a row that was there before the commit,
+   unless a live read of the session's holds the row: the store it came
+   through may otherwise hold the row no more. The global authority ships
+   such a deletion to a writer who may read the row now and could just before
+   the commit, and evicts it from any other (`AccessLost`).
+4. The version is still the row's current one when fan-out ships the
    session's rows.
    The writer checks the inference on every such row: each carries the
    authority's 16-byte digest of its version (everything but its seq and the
@@ -925,9 +930,11 @@ just after each of its commits of one server tick (it may not have existed),
 the row is still at the version those commits made, and none of the
 session's live reads reads its table, the global authority's fate confirms
 each of those versions as written (a write-only insert, and a delete or
-restore after it). The replica keeps them as a cold copy until a covering
-read reconciles it.[^write-only-own-rows] A version another writer superseded it with, a row a
-live read covers, or a commit a relay accepted for its session (other than
+restore sent with it). The replica keeps them as a cold copy until a covering
+read reconciles it.[^write-only-own-rows] A row those commits deleted
+stays only if they made it too: any other row the reader deleted and may not
+read is evicted, and its fate does not name it. A
+version another writer superseded it with, a row a live read covers, or a commit a relay accepted for its session (other than
 the writer's own store, which serves its sessions what it holds) reconciles
 as any other written row. A refused commit takes no access away: its rows
 ship again only where the reader may read them, and a cold copy of a row the
@@ -953,6 +960,11 @@ boundary; eviction keeps the replica coherent, not secret.
     keep, and reconciles to the authority's version. No live read of the
     writer reads its table: a live result must match what the authority
     would send it (`INV-SYNC-14`), so a covered row reconciles as any other.
+    Made by the same commits, if deleted: a relay the writer goes through may
+    have let go of a row the writer may not read, while the writer still holds
+    it, so a fate naming a version of it would name one the relay does not
+    have. The server cannot tell such a link from a client's own, so a client
+    drops its copy as well, and can no longer restore the row.
 
 `CheckAllowed { id, action, acting }` asks whether the session would be
 allowed an action now, without writing; `CheckAllowedResult { id, result }`

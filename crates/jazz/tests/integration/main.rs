@@ -375,6 +375,8 @@ mod sync_sessions;
 mod sync_support;
 #[path = "../sync_support_access.rs"]
 mod sync_support_access;
+#[path = "../sync_unread_delete.rs"]
+mod sync_unread_delete;
 #[path = "../sync_untrusted_clients.rs"]
 mod sync_untrusted_clients;
 #[path = "../sync_wire_corpus.rs"]
@@ -433,3 +435,6 @@ mod transaction_read_prefix;
 
 #[path = "../listed_view_required_relations.rs"]
 mod listed_view_required_relations;
+
+#[path = "../relayed_writes_of_unheld_rows.rs"]
+mod relayed_writes_of_unheld_rows;
