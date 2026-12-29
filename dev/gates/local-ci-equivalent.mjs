@@ -62,6 +62,7 @@ export const ciPartitionJobs = Object.freeze({
   "crates-package": "test-crates-package",
   go: "test-go",
   "go-ts-backend": "test-go-ts-backend",
+  blood: "test-blood",
   kotlin: "test-kotlin",
   "kotlin-android": "test-kotlin-android",
   "kotlin-android-emulator": "test-kotlin-android-emulator",
@@ -614,6 +615,9 @@ export const ciPartitions = Object.freeze({
   // The Go bindings and the StagePlan Go example (installs Go when the
   // image has none), against jazz-tools' Rust server.
   go: Object.freeze([command("Go bindings", "bash", ["dev/gates/go-bindings.sh"])]),
+  // packages/jazz-blood with the pinned Blood compiler (downloaded when not on
+  // PATH), against jazz-tools' Rust server.
+  blood: Object.freeze([command("Blood bindings", "bash", ["dev/gates/blood-bindings.sh"])]),
   // go-cli's suite again against StagePlan's main backend in TypeScript
   // (createJazz), which needs the NAPI/WASM pair and a jazz-tools build. Its
   // own partition and job so that build runs beside the go partition rather

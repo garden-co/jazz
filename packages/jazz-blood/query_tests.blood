@@ -1,0 +1,95 @@
+/// Reads through row types shaped like the generated ones.
+namespace jazz
+
+@derive(std.Json)
+struct Task { id: str, title: str, done: bool, rank: f64, note: Option<str> }
+
+@derive(std.Json)
+struct NewTask {
+    title: str
+    done: bool = false
+    rank: f64 = 0.0
+    @std.Json(omit_empty) note: Option<str> = .None
+}
+
+fn title() -> Column<Task, str> { Column.new("title") }
+fn done() -> Column<Task, bool> { Column.new("done") }
+fn rank() -> Column<Task, f64> { Column.new("rank") }
+fn note() -> Column<Task, str> { Column.new("note") }
+fn tasks() -> Query<Task> { Query.new("todos") }
+
+/// Four rows, inserted out of order.
+fn seed(db: Db) needs { Native } fails { Error } {
+    let _: Task = insert(db, "todos", NewTask { title: "bread", rank: 2.0 })?
+    let _: Task = insert(db, "todos", NewTask { title: "apples", done: true, rank: 3.0 })?
+    let _: Task = insert(db, "todos", NewTask { title: "dates", rank: 4.0, note: .Some("ripe") })?
+    let _: Task = insert(db, "todos", NewTask { title: "cheese", done: true, rank: 1.0 })?
+}
+
+/// The titles the query finds, in the order it gives them.
+fn titles(db: Db, q: Query<Task>) -> str needs { Native } fails { Error } {
+    let found: Vec<str> = []
+    for task in db.all(q)? { found.push(task.title.clone()) }
+    std.text.join(found, " ")
+}
+
+test "a query is the JSON Jazz reads" {
+    assert query_json(tasks()) == r#"{"table":"todos"}"#
+    let q = tasks().filter(done().eq(false)).filter(note().is_null()).order_by(rank().desc()).limit(2).offset(1)
+    assert query_json(q) == r#"{"table":"todos","where":[{"column":"done","op":"eq","value":false},{"column":"note","op":"isNull"}],"orderBy":[{"column":"rank","direction":"desc"}],"limit":2,"offset":1}"#
+}
+
+test "each filter keeps the rows it names" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        seed(db)?
+        assert titles(db, tasks().filter(done().eq(true)).order_by(title().asc()))? == "apples cheese"
+        assert titles(db, tasks().filter(done().ne(true)).order_by(title().asc()))? == "bread dates"
+        assert titles(db, tasks().filter(rank().lt(2.0)).order_by(title().asc()))? == "cheese"
+        assert titles(db, tasks().filter(rank().lte(2.0)).order_by(title().asc()))? == "bread cheese"
+        assert titles(db, tasks().filter(rank().gt(3.0)).order_by(title().asc()))? == "dates"
+        assert titles(db, tasks().filter(rank().gte(3.0)).order_by(title().asc()))? == "apples dates"
+        assert titles(db, tasks().filter(title().contains("ea")).order_by(title().asc()))? == "bread"
+        assert titles(db, tasks().filter(note().is_not_null()))? == "dates"
+        assert titles(db, tasks().filter(note().is_null()).order_by(title().asc()))? == "apples bread cheese"
+        // Two filters must both hold.
+        assert titles(db, tasks().filter(done().eq(true)).filter(rank().gt(1.0)))? == "apples"
+    }
+}
+
+test "a filter's text is quoted, whatever it holds" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let hostile = "a\"}],\"limit\":0,\"x\":\"\\"
+        let _: Task = insert(db, "todos", NewTask { title: hostile.clone() })?
+        assert titles(db, tasks().filter(title().eq(hostile.clone())))? == hostile
+    }
+}
+
+test "rows come in the order, limit and offset asked for" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        seed(db)?
+        assert titles(db, tasks().order_by(rank().asc()))? == "cheese bread apples dates"
+        assert titles(db, tasks().order_by(rank().desc()))? == "dates apples bread cheese"
+        assert titles(db, tasks().order_by(done().asc()).order_by(rank().desc()))? == "dates bread apples cheese"
+        assert titles(db, tasks().order_by(rank().asc()).limit(2))? == "cheese bread"
+        assert titles(db, tasks().order_by(rank().asc()).offset(3))? == "dates"
+        assert titles(db, tasks().order_by(rank().asc()).limit(2).offset(1))? == "bread apples"
+    }
+}
+
+test "one gives the first row, or none" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        assert db.one(tasks())? is .None
+        seed(db)?
+        let first = db.one(tasks().order_by(rank().desc()))?
+        let .Some(task) = first else { assert false; return }
+        assert task.title == "dates"
+    }
+}
