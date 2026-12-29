@@ -915,6 +915,15 @@ pub(crate) async fn admitted<Driver: SqlConnection + Send>(
                 format!("schema of version {version:?} no longer compiles: {error}"),
             )
         })?;
+        if schema.version_id_with_sharding_rules() == Some(version) {
+            return Err(Error::new(
+                ErrorCode::Storage,
+                "this store was created by a preview build of Jazz with sharding rules, and this \
+                 release cannot open it. Nothing in it was changed. On a server, recreate the \
+                 store; on a device, clear its local data (`deleteClientStorage()`), which also \
+                 deletes changes the device has not synced",
+            ));
+        }
         if schema.version_id() != version {
             return Err(Error::new(
                 ErrorCode::Storage,

@@ -307,6 +307,8 @@ mod session_write_checks;
 mod session_write_claims;
 #[path = "../shard_role.rs"]
 mod shard_role;
+#[path = "../sharding_version_ids.rs"]
+mod sharding_version_ids;
 #[path = "../shared_sqlite.rs"]
 mod shared_sqlite;
 #[path = "../sibling_builds.rs"]
