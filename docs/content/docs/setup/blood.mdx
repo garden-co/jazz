@@ -81,6 +81,10 @@ schema.
   those names, and Blood keeps `main` for programs;
 - two names that become the same name in Blood, such as `dueAt` and `due_at`.
 
+A Blood workspace can hold only one Jazz app. All generated bindings use the namespace `jazzapp`, so
+two apps in one workspace fail to compile with `duplicate_definition`. Give each app its own
+`workspace.blood`, and don't list the apps in a shared one.
+
 ## Open the app as an end user
 
 Set `app_id` to your backend's app id: the `appId` you give `remote({ url, appId })`, or
