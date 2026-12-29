@@ -285,3 +285,19 @@ test "a missing text from Jazz is an error, and a callback without its listener 
     on_event(ctx, .None, .None)
     assert events.len() == 1
 }
+
+test "a live query follows only the rows its query finds" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let done: Column<Todo, bool> = Column.new("done")
+        let live = db.subscribe(Query.new<Todo>("todos").filter(done.eq(false)))?
+        defer live.close()
+        assert change(live)?.reset
+        let _ = call(db.handle, "insert", r#"{"table":"todos","row":{"title":"old","done":true,"rank":1}}"#)?
+        let milk: Todo = decode(call(db.handle, "insert", MILK)?)?
+        let delta = change(live)?
+        assert delta.added.len() == 1
+        assert delta.added[0].id == milk.id
+    }
+}
