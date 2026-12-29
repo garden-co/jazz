@@ -85,3 +85,25 @@ test "a row type that doesn't match what was stored is a decode error" {
         }
     }
 }
+
+/// A sample with a `score`, the one column of its table that can be null.
+@derive(std.Json)
+struct NewScored { count: BigInt, at: Timestamp, data: Bytes, extra: Json, score: f64 }
+
+test "a NaN is stored as null in a nullable column, and refused in a required one" {
+    provide { std.sys.Host, Native } {
+        let nan: f64 = 0.0 / 0.0
+        let types = open_local(types_fixture()?)?
+        defer types.close(0)?
+        let made: Sample = insert(types, "samples", NewScored { count: BigInt { value: 1 }, at: Timestamp { ms: 0 }, data: Bytes { data: [] }, extra: Json.parse("{}")?, score: nan })?
+        assert made.score is .None
+
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        match try { let _: Task = insert(db, "todos", NewTask { title: "milk", rank: nan })? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message.contains("rank") }
+        }
+        assert titles(db, tasks())? == ""
+    }
+}

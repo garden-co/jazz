@@ -166,7 +166,8 @@ pub fn Db.sign_out(db: Db) needs { Native } fails { Error } {
     if db.tokens is .Some(t) { forget_tokens(t) }
 }
 
-/// Keeps no token in memory once the user has signed out. Any later question fails without one.
+/// Drops the last token and the answers left over once the user has signed out, so that Jazz's callback can't get
+/// one any more: a later question fails.
 priv fn forget_tokens(t: Tokens) {
     t.state.with_mutex { mut s =>
         s.token = ""

@@ -83,7 +83,7 @@ fn open_with_tokens() -> (Db, u64) needs { Native, std.sys.Fs } fails { Error, s
     (Db { handle, tokens: move tokens }, ctx)
 }
 
-test "after signing out no token stays in memory, and a question fails" {
+test "after signing out no token is left to give, and a question fails" {
     provide { std.sys.Host, Native } {
         let (db, ctx) = open_with_tokens()?
         defer db.close(0)?

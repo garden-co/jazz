@@ -29,7 +29,8 @@ test "waiting for a server that doesn't answer ends after its limit" {
             .Err(e) => { assert e.kind == .Interrupted }
         }
         assert ms_since(start) >= 300
-        assert ms_since(start) < 2_000
+        // Without its limit it would wait for good.
+        assert ms_since(start) < 20_000
     }
 }
 

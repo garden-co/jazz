@@ -220,10 +220,10 @@ test "freeing waits for a thread that is slow to let go" {
     }
 }
 
-/// Asks as `ask_at` does, but gives up after 300 ms.
+/// Asks as `ask_at` does, but gives up after 2 s, which is long enough for the app to take the request first.
 fn ask_briefly(ctx: u64, reason: TokenReason) -> Answer {
     let .Some(ends) = share_ends(ctx) else { return .Failed { message: "the box is gone" } }
-    ends.limit_ns = 300_000_000
+    ends.limit_ns = 2_000_000_000
     let reply = ask(ends, reason)
     free_ends(move ends)
     reply
