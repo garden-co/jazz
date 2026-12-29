@@ -17,7 +17,9 @@ fn run() needs { jazz.Native, std.tasks.Tasks } fails { jazz.Error } {
     defer db.close(0)?
     scope {
         let t = fork { 1u64 }
-        let _ = jazz.Target.scope(db)
+        touch(db)
         let _ = std.tasks.Task.join_ok(move t)
     }
 }
+
+fn touch(_db: jazz.Db) {}
