@@ -75,7 +75,13 @@ test "a row type that doesn't match what was stored is a decode error" {
         let _: Task = insert(db, "todos", NewTask { title: "milk" })?
         match try { let _: Vec<Miscounted> = db.all(Query.new("todos"))? } {
             .Ok(_) => { assert false }
-            .Err(e) => { assert e.kind == .Decode }
+            .Err(e) => {
+                assert e.kind == .Decode
+                assert e.message.contains("`title`: expected i64")
+                // An app that logs its errors must not log its users' data.
+                assert !e.message.contains("milk")
+                assert e.detail == ""
+            }
         }
     }
 }

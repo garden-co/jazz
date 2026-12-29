@@ -173,7 +173,7 @@ test "a change that can't be read is an error, and the live query then ends" {
         while live.events.len() < 2 { assert std.perf.now_ns() - from < SOON_MS * 1_000_000 }
         match try { live.next(SOON_MS)? } {
             .Ok(_) => { assert false }
-            .Err(e) => { assert e.kind == .Decode; assert e.detail.contains("milk") }
+            .Err(e) => { assert e.kind == .Decode; assert e.message.contains("`title`") }
         }
         // The delete could be read, but the change before it is missing.
         assert next_kind(live, 200) is .Some(.Closed)

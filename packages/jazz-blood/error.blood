@@ -62,9 +62,10 @@ priv fn error_from_json(json: str) -> Error {
     Error { kind, message: wire.message, detail: json.clone() }
 }
 
-/// Reads a value from Jazz's JSON.
+/// Reads a value from Jazz's JSON. The JSON can hold the app's rows, so the error says only what was expected
+/// and where, and never quotes it.
 priv fn decode<T: std.Json>(json: str) -> T fails { Error } {
     try { std.json.decode<T>(json)? } catch {
-        bad => fail Error { kind: .Decode, message: "can't read what Jazz returned: $bad", detail: json.clone() }
+        bad => fail Error { kind: .Decode, message: "can't read what Jazz returned: ${bad.format()}" }
     }
 }
