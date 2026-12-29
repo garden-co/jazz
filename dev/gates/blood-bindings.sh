@@ -14,7 +14,7 @@ fixture="${package}/fixtures/app"
 example="${package}/example"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/blood-gate-XXXXXX")"
-core="" relay=""
+core="" relay="" compiles=""
 # Stops only the two processes this script started.
 stop_servers() {
   local pid
@@ -23,7 +23,7 @@ stop_servers() {
   done
   core="" relay=""
 }
-trap 'stop_servers; rm -rf "${work:?}"' EXIT
+trap 'stop_servers; [ -z "${compiles}" ] || wait "${compiles}" || true; rm -rf "${work:?}"' EXIT
 
 blood_version="0.0.26"
 blood_sha256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
@@ -109,6 +109,8 @@ cp --remove-destination "${target}/libjazz_ffi.a" "${package}/lib/"
 cp --remove-destination "${target}/libjazz_ffi.a" "${example}/vendor/lib/"
 (cd "${package}" && blood check && blood lint)
 
+# What follows, up to the refused programs, is set up here and compiled beside
+# them: none of it touches the folders they use.
 # The generator's committed goldens, each as the bindings of an app of its own.
 goldens=0
 while read -r golden; do
@@ -116,7 +118,7 @@ while read -r golden; do
   dir="${work}/golden-${goldens}"
   app_workspace "${dir}" "${work}/smoke.blood"
   cp "${golden}" "${dir}/app/jazz_app.blood"
-  (cd "${dir}" && blood check) || { echo "blood-bindings: ${golden} doesn't compile" >&2; exit 1; }
+  printf '%s\n' "${golden}" >"${dir}/golden"
 done < <(git ls-files 'crates/jazz-codegen/tests/**/jazz_app.blood')
 [ "${goldens}" -ge 3 ] || { echo "blood-bindings: expected 3 goldens, found ${goldens}" >&2; exit 1; }
 
@@ -148,10 +150,19 @@ Package {
     ]
 }
 EOF
-# Locking fetches the dependency, which BLOOD_OFFLINE refuses.
-(cd "${outside}" && env -u BLOOD_OFFLINE blood pkg lock && blood build todo.main -o "${work}/todo")
-"${work}/todo" key >/dev/null
-echo "blood-bindings: an app with the runtime as a Git dependency builds and starts"
+compile_apps() {
+  local n
+  for n in $(seq "${goldens}"); do
+    (cd "${work}/golden-${n}" && blood check) ||
+      { echo "blood-bindings: $(<"${work}/golden-${n}/golden") doesn't compile" >&2; return 1; }
+  done
+  # Locking fetches the dependency, which BLOOD_OFFLINE refuses.
+  (cd "${outside}" && env -u BLOOD_OFFLINE blood pkg lock && blood build todo.main -o "${work}/todo") || return 1
+  "${work}/todo" key >/dev/null || return 1
+  echo "blood-bindings: an app with the runtime as a Git dependency builds and starts"
+}
+compile_apps >"${work}/compiles.log" 2>&1 &
+compiles=$!
 
 # Each program is named for the one diagnostic that must refuse it, and has a
 # control in control/: the same program without the mistake, which must pass.
@@ -183,7 +194,13 @@ for program in "${package}"/refused/*.blood; do
   done
   refused=$((refused + 1))
 done
-[ "${refused}" -ge 3 ] || { echo "blood-bindings: expected 3 refused programs, found ${refused}" >&2; exit 1; }
+[ "${refused}" -ge 4 ] || { echo "blood-bindings: expected at least 4 refused programs, found ${refused}" >&2; exit 1; }
+
+status=0
+wait "${compiles}" || status=$?
+compiles=""
+cat "${work}/compiles.log"
+[ "${status}" = 0 ] || exit 1
 
 # The server always listens on every interface; this keeps it to this machine.
 cc -shared -fPIC -o "${work}/loopback.so" -xc - -ldl <<'EOF'
