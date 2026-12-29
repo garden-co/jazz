@@ -74,10 +74,13 @@ import type { AuthFailureReason } from "./auth-state.js";
 import { translateQuery } from "./query-adapter.js";
 import { resolveQueryOutputTable } from "./query-output-table.js";
 import { applyColumnTransforms, createRowTransformer, transformRow } from "./row-transformer.js";
+import { noticeSilence } from "./streaming-source.js";
 import {
   getOwnerPreparation,
+  limitTurns,
   ownerPreparation,
   runAfterPreparation,
+  SILENT_STREAM_TURN_MS,
   takePreparationTurn,
   type PreparationTurn,
   WritePreparation,
@@ -1541,6 +1544,8 @@ type DbTransactionHandleBinding = {
   preparation: WritePreparation;
   committing?: boolean;
   begun: boolean;
+  /** Whether a write was asked for, staged or not yet. */
+  writes?: boolean;
   /** Its place among the writes that wait, taken when a commit has to wait. */
   turn?: PreparationTurn;
 };
@@ -2008,10 +2013,13 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    * was requested, that is in the commit's own place among them.
    */
   private stageInOrder<T>(client: JazzClient, stage: () => T | Promise<T>): T | Promise<T> {
-    const turn = dbTxHandleBindings.get(this)?.turn;
-    return turn
-      ? turn.started.then(() => client.retryAfterKey(stage) as T | Promise<T>)
-      : runAfterPreparation(client, stage);
+    const binding = this.requireBinding("write");
+    binding.writes = true;
+    return binding.preparation.run(() =>
+      binding.turn
+        ? binding.turn.started.then(() => client.retryAfterKey(stage) as T | Promise<T>)
+        : runAfterPreparation(client, stage),
+    );
   }
 
   /** What is written after the commit was requested is stored after this transaction. */
@@ -2105,17 +2113,13 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       void this.rollback().catch(() => {});
       txId = Promise.reject(this.memberAddRefusal);
     } else {
-      try {
-        txId =
-          preparation.pending || preparation.failed || this.pendingReads.size > 0
-            ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
-                () => ownerClient.commitTransaction(openTransactionId).txId,
-              )
-            : ownerClient.commitTransaction(openTransactionId).txId;
-      } catch (error) {
-        binding.turn?.end();
-        throw error;
-      }
+      // One that throws here is rolled back by its caller, which ends the turn.
+      txId =
+        preparation.pending || preparation.failed || this.pendingReads.size > 0
+          ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
+              () => ownerClient.commitTransaction(openTransactionId).txId,
+            )
+          : ownerClient.commitTransaction(openTransactionId).txId;
     }
     this.committing = true;
     const finishCommit = () => {
@@ -2142,10 +2146,27 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     if (this.kind !== "mergeable") return this.commit();
     const binding = this.requireBinding("commit");
     const { ownerClient, openTransactionId, preparation } = binding;
+    // Still waiting to begin, and nothing in it needs that.
+    if (
+      !binding.begun &&
+      !binding.writes &&
+      !preparation.failed &&
+      !this.memberAddRefusal &&
+      this.pendingReads.size === 0
+    ) {
+      await this.rollback();
+      return "empty";
+    }
     this.takeTurn(binding);
     // Staged, or this runtime can't tell: commit at once, as `commit` does
-    // (reads still in flight settle through the commit's `txId`).
-    if (ownerClient.hasStagedTransactionWrites(openTransactionId) !== false) return this.commit();
+    // (reads still in flight settle through the commit's `txId`). One that
+    // still waits to begin can't be told either, unless it asked for no write.
+    if (
+      (binding.begun || binding.writes) &&
+      ownerClient.hasStagedTransactionWrites(openTransactionId) !== false
+    ) {
+      return this.commit();
+    }
     // Nothing staged yet, but a write still being prepared may stage. Reads
     // stage nothing, so only preparations are waited for, and the
     // transaction takes no more operations meanwhile.
@@ -2247,6 +2268,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
     const stage = async () => {
+      // The stream may itself wait for something written after the commit.
+      const turn = dbTxHandleBindings.get(this)?.turn;
       const record = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(operation, record, table._schema, table._table);
       const branch =
@@ -2264,7 +2287,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
         table._table,
         values,
         column,
-        source,
+        turn ? noticeSilence(source, SILENT_STREAM_TURN_MS, () => turn.end()) : source,
         openTransactionId,
         normalized,
         session,
@@ -2273,9 +2296,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       );
     };
     return Promise.resolve(
-      preparation.run(() =>
-        this.stageInOrder(client, () => (preparation.cancelled ? undefined : stage())),
-      ),
+      this.stageInOrder(client, () => (preparation.cancelled ? undefined : stage())),
     ).then((staged) => {
       if (!staged) throw new Error("Transaction was rolled back before the stream was staged");
       this.noteWritten(table, staged.id);
@@ -2309,11 +2330,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        this.stageInOrder(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
     // Not staged yet (waiting for preparation, or for its space's key): the
     // later staging reads `id`, so it commits the row returned here.
     if (!row && !id) id = reserveRowId();
@@ -2361,11 +2380,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        this.stageInOrder(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
     return value!;
   }
 
@@ -2508,20 +2525,18 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       stage({});
       return;
     }
-    preparation.run(() =>
-      this.stageInOrder(ownerClient, () => {
-        if (preparation.cancelled) return;
-        let record: Record<string, unknown>;
-        try {
-          record = transformInputColumns(table, data);
-        } catch (error) {
-          preparation.failure = error;
-          throw error;
-        }
-        if (preparation.failed) throw preparation.failure;
-        stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
-      }),
-    );
+    this.stageInOrder(ownerClient, () => {
+      if (preparation.cancelled) return;
+      let record: Record<string, unknown>;
+      try {
+        record = transformInputColumns(table, data);
+      } catch (error) {
+        preparation.failure = error;
+        throw error;
+      }
+      if (preparation.failed) throw preparation.failure;
+      stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
+    });
   }
 
   /**
@@ -2549,11 +2564,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        this.stageInOrder(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
   }
 
   /**
@@ -5517,6 +5530,7 @@ export class Db {
     // `next` from now on.
     const ownClient = this.getCurrentClient();
     const heldBack = ownClient ? getOwnerPreparation(ownClient)?.pending : undefined;
+    if (ownClient) limitTurns(ownClient);
     if (heldBack && this.clientSchema)
       void ownerPreparation(next.getClient(this.clientSchema)).run(() => heldBack);
     // Writes held behind a refused callback transaction: those made on
