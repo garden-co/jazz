@@ -72,7 +72,7 @@ fn watch_step(db: jazz.Db, live: jazz.Live<jazzapp.Todo>) -> bool
         for id in delta.removed { say("- $id")? }
     }
     // One loop serves both, so a token request never waits for a to-do to change.
-    if db.token_request(0) is .Some(_) {
+    if db.token_request(0)? is .Some(_) {
         match try { token()? } {
             .Ok(.Some(current)) => db.answer_token(current)
             .Ok(.None) => { db.sign_out()?; return false }
