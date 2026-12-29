@@ -291,6 +291,8 @@ mod schema_activation;
 mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
+#[path = "../send_after_disk_error.rs"]
+mod send_after_disk_error;
 #[path = "../serializable_gather.rs"]
 mod serializable_gather;
 #[path = "../serializable_relay.rs"]

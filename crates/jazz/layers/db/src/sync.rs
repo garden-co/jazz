@@ -3299,8 +3299,12 @@ struct UpstreamQueues {
     /// [`reseal`]): not owed a send until that arrives.
     behind_reseal: StdCell<bool>,
     /// Whether the first of `unsent` names large values that are gone (see
-    /// [`lost`]): not owed a send until an answer comes.
+    /// [`lost`]), or could not be read twice in a row: not owed a send until
+    /// an answer or another commit comes.
     behind_lost: StdCell<bool>,
+    /// The last commit whose large values a send could not read, once the
+    /// host was told.
+    unread: StdCell<Option<TxId>>,
     /// Advances when a send drains both queues.
     send_batch: StdCell<u64>,
 }
@@ -3316,23 +3320,6 @@ impl UpstreamQueues {
             || (!self.unsent.borrow().is_empty()
                 && !self.behind_reseal.get()
                 && !self.behind_lost.get())
-    }
-
-    /// A send failed before anything went out: what it took goes back to
-    /// where it was, ahead of what was queued since.
-    fn put_back(
-        &self,
-        mut commits: Vec<SyncMessage>,
-        mut out: Vec<SyncMessage>,
-        mut reads: Vec<SyncMessage>,
-    ) {
-        let mut unsent = self.unsent.borrow_mut();
-        commits.append(&mut unsent);
-        *unsent = commits;
-        let mut outbox = self.outbox.borrow_mut();
-        out.append(&mut reads);
-        out.append(&mut outbox);
-        *outbox = out;
     }
 
     /// Commit `id` has its fate: it is held no longer.
@@ -3371,6 +3358,49 @@ impl UpstreamQueues {
         held.append(&mut unsent);
         *unsent = held;
         any
+    }
+}
+
+/// What a send took from the queues. What is still in here when it is
+/// dropped goes back, ahead of what was queued since: all of it when the
+/// send stops before it has read what it needs (a disk read failed, or the
+/// tick was dropped).
+struct TakenToSend<'a> {
+    queues: Rc<UpstreamQueues>,
+    chunks: &'a crate::large::Chunks,
+    /// What goes ahead of the commits, in order.
+    out: Vec<SyncMessage>,
+    /// The first read and what was queued after it: behind the commits.
+    reads: Vec<SyncMessage>,
+    wanted: Vec<ChunkRequest>,
+    spans: HashMap<[u8; 32], std::ops::Range<u64>>,
+    commits: Vec<SyncMessage>,
+}
+
+impl Drop for TakenToSend<'_> {
+    fn drop(&mut self) {
+        let queues = &self.queues;
+        self.out.append(&mut self.reads);
+        queues.outbox.borrow_mut().splice(0..0, self.out.drain(..));
+        if !self.wanted.is_empty() {
+            let mut requested = queues.requested.borrow_mut();
+            for request in &self.wanted {
+                requested.remove(request);
+            }
+            queues.wanted.borrow_mut().extend(self.wanted.drain(..));
+        }
+        for span in self.spans.drain() {
+            self.chunks.add_demand([], Some(span));
+        }
+        if !self.commits.is_empty() {
+            // The next send looks again at what they wait for.
+            queues.behind_reseal.set(false);
+            queues.behind_lost.set(false);
+            queues
+                .unsent
+                .borrow_mut()
+                .splice(0..0, self.commits.drain(..));
+        }
     }
 }
 
@@ -12750,6 +12780,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             }
             client.port.queues.unsent.borrow_mut().push(commit);
+            client.port.queues.behind_lost.set(false);
         }
         // Its own later commits order after every pending one, as they did
         // before it restarted.
@@ -13960,6 +13991,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     client.baselines.extend(baselines);
                     client.reseals.note(&commit);
                     client.port.queues.unsent.borrow_mut().push(commit.clone());
+                    client.port.queues.behind_lost.set(false);
                     client.pending.borrow_mut().push(Pending {
                         tx: seq,
                         clock,
@@ -16515,7 +16547,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(());
         }
         let demand = inner.chunks.take_demand();
-        let (mut out, mut reads, wanted) = {
+        let mut taken = {
             let client = &mut *inner.client_mut().expect("client");
             client.port.queues.wanted.borrow_mut().extend(demand);
             if !client.port.connected() {
@@ -16548,15 +16580,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .requested
                 .borrow_mut()
                 .extend(wanted.iter().cloned());
-            (out, reads, wanted)
+            TakenToSend {
+                queues: client.port.queues.clone(),
+                chunks: &inner.chunks,
+                out,
+                reads,
+                wanted,
+                spans: inner.chunks.take_spans(),
+                commits: Vec::new(),
+            }
         };
-        let spans = inner.chunks.take_spans();
-        let pulls = inner.pulls(wanted, &spans).await?;
+        let pulls = inner.pulls(taken.wanted.clone(), &taken.spans).await?;
         for batch in pulls.chunks(64) {
-            out.push(SyncMessage::ChunkRequests {
+            taken.out.push(SyncMessage::ChunkRequests {
                 pulls: batch.to_vec(),
             });
         }
+        // Asked for in `out` from here on.
+        taken.wanted.clear();
+        taken.spans.clear();
         // A store that follows an authority already uploads to a new link
         // only once its `Welcome` showed the same authority: one whose store
         // was recreated, or another app's, would otherwise take commits of
@@ -16573,30 +16615,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             !client.catalogued && !client.port.queues.unsent.borrow().is_empty()
         };
         let hold = awaiting_catalogue && inner.namespace().await?.is_some();
-        let mut commits = if hold {
-            Vec::new()
-        } else {
-            inner.client().expect("client").port.queues.unsent.take()
-        };
-        #[cfg(feature = "e2ee-client")]
-        if !commits.is_empty()
-            && let Err(error) = inner.hold_uploads(&mut commits).await
-        {
-            let client = inner.client().expect("client");
-            client.port.queues.put_back(commits, out, reads);
-            return Err(error);
+        if !hold {
+            taken.commits = taken.queues.unsent.take();
         }
         #[cfg(feature = "e2ee-client")]
-        out.extend(inner.answer_relay());
+        if !taken.commits.is_empty() {
+            inner.hold_uploads(&mut taken.commits).await?;
+        }
+        #[cfg(feature = "e2ee-client")]
+        taken.out.extend(inner.answer_relay());
         // Each commit's large-value nodes go ahead of it. A commit whose
         // nodes must be fetched first waits, and so do those after it. One
         // made over an unanswered repair waits likewise, in the store that
         // uploads to the authority (see `sync_reseal.rs`). So does one whose
         // nodes are gone, which is asked about (see `sync_lost.rs`).
-        let mut pushes = Vec::with_capacity(commits.len());
+        let mut pushes = Vec::with_capacity(taken.commits.len());
         let mut behind_reseal = false;
         let mut behind_lost = false;
-        for commit in &commits {
+        let mut unread = None;
+        for commit in &taken.commits {
             behind_reseal =
                 !inner.non_durable.get() && inner.client().expect("client").reseals.holds(commit);
             if behind_reseal {
@@ -16618,22 +16655,36 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             match push {
                 Ok(Some(push)) => pushes.push(push),
                 Ok(None) => break,
+                // It waits with those after it; what goes before it and the
+                // reads are sent. The host hears of it once, and is asked for
+                // another try once.
                 Err(error) => {
-                    let client = inner.client().expect("client");
-                    client.port.queues.put_back(commits, out, reads);
-                    return Err(error);
+                    let id = match commit {
+                        SyncMessage::Commit { id, .. } => Some(*id),
+                        _ => None,
+                    };
+                    behind_lost = taken.queues.unread.get() == id;
+                    if behind_lost {
+                        tracing::debug!(target: "jazz::sync", ?error, "a commit is still unread");
+                    } else {
+                        unread = Some((id, error));
+                    }
+                    break;
                 }
             }
         }
-        let waiting = commits.split_off(pushes.len());
+        // Nothing below waits or fails before it is handed to the link. The
+        // commits that wait go back.
+        let waiting = taken.commits.split_off(pushes.len());
+        let mut commits = std::mem::replace(&mut taken.commits, waiting);
+        let mut out = std::mem::take(&mut taken.out);
+        let mut reads = std::mem::take(&mut taken.reads);
+        drop(taken);
         let trusted = inner.identity.author == AuthorSubject::SYSTEM;
         let mut client_guard = inner.client_mut().expect("client");
         let client = &mut *client_guard;
         client.port.queues.behind_reseal.set(behind_reseal);
         client.port.queues.behind_lost.set(behind_lost);
-        if !hold {
-            client.port.queues.unsent.replace(waiting);
-        }
         // An untrusted session's server joins no message over its budget
         // and would end the session on every resend: a commit that large is
         // refused here, for good, as a rejected fate.
@@ -16859,6 +16910,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if had_batch && !client.port.queues.owes() {
             let batch = &client.port.queues.send_batch;
             batch.set(batch.get().wrapping_add(1));
+        }
+        if let Some((id, error)) = unread {
+            client.port.queues.unread.set(id);
+            return Err(error);
         }
         Ok(())
     }
