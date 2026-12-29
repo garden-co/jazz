@@ -1,0 +1,46 @@
+/// Transactions: writes that take effect together or not at all.
+namespace jazz
+
+/// An open transaction, lent to the block `Db.transaction` runs. Its reads see its own writes.
+pub linear struct Tx {
+    priv handle: std.ffi.Ptr<u8>
+    priv id: str
+}
+
+impl Target for Tx { fn scope(t: Tx) -> Scope { Scope { handle: t.handle, tx: .Some(t.id.clone()) } } }
+
+@derive(std.Json)
+priv struct TxId { tx: str }
+
+/// Runs `body` in a transaction. `Ok` commits and gives its value; `Err` rolls back and is passed on.
+/// The transaction is mergeable: its writes merge with concurrent ones, and it never loses to them.
+pub fn Db.transaction<T>(db: Db, body: Tx -> Result<T, Error> from {}) -> T needs { Native } fails { Error } {
+    let begun: TxId = decode(call(db.handle, "txBegin", r#"{"serializable":false}"#)?)?
+    let tx = Tx { handle: db.handle, id: begun.tx.clone() }
+    let done = body(tx)
+    let Tx { handle, id } = move tx
+    let end = std.json.encode(TxId { tx: id })
+    match move done {
+        .Ok(value) => {
+            let _ = call(handle, "txCommit", end)?
+            value
+        }
+        .Err(error) => {
+            // The block's own error says more than a failed rollback would, and closing rolls back what is left.
+            let _rollback = try { call(handle, "txRollback", end)? }
+            fail error
+        }
+    }
+}
+
+/// The rows the query finds, as this transaction sees them.
+pub fn Tx.all<R: std.Json>(tx: Tx, q: Query<R>) -> Vec<R> needs { Native } fails { Error } {
+    let s = tx.scope()
+    decode(call(s.handle, "all", read_args(q, s.tx.clone()))?)?
+}
+
+/// The first row the query finds, as this transaction sees them, if any.
+pub fn Tx.one<R: std.Json>(tx: Tx, q: Query<R>) -> Option<R> needs { Native } fails { Error } {
+    let s = tx.scope()
+    decode(call(s.handle, "one", read_args(q, s.tx.clone()))?)?
+}
