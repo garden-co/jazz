@@ -1871,7 +1871,7 @@ fn a_small_streamed_upload_reaches_the_server() {
 fn a_small_value_streamed_before_connecting_reaches_the_server() {
     let server = open(0, AuthorSubject::SYSTEM);
     let alice = open(1, user(1));
-    jazz::db::block_on(alice.become_replica());
+    jazz::db::block_on(alice.become_replica()).unwrap();
     block_on(alice.insert_streaming_value_with_id(
         "docs",
         row(1),

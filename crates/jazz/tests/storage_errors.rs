@@ -69,7 +69,7 @@ fn scratch(name: &str) -> PathBuf {
 /// its upload.
 fn open_file(path: &Path, node: u8) -> Db {
     let db = block_on(Db::open_at(config(node), path, FileOptions::default())).unwrap();
-    jazz::db::block_on(db.become_replica());
+    jazz::db::block_on(db.become_replica()).unwrap();
     db
 }
 
@@ -438,4 +438,71 @@ fn a_serializable_commit_is_not_validated_against_an_unreadable_store() {
     let error = outcome.expect_err("an unreadable read set is not accepted");
     assert!(error.message.contains("Storage"), "{error:?}");
     assert_eq!(labels(&server), ["guard"]);
+}
+
+/// A store that cannot record that it is a replica reports why, stays as it
+/// was, and becomes one, whose writes upload, once it can.
+#[test]
+fn a_store_that_cannot_become_a_replica_says_so_and_can_try_again() {
+    // `client` alone fails: what was written before it is undone too.
+    let full = "CREATE TRIGGER full BEFORE INSERT ON _jazz_meta WHEN NEW.k = 'client'
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END";
+    for (name, wrote, why) in [
+        ("full", false, "disk is full"),
+        ("full-after-a-write", true, "disk is full"),
+        ("locked", false, "locked"),
+    ] {
+        let path = scratch(name);
+        let db = block_on(Db::open_at(config(1), &path, FileOptions::default())).unwrap();
+        if wrote {
+            insert(&db, 1, "before").unwrap();
+        }
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other
+            .execute_batch(if name == "locked" {
+                "BEGIN IMMEDIATE"
+            } else {
+                full
+            })
+            .unwrap();
+        for _ in 0..2 {
+            let error = jazz::db::block_on(db.become_replica()).unwrap_err();
+            assert!(error.to_string().contains(why), "{name}: {error}");
+        }
+        let kept: i64 = other
+            .query_row(
+                "SELECT count(*) FROM _jazz_meta WHERE k IN ('client', 'stranded')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 0, "{name}");
+
+        other
+            .execute_batch(if name == "locked" {
+                "COMMIT"
+            } else {
+                "DROP TRIGGER full"
+            })
+            .unwrap();
+        jazz::db::block_on(db.become_replica()).unwrap();
+        insert(&db, 2, "after").unwrap();
+        let server = block_on(Db::open(config(0))).unwrap();
+        block_on(server.set_authority()).unwrap();
+        let (up, down) = jazz::db::duplex();
+        let link = block_on(db.connect_upstream(up));
+        block_on(server.accept_subscriber(down, AuthorSubject::SYSTEM)).unwrap();
+        for _ in 0..8 {
+            block_on(db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        // What it wrote before it was a replica stays local, as ever.
+        assert_eq!(db.upstream_refusal(&link).is_some(), wrote, "{name}");
+        let uploaded = if wrote {
+            vec![]
+        } else {
+            vec!["after".to_owned()]
+        };
+        assert_eq!(labels(&server), uploaded, "{name}");
+    }
 }

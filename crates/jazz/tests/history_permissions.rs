@@ -1914,7 +1914,7 @@ fn a_tab_holds_no_stale_current_version_through_a_restarted_worker() {
     }
     // Restarted, offline.
     let worker = open_bobs_store(&schema, &path);
-    block_on(worker.become_replica());
+    block_on(worker.become_replica()).unwrap();
     assert!(local(&worker, &the_note()).is_empty(), "reopened worker");
     let tab = block_on(Db::open(DbConfig::new(
         schema,

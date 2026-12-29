@@ -50,7 +50,7 @@ fn identity(node: u8) -> DbIdentity {
 fn open(node: u8) -> Binding {
     let identity = identity(node);
     let db = block_on(Db::open(DbConfig::new(schema(), identity))).unwrap();
-    jazz::db::block_on(Binding::new(db, identity, false))
+    jazz::db::block_on(Binding::new(db, identity, false)).unwrap()
 }
 
 fn authority() -> Binding {
@@ -59,7 +59,7 @@ fn authority() -> Binding {
         author: AuthorSubject::SYSTEM,
     };
     let db = block_on(Db::open_history_complete(DbConfig::new(schema(), identity))).unwrap();
-    jazz::db::block_on(Binding::new(db, identity, true))
+    jazz::db::block_on(Binding::new(db, identity, true)).unwrap()
 }
 
 fn title(value: &str) -> Vec<u8> {
@@ -1297,7 +1297,7 @@ fn a_worker_serves_its_own_tabs_as_it_reads_itself() {
     let open = |node: u8| {
         let identity = identity(node);
         let db = block_on(Db::open(DbConfig::new(bare.clone(), identity))).unwrap();
-        jazz::db::block_on(Binding::new(db, identity, false))
+        jazz::db::block_on(Binding::new(db, identity, false)).unwrap()
     };
     let worker = open(0xb0);
     let (tab, up, down) = tab_over(&worker, open(0xb1));
@@ -1581,7 +1581,7 @@ fn a_tab_whose_write_the_server_refuses_reverts_to_the_servers_row() {
     let open = |node: u8| {
         let identity = identity(node);
         let db = block_on(Db::open(DbConfig::new(schema.clone(), identity))).unwrap();
-        jazz::db::block_on(Binding::new(db, identity, false))
+        jazz::db::block_on(Binding::new(db, identity, false)).unwrap()
     };
     let server = {
         let identity = DbIdentity {
@@ -1593,7 +1593,7 @@ fn a_tab_whose_write_the_server_refuses_reverts_to_the_servers_row() {
             identity,
         )))
         .unwrap();
-        jazz::db::block_on(Binding::new(db, identity, true))
+        jazz::db::block_on(Binding::new(db, identity, true)).unwrap()
     };
     let worker = open(0xf0);
     worker.set_remote_link_hint("live").unwrap();
@@ -1642,7 +1642,7 @@ fn a_refusal_for_a_closed_tabs_write_names_the_tabs_transaction() {
     let open = |node: u8| {
         let identity = identity(node);
         let db = block_on(Db::open(DbConfig::new(schema.clone(), identity))).unwrap();
-        jazz::db::block_on(Binding::new(db, identity, false))
+        jazz::db::block_on(Binding::new(db, identity, false)).unwrap()
     };
     let server = {
         let identity = DbIdentity {
@@ -1654,7 +1654,7 @@ fn a_refusal_for_a_closed_tabs_write_names_the_tabs_transaction() {
             identity,
         )))
         .unwrap();
-        jazz::db::block_on(Binding::new(db, identity, true))
+        jazz::db::block_on(Binding::new(db, identity, true)).unwrap()
     };
     let worker = open(0xe0);
     let refused = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -1726,14 +1726,15 @@ fn a_refusal_nobody_heard_is_kept_until_a_listener_takes_it() {
             identity,
         )))
         .unwrap();
-        jazz::db::block_on(Binding::new(db, identity, true))
+        jazz::db::block_on(Binding::new(db, identity, true)).unwrap()
     };
     let identity = identity(0xe2);
     let client = jazz::db::block_on(Binding::new(
         block_on(Db::open(DbConfig::new(schema, identity))).unwrap(),
         identity,
         false,
-    ));
+    ))
+    .unwrap();
     let listening = std::rc::Rc::new(std::cell::Cell::new(false));
     let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let (on, seen) = (std::rc::Rc::clone(&listening), std::rc::Rc::clone(&heard));
@@ -1811,14 +1812,15 @@ fn a_refusal_report_names_its_rows_and_its_policy_detail() {
             identity,
         )))
         .unwrap();
-        jazz::db::block_on(Binding::new(db, identity, true))
+        jazz::db::block_on(Binding::new(db, identity, true)).unwrap()
     };
     let identity = identity(0xe3);
     let client = jazz::db::block_on(Binding::new(
         block_on(Db::open(DbConfig::new(schema, identity))).unwrap(),
         identity,
         false,
-    ));
+    ))
+    .unwrap();
     type Heard = (Vec<(String, jazz::ids::RowUuid)>, Option<String>, bool);
     let listening = std::rc::Rc::new(std::cell::Cell::new(false));
     let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Heard>::new()));
@@ -2234,7 +2236,7 @@ fn device_chain_subscribes_to_a_large_value(file: Option<&std::path::Path>) {
                 jazz::db::FileOptions::default(),
             ))
             .unwrap();
-            jazz::db::block_on(Binding::new(db, identity(node), false))
+            jazz::db::block_on(Binding::new(db, identity(node), false)).unwrap()
         }
         None => open(node),
     };
@@ -2331,7 +2333,7 @@ fn a_tabs_local_wait_the_worker_refuses_claims_the_refusal() {
     let open = |node: u8| {
         let identity = identity(node);
         let db = block_on(Db::open(DbConfig::new(schema.clone(), identity))).unwrap();
-        jazz::db::block_on(Binding::new(db, identity, false))
+        jazz::db::block_on(Binding::new(db, identity, false)).unwrap()
     };
     let server = {
         let identity = DbIdentity {
@@ -2343,7 +2345,7 @@ fn a_tabs_local_wait_the_worker_refuses_claims_the_refusal() {
             identity,
         )))
         .unwrap();
-        jazz::db::block_on(Binding::new(db, identity, true))
+        jazz::db::block_on(Binding::new(db, identity, true)).unwrap()
     };
     let worker = open(0xe0);
     worker.set_remote_link_hint("live").unwrap();
@@ -2502,7 +2504,7 @@ fn branched(node: u8, authority: bool) -> Binding {
         block_on(Db::open(config))
     }
     .unwrap();
-    jazz::db::block_on(Binding::new(db, identity, authority))
+    jazz::db::block_on(Binding::new(db, identity, authority)).unwrap()
 }
 
 fn branch(byte: u8) -> jazz::protocol::BranchSelector {
