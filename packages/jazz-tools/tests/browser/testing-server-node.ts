@@ -272,11 +272,12 @@ export async function jazzAppSignUp(
   frontUrl: string,
   originUrl: string,
   userId: string,
+  claims?: Record<string, unknown>,
 ): Promise<void> {
   const front = (await startedFor(frontUrl))?.[1].front;
   if (!front || front.url !== frontUrl)
     throw new Error(`No Jazz app backend is running at ${frontUrl}`);
-  if (!front.signUp(originUrl, userId))
+  if (!front.signUp(originUrl, userId, claims))
     throw new Error(`${originUrl} is not an origin of ${frontUrl}`);
 }
 

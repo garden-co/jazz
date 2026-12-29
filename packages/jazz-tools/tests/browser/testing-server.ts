@@ -142,11 +142,12 @@ export function signUpAtJazzApp(
   app: JazzServerInfo,
   originUrl: string,
   userId: string,
+  claims?: Record<string, unknown>,
 ): Promise<void> {
   const signUp = jazzServerBrowserCommands().jazzAppSignUp;
   if (!signUp)
     throw new Error("This browser test config does not register the jazzAppSignUp command");
-  return signUp(app.serverUrl, originUrl, userId);
+  return signUp(app.serverUrl, originUrl, userId, claims);
 }
 
 /**
