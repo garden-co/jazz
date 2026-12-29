@@ -59,7 +59,7 @@ jobs:
   # this artifact) take it from there. Keep the artifact names.
   build-linux:
     name: Build server Linux (${{ matrix.arch }})
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     env:
       CARGO_ZIGBUILD_CACHE_DIR: /tmp/cargo-zigbuild-cache
     strategy:
@@ -176,7 +176,7 @@ jobs:
     # 16 vCPUs: a release's version bump recompiles every jazz crate, and
     # on 4 vCPUs that (with LTO and wasm-opt) took 5-10 min, the release
     # build's critical path.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -240,7 +240,7 @@ jobs:
     # 16 vCPUs: a release's version bump recompiles every jazz crate, and
     # on 4 vCPUs that (with LTO and wasm-opt) took 5-10 min, the release
     # build's critical path.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -305,7 +305,7 @@ jobs:
     # 16 vCPUs: a release's version bump recompiles every jazz crate, and
     # on 4 vCPUs that (with LTO and wasm-opt) took 5-10 min, the release
     # build's critical path.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -369,7 +369,7 @@ jobs:
     name: Build jazz-wasm backend entry
     # 16 vCPUs, like the other jazz-wasm builds: a release's version bump
     # recompiles every jazz crate.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -480,7 +480,7 @@ jobs:
 
   build-napi:
     name: Build jazz-napi (${{ matrix.platform }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -551,7 +551,7 @@ jobs:
   build-jazz-rn-android:
     name: Build jazz-rn Android relay (${{ matrix.abi }})
     if: inputs.include_rn
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     strategy:
       matrix:
         include:
@@ -651,7 +651,7 @@ jobs:
   build-jazz-rn-ios-slices:
     name: Build jazz-rn iOS relay (${{ matrix.target }})
     if: inputs.include_rn
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: blacksmith-6vcpu-macos-15${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     strategy:
       fail-fast: true
       matrix:
@@ -763,7 +763,7 @@ jobs:
   build-jazz-rn-ios-clean:
     name: Build jazz-rn iOS relay without cache (${{ matrix.target }})
     if: inputs.include_rn && inputs.reproduce_ios_relay
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: blacksmith-6vcpu-macos-15${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     strategy:
       fail-fast: true
       matrix:

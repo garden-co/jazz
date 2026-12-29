@@ -121,7 +121,7 @@ jobs:
     needs: resolve
     # Pull requests build on GitHub's own machines, free for public repositories
     # and slower. What a release ships is built on Blacksmith's, as before.
-    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-6vcpu-macos-15' }}
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-6vcpu-macos-15' }}${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     # id-token: the S3 sccache tier (granted by release-artifacts.yml; a
     # pull request from a trusted author gets the reader role).
@@ -361,7 +361,7 @@ jobs:
     name: reproduce (${{ matrix.target }})
     if: inputs.publish || inputs.reproduce
     needs: resolve
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: blacksmith-6vcpu-macos-15${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     permissions:
       contents: read

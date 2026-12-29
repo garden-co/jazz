@@ -103,7 +103,7 @@ const nonLinuxRunners = {
 };
 const assertUsesBlacksmithRunner = (jobName, jobSource) => {
   if (Object.hasOwn(nonLinuxRunners, jobName)) {
-    assert.match(jobSource, new RegExp(`runs-on: ${nonLinuxRunners[jobName]}\n`));
+    assert.match(jobSource, new RegExp(`runs-on: ${nonLinuxRunners[jobName]}[\n$]`));
     return;
   }
   const cpu = [
@@ -1482,7 +1482,8 @@ test("React Native artifact builds are explicit same-repository label opt-ins", 
   assert.doesNotMatch(rnNativeArtifactsWorkflow, /\bsecrets\./);
   assert.doesNotMatch(rnNativeArtifactsWorkflow, /SCCACHE_(?:TRUSTED|PR)_/);
   assert.deepEqual(document.concurrency, {
-    group: "rn-native-artifacts-${{ github.event.pull_request.number || github.ref }}",
+    group:
+      "rn-native-artifacts-${{ github.event.pull_request.number || github.event_name == 'schedule' && github.run_id || github.ref }}",
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
   });
 

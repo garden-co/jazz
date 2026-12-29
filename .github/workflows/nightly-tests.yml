@@ -48,6 +48,12 @@ name: Nightly tests
 # ci-suite, release-packages and rn-native-artifacts skip a commit whose
 # `nightly` status is already green. The other jobs draw new random seeds or
 # install what npm serves that night, so they always run.
+#
+# The nightly's jobs ask for Blacksmith's flex scheduling: less paid machine
+# time, but a job may start up to 24 hours late. Only the first jobs of a chain
+# do, so that a chain waits once and not at every step; release-packages and
+# rn-native-artifacts start after ci-suite, so they may wait twice. A run started
+# by hand never waits: start one when a release needs the result now.
 
 on:
   schedule:
@@ -58,8 +64,10 @@ permissions:
   contents: read
 
 concurrency:
-  # Per branch, so a run by hand on a branch never waits for main's nightly.
-  group: nightly-tests-${{ github.ref }}
+  # Runs by hand queue per branch. The nightly has a group of its own each
+  # night: its jobs may wait into the next day (`scheduling=flex`), and must
+  # hold up neither the next night's run nor one started by hand.
+  group: nightly-tests-${{ github.event_name == 'schedule' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -120,7 +128,7 @@ jobs:
   oracle-300:
     name: 300-seed maintained-vs-one-shot oracle
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 120
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -145,7 +153,7 @@ jobs:
   e2ee-text-merge-fuzz:
     name: 200-seed encrypted text merge equivalence fuzz
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 120
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -169,7 +177,7 @@ jobs:
   e2ee-text-merge-editors:
     name: Encrypted text merge editors at scale
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 90
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -204,7 +212,7 @@ jobs:
   e2ee-text-merge-load:
     name: Encrypted text merges under concurrent load, exact text
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -254,7 +262,7 @@ jobs:
   browser-soak:
     name: Worker-bridge browser soak
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -288,7 +296,7 @@ jobs:
   webkit-small-stack:
     name: WebKit with a small stack
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -340,7 +348,7 @@ jobs:
   benchmark-api:
     name: Benchmark API compile
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -365,7 +373,7 @@ jobs:
   durable-object-release-host:
     name: Durable Object suite on the release (-Oz) host
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -391,7 +399,7 @@ jobs:
   commit-seq-older-core:
     name: Commit seq row across an older core
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 60
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -415,7 +423,7 @@ jobs:
   text-merge-differential-fuzz:
     name: Text merge differential fuzz, native against WASM
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 80
     env:
       CACHE_SCOPE_REPOSITORY_ID: ${{ github.repository_id }}

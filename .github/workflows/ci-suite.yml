@@ -37,7 +37,7 @@ jobs:
   lint:
     if: inputs.scope == 'full' || inputs.scope == 'fast'
     # Full workspace compilation and checks exceed the four-core job budget.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 15
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -88,7 +88,7 @@ jobs:
   test-rust-workspace:
     if: inputs.scope == 'full'
     # Full workspace compilation and checks exceed the four-core job budget.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 15
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -146,7 +146,7 @@ jobs:
     # The corpus tests take seconds; the job is compile-bound, so it gets the same
     # 16-vCPU runner and trusted shared compile cache as the other compile
     # jobs. On four cores without the S3 tier it was the CI long pole.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 30
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -209,7 +209,7 @@ jobs:
     needs: [text-merge-changes]
     if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.durable-object-limits != 'false') }}
     # A full workspace test build and run, like test-rust-workspace.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 20
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -258,7 +258,7 @@ jobs:
     if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.durable-object-runtime != 'false') }}
     # Two dev wasm32 builds of jazz-wasm (one compile), then its three test
     # files in parallel.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 15
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -303,7 +303,7 @@ jobs:
   # their own, on every merge.
   test-binding-encryption:
     if: inputs.scope == 'full'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 15
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -353,7 +353,7 @@ jobs:
     # the jazz-tools and relay binaries) took over half the job on four cores
     # without a compile cache: 16 vCPUs and the trusted shared compile cache,
     # through setup-build's job-local sccache since this is not the container.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -407,7 +407,7 @@ jobs:
     # Compile-bound: cargo package's verify builds every published crate from
     # its .crate, one after another. The toolchain container's pinned Rust,
     # 16 vCPUs and the trusted shared compile cache, like the other Rust jobs.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 30
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -494,7 +494,7 @@ jobs:
   test-text-merge-corpus-macos:
     needs: [text-merge-changes]
     if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: blacksmith-6vcpu-macos-15${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -515,7 +515,7 @@ jobs:
   test-text-merge-corpus-windows:
     needs: [text-merge-changes]
     if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.merge != 'false') }}
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: blacksmith-8vcpu-windows-2025${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -602,7 +602,7 @@ jobs:
     # Three jazz-ffi/jazz-tools cargo builds, then go vet and the Go suites
     # against jazz-tools' Rust server: 16 vCPUs and the trusted shared compile
     # cache, like the other Rust jobs.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -655,7 +655,7 @@ jobs:
     needs: [text-merge-changes]
     if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.go != 'false') }}
     # Compile-bound, like the test-ts shards that build the same pair.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 45
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -734,7 +734,7 @@ jobs:
           - typescript-browser-2
           - typescript-packages
           - typescript-examples
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 20
     # JAZZ_NAPI_RELEASE=0 (debug builds) removed 2026-07-19: debug-profile
     # jazz-napi .node files fail dlopen on the Linux runners deterministically
@@ -834,7 +834,7 @@ jobs:
   # read main's cache scope, never write it).
   warm-native-builds:
     if: inputs.scope == 'warm'
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 20
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -902,7 +902,7 @@ jobs:
   # app and serves the route from its traced files only.
   test-next-trace:
     if: inputs.scope == 'fast'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 15
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -965,7 +965,7 @@ jobs:
     # dispatches) get no environment, so they can neither read the key nor
     # use the remote cache, whatever this file says.
     environment: ${{ inputs.trusted-cache && inputs.sccache-write && 'turbo-remote-cache' || '' }}
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 20
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -1026,7 +1026,7 @@ jobs:
     if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false') }}
     # 16 vCPUs like the other test jobs: on 4, its cargo and Gradle builds
     # made it the slowest merge-group job (250-300 s, g880-g884).
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 15
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -1075,7 +1075,7 @@ jobs:
     # Three cargo-ndk builds of jazz-ffi (arm64-v8a, armeabi-v7a, x86_64) and
     # Gradle: with the S3 tier already hitting ~100 %, the rest is cdylib
     # links, build scripts and proc macros, which want cores.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 20
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -1125,7 +1125,7 @@ jobs:
     if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false') }}
     # The runner image, not the toolchain container: the emulator needs
     # /dev/kvm and the image's X and audio libraries.
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6

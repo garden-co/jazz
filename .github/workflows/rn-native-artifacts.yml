@@ -32,7 +32,8 @@ env:
 
 concurrency:
   # An unlabeled run has no jobs, but still cancels stale work for this PR.
-  group: rn-native-artifacts-${{ github.event.pull_request.number || github.ref }}
+  # Each nightly has its own group: its jobs may wait into the next day.
+  group: rn-native-artifacts-${{ github.event.pull_request.number || github.event_name == 'schedule' && github.run_id || github.ref }}
   # Keep each qualifying release push intact; PR label changes replace stale work.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -52,7 +53,7 @@ jobs:
           && github.event.pull_request.head.repo.full_name == github.repository
         )
       }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-4vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: ./.github/actions/setup-build
@@ -98,7 +99,7 @@ jobs:
           && github.event.pull_request.head.repo.full_name == github.repository
         )
       }}
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: blacksmith-6vcpu-macos-15${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - uses: ./.github/actions/setup-build
