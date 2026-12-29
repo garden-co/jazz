@@ -103,6 +103,9 @@ describe("release config", () => {
         stagingScript,
       );
       execFileSync(process.execPath, [stagingScript]);
+      const packedCheck = "dev/artifacts/verify-packed-inspector.mjs";
+      fs.mkdirSync(path.join(fixture, path.dirname(packedCheck)), { recursive: true });
+      fs.copyFileSync(path.join(repoRoot, packedCheck), path.join(fixture, packedCheck));
       const runGate = () =>
         spawnSync("bash", ["-e", "-c", steps[verify]!.run!], { cwd: fixture, encoding: "utf8" });
       const valid = runGate();

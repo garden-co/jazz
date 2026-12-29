@@ -18,6 +18,7 @@ import { parse } from "yaml";
 import { verifyPackedNapi } from "./verify-packed-napi.mjs";
 import { stageNapiLoader } from "./stage-napi-loader.mjs";
 import { stageNativeFingerprints } from "./stage-native-fingerprints.mjs";
+import { syncNapiOptionalDeps } from "./sync-napi-optional-deps.mjs";
 
 const fingerprint = "a".repeat(64);
 const wasmFiles = ["jazz_wasm_bg.wasm", "jazz_wasm_bg.wasm.d.ts", "jazz_wasm.d.ts", "jazz_wasm.js"];
@@ -52,6 +53,33 @@ test("release workflow does not carry a local NAPI generation pointer into packa
   assert.ok(loaderUpload, "missing jazz-napi loader artifact upload");
   assert.doesNotMatch(loaderUpload, /crates\/jazz-napi\/native-binding\.pointer\.cjs/);
   assert.match(loaderUpload, /crates\/jazz-napi\/native-loader\.provenance\.json/);
+});
+
+test("jazz-napi depends on exactly its staged platform packages, at its own version", () => {
+  const root = mkdtempSync(join(tmpdir(), "jazz-napi-optional-deps-"));
+  try {
+    const napi = join(root, "crates/jazz-napi");
+    for (const platform of ["win32-x64-msvc", "darwin-x64"]) {
+      mkdirSync(join(napi, "npm", platform), { recursive: true });
+      writeFileSync(
+        join(napi, "npm", platform, "package.json"),
+        JSON.stringify({ name: `@garden-co/jazz-napi-${platform}`, version: "1.0.0" }),
+      );
+    }
+    writeFileSync(join(napi, "npm", "README.md"), "not a package");
+    writeFileSync(
+      join(napi, "package.json"),
+      JSON.stringify({ name: "jazz-napi", version: "2.0.0", optionalDependencies: { old: "1" } }),
+    );
+    syncNapiOptionalDeps(root);
+    const manifest = JSON.parse(readFileSync(join(napi, "package.json"), "utf8"));
+    assert.deepEqual(Object.entries(manifest.optionalDependencies), [
+      ["@garden-co/jazz-napi-darwin-x64", "2.0.0"],
+      ["@garden-co/jazz-napi-win32-x64-msvc", "2.0.0"],
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 const napiPlatformTargets = {

@@ -339,7 +339,7 @@ const assertEntryCacheTrustBoundary = (source) => {
   assert.match(landGroup.steps.at(-1).run, /^dev\/ci\/land-group\.sh /);
   assert.deepEqual(
     Object.keys(untrusted).sort(),
-    ["if", "permissions", "uses", "with"],
+    ["concurrency", "if", "permissions", "uses", "with"],
     "untrusted caller must expose no additional execution or credential surface",
   );
   assert.equal(untrusted.if, untrustedCacheCondition);
@@ -1342,14 +1342,14 @@ test("CodSpeed caches the root-workspace Cargo target", () => {
   );
 });
 
-test("CodSpeed baselines every main merge and runs only for benchmark-labeled PRs", () => {
+test("CodSpeed baselines every main merge and runs once per benchmark label on PRs", () => {
   // Every main merge queues a CodSpeed run. Otherwise PR reports compare
   // against a stale main run and attribute intervening merges to the PR
   // (#3488).
   const document = parse(codspeedWorkflow);
   assert.deepEqual(document.on.push, { branches: ["main"] });
   assert.deepEqual(document.on.pull_request, {
-    types: ["labeled", "synchronize", "reopened"],
+    types: ["labeled"],
   });
   // One daily schedule, and it runs only the nightly suite (the nightly
   // extras, never a per-merge case). It is not a main baseline: merges still
@@ -1369,8 +1369,7 @@ test("CodSpeed baselines every main merge and runs only for benchmark-labeled PR
     assert.equal(job.env?.JAZZ_CODSPEED_SUITE, undefined, `${name} must not override the suite`);
   }
   // Every root job carries the label gate; dependent jobs inherit its skip.
-  const labelGate =
-    "github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')";
+  const labelGate = "github.event_name != 'pull_request' || github.event.label.name == 'benchmark'";
   const rootJobsAreGated = (jobs) => {
     for (const [name, job] of Object.entries(jobs)) {
       if (!job.needs) assert.equal(job.if, labelGate, `${name} must carry the label gate`);
@@ -1378,11 +1377,11 @@ test("CodSpeed baselines every main merge and runs only for benchmark-labeled PR
   };
   rootJobsAreGated(document.jobs);
   // Main runs share one group and are never cancelled mid-run, so a burst of
-  // merges coalesces to the running commit plus the latest. PR runs cancel
-  // superseded pushes. Nightly runs get a separate group, so a merge never
+  // merges coalesces to the running commit plus the latest. Adding the
+  // label again cancels the PR's run before. Nightly runs get a separate group, so a merge never
   // replaces a pending nightly run and a nightly run never holds up a merge.
   assert.deepEqual(document.concurrency, {
-    group: `codspeed-example-benchmarks-\${{ github.event.pull_request.number || github.ref }}\${{ ${nightly} && '-nightly' || '' }}`,
+    group: `codspeed-example-benchmarks-\${{ github.event.pull_request.number || github.ref }}\${{ ${nightly} && '-nightly' || '' }}\${{ github.event_name == 'pull_request' && github.event.label.name != 'benchmark' && '-other-label' || '' }}`,
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
   });
   assert.throws(() => {
@@ -1410,7 +1409,7 @@ test("CodSpeed baselines every main merge and runs only for benchmark-labeled PR
   assert.throws(() => {
     const unsafe = parse(
       codspeedWorkflow.replace(
-        "github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')",
+        "github.event_name != 'pull_request' || github.event.label.name == 'benchmark'",
         "true",
       ),
     );
@@ -1424,7 +1423,7 @@ test("CodSpeed measures route fan-out through BandChat's live-rooms case", () =>
   const measure = document.jobs["native-workloads-walltime"];
   assert.equal(
     plan.if,
-    "github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')",
+    "github.event_name != 'pull_request' || github.event.label.name == 'benchmark'",
   );
   assert.deepEqual(measure.needs, ["native-workloads-plan", "native-workloads-build"]);
   assert.equal(measure["runs-on"], "codspeed-macro");
@@ -1520,6 +1519,81 @@ test("React Native artifact builds are explicit same-repository label opt-ins", 
       "label removal must cancel queued artifact work",
     );
   }, /label removal/);
+});
+
+test("at most two full runs of ordinary branches go at a time, and nothing else waits", () => {
+  const { concurrency, jobs } = parse(workflow);
+  const limit = jobs.untrusted.concurrency;
+  // The operators mean the same in JavaScript, so this runs the real expression.
+  const expression = limit.group.match(/^\$\{\{([^]*)\}\}$/)[1];
+  const evaluate = new Function(
+    "github",
+    "contains",
+    "startsWith",
+    "endsWith",
+    "fromJSON",
+    "format",
+    `return (${expression});`,
+  );
+  const group = (event_name, ref, run_number, run_id) =>
+    evaluate(
+      { event_name, ref: `refs/${ref}`, run_number, run_id },
+      (list, item) => list.includes(item),
+      (text, start) => text.startsWith(start),
+      (text, end) => String(text).endsWith(end),
+      JSON.parse,
+      (text, value) => text.replace("{0}", value),
+    );
+
+  const branchGroups = new Set();
+  for (let n = 100; n < 120; n += 1) {
+    branchGroups.add(group("workflow_dispatch", `heads/feature/${n}`, n, n));
+  }
+  assert.deepEqual([...branchGroups].sort(), ["full-branch-run-even", "full-branch-run-odd"]);
+  assert.equal(limit.queue, "max", "runs wait instead of replacing the one that waits");
+  assert.equal(limit["cancel-in-progress"], undefined);
+
+  for (const [event, ref] of [
+    ["workflow_dispatch", "heads/main"],
+    ["workflow_dispatch", "heads/release"],
+    ["workflow_dispatch", "heads/changeset-release/release"],
+    ["workflow_dispatch", "heads/merge-group/7"],
+    ["pull_request", "pull/1/merge"],
+  ]) {
+    const groups = [1, 2, 3].map((n) => group(event, ref, n, 1000 + n));
+    assert.equal(new Set(groups).size, 3, `${event} on ${ref} never waits`);
+    assert.ok(groups.every((name) => !branchGroups.has(name)));
+  }
+
+  // A newer run on a branch cancels the older one, running or waiting.
+  assert.equal(
+    concurrency.group,
+    "${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}",
+  );
+  assert.equal(concurrency["cancel-in-progress"], true);
+});
+
+test("a cancelled full run never reports success", () => {
+  const { jobs } = parse(workflow);
+  const run = (script, env) => spawnSync("bash", ["-ec", script], { env, encoding: "utf8" });
+  const aggregate = jobs["test-rust"].steps[0].run;
+  const suites = (untrusted) => ({
+    UNTRUSTED_RESULT: untrusted,
+    TRUSTED_RESULT: "skipped",
+    DRAFT: "false",
+    COVERED: "false",
+  });
+  assert.equal(run(aggregate, suites("success")).status, 0);
+  for (const result of ["cancelled", "failure", "skipped"]) {
+    assert.notEqual(run(aggregate, suites(result)).status, 0, result);
+  }
+
+  const report = `gh() { printf '%s\\n' "$@"; }\n${jobs["report-dispatched-test-rust"].steps[0].run}`;
+  const state = (RESULT) => run(report, { RESULT }).stdout.match(/^state=(.*)$/m)[1];
+  assert.equal(state("success"), "success");
+  assert.equal(state("failure"), "failure");
+  assert.equal(state("cancelled"), "error");
+  assert.equal(state("skipped"), "error");
 });
 
 test("benchmark correctness stays on ordinary CI while API compilation runs nightly", () => {
