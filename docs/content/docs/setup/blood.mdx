@@ -125,7 +125,8 @@ like a password, and use the same one on every start.
   ../packages/jazz-blood/example/main.blood#setup-blood-config
 </include>
 
-Without a `data_dir`, data is only in memory and is gone when the app closes.
+Without a `data_dir`, data is only in memory and is gone when the app closes. The example sets
+`timeout_ms` to `10_000` (10 seconds).
 
 <include cwd lang="blood" meta='title="main.blood"'>
   ../packages/jazz-blood/example/main.blood#setup-blood-open
@@ -142,6 +143,10 @@ A timeout of `0` neither waits nor reports lost writes.
 
 ## Read and write
 
+By default, `db.all` and `db.one` read only this device. Use `tier: .Remote` when you need rows from
+another device. Offline, the read times out with `Interrupted`: `list` warns and shows local to-dos,
+`done` can still update one this device has, and `clear` stops before deleting anything.
+
 <include cwd lang="blood" meta='title="main.blood"'>
   ../packages/jazz-blood/example/main.blood#setup-blood-commands
 </include>
@@ -151,8 +156,16 @@ permissions on the server. Call `db.wait_for_sync` to find out: it fails if the 
 write. `close` doesn't report that. If the wait runs out of time, it fails with `Interrupted`, and the
 writes are still sent later.
 
+<include cwd lang="blood" meta='title="main.blood"'>
+  ../packages/jazz-blood/example/main.blood#setup-blood-sync
+</include>
+
 `db.transaction` commits when its block gives `Ok` and rolls back when it gives `Err`. It is
 mergeable, like TypeScript's `db.transaction`.
+
+`clear` asks the server for finished to-dos, then reads them again on this device. The transaction
+deletes all the finished to-dos from that second read at once. A to-do finished elsewhere between
+the two reads may stay until the next `clear`.
 
 ## Follow changes and answer token requests
 
