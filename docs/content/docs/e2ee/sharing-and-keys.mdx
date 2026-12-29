@@ -103,7 +103,7 @@ The first encrypted write to a space creates its key. A new member's devices get
 device that already holds it, so one of those has to be online. Until the key arrives, the new
 member's reads [leave the encrypted rows out](/docs/e2ee/getting-started#rows-this-device-cannot-read),
 and an update to the space waits up to ten seconds for the key, then fails with `key-pending`. A new
-row doesn't: Jazz stores it at once and sends it [once the key is there](#writes-that-wait-for-a-key).
+row doesn't: Jazz stores it first and sends it [once the key is there](#writes-that-wait-for-a-key).
 
 Jazz delivers keys when the app starts, when it reconnects, and while it has a subscription on
 the space. To deliver straight away:
@@ -128,13 +128,16 @@ encrypts them again and sends them. This has no time limit, and lasts through re
 other spaces go ahead, except those to a waiting row or that refer to a row created by a waiting
 write.
 
-New rows are always stored first, also in a space that has had its key for long. Jazz then asks the
-server whether the key is still the right one, where the device can't tell by itself: after the app
-starts or reconnects, and when a member was removed. The row is sent after that. If the key was
-replaced and the device has the new one by then, Jazz encrypts the row again under it. Otherwise the
-row is sent under the old key. If the user was removed from the space, the row is refused although
-the insert succeeded, and disappears from the device: `wait({ tier: "global" })` on the insert
-rejects with `permission_denied`. Updates wait for that check before they are stored.
+New rows are always stored first, also in a space that has had its key for long. In a space created
+moments earlier, storing a row can still take a second or two while online.
+`wait({ tier: "local" })` on the insert tells you when it's stored. Jazz then asks the server
+whether the key is still the right one, where the device can't tell by itself: after the app starts
+or reconnects, and when a member was removed. The row is sent after that. If the key was replaced
+and the device has the new one by then, Jazz encrypts the row again under it. Otherwise the row is
+sent under the old key. [Remove a member](#remove-a-member) says what a removed member can still
+read. If the user was removed from the space, the row is refused although the insert succeeded, and
+disappears from the device: `wait({ tier: "global" })` on the insert rejects with
+`permission_denied`. Updates wait for that check before they are stored.
 
 In a browser, a new row goes out while a tab of the app is open. If the only tab closes before the
 check is done, the row stays on the device and goes out when the app is opened again.
