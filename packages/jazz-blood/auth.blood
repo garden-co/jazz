@@ -1,0 +1,20 @@
+/// Signing in, and the callback Jazz asks for things.
+namespace jazz
+
+/// What the token callback needs; freed only once `native_close` has returned.
+priv linear struct Tokens { ctx: u64 }
+
+/// A new device account's key, for `Auth.DeviceKey`. Keep it as a password.
+pub fn generate_device_key() -> str needs { Native } fails { Error } { native_device_key()? }
+
+priv fn open_bearer(config: str, token: str) -> Db needs { Native } fails { Error } {
+    fail Error { kind: .NotSupported, message: "Bearer sign-in is not supported in the Blood bindings yet" }
+}
+
+/// Jazz calls this on a thread of its own when it needs a token. A trap here ends the whole process.
+/// Returning non-zero says that no token could be fetched: the user stays signed in, and Jazz asks again.
+@c_fn("jazz_blood_on_request")
+priv fn on_request(ctx: u64, reason: Option<std.ffi.CStr>, mut answer: u64) -> i32 {
+    answer = 0
+    1
+}

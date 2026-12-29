@@ -1,0 +1,30 @@
+namespace jazz
+
+test "each of Jazz's error kinds has its own" {
+    let kinds: Vec<(str, ErrorKind)> = [
+        ("refused", .Refused), ("io", .Io), ("closed", .Closed), ("permission", .Permission)
+        ("notSupported", .NotSupported), ("conflict", .Conflict), ("bundleMismatch", .BundleMismatch)
+        ("noAccount", .NoAccount), ("replaced", .Replaced), ("noUser", .NoUser)
+        ("unsynced", .Unsynced), ("interrupted", .Interrupted), ("brandNew", .Unknown)
+    ]
+    for k in kinds {
+        let json = "{\"kind\":\"${k.0}\",\"message\":\"why\",\"pending\":2}"
+        let e = error_from_json(json)
+        assert e.kind == k.1
+        assert e.message == "why"
+        assert e.detail == json
+    }
+}
+
+test "an error that isn't JSON is kept whole" {
+    let e = error_from_json("oops")
+    assert e.kind == .Unknown
+    assert e.detail == "oops"
+}
+
+test "a result of another shape is a decode error" {
+    match try { decode<Vec<u64>>("{}")? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.kind == .Decode; assert e.detail == "{}" }
+    }
+}
