@@ -991,7 +991,7 @@ fn wire(client: &Db, server: &Db, merges: bool) -> (jazz::db::Upstream, Rc<RefCe
 /// app's schema.
 fn open_without_tables(path: &Path) -> Db {
     let client = open_at(compile_schema(&SchemaBuilder::new().build()), 1, path);
-    block_on(client.become_replica());
+    block_on(client.become_replica()).unwrap();
     client
 }
 
@@ -999,14 +999,14 @@ fn open_without_tables(path: &Path) -> Db {
 /// migration, one of v2. `synced`: it synced with `server` before.
 fn unsent_of_two_versions(path: &Path, server: &Db, synced: bool) {
     let client = open_at(v1(), 1, path);
-    block_on(client.become_replica());
+    block_on(client.become_replica()).unwrap();
     if synced {
         let _link = link(&client, server);
         pump(server, &[&client]);
     }
     insert(&client, 2, &[("title", "of v1")]);
     let client = common::reinstall(client, path, config(v2(), 1), vec![lens()]);
-    block_on(client.become_replica());
+    block_on(client.become_replica()).unwrap();
     insert(&client, 3, &[("title", "of v2"), ("tag", "new")]);
     assert_eq!(client.pending_upload_count(), 2);
 }
@@ -1114,7 +1114,7 @@ fn a_store_opened_without_tables_keeps_an_encrypted_apps_writes() {
     let path = dir.path().join("client");
     let server = authority_at(encrypted_v1(), &dir.path().join("server"));
     let client = open_at(encrypted_v1(), 1, &path);
-    block_on(client.become_replica());
+    block_on(client.become_replica()).unwrap();
     insert(&client, 2, &[("title", "unsent")]);
     drop(client);
 
@@ -1125,7 +1125,7 @@ fn a_store_opened_without_tables_keeps_an_encrypted_apps_writes() {
     drop((link, client));
 
     let client = open_at(encrypted_v1(), 1, &path);
-    block_on(client.become_replica());
+    block_on(client.become_replica()).unwrap();
     let _link = wire(&client, &server, true);
     pump(&server, &[&client]);
     assert_eq!(client.pending_upload_count(), 0);
@@ -1142,7 +1142,7 @@ fn a_store_opened_without_tables_uploads_writes_from_before_encryption() {
         let (server_path, path) = (dir.path().join("server"), dir.path().join("client"));
         let server = authority_at(v1(), &server_path);
         let client = open_at(v1(), 1, &path);
-        block_on(client.become_replica());
+        block_on(client.become_replica()).unwrap();
         insert(&client, 2, &[("title", "unsent")]);
         drop(client);
         if !recorded {

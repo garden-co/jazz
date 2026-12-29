@@ -1220,7 +1220,7 @@ fn connect_current(client: &Db, server: &Db, losing: bool) -> Upstream {
 fn open_without_tables(path: &Path, node: NodeUuid) -> Db {
     let config = config(compile_schema(&Schema::default()), node);
     let db = block_on(Db::open_at(config, path, FileOptions::default())).unwrap();
-    block_on(db.become_replica());
+    block_on(db.become_replica()).unwrap();
     db.track_upstream_rejections();
     db
 }
