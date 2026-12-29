@@ -12147,12 +12147,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 conditions.push(format!("(v._state & {STATE_DELETED}) = 0"));
             }
             // Driven from the candidates: each searches the rows as of the
-            // cut by its key.
+            // cut by its key. The limit is bound last: a comparison with a
+            // claim the session lacks is false and leaves its value unused,
+            // and SQLite takes none past the last one a statement names.
+            ctx.params.push(Sql::Integer(1));
             let sql = format!(
                 "SELECT 1 FROM ({}) AS k WHERE EXISTS (SELECT 1 FROM {source} AS v WHERE {}) \
-                 LIMIT 1",
+                 LIMIT ?{}",
                 candidates.join(" UNION ALL "),
-                conditions.join(" AND ")
+                conditions.join(" AND "),
+                ctx.params.len()
             );
             if ctx.fits_otherwise(sql.len()) {
                 writes = written_since;

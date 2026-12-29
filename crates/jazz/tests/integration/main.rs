@@ -195,6 +195,8 @@ mod maybe_conflicting;
 mod merge_after_reopen;
 #[path = "../mirrored_lens_defaults.rs"]
 mod mirrored_lens_defaults;
+#[path = "../missing_claim_snapshot_read.rs"]
+mod missing_claim_snapshot_read;
 #[path = "../mutation_admission.rs"]
 mod mutation_admission;
 #[path = "../negated_exists_policies.rs"]
