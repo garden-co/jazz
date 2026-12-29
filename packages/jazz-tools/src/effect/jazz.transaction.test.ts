@@ -1,7 +1,9 @@
 import { Cause, Effect, Exit } from "effect";
 import { describe, expect, it, vi } from "vitest";
+import { PersistedWriteRejectedError } from "../runtime/client.js";
 import type { Db, Transaction } from "../runtime/db.js";
-import { Jazz, type JazzTransaction } from "./jazz.js";
+import type { JazzError } from "./errors.js";
+import { Jazz, type JazzDb, type JazzTransaction } from "./jazz.js";
 
 vi.mock("../runtime/default-create-db.js", () => ({ createDb: vi.fn() }));
 
@@ -90,4 +92,44 @@ describe.each(["mergeable", "serializable"] as const)("%s Effect transaction", (
     expect(rollback).toHaveBeenCalledOnce();
     expect(commit).not.toHaveBeenCalled();
   });
+});
+
+it.each(["read", "commit"])("fails with JazzWriteRejected on a conflict at a %s", async (at) => {
+  const conflict = new PersistedWriteRejectedError(
+    "tx" as never,
+    "transaction_conflict",
+    "Retry the transaction",
+  );
+  const refused = () => Promise.reject(conflict);
+  const rollback = vi.fn(async () => true);
+  const transaction = {
+    all: at === "read" ? refused : async () => [],
+    commit: () => ({ txId: refused(), wait: refused }),
+    rollback,
+  };
+  const jazz = Jazz.fromDb({ beginSerializableTransaction: () => transaction } as unknown as Db);
+  const query = { _build: () => "{}" } as never;
+  const failure = await Effect.runPromise(
+    Effect.flip(jazz.serializableTransaction((tx) => tx.all(query))),
+  );
+  expect(failure).toMatchObject({
+    _tag: "JazzWriteRejected",
+    transactionId: "tx",
+    code: "transaction_conflict",
+    reason: "Retry the transaction",
+  });
+  expect(rollback).toHaveBeenCalledOnce();
+});
+
+it("only a serializable transaction's reads have a conflict in their error type", () => {
+  const query = {} as never;
+  // Compiled, never run.
+  const typed = (jazz: JazzDb) => {
+    const reader = (reads: Pick<JazzDb, "all">): Effect.Effect<unknown[], JazzError> =>
+      reads.all(query);
+    jazz.transaction((tx) => reader(tx));
+    // @ts-expect-error these reads can fail with JazzWriteRejected too
+    jazz.serializableTransaction((tx) => reader(tx));
+  };
+  expect(typed).toBeTypeOf("function");
 });

@@ -332,9 +332,10 @@ this conflict if you can still read the older version. Unchanged rows remain rea
 as long as you still have access.
 
 A conflict rejects with code `serialization_conflict` or `transaction_conflict`; treat both as "read
-again and retry". A rejection is different from a transport error, such as "websocket transport
-error" during an outage: there the transaction may still reach the authority, so check before you
-retry it.
+again and retry". In TypeScript it is a `PersistedWriteRejectedError`, whether the commit or a read
+inside the transaction met it, so put the whole transaction inside the `try`. A rejection is
+different from a transport error, such as "websocket transport error" during an outage: there the
+transaction may still reach the authority, so check before you retry it.
 
 <Callout type="warn">
   The authority checks only the reads the writing client reports. That keeps honest writers from
