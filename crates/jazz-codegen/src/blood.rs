@@ -192,6 +192,15 @@ fn unsupported_type(ty: &ColumnType) -> Option<&'static str> {
     }
 }
 
+/// The values of the enum that values of `ty` are, or are arrays of, if any.
+fn enum_values(ty: &ColumnType) -> Option<&[String]> {
+    match ty {
+        ColumnType::Array { element } => enum_values(element),
+        ColumnType::Enum { variants } => Some(variants),
+        _ => None,
+    }
+}
+
 /// A table as the bindings hold it.
 struct TableOut<'a> {
     /// The authored name.
@@ -210,7 +219,7 @@ struct Field<'a> {
     /// The field and the function are both named this.
     ident: String,
     ty: &'a ColumnType,
-    /// The generated enum its values have, if they have one.
+    /// The generated enum its values have, or empty.
     enumeration: String,
     nullable: bool,
     /// Whether leaving it out of an insert stores something other than null.
@@ -289,8 +298,15 @@ impl<'a> Writer<'a> {
             if let Some(other) = taken.insert(ident.clone(), what.clone()) {
                 return Err(clash(&other, &what, &format!("name `{ident}`")));
             }
-            let enumeration = format!("{row}{}", type_ident(&column.name, &what)?);
-            self.declare_enum(&column.ty.ty, &enumeration, &what)?;
+            // Only an enum needs the column's name as a type's, which `self` can't be.
+            let enumeration = match enum_values(&column.ty.ty) {
+                Some(variants) => {
+                    let name = format!("{row}{}", type_ident(&column.name, &what)?);
+                    self.declare_enum(variants, &name, &what)?;
+                    name
+                }
+                None => String::new(),
+            };
             fields.push(Field {
                 name: &column.name,
                 ident,
@@ -303,18 +319,13 @@ impl<'a> Writer<'a> {
         Ok(fields)
     }
 
-    /// Declares the enum `name` if values of `ty` are, or are arrays of, one.
+    /// Declares the enum `name` of the values `variants`.
     fn declare_enum(
         &mut self,
-        ty: &'a ColumnType,
+        variants: &'a [String],
         name: &str,
         what: &str,
     ) -> Result<(), CodegenError> {
-        let variants = match ty {
-            ColumnType::Array { element } => return self.declare_enum(element, name, what),
-            ColumnType::Enum { variants } => variants,
-            _ => return Ok(()),
-        };
         let mut values: Vec<(String, &str)> = Vec::new();
         for value in variants {
             let of = format!("value `{value}` of {what}");

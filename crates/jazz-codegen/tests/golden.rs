@@ -531,6 +531,26 @@ fn blood_refuses_names_it_cannot_write_or_tell_apart() {
     }
 }
 
+/// `self` names a field and a function as `r#self`, but no type, and only an
+/// enum column names a type.
+#[test]
+fn blood_refuses_a_column_named_self_only_where_it_names_an_enum() {
+    let app = |ty: &str| app_of(&format!(r#""notes": {{ "columns": {{ "self": {ty} }} }}"#));
+    for ty in ["\"string\"", r#"{ "array": "int" }"#] {
+        let generated = jazz_codegen::generate_app(Lang::Blood, &app(ty)).unwrap();
+        for expected in ["pub r#self: ", "pub fn r#self() -> "] {
+            assert!(generated.contains(expected), "{expected:?} in\n{generated}");
+        }
+    }
+    for ty in [r#"{ "enum": ["a"] }"#, r#"{ "array": { "enum": ["a"] } }"#] {
+        let error = blood_refusal(&app(ty));
+        assert!(
+            error.contains("column `notes.self` has no Blood name"),
+            "{error}"
+        );
+    }
+}
+
 /// Every float an insert or an update writes is checked first, and refused
 /// by the column's authored name.
 #[test]
