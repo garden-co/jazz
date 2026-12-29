@@ -3675,8 +3675,10 @@ the space since it started or came back online, §3.5), the commit is held
 until a check **that began after the row was stored** was answered:
 
 - nothing changed: it goes up as it is;
-- the space has a newer version, or the check rotates it: the cells are sealed
-  again under the newest version before they are sent;
+- the device holds a newer version by then, or the check rotates the space: the
+  cells are sealed again under the newest version held before they are sent. If
+  the space has a newer version whose key has not reached the device, the row
+  goes up under the one it holds;
 - the account is no longer a member: the commit is refused with
   `authorization_denied` and the app is told, as below;
 - a rotation the authority refuses leaves the current version, as for a write;

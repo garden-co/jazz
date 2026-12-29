@@ -1237,6 +1237,61 @@ fn a_removed_member_with_the_key_is_told_its_offline_write_was_refused() {
     }
 }
 
+/// Contract: so is a member who adds a row offline after the removal, while
+/// their device also lacks a key made before it, whether or not the app reads
+/// the project.
+///
+/// ```text
+/// Alice ──new key, not delivered──removes Bob
+/// Bob, offline ──adds a row──► online ──► refused
+/// ```
+#[test]
+fn a_row_added_offline_after_a_removal_is_refused_and_told() {
+    for case in 0..4 {
+        let [only_creators, reads] = [1, 2].map(|bit| case & bit != 0);
+        let case = format!("only creators {only_creators}, reads {reads}");
+        let world = if only_creators {
+            World::new()
+        } else {
+            World::with(&members_update())
+        };
+        let alice = world.open(&world.disk(0xa1, 1));
+        let mut bob = world.open(&world.disk(0xb0, 2));
+        let mallory = world.open(&world.disk(0xc0, 3));
+        let project = world.project(&alice, &[&bob, &mallory]);
+        let _alices = alice.follow("tasks");
+        let open = bob.follow("tasks");
+        alice.task(&world, project, "first");
+        (0..3).for_each(|_| world.settle(&[&alice, &bob, &mallory]));
+        bob.task(&world, project, "his");
+        world.settle(&[&alice, &bob]);
+
+        alice.client.limit_rotation_first_batch_for_test(0);
+        alice.client.hold_rotation_batches_for_test(true);
+        alice.client.fail_rotation_batches_for_test(1000);
+        alice.client.hide_pass_writes_for_test(true);
+        alice.remove(project, &mallory);
+        alice.task(&world, project, "under the new key");
+        (0..2).for_each(|_| world.settle(&[&alice]));
+        assert_eq!(world.stored("__e2ee_space_successors"), 1, "{case}");
+        (0..2).for_each(|_| world.settle(&[&bob]));
+        let _open = reads.then_some(open);
+
+        bob.offline();
+        alice.remove(project, &bob);
+        world.settle(&[&alice]);
+        let row = bob.task(&world, project, "late");
+        assert!(bob.db.take_upstream_rejections().is_empty(), "{case}");
+        world.online(&mut bob);
+        (0..3).for_each(|_| world.settle(&[&alice, &bob]));
+        assert_eq!(bob.held(), [], "{case}");
+        assert_eq!(bob.db.take_upstream_rejections().len(), 1, "{case}");
+        assert!(!bob.titles(&world, project).contains(&"late".to_owned()));
+        let stored = all(&world.server, Query::from("tasks")).unwrap();
+        assert!(stored.iter().all(|task| task.row_uuid().0 != row), "{case}");
+    }
+}
+
 /// Contract: a change to a held row goes up behind it, sealed again too, and
 /// what does not depend on a held commit does not wait.
 #[test]
@@ -1824,6 +1879,37 @@ fn a_write_of_a_tab_that_closes_goes_up_with_the_next_tab() {
         alice.titles(&world, project),
         ["checked", "checked", "checked", "last", "owner"]
     );
+}
+
+/// Contract: a new row whose tab closes while its key is still to be checked
+/// stays on the device, and goes up with the next tab.
+#[test]
+fn a_new_row_whose_key_was_not_checked_goes_up_with_the_next_tab() {
+    let world = World::new();
+    let alice = world.open(&world.disk(0xa1, 1));
+    let mut bob = Browser::open(&world, 0xb0, 10);
+    let project = world.project(&alice, &[&bob.tabs[0]]);
+    let _open = (alice.follow("tasks"), bob.tabs[0].follow("tasks"));
+    alice.task(&world, project, "owner");
+    world.settle(&[&alice, &bob.tabs[0]]);
+    assert_eq!(bob.tabs[0].titles(&world, project), ["owner"]);
+    bob.tabs.clear();
+
+    let mut closing = world.open(&world.tab(bob.worker(), &bob.store, 13));
+    let insert = (closing.db).insert("tasks", task(project, "last"), Default::default());
+    block_on(insert).unwrap();
+    block_on(closing.db.tick()).unwrap();
+    block_on(bob.worker().db.tick()).unwrap();
+    closing.cut();
+    drop(closing);
+    pump(&world.server, &bob.worker().db);
+    assert_eq!(world.stored("tasks"), 1);
+
+    let next = world.open(&world.tab(bob.worker(), &bob.store, 14));
+    world.settle(&[&alice, &next]);
+    assert_eq!(next.held(), []);
+    assert_eq!(world.stored("tasks"), 2);
+    assert_eq!(alice.titles(&world, project), ["last", "owner"]);
 }
 
 /// Contract: any tab may discard a waiting write of its browser, connected
@@ -5581,6 +5667,65 @@ fn a_text_right_after_a_change_of_members_waits_for_the_new_ones_key() {
             }
         }
     }
+}
+
+/// Contract: as above for an edit made without a connection: it goes up only
+/// once the member who was added meanwhile was sent the key. (A new row has
+/// its key checked for itself.)
+#[test]
+fn an_edit_made_offline_waits_for_the_key_of_a_member_added_meanwhile() {
+    let mut permissions: serde_json::Value = serde_json::from_str(&members_update()).unwrap();
+    let tasks = &mut permissions["tables"]["tasks"];
+    tasks["update"] = tasks["read"].clone();
+    let world = World::with(&permissions.to_string());
+    let mut alice = world.open(&world.disk(0xa1, 1));
+    let bob = world.open(&world.disk(0xb0, 2));
+    let carol = world.open(&world.disk(0xc0, 3));
+    let project = world.project(&alice, &[&bob]);
+    let row = alice.task(&world, project, "first");
+    (0..2).for_each(|_| world.settle(&[&alice, &bob]));
+    alice.offline();
+    for _ in 0..4 {
+        alice.drive();
+        block_on(alice.db.tick()).unwrap();
+    }
+    // Bob, the only other one with the key, is gone before he sends it to
+    // Carol.
+    bob.add(project, &carol);
+    bob.remove(project, &bob);
+    for _ in 0..20 {
+        block_on(bob.db.tick()).unwrap();
+        block_on(world.server.tick()).unwrap();
+    }
+    assert_eq!(world.stored(MEMBERS), 2);
+    let edited = || {
+        let rows = all(&world.server, Query::from("tasks")).unwrap();
+        rows.iter().map(|row| row.seq().seq).max().unwrap()
+    };
+    let before = edited();
+    let edit = alice.wrote(&world, async || {
+        let cells = task(project, "edited");
+        (alice.db)
+            .update("tasks", RowUuid(row), cells, Default::default())
+            .await
+    });
+    edit.unwrap();
+    let slow = SlowLink::default();
+    slow.connect(&world, &None, &mut alice);
+    let start = slow.now.get();
+    while edited() == before {
+        slow.trip(&world, &alice);
+        assert!(slow.now.get() - start < 100, "{:?}", alice.held());
+    }
+    let to_carol = Value::Uuid(account(0xc0).account_id().unwrap().0);
+    let key =
+        Query::from("__e2ee_space_deliveries").filter(eq(col("recipientAccountId"), lit(to_carol)));
+    let key = all(&world.server, key).unwrap();
+    let sent = key.iter().map(|row| row.seq().seq).max();
+    assert!(
+        sent.is_some_and(|sent| sent < edited()),
+        "the edit came first"
+    );
 }
 
 /// Contract: a tab that opens with another tab's undecided key beside the

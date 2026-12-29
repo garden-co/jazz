@@ -4,6 +4,6 @@
 
 A new encrypted row is now stored on the device and shown at once, without waiting for the server. Before, the first insert into a space after the app opened, came back online or a member was removed waited until the device had checked the space's key.
 
-The check now follows, and the row is sent only after it. If the key was replaced meanwhile, Jazz encrypts the row again under the new one. If the user was removed from the space, the row is refused with `permission_denied` after the insert returned, and is gone from the device: `.wait({ tier: "global" })` on the insert rejects then.
+The check now follows, and the row is sent only after it. If the key was replaced meanwhile and the device has the new one by then, Jazz encrypts the row again under it. If the user was removed from the space, the row is refused with `permission_denied` after the insert returned, and is gone from the device: `.wait({ tier: "global" })` on the insert rejects then.
 
 Updates, restores and streamed values still wait for the key first.
