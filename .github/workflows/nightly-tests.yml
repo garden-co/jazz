@@ -29,9 +29,10 @@ name: Nightly tests
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
-# - ci-suite: all of ci-suite.yml. Merge groups skip its Kotlin, Go, Swift,
-#   React Native and Durable Object suites unless they change those suites'
-#   own code (dev/gates/nightly-suites.mjs).
+# - ci-suite: the Kotlin, Go, Swift, React Native and Durable Object suites of
+#   ci-suite.yml, which merge groups skip unless they change those suites' own
+#   code (dev/gates/nightly-suites.mjs). All of ci-suite.yml if no green merge
+#   group ran the rest on this tree (dev/ci/main-push-coverage.sh).
 # - release-packages: release-artifacts.yml, every release package built from
 #   main as a release builds it.
 # - rn-native-artifacts: the React Native relay linked into an Android and an
@@ -69,9 +70,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       statuses: read
     outputs:
       passed: ${{ steps.status.outputs.passed }}
+      covered: ${{ steps.coverage.outputs.covered }}
     steps:
       - id: status
         env:
@@ -83,6 +86,24 @@ jobs:
             --jq '[.[] | select(.context == "nightly" and .creator.login == "github-actions[bot]")][0].state // ""')"
           echo "nightly status of ${SHA}: ${state:-none}"
           if [ "${state}" = success ]; then echo "passed=true" >> "${GITHUB_OUTPUT}"; fi
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        if: steps.status.outputs.passed != 'true'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Look for a merge group that already tested this tree
+        id: coverage
+        if: steps.status.outputs.passed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if group="$(dev/ci/main-push-coverage.sh "${SHA}")"; then
+            echo "::notice::${group} passed on this tree; running only the suites merge groups can skip"
+            echo "covered=true" >> "${GITHUB_OUTPUT}"
+          fi
 
   ci-suite:
     needs: [already-passed]
@@ -95,6 +116,7 @@ jobs:
     with:
       trusted-cache: true
       sccache-write: true
+      scope: ${{ needs.already-passed.outputs.covered == 'true' && 'nightly' || 'full' }}
     secrets: inherit
 
   # After ci-suite, so the two don't take every runner at once.
