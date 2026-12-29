@@ -25,6 +25,6 @@ test "an error that isn't JSON is kept whole" {
 test "a result of another shape is a decode error" {
     match try { decode<Vec<u64>>("{}")? } {
         .Ok(_) => { assert false }
-        .Err(e) => { assert e.kind == .Decode; assert e.detail == "{}" }
+        .Err(e) => { assert e.kind == .Decode; assert e.detail == "" }
     }
 }

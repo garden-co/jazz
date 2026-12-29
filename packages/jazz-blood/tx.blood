@@ -36,11 +36,11 @@ pub fn Db.transaction<T>(db: Db, body: Tx -> Result<T, Error> from {}) -> T need
 /// The rows the query finds, as this transaction sees them.
 pub fn Tx.all<R: std.Json>(tx: Tx, q: Query<R>) -> Vec<R> needs { Native } fails { Error } {
     let s = tx.scope()
-    decode(call(s.handle, "all", read_args(q, s.tx.clone()))?)?
+    decode(call(s.handle, "all", read_args(q, s.tx.clone())?)?)?
 }
 
 /// The first row the query finds, as this transaction sees them, if any.
 pub fn Tx.one<R: std.Json>(tx: Tx, q: Query<R>) -> Option<R> needs { Native } fails { Error } {
     let s = tx.scope()
-    decode(call(s.handle, "one", read_args(q, s.tx.clone()))?)?
+    decode(call(s.handle, "one", read_args(q, s.tx.clone())?)?)?
 }

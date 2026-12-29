@@ -60,7 +60,7 @@ priv fn unlisten(ctx: u64) {
 
 /// Follows a query's result until `Live.close`.
 pub fn Db.subscribe<R: std.Json>(db: Db, q: Query<R>) -> Live<R> needs { Native } fails { Error } {
-    subscribe_json(db.handle, query_json(q))?
+    subscribe_json(db.handle, query_json(q)?)?
 }
 
 /// Starts a live query from the query's JSON.

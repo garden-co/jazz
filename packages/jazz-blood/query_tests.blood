@@ -34,9 +34,9 @@ fn titles(db: Db, q: Query<Task>) -> str needs { Native } fails { Error } {
 }
 
 test "a query is the JSON Jazz reads" {
-    assert query_json(tasks()) == r#"{"table":"todos"}"#
+    assert query_json(tasks())? == r#"{"table":"todos"}"#
     let q = tasks().filter(done().eq(false)).filter(note().is_null()).order_by(rank().desc()).limit(2).offset(1)
-    assert query_json(q) == r#"{"table":"todos","where":[{"column":"done","op":"eq","value":false},{"column":"note","op":"isNull"}],"orderBy":[{"column":"rank","direction":"desc"}],"limit":2,"offset":1}"#
+    assert query_json(q)? == r#"{"table":"todos","where":[{"column":"done","op":"eq","value":false},{"column":"note","op":"isNull"}],"orderBy":[{"column":"rank","direction":"desc"}],"limit":2,"offset":1}"#
 }
 
 test "each filter keeps the rows it names" {
@@ -92,4 +92,60 @@ test "one gives the first row, or none" {
         let .Some(task) = first else { assert false; return }
         assert task.title == "dates"
     }
+}
+
+/// Whether the query was refused, with an error that names `column` and says what to use instead.
+fn refused_for<T>(got: Result<T, Error>, column: str) -> bool {
+    match got {
+        .Ok(_) => false
+        .Err(e) => e.kind == .Refused && e.message.contains("column $column ") && e.message.contains("is_null")
+    }
+}
+
+/// Whether each way to read refuses the query, in and out of a transaction.
+fn all_refuse(db: Db, q: Query<Task>, column: str) -> bool needs { Native } fails { Error } {
+    let (all_tx, one_tx) = db.transaction { tx =>
+        Result.Ok((refused_for(try { tx.all(q)? }, column), refused_for(try { tx.one(q)? }, column)))
+    }?
+    let followed = match try { db.subscribe(q)? } {
+        .Ok(live) => { live.close(); false }
+        .Err(e) => refused_for(Result<(), Error>.Err(e), column)
+    }
+    all_tx && one_tx && followed && refused_for(try { db.all(q)? }, column) && refused_for(try { db.one(q)? }, column)
+}
+
+test "comparing with a number that isn't finite is refused, never a search for null" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        seed(db)?
+        let infinity: f64 = 1.0 / 0.0
+        let values: Vec<f64> = [infinity, -infinity, infinity - infinity]
+        for v in values {
+            for c in [rank().eq(v), rank().ne(v), rank().lt(v), rank().lte(v), rank().gt(v), rank().gte(v), rank().contains(v)] {
+                assert all_refuse(db, tasks().filter(c), "rank")?
+            }
+        }
+        // Conditions beside it change nothing, and the first one refused is named.
+        let q = tasks().filter(done().eq(true)).filter(rank().eq(infinity)).filter(title().eq("bread"))
+        assert all_refuse(db, q, "rank")?
+    }
+}
+
+test "comparing with a null, or a list that holds a number that isn't finite, is refused" {
+    let extra: Column<Task, Json> = Column.new("extra")
+    for text in ["null", " null "] {
+        assert refused_for(try { query_json(tasks().filter(extra.eq(Json.parse(text)?)))? }, "extra")
+    }
+    let maybe: Column<Task, Option<str>> = Column.new("note")
+    assert refused_for(try { query_json(tasks().filter(maybe.eq(.None)))? }, "note")
+    let scores: Column<Task, Vec<f64>> = Column.new("scores")
+    assert refused_for(try { query_json(tasks().filter(scores.eq([1.0, 1.0 / 0.0])))? }, "scores")
+    assert refused_for(try { query_json(tasks().filter(scores.eq([1.0, 2.0])))? }, "scores") == false
+}
+
+test "values that only look like null, or hold one of their own, can be compared with" {
+    let extra: Column<Task, Json> = Column.new("extra")
+    assert query_json(tasks().filter(title().eq("null")))? == r#"{"table":"todos","where":[{"column":"title","op":"eq","value":"null"}]}"#
+    assert query_json(tasks().filter(extra.eq(Json.parse(r#"{"a":[1,null]}"#)?)))? == r#"{"table":"todos","where":[{"column":"extra","op":"eq","value":{"a":[1,null]}}]}"#
 }

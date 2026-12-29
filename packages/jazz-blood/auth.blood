@@ -1,20 +1,263 @@
 /// Signing in, and the callback Jazz asks for things.
 namespace jazz
 
-/// What the token callback needs; freed only once `native_close` has returned.
-priv linear struct Tokens { ctx: u64 }
+/// Why Jazz asks for a token.
+@derive(Copy, Eq, Show)
+pub enum TokenReason {
+    /// To reach the server for the first time, or after opening without it.
+    Connect
+    /// The current token is close to its end.
+    Renew
+    /// The server refused the current token, or an earlier request got no answer.
+    Expired
+    /// Any other reason, such as a refresh Jazz decided on, or one this version doesn't know.
+    Refresh
+}
+
+/// How long a token request waits for the app: a minute.
+const ANSWER_LIMIT_NS: u64 = 60_000_000_000
+
+/// One time Jazz asked for a token; no two have the same `id`.
+@derive(Copy)
+priv struct Question { id: u64, reason: TokenReason }
+
+/// What a bearer sign-in needs until the app is closed. A question goes to `asks`, and its token comes back in
+/// `answers`: `.None` ends one wait without a token, and closing `answers` ends them all.
+priv linear struct Tokens {
+    /// Names the callback's box.
+    ctx: u64
+    asks: std.sync.Channel<Question>
+    answers: std.sync.Channel<Option<str>>
+    state: std.sync.Shared<std.sync.Mutex<TokenState>>
+}
+
+/// The callback's ends of the same, in a box that is freed only once `native_close` has returned.
+priv linear struct CallbackEnds {
+    asks: std.sync.Sink<Question>
+    /// The other end of `asks`, to drop what no longer waits.
+    asked: std.sync.Receiver<Question>
+    answers: std.sync.Receiver<Option<str>>
+    state: std.sync.Shared<std.sync.Mutex<TokenState>>
+    limit_ns: u64
+}
+
+priv struct TokenState {
+    /// The last token the app gave.
+    token: str
+    /// Whether the app is still inside `open`, where it can't answer.
+    opening: bool
+    /// Whether a sign-out runs, or has succeeded: no question waits meanwhile.
+    leaving: bool
+    /// The questions that wait for an answer; Jazz can ask two at once.
+    waiting: Vec<u64>
+    /// The `id` of the newest question.
+    last_id: u64
+}
 
 /// A new device account's key, for `Auth.DeviceKey`. Keep it as a password.
 pub fn generate_device_key() -> str needs { Native } fails { Error } { native_device_key()? }
 
-priv fn open_bearer(config: str, token: str) -> Db needs { Native } fails { Error } {
-    fail Error { kind: .NotSupported, message: "Bearer sign-in is not supported in the Blood bindings yet" }
+priv fn open_bearer(config: str, token: str, limit_ns: u64 = ANSWER_LIMIT_NS) -> Db needs { Native } fails { Error } {
+    let tokens = new_tokens(token, limit_ns)?
+    match try { native_open_user(config, tokens.ctx)? } {
+        .Ok(handle) => {
+            tokens.state.with_mutex { mut s => s.opening = false }
+            Db { handle, tokens: .Some(move tokens) }
+        }
+        .Err(e) => { free_tokens(move tokens); fail e }
+    }
 }
 
-/// Jazz calls this on a thread of its own when it needs a token. A trap here ends the whole process.
-/// Returning non-zero says that no token could be fetched: the user stays signed in, and Jazz asks again.
+priv fn new_tokens(token: str, limit_ns: u64) -> Tokens fails { Error } {
+    let asks: std.sync.Channel<Question> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<Option<str>> = std.sync.Channel.unbounded()
+    let state = std.sync.Shared.new_mutex(TokenState { token: token.clone(), opening: true, leaving: false, waiting: [], last_id: 0 })
+    let ends = CallbackEnds {
+        asks: asks.sink()
+        asked: asks.with_receiver { r => r.share() }
+        answers: answers.with_receiver { r => r.share() }
+        state: state.share()
+        limit_ns
+    }
+    match std.hot.try_box_new_shared(move ends) {
+        .Ok(ctx) => Tokens { ctx, asks: move asks, answers: move answers, state: move state }
+        .Err(ends) => {
+            free_ends(move ends)
+            free_tokens(Tokens { ctx: 0, asks: move asks, answers: move answers, state: move state })
+            fail Error { kind: .Refused, message: "this process has too many apps and subscriptions open" }
+        }
+    }
+}
+
+/// Only once no callback runs or will run.
+priv fn free_tokens(move t: Tokens) {
+    let Tokens { ctx, asks, answers, state } = move t
+    if lease_ends(ctx) is .Some(leased) {
+        let (lease, ends) = move leased
+        std.hot.box_retire(move lease)
+        free_ends(move ends)
+    }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn free_ends(move e: CallbackEnds) {
+    let CallbackEnds { asks, asked, answers, state, limit_ns: _ } = move e
+    std.sync.Sink.release(move asks)
+    std.sync.Receiver.release(move asked)
+    std.sync.Receiver.release(move answers)
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Wakes a waiting callback; no later question waits either.
+priv fn stop_waiting(t: Tokens) { std.sync.Channel.close(t.answers) }
+
+/// Waits up to `timeout_ms` for Jazz to need a token from a `Bearer` app, and says why. Answer each request
+/// with `answer_token` or `sign_out`. One left for a minute lapses: the user stays signed in, and Jazz asks again.
+/// An app with a device key never has one, and gets `.None` at once. A cancelled task still gets a request
+/// that is there, but doesn't wait for one: it fails with `Interrupted`.
+pub fn Db.token_request(db: Db, timeout_ms: u64) -> Option<TokenReason> fails { Error } {
+    if db.tokens is .Some(t) {
+        let ns = std.num.min(timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000
+        let start = std.perf.now_ns()
+        loop {
+            let spent = std.num.min(std.perf.now_ns() - start, ns)
+            match t.asks.recv_timeout(ns - spent) {
+                .Ok(q) => {
+                    // One that lapsed, or was answered before the app took it, needs nothing more.
+                    let waits = t.state.with_mutex { mut s => s.waiting.contains(q.id) }
+                    if waits { return .Some(q.reason) }
+                }
+                .Err(.Timeout) => return .None
+                // Nothing closes `asks` while the app is open, so this is a cancelled task.
+                .Err(.Closed) => fail Error { kind: .Interrupted, message: "the task was cancelled" }
+            }
+        }
+    } else { .None }
+}
+
+/// Gives Jazz the user's current token. With no request waiting, such as after one has lapsed, it only becomes the
+/// last token, which the app closes with; the next request still comes. After signing out it does nothing.
+pub fn Db.answer_token(db: Db, token: str) {
+    if db.tokens is .Some(t) {
+        t.state.with_mutex { mut s =>
+            // The app is one task, so here it isn't signing out but has signed out.
+            if s.leaving { return }
+            s.token = token.clone()
+            if !s.waiting.is_empty() { let _ = t.answers.send(.Some(token.clone())) }
+        }
+    }
+}
+
+/// Signs the user out and stops the app, which must still be closed. When it fails with `Refused` or
+/// `NotSupported`, the user is still signed in and the app goes on. Without a data folder, writes not yet sent
+/// are lost: `wait_for_sync` comes first.
+pub fn Db.sign_out(db: Db) needs { Native } fails { Error } {
+    // Signing out waits for a running token callback.
+    if db.tokens is .Some(t) { set_leaving(t, true) }
+    // An app that is closed already has no one signed in.
+    if try { call(db.handle, "signOut", "{}")? } is .Err(e) && e.kind != .Closed {
+        if db.tokens is .Some(t) { set_leaving(t, false) }
+        fail e
+    }
+    if db.tokens is .Some(t) { forget_tokens(t) }
+}
+
+/// Keeps no token in memory once the user has signed out. Any later question fails without one.
+priv fn forget_tokens(t: Tokens) {
+    t.state.with_mutex { mut s =>
+        s.token = ""
+        // A question that waits still needs what `set_leaving` sent to wake it.
+        if s.waiting.is_empty() { while t.answers.try_recv().is_ok() {} }
+    }
+}
+
+priv fn set_leaving(t: Tokens, leaving: bool) {
+    t.state.with_mutex { mut s =>
+        s.leaving = leaving
+        if leaving { for _ in 0..s.waiting.len() { let _ = t.answers.send(.None) } }
+    }
+}
+
+/// What a question gets: a token, or why there is none.
+priv enum Answer { Token { text: str }, Failed { message: str } }
+
+priv fn ask(x: CallbackEnds, reason: TokenReason) -> Answer {
+    let asked: Result<u64, Answer> = x.state.with_mutex { mut s =>
+        if s.opening { return Result.Err(Answer.Token { text: s.token.clone() }) }
+        if s.leaving { return Result.Err(Answer.Failed { message: "the app is signing out" }) }
+        // With no question waiting, an answer still here is for one that lapsed.
+        if s.waiting.is_empty() { while x.answers.try_recv().is_ok() {} }
+        s.last_id += 1
+        s.waiting.push(s.last_id)
+        .Ok(s.last_id)
+    }
+    let id = match move asked { .Ok(id) => id, .Err(answer) => return answer }
+    let _ = x.asks.send(Question { id, reason })
+    let reply = x.answers.recv_timeout(x.limit_ns)
+    x.state.with_mutex { mut s =>
+        s.waiting.retain { other => other != id }
+        // The app hears of a question only while it waits, so with none waiting, all that are still here are over.
+        if s.waiting.is_empty() { while x.asked.try_recv().is_ok() {} }
+        match reply {
+            .Ok(.Some(token)) => Answer.Token { text: token }
+            .Ok(.None) => Answer.Failed { message: "the app is signing out" }
+            .Err(.Timeout) => Answer.Failed { message: "the app gave no token in time" }
+            // While the app closes, its last writes may still need a token.
+            .Err(.Closed) if reason == .Renew || reason == .Connect => Answer.Token { text: s.token.clone() }
+            .Err(.Closed) => Answer.Failed { message: "the app is closing" }
+        }
+    }
+}
+
+/// How long to wait before trying a box that another thread holds again: 10 microseconds.
+const BOX_RETRY_NS: u64 = 10_000
+
+/// Takes the ends out of the box at `ctx`, which must be given back or freed at once; `.None` when the box is gone.
+/// A box is lent to one thread at a time. The others wait here, and only for as long as it takes to copy the ends.
+priv fn lease_ends(ctx: u64) -> Option<(std.hot.BoxLease<CallbackEnds>, CallbackEnds)> {
+    loop {
+        match std.hot.try_box_lease<CallbackEnds>(ctx, std.hot.box_key<CallbackEnds>()) {
+            .Claimed(leased) => return .Some(move leased)
+            .Invalid => return .None
+            .Busy => {
+                let never = std.sync.WaitFlag.new()
+                let _ = never.wait_timeout(BOX_RETRY_NS)
+                std.sync.WaitFlag.close(move never)
+            }
+        }
+    }
+}
+
+/// Asks through the ends boxed at `ctx`; `.None` when they are gone.
+priv fn ask_at(ctx: u64, reason: TokenReason) -> Option<Answer> {
+    let .Some(leased) = lease_ends(ctx) else { return .None }
+    let (lease, e) = move leased
+    let ends = CallbackEnds { asks: e.asks.share(), asked: e.asked.share(), answers: e.answers.share(), state: e.state.share(), limit_ns: e.limit_ns }
+    // Other threads need the box, so it is let go before the wait.
+    std.hot.box_restore(move lease, move e)
+    let reply = ask(ends, reason)
+    free_ends(move ends)
+    .Some(reply)
+}
+
+/// Jazz calls this on a thread of its own when it needs a token, and it waits for the app's answer.
+/// A trap here ends the whole process. Returning non-zero says that no token could be fetched: the user stays
+/// signed in, and Jazz asks again. Zero without a token would sign the user out, so it never does that.
 @c_fn("jazz_blood_on_request")
-priv fn on_request(ctx: u64, reason: Option<std.ffi.CStr>, mut answer: u64) -> i32 {
+priv fn on_request(ctx: u64, reason: Option<std.ffi.CStr>, mut answer: u64) -> i32 needs { Native } {
     answer = 0
-    1
+    let why: TokenReason = match reason {
+        .Some(r) => match r.to_str() ?? "" { "connect" => .Connect, "renew" => .Renew, "expired" => .Expired, _ => .Refresh }
+        .None => .Refresh
+    }
+    match ask_at(ctx, why) {
+        .Some(.Token { text }) => {
+            if text.len() > 0 { answer = c_owned(text) }
+            if answer == 0 { 1 } else { 0 }
+        }
+        .Some(.Failed { message }) => { answer = c_owned(message); 1 }
+        .None => 1
+    }
 }

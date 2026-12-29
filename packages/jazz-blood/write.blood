@@ -2,6 +2,10 @@
 namespace jazz
 
 /// Stores a new row of `table` and returns it, with its id.
+/// When it fails with `Decode` the row is stored, and only what came back can't be read: trying again would store
+/// it twice.
+/// A NaN or infinite float reaches Jazz as null: a nullable column stores null and says nothing, and any other
+/// column refuses it. The generated functions refuse such a float before writing.
 pub fn insert<S: Target + ?Discard, N: std.Json, R: std.Json>(on: S, table: str, row: N) -> R needs { Native } fails { Error } {
     let s = on.scope()
     let args = "{\"table\":${std.json.encode(table.clone())},\"row\":${std.json.encode(row)}${tx_field(s.tx)}}"
@@ -9,6 +13,7 @@ pub fn insert<S: Target + ?Discard, N: std.Json, R: std.Json>(on: S, table: str,
 }
 
 /// Changes the columns `patch` names on the row with `id`, and leaves the others.
+/// A NaN or infinite float is stored as null, as in `insert`; the generated functions refuse one before writing.
 pub fn update<S: Target + ?Discard, P: std.Json>(on: S, table: str, id: str, patch: P) needs { Native } fails { Error } {
     let s = on.scope()
     let args = "{\"table\":${std.json.encode(table.clone())},\"id\":${std.json.encode(id.clone())},\"patch\":${std.json.encode(patch)}${tx_field(s.tx)}}"

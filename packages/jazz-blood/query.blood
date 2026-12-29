@@ -4,8 +4,14 @@ namespace jazz
 /// A column of rows of `R` whose values are `V`; the generated code has one for each column.
 pub struct Column<R, V> { priv name: str, priv r: Option<R> = .None, priv v: Option<V> = .None }
 
-/// A condition on rows of `R`.
-pub struct Cond<R> { priv json: str, priv r: Option<R> = .None }
+/// A condition on rows of `R`. One that compares with null, or with a number that isn't finite, is refused when
+/// its query is run or followed; `Column.is_null` finds nulls.
+pub struct Cond<R> {
+    priv json: str
+    /// The column whose value can't be compared with.
+    priv refused: Option<str> = .None
+    priv r: Option<R> = .None
+}
 
 /// An order of rows of `R`.
 pub struct Order<R> { priv json: str, priv r: Option<R> = .None }
@@ -14,6 +20,8 @@ pub struct Order<R> { priv json: str, priv r: Option<R> = .None }
 pub struct Query<R> {
     priv table: str
     priv conditions: Vec<str> = []
+    /// The column of the first condition that must be refused.
+    priv refused: Option<str> = .None
     priv orders: Vec<str> = []
     priv limit: Option<u64> = .None
     priv offset: Option<u64> = .None
@@ -23,19 +31,19 @@ pub struct Query<R> {
 pub fn Column.new<R, V>(name: str) -> Column<R, V> { Column { name: name.clone() } }
 
 /// Holds where the column equals `v`.
-pub fn Column.eq<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "eq", std.json.encode(v)) }
+pub fn Column.eq<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "eq", v) }
 /// Holds where the column doesn't equal `v`.
-pub fn Column.ne<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "ne", std.json.encode(v)) }
+pub fn Column.ne<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "ne", v) }
 /// Holds where the column is less than `v`.
-pub fn Column.lt<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "lt", std.json.encode(v)) }
+pub fn Column.lt<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "lt", v) }
 /// Holds where the column is at most `v`.
-pub fn Column.lte<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "lte", std.json.encode(v)) }
+pub fn Column.lte<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "lte", v) }
 /// Holds where the column is greater than `v`.
-pub fn Column.gt<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "gt", std.json.encode(v)) }
+pub fn Column.gt<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "gt", v) }
 /// Holds where the column is at least `v`.
-pub fn Column.gte<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "gte", std.json.encode(v)) }
+pub fn Column.gte<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "gte", v) }
 /// Holds where the column, a string or an array, contains `v`.
-pub fn Column.contains<R, V, E: std.Json>(c: Column<R, V>, v: E) -> Cond<R> { compare(c.name, "contains", std.json.encode(v)) }
+pub fn Column.contains<R, V, E: std.Json>(c: Column<R, V>, v: E) -> Cond<R> { compare(c.name, "contains", v) }
 /// Holds where the column is null.
 pub fn Column.is_null<R, V>(c: Column<R, V>) -> Cond<R> { Cond { json: "{\"column\":${std.json.encode(c.name.clone())},\"op\":\"isNull\"}" } }
 /// Holds where the column isn't null.
@@ -46,7 +54,12 @@ pub fn Column.asc<R, V>(c: Column<R, V>) -> Order<R> { direction(c.name, "asc") 
 /// Orders by the column, largest first.
 pub fn Column.desc<R, V>(c: Column<R, V>) -> Order<R> { direction(c.name, "desc") }
 
-priv fn compare<R>(column: str, op: str, value: str) -> Cond<R> {
+priv fn compare<R, V: std.Json>(column: str, op: str, v: V) -> Cond<R> {
+    let value = std.json.encode(v)
+    // A number that isn't finite is written as null, and Jazz would look for null instead. Inside a list or
+    // another value it shows when the text can't be read back; a json value may hold nulls of its own.
+    let lost = value.trim() == "null" || (value.contains("null") && try { std.json.decode<V>(value)? } is .Err(_))
+    if lost { return Cond { json: "", refused: .Some(column.clone()) } }
     Cond { json: "{\"column\":${std.json.encode(column.clone())},\"op\":\"$op\",\"value\":$value}" }
 }
 
@@ -59,6 +72,7 @@ pub fn Query.new<R>(table: str) -> Query<R> { Query { table: table.clone() } }
 
 /// Keeps the rows the condition holds for, as well as every earlier one.
 pub fn Query.filter<R>(move q: Query<R>, c: Cond<R>) -> Query<R> {
+    if q.refused is .None { q.refused = c.refused.clone() }
     q.conditions.push(c.json.clone())
     q
 }
@@ -82,7 +96,10 @@ pub fn Query.offset<R>(move q: Query<R>, n: u64) -> Query<R> {
 }
 
 /// The query as Jazz reads it.
-priv fn query_json<R>(q: Query<R>) -> str {
+priv fn query_json<R>(q: Query<R>) -> str fails { Error } {
+    if q.refused is .Some(column) {
+        fail Error { kind: .Refused, message: "can't compare column $column with null or with a number that isn't finite; use is_null to find nulls" }
+    }
     let json = "{\"table\":${std.json.encode(q.table.clone())}"
     if q.conditions.len() > 0 { json.push(",\"where\":[${std.text.join(q.conditions, ",")}]") }
     if q.orders.len() > 0 { json.push(",\"orderBy\":[${std.text.join(q.orders, ",")}]") }
@@ -95,13 +112,13 @@ priv fn query_json<R>(q: Query<R>) -> str {
 /// The rows the query finds.
 pub fn Db.all<R: std.Json>(db: Db, q: Query<R>) -> Vec<R> needs { Native } fails { Error } {
     let s = db.scope()
-    decode(call(s.handle, "all", read_args(q, s.tx.clone()))?)?
+    decode(call(s.handle, "all", read_args(q, s.tx.clone())?)?)?
 }
 
 /// The first row the query finds, if any.
 pub fn Db.one<R: std.Json>(db: Db, q: Query<R>) -> Option<R> needs { Native } fails { Error } {
     let s = db.scope()
-    decode(call(s.handle, "one", read_args(q, s.tx.clone()))?)?
+    decode(call(s.handle, "one", read_args(q, s.tx.clone())?)?)?
 }
 
-priv fn read_args<R>(q: Query<R>, tx: Option<str>) -> str { "{\"query\":${query_json(q)}${tx_field(tx)}}" }
+priv fn read_args<R>(q: Query<R>, tx: Option<str>) -> str fails { Error } { "{\"query\":${query_json(q)?}${tx_field(tx)}}" }

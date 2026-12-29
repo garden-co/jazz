@@ -1,0 +1,333 @@
+/// Signing in, and asking the app for tokens.
+namespace jazz
+
+const HOUR: i64 = 3_600
+
+@tag("relay")
+test "a token signs its user in, and nothing more is asked" {
+    provide { std.sys.Host, Native } {
+        let db = open_relay(.Bearer { token: jwt("alice", HOUR) })?
+        defer db.close(0)?
+        let s = session(db)?
+        assert s.contains("signedIn")
+        assert s.contains("alice")
+        assert db.token_request(300)? is .None
+    }
+}
+
+@tag("relay")
+test "a token the server doesn't know fails the open" {
+    provide { std.sys.Host, Native } {
+        let app = fixture()?
+        let config = relay(.Bearer { token: "nonsense" })?
+        match try { open(app, config)? } {
+            .Ok(db) => { db.close(0)?; assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message == "signed out" }
+        }
+    }
+}
+
+@tag("relay")
+test "an answer that takes 200 ms is used, and Jazz doesn't ask again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let db = open_relay(.Bearer { token: jwt("alice", HOUR) })?
+        defer db.close(0)?
+        cause_request(db)?
+        assert db.token_request(5_000)? is .Some(.Expired)
+        sleep_ms(200)
+        db.answer_token(jwt("alice", HOUR, 1))
+        // A failed question comes back after a second.
+        assert db.token_request(1_500)? is .None
+        assert session(db)?.contains("signedIn")
+    }
+}
+
+@tag("relay")
+test "a request the app doesn't answer leaves the user signed in, and Jazz asks again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let db = open_impatient(300)?
+        defer db.close(0)?
+        cause_request(db)?
+        assert db.token_request(5_000)? is .Some(.Expired)
+        sleep_ms(500)
+        assert session(db)?.contains("signedIn")
+        assert db.token_request(5_000)? is .Some(.Expired)
+        db.answer_token(jwt("alice", HOUR, 1))
+        assert db.token_request(1_500)? is .None
+        assert session(db)?.contains("signedIn")
+    }
+}
+
+test "an answer that comes too late is not the next question's" {
+    let t = new_tokens("held", 50_000_000)?
+    t.state.with_mutex { mut s => s.opening = false }
+    let _ = t.answers.send(.Some("late"))
+    assert ask_at(t.ctx, .Expired) is .Some(.Failed { .. })
+    free_tokens(move t)
+}
+
+@tag("relay")
+test "an answer that is no token leaves the user signed in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        for bad in ["", "a\0b"] {
+            let db = open_relay(.Bearer { token: jwt("alice", HOUR) })?
+            defer db.close(0)?
+            cause_request(db)?
+            assert db.token_request(5_000)? is .Some(.Expired)
+            db.answer_token(bad)
+            assert db.token_request(5_000)? is .Some(.Expired)
+            assert session(db)?.contains("signedIn")
+        }
+    }
+}
+
+@tag("relay", "slow")
+test "a token near its end is renewed before it ends" {
+    provide { std.sys.Host, Native } {
+        let db = open_relay(.Bearer { token: jwt("alice", 31) })?
+        defer db.close(0)?
+        let start = std.sys.Clock.now()
+        assert db.token_request(30_000)? is .Some(.Renew)
+        let after = ms_since(start)
+        assert after > 20_000
+        assert after < 28_000
+        db.answer_token(jwt("alice", HOUR))
+        assert db.token_request(1_500)? is .None
+        assert session(db)?.contains("signedIn")
+    }
+}
+
+@tag("relay")
+test "a device key gives the same account and rows on the next open" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close()?
+        let key = generate_device_key()?
+        let account: Option<str> = .None
+        for _ in 0..2 {
+            let db = open_relay(.DeviceKey { key: key.clone() }, .Some(dir.path()))?
+            defer db.close(5_000)?
+            assert session(db)?.contains("signedIn")
+            assert db.token_request(60_000)? is .None
+            let now: Option<str> = decode(call(db.handle, "account", "{}")?)?
+            assert now is .Some(_)
+            let rows: Vec<Todo> = decode(call(db.handle, "all", r#"{"query":{"table":"todos"}}"#)?)?
+            if account is .None {
+                assert rows.len() == 0
+                let _ = call(db.handle, "insert", MILK)?
+                account = now
+            } else {
+                assert now == account
+                assert rows.len() == 1
+            }
+        }
+    }
+}
+
+test "a request the app never takes goes away with its question" {
+    let t = new_tokens("held", 50_000_000)?
+    t.state.with_mutex { mut s => s.opening = false }
+    assert ask_at(t.ctx, .Renew) is .Some(.Failed { .. })
+    assert t.asks.len() == 0
+    free_tokens(move t)
+}
+
+test "two questions at once each get an answer" {
+    provide { std.tasks.PoolTasks } {
+        let t = new_tokens("held", 5_000_000_000)?
+        t.state.with_mutex { mut s => s.opening = false }
+        let ctx = t.ctx
+        scope {
+            let one = fork { ask_at(ctx, .Connect) }
+            let two = fork { ask_at(ctx, .Renew) }
+            for token in ["a", "b"] {
+                assert t.asks.recv_timeout(5_000_000_000).is_ok()
+                let _ = t.answers.send(.Some(token.clone()))
+            }
+            assert std.tasks.Task.join_ok(move one) is .Some(.Token { .. })
+            assert std.tasks.Task.join_ok(move two) is .Some(.Token { .. })
+        }
+        free_tokens(move t)
+    }
+}
+
+/// Asks again and again; returns how many times no token came.
+fn count_failed(ctx: u64) -> u64 {
+    let failed: u64 = 0
+    for _ in 0..3_000 { if ask_at(ctx, .Renew) is .Some(.Token { .. }) {} else { failed += 1 } }
+    failed
+}
+
+test "many questions at once all get a token" {
+    provide { std.tasks.PoolTasks } {
+        // An app that is still opening answers at once, so the threads are nearly always at the box.
+        let t = new_tokens("held", 5_000_000_000)?
+        let ctx = t.ctx
+        scope {
+            let a = fork { count_failed(ctx) }
+            let b = fork { count_failed(ctx) }
+            let c = fork { count_failed(ctx) }
+            let d = fork { count_failed(ctx) }
+            assert std.tasks.Task.join_ok(move a) == 0
+            assert std.tasks.Task.join_ok(move b) == 0
+            assert std.tasks.Task.join_ok(move c) == 0
+            assert std.tasks.Task.join_ok(move d) == 0
+        }
+        free_tokens(move t)
+    }
+}
+
+/// Holds the box at `ctx` for 50 ms, as a slow thread would, and says so on `held`.
+fn hold_box(ctx: u64, held: std.sync.WaitFlag) {
+    let _ = std.hot.try_with_box(ctx) { _: CallbackEnds =>
+        held.notify_all()
+        let never = std.sync.WaitFlag.new()
+        let _ = never.wait_timeout(50_000_000)
+        std.sync.WaitFlag.close(move never)
+    }
+}
+
+test "a question waits for a thread that is slow to let go" {
+    provide { std.tasks.PoolTasks } {
+        let t = new_tokens("held", 5_000_000_000)?
+        let ctx = t.ctx
+        let held = std.sync.WaitFlag.new()
+        scope {
+            let slow = fork { hold_box(ctx, held) }
+            assert held.wait_timeout(5_000_000_000)
+            assert ask_at(ctx, .Connect) is .Some(.Token { .. })
+            std.tasks.Task.join_ok(move slow)
+        }
+        free_tokens(move t)
+    }
+}
+
+test "freeing waits for a thread that is slow to let go" {
+    provide { std.tasks.PoolTasks } {
+        let t = new_tokens("held", 5_000_000_000)?
+        let ctx = t.ctx
+        let held = std.sync.WaitFlag.new()
+        scope {
+            let slow = fork { hold_box(ctx, held) }
+            assert held.wait_timeout(5_000_000_000)
+            free_tokens(move t)
+            std.tasks.Task.join_ok(move slow)
+        }
+        // Still there, it would never be freed.
+        assert std.hot.try_with_box(ctx, { _: CallbackEnds => true }) is .None
+    }
+}
+
+/// Asks as `ask_at` does, but gives up after 300 ms.
+fn ask_briefly(ctx: u64, reason: TokenReason) -> Answer {
+    let ends = std.hot.with_box(ctx) { e: CallbackEnds =>
+        CallbackEnds { asks: e.asks.share(), asked: e.asked.share(), answers: e.answers.share(), state: e.state.share(), limit_ns: 300_000_000 }
+    }
+    let reply = ask(ends, reason)
+    free_ends(move ends)
+    reply
+}
+
+/// Waits until `n` requests are there for the app to take.
+fn queued(t: Tokens, n: u64) -> bool {
+    let start = std.perf.now_ns()
+    while t.asks.len() != n { if std.perf.now_ns() - start > 5_000_000_000 { return false } }
+    true
+}
+
+/// Something to ask that has tokens but no app behind it, and the `ctx` to ask through.
+fn without_app() -> (Db, u64) fails { Error } {
+    let t = new_tokens("held", 10_000_000_000)?
+    t.state.with_mutex { mut s => s.opening = false }
+    let ctx = t.ctx
+    (Db { handle: std.ffi.Ptr.null(), tokens: .Some(move t) }, ctx)
+}
+
+fn free_without_app(move db: Db) {
+    let Db { handle: _, tokens } = move db
+    match move tokens { .Some(t) => free_tokens(move t), .None => {} }
+}
+
+test "a cancelled task gets the request that is there, and is interrupted when it would wait" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        scope {
+            let question = fork { ask_at(ctx, .Expired) }
+            if db.tokens is .Some(t) { assert queued(t, 1) }
+            scope {
+                std.tasks.scope_token().cancel()
+                assert try { db.token_request(5_000)? } is .Ok(.Some(.Expired))
+                match try { db.token_request(5_000)? } {
+                    .Ok(_) => { assert false }
+                    .Err(e) => { assert e.kind == .Interrupted }
+                }
+            }
+            db.answer_token("new")
+            assert std.tasks.Task.join_ok(move question) is .Some(.Token { .. })
+        }
+        free_without_app(move db)
+    }
+}
+
+test "answers that nothing asked for don't pile up, and the next question still asks" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        for _ in 0..3 { db.answer_token("unasked") }
+        if db.tokens is .Some(t) {
+            assert t.answers.len() == 0
+            assert t.state.with_mutex { mut s => s.token.clone() } == "unasked"
+        }
+        scope {
+            let question = fork { ask_at(ctx, .Expired) }
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Expired))
+            db.answer_token("asked")
+            match std.tasks.Task.join_ok(move question) { .Some(.Token { text }) => { assert text == "asked" }, _ => { assert false } }
+        }
+        free_without_app(move db)
+    }
+}
+
+test "a request that lapses after the app took it leaves the other one there" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        scope {
+            let brief = fork { ask_briefly(ctx, .Expired) }
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Expired))
+            let long = fork { ask_at(ctx, .Renew) }
+            assert std.tasks.Task.join_ok(move brief) is .Failed { .. }
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Renew))
+            db.answer_token("new")
+            assert std.tasks.Task.join_ok(move long) is .Some(.Token { .. })
+        }
+        free_without_app(move db)
+    }
+}
+
+test "a request that lapses before the app took it is passed over, not the one before it" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        scope {
+            let long = fork { ask_at(ctx, .Renew) }
+            if db.tokens is .Some(tokens) { assert queued(tokens, 1) }
+            assert std.tasks.Task.join_ok(fork { ask_briefly(ctx, .Expired) }) is .Failed { .. }
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Renew))
+            assert try { db.token_request(0)? } is .Ok(.None)
+            db.answer_token("new")
+            assert std.tasks.Task.join_ok(move long) is .Some(.Token { .. })
+        }
+        free_without_app(move db)
+    }
+}
+
+test "a bearer's app is refused when no more handles are left" {
+    provide { std.sys.Host, Native } {
+        let app = fixture()?
+        let taken: Vec<u64> = []
+        while std.hot.try_box_new_shared(0u64) is .Ok(b) { taken.push(b) }
+        match try { open(app, Config { app_id: APP_ID, server_url: NOWHERE, auth: .Bearer { token: "t" } })? } {
+            .Ok(db) => { db.close(0)?; assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message == "this process has too many apps and subscriptions open" }
+        }
+        for b in taken { assert std.hot.try_box_drop<u64>(b) }
+    }
+}
