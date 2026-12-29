@@ -1,0 +1,134 @@
+/// Signing in, and asking the app for tokens.
+namespace jazz
+
+const HOUR: i64 = 3_600
+
+@tag("relay")
+test "a token signs its user in, and nothing more is asked" {
+    provide { std.sys.Host, Native } {
+        let db = open_relay(.Bearer { token: jwt("alice", HOUR) })?
+        defer db.close(0)?
+        let s = session(db)?
+        assert s.contains("signedIn")
+        assert s.contains("alice")
+        assert db.token_request(300) is .None
+    }
+}
+
+@tag("relay")
+test "a token the server doesn't know fails the open" {
+    provide { std.sys.Host, Native } {
+        let app = fixture()?
+        let config = relay(.Bearer { token: "nonsense" })?
+        match try { open(app, config)? } {
+            .Ok(db) => { db.close(0)?; assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message == "signed out" }
+        }
+    }
+}
+
+@tag("relay")
+test "an answer that takes 200 ms is used, and Jazz doesn't ask again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let db = open_relay(.Bearer { token: jwt("alice", HOUR) })?
+        defer db.close(0)?
+        cause_request(db)?
+        assert db.token_request(5_000) is .Some(.Expired)
+        sleep_ms(200)
+        db.answer_token(jwt("alice", HOUR, 1))
+        // A failed question comes back after a second.
+        assert db.token_request(1_500) is .None
+        assert session(db)?.contains("signedIn")
+    }
+}
+
+@tag("relay")
+test "a request the app doesn't answer leaves the user signed in, and Jazz asks again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let db = open_impatient(300)?
+        defer db.close(0)?
+        cause_request(db)?
+        assert db.token_request(5_000) is .Some(.Expired)
+        sleep_ms(500)
+        assert session(db)?.contains("signedIn")
+        assert db.token_request(5_000) is .Some(.Expired)
+        db.answer_token(jwt("alice", HOUR, 1))
+        assert db.token_request(1_500) is .None
+        assert session(db)?.contains("signedIn")
+    }
+}
+
+@tag("relay")
+test "an answer that comes too late is not the next question's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let db = open_impatient(300)?
+        defer db.close(0)?
+        cause_request(db)?
+        assert db.token_request(5_000) is .Some(.Expired)
+        sleep_ms(500)
+        db.answer_token("nonsense")
+        assert db.token_request(5_000) is .Some(.Expired)
+        db.answer_token(jwt("alice", HOUR, 1))
+        // The server would refuse the late one, and Jazz would ask once more.
+        assert db.token_request(2_500) is .None
+        assert session(db)?.contains("signedIn")
+    }
+}
+
+@tag("relay")
+test "an answer that is no token leaves the user signed in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        for bad in ["", "a\0b"] {
+            let db = open_relay(.Bearer { token: jwt("alice", HOUR) })?
+            defer db.close(0)?
+            cause_request(db)?
+            assert db.token_request(5_000) is .Some(.Expired)
+            db.answer_token(bad)
+            assert db.token_request(5_000) is .Some(.Expired)
+            assert session(db)?.contains("signedIn")
+        }
+    }
+}
+
+@tag("relay", "slow")
+test "a token near its end is renewed before it ends" {
+    provide { std.sys.Host, Native } {
+        let db = open_relay(.Bearer { token: jwt("alice", 31) })?
+        defer db.close(0)?
+        let start = std.sys.Clock.now()
+        assert db.token_request(30_000) is .Some(.Renew)
+        let after = ms_since(start)
+        assert after > 20_000
+        assert after < 28_000
+        db.answer_token(jwt("alice", HOUR))
+        assert db.token_request(1_500) is .None
+        assert session(db)?.contains("signedIn")
+    }
+}
+
+@tag("relay")
+test "a device key gives the same account and rows on the next open" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close()?
+        let key = generate_device_key()?
+        let account: Option<str> = .None
+        for _ in 0..2 {
+            let db = open_relay(.DeviceKey { key: key.clone() }, .Some(dir.path()))?
+            defer db.close(5_000)?
+            assert session(db)?.contains("signedIn")
+            assert db.token_request(60_000) is .None
+            let now: Option<str> = decode(call(db.handle, "account", "{}")?)?
+            assert now is .Some(_)
+            let rows: Vec<Todo> = decode(call(db.handle, "all", r#"{"query":{"table":"todos"}}"#)?)?
+            if account is .None {
+                assert rows.len() == 0
+                let _ = call(db.handle, "insert", MILK)?
+                account = now
+            } else {
+                assert now == account
+                assert rows.len() == 1
+            }
+        }
+    }
+}

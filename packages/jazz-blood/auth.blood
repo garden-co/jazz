@@ -1,20 +1,205 @@
 /// Signing in, and the callback Jazz asks for things.
 namespace jazz
 
-/// What the token callback needs; freed only once `native_close` has returned.
-priv linear struct Tokens { ctx: u64 }
+/// Why Jazz asks for a token.
+@derive(Copy, Eq, Show)
+pub enum TokenReason {
+    /// To reach the server for the first time, or after opening without it.
+    Connect
+    /// The current token is close to its end.
+    Renew
+    /// The server refused the current token, or an earlier request got no answer.
+    Expired
+    /// The app asked for a new one.
+    Refresh
+}
+
+/// How long a token request waits for the app: a minute.
+const ANSWER_LIMIT_NS: u64 = 60_000_000_000
+
+/// What a bearer sign-in needs until the app is closed. A question goes to `asks`, and its token comes back in
+/// `answers`: `.None` ends one wait without a token, and closing `answers` ends them all.
+priv linear struct Tokens {
+    /// Names the callback's box.
+    ctx: u64
+    asks: std.sync.Channel<TokenReason>
+    answers: std.sync.Channel<Option<str>>
+    state: std.sync.Shared<std.sync.Mutex<TokenState>>
+}
+
+/// The callback's ends of the same, in a box that is freed only once `native_close` has returned.
+priv linear struct CallbackEnds {
+    asks: std.sync.Sink<TokenReason>
+    lapsed: std.sync.Receiver<TokenReason>
+    answers: std.sync.Receiver<Option<str>>
+    state: std.sync.Shared<std.sync.Mutex<TokenState>>
+    limit_ns: u64
+}
+
+priv struct TokenState {
+    /// The last token the app gave.
+    token: str
+    /// Whether the app is still inside `open`, where it can't answer.
+    opening: bool
+    /// Whether a sign-out runs, or has succeeded: no question waits meanwhile.
+    leaving: bool
+    /// How many questions wait for an answer; Jazz can ask two at once.
+    waiting: u64
+}
 
 /// A new device account's key, for `Auth.DeviceKey`. Keep it as a password.
 pub fn generate_device_key() -> str needs { Native } fails { Error } { native_device_key()? }
 
-priv fn open_bearer(config: str, token: str) -> Db needs { Native } fails { Error } {
-    fail Error { kind: .NotSupported, message: "Bearer sign-in is not supported in the Blood bindings yet" }
+priv fn open_bearer(config: str, token: str, limit_ns: u64 = ANSWER_LIMIT_NS) -> Db needs { Native } fails { Error } {
+    let tokens = new_tokens(token, limit_ns)?
+    match try { native_open_user(config, tokens.ctx)? } {
+        .Ok(handle) => {
+            tokens.state.with_mutex { mut s => s.opening = false }
+            Db { handle, tokens: .Some(move tokens) }
+        }
+        .Err(e) => { free_tokens(move tokens); fail e }
+    }
 }
 
-/// Jazz calls this on a thread of its own when it needs a token. A trap here ends the whole process.
-/// Returning non-zero says that no token could be fetched: the user stays signed in, and Jazz asks again.
+priv fn new_tokens(token: str, limit_ns: u64) -> Tokens fails { Error } {
+    let asks: std.sync.Channel<TokenReason> = std.sync.Channel.unbounded()
+    let answers: std.sync.Channel<Option<str>> = std.sync.Channel.unbounded()
+    let state = std.sync.Shared.new_mutex(TokenState { token: token.clone(), opening: true, leaving: false, waiting: 0 })
+    let ends = CallbackEnds {
+        asks: asks.sink()
+        lapsed: asks.with_receiver { r => r.share() }
+        answers: answers.with_receiver { r => r.share() }
+        state: state.share()
+        limit_ns
+    }
+    match std.hot.try_box_new_shared(move ends) {
+        .Ok(ctx) => Tokens { ctx, asks: move asks, answers: move answers, state: move state }
+        .Err(ends) => {
+            free_ends(move ends)
+            free_tokens(Tokens { ctx: 0, asks: move asks, answers: move answers, state: move state })
+            fail Error { kind: .Refused, message: "this process has too many apps and subscriptions open" }
+        }
+    }
+}
+
+/// Only once no callback runs or will run.
+priv fn free_tokens(move t: Tokens) {
+    let Tokens { ctx, asks, answers, state } = move t
+    match std.hot.try_box_into_inner<CallbackEnds>(ctx) { .Some(ends) => free_ends(move ends), .None => {} }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn free_ends(move e: CallbackEnds) {
+    let CallbackEnds { asks, lapsed, answers, state, limit_ns: _ } = move e
+    std.sync.Sink.release(move asks)
+    std.sync.Receiver.release(move lapsed)
+    std.sync.Receiver.release(move answers)
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Wakes a waiting callback; no later question waits either.
+priv fn stop_waiting(t: Tokens) { std.sync.Channel.close(t.answers) }
+
+/// Waits up to `timeout_ms` for Jazz to need a token from a `Bearer` app, and says why. Answer each request
+/// with `answer_token` or `sign_out`. One left for a minute lapses: the user stays signed in, and Jazz asks again.
+/// An app with a device key never has one, and gets `.None` at once.
+pub fn Db.token_request(db: Db, timeout_ms: u64) -> Option<TokenReason> {
+    if db.tokens is .Some(t) {
+        let ns = std.num.min(timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000
+        match t.asks.recv_timeout(ns) { .Ok(reason) => .Some(reason), .Err(_) => .None }
+    } else { .None }
+}
+
+/// Gives Jazz the user's current token. An answer to a request that has lapsed is dropped.
+pub fn Db.answer_token(db: Db, token: str) {
+    if db.tokens is .Some(t) {
+        t.state.with_mutex { mut s => s.token = token.clone() }
+        let _ = t.answers.send(.Some(token.clone()))
+    }
+}
+
+/// Signs the user out and stops the app, which must still be closed. When it fails with `Refused` or
+/// `NotSupported`, the user is still signed in and the app goes on. Without a data folder, writes not yet sent
+/// are lost: `wait_for_sync` comes first.
+pub fn Db.sign_out(db: Db) needs { Native } fails { Error } {
+    // Signing out waits for a running token callback.
+    if db.tokens is .Some(t) { set_leaving(t, true) }
+    // An app that is closed already has no one signed in.
+    if try { call(db.handle, "signOut", "{}")? } is .Err(e) && e.kind != .Closed {
+        if db.tokens is .Some(t) { set_leaving(t, false) }
+        fail e
+    }
+}
+
+priv fn set_leaving(t: Tokens, leaving: bool) {
+    t.state.with_mutex { mut s =>
+        s.leaving = leaving
+        if leaving { for _ in 0..s.waiting { let _ = t.answers.send(.None) } }
+    }
+}
+
+/// What a question gets: a token, or why there is none.
+priv enum Answer { Token { text: str }, Failed { message: str } }
+
+priv fn ask(x: CallbackEnds, reason: TokenReason) -> Answer {
+    let now: Option<Answer> = x.state.with_mutex { mut s =>
+        if s.opening { return Option.Some(Answer.Token { text: s.token.clone() }) }
+        if s.leaving { return Option.Some(Answer.Failed { message: "the app is signing out" }) }
+        // With no question waiting, an answer still here is for one that lapsed.
+        if s.waiting == 0 { while x.answers.try_recv().is_ok() {} }
+        s.waiting += 1
+        .None
+    }
+    if move now is .Some(a) { return a }
+    let _ = x.asks.send(reason)
+    let reply = x.answers.recv_timeout(x.limit_ns)
+    x.state.with_mutex { mut s =>
+        s.waiting -= 1
+        match reply {
+            .Ok(.Some(token)) => Answer.Token { text: token }
+            .Ok(.None) => Answer.Failed { message: "the app is signing out" }
+            .Err(.Timeout) => {
+                // The app hears of a question only while it waits.
+                let _ = x.lapsed.try_recv()
+                Answer.Failed { message: "the app gave no token in time" }
+            }
+            // While the app closes, its last writes may still need a token.
+            .Err(.Closed) if reason == .Renew || reason == .Connect => Answer.Token { text: s.token.clone() }
+            .Err(.Closed) => Answer.Failed { message: "the app is closing" }
+        }
+    }
+}
+
+/// Asks through the ends boxed at `ctx`; `.None` when they are gone.
+priv fn ask_at(ctx: u64, reason: TokenReason) -> Option<Answer> {
+    // The box is lent to one thread at a time, so it is let go before the wait.
+    let ends = std.hot.try_with_box(ctx) { e: CallbackEnds =>
+        CallbackEnds { asks: e.asks.share(), lapsed: e.lapsed.share(), answers: e.answers.share(), state: e.state.share(), limit_ns: e.limit_ns }
+    }
+    let .Some(ends) = ends else { return .None }
+    let reply = ask(ends, reason)
+    free_ends(move ends)
+    .Some(reply)
+}
+
+/// Jazz calls this on a thread of its own when it needs a token, and it waits for the app's answer.
+/// A trap here ends the whole process. Returning non-zero says that no token could be fetched: the user stays
+/// signed in, and Jazz asks again. Zero without a token would sign the user out, so it never does that.
 @c_fn("jazz_blood_on_request")
-priv fn on_request(ctx: u64, reason: Option<std.ffi.CStr>, mut answer: u64) -> i32 {
+priv fn on_request(ctx: u64, reason: Option<std.ffi.CStr>, mut answer: u64) -> i32 needs { Native } {
     answer = 0
-    1
+    let why: TokenReason = match reason {
+        .Some(r) => match r.to_str() ?? "" { "connect" => .Connect, "renew" => .Renew, "expired" => .Expired, _ => .Refresh }
+        .None => .Refresh
+    }
+    match ask_at(ctx, why) {
+        .Some(.Token { text }) => {
+            if text.len() > 0 { answer = c_owned(text) }
+            if answer == 0 { 1 } else { 0 }
+        }
+        .Some(.Failed { message }) => { answer = c_owned(message); 1 }
+        .None => 1
+    }
 }
