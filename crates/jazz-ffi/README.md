@@ -34,7 +34,7 @@ overrides. CI runs [`dev/gates/jazz-ffi.sh`](../../dev/gates/jazz-ffi.sh) in
 the `rust-workspace` partition. It links `libjazz_ffi.a` into
 [`tests/c/jazz_ffi_test.c`](tests/c/jazz_ffi_test.c) and runs it, writes both
 languages' sources to `target/jazz-ffi-bindings`, and uploads them as the
-`jazz-ffi-bindings` artifact. The `test-jazz-ffi-bindings` job runs
+`uniffi-bindings` artifact. The `test-jazz-ffi-bindings` job runs
 [`dev/gates/jazz-ffi-compile-bindings.sh`](../../dev/gates/jazz-ffi-compile-bindings.sh),
 which compiles the generated Kotlin (with JNA) and Swift sources together
 with small smoke programs ([`tests/kotlin`](tests/kotlin),

@@ -136,17 +136,20 @@ function assertCiSuiteUsesOnlySharedCorrectnessPartitions(model) {
     [
       'test "${WORKSPACE_RESULT}" = success\n' +
         'test "${STORAGE_COMPAT_RESULT}" = success\n' +
-        'test "${DURABLE_OBJECT_LIMITS_RESULT}" = success\n' +
-        'test "${JAZZ_FFI_BINDINGS_RESULT}" = success\n' +
         'test "${CRATES_PACKAGE_RESULT}" = success\n' +
-        'test "${KOTLIN_RESULT}" = success\n' +
-        'test "${KOTLIN_ANDROID_RESULT}" = success\n' +
-        'test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success\n' +
-        '# The corpus jobs pass, or skip only on a detected "unchanged".\n' +
-        'for corpus in "${TEXT_MERGE_CORPUS_MACOS_RESULT}" "${TEXT_MERGE_CORPUS_WINDOWS_RESULT}"; do\n' +
-        '  if [ "${corpus}" = success ]; then continue; fi\n' +
-        '  if [ "${corpus}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${TEXT_MERGE_CHANGED}" = false ]; then continue; fi\n' +
-        '  echo "text merge corpus: ${corpus}" >&2\n' +
+        '# The rest pass, or skip only on a detected "unchanged".\n' +
+        "for job in \\\n" +
+        '  "durable-object-limits ${DURABLE_OBJECT_LIMITS_RESULT} ${DURABLE_OBJECT_LIMITS_CHANGED}" \\\n' +
+        '  "jazz-ffi-bindings ${JAZZ_FFI_BINDINGS_RESULT} ${BINDINGS_CHANGED}" \\\n' +
+        '  "kotlin ${KOTLIN_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "kotlin-android ${KOTLIN_ANDROID_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "kotlin-android-emulator ${KOTLIN_ANDROID_EMULATOR_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "text-merge-corpus-macos ${TEXT_MERGE_CORPUS_MACOS_RESULT} ${TEXT_MERGE_CHANGED}" \\\n' +
+        '  "text-merge-corpus-windows ${TEXT_MERGE_CORPUS_WINDOWS_RESULT} ${TEXT_MERGE_CHANGED}"; do\n' +
+        '  read -r name result changed <<<"${job}"\n' +
+        '  if [ "${result}" = success ]; then continue; fi\n' +
+        '  if [ "${result}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${changed}" = false ]; then continue; fi\n' +
+        '  echo "${name}: ${result}" >&2\n' +
         "  exit 1\n" +
         "done",
     ],
