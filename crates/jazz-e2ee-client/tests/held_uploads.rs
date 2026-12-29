@@ -328,21 +328,25 @@ impl World {
         device.runtime.set_online(true);
     }
 
-    /// Runs the runtimes and the sync of `devices` for a while.
+    /// Runs the runtimes and the sync of `devices` for a while: a second on
+    /// each clock no test holds, however fast the machine is.
     fn settle(&self, devices: &[&Device]) {
-        for _ in 0..60 {
+        const ROUNDS: u32 = 60;
+        for _ in 0..ROUNDS {
             for device in devices {
+                (device.client).pass_settle_time(std::time::Duration::from_secs(1) / ROUNDS);
                 for _ in 0..4 {
                     device.drive();
                     match &device.worker {
-                        Some(worker) => {
-                            for _ in 0..6 {
-                                block_on(device.db.tick()).unwrap();
-                                block_on(worker.db.tick()).unwrap();
-                                block_on(self.server.tick()).unwrap();
-                            }
-                        }
-                        None if device.link.is_some() => pump(&self.server, &device.db),
+                        Some(worker) => until_quiet(6, || {
+                            block_on(device.db.tick()).unwrap();
+                            block_on(worker.db.tick()).unwrap();
+                            block_on(self.server.tick()).unwrap();
+                        }),
+                        None if device.link.is_some() => until_quiet(10, || {
+                            block_on(device.db.tick()).unwrap();
+                            block_on(self.server.tick()).unwrap();
+                        }),
                         None => {}
                     }
                 }
@@ -500,8 +504,10 @@ impl Device {
         &self,
         mut write: impl AsyncFnMut() -> Result<T, jazz::db::Error>,
     ) -> Result<T, ClientError> {
-        // Of the 10 s, 8 are over.
-        let deadline = Encryption::write_deadline(std::time::Duration::from_secs(8));
+        // Of the 10 s, 8 are over, also on a clock that was moved on.
+        let left = std::time::Duration::from_secs(2);
+        let deadline = Encryption::write_deadline(std::time::Duration::from_secs(8))
+            .max(self.client.settle_clock() + left);
         let (mut repeated, mut last) = (false, false);
         loop {
             let error = match write().await {
@@ -778,6 +784,7 @@ struct Trips {
 
 impl Transport for Trips {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        note_sent();
         let arrives = self.now.get() + 1;
         self.out.borrow_mut().push_back((arrives, message));
         Ok(())
@@ -2058,6 +2065,13 @@ fn order_of(seed: u64, steps: usize, discards: bool, tabs: bool, unseen: bool) -
         let phone = second_device(&world, seats[0].device(), &seats[3].disk);
         seats[3].device = Some(phone);
     }
+    // Each step takes the same time everywhere: how fast a machine is must not
+    // decide which retry comes before which step. Held ahead of the real time,
+    // by which preparing a write ends too.
+    let hold = |device: &Device| {
+        (device.client).advance_settle_clock(std::time::Duration::from_secs(600));
+    };
+    seats.iter().for_each(|seat| hold(seat.device()));
     if unseen {
         // They have the project's ID from elsewhere, not the project.
         for seat in &mut seats[1..] {
@@ -2080,7 +2094,14 @@ fn order_of(seed: u64, steps: usize, discards: bool, tabs: bool, unseen: bool) -
         let told = device.told.take().into_iter();
         repairs.extend(told.filter(|told| matches!(told, Report::RowUnreadableToOthers { .. })));
     };
+    // How long each step takes comes from the seed, by a generator of its own:
+    // the steps themselves stay as they were.
+    let mut pace = Random(seed.wrapping_mul(0xd134_2543_de82_ef95) | 1);
     for step in 0..steps {
+        let took = [0, 100, 700, 2_000, 5_000, 30_000][pace.below(6)];
+        for seat in &seats {
+            (seat.device().client).advance_settle_clock(std::time::Duration::from_millis(took));
+        }
         if step == joins {
             seats[0].device().add(project, seats[2].device());
         }
@@ -2191,6 +2212,7 @@ fn order_of(seed: u64, steps: usize, discards: bool, tabs: bool, unseen: bool) -
                 reports(&device);
                 drop(device);
                 seat.device = Some(world.start(&seat.disk, online));
+                hold(seat.device());
             }
             7 => block_on(world.server.tick()).unwrap(),
             _ => {
@@ -2262,19 +2284,26 @@ fn order_of(seed: u64, steps: usize, discards: bool, tabs: bool, unseen: bool) -
         .iter()
         .flat_map(|device| [device.follow("tasks"), device.follow("pages")])
         .collect();
-    for _ in 0..3 {
+    // Settling takes little real time, so what waits on the clock is stepped.
+    let settle = || {
+        for device in &devices {
+            (device.client).advance_settle_clock(std::time::Duration::from_secs(3));
+        }
         world.settle(&devices);
+    };
+    for _ in 0..3 {
+        settle();
     }
     devices[creator].task(&world, project, "owner");
     // Retries wait longer each time, on the clock.
     let since = std::time::Instant::now();
     for _ in 0..4 {
-        world.settle(&devices);
+        settle();
     }
     while devices.iter().any(|device| !device.held().is_empty())
         && since.elapsed() < std::time::Duration::from_secs(60)
     {
-        world.settle(&devices);
+        settle();
     }
     if std::env::var("JAZZ_E2EE_ORDERS").is_ok() {
         eprintln!("seed {seed}: settled after {:?}", since.elapsed());
