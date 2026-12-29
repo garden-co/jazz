@@ -1843,6 +1843,10 @@ pub(crate) struct Shared {
     /// The runtime clock when a test holds it still (`None`: the
     /// real one), so a wait is stepped, not slept.
     pub(crate) held_clock: std::cell::Cell<Option<web_time::Instant>>,
+    /// How far a test moved the running clock ahead
+    /// ([`crate::E2eeClient::pass_settle_time`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) passed: std::cell::Cell<std::time::Duration>,
     /// The runtime clock while the host drives the runtime.
     pub(crate) drive_clock: DriveClock,
     /// The app's `encryption.classicalKeys` stage as the core last sent
@@ -1959,6 +1963,8 @@ impl Shared {
             #[cfg(any(test, feature = "testing"))]
             system_tables: Default::default(),
             held_clock: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            passed: Default::default(),
             drive_clock: Default::default(),
             classical_keys: Default::default(),
             earlier_classical_keys: Default::default(),
@@ -2175,10 +2181,13 @@ impl Shared {
     }
 
     pub(crate) fn now(&self) -> web_time::Instant {
-        self.held_clock
-            .get()
-            .or(self.drive_clock.get())
-            .unwrap_or_else(web_time::Instant::now)
+        if let Some(held) = self.held_clock.get() {
+            return held;
+        }
+        let now = (self.drive_clock.get()).unwrap_or_else(web_time::Instant::now);
+        #[cfg(any(test, feature = "testing"))]
+        let now = now + self.passed.get();
+        now
     }
 
     /// The random part of a live read's resolution delay: 0–2 s, in

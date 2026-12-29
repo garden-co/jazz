@@ -20,8 +20,8 @@ use crate::records::{Value, ValueType};
 use crate::tools::{CmpOp, HistoryPolicy, Operation, PolicyExpr, PolicyValue};
 
 use crate::values::{
-    STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, STATE_PURGED, Schema, Sql, Table, claim_as,
-    claims_as, query_error, quote, to_sql, unsupported, unwrap_nullable_type,
+    Column, STATE_AS_SENT, STATE_DELETED, STATE_NO_CONTENT, STATE_PURGED, Schema, Sql, Table,
+    claim_as, claims_as, query_error, quote, to_sql, unsupported, unwrap_nullable_type,
 };
 
 mod cursor;
@@ -236,7 +236,12 @@ struct LargeColumn {
     inline_max: usize,
 }
 
+/// The longest statement managed storage takes, in bytes: SQLite's
+/// `SQLITE_LIMIT_SQL_LENGTH` there (see `durable_object_limits.rs`).
+const STATEMENT_MAX: usize = 100_000;
+
 /// SQL text plus its positional parameters.
+#[derive(Clone)]
 pub(crate) struct Ctx<'a> {
     schema: &'a Schema,
     /// `Some` applies read policies as this session (unless it is system).
@@ -301,6 +306,14 @@ pub(crate) struct Ctx<'a> {
     cut_seq_sql: Option<String>,
     /// Compiling a `past` condition: no other may nest in it.
     in_past: bool,
+    /// Whether rules read past rows in the forms that take less work: those
+    /// changed since a snapshot made once per statement ([`past_once`]), and
+    /// a row's parents by their id ([`Ctx::past_by_id`]).
+    past_once: bool,
+    /// Whether the storage takes no longer statements than managed storage
+    /// ([`STATEMENT_MAX`]), so that one may have to be compiled in another
+    /// form. Assumed until [`Ctx::with_short_statements`] says otherwise.
+    short_statements: bool,
     /// Compiling a policy or a version's history gate (see
     /// [`Ctx::history_gate`]): the rows its conditions read are
     /// evidence, not gated by a history rule.
@@ -475,6 +488,7 @@ pub struct CellRead {
 const BATCH_COLUMNS_MAX: usize = 100;
 
 /// Whose children [`Ctx::children`] reads: one parent's, or a batch's.
+#[derive(Clone)]
 enum Parents<'p> {
     One(&'p Value),
     Batch { parents: Sql, blobs: bool },
@@ -511,6 +525,7 @@ pub struct Compiled {
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
     static HOIST_PINS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static PAST_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Whether reads compiled on this thread pin their root read policy to
@@ -530,6 +545,108 @@ fn hoist_pins() -> bool {
 #[cfg(not(any(test, feature = "testing")))]
 fn hoist_pins() -> bool {
     true
+}
+
+/// Whether rules compiled on this thread make the rows changed since a
+/// snapshot once per statement ([`past_once`]). On by default; the
+/// differential tests turn it off for the reference result.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn set_past_rows_once(on: bool) {
+    PAST_ONCE.with(|cell| cell.set(on));
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn past_rows_once() -> bool {
+    PAST_ONCE.with(std::cell::Cell::get)
+}
+
+#[cfg(not(any(test, feature = "testing")))]
+fn past_rows_once() -> bool {
+    true
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    static LEFT_OUT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static LEFT_OUT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAST_FORMS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+    static COMPILED_AGAIN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Leaves out one of the columns each rule compiled on this thread reads of
+/// past rows, the `nth` around: the read must then fail or show the same.
+/// Returns how often one was left out since the last call.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn leave_out_past_column(nth: Option<usize>) -> usize {
+    LEFT_OUT.set(nth);
+    LEFT_OUT_COUNT.replace(0)
+}
+
+/// How often a rule read a table as of a snapshot on this thread since the
+/// last call: with the rows changed since made once, with rows found by their
+/// id, and as before both.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn take_past_forms() -> [usize; 3] {
+    PAST_FORMS.replace([0; 3])
+}
+
+/// How many statements were compiled again because they were too long
+/// ([`Ctx::within_length`]) on this thread since the last call.
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub fn take_compiled_again() -> usize {
+    COMPILED_AGAIN.replace(0)
+}
+
+/// `read` less the column [`leave_out_past_column`] names, once no condition
+/// names a column without an alias (in a nested `SELECT`, it may be its own).
+#[cfg(any(test, feature = "testing"))]
+fn past_columns_for_test<'t>(mut read: Vec<&'t Column>, conditions: &[&str]) -> Vec<&'t Column> {
+    for sql in conditions {
+        assert_eq!(bare_column(sql), None, "without an alias in {sql}");
+    }
+    if let Some(nth) = LEFT_OUT.get().filter(|_| !read.is_empty()) {
+        read.remove(nth % read.len());
+        LEFT_OUT_COUNT.set(LEFT_OUT_COUNT.get() + 1);
+    }
+    read
+}
+
+/// The first quoted name in `sql` with nothing before it that says whose it
+/// is, outside nested `SELECT`s.
+#[cfg(any(test, feature = "testing"))]
+fn bare_column(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    // Per open parenthesis, whether it or one around it holds a `SELECT`.
+    let mut nested = vec![false];
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            quote @ (b'\'' | b'"') => {
+                let end = at + 1 + sql[at + 1..].find(char::from(quote))?;
+                let own = at > 0 && bytes[at - 1] == b'.';
+                if quote == b'"' && !own && !nested[nested.len() - 1] {
+                    return Some(&sql[at..=end]);
+                }
+                at = end;
+            }
+            b'(' => {
+                let select = ["SELECT ", "WITH "]
+                    .iter()
+                    .any(|word| sql[at + 1..].starts_with(word));
+                nested.push(select || nested[nested.len() - 1]);
+            }
+            b')' if nested.len() > 1 => {
+                nested.pop();
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 impl<'a> Ctx<'a> {
@@ -562,6 +679,8 @@ impl<'a> Ctx<'a> {
             history_version: None,
             cut_seq_sql: None,
             in_past: false,
+            past_once: past_rows_once(),
+            short_statements: true,
             in_history_gate: false,
             unknown_identities: 0,
             pins: Vec::new(),
@@ -569,6 +688,12 @@ impl<'a> Ctx<'a> {
             pinning: false,
             hoist_pins: hoist_pins(),
         }
+    }
+
+    /// `on`: the storage has managed storage's limit on a statement's length.
+    pub(crate) fn with_short_statements(mut self, on: bool) -> Self {
+        self.short_statements = on;
+        self
     }
 
     pub(crate) fn with_namespace(mut self, namespace: Option<[u8; 16]>) -> Self {
@@ -615,12 +740,18 @@ impl<'a> Ctx<'a> {
     /// they are; for rows changed since, the newest superseded image at or
     /// before the cut stands in. Rows created after the cut have neither.
     fn rows(&mut self, table: &Table, columns: &str) -> String {
-        self.rows_at(table, columns, self.cut.clone())
+        self.rows_at(table, columns, self.cut.clone(), None)
     }
 
-    fn rows_at(&mut self, table: &Table, columns: &str, cut: Option<Cut>) -> String {
+    fn rows_at(
+        &mut self,
+        table: &Table,
+        columns: &str,
+        cut: Option<Cut>,
+        judging: Option<&[&Column]>,
+    ) -> String {
         let name = quote(&table.stored);
-        match self.cut_arms(table, columns, cut) {
+        match self.cut_arms(table, columns, cut, judging, false) {
             None => self.unwithheld(table, name),
             Some(CutArms { visible, history }) => {
                 format!("(SELECT {columns} FROM {name} WHERE {visible} UNION ALL {history})")
@@ -631,8 +762,18 @@ impl<'a> Ctx<'a> {
     /// The two arms of a table's rows as of `cut` ([`Ctx::rows`]): the
     /// condition a current row meets to be read as it is, and the `SELECT`
     /// of the history images standing in for rows changed since. `None`
-    /// without a cut, when the table is read as it is.
-    fn cut_arms(&mut self, table: &Table, columns: &str, cut: Option<Cut>) -> Option<CutArms> {
+    /// without a cut, when the table is read as it is. `judging` names the
+    /// stored columns in `columns` when a rule reads the rows
+    /// ([`Ctx::rule_source`]). `by_id` when one row is looked up at a time
+    /// ([`Ctx::past_by_id`]).
+    fn cut_arms(
+        &mut self,
+        table: &Table,
+        columns: &str,
+        cut: Option<Cut>,
+        judging: Option<&[&Column]>,
+        by_id: bool,
+    ) -> Option<CutArms> {
         let name = quote(&table.stored);
         let cut = cut?;
         let seq = match &self.cut_seq_sql {
@@ -753,7 +894,7 @@ impl<'a> Ctx<'a> {
             visible.push(format!("_clock >= {unsettled}"));
             newer.push(format!("c._clock < {unsettled}"));
         }
-        let (visible, h_visible, newer) = (or(&visible), or(&h_visible), and(&newer));
+        let (visible, newer) = (or(&visible), and(&newer));
         // Both arms must let SQLite search by a correlated predicate (a
         // policy EXISTS's `m.band = a.band`), or every read through a cut
         // scans the whole table (#4298). History rows have no `rid`, and its
@@ -763,20 +904,59 @@ impl<'a> Ctx<'a> {
         // current rows changed since the cut (`_clock` is indexed; CROSS JOIN
         // keeps that order) rather than scanning every history row for a
         // column the history table has no index on.
-        let h_columns = columns
-            .replace("rid, ", "")
-            .split(", ")
-            .map(|c| format!("h.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let history = format!(
-            "SELECT CAST(NULL AS INTEGER), {h_columns} FROM {name} AS c \
-             CROSS JOIN {history} AS h ON c.id = h.id AND c._branch = h._branch WHERE {newer} \
-             AND (h._clock, h._writer) = (SELECT h2._clock, h2._writer FROM {history} AS h2 \
-             WHERE h2.id = h.id AND h2._branch = h._branch AND (h2._state & {STATE_AS_SENT}) = 0 AND {h_visible} \
-             ORDER BY h2._clock DESC, h2._writer DESC LIMIT 1)"
-        );
+        let of = |row: &str, visible: &str| {
+            format!(
+                "SELECT h2._clock, h2._writer FROM {history} AS h2 \
+                 WHERE h2.id = {row}.id AND h2._branch = {row}._branch AND (h2._state & {STATE_AS_SENT}) = 0 AND {visible}"
+            )
+        };
+        const NEWEST: &str = "ORDER BY h2._clock DESC, h2._writer DESC LIMIT 1";
+        // Reached by its id or made once, a row's version is found from the
+        // current row and sought by the whole key. Found from each of its
+        // history rows, a row that changed often would have all its versions
+        // gone through, for each of them. So it would where one condition takes
+        // both the versions up to the cut and named ones, which are sought
+        // apart.
+        let once = judging.filter(|_| self.reads_past_once(&cut));
+        let sought = by_id || once.is_some();
+        let version = match h_visible.split_first() {
+            Some((settled, named)) if sought && !named.is_empty() => format!(
+                "SELECT * FROM ({} {NEWEST}) UNION ALL {} ORDER BY 1 DESC, 2 DESC LIMIT 1",
+                of("c", settled),
+                of("c", &or(named))
+            ),
+            _ => format!(
+                "{} {NEWEST}",
+                of(if sought { "c" } else { "h" }, &or(&h_visible))
+            ),
+        };
+        let images = |columns: &str| {
+            format!(
+                "SELECT {columns} FROM {name} AS c \
+                 CROSS JOIN {history} AS h ON c.id = h.id AND c._branch = h._branch WHERE {newer} \
+                 AND (h._clock, h._writer) = ({version})"
+            )
+        };
+        let history = match once {
+            Some(read) => past_once(table, read, &seq, images),
+            None => {
+                let h_columns = columns
+                    .replace("rid, ", "")
+                    .split(", ")
+                    .map(|c| format!("h.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                images(&format!("CAST(NULL AS INTEGER), {h_columns}"))
+            }
+        };
         Some(CutArms { visible, history })
+    }
+
+    /// Whether a rule makes the images of rows changed since `cut` once per
+    /// statement ([`past_once`]): a snapshot's position is the same for
+    /// every row judged, where a `past` condition's is each version's own.
+    fn reads_past_once(&self, cut: &Cut) -> bool {
+        cut.kind == CutKind::AsOf && self.cut_seq_sql.is_none() && self.past_once
     }
 
     /// The arms of a plain read's root rows through a cut, when its window
@@ -792,7 +972,7 @@ impl<'a> Ctx<'a> {
             columns.push_str(&format!(", {}", quote(&column.stored)));
         }
         let cut = self.cut.clone();
-        self.cut_arms(table, &columns, cut)
+        self.cut_arms(table, &columns, cut, None, false)
     }
 
     /// Whether [`Ctx::source`] reads `table`'s stored table itself, not
@@ -828,18 +1008,88 @@ impl<'a> Ctx<'a> {
     /// mask), then base rows the head does not override. Filters, policies,
     /// ordering and windows all apply after this masking.
     pub(crate) fn source(&mut self, table: &Table) -> Result<String, Error> {
+        self.source_of(table, None)
+    }
+
+    /// [`Ctx::source`] for a rule that reads `table` at `alias` for each row
+    /// it judges, `conditions` being all the SQL that names the alias. When
+    /// the rows changed since a cut are kept for the statement
+    /// ([`past_once`]), only the columns those conditions name are read.
+    fn rule_source(
+        &mut self,
+        table: &Table,
+        alias: &str,
+        conditions: &[&str],
+    ) -> Result<String, Error> {
+        if !self.keeps_past_rows() {
+            self.count_form(2);
+            return self.source(table);
+        }
+        self.count_form(0);
+        let read = self.columns_named(table, alias, conditions);
+        self.source_of(table, Some(&read))
+    }
+
+    /// Counts a rule's read of a table as of a snapshot ([`take_past_forms`]).
+    fn count_form(&self, form: usize) {
+        #[cfg(any(test, feature = "testing"))]
+        if self.cut_seq_sql.is_none()
+            && self
+                .cut
+                .as_ref()
+                .is_some_and(|cut| cut.kind == CutKind::AsOf)
+        {
+            let mut forms = PAST_FORMS.get();
+            forms[form] += 1;
+            PAST_FORMS.set(forms);
+        }
+        #[cfg(not(any(test, feature = "testing")))]
+        let _ = form;
+    }
+
+    /// The stored columns of `table` that `conditions` name at `alias`.
+    fn columns_named<'t>(
+        &self,
+        table: &'t Table,
+        alias: &str,
+        conditions: &[&str],
+    ) -> Vec<&'t Column> {
+        // A condition must name a column at the alias: one left out here is
+        // then an error, where a bare name could mean another table's column.
+        let read = table
+            .stored()
+            .filter(|column| {
+                let named = format!("{alias}.{}", quote(&column.stored));
+                conditions.iter().any(|sql| sql.contains(&named))
+            })
+            .collect::<Vec<_>>();
+        #[cfg(any(test, feature = "testing"))]
+        let read = past_columns_for_test(read, conditions);
+        read
+    }
+
+    /// Whether [`Ctx::rule_source`] keeps the rows changed since the cut.
+    fn keeps_past_rows(&self) -> bool {
+        self.cut
+            .as_ref()
+            .is_some_and(|cut| self.reads_past_once(cut))
+    }
+
+    /// `judging`: the stored columns a rule reads, if one does.
+    fn source_of(&mut self, table: &Table, judging: Option<&[&Column]>) -> Result<String, Error> {
         // Explicit columns: a schema view reads its own columns of the
         // physical (unioned) table.
-        let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
-        for column in table.stored() {
-            columns.push_str(&format!(", {}", quote(&column.stored)));
-        }
+        let stored = match judging {
+            Some(read) => read.to_vec(),
+            None => table.stored().collect(),
+        };
+        let columns = column_list(&stored);
         let view = self.view.clone().filter(|_| !table.branch_by.is_empty());
         let Some(view) = view else {
-            return Ok(self.rows(table, &columns));
+            return Ok(self.rows_at(table, &columns, self.cut.clone(), judging));
         };
         let head = self.bind(Sql::Blob(table.selector_key(&view.head)?));
-        let rows = self.rows(table, &columns);
+        let rows = self.rows_at(table, &columns, self.cut.clone(), judging);
         Ok(match view.base {
             None => format!("(SELECT {columns} FROM {rows} WHERE _branch = {head})"),
             Some(base) => {
@@ -848,7 +1098,7 @@ impl<'a> Ctx<'a> {
                 // projections see one effective branch.
                 let head_cells = table.selector_cells(&view.head)?;
                 let mut inherited = format!("m.rid, m.id, {head}, m._clock, m._writer, m._state");
-                for column in table.stored() {
+                for column in &stored {
                     match head_cells.get(&column.name) {
                         Some(value) => {
                             let term = match column.cell_sql(value)? {
@@ -878,8 +1128,8 @@ impl<'a> Ctx<'a> {
                 };
                 let head_gate = if as_of { history_gate.as_str() } else { "" };
                 let base_cut = view.base_cut.clone().or_else(|| self.cut.clone());
-                let base_rows = self.rows_at(table, &columns, base_cut);
-                let head_rows = self.rows(table, &columns);
+                let base_rows = self.rows_at(table, &columns, base_cut, judging);
+                let head_rows = self.rows_at(table, &columns, self.cut.clone(), judging);
                 // A head version this reader may not read still overrides
                 // the base's row: the replica holds a marker of it.
                 let withheld = if self.withholds(table) {
@@ -1131,10 +1381,50 @@ impl<'a> Ctx<'a> {
     }
 
     pub(crate) fn compile_query(
-        mut self,
+        self,
         query: &Query,
         include_deleted: bool,
     ) -> Result<Compiled, Error> {
+        self.within_length(
+            |ctx| ctx.compile_whole(query, include_deleted),
+            |compiled| compiled.sql.len(),
+        )
+    }
+
+    /// What `compile` makes, unless making past rows once ([`past_once`])
+    /// takes the statement past the length managed storage allows: that form
+    /// can be the longer one, and a rule that fits without it keeps working.
+    fn within_length<T>(
+        self,
+        compile: impl Fn(Self) -> Result<T, Error>,
+        length: impl Fn(&T) -> usize,
+    ) -> Result<T, Error> {
+        let mut without = self.clone();
+        let compiled = compile(self)?;
+        if !without.fits_otherwise(length(&compiled)) {
+            return Ok(compiled);
+        }
+        without.past_once = false;
+        compile(without)
+    }
+
+    /// Whether a statement of `length` this context made is too long for
+    /// managed storage, and may fit when compiled again without making past
+    /// rows once ([`Ctx::with_past_once`]).
+    pub(crate) fn fits_otherwise(&self, length: usize) -> bool {
+        let again = self.short_statements && length > STATEMENT_MAX && self.past_once;
+        #[cfg(any(test, feature = "testing"))]
+        COMPILED_AGAIN.set(COMPILED_AGAIN.get() + usize::from(again));
+        again
+    }
+
+    /// `on`: rules may make past rows once per statement, the default.
+    pub(crate) fn with_past_once(mut self, on: bool) -> Self {
+        self.past_once &= on;
+        self
+    }
+
+    fn compile_whole(mut self, query: &Query, include_deleted: bool) -> Result<Compiled, Error> {
         self.lift_row_keys = !narrowed_to_ids(query);
         let schema = self.schema;
         let mut compiled = self.compile_shape(query, include_deleted)?;
@@ -2026,6 +2316,18 @@ impl<'a> Ctx<'a> {
     }
 
     fn children(
+        self,
+        array: &ArraySubquery,
+        elements: bool,
+        parents: Parents<'_>,
+    ) -> Result<(Compiled, Option<usize>), Error> {
+        self.within_length(
+            |ctx| ctx.children_of(array, elements, parents.clone()),
+            |(compiled, _)| compiled.sql.len(),
+        )
+    }
+
+    fn children_of(
         mut self,
         array: &ArraySubquery,
         elements: bool,
@@ -3161,7 +3463,7 @@ impl<'a> Ctx<'a> {
                 let inner =
                     self.policy_expr(condition, target, &e, Some((table, alias)), session, depth)?;
                 semi_join(
-                    format!("{} AS {e}", self.source(target)?),
+                    format!("{} AS {e}", self.rule_source(target, &e, &[&inner])?),
                     vec![format!("({e}._state & {STATE_DELETED}) = 0"), inner],
                 )
             }
@@ -3203,7 +3505,7 @@ impl<'a> Ctx<'a> {
                 // An array reference inherits from any row it names.
                 let on = self.join_key((target, &p, "id"), (table, alias, via_column))?;
                 semi_join(
-                    format!("{} AS {p}", self.source(target)?),
+                    format!("{} AS {p}", self.rule_source(target, &p, &[&on, &inner])?),
                     vec![on, format!("({p}._state & {STATE_DELETED}) = 0"), inner],
                 )
             }
@@ -3226,13 +3528,10 @@ impl<'a> Ctx<'a> {
                     }
                 };
                 // An array reference grants when it lists the row's id.
+                let on = correlate(source, &s, via_column, &format!("{alias}.id"))?;
                 semi_join(
-                    format!("{} AS {s}", self.source(source)?),
-                    vec![
-                        correlate(source, &s, via_column, &format!("{alias}.id"))?,
-                        format!("({s}._state & {STATE_DELETED}) = 0"),
-                        inner,
-                    ],
+                    format!("{} AS {s}", self.rule_source(source, &s, &[&on, &inner])?),
+                    vec![on, format!("({s}._state & {STATE_DELETED}) = 0"), inner],
                 )
             }
             PolicyExpr::InheritsFrom {
@@ -3343,10 +3642,9 @@ impl<'a> Ctx<'a> {
                 ));
             }
             conds.extend(compiled?);
-            arms.push(and(&[
-                named,
-                semi_join(format!("{} AS {p}", self.source(target)?), conds),
-            ]));
+            let read_by = conds.iter().map(String::as_str).collect::<Vec<_>>();
+            let source = self.rule_source(target, &p, &read_by)?;
+            arms.push(and(&[named, semi_join(format!("{source} AS {p}"), conds)]));
         }
         Ok(or(&arms))
     }
@@ -3372,7 +3670,6 @@ impl<'a> Ctx<'a> {
         let a = self.alias("a");
         let seed = column_sql(table, alias, via)?;
         let parent = column_sql(table, &p, via)?;
-        let steps = self.source(table)?;
         let mut step = vec![
             format!("({p}._state & {STATE_DELETED}) = 0"),
             format!("{c}.d < {bound}"),
@@ -3380,22 +3677,89 @@ impl<'a> Ctx<'a> {
         for guard in &chain.guards {
             step.push(self.policy_expr(guard, table, &p, None, session, 0)?);
         }
-        let cte = format!(
-            "{c}(id, d) AS (SELECT {seed}, 1 UNION SELECT {parent}, {c}.d + 1 FROM {steps} AS {p} \
-             JOIN {c} ON {p}.id = {c}.id WHERE {})",
-            and(&step)
-        );
+        let step = and(&step);
+        let hop = |from: &str| {
+            format!("SELECT {parent}, {c}.d + 1 FROM {from} ON {p}.id = {c}.id WHERE {step}")
+        };
         let base = chain
             .base
             .iter()
             .map(|part| self.policy_expr(part, table, &a, None, session, 0))
             .collect::<Result<Vec<_>, _>>()?;
+        // Known never to hold, as for a claim the reader lacks: said outside
+        // the chain, which SQLite then skips.
+        let never = if base.iter().all(|part| part == "0") {
+            "0 AND "
+        } else {
+            ""
+        };
+        let base = or(&base);
+        let live = format!("({a}._state & {STATE_DELETED}) = 0 AND {base}");
+        let steps = self.past_by_id(table, &p, &[&parent, &step]);
+        let last = self.past_by_id(table, &a, &[&base]);
+        let (steps, reached) = match (steps, last) {
+            // SQLite takes the parts of a `UNION ALL` apart and would make the
+            // chain for each. An `EXISTS` around them would make it once, but
+            // nest the rule deeper than the form for any table does. So the
+            // chain looks itself, and a row that passes adds one at no depth,
+            // whose id no row has. That makes five parts, the most managed
+            // storage takes in one statement's `UNION`, whatever the rule.
+            (Some(steps), Some(last)) => {
+                let mut chain = Vec::new();
+                for rows in [&steps.now, &steps.before] {
+                    chain.push(hop(&format!("{c} CROSS JOIN {rows} AS {p}")));
+                }
+                for rows in [&last.now, &last.before] {
+                    chain.push(format!(
+                        "SELECT NULL, -1 FROM {c} CROSS JOIN {rows} AS {a} ON {a}.id = {c}.id \
+                         WHERE {live}"
+                    ));
+                }
+                (chain.join(" UNION "), format!("{c} WHERE {never}{c}.d < 0"))
+            }
+            _ => {
+                let steps = self.rule_source(table, &p, &[&parent, &step])?;
+                let last = self.rule_source(table, &a, &[&base])?;
+                (
+                    hop(&format!("{steps} AS {p} JOIN {c}")),
+                    format!("{last} AS {a} JOIN {c} ON {a}.id = {c}.id WHERE {live}"),
+                )
+            }
+        };
         Ok(format!(
-            "EXISTS (WITH RECURSIVE {cte} SELECT 1 FROM {} AS {a} JOIN {c} ON {a}.id = {c}.id \
-             WHERE ({a}._state & {STATE_DELETED}) = 0 AND {})",
-            self.source(table)?,
-            or(&base)
+            "EXISTS (WITH RECURSIVE {c}(id, d) AS (SELECT {seed}, 1 UNION {steps}) \
+             SELECT 1 FROM {reached})"
         ))
+    }
+
+    /// `table`'s rows as of a past position, for a rule that reaches them by
+    /// their id: a parent chain reads one row per step, so it seeks each
+    /// rather than going through the rows changed since. `None` where it
+    /// reads them as any rule does: as they are, for a write check, or
+    /// through a branch view.
+    ///
+    /// SQLite searches neither part of a `UNION ALL` in a recursive step: it
+    /// makes all of its rows for every step. So each part takes the step by
+    /// itself, joined after the ids (`CROSS JOIN`), or SQLite may go through
+    /// all rows and look for each among the ids.
+    fn past_by_id(&mut self, table: &Table, alias: &str, conditions: &[&str]) -> Option<Past> {
+        let cut = self.cut.clone()?;
+        let past = cut.kind == CutKind::AsOf || self.cut_seq_sql.is_some();
+        if !self.past_once || !past || (self.view.is_some() && !table.branch_by.is_empty()) {
+            return None;
+        }
+        self.count_form(1);
+        let read = self.columns_named(table, alias, conditions);
+        let columns = column_list(&read);
+        let CutArms { visible, history } = self.cut_arms(table, &columns, Some(cut), None, true)?;
+        let now = format!(
+            "SELECT {columns} FROM {} WHERE {visible}",
+            quote(&table.stored)
+        );
+        Some(Past {
+            now: format!("({now})"),
+            before: format!("({history})"),
+        })
     }
 
     // ---- relation IR ----------------------------------------------------
@@ -3430,15 +3794,15 @@ impl<'a> Ctx<'a> {
             // compares with the left side's collation, as `=` on the key
             // did: row ids are blobs, which have none.
             rel.wheres.push(format!("{key} IS NOT NULL"));
+            let from = self.sources_sql(&rel)?;
             return Ok(format!(
-                "{outer_alias}.id IN ({with}SELECT {key} FROM {} WHERE {})",
-                rel.sql_from_clause(),
+                "{outer_alias}.id IN ({with}SELECT {key} FROM {from} WHERE {})",
                 and(&rel.wheres)
             ));
         }
+        let from = self.sources_sql(&rel)?;
         Ok(format!(
-            "EXISTS ({with}SELECT 1 FROM {} WHERE {})",
-            rel.sql_from_clause(),
+            "EXISTS ({with}SELECT 1 FROM {from} WHERE {})",
             and(&rel.wheres)
         ))
     }
@@ -3449,8 +3813,9 @@ impl<'a> Ctx<'a> {
                 let table = self.table(table)?;
                 let r = self.alias("r");
                 let sql = match self.evidence_scan.take() {
-                    Some(scan) => self.evidence_source(table, scan)?,
-                    None => self.source(table)?,
+                    Some(scan) => Some(self.evidence_source(table, scan)?),
+                    None if self.keeps_past_rows() => None,
+                    None => Some(self.source(table)?),
                 };
                 Ok(Rel {
                     ctes: Vec::new(),
@@ -3542,14 +3907,14 @@ impl<'a> Ctx<'a> {
                     RecursionBound::Fixpoint => (FIXPOINT_GUARD, true),
                 };
                 let _ = guard;
+                let seed_from = self.sources_sql(&seed)?;
+                let step_from = self.sources_sql(&step)?;
                 let cte = format!(
-                    "{g}(id, d) AS (SELECT {}, 0 FROM {} WHERE {} \
-                     UNION SELECT {}, {g}.d + 1 FROM {g}, {} WHERE {g}.d < {max} AND {})",
+                    "{g}(id, d) AS (SELECT {}, 0 FROM {seed_from} WHERE {} \
+                     UNION SELECT {}, {g}.d + 1 FROM {g}, {step_from} WHERE {g}.d < {max} AND {})",
                     seed.output_id(),
-                    seed.sql_from_clause(),
                     and(&seed.wheres),
                     step.output_id(),
-                    step.sql_from_clause(),
                     and(&step.wheres),
                 );
                 let mut ctes = seed.ctes;
@@ -3560,7 +3925,7 @@ impl<'a> Ctx<'a> {
                     ctes,
                     wheres: Vec::new(),
                     from: vec![Src {
-                        sql: g,
+                        sql: Some(g),
                         alias: a,
                         scope: String::new(),
                         table: None,
@@ -3576,6 +3941,26 @@ impl<'a> Ctx<'a> {
                     .unwrap_or("?")
             ))),
         }
+    }
+
+    /// The `FROM` list of `rel`, whose conditions and id are complete: they
+    /// say which columns a source not yet rendered reads.
+    fn sources_sql(&mut self, rel: &Rel) -> Result<String, Error> {
+        let mut read_by = rel.wheres.iter().map(String::as_str).collect::<Vec<_>>();
+        read_by.extend(rel.id.as_deref());
+        let mut sources = Vec::with_capacity(rel.from.len());
+        for src in &rel.from {
+            let sql = match (&src.sql, &src.table) {
+                (Some(sql), _) => sql.clone(),
+                (None, Some(table)) => {
+                    let table = self.table(table)?;
+                    self.rule_source(table, &src.alias, &read_by)?
+                }
+                (None, None) => return Err(query_error("a relation source without a table")),
+            };
+            sources.push(format!("{sql} AS {}", src.alias));
+        }
+        Ok(sources.join(", "))
     }
 
     // Resolve the source before rendering SQL. A column with a migration
@@ -3988,7 +4373,9 @@ fn outer_key_only(rel: &RelationExpr) -> bool {
 }
 
 struct Src {
-    sql: String,
+    /// `None` until the columns read from `table` are known
+    /// ([`Ctx::sources_sql`]).
+    sql: Option<String>,
     alias: String,
     scope: String,
     /// `None` for a gather CTE, whose only column is `id`.
@@ -4004,14 +4391,6 @@ struct Rel {
 }
 
 impl Rel {
-    fn sql_from_clause(&self) -> String {
-        self.from
-            .iter()
-            .map(|src| format!("{} AS {}", src.sql, src.alias))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
     fn output_id(&self) -> String {
         self.id
             .clone()
@@ -4299,6 +4678,79 @@ fn literal_type(value: &Value) -> Option<ValueType> {
         }
         _ => return None,
     })
+}
+
+/// A stored table's own columns, then `stored`.
+fn column_list(stored: &[&Column]) -> String {
+    let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
+    for column in stored {
+        columns.push_str(&format!(", {}", quote(&column.stored)));
+    }
+    columns
+}
+
+/// The history arm of [`Ctx::cut_arms`] for a rule, `images` being the
+/// `SELECT` of the images of rows changed since the cut at `seq`. A rule
+/// reads its tables again for each row it judges, and the plain arm goes
+/// through every changed row each time. Here SQLite makes the images once
+/// and searches them by the rule's correlated keys; it makes none if nothing
+/// changed. They hold only the columns the rule reads (`read`), and leave
+/// out values of any length: those are read from history when a row is
+/// reached, so the images stay small whatever the rows hold.
+fn past_once(
+    table: &Table,
+    read: &[&Column],
+    seq: &str,
+    images: impl FnOnce(&str) -> String,
+) -> String {
+    let name = quote(&table.stored);
+    let mut kept = "h.id, h._branch, h._clock, h._writer, h._state".to_owned();
+    let mut arm =
+        "CAST(NULL AS INTEGER), i.id, i._branch, i._clock, i._writer, i._state".to_owned();
+    let mut long = false;
+    for column in read {
+        let stored = quote(&column.stored);
+        if any_length(&column.ty) {
+            long = true;
+            arm.push_str(&format!(", l.{stored}"));
+        } else {
+            kept.push_str(&format!(", h.{stored}"));
+            arm.push_str(&format!(", i.{stored}"));
+        }
+    }
+    let values = if long {
+        format!(
+            " CROSS JOIN {} AS l ON l.id = i.id AND l._branch = i._branch \
+             AND l._clock = i._clock AND l._writer = i._writer",
+            quote(&format!("{}__h", table.stored))
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT * FROM (WITH past AS MATERIALIZED ({}) SELECT {arm} FROM past AS i{values}) \
+         WHERE EXISTS (SELECT 1 FROM {name} WHERE _clock > {seq})",
+        images(&kept)
+    )
+}
+
+/// Whether a value of type `ty` can be of any length.
+fn any_length(ty: &ValueType) -> bool {
+    match ty {
+        ValueType::Nullable(inner) => any_length(inner),
+        ValueType::U8
+        | ValueType::U16
+        | ValueType::U32
+        | ValueType::U48
+        | ValueType::U64
+        | ValueType::I32
+        | ValueType::I64
+        | ValueType::F64
+        | ValueType::Bool
+        | ValueType::Uuid
+        | ValueType::EnumTag(_) => false,
+        _ => true,
+    }
 }
 
 /// Whether `column` is an array column (nullable or not).
@@ -5474,6 +5926,14 @@ fn recursive_base<'p>(
         })
 }
 
+/// Rows as of a past position ([`Ctx::past_by_id`]).
+struct Past {
+    /// Those not changed since.
+    now: String,
+    /// The images of those changed since.
+    before: String,
+}
+
 struct ParentChain<'p> {
     base: Vec<&'p PolicyExpr>,
     guards: Vec<&'p PolicyExpr>,
@@ -5617,6 +6077,19 @@ mod tests {
             }],
             join_kind: RelationJoinKind::Inner,
         }
+    }
+
+    #[test]
+    fn a_column_without_an_alias_is_found() {
+        use super::bare_column;
+        for sql in [
+            r#"(p."name" IS ?1) AND 'a "b"' = m."org""#,
+            r#"EXISTS (SELECT 1 FROM "t" AS e WHERE e."org" = p."org")"#,
+        ] {
+            assert_eq!(bare_column(sql), None, "{sql}");
+        }
+        let bare = r#"(p."org" = ?1 AND ("name" IS ?2))"#;
+        assert_eq!(bare_column(bare), Some(r#""name""#));
     }
 
     /// White-box: the schema refuses most correlations the lift must not

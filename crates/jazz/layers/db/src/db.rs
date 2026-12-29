@@ -44,7 +44,10 @@ pub(crate) mod cursor;
 mod fanout;
 #[cfg(any(test, feature = "testing"))]
 #[doc(hidden)]
-pub use crate::compile::set_hoist_pinned_policies;
+pub use crate::compile::{
+    leave_out_past_column, set_hoist_pinned_policies, set_past_rows_once, take_compiled_again,
+    take_past_forms,
+};
 pub use fanout::{FanoutStats, HeldRows};
 #[cfg(any(test, feature = "testing"))]
 pub use fanout::{
@@ -7049,6 +7052,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Ctx<'s> {
         let schema = prepared.source_schema(owner);
         Ctx::new(schema, policy, claims, &prepared.binding)
+            .with_short_statements(self.short_statements())
             .with_namespace(namespace)
             .with_view(read.view.clone())
             .with_withheld(
@@ -7057,6 +7061,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .with_cut(read.cut.clone(), read.settled_only)
             .with_history_origin(self.history_origin())
+    }
+
+    /// Whether the storage has managed storage's limits, which it shows by
+    /// how few parameters a statement takes: one of them is the statement's
+    /// length ([`Ctx::with_short_statements`]).
+    pub(crate) fn short_statements(&self) -> bool {
+        !self.conn.max_parameters().is_ok_and(|most| most > 100)
     }
 
     /// The node history reads name this store's own commits by: set on the

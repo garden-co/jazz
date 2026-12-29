@@ -74,8 +74,10 @@ type Session struct {
 // OpenSession opens a session for the app cfg describes: cfg.App and
 // cfg.Computed as jazzapp sets them (cfg.App = jazzapp.App), ServerURL the
 // app's /jazz, and DataDir where each account's store and the device key
-// live. cfg.Auth is Token (the app's own sign-in) or nil. As with Open,
-// when ctx ends first it returns once what it opened is closed again.
+// live. In memory (no DataDir, or StorageMemory) the device key is gone when
+// the session closes, and the next one starts a new device account. cfg.Auth
+// is Token (the app's own sign-in) or nil. As with Open, when ctx ends first
+// it returns once what it opened is closed again.
 func OpenSession(ctx context.Context, cfg Config, opts SessionOptions) (*Session, error) {
 	if err := cfg.checkTransport(); err != nil {
 		return nil, err
@@ -105,7 +107,7 @@ func OpenSession(ctx context.Context, cfg Config, opts SessionOptions) (*Session
 		AuthJSON  map[string]any `json:"auth,omitempty"`
 		Initial   SessionStart   `json:"initial,omitempty"`
 		LinkGuest bool           `json:"linkGuest,omitempty"`
-	}{cfg, 2, auth, opts.Start, opts.LinkGuest})
+	}{cfg.withStorage(), 2, auth, opts.Start, opts.LinkGuest})
 	if err != nil {
 		return nil, err
 	}

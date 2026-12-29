@@ -118,6 +118,14 @@ export async function insertLocallyInSessionTab(input: { title: string }): Promi
     .wait({ tier: "local" });
 }
 
+/** Delete the task called `title` in this tab, and wait only for this browser's store. */
+export async function deleteLocallyInSessionTab(input: { title: string }): Promise<void> {
+  const { db } = session!.getSnapshot().client!;
+  const task = (await db.all(sessionTabApp.tasks)).find(({ title }) => title === input.title);
+  if (!task) throw new Error(`This tab shows no task ${input.title}`);
+  await db.delete(sessionTabApp.tasks, task.id).wait({ tier: "local" });
+}
+
 /** Sign this tab's session out, as the app's sign-out button calls `signOut()`. */
 export async function signOutInSessionTab(): Promise<void> {
   await session!.logout();

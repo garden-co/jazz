@@ -211,6 +211,8 @@ mod order_by_unselected_column;
 mod ordered_window_through_cut;
 #[path = "../parameterized_subscription_routing.rs"]
 mod parameterized_subscription_routing;
+#[path = "../past_rules.rs"]
+mod past_rules;
 #[path = "../pending_commit_reopen.rs"]
 mod pending_commit_reopen;
 #[path = "../pending_rebase_scope.rs"]

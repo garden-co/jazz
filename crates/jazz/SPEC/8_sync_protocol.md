@@ -920,11 +920,13 @@ rows of its result and their supporting rows. One-shot reads collect their
 supporting rows using temporary bookkeeping and retain no watches after
 their answer. Writes reconcile their rows at acceptance or refusal, including
 upstream settlement through a relay, and retain no watches afterward.
-A relay reconciles the same way every session a one-shot answer shipped one
-of its unsettled versions to (another session's pending write): once that
-version settles, the row ships again as it is now, or is evicted. The
-replica orders such a version after every authority position, so no later
-answer's `members` can retire it.
+A relay reconciles the same way every session it shipped one of its
+unsettled versions to (another session's pending write), by a one-shot
+answer or a live read that may have ended since: once that version settles,
+the row ships again as it is now, or is evicted. It looks at the rows
+written since its last tick, which every change of a row's version is among,
+not at every row that waits. The replica orders such a version after every
+authority position, so no later answer's `members` can retire it.
 A row version ships at most once per session across all its reads (`INV-SYNC-8`).
 This state lives only in the serving process and is released on disconnect
 (`INV-SYNC-27`).
