@@ -11,7 +11,7 @@ use jazz::db::{
     Transport, TransportError, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::{OrderDirection, Query, provider_claim_key};
+use jazz::query::{ArraySubquery, OrderDirection, Query, provider_claim_key};
 use jazz::records::Value;
 use jazz::tools::{ColumnType, PolicyExpr, SchemaBuilder, TableSchemaBuilder};
 
@@ -83,10 +83,43 @@ struct Pipe {
     inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
     /// The rows sent through it.
     shipped: Rc<Cell<usize>>,
+    session: Session,
+}
+
+/// How Alice's session opens.
+#[derive(Clone, Default)]
+struct Session {
+    claims: Option<BTreeMap<String, Value>>,
+    /// Her replica's reads name the context they last settled in as releases
+    /// before 2.0.0-beta.12 did.
+    earlier: bool,
+}
+
+impl Session {
+    /// As every app's session, it has claims.
+    fn with_claims() -> Self {
+        Self {
+            claims: Some(BTreeMap::from([(
+                provider_claim_key("team"),
+                Value::I64(1),
+            )])),
+            earlier: false,
+        }
+    }
 }
 
 impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+    fn send(&mut self, mut message: SyncMessage) -> Result<(), TransportError> {
+        if self.session.earlier
+            && let SyncMessage::Read {
+                since: Some(since), ..
+            } = &mut message
+        {
+            since.context = self.session.claims.as_ref().map(|claims| {
+                let named = postcard::to_allocvec(&(None::<[u8; 32]>, Some(claims))).unwrap();
+                jazz::sha256::derive_key("jazz session read context v1", &named)
+            });
+        }
         if let SyncMessage::Rows { images, .. } = &message {
             self.shipped.set(self.shipped.get() + images.len());
         }
@@ -104,21 +137,22 @@ impl Transport for Pipe {
 }
 
 /// Links Alice's replica `db` to the authority.
-fn link(server: &Db, db: &Db, shipped: &Rc<Cell<usize>>) -> Upstream {
+fn link(server: &Db, db: &Db, shipped: &Rc<Cell<usize>>, session: &Session) -> Upstream {
     let (up, down) = (Rc::default(), Rc::default());
     let link = block_on(db.connect_upstream(Box::new(Pipe {
         out: Rc::clone(&up),
         inbound: Rc::clone(&down),
         shipped: Rc::default(),
+        session: session.clone(),
     })));
-    let session = Box::new(Pipe {
+    let served = Box::new(Pipe {
         out: down,
         inbound: up,
         shipped: Rc::clone(shipped),
+        session: Session::default(),
     });
-    // As every app's session, it has claims.
-    let claims = BTreeMap::from([(provider_claim_key("team"), Value::I64(1))]);
-    block_on(server.accept_subscriber_with_claims(session, alice(), Some(claims))).unwrap();
+    block_on(server.accept_subscriber_with_claims(served, alice(), session.claims.clone()))
+        .unwrap();
     link
 }
 
@@ -128,18 +162,21 @@ struct Client<'a> {
     db: Db,
     link: Upstream,
     shipped: Rc<Cell<usize>>,
+    session: Session,
 }
 
 impl<'a> Client<'a> {
     fn new(server: &'a Db) -> Self {
         let db = open(1, alice());
         let shipped = Rc::default();
-        let link = link(server, &db, &shipped);
+        let session = Session::with_claims();
+        let link = link(server, &db, &shipped, &session);
         Self {
             server,
             db,
             link,
             shipped,
+            session,
         }
     }
 
@@ -159,8 +196,12 @@ impl<'a> Client<'a> {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         for _ in 0..64 {
             if let std::task::Poll::Ready(rows) = read.as_mut().poll(&mut context) {
-                let SerializedReadResult::Rows(rows) = rows.unwrap() else {
-                    panic!("a read of one table answers rows");
+                let rows = match rows.unwrap() {
+                    SerializedReadResult::Rows(rows) => rows,
+                    SerializedReadResult::Relation(mut read) => {
+                        read.rows.truncate(read.root_count);
+                        read.rows
+                    }
                 };
                 return rows.iter().map(|row| row.row_uuid()).collect();
             }
@@ -178,10 +219,33 @@ impl<'a> Client<'a> {
         self.pump();
         self.db.detach_connection(&self.link);
         change();
-        self.link = link(self.server, &self.db, &self.shipped);
+        self.link = link(self.server, &self.db, &self.shipped, &self.session);
         self.pump();
         let shown = block_on(self.db.all(&prepared, opts(ReadTier::LocalOnly))).unwrap();
         shown.iter().map(|row| row.row_uuid()).collect()
+    }
+}
+
+impl Client<'_> {
+    /// The names (`i1`) of the items this replica nests in the one list it
+    /// holds. Nested rows are records: their bytes hold the names.
+    fn items(&self, query: &Query) -> Vec<String> {
+        let query = postcard::to_allocvec(query).unwrap();
+        let opts = ReadOpts::for_read_tier(ReadTier::LocalOnly);
+        let read = self.db.all_serialized_query(&query, opts, None, None, None);
+        let rows = match block_on(read).unwrap() {
+            SerializedReadResult::Rows(rows) => rows,
+            SerializedReadResult::Relation(read) => read.rows,
+        };
+        let bytes: Vec<u8> = format!("{:?}", rows[0].cell("items"))
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        bytes
+            .windows(2)
+            .filter(|pair| pair[0] == b'i' && pair[1].is_ascii_digit())
+            .map(|pair| String::from_utf8(pair.to_vec()).unwrap())
+            .collect()
     }
 }
 
@@ -289,6 +353,125 @@ fn a_read_follows_a_removed_version_of_the_row_that_kept_another_out() {
                     }
                 }
             }
+        }
+    }
+}
+
+/// `lists` and their `items(list, name)`, an item listed while a row of
+/// `shown(item)` names it. The row for item 1 is erased, at once or after it
+/// was deleted, or names item 3 and has its history truncated, while Alice's
+/// live list is offline.
+/// Item 1 then leaves its list, and the other items of the list stay, also
+/// when her list last settled with an earlier release.
+///
+/// ```text
+/// before: list ── item 1, item 2        after: list ── item 2 (, item 3)
+/// ```
+#[test]
+fn an_included_row_leaves_its_list_when_the_row_that_listed_it_is_removed() {
+    let schema = || {
+        let listed = exists("shown", vec![outer_eq("item", "id")]);
+        let open = |name: &str| TableSchemaBuilder::new(name);
+        let schema = SchemaBuilder::new()
+            .table(
+                open("lists")
+                    .column("rank", ColumnType::BigInt)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                open("items")
+                    .column("name", ColumnType::Text)
+                    .fk_column("list", "lists")
+                    .policies(read_and_allow_all_writes(listed)),
+            )
+            .table(
+                open("shown")
+                    .fk_column("item", "items")
+                    .policies(allow_all_policies()),
+            )
+            .build();
+        compile_schema(&schema)
+    };
+    let open = |node: u8, author| {
+        let node = NodeUuid::from_bytes([node; 16]);
+        let identity = DbIdentity { node, author };
+        block_on(Db::open(DbConfig::new(schema(), identity))).unwrap()
+    };
+    let (list, item, shown) = (note(100), note, |n: u8| note(50 + n));
+    let names = |row: RowUuid| Value::Uuid(row.0);
+    let items = ArraySubquery::new("items", "items", "list", "id");
+    let query = Query::from("lists").array_subquery(items.order_by("name", OrderDirection::Asc));
+
+    for how in ["erased", "deleted, erased", "moved"] {
+        for (earlier, claimed) in [(false, true), (true, true), (true, false)] {
+            let server = open(0, AuthorSubject::SYSTEM);
+            block_on(server.set_authority()).unwrap();
+            let put = |table: &str, row, cells: BTreeMap<String, Value>| {
+                let row_id = Some(row);
+                let options = InsertOptions {
+                    row_id,
+                    ..Default::default()
+                };
+                block_on(server.insert(table, cells, options)).unwrap();
+            };
+            put("lists", list, rank(1));
+            for n in 1..=3 {
+                let cells = BTreeMap::from([
+                    ("name".to_owned(), Value::String(format!("i{n}"))),
+                    ("list".to_owned(), names(list)),
+                ]);
+                put("items", item(n), cells);
+            }
+            for n in 1..=2 {
+                let cells = BTreeMap::from([("item".to_owned(), names(item(n)))]);
+                put("shown", shown(n), cells);
+            }
+            let settle = || (0..3).for_each(|_| block_on(server.tick()).unwrap());
+            settle();
+
+            let db = open(1, alice());
+            let shipped = Rc::default();
+            let mut session = Session::with_claims();
+            session.earlier = earlier;
+            session.claims.take_if(|_| !claimed);
+            let link = link(&server, &db, &shipped, &session);
+            let mut client = Client {
+                server: &server,
+                db,
+                link,
+                shipped,
+                session,
+            };
+            assert_eq!(client.read(&query), [list]);
+            assert_eq!(client.items(&query), ["i1", "i2"]);
+
+            let change = || {
+                if how != "moved" {
+                    if how != "erased" {
+                        let options = Default::default();
+                        block_on(server.delete("shown", shown(1), options)).unwrap();
+                        settle();
+                    }
+                    block_on(server.erase_rows("shown", &[shown(1)])).unwrap();
+                } else {
+                    let cells = BTreeMap::from([("item".to_owned(), names(item(3)))]);
+                    block_on(server.update("shown", shown(1), cells, Default::default())).unwrap();
+                    settle();
+                    block_on(server.truncate_history("shown", &[shown(1)])).unwrap();
+                }
+                settle();
+            };
+            client.live_across(&query, change);
+            let after: &[&str] = if how == "moved" {
+                &["i2", "i3"]
+            } else {
+                &["i2"]
+            };
+            assert_eq!(
+                client.items(&query),
+                after,
+                "{how}, earlier {earlier}, claims {claimed}"
+            );
         }
     }
 }

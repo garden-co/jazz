@@ -1102,8 +1102,9 @@ What reads or builds on the removed versions:
 - **A read resuming** from before a truncation cannot read its prior result
   back where a row it depends on had a removed version then: rows that moved
   up in that row's place, or that it kept out, would be taken for ones the
-  replica holds. It opens fresh instead, once (`resume_from`). A row whose
-  version of then is still kept does not cause that.
+  replica holds. It ships every row instead, once (`resume_from`), and
+  still reports the related rows it no longer shows. A row whose version of
+  then is still kept does not cause that.
 
 Replicas keep the history they already received. Live readers are not told
 to drop it yet, and a replica that never resumes keeps its copy, so a
@@ -1147,7 +1148,7 @@ What reads the erased row:
 
 - **Current reads and subscriptions** lose it, as for a delete: the
   tombstone syncs like any write. A read resuming from before the erasure
-  opens fresh, as after a truncation (§4.10).
+  ships every row, as after a truncation (§4.10).
 - **Reads at a past cut** (`history.<table>`, snapshot references) omit
   it (ch. 11 §11.1).
 - **Serializable transactions** that read the row conflict.

@@ -1223,6 +1223,10 @@ The responder opens a resumed read one of three ways:
   pushed out of the window or let into it without changing are judged
   against the window as of `since`; its opening's `members` drop the ones
   that left.
+  A row on several branches is judged by its versions, not by its id: one
+  that entered the result on another branch ships, though the replica held
+  the row. Versions one commit wrote on several branches share
+  their position: the branch tells which of them entered.
 
 Each ends with a `Settled` (and its `members` where §8.4 calls for one), so a
 resumed read leaves the replica with the same rows as a fresh one

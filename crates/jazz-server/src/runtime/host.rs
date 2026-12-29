@@ -1402,7 +1402,9 @@ impl HostWaits {
                 let still = self.0.waiting.load(Ordering::Acquire)
                     && !self.in_flight()
                     && self.0.rounds.load(Ordering::Acquire) == rounds
-                    && self.0.receives.load(Ordering::Acquire) == taken;
+                    && self.0.receives.load(Ordering::Acquire) == taken
+                    // It may have finished them since the loop's check.
+                    && self.0.idle_after.load(Ordering::Acquire) < receives;
                 assert!(
                     !still,
                     "{what}: the store has nothing left to do after taking {taken} of {receives} received batches, and no more are on their way"

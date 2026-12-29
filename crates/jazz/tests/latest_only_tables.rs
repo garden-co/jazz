@@ -21,7 +21,7 @@ use jazz::db::{
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::large_values::INLINE_VALUE_MAX_BYTES;
-use jazz::query::{Query, col, eq, lit};
+use jazz::query::{ArraySubquery, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
@@ -546,6 +546,80 @@ fn a_subscription_over_a_moved_latest_only_table_resumes_fresh() {
         [("a".into(), "5".into())]
     );
     assert_eq!(refused(), 0, "the resume is not refused");
+}
+
+/// Bob's device watches a doc with its rows, and one of three changes while
+/// he is away. Coming back, he is sent the changed one of `notes`, but every
+/// row of `presence`: which of them his device holds would have to be read as
+/// of when he left, versions the table may have dropped, so the authority
+/// opens the read fresh.
+#[test]
+fn a_read_that_includes_latest_only_rows_is_answered_whole() {
+    let member = |name: &str| {
+        TableSchemaBuilder::new(name)
+            .column("cursor", ColumnType::Text)
+            .fk_column("doc", "docs")
+            .policies(allow_all_policies())
+    };
+    let docs = TableSchemaBuilder::new("docs").column("title", ColumnType::Text);
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(docs.policies(allow_all_policies()))
+            .table(member("presence").latest_only())
+            .table(member("notes"))
+            .build(),
+    );
+    let sent = |table: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let server = open_with(9, &dir.path().join("server.sqlite"), schema.clone());
+        block_on(server.set_authority()).unwrap();
+        let bob = open_with(2, &dir.path().join("bob.sqlite"), schema.clone());
+        let put = |table: &str, id: u8, cells: &[(&str, Value)]| {
+            let cells = cells.iter().map(|(k, v)| ((*k).to_owned(), v.clone()));
+            let options = InsertOptions {
+                row_id: Some(row(id)),
+                ..Default::default()
+            };
+            block_on(server.insert(table, cells.collect(), options)).unwrap();
+        };
+        put("docs", 1, &[("title", Value::String("plan".into()))]);
+        for id in 2..5 {
+            let cursor = Value::String("0".into());
+            put(
+                table,
+                id,
+                &[("cursor", cursor), ("doc", Value::Uuid(row(1).0))],
+            );
+        }
+        let docs =
+            Query::from("docs").array_subquery(ArraySubquery::new("rows", table, "doc", "id"));
+        let prepared = bob.prepare_query(&docs).unwrap();
+        let upstream = link(&bob, &server);
+        let _live = block_on(bob.subscribe(&prepared, ReadOpts::default())).unwrap();
+        pump(&server, &[&bob]);
+
+        assert!(bob.detach_connection(&upstream));
+        let moved = BTreeMap::from([("cursor".to_owned(), Value::String("1".into()))]);
+        block_on(server.update(table, row(3), moved, Default::default())).unwrap();
+        let (_upstream, down) = lossy_link(&bob, &server);
+        let mut sent = BTreeSet::new();
+        for _ in 0..6 {
+            block_on(bob.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            for message in down.borrow().iter() {
+                if let SyncMessage::Rows { images, .. } = message {
+                    let of_table = images.iter().filter(|image| image.table == table);
+                    sent.extend(of_table.map(|image| image.id));
+                }
+            }
+        }
+        sent
+    };
+    assert_eq!(sent("notes"), BTreeSet::from([[3; 16]]));
+    assert_eq!(
+        sent("presence"),
+        BTreeSet::from([[2; 16], [3; 16], [4; 16]])
+    );
 }
 
 /// Accepted commits node `node` uploaded that the authority at `path`

@@ -782,6 +782,29 @@ impl<'a> Ctx<'a> {
         Some(CutArms { visible, history })
     }
 
+    /// The columns a cut or a branch view lists of `table`: its own, as a
+    /// schema view reads its own columns of the physical (unioned) table,
+    /// then [`Ctx::governing_columns`].
+    fn source_columns(&self, table: &Table) -> String {
+        let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
+        for column in table.stored().chain(self.governing_columns(table)) {
+            columns.push_str(&format!(", {}", quote(&column.stored)));
+        }
+        columns
+    }
+
+    /// The columns of `table` only the version its policies come from has:
+    /// a rule names that version's columns, whichever the reader knows.
+    fn governing_columns(&self, table: &Table) -> Vec<&'a crate::values::Column> {
+        let governing = self.schema.policies_from.as_deref();
+        let governing = governing.and_then(|schema| schema.by_stored(&table.stored));
+        governing
+            .into_iter()
+            .flat_map(Table::stored)
+            .filter(|column| table.stored().all(|own| own.stored != column.stored))
+            .collect()
+    }
+
     /// The arms of a plain read's root rows through a cut, when its window
     /// is better read by merging them in order (see `compile_shape`): a
     /// limited read of a table read through the cut alone, with no branch
@@ -790,10 +813,7 @@ impl<'a> Ctx<'a> {
         if query.limit.is_none() || (self.view.is_some() && !table.branch_by.is_empty()) {
             return None;
         }
-        let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
-        for column in table.stored() {
-            columns.push_str(&format!(", {}", quote(&column.stored)));
-        }
+        let columns = self.source_columns(table);
         let cut = self.cut.clone();
         self.cut_arms(table, &columns, cut)
     }
@@ -831,12 +851,7 @@ impl<'a> Ctx<'a> {
     /// mask), then base rows the head does not override. Filters, policies,
     /// ordering and windows all apply after this masking.
     pub(crate) fn source(&mut self, table: &Table) -> Result<String, Error> {
-        // Explicit columns: a schema view reads its own columns of the
-        // physical (unioned) table.
-        let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
-        for column in table.stored() {
-            columns.push_str(&format!(", {}", quote(&column.stored)));
-        }
+        let columns = self.source_columns(table);
         let view = self.view.clone().filter(|_| !table.branch_by.is_empty());
         let Some(view) = view else {
             return Ok(self.rows(table, &columns));
@@ -862,6 +877,11 @@ impl<'a> Ctx<'a> {
                         }
                         None => inherited.push_str(&format!(", m.{}", quote(&column.stored))),
                     }
+                }
+                // The reader's selectors name no branch column it doesn't
+                // know: head and base rows both have its default.
+                for column in self.governing_columns(table) {
+                    inherited.push_str(&format!(", m.{}", quote(&column.stored)));
                 }
                 let base = self.bind(Sql::Blob(table.selector_key(&base)?));
                 // Gate inherited versions before projecting them onto the

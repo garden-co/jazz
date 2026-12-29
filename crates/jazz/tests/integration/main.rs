@@ -48,6 +48,8 @@ mod column_operators;
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
 mod composite_indexes;
+#[path = "../create_without_branch.rs"]
+mod create_without_branch;
 #[path = "../created_by_index.rs"]
 mod created_by_index;
 #[path = "../created_by_seek.rs"]
@@ -195,6 +197,8 @@ mod negated_exists_policies;
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
 mod nested_relation_reuse;
+#[path = "../one_time_reads_after_access_changes.rs"]
+mod one_time_reads_after_access_changes;
 #[path = "../open_long_lineage.rs"]
 mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
@@ -265,6 +269,8 @@ mod relayed_read_refusal;
 mod remote_read_after_bulk_writes;
 #[path = "../reopened_admitted_versions.rs"]
 mod reopened_admitted_versions;
+#[path = "../repeated_reads_across_branches.rs"]
+mod repeated_reads_across_branches;
 #[path = "../repeated_window_reads.rs"]
 mod repeated_window_reads;
 #[path = "../replica_lost_tail.rs"]
@@ -273,6 +279,8 @@ mod replica_lost_tail;
 mod required_relation_policies;
 #[path = "../resume_after_row_removal.rs"]
 mod resume_after_row_removal;
+#[path = "../resume_older_schema.rs"]
+mod resume_older_schema;
 #[path = "../row_erasure.rs"]
 mod row_erasure;
 #[path = "../same_version_bundles.rs"]
