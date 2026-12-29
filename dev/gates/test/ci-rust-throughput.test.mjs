@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { parse } from "yaml";
+import { parse, stringify } from "yaml";
 import { cleanDist } from "../../../packages/jazz-tools/scripts/clean-dist.mjs";
 import { missingJazzToolsTestSurface } from "../verify-jazz-tools-exports.mjs";
 
@@ -1032,7 +1032,11 @@ test("shared Rust cache writes are main and merge-group only while trusted PRs r
     "test-kotlin-android",
     "test-kotlin-android-emulator",
   ]) {
-    const source = job(name);
+    // With the steps shared through YAML anchors written out.
+    const source = stringify(parse(workflowSuite).jobs[name], {
+      aliasDuplicateObjects: false,
+      lineWidth: 0,
+    });
     assert.match(source, /role-to-assume: \$\{\{ vars\.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN \}\}/);
     assert.match(source, /role-to-assume: \$\{\{ vars\.SCCACHE_PR_READER_AWS_ROLE_ARN \}\}/);
     assertSccacheTrustBoundary(source);

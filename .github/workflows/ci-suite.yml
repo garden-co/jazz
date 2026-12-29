@@ -54,19 +54,22 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
+      - &sccache-writer
+        name: Authenticate trusted sccache writer
         if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
         with:
           role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
           aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
+      - &sccache-reader
+        name: Authenticate trusted sccache reader
         if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
         with:
           role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
           aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
+      - &sccache-export
+        name: Export trusted sccache configuration
         if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
         env:
           CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
@@ -105,28 +108,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -163,28 +147,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -226,28 +191,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -275,28 +221,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -320,28 +247,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -365,28 +273,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-build
         with:
           setup-node: "false"
@@ -424,28 +313,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -621,28 +491,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -674,28 +525,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       # Before setup-blacksmith: hashFiles cannot walk the node_modules and
       # target trees the container creates (it fails the whole step), and
       # pnpm install keeps node_modules/.cache.
@@ -757,28 +589,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - name: Export trusted Turbo cache signing key
         if: inputs.trusted-cache && inputs.sccache-write
         env:
@@ -853,28 +666,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       # Before setup-blacksmith: hashFiles cannot walk the node_modules and
       # target trees the container creates (it fails the whole step), and
       # pnpm install keeps node_modules/.cache.
@@ -940,16 +734,7 @@ jobs:
         with:
           role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
           aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         if: steps.decide.outputs.run == 'true'
         with:
@@ -984,28 +769,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - name: Export trusted Turbo cache signing key
         if: inputs.trusted-cache && inputs.sccache-write
         env:
@@ -1045,28 +811,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -1094,28 +841,9 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-blacksmith
         with:
           rust-cache: "false"
@@ -1139,28 +867,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - name: Authenticate trusted sccache writer
-        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Authenticate trusted sccache reader
-        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
-        with:
-          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.SCCACHE_REGION }}
-      - name: Export trusted sccache configuration
-        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
-        env:
-          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
-          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
-        run: |
-          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
-          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - *sccache-writer
+      - *sccache-reader
+      - *sccache-export
       - uses: ./.github/actions/setup-build
         with:
           setup-node: "false"
