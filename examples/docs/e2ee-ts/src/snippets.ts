@@ -2,6 +2,7 @@ import type { Db } from "jazz-tools";
 import { keyless, type BackendClientSession } from "jazz-tools/backend";
 import { KeyDeliveryPendingError, unreadableRows } from "jazz-tools/client";
 import { app } from "../jazz.generated.js";
+import { textSaver } from "./text-saver.js";
 
 // #region e2ee-read-write-ts
 export async function createProjectWithTask(db: Db) {
@@ -120,9 +121,67 @@ export function watchEncryptionFailures(db: Db) {
 export async function savePage(db: Db, pageId: string, editedFrom: string, body: string) {
   // `editedFrom` is the text the editor started from: edits made since on
   // other devices are kept, as in a plain text column.
-  await db.update(app.pages, pageId, { body }, { editedFrom: { body: editedFrom } });
+  const saved = await db.transaction(async (tx) => {
+    tx.update(app.pages, pageId, { body }, { editedFrom: { body: editedFrom } });
+  });
+  await saved.wait({ tier: "global" });
 }
 // #endregion e2ee-text-edit-ts
+
+// #region e2ee-text-saver-use-ts
+export function savePageAsTyped(
+  db: Db,
+  pageId: string,
+  start: string,
+  show: (body: string) => void,
+  showError: (error: unknown) => void,
+) {
+  let open = true;
+  let pause = 1000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const saver = textSaver({
+    start,
+    show,
+    save: async (body, editedFrom, onStored) => {
+      const saved = await db.transaction(async (tx) => {
+        tx.update(app.pages, pageId, { body }, { editedFrom: { body: editedFrom } });
+      });
+      await saved.wait({ tier: "local" });
+      onStored();
+      await saved.wait({ tier: "global" });
+      clearTimeout(timer);
+      pause = 1000;
+      showError(undefined);
+    },
+    onError: (error) => {
+      showError(error);
+      clearTimeout(timer);
+      if (!open) return;
+      // Without this, the text waits for the next change. Each try in a row waits longer.
+      timer = setTimeout(() => {
+        pause = Math.min(pause * 2, 60_000);
+        void saver.retry();
+      }, pause);
+    },
+  });
+
+  return {
+    ...saver,
+    /** Call this when the editor closes. Text that was refused until then isn't saved. */
+    close() {
+      open = false;
+      clearTimeout(timer);
+    },
+  };
+}
+// `showError` gets the error of a refused save, and `undefined` once a save has worked again.
+// Call `changed(text, shown)` on every change in the editor, where `shown` is the text it
+// showed before, and `delivered(page.body)` whenever a live query delivers the page.
+// With `textFieldSync` or `markdownSync`, call `changed(body, editedFrom)` in `onChange`.
+// `show` then calls the field's `apply(body)`, or dispatches the transaction that
+// `applyMarkdown(view.state, body)` returns, if there is one.
+// #endregion e2ee-text-saver-use-ts
 
 // #region e2ee-text-merge-pending-ts
 export async function readPages(db: Db, projectId: string) {
