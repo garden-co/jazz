@@ -6,6 +6,7 @@ use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, Schema, TablePolicies};
 pub mod duplex_transport;
 pub mod long_lineage;
 pub mod member_chat;
+pub mod net;
 pub mod store_file;
 
 pub fn compile_schema(source: &Schema) -> JazzSchema {
