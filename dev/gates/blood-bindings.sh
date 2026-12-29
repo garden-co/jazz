@@ -25,12 +25,22 @@ trap 'stop_servers; rm -rf "${work:?}"' EXIT
 blood_version="0.0.26"
 blood_sha256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
 if [ "$(blood --version 2>/dev/null | cut -d' ' -f2)" != "${blood_version}" ]; then
-  blood_root="${RUNNER_TEMP:-/tmp}/blood-${blood_version}"
+  # Only this user can write here, and a compiler is moved in once it is whole,
+  # so one that is there was checked when it was downloaded.
+  blood_tools="${RUNNER_TEMP:-${XDG_CACHE_HOME:-${HOME}/.cache}/jazz-gates}"
+  blood_root="${blood_tools}/blood-${blood_version}"
   if [ ! -x "${blood_root}/blood" ]; then
     dev/ci/fetch-verified.sh "${blood_sha256}" "${work}/blood.tgz" \
       "https://github.com/anomalyco/blood/releases/download/v${blood_version}/blood-${blood_version}-linux-x86_64.tar.gz"
-    mkdir -p "${blood_root}"
-    tar -C "${blood_root}" -xzf "${work}/blood.tgz"
+    (
+      umask 077
+      mkdir -p "${blood_tools}"
+      unpacked="$(mktemp -d "${blood_tools}/blood-unpacking-XXXXXX")"
+      trap 'rm -rf "${unpacked:?}"' EXIT
+      tar -C "${unpacked}" -xzf "${work}/blood.tgz"
+      # Another run may have put it there first.
+      mv -T "${unpacked}" "${blood_root}" || [ -x "${blood_root}/blood" ]
+    )
   fi
   export PATH="${blood_root}:${PATH}"
 fi
