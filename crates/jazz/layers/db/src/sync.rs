@@ -11311,8 +11311,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
-    /// Whether `node` is one `identity` writes as (see [`Store::claim_node`]),
-    /// without claiming it.
+    /// Whether `identity` may commit as `node` (see [`Store::claim_node`]),
+    /// without claiming it: the node is its own, or one it takes over by
+    /// committing as it.
     async fn writes_as(&self, node: [u8; 16], identity: &AuthorSubject) -> Result<bool, Error> {
         let author = self.author_code(&author_key(identity)).await?;
         match self
@@ -11324,7 +11325,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await
         {
-            Ok(owner) => Ok(owner == Some(author)),
+            Ok(Some(owner)) if owner != author => self.takes_over_from(owner, identity).await,
+            Ok(owner) => Ok(owner.is_some()),
             Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
             Err(error) => Err(storage(error)),
         }
