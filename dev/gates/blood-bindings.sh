@@ -171,7 +171,8 @@ compile_apps() {
   "${work}/todo" key >/dev/null || return 1
   echo "blood-bindings: an app with the runtime as a Git dependency builds and starts"
 }
-compile_apps >"${work}/compiles.log" 2>&1 &
+# A package cache of its own: the tests run while this fetches.
+BLOOD_PKG_CACHE="${work}/pkg-cache-compiles" compile_apps >"${work}/compiles.log" 2>&1 &
 compiles=$!
 
 # Each program is named for the one diagnostic that must refuse it, and has a
