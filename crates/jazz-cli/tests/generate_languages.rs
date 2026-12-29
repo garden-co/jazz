@@ -40,6 +40,7 @@ fn an_app_with_only_another_language_s_manifest_gets_no_ts_bindings() {
         ("Package.swift", "// swift-tools-version:5.9\n"),
         ("build.gradle.kts", "plugins { kotlin(\"jvm\") }\n"),
         ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+        ("package.blood", "Package { name: \"app\" }\n"),
     ] {
         let dir = app_dir(&marker.replace('.', "-"));
         std::fs::write(dir.join(marker), text).unwrap();

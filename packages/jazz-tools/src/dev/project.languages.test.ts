@@ -21,6 +21,7 @@ describe("generate picks the app's languages as the binary does", () => {
     "Package.swift": "// swift-tools-version:5.9\n",
     "build.gradle.kts": 'plugins { kotlin("jvm") }\n',
     "go.mod": "module example.com/app\n\ngo 1.22\n",
+    "package.blood": 'Package { name: "app" }\n',
   };
 
   for (const [marker, text] of Object.entries(MARKERS)) {
@@ -137,6 +138,30 @@ describe("generate in a Kotlin app", () => {
     await expect(generateApp({ cwd: dir, check: true })).resolves.toMatchObject({ wrote: false });
     await writeFile(join(dir, bindings), "// edited\n");
     await expect(generateApp({ cwd: dir, check: true })).rejects.toThrow(/JazzApp\.kt/);
+  });
+});
+
+const BLOOD_PACKAGE = `Package {
+    name: "app"
+    deps: [Dep { name: "jazz", source: .Path { path: "../jazz" }, allow_ffi: true }]
+}
+`;
+
+describe("generate in a Blood app", () => {
+  it("writes jazz_app.blood and no jazz.generated.ts, and --check passes on it", async () => {
+    const { root } = await createWorkspace();
+    const dir = join(root, "app");
+    await writeTsApp(dir);
+    await writeFile(join(dir, "package.blood"), BLOOD_PACKAGE);
+
+    const result = await generateApp({ cwd: dir });
+
+    expect(result.bindings).toEqual(["jazz_app.blood"]);
+    expect(await fileExists(join(dir, "jazz_app.blood"))).toBe(true);
+    expect(await fileExists(join(dir, "jazz.generated.ts"))).toBe(false);
+    await expect(generateApp({ cwd: dir, check: true })).resolves.toMatchObject({ wrote: false });
+    await writeFile(join(dir, "jazz_app.blood"), "// edited\n");
+    await expect(generateApp({ cwd: dir, check: true })).rejects.toThrow(/jazz_app\.blood/);
   });
 });
 
