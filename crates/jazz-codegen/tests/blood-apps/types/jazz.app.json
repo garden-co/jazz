@@ -1,0 +1,32 @@
+{
+  "$schema": "https://jazz.tools/schemas/jazz.app.schema.json",
+  "format": 1,
+  "tables": {
+    "samples": {
+      "columns": {
+        "body": { "type": "string", "merge": "text" },
+        "level": { "enum": ["low", "in-progress", "HIGH"], "default": "low" },
+        "count": "bigint",
+        "takenAt": "timestamp",
+        "data": "bytes",
+        "extra": { "json": true },
+        "score": "float",
+        "scores": { "array": "float" },
+        "levels": { "array": { "enum": ["low", "high"] } },
+        "match": "boolean",
+        "ownerId": "uuid?",
+        "maybeLevel": { "enum": ["low", "high"], "optional": true },
+        "maybeCount": "bigint?",
+        "maybeAt": "timestamp?",
+        "maybeData": "bytes?",
+        "maybeExtra": { "json": true, "optional": true },
+        "maybeScore": "float?",
+        "maybeScores": { "array": "float", "optional": true },
+        "note": { "type": "string", "optional": true, "default": "none" }
+      }
+    },
+    "options": {
+      "columns": { "name": "string", "values": { "array": "string" }, "limit": "int?" }
+    }
+  }
+}

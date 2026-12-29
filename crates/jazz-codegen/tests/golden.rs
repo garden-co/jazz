@@ -329,6 +329,237 @@ fn go_is_a_language_the_cli_selects() {
     assert_eq!(Lang::Go.marker(), "go.mod");
 }
 
+/// Blood bindings for each app Blood can bind, committed as
+/// `jazz_app.blood` beside its `jazz.app.json`; the others are refused as
+/// unsupported.
+#[test]
+fn every_blood_app_generates_its_committed_blood_byte_for_byte() {
+    let mut bound = Vec::new();
+    let types = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/blood-apps/types");
+    for dir in apps().into_iter().chain([types]) {
+        let app_json = std::fs::read(dir.join("jazz.app.json")).unwrap();
+        let path = dir.join(jazz_codegen::blood::FILE);
+        let generated = match generate(Lang::Blood, &app_json) {
+            Ok(generated) => generated,
+            Err(error) => {
+                assert!(error.is_unsupported(), "{}: {error}", dir.display());
+                assert!(!path.exists(), "{}: refused, yet committed", dir.display());
+                continue;
+            }
+        };
+        bound.push(dir.file_name().unwrap().to_str().unwrap().to_owned());
+        assert_eq!(generated, generate(Lang::Blood, &app_json).unwrap());
+        let app = App::load(&app_json).unwrap();
+        for text in [generated.clone(), generated.replace('\n', "\r\n")] {
+            let recorded = bindings::read(Lang::Blood, &text).unwrap();
+            assert_eq!(recorded.source, app.source);
+            assert_eq!(recorded.current, app.compiled.current);
+            assert_eq!(recorded.format, Lang::Blood.format());
+            assert_eq!(
+                bindings::staleness(&app, Lang::Blood, Some(&text)).unwrap(),
+                None
+            );
+        }
+        if std::env::var_os("JAZZ_UPDATE_FIXTURES").is_some() {
+            std::fs::write(&path, &generated).unwrap();
+            continue;
+        }
+        let committed = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+            panic!(
+                "{} is missing; run with JAZZ_UPDATE_FIXTURES=1",
+                path.display()
+            )
+        });
+        assert_eq!(generated, committed, "{} differs", path.display());
+    }
+    assert_eq!(bound, ["chat-react", "notes", "types"]);
+}
+
+/// The file may hold what ends a raw string or starts an interpolation.
+#[test]
+fn blood_bindings_read_back_quotes_hashes_and_dollars() {
+    let app_json = r###"{ "format": 1, "tables": { "notes": { "columns": { "body": { "enum": ["a", "$b", "#c", "d\"##e"] } } } } }"###;
+    let generated = generate(Lang::Blood, app_json.as_bytes()).unwrap();
+    let app = App::load(app_json.as_bytes()).unwrap();
+    let recorded = bindings::read(Lang::Blood, &generated).unwrap();
+    assert_eq!(recorded.source, app.source);
+    assert!(
+        generated.contains(r#"@std.Json(rename: "$$b") B"#),
+        "{generated}"
+    );
+    assert!(
+        generated.contains(r###"@std.Json(rename: "d\"##e") DE"###),
+        "{generated}"
+    );
+    // An edited `APP` is caught, and so is a file that isn't the generator's.
+    let edited = generated.replacen("\"notes\"", "\"memos\"", 1);
+    let error = bindings::read(Lang::Blood, &edited).unwrap_err();
+    assert!(error.to_string().contains("was edited"), "{error}");
+    assert!(bindings::read(Lang::Blood, "// something else\n").is_err());
+}
+
+/// The error of an app Blood can't bind.
+fn blood_refusal(app: &App) -> String {
+    let error = jazz_codegen::generate_app(Lang::Blood, app).unwrap_err();
+    assert!(error.is_unsupported(), "{error}");
+    error.to_string()
+}
+
+fn app_of(tables: &str) -> App {
+    App::load(format!(r#"{{ "format": 1, "tables": {{ {tables} }} }}"#).as_bytes()).unwrap()
+}
+
+#[test]
+fn blood_refuses_column_types_it_has_no_form_for() {
+    use jazz::tools::public_schema::{ColumnType, RowDescriptor};
+    // Column types no `jazz.app.json` spells, so the loaded app is changed.
+    let nested = ColumnType::Row {
+        columns: Box::new(RowDescriptor::new(Vec::new())),
+    };
+    for (ty, shown) in [
+        (ColumnType::TransactionId, "a transaction id"),
+        (
+            ColumnType::ScalarEnum {
+                name: "level".into(),
+                variants: vec!["low".into()],
+            },
+            "a catalogue enum",
+        ),
+        (nested.clone(), "a nested row"),
+        (
+            ColumnType::Array {
+                element: Box::new(nested),
+            },
+            "a nested row",
+        ),
+    ] {
+        let mut app = app_of(r#""notes": { "columns": { "body": "string" } }"#);
+        app.tables[0].columns[0].ty.ty = ty;
+        assert_eq!(
+            blood_refusal(&app),
+            format!(
+                "Reading column `notes.body`, which holds {shown}, is not supported in Blood bindings yet"
+            )
+        );
+    }
+}
+
+#[test]
+fn blood_refuses_encryption_computed_fields_and_transforms() {
+    let app = |name: &str| {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/apps");
+        App::load(&std::fs::read(dir.join(name).join("jazz.app.json")).unwrap()).unwrap()
+    };
+    assert_eq!(
+        blood_refusal(&app("encrypted")),
+        "Reading column `projects.name`, which is encrypted, is not supported in Blood bindings yet"
+    );
+    // An app that declares encryption is refused whatever its columns are.
+    let mut declared = app("encrypted");
+    for table in &mut declared.tables {
+        table.columns.retain(|column| !column.encrypted);
+    }
+    assert_eq!(
+        blood_refusal(&declared),
+        "Opening an app that declares encryption is not supported in Blood bindings yet"
+    );
+    assert_eq!(
+        blood_refusal(&app("computed")),
+        "Reading column `people.email`, which has the transform `lowercase`, is not supported in Blood bindings yet"
+    );
+    let mut computed = app("computed");
+    computed.tables.retain(|table| table.name == "tasks");
+    computed.tables[0].columns.retain(|c| c.transform.is_none());
+    assert_eq!(
+        blood_refusal(&computed),
+        "Reading computed field `tasks.priority` is not supported in Blood bindings yet"
+    );
+}
+
+#[test]
+fn blood_refuses_names_it_cannot_write_or_tell_apart() {
+    for (tables, message) in [
+        // Two authored names, one Blood name.
+        (
+            r#""notes": { "columns": { "dueAt": "int", "due_at": "int" } }"#,
+            "column `notes.dueAt` and column `notes.due_at` are both the Blood name `due_at`",
+        ),
+        (
+            r#""chatMembers": { "columns": { "a": "int" } }, "chat_members": { "columns": { "a": "int" } }"#,
+            "table `chatMembers` and table `chat_members` are both the Blood namespace `jazzapp.chat_members`",
+        ),
+        (
+            r#""note": { "columns": { "a": "int" } }, "notes": { "columns": { "a": "int" } }"#,
+            "table `note` and table `notes` are both the Blood name `Note`",
+        ),
+        (
+            r#""noteLevels": { "columns": { "a": "int" } }, "notes": { "columns": { "level": { "enum": ["a"] } } }"#,
+            "table `noteLevels` and column `notes.level` are both the Blood name `NoteLevel`",
+        ),
+        (
+            r#""notes": { "columns": { "level": { "enum": ["in-use", "inUse"] } } }"#,
+            "value `in-use` and value `inUse` of column `notes.level` are both the Blood variant `InUse`",
+        ),
+        // Names Blood has no form of.
+        (
+            r#""_1": { "columns": { "a": "int" } }"#,
+            "table `_1` has no Blood name",
+        ),
+        (
+            r#""notes": { "columns": { "_1": "int" } }"#,
+            "column `notes._1` has no Blood name",
+        ),
+        (
+            r#""notes": { "columns": { "level": { "enum": ["1"] } } }"#,
+            "value `1` of column `notes.level` has no Blood name",
+        ),
+    ] {
+        let error = blood_refusal(&app_of(tables));
+        assert!(error.contains(message), "{error}");
+    }
+    // A column can't take the name of a function its table's namespace has.
+    for column in ["query", "insert", "update", "delete", "main"] {
+        let app = app_of(&format!(
+            r#""notes": {{ "columns": {{ "{column}": "int" }} }}"#
+        ));
+        assert_eq!(
+            blood_refusal(&app),
+            format!(
+                "a function every table has and column `notes.{column}` are both the Blood name `{column}`"
+            )
+        );
+    }
+}
+
+/// Every float an insert or an update writes is checked first, and refused
+/// by the column's authored name.
+#[test]
+fn blood_writes_check_floats() {
+    let generated = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/blood-apps/types/jazz_app.blood"),
+    )
+    .unwrap();
+    for expected in [
+        "    jazzapp.finite(row.score, \"samples.score\")?\n",
+        "    for item in row.scores { jazzapp.finite(item, \"samples.scores\")? }\n",
+        "    if row.maybe_score is .Some(value) { jazzapp.finite(value, \"samples.maybeScore\")? }\n",
+        "    if row.maybe_scores is .Some(value) { for item in value { jazzapp.finite(item, \"samples.maybeScores\")? } }\n",
+        "    if patch.score is .Some(value) { jazzapp.finite(value, \"samples.score\")? }\n",
+        "    if patch.scores is .Some(value) { for item in value { jazzapp.finite(item, \"samples.scores\")? } }\n",
+        "    if patch.maybe_score is .Some(.Some(value)) { jazzapp.finite(value, \"samples.maybeScore\")? }\n",
+        "    if patch.maybe_scores is .Some(.Some(value)) { for item in value { jazzapp.finite(item, \"samples.maybeScores\")? } }\n",
+    ] {
+        assert!(generated.contains(expected), "{expected:?} in\n{generated}");
+    }
+}
+
+#[test]
+fn blood_is_a_language_the_cli_selects() {
+    assert_eq!(Lang::parse("blood").unwrap(), Lang::Blood);
+    assert!(Lang::ALL.contains(&Lang::Blood));
+    assert_eq!(Lang::Blood.marker(), "package.blood");
+}
+
 /// Each app's Swift bindings, committed beside it as `JazzApp.swift`; an
 /// app the Swift back end refuses (computed fields, transforms) commits
 /// none and is refused as unsupported.
