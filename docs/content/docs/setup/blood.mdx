@@ -100,7 +100,13 @@ schema.
 - computed fields, transforms or end-to-end encryption;
 - a column named `query`, `insert`, `update`, `delete` or `main`: each table's functions already use
   those names, and Blood keeps `main` for programs;
-- two names that become the same name in Blood, such as `dueAt` and `due_at`.
+- two names that become the same name in Blood, such as `dueAt` and `due_at`;
+- an enum value that Blood can't write as a name: one that is empty or starts with a digit (`2fa`), or
+  one with letters other than A to Z (`café`). Hyphens, spaces and other punctuation are fine:
+  `in-progress` becomes `InProgress`;
+- a table or column whose name has a digit as its first letter or digit, such as `_1`;
+- `self` as the name of a table or an enum column, or as an enum value;
+- an enum without values.
 
 A Blood workspace can hold only one Jazz app. All generated bindings use the namespace `jazzapp`, so
 two apps in one workspace fail to compile with `duplicate_definition`. Give each app its own
