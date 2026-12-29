@@ -103,7 +103,7 @@ const nonLinuxRunners = {
 };
 const assertUsesBlacksmithRunner = (jobName, jobSource) => {
   if (Object.hasOwn(nonLinuxRunners, jobName)) {
-    assert.match(jobSource, new RegExp(`runs-on: ${nonLinuxRunners[jobName]}[\n$]`));
+    assert.match(jobSource, new RegExp(`runs-on: ${nonLinuxRunners[jobName]}\n`));
     return;
   }
   const cpu = [

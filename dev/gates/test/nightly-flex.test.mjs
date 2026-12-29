@@ -34,13 +34,19 @@ test("only the nightly's own schedule asks for flexible starts", () => {
   assert.ok(flexible > 0, "the nightly has flexible jobs");
 });
 
-test("a chain of jobs in one workflow waits for a flexible start at most once", () => {
-  for (const [name, jobs] of nightly) {
-    const flexible = (id) => String(jobs[id]["runs-on"] ?? "").includes("scheduling");
-    const waits = (id) =>
-      Number(flexible(id)) + Math.max(0, ...list(jobs[id].needs).map((need) => waits(need)));
-    for (const id of Object.keys(jobs)) assert.ok(waits(id) <= 1, `${name}:${id} waits twice`);
-  }
+/** The most flexible starts one after another, from a workflow's start to its end. */
+function waits(name) {
+  const jobs = nightly.get(name);
+  const upTo = (id) => {
+    const { uses, needs, "runs-on": label } = jobs[id];
+    const own = uses ? waits(uses.split("/").at(-1)) : Number(String(label).includes("scheduling"));
+    return own + Math.max(0, ...list(needs).map(upTo));
+  };
+  return Math.max(...Object.keys(jobs).map(upTo));
+}
+
+test("the nightly's result waits for at most one flexible start, so at most a day", () => {
+  assert.equal(waits("nightly-tests.yml"), 1);
 });
 
 test("a nightly that waits holds up and cancels no other run", () => {

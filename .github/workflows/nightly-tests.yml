@@ -49,11 +49,11 @@ name: Nightly tests
 # `nightly` status is already green. The other jobs draw new random seeds or
 # install what npm serves that night, so they always run.
 #
-# The nightly's jobs ask for Blacksmith's flex scheduling: less paid machine
-# time, but a job may start up to 24 hours late. Only the first jobs of a chain
-# do, so that a chain waits once and not at every step; release-packages and
-# rn-native-artifacts start after ci-suite, so they may wait twice. A run started
-# by hand never waits: start one when a release needs the result now.
+# The nightly's long jobs ask for Blacksmith's flex scheduling: less paid machine
+# time, but a job may start up to 24 hours late. At most one such job lies
+# between the nightly's start and its result, so the result is at most a day
+# late: ci-suite and every job that needs a flexible one start at once. A run
+# started by hand never waits: start one when a release needs the result now.
 
 on:
   schedule:

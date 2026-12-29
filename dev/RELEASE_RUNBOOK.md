@@ -16,7 +16,7 @@ this document or public receipts.
   release never relies on a merge group's `full-suite` status. Still check the
   `nightly` commit status on `main` first: it names what fails. If the commit to
   cut has none, start one with `gh workflow run nightly-tests.yml --ref main`.
-  The scheduled nightly may finish up to two days late; one started by hand runs
+  The scheduled nightly may finish up to a day late; one started by hand runs
   at once and doesn't wait for it.
 - Audit changesets against the previous release: include important user-visible
   fixes, migrations and compatibility changes, with detailed commit/PR references.
