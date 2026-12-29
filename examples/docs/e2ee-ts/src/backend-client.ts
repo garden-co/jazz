@@ -2,6 +2,7 @@
 import { createJazzClient, type PrivateStore } from "jazz-tools/backend";
 import { app } from "../jazz.generated.js";
 import permissions from "../jazz.permissions.json" with { type: "json" };
+import { fileAccountStore } from "./account-store.js";
 
 export async function openNodeClient(
   serverUrl: string,
@@ -14,6 +15,7 @@ export async function openNodeClient(
     permissions,
     driver: { type: "persistent", dataPath },
     initial: "device",
+    store: fileAccountStore(`${dataPath}.account`, privateStore),
     encryption: { store: privateStore },
   });
 }
