@@ -399,7 +399,10 @@ export function replicaLifecycle(options: {
    */
   const wipeOne = async (
     account: string,
-    { pendingUploads = 0, byThisPage = false } = {},
+    {
+      pendingUploads = 0,
+      byThisPage = false,
+    }: { pendingUploads?: number | "unknown"; byThisPage?: boolean } = {},
   ): Promise<WipeOutcome> => {
     const outcome = await whileNoTabHolds(
       locks,
@@ -428,7 +431,11 @@ export function replicaLifecycle(options: {
           return "held";
         }
         ledger.forget(account);
-        if (pendingUploads > 0)
+        if (pendingUploads === "unknown")
+          console.warn(
+            "Jazz signed out and wiped this account's data on this device, as clearOnSignOut asks, but couldn't read it first. Writes the server hadn't received may have been lost.",
+          );
+        else if (pendingUploads > 0)
           console.warn(
             `Jazz signed out and wiped ${pendingUploads} write(s) the server hadn't confirmed, as clearOnSignOut asks. They are gone from this device; any the server did receive stay there.`,
           );
@@ -578,9 +585,10 @@ export function replicaLifecycle(options: {
      * This tab signed `account` out and closed its client (letting go of its
      * hold). As the last tab out it wipes now; while another tab holds the
      * store it does nothing, and that tab decides. `pendingUploads` is what
-     * the store held unconfirmed, for the warning.
+     * the store held unconfirmed, for the warning; "unknown" if it couldn't
+     * be opened.
      */
-    async signedOut(account: string, pendingUploads: number): Promise<WipeOutcome> {
+    async signedOut(account: string, pendingUploads: number | "unknown"): Promise<WipeOutcome> {
       for (let attempt = 0; ; attempt++) {
         const outcome = await wipeOne(account, { pendingUploads, byThisPage: true });
         // Held only by another page's wipe or check (both tabs signing out

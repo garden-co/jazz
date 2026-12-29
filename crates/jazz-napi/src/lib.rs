@@ -4393,6 +4393,43 @@ mod encryption_tests {
 }
 
 #[cfg(test)]
+mod telemetry_tests {
+    use std::io::Read as _;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    /// Telemetry for an `https` collector starts a TLS handshake. Here and
+    /// not in jazz-otel, because CI builds jazz-napi's tests on their own:
+    /// in a workspace build, other crates turn on the exporter's TLS.
+    #[test]
+    fn telemetry_reaches_out_to_an_https_collector() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("https://{}/v1/traces", listener.local_addr().unwrap());
+        let (sender, first_byte) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut byte = [0];
+            let (mut connection, _) = listener.accept().unwrap();
+            connection.read_exact(&mut byte).unwrap();
+            sender.send(byte[0]).unwrap();
+        });
+
+        let provider = jazz_otel::init_tracer_provider_with_endpoint("test", Some(&endpoint));
+        let subscriber = tracing_subscriber::registry().with(jazz_otel::layer(&provider));
+        tracing::subscriber::with_default(subscriber, || drop(tracing::info_span!("work")));
+        // Fails either way: the listener hangs up after the first byte.
+        let exported = provider.force_flush();
+
+        const TLS_HANDSHAKE: u8 = 0x16;
+        assert_eq!(
+            first_byte.recv_timeout(Duration::from_secs(5)),
+            Ok(TLS_HANDSHAKE),
+            "{exported:?}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod subscription_pool_tests {
     use super::{CoreEvent, EventSource, drain_streams};
     use std::collections::{BTreeMap, VecDeque};

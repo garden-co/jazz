@@ -1,5 +1,6 @@
 import { todoCrudTest } from "../../../testing/todo-app-scenarios.js";
 import { memoryAccountStore } from "../../../testing/accounts.js";
+import { appReady } from "../../../testing/app-ready.js";
 /**
  * E2E browser tests for the Solid todo app.
  *
@@ -51,11 +52,7 @@ describe("Solid Todo App E2E", () => {
     const dispose = render(() => App({ config: resolvedConfig }), el);
     mounts.push({ dispose, container: el, storageNamespace });
 
-    await waitFor(
-      () => el.querySelector("#todo-list") !== null,
-      5000,
-      "App should render the todo list",
-    );
+    await appReady(el, "#todo-list");
 
     return el;
   }
