@@ -11003,6 +11003,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)
     }
 
+    /// The trees named by the commits that wait on the disk but not in
+    /// `queue`: their fate arrived, and the disk failed to save it. The
+    /// next open sends them again.
+    pub(super) async fn unsaved_roots(
+        &self,
+        queue: &RefCell<PendingQueue>,
+    ) -> Result<HashSet<[u8; 32]>, Error> {
+        let mut roots = HashSet::new();
+        for tx in pending::txs(&self.conn).await? {
+            if !queue.borrow().contains(tx) {
+                roots.extend(tree_roots(&pending::read(&self.conn, tx).await?));
+            }
+        }
+        Ok(roots)
+    }
+
     /// Forget settled commit `tx`: its items, rows and version go with it
     /// (`_jazz_pending_forget`).
     async fn forget_pending(&self, tx: u64) -> Result<(), Error> {

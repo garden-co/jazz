@@ -13783,14 +13783,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             return Ok(0);
         }
+        let unsaved = match &pending {
+            Some(pending) => self.unsaved_roots(pending).await?,
+            None => Default::default(),
+        };
         #[cfg(any(test, feature = "testing"))]
         self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         let deleted = conn
             .scope("reclaim", async |conn| {
                 crate::large::reclaim_unnamed(conn, &self.chunks, budget, |root| {
-                    pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.borrow().names_root(root))
+                    unsaved.contains(root)
+                        || pending
+                            .as_ref()
+                            .is_some_and(|pending| pending.borrow().names_root(root))
                 })
                 .await
             })
