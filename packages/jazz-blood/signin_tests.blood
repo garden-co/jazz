@@ -248,6 +248,24 @@ fn free_without_app(move db: Db) {
     match move tokens { .Some(t) => free_tokens(move t), .None => {} }
 }
 
+test "answers that nothing asked for don't pile up, and the next question still asks" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        for _ in 0..3 { db.answer_token("unasked") }
+        if db.tokens is .Some(t) {
+            assert t.answers.len() == 0
+            assert t.state.with_mutex { mut s => s.token.clone() } == "unasked"
+        }
+        scope {
+            let question = fork { ask_at(ctx, .Expired) }
+            assert db.token_request(5_000) is .Some(.Expired)
+            db.answer_token("asked")
+            match std.tasks.Task.join_ok(move question) { .Some(.Token { text }) => { assert text == "asked" }, _ => { assert false } }
+        }
+        free_without_app(move db)
+    }
+}
+
 test "a request that lapses after the app took it leaves the other one there" {
     provide { std.tasks.PoolTasks } {
         let (db, ctx) = without_app()?

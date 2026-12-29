@@ -130,11 +130,14 @@ pub fn Db.token_request(db: Db, timeout_ms: u64) -> Option<TokenReason> {
     } else { .None }
 }
 
-/// Gives Jazz the user's current token. An answer to a request that has lapsed is dropped.
+/// Gives Jazz the user's current token. With no request waiting, such as after one has lapsed, it only becomes the
+/// last token, which the app closes with; the next request still comes.
 pub fn Db.answer_token(db: Db, token: str) {
     if db.tokens is .Some(t) {
-        t.state.with_mutex { mut s => s.token = token.clone() }
-        let _ = t.answers.send(.Some(token.clone()))
+        t.state.with_mutex { mut s =>
+            s.token = token.clone()
+            if !s.waiting.is_empty() { let _ = t.answers.send(.Some(token.clone())) }
+        }
     }
 }
 
