@@ -1,0 +1,69 @@
+/// Transactions against a local app.
+namespace jazz
+
+test "a transaction commits on Ok and gives the block's value" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let old: Task = insert(db, "todos", NewTask { title: "old" })?
+        let count: u64 = db.transaction { tx => try {
+            let made: Task = insert(tx, "todos", NewTask { title: "new" })?
+            update(tx, "todos", made.id, TaskPatch { done: .Some(true) })?
+            delete(tx, "todos", old.id)?
+            // The block sees its own writes.
+            let seen = tx.one(tasks().filter(done().eq(true)))?
+            assert seen is .Some(_)
+            tx.all(tasks())?.len()
+        } }?
+        assert count == 1
+        assert titles(db, tasks().filter(done().eq(true)))? == "new"
+    }
+}
+
+test "a transaction rolls back on Err and passes the error on" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let old: Task = insert(db, "todos", NewTask { title: "old" })?
+        match try { let _done: () = db.transaction { tx => try {
+            let _: Task = insert(tx, "todos", NewTask { title: "new" })?
+            delete(tx, "todos", old.id)?
+            fail Error { kind: .Conflict, message: "the block gave up", detail: "why" }
+        } }? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.kind == .Conflict
+                assert e.message == "the block gave up"
+                assert e.detail == "why"
+            }
+        }
+        assert titles(db, tasks())? == "old"
+    }
+}
+
+test "a write in a transaction stays out of the app until it commits" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        db.transaction { tx => try {
+            let _: Task = insert(tx, "todos", NewTask { title: "new" })?
+            assert titles(db, tasks())? == ""
+        } }?
+        assert titles(db, tasks())? == "new"
+    }
+}
+
+test "a transaction is mergeable" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let made: Task = insert(db, "todos", NewTask { title: "old" })?
+        // A serializable transaction would lose to the write made beside it.
+        db.transaction { tx => try {
+            let _ = tx.all(tasks())?
+            update(tx, "todos", made.id, TaskPatch { done: .Some(true) })?
+            update(db, "todos", made.id, TaskPatch { title: .Some("beside") })?
+        } }?
+        assert titles(db, tasks().filter(done().eq(true)))? == "beside"
+    }
+}

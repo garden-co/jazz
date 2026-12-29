@@ -1,0 +1,81 @@
+/// Writes through row types shaped like the generated ones.
+namespace jazz
+
+/// A column left out of the patch keeps its value; `.Some(.None)` sets it to null.
+@derive(std.Json)
+struct TaskPatch {
+    @std.Json(omit_empty) title: Option<str> = .None
+    @std.Json(omit_empty) done: Option<bool> = .None
+    @std.Json(omit_empty) note: Option<Option<str>> = .None
+}
+
+/// The only row with this id.
+fn task(db: Db, id: str) -> Task needs { Native } fails { Error } {
+    let id_column: Column<Task, str> = Column.new("id")
+    let found = db.one(tasks().filter(id_column.eq(id.clone())))?
+    let .Some(task) = found else { fail Error { kind: .Unknown, message: "no such row" } }
+    task
+}
+
+test "an insert gives back the stored row" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let made: Task = insert(db, "todos", NewTask { title: "milk", rank: 1.5 })?
+        assert made.id.len() > 0
+        assert made.title == "milk"
+        assert made.rank == 1.5
+        assert made.note is .None
+        assert task(db, made.id)?.title == "milk"
+    }
+}
+
+test "a patch keeps, sets null or sets a value" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let made: Task = insert(db, "todos", NewTask { title: "milk", note: .Some("oat") })?
+
+        update(db, "todos", made.id, TaskPatch { done: .Some(true) })?
+        let kept = task(db, made.id)?
+        assert kept.done
+        assert kept.title == "milk"
+        assert kept.note is .Some("oat")
+
+        update(db, "todos", made.id, TaskPatch { note: .Some(.None) })?
+        assert task(db, made.id)?.note is .None
+
+        update(db, "todos", made.id, TaskPatch { note: .Some(.Some("soy")), title: .Some("drink") })?
+        let set = task(db, made.id)?
+        assert set.note is .Some("soy")
+        assert set.title == "drink"
+        assert set.done
+    }
+}
+
+test "a delete removes that row only" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let gone: Task = insert(db, "todos", NewTask { title: "milk" })?
+        let _: Task = insert(db, "todos", NewTask { title: "bread" })?
+        delete(db, "todos", gone.id)?
+        assert titles(db, tasks())? == "bread"
+    }
+}
+
+/// `title` is text in the table.
+@derive(std.Json)
+struct Miscounted { id: str, title: i64 }
+
+test "a row type that doesn't match what was stored is a decode error" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let _: Task = insert(db, "todos", NewTask { title: "milk" })?
+        match try { let _: Vec<Miscounted> = db.all(Query.new("todos"))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Decode }
+        }
+    }
+}
