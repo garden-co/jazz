@@ -246,7 +246,8 @@ jobs:
   # steps, over the slices.
   xcframework:
     needs: [resolve, slices]
-    runs-on: blacksmith-6vcpu-macos-15
+    # As for the slices: pull requests use GitHub's free machines.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-6vcpu-macos-15' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -314,7 +315,8 @@ jobs:
   verify:
     name: Verify (${{ matrix.name }})
     needs: [resolve, mirror]
-    runs-on: blacksmith-6vcpu-macos-15
+    # As for the slices: pull requests use GitHub's free machines.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-6vcpu-macos-15' }}
     timeout-minutes: 30
     permissions:
       contents: read
