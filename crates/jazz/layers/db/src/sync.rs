@@ -8990,15 +8990,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 &image.key,
             )
             .await?;
-        } else if image.deleted && !image.content && image.at.accepted() {
-            self.prune_deleted_history(
-                self.retention_of(self.owner_version.get())
-                    .contains(&image.table),
-                &image.table,
-                row,
-                &image.key,
-            )
-            .await?;
         }
         Ok(())
     }
@@ -22838,7 +22829,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .check_serializable_bases(&ops, &prepared, &latest, seq)
                             .await?;
                     }
-                    inner.prune_unit_deletes().await?;
                     inner.settle_possession().await
                 })
                 .await;
