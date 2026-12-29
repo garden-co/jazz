@@ -797,6 +797,11 @@ export class BrowserConnectionManager extends ConnectionManager {
     return deletion;
   }
 
+  override openStoreToUpload(): boolean {
+    if (!this.connection && !this.getCurrentClient() && !this.storageReset) this.getClient({});
+    return true;
+  }
+
   override async storePendingUploads(): Promise<number | undefined> {
     if (!this.connection || this.storageReset) return undefined;
     return (await this.connection.storePendingUploads?.().catch(() => undefined)) ?? undefined;

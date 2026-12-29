@@ -116,6 +116,34 @@ export abstract class ConnectionManager {
 
   abstract start(): Promise<void>;
 
+  /** The schema {@link openStoredWrites} opened the store with. */
+  private storedSchema?: WasmSchema;
+
+  /**
+   * Open now a store that may hold writes an earlier run couldn't upload. If
+   * it can't be opened, this doesn't throw: the app keeps its session, so its
+   * user can still sign out. Each use of the Db and each wait for its writes
+   * tries again, and throws what is wrong.
+   */
+  openStoredWrites(schema: WasmSchema): void {
+    this.storedSchema = schema;
+    try {
+      this.getClient(schema);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  /** Whether the store that may hold unsent writes couldn't be opened so far. */
+  storeUnopened(): boolean {
+    return this.storedSchema !== undefined && this.client === null;
+  }
+
+  /** Throws if the writes to wait for are in a store that can't be opened. */
+  private requireStoredWrites(): void {
+    if (this.storeUnopened()) this.getClient(this.storedSchema!);
+  }
+
   getClient(schema: WasmSchema): JazzClient {
     const { config, runtimeSource } = this.host;
     const runtimeSchema =
@@ -378,6 +406,7 @@ export abstract class ConnectionManager {
    * good (#3923). `signal` ends the wait; the writes are unaffected.
    */
   async waitForSync(signal?: AbortSignal): Promise<void> {
+    this.requireStoredWrites();
     const runtime = this.getCurrentClient()?.getRuntime();
     if (!runtime || this.linkStatus().state === "local-only") return;
     if (!runtime.waitForPendingWrites) throw new Error("Runtime does not support waiting for sync");
@@ -430,6 +459,16 @@ export abstract class ConnectionManager {
   }
 
   abstract deleteClientStorage(): Promise<{ pendingUploads?: number } | void>;
+
+  /**
+   * Open the store without a schema if nothing used this Db yet, so that the
+   * writes it holds upload before a sign-out wipes it. The Db serves no app
+   * schema afterwards: only for one about to shut down. Returns whether the
+   * store is a worker's, which counts its writes ({@link storePendingUploads}).
+   */
+  openStoreToUpload(): boolean {
+    return false;
+  }
 
   /**
    * How many of the store's writes (every tab's, in the browser) the server
@@ -494,6 +533,7 @@ export abstract class ConnectionManager {
    * value finish first, until that signal aborts (see `Db.letStreamsFinish`).
    */
   async waitForPendingWrites(options: { inFlightStreams?: AbortSignal } = {}): Promise<void> {
+    this.requireStoredWrites();
     const runtime = this.getCurrentClient()?.getRuntime();
     if (!runtime) return;
     if (!runtime.waitForPendingWrites)

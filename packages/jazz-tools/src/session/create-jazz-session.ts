@@ -426,8 +426,8 @@ export async function openBrowserSessionCore(
   };
   /**
    * How this page signs a local-first account out under `clearOnSignOut`:
-   * upload what the server still accepts, count what it still holds (every
-   * tab's writes), close this tab's client (letting go of its hold), then
+   * upload what the store holds (every tab's writes, and earlier visits') as
+   * far as the server accepts it, count the rest, close this tab's client (letting go of its hold), then
    * wipe as the last tab out. While another tab holds the store it doesn't:
    * that tab decides. Resolves whether the store is gone.
    */
@@ -435,12 +435,15 @@ export async function openBrowserSessionCore(
     // Loaded first: a chunk that won't load fails the sign-out while the
     // client still works, rather than after it closed.
     await loadLocalFirst!();
-    await client.db.waitForSync({ timeoutMs: 5_000 }).catch(() => {});
-    const pendingUploads = await client.db
-      .storePendingUploads()
-      .catch(() => client.db.getSyncStatus().pendingUploads);
-    await client.shutdown();
-    return (await replicas!.signedOut(account.id, pendingUploads)) !== "held";
+    const pendingUploads = await client.db.uploadStoredWrites(5_000);
+    try {
+      await client.shutdown();
+    } catch (error) {
+      // A store that never opened is wiped all the same: the user left.
+      if (pendingUploads !== undefined) throw error;
+      console.error("Jazz signed out, but closing the signed-out client failed.", error);
+    }
+    return (await replicas!.signedOut(account.id, pendingUploads ?? "unknown")) !== "held";
   };
   let session: BrowserJazzSession | undefined;
 

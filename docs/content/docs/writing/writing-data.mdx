@@ -396,10 +396,10 @@ A write can be confirmed at two points: when the client has saved it, and when t
 accepted it. For ordinary mutations and mergeable transactions, `wait({ tier })` controls which
 confirmation the caller waits for:
 
-| Tier     | Resolves when                           |
-| -------- | --------------------------------------- |
-| `local`  | Saved by the local persistence driver   |
-| `global` | Authorized and durably accepted by Core |
+| Tier     | Resolves when                                                                |
+| -------- | ---------------------------------------------------------------------------- |
+| `local`  | Saved in this device's local store, or, in a browser, accepted by Core first |
+| `global` | Authorized and durably accepted by Core                                      |
 
 <WriteTierDiagram />
 
