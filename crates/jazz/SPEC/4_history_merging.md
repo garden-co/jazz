@@ -245,6 +245,18 @@ takes the fast path: its merge could only give it back as sent. Both
 rest on the merge giving back the write as sent when the held value is
 the base, byte for byte, which every `MERGE_FN` guarantees (E2EE §5.7,
 "Determinism").
+
+A branch view's first copy (ch. 11 §11.4) names no version of the head, so the
+row's history alone cannot tell whether it was merged. In a table that merges
+text it keeps `_base` 0 when the head had a version by then, or a live base
+one the writer never saw: a newer one than they copied, or one their own edit
+of the base was merged with. Seqs start at 1, so 0 names no version. A write
+whose chain ends at such a copy missed an edit, so it never takes the fast
+path: it merges over the newest value its writer's own chain sent. Taken as
+sent, it would undo what the copy was merged with. Known limit: when the copy
+authored only other columns, the writer's next write of the text finds no base
+there, so its value stands as sent.
+
 The merge works as follows:
 
 - each value is cut into tokens (words, single whitespace and other
@@ -700,7 +712,8 @@ counts only for a node the link's identity writes as; one of any other node
 rejects the commit the same way, whether or not Core holds it, so a base
 cannot probe for another identity's commits. It keeps, in the version the commit wrote
 (the row table and history alike), `_base`: the resolved `Seq` as is, or
-the seq the named commit landed at negated; and `_touched`, the authored stored
+the seq the named commit landed at negated, or 0 for a branch view's first
+copy that landed over an edit its writer never saw (below); and `_touched`, the authored stored
 columns as a bitmask over their positions in the row table (stored tables
 only grow by `ADD COLUMN`, so a position never moves). A delete or restore
 authors `_state`, the version's state bits (bit 0: its commit wrote no content;

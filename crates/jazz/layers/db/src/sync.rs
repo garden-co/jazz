@@ -23831,6 +23831,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // written row was built on (INV-TX-20), checked where it lands.
         let serializable = matches!(kind, WireKind::Serializable { .. });
         let mut merged = HashSet::new();
+        let mut copies = Vec::new();
         let landed_unit = conn
             .db_scope_then("upload", async || {
                 let inner = self.inner.without_overlay();
@@ -23853,6 +23854,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
+                    if !relay {
+                        copies = inner.copies_over_edits().await?;
+                    }
                     for op in prepared.iter().filter(|_| applied) {
                         let written = inner
                             .apply_as(op, who.clone(), seq, None, Some(retention))
@@ -23956,7 +23960,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if !relay {
                         let inner = self.inner.without_overlay();
                         inner
-                            .record_bases(&prepared, &by_row, &built, seq, &rows)
+                            .record_bases(&prepared, &by_row, (&built, &copies), seq, &rows)
                             .await?;
                         inner.record_as_sent(seq, id.0, &built, &rows).await?;
                     }
