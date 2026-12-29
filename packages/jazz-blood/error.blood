@@ -1,0 +1,70 @@
+/// What Jazz reports when a call fails.
+namespace jazz
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The input is invalid: a value, a query or a setting.
+    Refused
+    /// Storage or the network failed.
+    Io
+    /// The app is closed.
+    Closed
+    /// The app's permissions refuse it.
+    Permission
+    /// Jazz can't do it yet.
+    NotSupported
+    /// A serializable transaction lost to another write; retry it.
+    Conflict
+    /// This client's permissions aren't the ones the server uses.
+    BundleMismatch
+    /// The user has no account yet.
+    NoAccount
+    /// The signed-in user changed since this handle was made.
+    Replaced
+    /// No one is signed in.
+    NoUser
+    /// The app closed with writes the server hadn't accepted.
+    Unsynced
+    /// The call ran out of time or was cancelled; a write it made may still apply.
+    Interrupted
+    /// A result doesn't have the expected shape: the bindings and the schema differ.
+    Decode
+    /// A kind this version doesn't know; `detail` has it.
+    Unknown
+}
+
+/// `detail` is the whole error as Jazz's JSON, or empty when the error didn't come from Jazz.
+@derive(Show)
+pub struct Error { pub kind: ErrorKind, pub message: str, pub detail: str = "" }
+
+@derive(std.Json)
+priv struct WireError { kind: str, message: str }
+
+priv fn error_from_json(json: str) -> Error {
+    let wire = try { std.json.decode<WireError>(json)? } catch {
+        std.json.Bad { .. } => return Error { kind: .Unknown, message: "Jazz failed with an error this version can't read", detail: json.clone() }
+    }
+    let kind: ErrorKind = match wire.kind {
+        "refused" => .Refused
+        "io" => .Io
+        "closed" => .Closed
+        "permission" => .Permission
+        "notSupported" => .NotSupported
+        "conflict" => .Conflict
+        "bundleMismatch" => .BundleMismatch
+        "noAccount" => .NoAccount
+        "replaced" => .Replaced
+        "noUser" => .NoUser
+        "unsynced" => .Unsynced
+        "interrupted" => .Interrupted
+        _ => .Unknown
+    }
+    Error { kind, message: wire.message, detail: json.clone() }
+}
+
+/// Reads a value from Jazz's JSON.
+priv fn decode<T: std.Json>(json: str) -> T fails { Error } {
+    try { std.json.decode<T>(json)? } catch {
+        bad => fail Error { kind: .Decode, message: "can't read what Jazz returned: $bad", detail: json.clone() }
+    }
+}

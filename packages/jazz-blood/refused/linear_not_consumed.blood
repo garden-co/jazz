@@ -1,0 +1,17 @@
+/// An app that is never closed is refused.
+namespace app
+
+pub fn main() -> u8 {
+    provide { jazz.Native } {
+        try { run()? } catch { jazz.Error { .. } => return 1 }
+    }
+    0
+}
+
+fn run() needs { jazz.Native } fails { jazz.Error } {
+    let db = jazz.open("{}", jazz.Config {
+        app_id: "0198c1f0-5a0e-7000-8000-000000000001"
+        server_url: "http://127.0.0.1:1/jazz"
+        auth: .DeviceKey { key: "jazz-auth-v1:none" }
+    })?
+}

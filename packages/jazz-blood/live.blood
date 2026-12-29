@@ -1,0 +1,6 @@
+/// The callback Jazz sends changes to.
+namespace jazz
+
+/// Jazz calls this on a thread of its own; both texts are gone once it returns. A trap here ends the whole process.
+@c_fn("jazz_blood_on_event")
+priv fn on_event(ctx: u64, kind: Option<std.ffi.CStr>, json: Option<std.ffi.CStr>) {}

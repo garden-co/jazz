@@ -1,0 +1,13 @@
+/// Opening the fixture app with no one signed in, which only these tests may do.
+namespace jazz
+
+fn fixture() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/app/jazz.app.json")?
+}
+
+/// In memory, and without a server.
+fn open_local(app: str) -> Db needs { Native } fails { Error } {
+    Db { handle: native_open(std.json.encode(WireConfig { app: app.clone(), app_id: APP_ID, storage: "memory" }))? }
+}
+
+const APP_ID: str = "0198c1f0-5a0e-7000-8000-000000000001"

@@ -1,0 +1,15 @@
+/// Closing an app.
+namespace jazz
+
+@derive(Copy, std.Json)
+priv struct CloseArgs { timeoutMs: u64 }
+
+/// Closes the app, first waiting up to `timeout_ms` for its writes to reach the server.
+/// Fails with `Unsynced` when writes are left unsent; the app is closed all the same.
+pub fn Db.close(move db: Db, timeout_ms: u64) needs { Native } fails { Error } {
+    let Db { handle, tokens } = move db
+    let closed = try { call(handle, "close", std.json.encode(CloseArgs { timeoutMs: timeout_ms }))? }
+    native_close(handle)
+    if move tokens is .Some(t) { let Tokens { ctx: _ } = move t }
+    let _ = closed?
+}

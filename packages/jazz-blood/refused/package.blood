@@ -1,0 +1,3 @@
+// Programs the compiler must refuse, one mistake each, named after the error it gives. Their own package, so
+// that building `jazz` leaves them out. Each file is a whole program: check it alone, as the only one in an app.
+Package { name: "refused" }

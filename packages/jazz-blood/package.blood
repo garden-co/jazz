@@ -1,0 +1,7 @@
+Package {
+    name: "jazz"
+    ffi: Ffi {
+        symbols: ["jazz_*", "strdup"]
+        linux: Link { libs: ["jazz_ffi", "dl", "m"], lib_dirs: ["lib"], ld_flags: ["-pthread"] }
+    }
+}
