@@ -148,6 +148,17 @@ jobs:
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
+      # sccache hashes absolute paths, and main fills the shared cache on
+      # Blacksmith's machines, which check out in /Users/runner/_work.
+      - name: Build at the path the shared cache was filled from
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          to="/Users/runner/_work/${GITHUB_WORKSPACE#/Users/runner/work/}"
+          mkdir -p "$(dirname "$to")"
+          cd /
+          mv "$GITHUB_WORKSPACE" "$to"
+          ln -s "$to" "$GITHUB_WORKSPACE"
       - uses: ./.github/actions/setup-build
         with:
           restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
