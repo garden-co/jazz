@@ -79,6 +79,16 @@ docs-only and hotfixes included) goes through a merge group, and pushing to a
 covered PR voids its coverage. A hotfix goes into a group of its own. Like
 `test-rust`, the status trusts repository writers: the workflow that posts it
 comes from the ref under test.
-PRs into `release` still run the full suite. To get a full run earlier,
-dispatch the CI workflow on your branch: it tests the branch as it is, not
-merged with main, so it posts `test-rust` but never `full-suite`.
+PRs into `release` still run the full suite.
+
+Don't start a full CI run on a branch by default: the merge group is the full
+test. Start one (dispatch the CI workflow on your branch), once and after the
+review, only for:
+
+- changes to CI or build scripts,
+- dependency or toolchain updates,
+- large changes across the engine and the TypeScript client.
+
+It tests the branch as it is, not merged with main, so it posts `test-rust` but
+never `full-suite`. At most two such runs go at a time; the others wait, and a
+newer run on the same branch cancels the older one.
