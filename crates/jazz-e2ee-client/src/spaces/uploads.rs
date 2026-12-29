@@ -68,6 +68,13 @@ impl E2eeClient {
         self.shared.uploads.borrow_mut().fail_reseals = times;
     }
 
+    /// Whether a root this device made was looked for at the authority and may
+    /// go up.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn root_may_go_up_for_test(&self) -> bool {
+        !self.shared.uploads.borrow().looked.is_empty()
+    }
+
     /// Has commits wait for the runtime's loop to start, as outside tests.
     #[cfg(any(test, feature = "testing"))]
     pub fn wait_for_runtime_loop(&self) {

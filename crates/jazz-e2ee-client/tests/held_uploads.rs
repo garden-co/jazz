@@ -619,6 +619,13 @@ impl Device {
         block_on(self.db.subscribe(&query, Default::default())).unwrap()
     }
 
+    /// One exchange with the server, without a turn of its runtime.
+    fn exchange(&self, world: &World) {
+        block_on(self.db.tick()).unwrap();
+        block_on(world.server.tick()).unwrap();
+        block_on(self.db.tick()).unwrap();
+    }
+
     fn held(&self) -> Vec<HeldUpload> {
         self.db.held_uploads()
     }
@@ -2641,11 +2648,22 @@ impl Look {
 fn works_on(world: &World, device: &Device, rounds: usize) {
     for _ in 0..rounds {
         device.drive();
-        block_on(device.db.tick()).unwrap();
-        block_on(world.server.tick()).unwrap();
-        block_on(device.db.tick()).unwrap();
+        device.exchange(world);
     }
     device.drive();
+}
+
+/// As [`works_on`], until a key of the device's own may go up: its next
+/// exchange with the server sends it. `false` if none may after 50.
+fn works_until_its_key_may_go_up(world: &World, device: &Device) -> bool {
+    for _ in 0..50 {
+        device.drive();
+        if device.client.root_may_go_up_for_test() {
+            return true;
+        }
+        device.exchange(world);
+    }
+    false
 }
 
 /// When Bob loses the connection.
@@ -2784,8 +2802,13 @@ fn a_text_waits_if_another_key_was_accepted_right_before_its_own() {
         let _bobs = (bob.follow("tasks"), bob.follow("projects"));
         let _carols = (carol.follow("tasks"), carol.follow("projects"));
         world.settle(&[&alice, &bob, &carol]);
+        // No wait from before ends while he works, however fast this runs.
+        world.settle(&[&alice, &bob, &carol]);
         bob.task(&world, project, "bob");
-        works_on(&world, &bob, 4);
+        assert!(
+            works_until_its_key_may_go_up(&world, &bob),
+            "his key was not let go within 50 exchanges"
+        );
         assert_eq!(world.stored("__e2ee_spaces"), 0, "his key went up already");
         alice.task(&world, project, "alice");
         world.settle(&[&alice]);
@@ -3324,7 +3347,11 @@ fn others_write_beside_an_unchecked_key(seed: u64, steps: usize) -> Option<(usiz
                     && (other.write(&world, "tasks", task(project, &title))).is_ok()
                 {
                     titles.push(title);
-                    works_on(&world, other, 4 + random.below(3));
+                    match random.below(3) {
+                        0 => works_on(&world, other, random.below(6)),
+                        // Not if it has no connection.
+                        _ => drop(works_until_its_key_may_go_up(&world, other)),
+                    }
                 }
             }
             let wrote = alice.write(&world, "tasks", task(project, "alice"));
