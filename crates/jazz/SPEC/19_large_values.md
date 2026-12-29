@@ -442,8 +442,10 @@ when its rows hold them no more, so that it can send them again on a new
 link.
 
 **Relays.** A relay resolves its sessions' deltas against its own store and
-re-encodes against what its upstream link knows, per direction, as above. A
-worker is its tabs' authority for pulls.
+re-encodes against what its upstream link knows, per direction, as above. When
+that leaves nodes the relay lacks and the version it names does not hold, it
+sends the op naming the version the session named. A worker is its tabs'
+authority for pulls.
 
 **Lazy, range-shaped pulls.** Receiving a descriptor never pulls nodes by
 itself: a node is pulled when a read needs it. A partial read (§19.5) maps its
