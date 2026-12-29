@@ -3,8 +3,9 @@
 ///     todo add <title> | done <id> | list | clear | watch
 ///
 /// Set JAZZ_APP_ID and JAZZ_URL, and either TODO_DEVICE_KEY (`todo key` makes one) or TODO_TOKEN_FILE,
-/// a file in which your sign-in keeps the user's current token. Removing that file signs the user out,
-/// and with TODO_TOKEN_FILE set the device key is never used instead.
+/// a file in which your sign-in keeps the user's current token. If you remove it, new commands except
+/// `key` fail before opening the app. A running `watch` keeps showing changes until Jazz next asks for
+/// a token, then signs the user out if the file is still missing.
 namespace todo
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
