@@ -12,7 +12,7 @@ export type MemoryTest = {
   /** The largest amount that was fully measured, in the app's own unit. */
   held: number;
   unit: string;
-  /** The server's highest memory use at any size up to `held`, in MiB. */
+  /** The server's highest memory use at any size up to `held`, in MiB, rounded up. */
   serverPeakMiB: number;
 };
 
@@ -41,13 +41,13 @@ export const memoryTests: MemoryTestSet = {
         scenario: "Many labels on one server",
         held: 7065,
         unit: "labels",
-        serverPeakMiB: 46,
+        serverPeakMiB: 47,
       },
       {
         scenario: "One label growing",
         held: 985518,
         unit: "releases",
-        serverPeakMiB: 118,
+        serverPeakMiB: 119,
       },
     ],
   },
