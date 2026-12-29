@@ -94,9 +94,8 @@ Leave `src` at its default in `package.blood` so Blood sees `jazz_app.blood` bes
 - `jazzapp.todos`, with `query()`, `insert`, `update`, `delete` and a function for each column, such
   as `jazzapp.todos.done()`. Each enum column has an enum type.
 
-In a nullable JSON column, Blood can't tell the JSON value `null` from no value:
-`.Some(jazz.Json.parse("null")?)` reads back as `.None` and clears the column in a patch, but Blood keeps
-`null` inside an object or array.
+In Blood, JSON `null` written to a nullable JSON column reads back as no value and clears the column
+in a patch, but Blood keeps `null` inside objects and arrays.
 
 Names follow Blood's style: a column `dueAt` is `due_at`. Error messages keep the name in your
 schema.
