@@ -482,23 +482,23 @@ fn blood_refuses_names_it_cannot_write_or_tell_apart() {
         // Two authored names, one Blood name.
         (
             r#""notes": { "columns": { "dueAt": "int", "due_at": "int" } }"#,
-            "column `notes.dueAt` and column `notes.due_at` are both the Blood name `due_at`",
+            "column `notes.due_at` can't be bound in Blood: column `notes.dueAt` already has the name `due_at`; rename one of them",
         ),
         (
             r#""chatMembers": { "columns": { "a": "int" } }, "chat_members": { "columns": { "a": "int" } }"#,
-            "table `chatMembers` and table `chat_members` are both the Blood namespace `jazzapp.chat_members`",
+            "table `chat_members` can't be bound in Blood: table `chatMembers` already has the namespace `jazzapp.chat_members`; rename one of them",
         ),
         (
             r#""note": { "columns": { "a": "int" } }, "notes": { "columns": { "a": "int" } }"#,
-            "table `note` and table `notes` are both the Blood name `Note`",
+            "table `notes` can't be bound in Blood: table `note` already has the name `Note`; rename one of them",
         ),
         (
             r#""noteLevels": { "columns": { "a": "int" } }, "notes": { "columns": { "level": { "enum": ["a"] } } }"#,
-            "table `noteLevels` and column `notes.level` are both the Blood name `NoteLevel`",
+            "column `notes.level` can't be bound in Blood: table `noteLevels` already has the name `NoteLevel`; rename one of them",
         ),
         (
             r#""notes": { "columns": { "level": { "enum": ["in-use", "inUse"] } } }"#,
-            "value `in-use` and value `inUse` of column `notes.level` are both the Blood variant `InUse`",
+            "value `inUse` of column `notes.level` can't be bound in Blood: value `in-use` already has the name `InUse`; rename one of them",
         ),
         // Names Blood has no form of.
         (
@@ -518,15 +518,19 @@ fn blood_refuses_names_it_cannot_write_or_tell_apart() {
         assert!(error.contains(message), "{error}");
     }
     // A column can't take the name of a function its table's namespace has.
-    for column in ["query", "insert", "update", "delete", "main"] {
+    for (column, why) in [
+        ("query", "every table already has a function `query`"),
+        ("insert", "every table already has a function `insert`"),
+        ("update", "every table already has a function `update`"),
+        ("delete", "every table already has a function `delete`"),
+        ("main", "Blood keeps `main` for programs"),
+    ] {
         let app = app_of(&format!(
             r#""notes": {{ "columns": {{ "{column}": "int" }} }}"#
         ));
         assert_eq!(
             blood_refusal(&app),
-            format!(
-                "a function every table has and column `notes.{column}` are both the Blood name `{column}`"
-            )
+            format!("column `notes.{column}` can't be bound in Blood: {why}; rename the column")
         );
     }
 }

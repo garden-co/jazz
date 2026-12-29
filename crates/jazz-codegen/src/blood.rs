@@ -287,14 +287,20 @@ impl<'a> Writer<'a> {
     }
 
     fn fields(&mut self, table: &'a Table, row: &str) -> Result<Vec<Field<'a>>, CodegenError> {
-        let mut taken: BTreeMap<String, String> = TABLE_FUNCTIONS
-            .iter()
-            .map(|name| (name.to_string(), "a function every table has".to_owned()))
-            .collect();
+        let mut taken: BTreeMap<String, String> = BTreeMap::new();
         let mut fields = Vec::new();
         for column in &table.columns {
             let what = format!("column `{}.{}`", table.name, column.name);
             let ident = value_ident(&column.name, &what)?;
+            if TABLE_FUNCTIONS.contains(&ident.as_str()) {
+                let why = match ident.as_str() {
+                    "main" => "Blood keeps `main` for programs".to_owned(),
+                    _ => format!("every table already has a function `{ident}`"),
+                };
+                return Err(CodegenError::unsupported(format!(
+                    "{what} can't be bound in Blood: {why}; rename the column"
+                )));
+            }
             if let Some(other) = taken.insert(ident.clone(), what.clone()) {
                 return Err(clash(&other, &what, &format!("name `{ident}`")));
             }
@@ -339,7 +345,7 @@ impl<'a> Writer<'a> {
                 return Err(clash(
                     &format!("value `{other}`"),
                     &of,
-                    &format!("variant `{variant}`"),
+                    &format!("name `{variant}`"),
                 ));
             }
             values.push((variant, value));
@@ -658,9 +664,11 @@ pub(crate) fn read(bindings: &str) -> Result<crate::bindings::Recorded, CodegenE
 
 // ---- names ------------------------------------------------------------------
 
-/// Two things would have one name.
-fn clash(one: &str, other: &str, name: &str) -> CodegenError {
-    CodegenError::unsupported(format!("{one} and {other} are both the Blood {name}"))
+/// `what` would have the `name` that `other` has.
+fn clash(other: &str, what: &str, name: &str) -> CodegenError {
+    CodegenError::unsupported(format!(
+        "{what} can't be bound in Blood: {other} already has the {name}; rename one of them"
+    ))
 }
 
 /// Lowercase words of a camelCase, snake_case or kebab-case name, joined
