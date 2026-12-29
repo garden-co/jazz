@@ -42,6 +42,7 @@ priv struct WireConfig {
 /// `app` is the text of jazz.app.json. Jazz gives an app without an id a new one on every open, so one is required here.
 priv fn config_json(app: str, config: Config) -> str fails { Error } {
     if config.app_id.len() == 0 { fail Error { kind: .Refused, message: "the config needs an app_id" } }
+    if config.server_url.trim().len() == 0 { fail Error { kind: .Refused, message: "the config needs a server_url" } }
     let auth = match config.auth {
         .DeviceKey { key } => WireAuth { device_key: .Some(key.clone()) }
         .Bearer { .. } => WireAuth { bearer: .Some(true) }

@@ -26,7 +26,8 @@ app's `schema.ts`. [`example/`](example) is a small to-do app built that way, an
   already there; only when it would wait does the call fail with `Interrupted`.
 - **`live.next` takes a timeout** and returns `.None` when nothing arrives in time. Changes
   wait in memory until you take them. An error ends the live query, except `Interrupted`:
-  that says the task was cancelled, and the live query goes on.
+  that says the task was cancelled, and the live query goes on. Cancelling a task leaves
+  remote reads and `db.wait_for_sync` running until they finish or reach `timeout_ms`.
 - **A write succeeding does not mean the server accepted it.** Call `db.wait_for_sync` to
   learn that the server refused one: `close` doesn't report it. If the wait runs out of time,
   the write is still sent later; a timeout of `0` always runs out.
@@ -41,14 +42,17 @@ app's `schema.ts`. [`example/`](example) is a small to-do app built that way, an
 
 ## Reading from the server
 
-`db.all(q)` and `db.one(q)` return what this device has now, including unsent writes. On a
-fresh device that can be empty. Choose a `tier` for either read, including inside a transaction,
-or for `db.subscribe`.
+For `all` and `one`, `.LocalFirst` (the default) and `.Local` return the same rows. Both read
+this device, including unsent writes, without asking the server. On a fresh device the result
+can be empty. To get rows this device lacks, use `.Remote` or a live query.
 
-- `.LocalFirst` (the default) starts with the device's rows and asks the server for updates.
-- `.Local` reads only this device.
-- `.Remote` waits for the server. On a fresh device, `db.all(q, tier: .Remote)` gets rows
-  another device has sent. A transaction also sees its own staged writes.
+- `db.all(q, tier: .Remote)` and `db.one(q, tier: .Remote)` wait for the server's answer.
+- `db.subscribe(q)` starts with this device's rows and follows the server. Choose `tier: .Local`
+  to follow only this device or `tier: .Remote` to get the server's answer as the first change.
+
+Inside a transaction, `tx.all` and `tx.one` see what this device has plus the transaction's own
+writes. To act on the server's rows, read them with `db.all(q, tier: .Remote)` first, then
+check them again in the transaction.
 
 `db.one(q, tier: .Remote, timeout_ms: 500)` waits up to half a second. Remote `all` and `one`
 default to 10 seconds. Offline, even with a matching unsent write, they fail with
@@ -78,7 +82,8 @@ dependency on `jazz` needs `allow_ffi: true`. A Git dependency also needs
 ## Not yet
 
 - The filters `in`, `notIn`, `startsWith` and `endsWith`, and joining filters with OR.
-- Write durability tiers, serializable transactions, upsert and restore.
+- Read tiers inside transactions, write durability tiers, serializable transactions, upsert
+  and restore.
 - Related rows, and choosing which columns to read.
 - Session state: sync status, refreshing or linking an account, disconnecting, watching for
   changes, and storing the device key for you.
