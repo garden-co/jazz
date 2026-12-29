@@ -667,7 +667,7 @@ This includes mutations you did not wait for and mutations whose wait finished b
 rejection arrived.
 
 An event with code `outcome_unknown` means that the write may have been applied. Read the row again
-before you revert or retry it. It has two causes:
+before you revert or retry it. It has three causes:
 
 - The thin client's connection ended for good before the server answered (after `refresh()` signed in
   someone else, `disconnect()` or `close()`). An ordinary dropped socket doesn't cause this, since the
@@ -676,6 +676,54 @@ before you revert or retry it. It has two causes:
   whether that column is a counter. The client can't send the update again, because the server could
   read "add 1" as "set to 1". `wait(...)` rejects with the same code. An update refused before it was
   ever sent can have this code too.
+- A device no longer holds the long text of a write it has not had an answer for, for example after
+  its disk failed, and the server doesn't show whether it has the write. This happens only where the
+  client opens its own store: in Node, Swift, Kotlin, Go and Rust. The whole device then stops
+  uploading: that write and everything written after it, in any row, stay on the device. Jazz asks
+  the server again on every connection, and the event comes again each time the app starts.
+  `wait(...)` for any of these writes and `db.waitForSync()` reject with the same code. Don't make
+  the later writes again: they are saved and wait. `db.getSyncStatus()` keeps showing them in
+  `pendingUploads`.
+
+  To upload again, copy the unsent edits, delete the local store and save them once more. Deleting the
+  store removes every unsent edit, so copy first:
+
+  1. Read each table with the `remote` tier, then with `local-first`, both times
+     [with deleted rows](#restore-a-deleted-row). Keep this order: a `local-first` read can answer
+     before the server's newer rows arrive. What differs is unsent:
+
+     | In the `local-first` rows          | Copy                                  |
+     | ---------------------------------- | ------------------------------------- |
+     | A row the server lacks             | the whole row                         |
+     | A row with other values            | only the columns that differ          |
+     | A deleted row the server still has | its ID                                |
+     | A row the server has as deleted    | the whole row, to save with `restore` |
+
+     For a [counter](/docs/schemas/column-types), copy the difference between the two reads, not the
+     total: saving the total would undo what others added since. In other columns, your copy replaces
+     what others saved after your reads.
+
+     A table with [drafts or branches](/docs/recipes/drafts-and-branches) needs no read per branch:
+     without a branch, a read returns the rows of all of them. Compare by branch and ID. In
+     TypeScript, `db.getPendingUploadRows(table)` names
+     [the rows that wait](#which-rows-are-still-waiting), deleted ones too, once you have read the
+     table. Swift, Kotlin, Go and Rust have no such call. The comparison doesn't show an unsent edit
+     of a row that the user may write but not read.
+
+  2. Save the copy to a file.
+  3. Delete the store. In Swift and Kotlin call `deleteClientStorage()`, in Go `DeleteClientStorage`
+     and in Rust `delete_client_storage`. They remove only the store, not a device account's key. In
+     Node, shut the client down and delete the store's directory: `driver.dataPath`, or for signed-in
+     users and device accounts the directories in `<dataPath>.accounts`, one for each account. Jazz
+     for Node keeps no keys in them: the account key is where your `AccountStore` keeps it, and
+     encryption keys are where your private store keeps them. If that is inside those directories, move
+     the keys out first.
+  4. Open the client again. Insert, update, delete and restore the copies, each in its branch. For a
+     counter, read the row with the `remote` tier first and add the difference to that value. Then
+     call `waitForSync()`.
+
+  The copies arrive as new writes, and those of one transaction arrive separately unless you group them
+  again. These steps are not tested with end-to-end encrypted tables.
 
 <Tabs groupId="jazz-environment" items={["TypeScript", "Effect"]} persist updateAnchor>
   <Tab value="TypeScript">

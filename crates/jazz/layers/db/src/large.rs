@@ -2117,6 +2117,30 @@ pub(crate) async fn to_push<Driver: SqlConnection + Send>(
     })
 }
 
+/// Whether this store wrote node `hash`, or took it from a session, for a
+/// commit the upstream has not answered.
+pub(crate) async fn is_unpushed(
+    conn: &Storage<impl SqlConnection>,
+    hash: &[u8; 32],
+) -> Result<bool, Error> {
+    conn.cached_row(
+        "SELECT EXISTS (SELECT 1 FROM _jazz_lv_unpushed WHERE hash = ?1)",
+        [hash.as_slice()],
+        |r| r.get(0),
+    )
+    .await
+    .map_err(storage)
+}
+
+/// Whether node `hash` was written for a commit the upstream has not
+/// answered, and is held no longer.
+pub(crate) async fn is_gone(
+    conn: &Storage<impl SqlConnection + Send>,
+    hash: &[u8; 32],
+) -> Result<bool, Error> {
+    Ok(is_unpushed(conn, hash).await? && node(conn, hash).await?.is_none())
+}
+
 /// The upstream accepted (or finally refused) the commit these nodes were
 /// pushed for.
 pub(crate) async fn mark_pushed<Driver: SqlConnection + Send>(

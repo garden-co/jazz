@@ -97,6 +97,8 @@ mod held;
 #[cfg(feature = "e2ee-client")]
 #[path = "sync_held_relay.rs"]
 mod held_relay;
+#[path = "sync_lost.rs"]
+mod lost;
 #[path = "sync_pending.rs"]
 mod pending;
 #[path = "sync_reseal.rs"]
@@ -3296,6 +3298,9 @@ struct UpstreamQueues {
     /// Whether the first of `unsent` waits for the answer to a repair (see
     /// [`reseal`]): not owed a send until that arrives.
     behind_reseal: StdCell<bool>,
+    /// Whether the first of `unsent` names large values that are gone (see
+    /// [`lost`]): not owed a send until an answer comes.
+    behind_lost: StdCell<bool>,
     /// Advances when a send drains both queues.
     send_batch: StdCell<u64>,
 }
@@ -3308,7 +3313,9 @@ impl UpstreamQueues {
             return true;
         }
         !self.outbox.borrow().is_empty()
-            || (!self.unsent.borrow().is_empty() && !self.behind_reseal.get())
+            || (!self.unsent.borrow().is_empty()
+                && !self.behind_reseal.get()
+                && !self.behind_lost.get())
     }
 
     /// A send failed before anything went out: what it took goes back to
@@ -3433,6 +3440,8 @@ pub(crate) struct Client {
     own_accepted: BTreeSet<(u64, u64)>,
     /// The commits that only encrypt rows again.
     reseals: reseal::Reseals,
+    /// The commits whose large values this store no longer holds.
+    lost: lost::Lost,
     /// Per stored table, the newest accepted position of a version the
     /// upstream sent: a result reading no table past its position needs
     /// no cut.
@@ -8392,7 +8401,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// The chunked value a cell of stored `table`'s `column` holds, as an
     /// image carries it (a descriptor) or as stored (an epoch cell).
-    async fn large_of(
+    pub(super) async fn large_of(
         &self,
         table: &str,
         column: &str,
@@ -9678,6 +9687,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 *baseline = None;
                 true
             });
+        if overlaid {
+            self.client_mut().expect("client").lost.evict(row_key);
+        }
         self.evict(table, row, key).await?;
         Ok(overlaid)
     }
@@ -10298,16 +10310,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The nodes a commit's large values need pushed first: (their
     /// hashes, the batches carrying them). Every node goes but those under
     /// the trees of the settled version each op names as its access proof
-    /// (SPEC 19.4). `None` when this replica must first fetch nodes it
+    /// (SPEC 19.4). `Fetching` when this replica must first fetch nodes it
     /// lacks (a value copied from a row it holds only partly): they are
     /// asked for, and the commit waits. A session's commit a relay uploads
-    /// never waits: its writer pushed here every node it did not name.
-    async fn pushes_for(
-        &self,
-        commit: &SyncMessage,
-    ) -> Result<Option<(Vec<jazz_types::large_values::ContentHash>, Vec<SyncMessage>)>, Error> {
+    /// never waits for one: its writer pushed here every node it did not
+    /// name.
+    async fn pushes_for(&self, commit: &SyncMessage) -> Result<lost::Push, Error> {
         let SyncMessage::Commit { id, ops, .. } = commit else {
-            return Ok(Some((Vec::new(), Vec::new())));
+            return Ok(lost::Push::Ready(Vec::new(), Vec::new()));
         };
         let relayed = id.node != self.identity.node;
         let mut hashes = Vec::new();
@@ -10378,14 +10388,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         if !absent.is_empty() {
+            // One this store wrote is no one's to send but its own; nor does
+            // one come that the upstream answered it lacks.
+            for request in &absent {
+                let unavailable = {
+                    let queues = &self.client().expect("client").port.queues;
+                    queues.unavailable.borrow().contains(request)
+                };
+                if !relayed
+                    && (unavailable
+                        || crate::large::is_unpushed(&self.conn, &request.object_hash).await?)
+                {
+                    return Ok(lost::Push::Lost);
+                }
+            }
             let client = &mut *self.client_mut().expect("client");
             client.port.queues.wanted.borrow_mut().extend(absent);
-            return Ok(None);
+            return Ok(lost::Push::Fetching);
         }
         if !batch.is_empty() {
             batches.push(SyncMessage::PushChunks { nodes: batch });
         }
-        Ok(Some((hashes, batches)))
+        Ok(lost::Push::Ready(hashes, batches))
     }
 
     /// Record the version each chunked value of a received image
@@ -10565,6 +10589,51 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             context,
             lifetime,
         }
+    }
+
+    /// Asks the upstream `query` once, for this store itself: the answer goes
+    /// to [`Client::answers`] under the id returned, for the caller to take.
+    async fn read_once(&self, query: Query, include_deleted: bool) -> u64 {
+        let binding = BTreeMap::new();
+        let id = {
+            let client = &mut *self.client_mut().expect("client");
+            let id = client.next_id;
+            client.next_id += 1;
+            client.answers.insert(id, None);
+            id
+        };
+        let since = self
+            .register_once_read(
+                id,
+                &query,
+                &binding,
+                include_deleted,
+                &ReadViewSourceSpec::Current,
+                None,
+                None,
+            )
+            .await;
+        let client = &mut *self.client_mut().expect("client");
+        client
+            .port
+            .queues
+            .outbox
+            .borrow_mut()
+            .push(SyncMessage::Read {
+                id,
+                query: Box::new(query),
+                binding,
+                include_deleted,
+                tier: ReadTier::Remote,
+                wait: None,
+                view: Box::new(ReadViewSourceSpec::Current),
+                since,
+                span: ReadSpan::Once {
+                    at: None,
+                    mode: None,
+                },
+            });
+        id
     }
 
     /// Register a one-shot request in the same table as live reads.
@@ -12693,7 +12762,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .collect();
         for (table, row, key) in keys {
             let image = self.upstream_baseline(&table, row, &key).await?;
-            client.baselines.insert((table, row, key), image);
+            let at = (table, row, key);
+            // One that left before the restart is still left out.
+            if image.is_none() && self.current_image(&at.0, at.1, &at.2).await?.is_none() {
+                client.lost.evict(at.clone());
+            }
+            client.baselines.insert(at, image);
         }
         self.restore_positions(&mut client).await?;
         self.client.replace(Some(client));
@@ -12856,6 +12930,17 @@ impl Client {
             .map(|p| p.tx)
     }
 
+    /// What a wait for pending commit `tx` ends with where an authority
+    /// answered for it, or for one it waits behind, and did not name it (see
+    /// [`lost`]).
+    fn unnamed(&self, tx: u64) -> Option<Error> {
+        let pending = self.pending.borrow();
+        let first = pending
+            .iter()
+            .find(|commit| self.lost.is_unnamed(&commit.id))?;
+        (pending.contains(tx) && first.tx <= tx).then(|| lost::unnamed(first.tx < tx))
+    }
+
     /// Whether the current connection answered the upstream live read
     /// under `key` as the global authority.
     fn settled_globally(&self, key: &str) -> bool {
@@ -12947,6 +13032,7 @@ impl Client {
             persisted_known: 0,
             own_accepted: BTreeSet::new(),
             reseals: Default::default(),
+            lost: Default::default(),
             newest_foreign: HashMap::new(),
             visibility_moved: false,
             answers: HashMap::new(),
@@ -13212,6 +13298,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             resend.append(&mut unsent);
             client.port.queues.unsent.replace(resend);
             client.port.queues.behind_reseal.set(false);
+            client.port.queues.behind_lost.set(false);
             // A new session answers nothing the old one was asked.
             for slot in client.advice.values_mut() {
                 slot.get_or_insert(PermissionAdvice::Unknown);
@@ -14652,7 +14739,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 {
                     Poll::Ready(Err(client.authority_changed().expect("guarded").clone()))
                 }
-                None if client.pending.borrow().contains(tx) => Poll::Pending,
+                None if client.pending.borrow().contains(tx) => {
+                    // Nothing sends it, and nothing told where it stands.
+                    match client.unnamed(tx) {
+                        Some(error) if tier == DurabilityTier::Global => Poll::Ready(Err(error)),
+                        _ => Poll::Pending,
+                    }
+                }
                 // Not pending and no fate: a local no-op or pre-connection commit.
                 None => Poll::Ready(Ok(tx)),
             }
@@ -15427,7 +15520,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         queue.push_front(fate);
                     }
                 }
-                let Some(message) = queue.pop_front() else {
+                let Some(message) = queue.pop_front().or_else(|| inner.take_landed()) else {
                     break;
                 };
                 match message {
@@ -15457,6 +15550,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // A history version is listed once its transaction
                         // is known.
                         for (at, node, tx) in tx_ids {
+                            if let Some(client) = inner.client_mut().as_deref_mut() {
+                                client.lost.hear(tx_id(node, tx), at);
+                            }
                             inner.record_settled(node, tx, Some(at)).await?;
                         }
                         let images: Vec<Image> = images
@@ -16100,6 +16196,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 client.unreported_rejections.insert(tx, writer);
                             }
                             let released = client.pending.borrow_mut().remove(tx);
+                            client.lost.settled(&id);
                             client.fates.insert(tx, result);
                             if !relayed {
                                 client.pending.borrow_mut().settled_upstream += 1;
@@ -16494,16 +16591,31 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Each commit's large-value nodes go ahead of it. A commit whose
         // nodes must be fetched first waits, and so do those after it. One
         // made over an unanswered repair waits likewise, in the store that
-        // uploads to the authority (see `sync_reseal.rs`).
+        // uploads to the authority (see `sync_reseal.rs`). So does one whose
+        // nodes are gone, which is asked about (see `sync_lost.rs`).
         let mut pushes = Vec::with_capacity(commits.len());
         let mut behind_reseal = false;
+        let mut behind_lost = false;
         for commit in &commits {
             behind_reseal =
                 !inner.non_durable.get() && inner.client().expect("client").reseals.holds(commit);
             if behind_reseal {
                 break;
             }
-            match inner.pushes_for(commit).await {
+            // What the commit takes along, unless it waits.
+            let push = async {
+                Ok(match inner.pushes_for(commit).await? {
+                    lost::Push::Ready(hashes, batches) => Some((hashes, batches)),
+                    lost::Push::Fetching => None,
+                    lost::Push::Lost => {
+                        behind_lost = true;
+                        inner.ask_lost(commit).await?;
+                        None
+                    }
+                })
+            }
+            .await;
+            match push {
                 Ok(Some(push)) => pushes.push(push),
                 Ok(None) => break,
                 Err(error) => {
@@ -16518,6 +16630,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let mut client_guard = inner.client_mut().expect("client");
         let client = &mut *client_guard;
         client.port.queues.behind_reseal.set(behind_reseal);
+        client.port.queues.behind_lost.set(behind_lost);
         if !hold {
             client.port.queues.unsent.replace(waiting);
         }
@@ -16872,6 +16985,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 };
                 let replayed: Result<(), Error> = (async {
                     for op in ops.iter().filter(|op| shown(op)) {
+                        let under = op.row().is_some_and(|row| {
+                            baseline.iter().any(|((table, at, _), image)| {
+                                table == op.table()
+                                    && *at == row
+                                    && image.as_ref().is_some_and(|image| image.at.accepted())
+                            })
+                        });
+                        let Some(op) = &(if under {
+                            inner.over_accepted(op).await?
+                        } else {
+                            Some(op.clone())
+                        }) else {
+                            continue;
+                        };
                         let prepared =
                             inner.admit_stored_write(active_schema.clone(), op.clone())?;
                         match inner.apply(&prepared, tx, retention).await {
@@ -16926,6 +17053,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             })
             .await?;
+        }
+        for (row, _) in baseline.iter().filter(|(_, image)| image.is_none()) {
+            inner.hide_lost(row).await?;
         }
         let client = &mut *inner.client_mut().expect("client");
         client
@@ -23926,50 +24056,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             probe.next = None;
             table
         };
-        let query = Query::from(table.as_str()).limit(0);
-        let binding = BTreeMap::new();
-        let id = {
-            let client = &mut *inner.client_mut().expect("client");
-            let id = client.next_id;
-            client.next_id += 1;
-            client.answers.insert(id, None);
-            let connection = client.connection;
-            if let Some(probe) = client.position_probe.as_mut() {
-                probe.asking = Some((connection, id, table));
-            }
-            id
-        };
-        let since = inner
-            .register_once_read(
-                id,
-                &query,
-                &binding,
-                false,
-                &ReadViewSourceSpec::Current,
-                None,
-                None,
-            )
+        let id = inner
+            .read_once(Query::from(table.as_str()).limit(0), false)
             .await;
         let client = &mut *inner.client_mut().expect("client");
-        client
-            .port
-            .queues
-            .outbox
-            .borrow_mut()
-            .push(SyncMessage::Read {
-                id,
-                query: Box::new(query),
-                binding,
-                include_deleted: false,
-                tier: ReadTier::Remote,
-                wait: None,
-                view: Box::new(ReadViewSourceSpec::Current),
-                since,
-                span: ReadSpan::Once {
-                    at: None,
-                    mode: None,
-                },
-            });
+        let connection = client.connection;
+        if let Some(probe) = client.position_probe.as_mut() {
+            probe.asking = Some((connection, id, table));
+        }
         Ok(())
     }
 

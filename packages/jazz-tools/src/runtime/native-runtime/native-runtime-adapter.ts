@@ -4356,7 +4356,13 @@ export class NativeRuntimeAdapter implements Runtime {
         Promise.resolve(native).then((result) => result ?? new Uint8Array()),
         undefined,
         stop.signal,
-      );
+      ).catch((error: unknown) => {
+        // The code a write's own wait ends with: the server refused nothing.
+        if (nativeCoreErrorReason(error) !== "outcome_unknown") throw error;
+        throw Object.assign(new Error(errorMessage(error), { cause: error }), {
+          code: "outcome_unknown",
+        });
+      });
       wait.catch(() => undefined);
       const races: Promise<unknown>[] = [wait, aborted];
       if (failure) races.push(failure.promise);

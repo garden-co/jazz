@@ -512,6 +512,19 @@ Uploads are pipelined: no node waits for a fate before sending its next
 commit, and a writer's commits reach the authority in the order written
 (`INV-HIST-23`). The authority orders commits by arrival.
 
+A commit of its own whose large values the store wrote and no longer holds is
+not sent: an authority that lacks it would refuse it for good. The store reads
+the history of the rows it wrote instead. Where that names the commit, it
+settles at that position. A read that failed on the way says nothing and is
+made again on the next link. Otherwise the commit stays pending, and all
+commits after it wait with it (`INV-HIST-23`). The app is told once per open
+that the write's outcome is unknown (`outcome_unknown`), and a wait for it or a
+commit behind it to reach the authority ends with that error; neither counts as
+refused. A relay sends a session's commit with the large values it holds.
+Where the authority evicted a row (the user may not read it) and the row's
+newest pending version names a large value that is gone so, the store's reads
+leave the row out; the commit still counts as pending.
+
 A relay that receives a session's commit stores it as its own pending commit
 and uploads it under the session's id. It does not decide it (`INV-TX-23`).
 

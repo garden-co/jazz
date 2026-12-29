@@ -185,6 +185,8 @@ mod link_identities;
 mod local_first_first_load_gate;
 #[path = "../local_first_server_wait.rs"]
 mod local_first_server_wait;
+#[path = "../lost_large_values.rs"]
+mod lost_large_values;
 #[path = "../managed_storage.rs"]
 mod managed_storage;
 #[path = "../many_own_writes.rs"]

@@ -864,14 +864,17 @@ fn host_error(error: HostError) -> napi::Error {
 }
 
 /// napi-rs normally constructs a synchronous exception from just its code and
-/// message. Throw the completed JS object when a write needs its space field.
+/// message. Throw the completed JS object when a write needs its space field,
+/// or its reason says that its outcome is unknown.
 fn sync_host_error(env: &Env, error: HostError) -> napi::Error {
-    if matches!(&error, HostError::Engine(core) if core.space.is_some()) {
+    if matches!(&error, HostError::Engine(core)
+        if core.space.is_some() || core.reason == Some(jazz::db::Reason::OutcomeUnknown))
+    {
         let value = js_error_value(env.raw(), error);
         if unsafe { sys::napi_throw(env.raw(), value) } == sys::Status::napi_ok {
             return napi::Error::from_status(napi::Status::PendingException);
         }
-        return napi::Error::from_reason("could not throw the encryption refusal");
+        return napi::Error::from_reason("could not throw the refusal");
     }
     host_error(error)
 }
@@ -3749,6 +3752,7 @@ impl NapiDb {
     #[napi(js_name = "waitForSync")]
     pub fn wait_for_sync(
         &self,
+        env: &Env,
         tier: String,
         writer: Option<Uint8Array>,
     ) -> js::Result<Either<Uint8Array, PendingNativeRead>> {
@@ -3760,7 +3764,13 @@ impl NapiDb {
                 let wait = binding
                     .wait_for_sync_global(writer.as_deref())
                     .map_err(host_error)?;
-                read_or_pending(Box::pin(wait.map(|result| result.map(|()| Vec::new()))))
+                let wait = PendingNativeRead::new(Box::pin(
+                    wait.map(|result| result.map(|()| Vec::new())),
+                ));
+                match wait.poll_once().map_err(|err| sync_host_error(env, err))? {
+                    Some(bytes) => Ok(Either::A(bytes)),
+                    None => Ok(Either::B(wait)),
+                }
             }
         }
     }
