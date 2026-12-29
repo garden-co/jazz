@@ -73,8 +73,10 @@ while a tab of the previous deployment is open. What happens then depends on `lo
 - `"background"`: the new tab runs on the thin client, and moves to the local store once the other
   tab closes or reloads. Until then `snapshot.localFirst` is `false`, and
   `snapshot.localFirstUnavailable.error` is a `StoreHeldByAnotherTabError` (check with
-  `isStoreHeldByAnotherTabError`). The tab stores nothing on the device in the meantime, so changes
-  made offline are lost if it's closed before they've been sent.
+  `isStoreHeldByAnotherTabError`). The tab stores nothing on the device in the meantime: a change
+  made then that hasn't reached the server is lost if the tab is closed first, even if the tab has
+  moved to the local store since. Until the server has accepted it, `db.getSyncStatus().pendingUploads`
+  counts it and its `wait({ tier: "local" })` doesn't resolve.
 - `"now"`: after about 5 seconds the session's `status` is `"error"`, with a
   `StoreHeldByAnotherTabError`: ask the user to close or reload the app's other tabs. A session from a
   provider or `startJazzClient` starts by itself once they have. `createJazzClient` rejects with the
