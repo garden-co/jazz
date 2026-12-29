@@ -67,3 +67,23 @@ test "a transaction is mergeable" {
         assert titles(db, tasks().filter(done().eq(true)))? == "beside"
     }
 }
+
+test "a transaction that rolled back is over, not left open" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        // The block hands its transaction's id out in the error.
+        match try { let _done: () = db.transaction { tx => try {
+            assert tx.all(tasks())?.len() == 0
+            fail Error { kind: .Conflict, message: "the block gave up", detail: tx.id.clone() }
+        } }? } {
+            .Ok(_) => { assert false }
+            .Err(gave_up) => {
+                match try { call(db.handle, "all", read_args(tasks(), .Some(gave_up.detail.clone()))?)? } {
+                    .Ok(_) => { assert false }
+                    .Err(e) => { assert e.kind == .Refused; assert e.message.contains("is not open") }
+                }
+            }
+        }
+    }
+}

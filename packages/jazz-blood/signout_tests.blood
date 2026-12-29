@@ -98,3 +98,21 @@ test "forgetting the tokens leaves a waiting question what wakes it" {
     assert t.answers.len() == 1
     free_tokens(move t)
 }
+
+test "after a sign-out that Jazz refuses, requests reach the app again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        // Jazz refuses to sign out of an app without a user.
+        let (db, ctx) = open_with_tokens()?
+        defer db.close(0)?
+        match try { db.sign_out()? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Refused }
+        }
+        scope {
+            let question = fork { ask_at(ctx, .Expired) }
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Expired))
+            db.answer_token("new")
+            assert std.tasks.Task.join_ok(move question) is .Some(.Token { .. })
+        }
+    }
+}

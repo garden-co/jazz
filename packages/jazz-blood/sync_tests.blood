@@ -32,3 +32,29 @@ test "waiting for a server that doesn't answer ends after its limit" {
         assert ms_since(start) < 2_000
     }
 }
+
+/// The number of a new limit on calls. Jazz numbers them in order.
+fn next_limit(db: Db) -> u64 needs { Native } fails { Error, std.Malformed, std.Overflow } {
+    let limit: SyncCall = decode(call(db.handle, "callBegin", "{}")?)?
+    std.num.parse_u64(limit.call)?
+}
+
+test "waiting for the server leaves no limit behind in Jazz, whether it succeeds or fails" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        for writes in [false, true] {
+            // Without a server, waiting fails once there is a write.
+            if writes { let _ = call(db.handle, "insert", MILK)? }
+            let before = next_limit(db)?
+            assert (try { db.wait_for_sync(5_000)? } is .Err(_)) == writes
+            // The wait's own limit is the one between.
+            assert next_limit(db)? == before + 2
+            let _ = call(db.handle, "cancel", std.json.encode(SyncCall { call: "$before" }))?
+            match try { call(db.handle, "cancel", std.json.encode(SyncCall { call: "${before + 1}" }))? } {
+                .Ok(_) => { assert false }
+                .Err(e) => { assert e.kind == .Refused; assert e.message.contains("ended") }
+            }
+        }
+    }
+}
