@@ -55,7 +55,7 @@ test "a sign-out that fails leaves token requests as they were" {
     assert ask_at(t.ctx, .Refresh) is .Some(.Failed { .. })
     set_leaving(t, false)
     let _ = t.answers.send(.Some("late"))
-    t.state.with_mutex { mut s => s.waiting = 1 }
+    t.state.with_mutex { mut s => s.waiting = [0] }
     assert ask_at(t.ctx, .Refresh) is .Some(.Token { .. })
     free_tokens(move t)
 }

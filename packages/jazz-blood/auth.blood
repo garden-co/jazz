@@ -17,20 +17,25 @@ pub enum TokenReason {
 /// How long a token request waits for the app: a minute.
 const ANSWER_LIMIT_NS: u64 = 60_000_000_000
 
+/// One time Jazz asked for a token; no two have the same `id`.
+@derive(Copy)
+priv struct Question { id: u64, reason: TokenReason }
+
 /// What a bearer sign-in needs until the app is closed. A question goes to `asks`, and its token comes back in
 /// `answers`: `.None` ends one wait without a token, and closing `answers` ends them all.
 priv linear struct Tokens {
     /// Names the callback's box.
     ctx: u64
-    asks: std.sync.Channel<TokenReason>
+    asks: std.sync.Channel<Question>
     answers: std.sync.Channel<Option<str>>
     state: std.sync.Shared<std.sync.Mutex<TokenState>>
 }
 
 /// The callback's ends of the same, in a box that is freed only once `native_close` has returned.
 priv linear struct CallbackEnds {
-    asks: std.sync.Sink<TokenReason>
-    lapsed: std.sync.Receiver<TokenReason>
+    asks: std.sync.Sink<Question>
+    /// The other end of `asks`, to drop what no longer waits.
+    asked: std.sync.Receiver<Question>
     answers: std.sync.Receiver<Option<str>>
     state: std.sync.Shared<std.sync.Mutex<TokenState>>
     limit_ns: u64
@@ -43,8 +48,10 @@ priv struct TokenState {
     opening: bool
     /// Whether a sign-out runs, or has succeeded: no question waits meanwhile.
     leaving: bool
-    /// How many questions wait for an answer; Jazz can ask two at once.
-    waiting: u64
+    /// The questions that wait for an answer; Jazz can ask two at once.
+    waiting: Vec<u64>
+    /// The `id` of the newest question.
+    last_id: u64
 }
 
 /// A new device account's key, for `Auth.DeviceKey`. Keep it as a password.
@@ -62,12 +69,12 @@ priv fn open_bearer(config: str, token: str, limit_ns: u64 = ANSWER_LIMIT_NS) ->
 }
 
 priv fn new_tokens(token: str, limit_ns: u64) -> Tokens fails { Error } {
-    let asks: std.sync.Channel<TokenReason> = std.sync.Channel.unbounded()
+    let asks: std.sync.Channel<Question> = std.sync.Channel.unbounded()
     let answers: std.sync.Channel<Option<str>> = std.sync.Channel.unbounded()
-    let state = std.sync.Shared.new_mutex(TokenState { token: token.clone(), opening: true, leaving: false, waiting: 0 })
+    let state = std.sync.Shared.new_mutex(TokenState { token: token.clone(), opening: true, leaving: false, waiting: [], last_id: 0 })
     let ends = CallbackEnds {
         asks: asks.sink()
-        lapsed: asks.with_receiver { r => r.share() }
+        asked: asks.with_receiver { r => r.share() }
         answers: answers.with_receiver { r => r.share() }
         state: state.share()
         limit_ns
@@ -85,16 +92,20 @@ priv fn new_tokens(token: str, limit_ns: u64) -> Tokens fails { Error } {
 /// Only once no callback runs or will run.
 priv fn free_tokens(move t: Tokens) {
     let Tokens { ctx, asks, answers, state } = move t
-    match std.hot.try_box_into_inner<CallbackEnds>(ctx) { .Some(ends) => free_ends(move ends), .None => {} }
+    if lease_ends(ctx) is .Some(leased) {
+        let (lease, ends) = move leased
+        std.hot.box_retire(move lease)
+        free_ends(move ends)
+    }
     std.sync.Channel.release(move asks)
     std.sync.Channel.release(move answers)
     std.sync.Shared.release_mutex(move state)
 }
 
 priv fn free_ends(move e: CallbackEnds) {
-    let CallbackEnds { asks, lapsed, answers, state, limit_ns: _ } = move e
+    let CallbackEnds { asks, asked, answers, state, limit_ns: _ } = move e
     std.sync.Sink.release(move asks)
-    std.sync.Receiver.release(move lapsed)
+    std.sync.Receiver.release(move asked)
     std.sync.Receiver.release(move answers)
     std.sync.Shared.release_mutex(move state)
 }
@@ -108,7 +119,14 @@ priv fn stop_waiting(t: Tokens) { std.sync.Channel.close(t.answers) }
 pub fn Db.token_request(db: Db, timeout_ms: u64) -> Option<TokenReason> {
     if db.tokens is .Some(t) {
         let ns = std.num.min(timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000
-        match t.asks.recv_timeout(ns) { .Ok(reason) => .Some(reason), .Err(_) => .None }
+        let start = std.perf.now_ns()
+        loop {
+            let spent = std.num.min(std.perf.now_ns() - start, ns)
+            let .Ok(q) = t.asks.recv_timeout(ns - spent) else { return .None }
+            // One that lapsed, or was answered before the app took it, needs nothing more.
+            let waits = t.state.with_mutex { mut s => s.waiting.contains(q.id) }
+            if waits { return .Some(q.reason) }
+        }
     } else { .None }
 }
 
@@ -136,7 +154,7 @@ pub fn Db.sign_out(db: Db) needs { Native } fails { Error } {
 priv fn set_leaving(t: Tokens, leaving: bool) {
     t.state.with_mutex { mut s =>
         s.leaving = leaving
-        if leaving { for _ in 0..s.waiting { let _ = t.answers.send(.None) } }
+        if leaving { for _ in 0..s.waiting.len() { let _ = t.answers.send(.None) } }
     }
 }
 
@@ -144,27 +162,26 @@ priv fn set_leaving(t: Tokens, leaving: bool) {
 priv enum Answer { Token { text: str }, Failed { message: str } }
 
 priv fn ask(x: CallbackEnds, reason: TokenReason) -> Answer {
-    let now: Option<Answer> = x.state.with_mutex { mut s =>
-        if s.opening { return Option.Some(Answer.Token { text: s.token.clone() }) }
-        if s.leaving { return Option.Some(Answer.Failed { message: "the app is signing out" }) }
+    let asked: Result<u64, Answer> = x.state.with_mutex { mut s =>
+        if s.opening { return Result.Err(Answer.Token { text: s.token.clone() }) }
+        if s.leaving { return Result.Err(Answer.Failed { message: "the app is signing out" }) }
         // With no question waiting, an answer still here is for one that lapsed.
-        if s.waiting == 0 { while x.answers.try_recv().is_ok() {} }
-        s.waiting += 1
-        .None
+        if s.waiting.is_empty() { while x.answers.try_recv().is_ok() {} }
+        s.last_id += 1
+        s.waiting.push(s.last_id)
+        .Ok(s.last_id)
     }
-    if move now is .Some(a) { return a }
-    let _ = x.asks.send(reason)
+    let id = match move asked { .Ok(id) => id, .Err(answer) => return answer }
+    let _ = x.asks.send(Question { id, reason })
     let reply = x.answers.recv_timeout(x.limit_ns)
     x.state.with_mutex { mut s =>
-        s.waiting -= 1
+        s.waiting.retain { other => other != id }
+        // The app hears of a question only while it waits, so with none waiting, all that are still here are over.
+        if s.waiting.is_empty() { while x.asked.try_recv().is_ok() {} }
         match reply {
             .Ok(.Some(token)) => Answer.Token { text: token }
             .Ok(.None) => Answer.Failed { message: "the app is signing out" }
-            .Err(.Timeout) => {
-                // The app hears of a question only while it waits.
-                let _ = x.lapsed.try_recv()
-                Answer.Failed { message: "the app gave no token in time" }
-            }
+            .Err(.Timeout) => Answer.Failed { message: "the app gave no token in time" }
             // While the app closes, its last writes may still need a token.
             .Err(.Closed) if reason == .Renew || reason == .Connect => Answer.Token { text: s.token.clone() }
             .Err(.Closed) => Answer.Failed { message: "the app is closing" }
@@ -172,13 +189,32 @@ priv fn ask(x: CallbackEnds, reason: TokenReason) -> Answer {
     }
 }
 
+/// How long to wait before trying a box that another thread holds again: 10 microseconds.
+const BOX_RETRY_NS: u64 = 10_000
+
+/// Takes the ends out of the box at `ctx`, which must be given back or freed at once; `.None` when the box is gone.
+/// A box is lent to one thread at a time. The others wait here, and only for as long as it takes to copy the ends.
+priv fn lease_ends(ctx: u64) -> Option<(std.hot.BoxLease<CallbackEnds>, CallbackEnds)> {
+    loop {
+        match std.hot.try_box_lease<CallbackEnds>(ctx, std.hot.box_key<CallbackEnds>()) {
+            .Claimed(leased) => return .Some(move leased)
+            .Invalid => return .None
+            .Busy => {
+                let never = std.sync.WaitFlag.new()
+                let _ = never.wait_timeout(BOX_RETRY_NS)
+                std.sync.WaitFlag.close(move never)
+            }
+        }
+    }
+}
+
 /// Asks through the ends boxed at `ctx`; `.None` when they are gone.
 priv fn ask_at(ctx: u64, reason: TokenReason) -> Option<Answer> {
-    // The box is lent to one thread at a time, so it is let go before the wait.
-    let ends = std.hot.try_with_box(ctx) { e: CallbackEnds =>
-        CallbackEnds { asks: e.asks.share(), lapsed: e.lapsed.share(), answers: e.answers.share(), state: e.state.share(), limit_ns: e.limit_ns }
-    }
-    let .Some(ends) = ends else { return .None }
+    let .Some(leased) = lease_ends(ctx) else { return .None }
+    let (lease, e) = move leased
+    let ends = CallbackEnds { asks: e.asks.share(), asked: e.asked.share(), answers: e.answers.share(), state: e.state.share(), limit_ns: e.limit_ns }
+    // Other threads need the box, so it is let go before the wait.
+    std.hot.box_restore(move lease, move e)
     let reply = ask(ends, reason)
     free_ends(move ends)
     .Some(reply)
