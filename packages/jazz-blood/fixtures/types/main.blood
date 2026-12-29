@@ -52,10 +52,11 @@ fn run() needs { jazz.Native } fails { jazz.Error } {
 
     let zero = 0.0f64
     let bad = sample("bad")?
-    bad.score = zero / zero
+    // In a nullable column it would be stored as null and say nothing.
+    bad.maybe_score = .Some(zero / zero)
     match try { let _ = jazzapp.samples.insert(db, bad)? } {
         .Ok(_) => check(false, "a NaN is refused")?
-        .Err(e) => check(e.message.contains("samples.score"), "a NaN is refused by name")?
+        .Err(e) => check(e.message.contains("samples.maybeScore"), "a NaN is refused by name")?
     }
     check(db.all(jazzapp.samples.query())?.len() == 2, "a refused insert stores nothing")?
 }
