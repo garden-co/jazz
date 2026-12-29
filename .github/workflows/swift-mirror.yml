@@ -119,7 +119,9 @@ jobs:
   slices:
     name: libjazz_ffi (${{ matrix.target }})
     needs: resolve
-    runs-on: blacksmith-6vcpu-macos-15
+    # Pull requests build on GitHub's own machines, free for public repositories
+    # and slower. What a release ships is built on Blacksmith's, as before.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-6vcpu-macos-15' }}
     timeout-minutes: 60
     # id-token: the S3 sccache tier (granted by release-artifacts.yml; a
     # pull request from a trusted author gets the reader role).
@@ -213,11 +215,13 @@ jobs:
         if: always()
         run: sccache --stop-server || true
       # Without the S3 tier, the disk cache goes to the Actions cache: from
-      # main, or when nothing was restored. Saved after a failed build too.
+      # main, or when nothing was restored. Saved after a failed build too. Not
+      # from a pull request: none restores it, and it would crowd GitHub's cache.
       - name: Save sccache
         if: >-
           ${{
             always() &&
+            github.event_name != 'pull_request' &&
             steps.sccache.outputs.s3 != 'true' &&
             steps.sccache.outputs.fallback-hit != 'true' &&
             (github.ref == 'refs/heads/main' || steps.sccache.outputs.fallback-matched == '')
