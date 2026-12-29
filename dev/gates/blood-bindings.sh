@@ -128,7 +128,7 @@ done < <(git ls-files 'crates/jazz-codegen/tests/**/jazz_app.blood')
 repo="${work}/repo" outside="${work}/outside"
 mkdir -p "${repo}" "${outside}/vendor/lib"
 git ls-files -z --cached --others --exclude-standard packages/jazz-blood |
-  xargs -0 cp --parents -t "${repo}"
+  xargs -0 sh -c 'for f; do [ ! -e "$f" ] || cp --parents "$f" "$0" || exit 1; done' "${repo}"
 git -C "${repo}" init -q
 git -C "${repo}" add -A
 git -C "${repo}" -c user.name=gate -c user.email=gate@localhost -c commit.gpgsign=false commit -qm runtime
