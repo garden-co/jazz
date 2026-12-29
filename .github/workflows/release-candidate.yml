@@ -5,7 +5,7 @@ run-name: ${{ inputs.probe-tag != '' && format('Cloud RC probe only, {0}', input
 
 # The release candidate gate: from a commit to a go/no-go verdict, verifying
 # the artifacts release-artifacts.yml built for that commit (after every merge
-# to main and release) instead of rebuilding them. If no run of the commit
+# to release) instead of rebuilding them. If no run of the commit
 # exists, it builds them here first; one still running is waited for.
 #
 # Gates, all in parallel once the artifacts exist:

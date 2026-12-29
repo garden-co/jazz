@@ -41,7 +41,7 @@ const allowedInheritedCiJazzEnv = new Set(ALLOWED_INHERITED_CI_JAZZ_ENV);
 export const ciPartitionJobs = Object.freeze({
   lint: "lint",
   "rust-workspace": "test-rust-workspace",
-  "rust-binding-encryption": "test-wasm-durable-object",
+  "rust-binding-encryption": "test-binding-encryption",
   "rust-core-plain": "test-storage-compat",
   "rust-differential": "test-storage-compat",
   "storage-compat": "test-storage-compat",
@@ -66,6 +66,7 @@ export const ciPartitionJobs = Object.freeze({
   "kotlin-android": "test-kotlin-android",
   "kotlin-android-emulator": "test-kotlin-android-emulator",
   "text-merge-changes": "text-merge-changes",
+  "nightly-suite-changes": "text-merge-changes",
   "text-merge-corpus-macos": "test-text-merge-corpus-macos",
   "text-merge-corpus-windows": "test-text-merge-corpus-windows",
   "warm-native-builds": "warm-native-builds",
@@ -438,8 +439,8 @@ export const ciPartitions = Object.freeze({
   ]),
   // The encryption tests of the two bindings and jazz-e2ee's vectors on wasm32.
   // They build without sccache and share nothing with rust-workspace's build,
-  // so they run on test-wasm-durable-object's runner, which finishes early,
-  // rather than after the workspace tests on the slowest Rust job.
+  // so they run in a job of their own rather than after the workspace tests on
+  // the slowest Rust job.
   "rust-binding-encryption": Object.freeze([
     command("jazz-napi encryption tests", "bash", [
       "-lc",
@@ -668,6 +669,11 @@ export const ciPartitions = Object.freeze({
   // macOS and Windows corpus jobs run only then (never failing open).
   "text-merge-changes": Object.freeze([
     command("text merge change detection", "node", ["dev/gates/text-merge-changed.mjs"]),
+  ]),
+  // Which of the suites that otherwise run nightly this merge group must run
+  // now, because it changes their own code (never failing open).
+  "nightly-suite-changes": Object.freeze([
+    command("nightly suite change detection", "node", ["dev/gates/nightly-suites.mjs"]),
   ]),
   // The text merge must give the same bytes on every platform (E2EE §5.7):
   // jazz-text and its frozen conformance corpus, natively on macOS and on

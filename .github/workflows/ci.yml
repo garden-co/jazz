@@ -187,7 +187,10 @@ jobs:
   # first-parent chain (dev/ci/full-suite-coverage.sh). A PR head no green full
   # run covered carries no `full-suite` status, so a ruleset requiring it blocks
   # that merge. A new push to a covered PR moves its head off the covered SHA
-  # and so voids coverage.
+  # and so voids coverage. A merge group skips the suites that run nightly
+  # (nightly-tests.yml) unless it changes their code; the status then names
+  # them. It gates merges only: the nightly keeps its own `nightly` status, and
+  # release runs every suite itself.
   #
   # Only runs that tested a head together with main post it: merge-group/*
   # pushes (cut on main), pushes to main and release themselves, and PRs into
@@ -226,6 +229,7 @@ jobs:
           IS_GROUP: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/merge-group/') }}
           REF_NAME: ${{ github.ref_name }}
           TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SKIPPED: ${{ needs.trusted.outputs.skipped }}
         run: |
           set -euo pipefail
           if [ "${IS_GROUP}" = true ]; then
@@ -242,12 +246,15 @@ jobs:
             description="Full suite passed on this commit"
             covered="${HEAD_SHA}"
           fi
+          if [ -n "${SKIPPED}" ]; then
+            description="${description/Full suite/Merge suite}; nightly only: ${SKIPPED}"
+          fi
           for sha in ${covered}; do
             echo "full-suite success on ${sha}"
             gh api --method POST "repos/${REPO}/statuses/${sha}" \
               -f state=success \
               -f context=full-suite \
-              -f description="${description}" \
+              -f description="${description:0:140}" \
               -f target_url="${TARGET_URL}" > /dev/null
           done
 
