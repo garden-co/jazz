@@ -198,7 +198,7 @@ fn predecessor_rejected() -> Error {
     Error::with_reason(
         ErrorCode::WriteRejected,
         Reason::PredecessorRejected,
-        "the write was built on a write the authority rejected",
+        "the write was built on a write the authority rejected or does not know",
     )
 }
 
@@ -383,7 +383,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     match local {
                         Some(tx) => BuiltOn::Commit { node: me, tx },
                         None => match self.settled(node, tx).await? {
-                            Some(Some(at)) if at.accepted() => BuiltOn::Seq(at.seq),
+                            // The session was shipped the commit's own
+                            // version, before the upstream decided it: it
+                            // never saw what was accepted before it, which
+                            // the seq it landed at would claim.
+                            Some(Some(at)) if at.accepted() => {
+                                let on = BuiltOn::Commit { node, tx };
+                                out.push((op, WireBase { on, ..base }));
+                                continue;
+                            }
                             // Another session's refusal: why it was refused
                             // is not this session's to learn.
                             Some(None) => return Err(predecessor_rejected()),
@@ -411,7 +419,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                                 tx: id.time.0,
                             }
                         }
-                        (false, Some(Some(at))) if at.accepted() => BuiltOn::Seq(at.seq),
+                        (false, Some(Some(at))) if at.accepted() => {
+                            let (node, tx) = self.settled_writer(tx, at).await?;
+                            BuiltOn::Commit { node, tx }
+                        }
                         (false, Some(Some(_))) => BuiltOn::Commit { node: me, tx },
                         // This relay's commit may carry another
                         // session's write: name no cause.
@@ -442,6 +453,31 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             out.push((op, WireBase { on, ..base }));
         }
         Ok(out)
+    }
+
+    /// The id this relay's commit `tx` went up under, once it settled at
+    /// `at`: the session's whose commit it carried, or its own.
+    async fn settled_writer(&self, tx: u64, at: Pos) -> Result<([u8; 16], u64), Error> {
+        let me = self.identity.node.as_bytes().to_vec();
+        let carried = self
+            .conn
+            .cached_row(
+                "SELECT n.node, t.tx FROM _jazz_transactions AS t JOIN _jazz_nodes AS n ON n.n = t.n \
+                 WHERE t.t = ?1 AND n.node <> ?2",
+                crate::storage::params![at.t(), me],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        Ok(match carried {
+            Some((node, tx)) => (
+                (node.try_into())
+                    .map_err(|_| crate::format::unsupported("bad node in _jazz_nodes"))?,
+                tx as u64,
+            ),
+            None => (*self.identity.node.as_bytes(), tx),
+        })
     }
 
     /// Refuse bases SPEC 8.2 does not allow: each travels on the commit's
