@@ -3943,3 +3943,128 @@ fn access_lost_and_regained_after_a_shared_snapshot_leaves_a_later_read_whole() 
         "the result a fresh snapshot read returns"
     );
 }
+
+/// Alice holds a window and is away for `changes` changes: the first
+/// message of her window is deleted, she writes one herself, and the rest
+/// are other people's messages and memberships. Her window ends on the
+/// server's, with `shipped_rows` sent.
+fn a_window_returns_after(changes: u32, shipped_rows: usize) {
+    let server = seeded(20);
+    let client = open(1, alice());
+    let (upstream, _) = reconnect(&server, &client);
+    let query = window(0, 10);
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    let held = window_ids(&client, &query, None);
+    assert_eq!(held.len(), 10);
+    assert!(client.detach_connection(&upstream));
+
+    block_on(server.delete("messages", held[0], Default::default())).unwrap();
+    let as_system = |row| jazz::db::InsertOptions {
+        row_id: Some(row),
+        identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+        ..Default::default()
+    };
+    for n in 2..changes {
+        let room = ("room", Value::Uuid(id(1, 1).0));
+        let (table, row, last) = if n % 2 == 0 {
+            ("messages", id(3, 10_000 + n), ("body", "hello"))
+        } else {
+            ("memberships", id(2, 10_000 + n), ("member", "bob"))
+        };
+        let values = cells(&[room, (last.0, Value::String(last.1.into()))]);
+        block_on(server.insert(table, values, as_system(row))).unwrap();
+    }
+    let own = block_on(client.insert(
+        "messages",
+        cells(&[
+            ("room", Value::Uuid(id(1, 0).0)),
+            ("body", Value::String("a".into())),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid();
+    assert_eq!(window_ids(&client, &query, None)[0], own);
+
+    let (_upstream, shipped) = reconnect(&server, &client);
+    pump(&server, &client);
+    let now = window_ids(&client, &query, None);
+    assert_eq!(now, window_ids(&server, &query, Some(alice())));
+    assert_eq!(now[0], own, "her own message stays");
+    assert!(!now.contains(&held[0]), "the deleted message left");
+    assert_eq!(*shipped.borrow(), shipped_rows);
+}
+
+/// Up to 5,000 changes, a returning window is sent only what changed in it.
+#[test]
+fn a_window_returning_within_the_limit_is_sent_its_changes() {
+    a_window_returns_after(5_000, 2);
+}
+
+/// Past 5,000 changes, a returning window is sent whole.
+#[test]
+fn a_window_returning_past_the_limit_is_sent_whole() {
+    a_window_returns_after(5_001, 10);
+}
+
+/// An app may name a table `past`: messages read through it still resume.
+#[test]
+fn a_read_through_a_table_named_past_resumes() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("past")
+                    .column("room", ColumnType::Text)
+                    .column("member", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq("member", &ME))),
+            )
+            .table(
+                TableSchemaBuilder::new("messages")
+                    .column("room", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(exists(
+                        "past",
+                        vec![outer_eq("room", "room"), session_eq("member", &ME)],
+                    ))),
+            )
+            .build(),
+    );
+    let open = |node: u8, author| {
+        let node = NodeUuid::from_bytes([node; 16]);
+        DbConfig::new(schema.clone(), DbIdentity { node, author })
+    };
+    let server = block_on(Db::open_history_complete(open(0, AuthorSubject::SYSTEM))).unwrap();
+    let client = block_on(Db::open(open(1, alice()))).unwrap();
+    let text = |value: &str| Value::String(value.into());
+    let insert = |table: &str, values| {
+        let identity = jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM);
+        let options = jazz::db::InsertOptions {
+            identity,
+            ..Default::default()
+        };
+        block_on(server.insert(table, values, options)).unwrap();
+    };
+    insert(
+        "past",
+        cells(&[("room", text("a")), ("member", text(&subject()))]),
+    );
+    for _ in 0..5 {
+        insert("messages", cells(&[("room", text("a"))]));
+    }
+    let (upstream, _) = reconnect(&server, &client);
+    let messages = client.prepare_query(&Query::from("messages")).unwrap();
+    let _stream = block_on(client.subscribe(&messages, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, None).len(), 5);
+    assert!(client.detach_connection(&upstream));
+
+    insert(
+        "past",
+        cells(&[("room", text("b")), ("member", text("bob"))]),
+    );
+    insert("messages", cells(&[("room", text("a"))]));
+    let (_upstream, shipped) = reconnect(&server, &client);
+    assert_eq!(ids(&client, None).len(), 6);
+    assert!(*shipped.borrow() < 5, "the messages she holds stay unsent");
+}
