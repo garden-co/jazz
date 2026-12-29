@@ -12,6 +12,7 @@ test "signing out ends a waiting request at once, and the user is signed out" {
         let start = std.sys.Clock.now()
         db.sign_out()?
         assert ms_since(start) < 1_000
+        if db.tokens is .Some(t) { assert holds_no_token(t) }
         assert db.token_request(1_500)? is .None
         match try { session(db)? } {
             .Ok(_) => { assert false }
@@ -57,5 +58,43 @@ test "a sign-out that fails leaves token requests as they were" {
     let _ = t.answers.send(.Some("late"))
     t.state.with_mutex { mut s => s.waiting = [0] }
     assert ask_at(t.ctx, .Refresh) is .Some(.Token { .. })
+    free_tokens(move t)
+}
+
+fn holds_no_token(t: Tokens) -> bool {
+    let kept = t.state.with_mutex { mut s => s.token.clone() }
+    kept == "" && t.answers.len() == 0
+}
+
+/// An app without a user whose `Db` holds a bearer's tokens, and the `ctx` to ask through.
+fn open_with_tokens() -> (Db, u64) needs { Native, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let local = open_local(fixture()?)?
+    let handle = local.handle
+    free_without_app(move local)
+    let (stand_in, ctx) = without_app()?
+    let Db { handle: _, tokens } = move stand_in
+    (Db { handle, tokens: move tokens }, ctx)
+}
+
+test "after signing out no token stays in memory, and a question fails" {
+    provide { std.sys.Host, Native } {
+        let (db, ctx) = open_with_tokens()?
+        defer db.close(0)?
+        // Closed already, the app has no one signed in, so signing out succeeds.
+        let _ = call(db.handle, "close", "{}")?
+        if db.tokens is .Some(t) { let _ = t.answers.send(.Some("late")) }
+        db.sign_out()?
+        db.answer_token("later")
+        if db.tokens is .Some(t) { assert holds_no_token(t) }
+        assert ask_at(ctx, .Renew) is .Some(.Failed { .. })
+    }
+}
+
+test "forgetting the tokens leaves a waiting question what wakes it" {
+    let t = new_tokens("held", 5_000_000_000)?
+    t.state.with_mutex { mut s => s.opening = false; s.waiting = [0] }
+    set_leaving(t, true)
+    forget_tokens(t)
+    assert t.answers.len() == 1
     free_tokens(move t)
 }

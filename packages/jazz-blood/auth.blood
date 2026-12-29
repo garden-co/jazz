@@ -138,10 +138,12 @@ pub fn Db.token_request(db: Db, timeout_ms: u64) -> Option<TokenReason> fails { 
 }
 
 /// Gives Jazz the user's current token. With no request waiting, such as after one has lapsed, it only becomes the
-/// last token, which the app closes with; the next request still comes.
+/// last token, which the app closes with; the next request still comes. After signing out it does nothing.
 pub fn Db.answer_token(db: Db, token: str) {
     if db.tokens is .Some(t) {
         t.state.with_mutex { mut s =>
+            // The app is one task, so here it isn't signing out but has signed out.
+            if s.leaving { return }
             s.token = token.clone()
             if !s.waiting.is_empty() { let _ = t.answers.send(.Some(token.clone())) }
         }
@@ -158,6 +160,16 @@ pub fn Db.sign_out(db: Db) needs { Native } fails { Error } {
     if try { call(db.handle, "signOut", "{}")? } is .Err(e) && e.kind != .Closed {
         if db.tokens is .Some(t) { set_leaving(t, false) }
         fail e
+    }
+    if db.tokens is .Some(t) { forget_tokens(t) }
+}
+
+/// Keeps no token in memory once the user has signed out. Any later question fails without one.
+priv fn forget_tokens(t: Tokens) {
+    t.state.with_mutex { mut s =>
+        s.token = ""
+        // A question that waits still needs what `set_leaving` sent to wake it.
+        if s.waiting.is_empty() { while t.answers.try_recv().is_ok() {} }
     }
 }
 
