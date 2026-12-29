@@ -3,7 +3,8 @@
 ///     todo add <title> | done <id> | list | clear | watch
 ///
 /// Set JAZZ_APP_ID and JAZZ_URL, and either TODO_DEVICE_KEY (`todo key` makes one) or TODO_TOKEN_FILE,
-/// a file in which your sign-in keeps the user's current token. Removing that file signs the user out.
+/// a file in which your sign-in keeps the user's current token. Removing that file signs the user out,
+/// and with TODO_TOKEN_FILE set the device key is never used instead.
 namespace todo
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -88,7 +89,13 @@ fn watch_step(db: jazz.Db, live: jazz.Live<jazzapp.Todo>) -> bool
 fn config() -> jazz.Config needs { std.sys.Env, std.sys.Fs } fails { jazz.Error } {
     let auth: jazz.Auth = match token()? {
         .Some(current) => .Bearer { token: current }
-        .None => .DeviceKey { key: setting("TODO_DEVICE_KEY")? }
+        .None => {
+            // An app that signs in with tokens must not turn into the device account once signed out.
+            if std.sys.Env.var("TODO_TOKEN_FILE") is .Some(path) {
+                fail jazz.Error { kind: .NoUser, message: "you are signed out: there is no $path" }
+            }
+            .DeviceKey { key: setting("TODO_DEVICE_KEY")? }
+        }
     }
     jazz.Config {
         app_id: setting("JAZZ_APP_ID")?

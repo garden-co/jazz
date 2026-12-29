@@ -54,15 +54,18 @@ fn settings(name: str) -> Vec<str> needs { std.sys.Env } fails { jazz.Error } {
     [setting("JAZZ_APP_ID")?, setting("JAZZ_URL")?, "${setting("JAZZ_DATA_DIR")?}/$name"]
 }
 
-test "an empty token file is an error, and only a missing one means signed out" {
+test "with a token file, only a token signs in: never the device key" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("TODO_TOKEN_FILE", "/token")
+        std.sys.Env.Test.set("TODO_DEVICE_KEY", "a key")
         assert token()? is .None
+        match try { config()? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "you are signed out: there is no /token"
+        }
 
         std.sys.write_text("/token", "")?
         assert try { token()? } is .Err(_)
-        // Nor does it fall back to the device key.
-        std.sys.Env.Test.set("TODO_DEVICE_KEY", "a key")
         match try { config()? } {
             .Ok(_) => assert false
             .Err(e) => assert e.message == "/token is empty"
