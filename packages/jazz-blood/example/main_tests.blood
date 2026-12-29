@@ -143,6 +143,21 @@ test "a bearer token signs in, and watch shows a change" {
     }
 }
 
+@tag("relay") @timeout(ms: 15_000)
+test "watch shows the first device's to-do in an empty folder" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("watch")?
+        provide { std.sys.Env.Test } {
+            let id = add_first(set)?
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-second")
+            watch_command()
+            let db = jazzapp.open(config()?)?
+            defer db.close(0)?
+            assert db.one(jazzapp.todos.query(), tier: .Local)? is .Some(row) && row.id == id
+        }
+    }
+}
+
 @tag("relay")
 test "list shows a to-do from another device on the first run" {
     provide { std.sys.Host, jazz.Native } {

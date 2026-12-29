@@ -175,6 +175,8 @@ compile_apps() {
   # Locking fetches the dependency, which BLOOD_OFFLINE refuses.
   (cd "${outside}" && env -u BLOOD_OFFLINE blood pkg lock && blood build todo.main -o "${work}/todo") || return 1
   "${work}/todo" key >/dev/null || return 1
+  if "${work}/todo" unknown 2>"${work}/todo.err"; then echo "todo accepted an unknown command" >&2; return 1; fi
+  grep -q '^todo:' "${work}/todo.err" || return 1
   echo "blood-bindings: an app with the runtime as a Git dependency builds and starts"
   (cd "${types}" && blood build app.main -o "${work}/types-run") || return 1
   "${work}/types-run" || return 1
