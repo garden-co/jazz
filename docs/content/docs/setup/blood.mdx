@@ -125,7 +125,16 @@ Set `app_id` to your backend's app id: the `appId` you give `remote({ url, appId
 
 `auth` says how the user signs in: with a token from your own sign-in (`.Bearer`), or with a device
 account (`.DeviceKey`). `jazz.generate_device_key()` makes a device key. Your app stores it: keep it
-like a password, and use the same one on every start.
+like a password, and use the same one on every start. A device key lets you open the app offline
+even in a new folder.
+
+<Callout title="Opening offline with a bearer">
+  If your backend is unreachable, a JWT bearer token can open the user's existing store in
+  `data_dir` if the same issuer and subject signed in there before. Jazz queues writes locally and
+  waits for your backend to confirm the same account before it syncs. If the backend refuses the
+  token or names a different account, Jazz signs the user out and keeps the writes in the original
+  account's store for its next sign-in. An opaque token or a first sign-in needs the backend.
+</Callout>
 
 The `main.blood` snippets below come from the [to-do example](https://github.com/garden-co/jazz/tree/main/packages/jazz-blood/example),
 where you'll find the complete source, including the functions these snippets call. Wrap calls to Jazz
