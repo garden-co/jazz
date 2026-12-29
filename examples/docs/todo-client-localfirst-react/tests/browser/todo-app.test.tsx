@@ -1,4 +1,5 @@
 import { todoCrudTest } from "../../../../testing/todo-app-scenarios.js";
+import { appReady } from "../../../../testing/app-ready.js";
 /**
  * E2E browser tests for the React todo app.
  *
@@ -98,11 +99,7 @@ describe("React Todo App E2E", () => {
     });
 
     // Wait for JazzProvider to initialize and TodoList to render
-    await waitFor(
-      () => el.querySelector("#todo-list") !== null,
-      5000,
-      "App should render the todo list",
-    );
+    await appReady(el, "#todo-list");
 
     return el;
   }

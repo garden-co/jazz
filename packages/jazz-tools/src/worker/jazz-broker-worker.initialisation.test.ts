@@ -3349,6 +3349,42 @@ describe("broker worker context initialization", () => {
     await initialized;
   });
 
+  it("lets a tab that was offline before it joined repeat that only until a tab has chosen", async () => {
+    const initOptions = { ...options("repeated-offline"), serverUrl: "ws://server.test" };
+    const alice = await connect(initOptions, "alice-tab");
+    await initializeFollower(alice.port, 1);
+    const runtime = mocks.runtimes[0]!;
+    const state = (port: typeof alice.port) =>
+      port.waitForEvent((event) => event.type === "transport-state");
+    const done = (port: typeof alice.port, id: number) =>
+      port.waitForEvent((event) => event.type === "result" && event.id === id);
+
+    // Nobody has chosen on this worker yet: the repeated call counts.
+    alice.port.emitMessage({ type: "disconnect", id: 2, repeat: true });
+    expect(await state(alice.port)).toMatchObject({ explicitlyDisconnected: true });
+    await done(alice.port, 2);
+    alice.port.emitMessage({ type: "reconnect", id: 3, authJson: TAB_AUTH, sessionClaims: {} });
+    expect(await state(alice.port)).toMatchObject({ explicitlyDisconnected: false });
+    await done(alice.port, 3);
+
+    // Bob joins, and hears that the store is online again before he can ask.
+    const bob = await connect(initOptions, "bob-tab");
+    const told = state(bob.port);
+    await initializeFollower(bob.port, 1);
+    expect(await told).toMatchObject({ explicitlyDisconnected: false });
+    runtime.disconnect.mockClear();
+    bob.port.emitMessage({ type: "disconnect", id: 2, repeat: true });
+    expect(await state(bob.port)).toMatchObject({ explicitlyDisconnected: false });
+    await done(bob.port, 2);
+    expect(runtime.disconnect).not.toHaveBeenCalled();
+
+    // What he asks for now counts.
+    bob.port.emitMessage({ type: "disconnect", id: 3 });
+    expect(await state(alice.port)).toMatchObject({ explicitlyDisconnected: true });
+    await done(bob.port, 3);
+    expect(runtime.disconnect).toHaveBeenCalledOnce();
+  });
+
   // A runtime's link callbacks, and its link state as the worker reads it.
   function linkControls(runtime: (typeof mocks.runtimes)[number]) {
     const linkChanged = runtime.onRemoteLinkStateChange.mock.calls[0]?.[0] as () => void;

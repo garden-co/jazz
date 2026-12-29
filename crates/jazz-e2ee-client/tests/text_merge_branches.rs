@@ -727,6 +727,43 @@ fn a_frozen_cut_reads_one_value_across_resolutions() {
     }
 }
 
+/// Contract (`INV-E2EE-MERGE-3`, frozen base): an editor who changes the
+/// title in the draft over a capture, offline, still reads the body's
+/// effective value, which the unsettled first copy carries from main's
+/// version at the cut: main's newest, or one main has moved past.
+///
+/// ```text
+///   device 0, 1 (main) ── concurrent bodies ──► mark      capture
+///   main ── (moves on: a later title) ─►
+///   device 0 (draft over the capture) ── title, not synced: reads the merge
+/// ```
+#[test]
+fn an_unsettled_first_copy_over_a_cut_reads_main_s_effective_value() {
+    for moves_on in [false, true] {
+        let net = Net::new();
+        let row = net.insert("a b c");
+        net.concurrent((0, 1), View::Main, row, "a B c", "a b C");
+        net.capture();
+        if moves_on {
+            net.write(0, View::Main, row, "title", "later");
+            net.sync_all();
+        }
+        net.write(0, View::Frozen, row, "title", "draft title");
+        let read = || net.read(0, View::Frozen, row);
+        assert_eq!(
+            read().as_deref(),
+            Some("a B C"),
+            "offline, main moves on {moves_on}"
+        );
+        net.sync_all();
+        assert_eq!(
+            read().as_deref(),
+            Some("a B C"),
+            "settled, main moves on {moves_on}"
+        );
+    }
+}
+
 // ---- who resolves ----
 
 /// Contract (§5.7, "Inherited cells"; R20): a session that may update the
