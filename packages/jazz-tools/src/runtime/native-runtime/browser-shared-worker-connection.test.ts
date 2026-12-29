@@ -1274,6 +1274,33 @@ function stubUnloadableSharedWorker(failAfterMs: number | null | Array<number | 
 }
 
 describe("broker worker that never starts", () => {
+  it.each(["every time", "the first time"])(
+    "asks only once when the worker can't be created %s",
+    async (when) => {
+      vi.useFakeTimers();
+      let created = 0;
+      vi.stubGlobal(
+        "SharedWorker",
+        class {
+          readonly port = new DelayedLeasePort(0);
+          constructor() {
+            created += 1;
+            if (created === 1 || when === "every time") throw new Error("blocked worker URL");
+          }
+        },
+      );
+      const rejected = expect(
+        SharedBrowserForegroundNodeLease.acquire({
+          dbName: `uncreatable-worker-root-${when}`,
+          storageOwner: "owner",
+        }),
+      ).rejects.toThrow("blocked worker URL");
+      await vi.advanceTimersByTimeAsync(10_000);
+      await rejected;
+      expect(created).toBe(1);
+    },
+  );
+
   it("rejects the foreground lease as soon as the worker script fails to load", async () => {
     vi.useFakeTimers();
     const { ports } = stubUnloadableSharedWorker(5);
