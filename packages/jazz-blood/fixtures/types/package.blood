@@ -1,0 +1,3 @@
+// A program over the bindings the generator writes for this folder's jazz.app.json, which the gate runs. Its
+// own package, so that building `jazz` leaves it out.
+Package { name: "types" }
