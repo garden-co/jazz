@@ -2094,9 +2094,13 @@ fn order_of(seed: u64, steps: usize, discards: bool, tabs: bool, unseen: bool) -
         let told = device.told.take().into_iter();
         repairs.extend(told.filter(|told| matches!(told, Report::RowUnreadableToOthers { .. })));
     };
+    // How long each step takes comes from the seed, by a generator of its own:
+    // the steps themselves stay as they were.
+    let mut pace = Random(seed.wrapping_mul(0xd134_2543_de82_ef95) | 1);
     for step in 0..steps {
+        let took = [0, 100, 700, 2_000, 5_000, 30_000][pace.below(6)];
         for seat in &seats {
-            (seat.device().client).advance_settle_clock(std::time::Duration::from_millis(100));
+            (seat.device().client).advance_settle_clock(std::time::Duration::from_millis(took));
         }
         if step == joins {
             seats[0].device().add(project, seats[2].device());
