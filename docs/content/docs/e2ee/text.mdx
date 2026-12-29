@@ -33,7 +33,59 @@ didn't see, pass the value the editor started from as `editedFrom`, as for any t
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-text-edit-ts
 </include>
 
-The [text field](/docs/writing/text#connecting-an-editor) and ProseMirror helpers work unchanged.
+The [text field](/docs/writing/text#connecting-an-editor) and ProseMirror helpers work with encrypted
+text too. Until the fix is out, save what they report with the helper below.
+
+### Save one edit at a time
+
+When several people edit the same encrypted text, words can be lost without an error. It happens when
+another person's edit arrives between the `update` and the end of its transaction. We're working on
+a fix. Until then, follow both rules:
+
+- **Put only the `update` in the transaction.** Read what you need before it starts, and don't wait
+  for anything else inside it. To change other columns together with the text, set them in the same
+  `update`. If you write them first, in a separate `update` in the same transaction, someone else's
+  words can get lost.
+- **Make one save at a time,** and wait until the server has it before you make the next.
+
+This helper does the second part for you. It also works for text that isn't encrypted, on the
+local-first client:
+
+<include cwd lang="ts" meta='title="text-saver.ts"'>
+  ../examples/docs/e2ee-ts/src/text-saver.ts#e2ee-text-saver-ts
+</include>
+
+<include cwd lang="ts">
+  ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-text-saver-use-ts
+</include>
+
+What this means for your app:
+
+- **While a save waits,** the user can go on typing. The helper collects the text and saves it next.
+  Changes from other people show once everything typed is saved. On a slow connection, that may not
+  happen until the user pauses.
+- **Offline,** the wait lasts until the device is back online. Nothing is lost while the app stays
+  open.
+- **If the app closes during the wait,** text typed after the waiting save is lost, unless you pass
+  `keep` to store a draft on the device. **Jazz doesn't encrypt that draft.** In `localStorage`, for
+  example, it is plain text. Encrypt it yourself, or leave `keep` out if that isn't acceptable. If the
+  app closes in the middle of a save while someone else is editing the same text, a few words can
+  appear twice once the draft is saved.
+- **Before someone types in a new row,** wait until the row is stored on the device:
+  `await insert.wait({ tier: "local" })`. The row first needs the space's key, and on a slow
+  connection that can take seconds in a new space or shortly after the app opens. If the app closes
+  before that, the row and its text are lost, even with `keep`. If the wait fails with `key-pending`,
+  create the row again; on a very slow connection this can take several tries.
+- **A text nobody has written yet can be `null`,** if the column is optional or was added later. Give
+  the helper `page.body ?? ""`, as `start` and in `delivered`. Without the helper, save with
+  `editedFrom: ""`. If you leave `editedFrom` out, the save can replace what someone else has just
+  written.
+- **A save can be refused,** for example with `merge-pending` while the device still fetches earlier
+  versions. The text stays in the editor, but it's only saved with the next change or `retry()`. Call
+  `retry()` a second later, as the example does, and also after you reopen the app with a draft. The
+  helper then saves from the right `editedFrom`; saving the text again in another way can double
+  words. If the refusals go on, for example because the user may no longer edit the text, wait longer
+  each time and show the error.
 
 ## How merges work when the text is encrypted
 
