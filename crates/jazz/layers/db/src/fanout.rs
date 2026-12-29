@@ -3588,6 +3588,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // Members that joined while the group waited saw no rows: they
         // open on the current ones (the deltas above went to the others).
         group.open_waiting(&rows);
+        group.opened = true;
         // Order keys that are not shown may have moved even when no row
         // did: read them again with the rows.
         group.rows = rows;

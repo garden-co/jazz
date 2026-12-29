@@ -1160,6 +1160,17 @@ impl<'a> Ctx<'a> {
         format!("?{}", self.params.len())
     }
 
+    /// Drops the values bound last that `sql` names nowhere. A comparison
+    /// with a claim the session lacks compiles to `0`, and the literal it was
+    /// bound with stays in `params`. SQLite counts a statement's parameters up
+    /// to the highest it names, so such a literal bound last is one too many,
+    /// and the statement is refused.
+    pub(crate) fn drop_unnamed(sql: &str, params: &mut Vec<Sql>) {
+        while !params.is_empty() && !sql.contains(&format!("?{}", params.len())) {
+            params.pop();
+        }
+    }
+
     fn value_term(&mut self, value: &Value) -> Result<Term, Error> {
         Ok(match to_sql(value)? {
             None => Term::NaN,
@@ -2021,6 +2032,7 @@ impl<'a> Ctx<'a> {
             and(&wheres),
             order.join(", ")
         );
+        Self::drop_unnamed(&sql, &mut self.params);
         Ok(Compiled {
             sql,
             partial: Vec::new(),
@@ -2483,6 +2495,7 @@ impl<'a> Ctx<'a> {
                 }
             }
         };
+        Self::drop_unnamed(&sql, &mut self.params);
         let schema = self.schema;
         let mut compiled = Compiled {
             sql,

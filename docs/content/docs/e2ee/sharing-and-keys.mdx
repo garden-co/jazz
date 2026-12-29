@@ -324,10 +324,17 @@ rotated tries again the next time it starts.
   space, and unwrap it.
 </Callout>
 
-A removed member keeps everything they could already read, and the old key. The server stops
-sending them rows, and they don't get the new key. Until every device has the new key, some
-writes still use the old one: writes made offline, and writes from a device that hasn't heard of
-the rotation yet. The removed member can read those if they get hold of them.
+A removed member keeps everything they could already read, and the old key. They don't get the
+new key.
+
+Until every device has the new key, some writes still use the old one: writes made offline, and
+writes from a device that hasn't heard of the rotation or hasn't received the new key yet. This is
+expected. Each device switches to the new key once it has received it. An upload that has already
+started finishes under the old key.
+
+The server sends rows only to accounts that may read them. If only members may read the space's
+rows, the removed member doesn't get these writes. If they got hold of them another way, they could
+read them.
 
 To delete your own rows in the same transaction as the membership, use
 `db.serializableTransaction`. Read the member rows with the filter from

@@ -2648,6 +2648,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 physical: RefCell::new(Rc::new(physical)),
                 deferred_ddl: RefCell::new(deferred),
                 admitted_types: RefCell::default(),
+                opened_ms: (config.clock.as_ref())
+                    .map_or_else(shard::wall_clock_ms, |clock| clock()),
                 clock: config
                     .clock
                     .unwrap_or_else(|| Box::new(shard::wall_clock_ms)),
@@ -10687,8 +10689,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     .get(&(table.stored.clone(), row, base_key.clone()))
                     .copied(),
                 Some(snapshot) => {
+                    // The version the copy itself takes ([`Self::copy_on_write`]):
+                    // the base's current one when the cut sees it.
                     let cut = self.resolve_snapshot(snapshot).await?;
-                    self.version_at(&table.stored, row, &base_key, &cut)
+                    self.existing_at(&table.stored, row, &base_key, Some(&cut))
                         .await?
                         .filter(|(at, _)| at.accepted())
                         .map(|(at, _)| sync::Built::Seq(at.seq))
@@ -13219,6 +13223,8 @@ struct Store<
     /// of `admitted`.
     admitted_types: RefCell<AdmittedTypes>,
     clock: Box<dyn Fn() -> u64>,
+    /// When this store was opened, by `clock`.
+    opened_ms: u64,
     resumes_after: Cell<Option<u64>>,
     /// Its clock and holds as a shard ([`shard`]); inert unsharded.
     shard: RefCell<shard::ShardState>,

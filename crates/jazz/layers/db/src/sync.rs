@@ -3417,6 +3417,8 @@ pub(crate) struct Client {
     refused: Vec<SyncMessage>,
     /// The versions pending commits were made under (see `counting.rs`).
     pub(super) pending_versions: super::counting::KnownPendingVersions,
+    /// The version the current link's `Join` declared.
+    joined: Option<crate::ids::SchemaVersionId>,
     /// Commits the relay this non-durable replica writes through holds
     /// in its store, their fate still to come ([`SyncMessage::Stored`]).
     stored: HashSet<u64>,
@@ -3495,6 +3497,9 @@ pub(crate) struct Client {
     /// Each with the version of it this store must also hold, if any: an
     /// own commit's, which it could not install (0 for none).
     whole: HashMap<WholeRow, u64>,
+    /// The rows an answer listed that this store lacked, asked for on the
+    /// connection they are kept with: once each, whatever the answer was.
+    lacked: (u64, HashSet<WholeRow>),
     /// By one-shot request id, the rows its answer left out though this
     /// store's view of the read admits them by rows the answer does not
     /// ship, asked for whole instead of evicted ([`admits_by_other_rows`]):
@@ -3527,6 +3532,7 @@ pub(crate) struct Relayed {
     /// The session's commit clock (see [`Order`]).
     clock: u64,
     bases: Vec<(usize, WireBase)>,
+    named: Vec<Named>,
     /// Set when this relay lacks what the commit was built on, so it is
     /// stored and uploaded without being applied here (see [`Unapplied`]).
     unapplied: Option<Unapplied>,
@@ -3539,9 +3545,54 @@ pub(crate) struct Relayed {
 struct Unapplied {
     /// The rows it writes, which no version stored here names.
     rows: Vec<RowKey>,
-    /// Each op's chunked cells sent as edits, and its access proof, as the
-    /// session sent them: this relay lacks the version they name.
-    carried: Vec<(Vec<CellDelta>, Option<AccessProof>)>,
+}
+
+/// An op's chunked cells sent as edits, and its access proof, as a session
+/// sent them. Its writer pushed no node of the version they name.
+struct Named {
+    deltas: Vec<CellDelta>,
+    proof: Option<AccessProof>,
+}
+
+impl Named {
+    fn of(ops: &[WireOp]) -> Vec<Self> {
+        ops.iter()
+            .map(|op| Self {
+                deltas: op.deltas.clone(),
+                proof: op.access_proof.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether the op names a version.
+    fn is_any(&self) -> bool {
+        self.proof.is_some() || !self.deltas.is_empty()
+    }
+
+    /// `op`, whose chunked cells are whole, as the session sent it.
+    fn restore(self, op: &mut WireOp) {
+        for delta in &self.deltas {
+            if let Some(cell) = tree_cells_mut(op).and_then(|cells| cells.get_mut(&delta.column)) {
+                *large_delta::unwrap(cell).0 = Value::Nullable(None);
+            }
+        }
+        op.deltas = self.deltas;
+        op.access_proof = self.proof;
+    }
+}
+
+/// The cells of `op` that may hold chunked values, without an upsert's
+/// created ones.
+fn tree_cells_mut(op: &mut WireOp) -> Option<&mut BTreeMap<String, Value>> {
+    match &mut op.write {
+        WireWrite::Insert { cells, .. }
+        | WireWrite::Update { cells, .. }
+        | WireWrite::Upsert { cells, .. }
+        | WireWrite::Restore {
+            cells: Some(cells), ..
+        } => Some(cells),
+        _ => None,
+    }
 }
 
 /// A session's commit a relay uploads: (session, the commit's id, the rows
@@ -10418,8 +10469,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Whether this store lacks a version `ops` need to apply: any of a row
-    /// their writer built on, or the one their chunked edits or access proof
-    /// name.
+    /// their writer built on, a pending commit's it has not applied, or the
+    /// one their chunked edits or access proof name.
     async fn lacks_bases(
         &self,
         schema: &crate::values::Schema,
@@ -10430,14 +10481,61 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let table = schema.stored_table(op.table())?;
             if !op.bases.is_empty() {
                 let held = self.current_versions(table, row).await?;
-                if (op.bases.iter()).any(|base| !held.iter().any(|(key, _)| *key == base.key)) {
-                    return Ok(true);
+                for base in &op.bases {
+                    if !held.iter().any(|(key, _)| *key == base.key)
+                        || (self.awaits_unapplied(table, row, &base.key)).await?
+                    {
+                        return Ok(true);
+                    }
                 }
             }
             let named = (op.deltas.iter().map(|d| (&d.key, d.delta.seq)))
                 .chain(op.access_proof.iter().map(|proof| (&proof.key, proof.seq)));
             for (key, seq) in named {
                 if (self.version_image(table, row, key, Pos::at(seq)).await?).is_none() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a pending commit wrote the row and was not applied here (see
+    /// [`Unapplied`]). One that was left a version here, current or not.
+    async fn awaits_unapplied(&self, table: &str, row: RowUuid, key: &[u8]) -> Result<bool, Error> {
+        let row_key = (table.to_owned(), row, key.to_vec());
+        let unnamed: Vec<u64> = match self.client() {
+            Some(client) => {
+                let pending = client.pending.borrow();
+                let writes = pending.by_row.get(&row_key).into_iter().flatten();
+                let unnamed = |tx: &u64| pending.get(*tx).is_some_and(|p| p.expected.is_none());
+                writes.copied().filter(unnamed).collect()
+            }
+            None => Vec::new(),
+        };
+        for tx in unnamed {
+            let written = self.own_rank(tx);
+            if (self.ranked_image(table, row, key, written).await?).is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `ops` insert a row this store holds, in a commit made before
+    /// it opened: an earlier relay may have uploaded it, and the row be its
+    /// own. Only the authority knows its commits.
+    async fn may_have_landed(&self, ops: &[WireOp], clock: u64) -> Result<bool, Error> {
+        if crate::db::shard::hlc_ms(clock) > self.opened_ms {
+            return Ok(false);
+        }
+        for op in ops {
+            if !matches!(op.write, WireWrite::Insert { .. }) {
+                continue;
+            }
+            for (table, row, key) in self.named_rows(std::slice::from_ref(op))? {
+                let held = self.current_versions(&table, row).await?;
+                if held.iter().any(|(at, _)| *at == key) {
                     return Ok(true);
                 }
             }
@@ -10481,6 +10579,50 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         Ok(rows.into_iter().collect())
+    }
+
+    /// Whether a chunked value `op` carries as a tree has nodes that are
+    /// neither here nor under the version it names as its access proof.
+    async fn lacks_nodes(&self, op: &WireOp) -> Result<bool, Error> {
+        fn large(value: &Value) -> Option<&jazz_types::large_values::LargeValueRef> {
+            match value {
+                Value::Large(value) => Some(value),
+                Value::Nullable(Some(inner)) => large(inner),
+                _ => None,
+            }
+        }
+        let cells = match &op.write {
+            WireWrite::Insert { cells, .. }
+            | WireWrite::Update { cells, .. }
+            | WireWrite::Upsert { cells, .. }
+            | WireWrite::Restore {
+                cells: Some(cells), ..
+            } => cells,
+            _ => return Ok(false),
+        };
+        let values: Vec<_> = cells.values().filter_map(large).collect();
+        if values.is_empty() {
+            return Ok(false);
+        }
+        let named = match (&op.access_proof, wire_row(op)) {
+            (Some(proof), Some(row)) => {
+                match self
+                    .held_version(op.table(), row, &proof.key, proof.seq)
+                    .await?
+                {
+                    Some(image) => self.large_roots(op.table(), &image).await?,
+                    None => BTreeSet::new(),
+                }
+            }
+            _ => BTreeSet::new(),
+        };
+        for value in values {
+            let nodes = crate::large::to_push(&self.conn, &self.chunks, value, &named, false);
+            if nodes.await?.is_err() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn persist_pending(
@@ -11171,8 +11313,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
-    /// Whether `node` is one `identity` writes as (see [`Store::claim_node`]),
-    /// without claiming it.
+    /// Whether `identity` may commit as `node` (see [`Store::claim_node`]),
+    /// without claiming it: the node is its own, or one it takes over by
+    /// committing as it.
     async fn writes_as(&self, node: [u8; 16], identity: &AuthorSubject) -> Result<bool, Error> {
         let author = self.author_code(&author_key(identity)).await?;
         match self
@@ -11184,7 +11327,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await
         {
-            Ok(owner) => Ok(owner == Some(author)),
+            Ok(Some(owner)) if owner != author => self.takes_over_from(owner, identity).await,
+            Ok(owner) => Ok(owner.is_some()),
             Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
             Err(error) => Err(storage(error)),
         }
@@ -12147,12 +12291,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 conditions.push(format!("(v._state & {STATE_DELETED}) = 0"));
             }
             // Driven from the candidates: each searches the rows as of the
-            // cut by its key.
+            // cut by its key. The limit is bound last: a comparison with a
+            // claim the session lacks is false and leaves its value unused,
+            // and SQLite takes none past the last one a statement names.
+            ctx.params.push(Sql::Integer(1));
             let sql = format!(
                 "SELECT 1 FROM ({}) AS k WHERE EXISTS (SELECT 1 FROM {source} AS v WHERE {}) \
-                 LIMIT 1",
+                 LIMIT ?{}",
                 candidates.join(" UNION ALL "),
-                conditions.join(" AND ")
+                conditions.join(" AND "),
+                ctx.params.len()
             );
             if ctx.fits_otherwise(sql.len()) {
                 writes = written_since;
@@ -12658,7 +12806,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let expected = self.expected_rows(tx, &ops, &rows, &over).await?;
             let expected = (expected.len() == rows.len()).then_some(expected);
             // Refused here, connected or not, as a rejected fate.
-            let misread = self.misread_pending(&client.pending_versions.entries, tx, &ops);
+            let misread = self.misread_pending(
+                &client.pending_versions.entries,
+                tx,
+                &ops,
+                self.owner_version.get(),
+                &self.owner(),
+            );
             client.pending.borrow_mut().push(Pending {
                 tx,
                 clock,
@@ -12941,6 +13095,7 @@ impl Client {
             local_fates: HashSet::new(),
             refused: Vec::new(),
             pending_versions: Default::default(),
+            joined: None,
             stored: HashSet::new(),
             baselines: HashMap::new(),
             known: 0,
@@ -12966,6 +13121,7 @@ impl Client {
             catalogued: false,
             context: None,
             whole: HashMap::new(),
+            lacked: Default::default(),
             owed: HashMap::new(),
             deferred: VecDeque::new(),
             releasing: None,
@@ -13113,7 +13269,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             });
             (port, resubscribe)
         };
-        let version = *inner.owner_version.get().as_bytes();
+        let joined = inner.joined_version();
+        let version = *joined.as_bytes();
         // The versions whose names this store keeps and whose schema it
         // holds: the server sends those it stores otherwise, or it has and
         // this store lacks. One only an earlier process admitted is sent
@@ -13129,6 +13286,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         inner.clear_unavailable();
         let reask = {
             let client = &mut *inner.client_mut().expect("client");
+            client.joined = Some(joined);
             client
                 .port
                 .queues
@@ -13306,6 +13464,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// admits here and the answer leaves out is asked for whole instead of
     /// evicted. The server ships it as it is, or its eviction. Returns the
     /// rows asked for.
+    ///
+    /// Asks for the rows `listed` names that this store lacks
+    /// ([`Store::ask_lacking`]); no read waits for them.
     #[allow(clippy::too_many_arguments)]
     async fn evict_unanswered(
         &self,
@@ -13325,7 +13486,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(Vec::new());
         };
         let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
-        let (table, head, base) = {
+        let (table, head, base, default) = {
             let schema = active_schema.clone();
             let table = schema.table(&prepared.query.table)?;
             let (head, base) = match &read.view {
@@ -13338,7 +13499,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ),
                 _ => (None, None),
             };
-            (table.stored.clone(), head, base)
+            // The answer names no branch: without a view a row it lists may be
+            // on any, and is asked for on the default one, if there is one.
+            let default = table.selector_key(&BranchSelector::default()).ok();
+            (table.stored.clone(), head, base, default)
         };
         let mut previous = Vec::new();
         loop {
@@ -13349,6 +13513,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 Err(error) if crate::large::is_missing(&error) => return Ok(Vec::new()),
                 rows => rows?,
             };
+            if previous.is_empty() {
+                let shown: HashSet<[u8; 16]> =
+                    rows.iter().map(|row| *row.id.0.as_bytes()).collect();
+                let keys: Vec<Vec<u8>> = match &head {
+                    Some(head) => std::iter::once(head).chain(&base).cloned().collect(),
+                    None => default.iter().cloned().collect(),
+                };
+                let lacking = listed.difference(&shown);
+                inner
+                    .ask_lacking(&table, &keys, head.is_none(), lacking)
+                    .await?;
+            }
             let mut stale: Vec<RowUuid> = rows
                 .into_iter()
                 .filter(|row| row.union_arm.is_none() && !listed.contains(row.id.0.as_bytes()))
@@ -13779,9 +13955,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         #[cfg(feature = "e2ee-client")]
         let own_commit = relayed.is_none();
         let mut unapplied = None;
+        let mut named = Vec::new();
         let (bases, id, clock) = match relayed {
             Some(relayed) => {
                 unapplied = relayed.unapplied;
+                named = relayed.named;
                 (
                     relayed.bases,
                     tx_id(relayed.origin.0, relayed.origin.1),
@@ -13814,14 +13992,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 })?;
                 op.bases.push(base);
             }
-            match unapplied {
-                Some(unapplied) => {
-                    for (op, (deltas, proof)) in wire.iter_mut().zip(unapplied.carried) {
-                        op.deltas = deltas;
-                        op.access_proof = proof;
+            if applied {
+                let whole = (!named.is_empty()).then(|| wire.clone());
+                inner.commit_deltas(wire, &rows, &settled_images).await?;
+                // The nodes of the version its writer named are not all here:
+                // the authority has them, under that version.
+                for (index, (whole, named)) in whole.into_iter().flatten().zip(named).enumerate() {
+                    let op = &mut wire[index];
+                    if named.is_any() && inner.lacks_nodes(op).await? {
+                        *op = whole;
+                        named.restore(op);
                     }
                 }
-                None => inner.commit_deltas(wire, &rows, &settled_images).await?,
+            } else {
+                for (op, named) in wire.iter_mut().zip(named) {
+                    named.restore(op);
+                }
             }
         }
         // Each written row as this replica now holds it: the authority
@@ -16475,7 +16661,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let client = inner.client().expect("client");
             !client.catalogued && !client.port.queues.unsent.borrow().is_empty()
         };
-        let hold = awaiting_catalogue && inner.namespace().await?.is_some();
+        let keeps = {
+            let client = inner.client().expect("client");
+            let features = client
+                .port
+                .transport
+                .borrow()
+                .as_ref()
+                .map_or(crate::wire::FEATURE_NONE, |transport| {
+                    transport.borrow().features()
+                });
+            inner.keeps_unsent(&client, features)
+        };
+        let hold = keeps || awaiting_catalogue && inner.namespace().await?.is_some();
         let mut commits = if hold {
             Vec::new()
         } else {
@@ -16897,7 +17095,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 };
                                 let at = image.at;
                                 inner.drop_row(table, *row, key, at, false).await?;
-                                inner.apply(&prepared, tx, retention).await.map(drop)
+                                inner.apply(&prepared, tx, retention).await?;
+                                // Theirs stays beneath as history, as under an
+                                // update: `baselines` does not outlive a restart,
+                                // and the server does not ship it again.
+                                inner.put_image(image, true).await
                             }
                             other => other.map(drop),
                         }?;
@@ -17240,9 +17442,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             }
             // An answer whose left-out rows are owed whole is served once
-            // they arrived.
-            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)))
-                && !client.owes(fetch.upstream);
+            // they arrived. One that covers a commit of the session whose
+            // fate is still held (see [`HeldFate`]) goes with that fate:
+            // told first, the session would leave its own write out of a
+            // Remote read as still pending.
+            let answered = match client.answers.get(&fetch.upstream) {
+                Some(Some(Ok((through, ..)))) => !client
+                    .held_fates
+                    .iter()
+                    .any(|held| held.session == index && held.at <= through.seq),
+                Some(Some(Err(_))) => true,
+                _ => false,
+            } && !client.owes(fetch.upstream);
             let given_up =
                 !fetch.strict && (!can_wait || fetch.until.is_some_and(|until| now >= until));
             if fetch.session != index || !answered && !given_up {
@@ -17648,6 +17859,106 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         })
     }
 
+    /// Whether this store was opened without tables: by a host that uploads
+    /// or wipes what it holds and doesn't know its app's schema.
+    fn opened_without_tables(&self) -> bool {
+        self.owner().jazz.tables.is_empty()
+    }
+
+    /// The versions this store holds besides its own, in admission order.
+    fn other_versions(&self) -> Vec<crate::ids::SchemaVersionId> {
+        let own = self.owner_version.get();
+        self.names()
+            .in_order()
+            .into_iter()
+            .map(|(version, _)| version)
+            .filter(|version| *version != own)
+            .collect()
+    }
+
+    /// The schema version this store joins its upstream under: its own. No
+    /// server deployed the version of a store opened without tables, and it
+    /// writes nothing under it: it joins under the one its newest unsent
+    /// commit was made under, which the server then reads it by, or under
+    /// the latest it holds where none is recorded.
+    fn joined_version(&self) -> crate::ids::SchemaVersionId {
+        let own = self.owner_version.get();
+        if !self.opened_without_tables() {
+            return own;
+        }
+        let held = self.other_versions();
+        self.client()
+            .and_then(|client| {
+                let newest = client.pending.borrow().iter().map(|p| p.tx).max()?;
+                Self::version_written(&client.pending_versions.entries, newest)
+            })
+            .filter(|version| held.contains(version))
+            .or(held.last().copied())
+            .unwrap_or(own)
+    }
+
+    /// Whether this link's server would misread a number that a pending
+    /// commit of a store opened without tables updates (see
+    /// [`Store::misread_pending`]), or can't tell how to read it.
+    fn misreads_unsent(&self, client: &Client) -> bool {
+        let Some(joined) = client.joined else {
+            return true;
+        };
+        let Some(read_by) = self.governed(joined) else {
+            return client.pending.borrow().iter().next().is_some();
+        };
+        let versions = &client.pending_versions.entries;
+        client.pending.borrow().iter().any(|pending| {
+            self.misread_pending(versions, pending.tx, &pending.ops, joined, &read_by)
+                .is_some()
+                || self.updates_unread_number(&pending.ops, &read_by)
+        })
+    }
+
+    /// Whether an encrypted app made a pending commit of this store, opened
+    /// without tables: only encryption hooks can tell whether such a commit
+    /// must wait for its key, and they need the app's tables. A version keeps
+    /// Jazz's system tables once an earlier one added them. Where no version
+    /// is recorded for a commit, any held one may have made it.
+    fn unsent_of_encrypted_app(&self, client: &Client) -> bool {
+        let names = self.names();
+        let encrypted: Vec<_> = names
+            .in_order()
+            .into_iter()
+            .filter(|(_, names)| {
+                let mut tables = names.tables.keys();
+                tables.any(|table| jazz_model::schema::is_system_table(table))
+            })
+            .map(|(version, _)| version)
+            .collect();
+        let versions = &client.pending_versions.entries;
+        !encrypted.is_empty()
+            && client.pending.borrow().iter().any(|pending| {
+                Self::version_written(versions, pending.tx)
+                    .is_none_or(|version| encrypted.contains(&version))
+            })
+    }
+
+    /// Whether this store, opened without tables, keeps its unsent commits
+    /// for now. A commit doesn't tell its server which version wrote it, and one of a
+    /// version the server lacks would be refused for good (INV-SYNC-52): all
+    /// wait until this link's server has confirmed every version held here.
+    /// They wait likewise on a link that can't merge encrypted text, as no
+    /// schema says here which columns are encrypted, while its server would
+    /// misread one of them, and for good if an encrypted app made one.
+    fn keeps_unsent(&self, client: &Client, features: crate::wire::WireFeatures) -> bool {
+        self.opened_without_tables()
+            && (!client.catalogued
+                || client.unadmitted
+                || features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE == 0
+                || self
+                    .other_versions()
+                    .iter()
+                    .any(|version| !self.names().confirmed(version))
+                || self.unsent_of_encrypted_app(client)
+                || self.misreads_unsent(client))
+    }
+
     /// Whether this store admitted schema `version`.
     fn deployed(&self, version: crate::ids::SchemaVersionId) -> bool {
         version == self.owner_version.get() || self.admitted().iter().any(|(id, _)| *id == version)
@@ -18005,6 +18316,43 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .push(SyncMessage::ResendWhole { rows: asked });
         }
         Ok(())
+    }
+
+    /// Ask for the rows of `table` an answer listed that this store lacks on
+    /// every branch of `keys`, though the upstream counts them as held: one
+    /// was lost here. With `any`, a copy on another branch will do, unless
+    /// deleted. The upstream ships each as it is, or its eviction. Not one a
+    /// pending write touches, and each once per connection.
+    async fn ask_lacking(
+        &self,
+        table: &str,
+        keys: &[Vec<u8>],
+        any: bool,
+        rows: impl Iterator<Item = &[u8; 16]>,
+    ) -> Result<(), Error> {
+        let mut lacking = Vec::new();
+        for id in rows {
+            let row = (table.to_owned(), RowUuid::from_bytes(*id), Vec::new());
+            if keys.is_empty() || self.pending_on_row(&row) {
+                continue;
+            }
+            let held = self
+                .images_where(table, false, "id = ?1", &[&id.to_vec()])
+                .await?;
+            let holds = |image: &Image| any && !image.deleted || keys.contains(&image.key);
+            if !held.iter().any(holds) {
+                lacking.extend(keys.iter().map(|key| (table.to_owned(), *id, key.clone())));
+            }
+        }
+        if !lacking.is_empty() {
+            let client = &mut *self.client_mut().expect("client");
+            if client.lacked.0 != client.connection {
+                client.lacked = (client.connection, HashSet::new());
+            }
+            let asked = &mut client.lacked.1;
+            lacking.retain(|row| !client.whole.contains_key(row) && asked.insert(row.clone()));
+        }
+        self.ask_whole_all(&lacking).await
     }
 
     async fn ask_whole(&self, (table, id, key): WholeRow, seq: u64) -> Result<(), Error> {
@@ -22501,13 +22849,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 // Only a session of this relay's own identity,
                                 // whose upload the authority checks as that
                                 // same identity. For any other, a row it lacks
-                                // refuses the commit here.
+                                // or has already refuses the commit here.
                                 let applied = !self.is_client()
                                     || identity != self.inner.identity.author
-                                    || !(self.inner.without_overlay())
-                                        .lacks_bases(&db.operation_schema(), &ops)
-                                        .await
-                                        .map_err(|error| (error, Vec::new()))?;
+                                    || (async {
+                                        let inner = self.inner.without_overlay();
+                                        let schema = db.operation_schema();
+                                        Ok(!inner.lacks_bases(&schema, &ops).await?
+                                            && !inner.may_have_landed(&ops, clock).await?)
+                                    })
+                                    .await
+                                    .map_err(|error| (error, Vec::new()))?;
+                                let named = if self.is_client() {
+                                    Named::of(&ops)
+                                } else {
+                                    Vec::new()
+                                };
                                 let (ops, roots) = if applied {
                                     let (ops, mut roots) = db
                                         .resolve_deltas(policy, ops)
@@ -22541,6 +22898,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         &retention,
                                         false,
                                         applied,
+                                        named,
                                     )
                                     .await
                                 })
@@ -23213,6 +23571,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 &retention,
                 true,
                 true,
+                Vec::new(),
             )
             .await
         })
@@ -23238,6 +23597,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         retention: &BTreeSet<String>,
         trial: bool,
         applied: bool,
+        named: Vec<Named>,
     ) -> Result<(Vec<RowKey>, Vec<Echoable>), (Error, Vec<RowKey>)> {
         let active_schema = self.operation_schema();
         // A clock past what this store counts (its own plus the offset
@@ -23257,11 +23617,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         } else {
             let rows =
                 (self.inner.without_overlay().named_rows(&ops)).map_err(|e| (e, Vec::new()))?;
-            let carried = ops
-                .iter()
-                .map(|op| (op.deltas.clone(), op.access_proof.clone()))
-                .collect();
-            Some(Unapplied { rows, carried })
+            Some(Unapplied { rows })
         };
         let ops: Vec<StagedOp> = match ops.into_iter().map(from_wire).collect::<Result<_, _>>() {
             Ok(ops) => ops,
@@ -23598,6 +23954,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // written row was built on (INV-TX-20), checked where it lands.
         let serializable = matches!(kind, WireKind::Serializable { .. });
         let mut merged = HashSet::new();
+        let mut copies = Vec::new();
         let landed_unit = conn
             .db_scope_then("upload", async || {
                 let inner = self.inner.without_overlay();
@@ -23620,6 +23977,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
+                    if !relay {
+                        copies = inner.copies_over_edits().await?;
+                    }
                     for op in prepared.iter().filter(|_| applied) {
                         let written = inner
                             .apply_as(op, who.clone(), seq, None, Some(retention))
@@ -23711,6 +24071,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 origin: id,
                                 clock,
                                 bases,
+                                named,
                                 unapplied,
                             }),
                             None,
@@ -23722,7 +24083,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if !relay {
                         let inner = self.inner.without_overlay();
                         inner
-                            .record_bases(&prepared, &by_row, &built, seq, &rows)
+                            .record_bases(&prepared, &by_row, (&built, &copies), seq, &rows)
                             .await?;
                         inner.record_as_sent(seq, id.0, &built, &rows).await?;
                     }
