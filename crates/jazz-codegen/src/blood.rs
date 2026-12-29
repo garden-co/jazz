@@ -326,6 +326,11 @@ impl<'a> Writer<'a> {
         name: &str,
         what: &str,
     ) -> Result<(), CodegenError> {
+        if variants.is_empty() {
+            return Err(CodegenError::unsupported(format!(
+                "Reading {what}, whose enum has no values, is not supported in Blood bindings yet"
+            )));
+        }
         let mut values: Vec<(String, &str)> = Vec::new();
         for value in variants {
             let of = format!("value `{value}` of {what}");

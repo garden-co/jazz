@@ -551,6 +551,19 @@ fn blood_refuses_a_column_named_self_only_where_it_names_an_enum() {
     }
 }
 
+/// Blood has no enum without variants.
+#[test]
+fn blood_refuses_an_enum_without_values() {
+    for ty in [r#"{ "enum": [] }"#, r#"{ "array": { "enum": [] } }"#] {
+        assert_eq!(
+            blood_refusal(&app_of(&format!(
+                r#""notes": {{ "columns": {{ "level": {ty} }} }}"#
+            ))),
+            "Reading column `notes.level`, whose enum has no values, is not supported in Blood bindings yet"
+        );
+    }
+}
+
 /// Every float an insert or an update writes is checked first, and refused
 /// by the column's authored name.
 #[test]
