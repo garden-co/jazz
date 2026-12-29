@@ -1,0 +1,102 @@
+/// The to-do program as a user runs it, against the server and relay the gate starts.
+namespace todo
+
+/// Runs one command and returns what it printed.
+fn todo(words: Vec<str>) -> str
+    needs { jazz.Native, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs }
+    fails { jazz.Error, std.sys.IoError, std.Malformed }
+{
+    std.sys.Env.Test.clear_args()
+    for word in words { std.sys.Env.Test.push_arg(word) }
+    provide { std.sys.Stdio.Capture } {
+        run()?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+/// Signs in with `key` set to `value`, then adds, watches, finishes and clears a to-do.
+fn round_trip(key: str, value: str) needs { jazz.Native, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs }
+    fails { jazz.Error, std.sys.IoError, std.Malformed }
+{
+    std.sys.Env.Test.set(key, value)
+
+    let title = "milk for $key"
+    let added = todo(["add", title.clone()])?
+    let id = added[6..added.len() - 1].clone()
+    assert todo(["list"])?.contains("[ ] $title  $id")
+
+    let db = jazzapp.open(config()?)?
+    defer db.close(10_000)?
+    let live = db.subscribe(jazzapp.todos.query())?
+    defer live.close()
+    let seen = provide { std.sys.Stdio.Capture } {
+        watch_until(db, live, "+ [ ] $title")?
+        jazzapp.todos.update(db, id.clone(), jazzapp.TodoPatch { done: .Some(true) })?
+        watch_until(db, live, "~ [x] $title")?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    assert seen.contains(id)
+}
+
+fn watch_until(db: jazz.Db, live: jazz.Live<jazzapp.Todo>, line: str)
+    needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { jazz.Error, std.sys.IoError, std.Malformed }
+{
+    for _ in 0..100 {
+        assert watch_step(db, live)?
+        if std.sys.Stdio.Capture.stdout_text()?.contains(line) { return }
+    }
+    fail jazz.Error { kind: .Unknown, message: "watch never showed: $line" }
+}
+
+/// What both sign-ins need. `name` keeps their data apart.
+fn settings(name: str) -> Vec<str> needs { std.sys.Env } fails { jazz.Error } {
+    [setting("JAZZ_APP_ID")?, setting("JAZZ_URL")?, "${setting("JAZZ_DATA_DIR")?}/$name"]
+}
+
+test "an empty token file is an error, and only a missing one means signed out" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TODO_TOKEN_FILE", "/token")
+        assert token()? is .None
+
+        std.sys.write_text("/token", "")?
+        assert try { token()? } is .Err(_)
+        // Nor does it fall back to the device key.
+        std.sys.Env.Test.set("TODO_DEVICE_KEY", "a key")
+        match try { config()? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "/token is empty"
+        }
+    }
+}
+
+@tag("relay")
+test "a device key signs in, and watch shows a change" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("device-key")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.set("TODO_DATA", set[2])
+            let key = todo(["key"])?
+            round_trip("TODO_DEVICE_KEY", key[0..key.len() - 1].clone())?
+            assert todo(["clear"])? == ""
+            assert !todo(["list"])?.contains("milk for TODO_DEVICE_KEY")
+        }
+    }
+}
+
+@tag("relay")
+test "a bearer token signs in, and watch shows a change" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("bearer")?
+        let token_file = "${setting("JAZZ_DATA_DIR")?}/token"
+        std.sys.write_text(token_file, "token-alice\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.set("TODO_DATA", set[2])
+            round_trip("TODO_TOKEN_FILE", token_file)?
+        }
+    }
+}

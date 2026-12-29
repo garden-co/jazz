@@ -1,0 +1,4 @@
+# libjazz_ffi.a, unpacked from the release archive.
+/vendor/
+# The app keeps its data here.
+/todo-data/

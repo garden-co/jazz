@@ -19,11 +19,17 @@ import { fileURLToPath } from "node:url";
 export const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const cli = join(root, "packages", "jazz-tools", "dist", "cli.js");
 
-/** Directories under examples/ and dev/stress-tests/ that commit a jazz.app.json. */
+/** Directories of example and stress apps that commit a jazz.app.json. */
 export function exampleAppDirs(cwd = root) {
   const listed = spawnSync(
     "git",
-    ["ls-files", "--", "examples/**/jazz.app.json", "dev/stress-tests/**/jazz.app.json"],
+    [
+      "ls-files",
+      "--",
+      "examples/**/jazz.app.json",
+      "dev/stress-tests/**/jazz.app.json",
+      "packages/jazz-blood/example/jazz.app.json",
+    ],
     { cwd, encoding: "utf8" },
   );
   if (listed.status !== 0) throw new Error(`git ls-files failed: ${listed.stderr}`);
