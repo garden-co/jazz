@@ -3216,6 +3216,10 @@ fn frozen_at(source: &ReadViewSourceSpec) -> Option<&SnapshotRef> {
     }
 }
 
+/// The most changed rows, over all the tables a read depends on, that
+/// [`Store::resume_from`] resumes across.
+const RESUME_CHANGES_MAX: usize = 5_000;
+
 /// What a client knows about its path to the server.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Link {
@@ -12346,6 +12350,36 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
+    /// Whether more than [`RESUME_CHANGES_MAX`] rows of stored `tables`
+    /// together changed after `since`. Stops counting there.
+    async fn changed_past_limit(
+        &self,
+        tables: &BTreeSet<String>,
+        since: u64,
+    ) -> Result<bool, Error> {
+        let physical = self.physical();
+        let mut left = RESUME_CHANGES_MAX;
+        for table in tables
+            .iter()
+            .filter(|table| physical.tables.contains_key(*table))
+        {
+            let sql = format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM {} WHERE _clock > ?1 LIMIT ?2)",
+                quote(table)
+            );
+            let changed: i64 = self
+                .conn
+                .cached_row(&sql, [since as i64, left as i64 + 1], |r| r.get(0))
+                .await
+                .map_err(storage)?;
+            match left.checked_sub(changed as usize) {
+                Some(rest) => left = rest,
+                None => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     /// How a subscription resuming from `since` opens (see [`Resume`]):
     /// `None` opens it fresh, shipping the whole result.
     ///
@@ -12359,7 +12393,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
     /// policies may read differently), or one below a delete this store
     /// purged of a table the read depends on (the purged row left no
-    /// version to find). A session's claims are part of its read context:
+    /// version to find), or one more than [`RESUME_CHANGES_MAX`] changes
+    /// behind. A session's claims are part of its read context:
     /// the callers resume only from a `since` settled under the same
     /// context, so a live or one-shot read of a session with claims
     /// resumes as one without.
@@ -12496,6 +12531,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     return Ok(None);
                 }
             }
+        }
+        if self.changed_past_limit(&inputs, since).await? {
+            return Ok(None);
         }
         // A row this store purged after `since` left no version to find:
         // the replica may hold it live, so the read opens fresh.
