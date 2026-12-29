@@ -3,6 +3,11 @@ import { accountAppId } from "../accounts/local-first.js";
 import { publishBeforeSignIn } from "../runtime/local-first-sign-in.js";
 import { refuseInvalidSessionConfig } from "../session/config-options.js";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import {
+  isUnsupportedStorageCodecsError,
+  UnsupportedStorageCodecsError,
+} from "../runtime/unsupported-storage-codecs-error.js";
 import { clientScope } from "../runtime/client-scope.js";
 import { admitBackendSecret } from "./admission.js";
 import { describeFailedUpgrade } from "./upgrade-status.js";
@@ -212,6 +217,27 @@ function backendNodeId(config: OpenJazzSessionConfig): string {
   );
 }
 
+/** Runs `open`; if the account's store can't be opened, the error says which one it is. */
+function openingStore<T>(path: string | undefined, open: () => T): T {
+  try {
+    return open();
+  } catch (error) {
+    const { code, message } = error as { code?: unknown; message?: string };
+    if (path === undefined || (code !== "storage" && !isUnsupportedStorageCodecsError(error)))
+      throw error;
+    const named =
+      `Jazz can't open this account's store at ${path}: ${message}. ` +
+      "If it is damaged, close the app and move that folder elsewhere: what the server has comes back at the next start. " +
+      "Keep the moved folder, as only it holds writes the server never received.";
+    if (isUnsupportedStorageCodecsError(error))
+      throw new UnsupportedStorageCodecsError(error.missing ?? [], error.unknown ?? [], named, {
+        cause: error,
+        format: error.format,
+      });
+    throw Object.assign(new Error(named, { cause: error }), { code });
+  }
+}
+
 /** Each selected user opens an ordinary native client, never a backend facade. */
 class NodeUserRuntimeSource extends RuntimeSource {
   override textAnchors(): TextAnchors {
@@ -246,6 +272,29 @@ class NodeUserRuntimeSource extends RuntimeSource {
   override encryptionHandle(): Encryption | undefined {
     return this.adapter?.encryptionHandle();
   }
+
+  /** Where this account's store is on disk; `undefined` for one in memory. */
+  private storePath(): string | undefined {
+    if (this.host.driver.type !== "persistent") return undefined;
+    const scope = createHash("sha256")
+      .update(
+        JSON.stringify([
+          accountRegistry(this.account),
+          this.host.env ?? "dev",
+          this.account.id,
+          this.account.identity.issuer,
+          this.account.identity.subject,
+        ]),
+      )
+      .digest("hex");
+    return `${this.host.driver.dataPath}.accounts/${scope}`;
+  }
+
+  /** Whether an earlier run left this account a store, which may hold writes it couldn't upload. */
+  hasStore(): boolean {
+    const path = this.storePath();
+    return path !== undefined && existsSync(path);
+  }
   override createClient({
     config,
     schema,
@@ -266,54 +315,46 @@ class NodeUserRuntimeSource extends RuntimeSource {
       trustedReservedSession,
     });
     if (!session) throw new Error("Node user runtime requires an admitted account");
-    const scope = createHash("sha256")
-      .update(
-        JSON.stringify([
-          accountRegistry(this.account),
-          this.host.env ?? "dev",
-          this.account.id,
-          this.account.identity.issuer,
-          this.account.identity.subject,
-        ]),
-      )
-      .digest("hex");
-    const runtime = new NativeRuntimeAdapter(
-      backendNative().Db,
-      runtimeSchema,
-      this.host.driver.type === "persistent"
-        ? deterministicBytes(
-            `${clientScope(this.host)}:${this.host.env ?? "dev"}:${this.host.driver.dataPath}.accounts/${scope}:node`,
-          )
-        : uuidBytes(randomUUID()),
-      authorBytesForSession(session),
-      1,
-      false,
-      {
-        ...(this.host.driver.type === "persistent"
-          ? { persistentPath: `${this.host.driver.dataPath}.accounts/${scope}` }
-          : {}),
-        selfSignedClientProof: selfSignedClientProofFromConfig(config, session),
-        readAuthorizationHost: "client-local",
-        webSocket: this.host.webSocket,
-        slowQueryLog: {
-          appId: this.host.appId,
-          thresholdMs: this.host.slowQueryThresholdMs,
-        },
-        migrations,
-        plainEntries: declaredEntries(resolveSchemaSource(this.host.app)),
-        ...(this.encryption
-          ? {
-              encryption: {
-                ...this.encryption,
-                createHandle: (native, stateChanges) =>
-                  new Encryption(native, {
-                    stateChanges,
-                    accountSecret: deviceAccountSecretReader(this.account),
-                  }),
-              },
-            }
-          : {}),
-      },
+    const storePath = this.storePath();
+    const runtime = openingStore(
+      storePath,
+      () =>
+        new NativeRuntimeAdapter(
+          backendNative().Db,
+          runtimeSchema,
+          storePath !== undefined
+            ? deterministicBytes(
+                `${clientScope(this.host)}:${this.host.env ?? "dev"}:${storePath}:node`,
+              )
+            : uuidBytes(randomUUID()),
+          authorBytesForSession(session),
+          1,
+          false,
+          {
+            ...(storePath !== undefined ? { persistentPath: storePath } : {}),
+            selfSignedClientProof: selfSignedClientProofFromConfig(config, session),
+            readAuthorizationHost: "client-local",
+            webSocket: this.host.webSocket,
+            slowQueryLog: {
+              appId: this.host.appId,
+              thresholdMs: this.host.slowQueryThresholdMs,
+            },
+            migrations,
+            plainEntries: declaredEntries(resolveSchemaSource(this.host.app)),
+            ...(this.encryption
+              ? {
+                  encryption: {
+                    ...this.encryption,
+                    createHandle: (native, stateChanges) =>
+                      new Encryption(native, {
+                        stateChanges,
+                        accountSecret: deviceAccountSecretReader(this.account),
+                      }),
+                  },
+                }
+              : {}),
+          },
+        ),
     );
     this.adapter = runtime;
     const context: AppContext = {
@@ -851,6 +892,8 @@ export async function openJazzSession(
         try {
           // An encrypted app starts verifying its account at open, not at its first query.
           if (encryption) db.openClientFor(resolveSchemaSource(config.app));
+          // Writes an earlier run couldn't upload do so from here on, and waits cover them.
+          else if (source.hasStore()) db.openStoredWrites(resolveSchemaSource(config.app));
           client = await createJazzClientFromDb(db);
         } catch (error) {
           await db.shutdown();

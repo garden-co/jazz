@@ -578,6 +578,7 @@ const FORWARDED_TO_SUCCESSOR = [
   "upgradeToLocalFirst",
   "deleteClientStorage",
   "storePendingUploads",
+  "uploadStoredWrites",
   "logout",
   "all",
   "allInternal",
@@ -2710,6 +2711,17 @@ export class Db {
     this.getClient(schema);
   }
 
+  /** @internal Opens a store that may hold unsent writes, without failing if it can't. */
+  openStoredWrites(schema: WasmSchema): void {
+    this.clientSchema ??= schema;
+    this.connection.openStoredWrites(schema);
+  }
+
+  /** @internal Whether {@link openStoredWrites} couldn't open the store so far. */
+  storeUnopened(): boolean {
+    return this.connection.storeUnopened();
+  }
+
   /**
    * End-to-end encryption: device approval, recovery and the reports of rows
    * that could not be read. Present on every `Db`; for an app that declares
@@ -4781,6 +4793,39 @@ export class Db {
   async storePendingUploads(): Promise<number> {
     const store = await this.connection.storePendingUploads().catch(() => undefined);
     return store ?? this.getSyncStatus().pendingUploads;
+  }
+
+  /**
+   * @internal Before a sign-out wipes this Db's store: open it if nothing
+   * did yet, and give the writes it holds, every tab's and earlier visits',
+   * up to `timeoutMs` to upload. Never rejects. Resolves how many the server
+   * still hasn't confirmed, or `undefined` if the store couldn't be read.
+   */
+  async uploadStoredWrites(timeoutMs: number): Promise<number | undefined> {
+    const deadline = Date.now() + timeoutMs;
+    const expired = Symbol("expired");
+    let left: number | undefined;
+    try {
+      const inWorker = this.connection.openStoreToUpload();
+      for (;;) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const inStore = await Promise.race([
+          inWorker ? this.connection.storePendingUploads() : 0,
+          new Promise<typeof expired>((resolve) => {
+            timer = setTimeout(() => resolve(expired), Math.max(0, deadline - Date.now()));
+          }),
+        ]).finally(() => clearTimeout(timer));
+        if (inStore === expired) return left;
+        const { link, pendingUploads } = this.getSyncStatus();
+        // A write of this tab may not have reached the store yet.
+        if (inStore !== undefined) left = Math.max(inStore, pendingUploads);
+        const stopped = link.state === "local-only" || (link.state === "offline" && !link.retrying);
+        if (left === 0 || (left !== undefined && stopped) || Date.now() >= deadline) return left;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    } catch {
+      return left;
+    }
   }
 
   /**

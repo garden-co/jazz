@@ -1127,6 +1127,21 @@ the versions whose schema it holds in this process, so a version an earlier
 process mirrored is sent again and the relay serves it as before. A refusal's
 message names tables and columns as the current schema does.
 
+A replica opened without tables, by a host that uploads or wipes what the store
+holds and does not know its app's schema, writes nothing itself. Its `Join`
+declares not its own version, which no server deployed, but the one its newest
+pending commit was made under, or the latest it holds if that is not recorded.
+A commit does not tell the server which version wrote it, so the replica sends
+none, and none is refused, until the server has confirmed every version it
+holds, on this connection or an earlier one, and this connection's catalogue
+has arrived. Nor does it send any while one updates a number that the declared
+version reads otherwise than its writer's (a counter against a plain number),
+or over a link that did not negotiate `FEATURE_ENCRYPTED_TEXT_MERGE`, as it
+can't tell which columns are encrypted. Nor does it send any if one of them was
+made under a schema version of an encrypted app: without encryption hooks, it
+can't tell which of them must wait. If a write's version isn't recorded, holding
+any schema version of an encrypted app is enough.
+
 The authority evaluates every write against its own policy data. A relay may
 keep and retry pending writes but cannot accept them or make them `Global`.
 
