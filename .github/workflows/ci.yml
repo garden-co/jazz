@@ -75,6 +75,23 @@ jobs:
 
   untrusted:
     if: github.event_name != 'push' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))
+    # At most two full runs of ordinary branches at a time, for the whole
+    # project; the others wait. A concurrency group runs one job at a time, so
+    # there are two, and the run number (even or odd) picks one. main, release,
+    # the Version Packages branch (publishing waits for its run), merge groups
+    # and pull requests never wait: each gets a group of its own. The limit is on
+    # this job because `queue: max` can't be combined with cancel-in-progress,
+    # which the workflow needs: a newer run on a branch cancels the older one,
+    # also while that waits here. A branch without these lines isn't limited.
+    concurrency:
+      group: >-
+        ${{ github.event_name == 'workflow_dispatch'
+        && !contains(fromJSON('["refs/heads/main","refs/heads/release","refs/heads/changeset-release/release"]'), github.ref)
+        && !startsWith(github.ref, 'refs/heads/merge-group/')
+        && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4') || endsWith(github.run_number, '6') || endsWith(github.run_number, '8'))
+        && 'full-branch-run-even' || 'full-branch-run-odd')
+        || format('ci-suite-{0}', github.run_id) }}
+      queue: max
     permissions:
       contents: read
       id-token: none

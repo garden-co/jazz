@@ -281,6 +281,8 @@ mod replica_lost_tail;
 mod required_relation_policies;
 #[path = "../row_erasure.rs"]
 mod row_erasure;
+#[path = "../same_id_then_restart.rs"]
+mod same_id_then_restart;
 #[path = "../same_version_bundles.rs"]
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
@@ -436,6 +438,9 @@ mod listed_view_required_relations;
 
 #[path = "../waiting_large_values.rs"]
 mod waiting_large_values;
+
+#[path = "../relay_inserts_sent_twice.rs"]
+mod relay_inserts_sent_twice;
 
 #[path = "../relay_missing_rows.rs"]
 mod relay_missing_rows;
