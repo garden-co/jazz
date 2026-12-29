@@ -10467,8 +10467,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Whether this store lacks a version `ops` need to apply: any of a row
-    /// their writer built on, or the one their chunked edits or access proof
-    /// name.
+    /// their writer built on, a pending commit's it has not applied, or the
+    /// one their chunked edits or access proof name.
     async fn lacks_bases(
         &self,
         schema: &crate::values::Schema,
@@ -10479,14 +10479,61 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let table = schema.stored_table(op.table())?;
             if !op.bases.is_empty() {
                 let held = self.current_versions(table, row).await?;
-                if (op.bases.iter()).any(|base| !held.iter().any(|(key, _)| *key == base.key)) {
-                    return Ok(true);
+                for base in &op.bases {
+                    if !held.iter().any(|(key, _)| *key == base.key)
+                        || (self.awaits_unapplied(table, row, &base.key)).await?
+                    {
+                        return Ok(true);
+                    }
                 }
             }
             let named = (op.deltas.iter().map(|d| (&d.key, d.delta.seq)))
                 .chain(op.access_proof.iter().map(|proof| (&proof.key, proof.seq)));
             for (key, seq) in named {
                 if (self.version_image(table, row, key, Pos::at(seq)).await?).is_none() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a pending commit wrote the row and was not applied here (see
+    /// [`Unapplied`]). One that was left a version here, current or not.
+    async fn awaits_unapplied(&self, table: &str, row: RowUuid, key: &[u8]) -> Result<bool, Error> {
+        let row_key = (table.to_owned(), row, key.to_vec());
+        let unnamed: Vec<u64> = match self.client() {
+            Some(client) => {
+                let pending = client.pending.borrow();
+                let writes = pending.by_row.get(&row_key).into_iter().flatten();
+                let unnamed = |tx: &u64| pending.get(*tx).is_some_and(|p| p.expected.is_none());
+                writes.copied().filter(unnamed).collect()
+            }
+            None => Vec::new(),
+        };
+        for tx in unnamed {
+            let written = self.own_rank(tx);
+            if (self.ranked_image(table, row, key, written).await?).is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `ops` insert a row this store holds, in a commit made before
+    /// it opened: an earlier relay may have uploaded it, and the row be its
+    /// own. Only the authority knows its commits.
+    async fn may_have_landed(&self, ops: &[WireOp], clock: u64) -> Result<bool, Error> {
+        if crate::db::shard::hlc_ms(clock) > self.opened_ms {
+            return Ok(false);
+        }
+        for op in ops {
+            if !matches!(op.write, WireWrite::Insert { .. }) {
+                continue;
+            }
+            for (table, row, key) in self.named_rows(std::slice::from_ref(op))? {
+                let held = self.current_versions(&table, row).await?;
+                if held.iter().any(|(at, _)| *at == key) {
                     return Ok(true);
                 }
             }
@@ -22664,13 +22711,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 // Only a session of this relay's own identity,
                                 // whose upload the authority checks as that
                                 // same identity. For any other, a row it lacks
-                                // refuses the commit here.
+                                // or has already refuses the commit here.
                                 let applied = !self.is_client()
                                     || identity != self.inner.identity.author
-                                    || !(self.inner.without_overlay())
-                                        .lacks_bases(&db.operation_schema(), &ops)
-                                        .await
-                                        .map_err(|error| (error, Vec::new()))?;
+                                    || (async {
+                                        let inner = self.inner.without_overlay();
+                                        let schema = db.operation_schema();
+                                        Ok(!inner.lacks_bases(&schema, &ops).await?
+                                            && !inner.may_have_landed(&ops, clock).await?)
+                                    })
+                                    .await
+                                    .map_err(|error| (error, Vec::new()))?;
                                 let named = if self.is_client() {
                                     Named::of(&ops)
                                 } else {
