@@ -75,6 +75,11 @@ const pr = {
   base: { ref: "release" },
   head: { ref: "changeset-release/release", sha: "preview" },
 };
+test("jobs that install a fixture without a lockfile get only a read token", () => {
+  const { jobs } = workflow("build-jazz-packages");
+  for (const id of ["verify-jazz-rn-android-consumer", "verify-jazz-rn-ios-consumer"])
+    assert.deepEqual(jobs[id].permissions, { contents: "read" }, id);
+});
 test("release triggers and cache trust retain development and release separation", () => {
   // Retired as a publisher: no trigger on release; release-publish.yml publishes.
   assert.equal(publisher.on.push, undefined);
@@ -86,11 +91,26 @@ test("release triggers and cache trust retain development and release separation
   // The runs of the Version Packages head (dev/ci/release-checks.test.mjs). The
   // release preview runs inside the release candidate gate, on the artifacts
   // release-artifacts.yml builds for this head.
-  const steps = changesets.jobs["release-pr"].steps;
-  assert.equal(steps.at(-1).run, "node dev/ci/dispatch-release-checks.mjs");
-  assert.equal(steps.at(-1).if, undefined);
-  assert.equal(steps.at(-1).env.RELEASE_SHA, "${{ github.sha }}");
-  assert.equal(steps.at(-1).env.VERSION_PR, "${{ steps.version-pr.outputs.expected }}");
+  const { "release-pr": releasePr, "start-runs": startRuns } = changesets.jobs;
+  const steps = releasePr.steps;
+  const start = startRuns.steps.at(-1);
+  assert.equal(start.run, "node dev/ci/dispatch-release-checks.mjs");
+  assert.equal(start.env.RELEASE_SHA, "${{ github.sha }}");
+  assert.equal(start.env.VERSION_PR, "${{ needs.release-pr.outputs.version-pr }}");
+  assert.equal(releasePr.outputs["version-pr"], "${{ steps.version-pr.outputs.expected }}");
+  // A push without its runs must not go unnoticed, even if release-pr failed.
+  assert.match(startRuns.if, /^\$\{\{ !cancelled\(\) && /);
+  // Installed code never holds the token that starts runs and sets statuses.
+  assert.deepEqual(changesets.permissions, {});
+  assert.deepEqual(releasePr.permissions, { contents: "write", "pull-requests": "write" });
+  assert.deepEqual(startRuns.permissions, {
+    actions: "write",
+    contents: "read",
+    "pull-requests": "read",
+    statuses: "write",
+  });
+  assert.equal(startRuns.steps.length, 2, "a checkout and the script: nothing is installed");
+  assert.equal(startRuns.steps[0].with["persist-credentials"], false);
   assert.ok(
     steps.findIndex((step) => step.id === "version-pr") <
       steps.findIndex((step) => step.id === "changesets"),

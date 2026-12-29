@@ -35,7 +35,11 @@ const title = (run) => run.display_title ?? "";
 const realCandidate = (run) => title(run).startsWith("Release candidate v");
 const probeOnly = (run) => title(run).startsWith("Cloud RC probe only");
 
-/** Whether `run` tests `sha`, so that it needs no other: going on, or passed. */
+/**
+ * Whether `run` tests `sha`, so that it needs no other: going on, or passed. An
+ * artifacts run started by hand on this branch with another `ref` counts too:
+ * the API doesn't list inputs. Publishing would then refuse its artifacts.
+ */
 const counts = (run, sha) =>
   run.head_sha === sha &&
   run.event === "workflow_dispatch" &&

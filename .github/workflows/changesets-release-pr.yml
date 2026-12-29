@@ -6,11 +6,7 @@ on:
       - release
   workflow_dispatch:
 
-permissions:
-  actions: write
-  contents: write
-  pull-requests: write
-  statuses: write
+permissions: {}
 
 concurrency:
   group: changesets-release-pr-${{ github.ref }}
@@ -20,6 +16,11 @@ jobs:
   release-pr:
     if: github.ref == 'refs/heads/release'
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      version-pr: ${{ steps.version-pr.outputs.expected }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -56,16 +57,34 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # GITHUB_TOKEN's pushes and pull requests start no workflows, so this
-      # starts CI, the release artifacts and the release candidate's dry run on
-      # the version pull request's newest commit, after cancelling those of older
-      # ones. Without a version pull request it builds the release artifacts on
-      # release itself. Fails, visibly on the commit too, if a run doesn't start:
-      # publishing refuses a commit without them (dev/scripts/release-test-gate.mjs).
-      - name: Start the runs this push needs
+  # GITHUB_TOKEN's pushes and pull requests start no workflows, so this
+  # starts CI, the release artifacts and the release candidate's dry run on
+  # the version pull request's newest commit, after cancelling those of older
+  # ones. Without a version pull request it builds the release artifacts on
+  # release itself. Fails, visibly on the commit too, if a run doesn't start:
+  # publishing refuses a commit without them (dev/scripts/release-test-gate.mjs).
+  #
+  # Its own job, which installs nothing: no dependency's code runs with a token
+  # that may start and cancel runs or set commit statuses. It also runs when
+  # release-pr failed after pushing a new version commit.
+  start-runs:
+    name: Start the runs this push needs
+    needs: release-pr
+    if: ${{ !cancelled() && github.ref == 'refs/heads/release' && needs.release-pr.outputs.version-pr != '' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - run: node dev/ci/dispatch-release-checks.mjs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           RELEASE_SHA: ${{ github.sha }}
-          VERSION_PR: ${{ steps.version-pr.outputs.expected }}
-        run: node dev/ci/dispatch-release-checks.mjs
+          VERSION_PR: ${{ needs.release-pr.outputs.version-pr }}

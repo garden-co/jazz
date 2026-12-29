@@ -1207,6 +1207,9 @@ jobs:
     if: inputs.include_rn && needs.assemble-jazz-rn.result == 'success'
     # 16 vCPUs: the C++ build for every ABI is most of this job.
     runs-on: blacksmith-16vcpu-ubuntu-2404
+    # Installs its fixture without a lockfile: no id-token from the caller.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -1287,6 +1290,9 @@ jobs:
     needs: assemble-jazz-rn
     if: inputs.include_rn && needs.assemble-jazz-rn.result == 'success'
     runs-on: blacksmith-6vcpu-macos-15
+    # Installs its fixture without a lockfile: no id-token from the caller.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
