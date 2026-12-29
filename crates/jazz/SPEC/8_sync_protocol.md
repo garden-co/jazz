@@ -524,6 +524,12 @@ any pending commit. A session of any other identity is refused such a commit.
 It never waits for a chunked value's unchanged nodes (SPEC 19 §19.8), so no
 later commit waits behind it.
 
+A relay can also hold a row such a session inserts. If the commit is older
+than the relay's open store, an earlier relay may have uploaded that same
+commit. The relay passes it on the same way, and what is built on it, and the
+authority, which knows its commits, accepts or refuses them. Any other insert
+of a row the relay holds is refused there.
+
 #### 8.2.1 Order and read-your-writes (`INV-SYNC-49`)
 
 A link is one ordered stream, and the server processes a session's messages in
