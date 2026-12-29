@@ -121,6 +121,10 @@ Set `app_id` to your backend's app id: the `appId` you give `remote({ url, appId
 account (`.DeviceKey`). `jazz.generate_device_key()` makes a device key. Your app stores it: keep it
 like a password, and use the same one on every start.
 
+The `main.blood` snippets below come from the [to-do example](https://github.com/garden-co/jazz/tree/main/packages/jazz-blood/example),
+where you'll find the complete source, including the functions these snippets call. Wrap calls to Jazz
+in `provide { jazz.Native }`, as the example's `main` does.
+
 <include cwd lang="blood" meta='title="main.blood"'>
   ../packages/jazz-blood/example/main.blood#setup-blood-config
 </include>
@@ -183,6 +187,4 @@ the user stays signed in, and Jazz asks again. An app with a device key gets no 
 
 ## Not supported yet
 
-[Language Support](/docs/reference/language-support#blood) lists what Blood doesn't do yet. The
-[example app](https://github.com/garden-co/jazz/tree/main/packages/jazz-blood/example) is a complete
-to-do list for the command line.
+[Language Support](/docs/reference/language-support#blood) lists what Blood doesn't do yet.
