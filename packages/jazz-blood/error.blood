@@ -27,7 +27,8 @@ pub enum ErrorKind {
     Unsynced
     /// The call ran out of time or was cancelled; a write it made may still apply.
     Interrupted
-    /// A result doesn't have the expected shape: the bindings and the schema differ.
+    /// A result doesn't have the expected shape: the bindings and the schema differ. After an `insert` the row
+    /// is stored all the same.
     Decode
     /// A kind this version doesn't know; `detail` has it.
     Unknown

@@ -24,7 +24,12 @@ columns yourself (`Query.new`, `Column.new`, `insert`, `update`, `delete`).
 - **`live.next` takes a timeout** and returns `.None` when nothing arrives in time. Changes
   wait in memory until you take them. An error ends the live query.
 - **A write succeeding does not mean the server accepted it.** Call `db.wait_for_sync` to
-  learn that the server refused one. If it runs out of time, the write is still sent later.
+  learn that the server refused one: `close` doesn't report it. If the wait runs out of time,
+  the write is still sent later; a timeout of `0` always runs out.
+- **An `insert` that fails with `Decode` has stored its row.** Trying again would store it
+  twice.
+- **A NaN or infinite float is stored as null** in a nullable column, by `insert` and
+  `update`. The generated functions will refuse one. A filter that compares with one is refused.
 - **Closing** waits up to the timeout you give for writes to reach the server. With a
   `data_dir`, unsent writes are kept and sent after the next open, and `close` succeeds.
   Without one they are lost, and `close` fails with `Unsynced`. A timeout of `0` neither

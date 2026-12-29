@@ -8,6 +8,7 @@ priv struct CloseArgs { timeoutMs: u64 }
 /// With a data folder, writes left unsent are kept there and sent after the next open, and this succeeds.
 /// Without one they are lost, and this fails with `Unsynced`; the app is closed all the same. A `timeout_ms`
 /// of 0 neither waits nor reports lost writes.
+/// It doesn't report writes the server refused: only `wait_for_sync`, called before it, does.
 pub fn Db.close(move db: Db, timeout_ms: u64) needs { Native } fails { Error } {
     let Db { handle, tokens } = move db
     // Closing waits for a running token callback, so this must come first.

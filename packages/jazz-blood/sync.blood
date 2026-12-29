@@ -9,7 +9,8 @@ priv struct SyncCall { call: str }
 priv struct SyncArgs { tier: str, call: str }
 
 /// Waits until every write so far has reached the server, and fails if the server refused one.
-/// Fails with `Interrupted` after `timeout_ms`; the writes are still sent later.
+/// Fails with `Interrupted` after `timeout_ms`; the writes are still sent later. A `timeout_ms` of 0 always
+/// fails so, even with nothing to send.
 pub fn Db.wait_for_sync(db: Db, timeout_ms: u64) needs { Native } fails { Error } {
     let limit: SyncCall = decode(call(db.handle, "callBegin", std.json.encode(SyncLimit { timeoutMs: timeout_ms }))?)?
     let done = try { call(db.handle, "waitForSync", std.json.encode(SyncArgs { tier: "global", call: limit.call.clone() }))? }
