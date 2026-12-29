@@ -4346,6 +4346,9 @@ pub(crate) struct Session {
     /// (see [`BASE_WAIT`]). Kept once over, so the session waits for each
     /// node once.
     base_waits: HashMap<[u8; 16], Instant>,
+    /// Whether that wait is what holds the first commit in `backlog`, not
+    /// one of the other reasons to hold it.
+    held_for_base: bool,
     /// The tables each read in `backlog` depends on (`None`: unknown), so a
     /// read held across ticks is not compiled again on each; valid while
     /// the schema (and its policies) it was worked out under is current.
@@ -4524,6 +4527,7 @@ impl Session {
             ingress: (Instant::now(), 0),
             backlog: VecDeque::new(),
             base_waits: HashMap::new(),
+            held_for_base: false,
             backlog_reads: (None, HashMap::new()),
             version: None,
             bundle: None,
@@ -18988,6 +18992,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Err(TransportError::Failed(error)) = transport.flush() {
                 return Err(Error::new(ErrorCode::Protocol, error));
             }
+            session.held_for_base = false;
             let mut inbound = std::mem::take(&mut session.backlog);
             inbound.extend(
                 std::iter::from_fn(|| transport.try_recv())
@@ -19084,6 +19089,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let SyncMessage::Commit { id, ops, .. } = &message
                 && self.waits_for_base(index, *id.node.as_bytes(), ops).await?
             {
+                self.inner.without_overlay().sessions.borrow_mut()[index].held_for_base = true;
                 self.note_held(&mut barrier, &message);
                 held.push_back(message);
                 continue;
@@ -19242,11 +19248,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     SyncMessage::Commit { id, ops, .. } => Some((*id.node.as_bytes(), ops.clone())),
                     _ => None,
                 });
-                commit.filter(|_| !session.base_waits.is_empty())
+                commit.filter(|_| session.held_for_base)
             };
             if let Some((node, ops)) = held
                 && !self.waits_for_base(index, node, &ops).await?
             {
+                // Once: what else may hold the commit wakes for itself.
+                inner.sessions.borrow_mut()[index].held_for_base = false;
                 inner.wakes.wake_now();
             }
         }

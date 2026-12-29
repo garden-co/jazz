@@ -7,6 +7,7 @@
 use crate::common;
 use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
+use jazz::binding_host::Binding;
 use jazz::db::{
     Db, DbConfig, DbIdentity, ErrorCode, ReadOpts, Reason, RemoteLinkHint, SubscriptionStream,
     Upstream, block_on,
@@ -19,7 +20,9 @@ use jazz::tools::{
     TableSchema,
 };
 use jazz::tx::DurabilityTier;
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 /// The user both tabs and their worker are signed in as.
@@ -28,6 +31,11 @@ fn user() -> AuthorSubject {
 }
 
 fn open(node: u8, author: AuthorSubject) -> Db {
+    open_app(node, author, false)
+}
+
+/// `open`, for a `newer` version of the app: it has one more table.
+fn open_app(node: u8, author: AuthorSubject, newer: bool) -> Db {
     let columns = RowDescriptor::new(vec![
         ColumnDescriptor::new("title", ColumnType::Text),
         ColumnDescriptor::new("body", ColumnType::Text).merge_strategy(ColumnMergeStrategy::Text),
@@ -35,11 +43,13 @@ fn open(node: u8, author: AuthorSubject) -> Db {
             .merge_strategy(ColumnMergeStrategy::Counter),
     ]);
     let table = TableSchema::with_policies(columns, allow_all_policies());
-    let schema = compile_schema(
-        &[(TableName::new("docs"), table)]
-            .into_iter()
-            .collect::<Schema>(),
-    );
+    let mut tables = vec![(TableName::new("docs"), table)];
+    if newer {
+        let columns = RowDescriptor::new(vec![ColumnDescriptor::new("name", ColumnType::Text)]);
+        let table = TableSchema::with_policies(columns, allow_all_policies());
+        tables.push((TableName::new("tags"), table));
+    }
+    let schema = compile_schema(&tables.into_iter().collect::<Schema>());
     let node = NodeUuid::from_bytes([node; 16]);
     let db = block_on(Db::open(DbConfig::new(schema, DbIdentity { node, author }))).unwrap();
     db.track_upstream_rejections();
@@ -135,6 +145,13 @@ struct Net {
 /// Carol ──────────────────────────edit──────────────────────────────────► server
 /// ```
 fn lose_bobs_edit(wait: Duration, edits: impl Fn(&Db, RowUuid, RowUuid)) -> Net {
+    lose_bobs_edit_in(false, wait, edits)
+}
+
+/// `lose_bobs_edit`, where all but the worker that comes back may run a
+/// `newer` version of the app.
+fn lose_bobs_edit_in(newer: bool, wait: Duration, edits: impl Fn(&Db, RowUuid, RowUuid)) -> Net {
+    let open = |node, author| open_app(node, author, newer);
     let server = open(0xc0, AuthorSubject::SYSTEM);
     block_on(server.set_authority()).unwrap();
     let insert = |title: &str| {
@@ -151,7 +168,8 @@ fn lose_bobs_edit(wait: Duration, edits: impl Fn(&Db, RowUuid, RowUuid)) -> Net 
             .row_uuid()
     };
     let (row, other) = (insert("doc"), insert("other"));
-    let lost = open_worker(3, wait);
+    let lost = open(3, user());
+    block_on(lost.set_remote_link_hint(RemoteLinkHint::Failed));
     let [alice, bob, dan] = [11, 12, 13].map(|node| {
         let tab = open(node, user());
         block_on(tab.set_non_durable_client());
@@ -359,5 +377,48 @@ fn a_chain_of_edits_lands_in_order() {
     for tab in [&net.dan, &net.alice, &net.bob] {
         assert!(tab.take_upstream_rejections().is_empty());
         assert_eq!(tab.pending_upload_count(), 0);
+    }
+}
+
+/// The wait for Bob's edit is over, but the offline worker still holds
+/// Alice's: her tab runs a newer version of the app, which the worker can only
+/// learn from the server. It rests until then, and does not ask to run again
+/// and again.
+#[test]
+fn a_worker_rests_when_an_edit_is_held_for_another_reason() {
+    for bob_returns in [false, true] {
+        let mut net = lose_bobs_edit_in(true, Duration::from_millis(20), three_edits);
+        let worker = std::mem::replace(&mut net.worker, open(5, user()));
+        let id = DbIdentity {
+            node: NodeUuid::from_bytes([4; 16]),
+            author: user(),
+        };
+        let worker = block_on(Binding::new(worker, id, false)).unwrap();
+        let asked = Rc::new(Cell::new(false));
+        let flag = Rc::clone(&asked);
+        *worker.hooks.schedule_tick.borrow_mut() = Some(Box::new(move || flag.set(true)));
+
+        connect(&net.alice, &worker.db);
+        if bob_returns {
+            connect(&net.bob, &worker.db);
+        }
+        let tabs_and_worker = || {
+            for _ in 0..4 {
+                block_on(net.alice.tick()).unwrap();
+                block_on(net.bob.tick()).unwrap();
+                block_on(worker.tick()).unwrap();
+            }
+        };
+        tabs_and_worker();
+        std::thread::sleep(Duration::from_millis(30));
+        tabs_and_worker();
+
+        let mut runs = 0;
+        while asked.replace(false) && runs < 20 {
+            block_on(worker.tick()).unwrap();
+            runs += 1;
+        }
+        assert!(runs < 20, "Bob returns {bob_returns}: it never rests");
+        assert_eq!(net.alice.pending_upload_count(), 3, "still held");
     }
 }
