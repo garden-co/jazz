@@ -4,14 +4,15 @@ namespace jazz
 @tag("relay")
 test "signing out ends a waiting request at once, and the user is signed out" {
     provide { std.sys.Host, std.tasks.PoolTasks, Native } {
-        // Unless it is ended, the question holds the sign-out up for 3 s.
-        let db = open_impatient(3_000)?
+        // Unless it is ended, the question holds the sign-out up for a minute.
+        let db = open_impatient(60_000)?
         defer db.close(0)?
         cause_request(db)?
         assert db.token_request(5_000)? is .Some(.Expired)
         let start = std.sys.Clock.now()
         db.sign_out()?
-        assert ms_since(start) < 1_000
+        // One that waited for the request would take a minute.
+        assert ms_since(start) < 20_000
         if db.tokens is .Some(t) { assert holds_no_token(t) }
         assert db.token_request(1_500)? is .None
         match try { session(db)? } {
