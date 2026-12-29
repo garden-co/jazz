@@ -3527,6 +3527,7 @@ pub(crate) struct Relayed {
     /// The session's commit clock (see [`Order`]).
     clock: u64,
     bases: Vec<(usize, WireBase)>,
+    named: Vec<Named>,
     /// Set when this relay lacks what the commit was built on, so it is
     /// stored and uploaded without being applied here (see [`Unapplied`]).
     unapplied: Option<Unapplied>,
@@ -3539,9 +3540,54 @@ pub(crate) struct Relayed {
 struct Unapplied {
     /// The rows it writes, which no version stored here names.
     rows: Vec<RowKey>,
-    /// Each op's chunked cells sent as edits, and its access proof, as the
-    /// session sent them: this relay lacks the version they name.
-    carried: Vec<(Vec<CellDelta>, Option<AccessProof>)>,
+}
+
+/// An op's chunked cells sent as edits, and its access proof, as a session
+/// sent them. Its writer pushed no node of the version they name.
+struct Named {
+    deltas: Vec<CellDelta>,
+    proof: Option<AccessProof>,
+}
+
+impl Named {
+    fn of(ops: &[WireOp]) -> Vec<Self> {
+        ops.iter()
+            .map(|op| Self {
+                deltas: op.deltas.clone(),
+                proof: op.access_proof.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether the op names a version.
+    fn is_any(&self) -> bool {
+        self.proof.is_some() || !self.deltas.is_empty()
+    }
+
+    /// `op`, whose chunked cells are whole, as the session sent it.
+    fn restore(self, op: &mut WireOp) {
+        for delta in &self.deltas {
+            if let Some(cell) = tree_cells_mut(op).and_then(|cells| cells.get_mut(&delta.column)) {
+                *large_delta::unwrap(cell).0 = Value::Nullable(None);
+            }
+        }
+        op.deltas = self.deltas;
+        op.access_proof = self.proof;
+    }
+}
+
+/// The cells of `op` that may hold chunked values, without an upsert's
+/// created ones.
+fn tree_cells_mut(op: &mut WireOp) -> Option<&mut BTreeMap<String, Value>> {
+    match &mut op.write {
+        WireWrite::Insert { cells, .. }
+        | WireWrite::Update { cells, .. }
+        | WireWrite::Upsert { cells, .. }
+        | WireWrite::Restore {
+            cells: Some(cells), ..
+        } => Some(cells),
+        _ => None,
+    }
 }
 
 /// A session's commit a relay uploads: (session, the commit's id, the rows
@@ -10530,6 +10576,50 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(rows.into_iter().collect())
     }
 
+    /// Whether a chunked value `op` carries as a tree has nodes that are
+    /// neither here nor under the version it names as its access proof.
+    async fn lacks_nodes(&self, op: &WireOp) -> Result<bool, Error> {
+        fn large(value: &Value) -> Option<&jazz_types::large_values::LargeValueRef> {
+            match value {
+                Value::Large(value) => Some(value),
+                Value::Nullable(Some(inner)) => large(inner),
+                _ => None,
+            }
+        }
+        let cells = match &op.write {
+            WireWrite::Insert { cells, .. }
+            | WireWrite::Update { cells, .. }
+            | WireWrite::Upsert { cells, .. }
+            | WireWrite::Restore {
+                cells: Some(cells), ..
+            } => cells,
+            _ => return Ok(false),
+        };
+        let values: Vec<_> = cells.values().filter_map(large).collect();
+        if values.is_empty() {
+            return Ok(false);
+        }
+        let named = match (&op.access_proof, wire_row(op)) {
+            (Some(proof), Some(row)) => {
+                match self
+                    .held_version(op.table(), row, &proof.key, proof.seq)
+                    .await?
+                {
+                    Some(image) => self.large_roots(op.table(), &image).await?,
+                    None => BTreeSet::new(),
+                }
+            }
+            _ => BTreeSet::new(),
+        };
+        for value in values {
+            let nodes = crate::large::to_push(&self.conn, &self.chunks, value, &named, false);
+            if nodes.await?.is_err() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn persist_pending(
         &self,
         tx: u64,
@@ -13826,9 +13916,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         #[cfg(feature = "e2ee-client")]
         let own_commit = relayed.is_none();
         let mut unapplied = None;
+        let mut named = Vec::new();
         let (bases, id, clock) = match relayed {
             Some(relayed) => {
                 unapplied = relayed.unapplied;
+                named = relayed.named;
                 (
                     relayed.bases,
                     tx_id(relayed.origin.0, relayed.origin.1),
@@ -13861,14 +13953,22 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 })?;
                 op.bases.push(base);
             }
-            match unapplied {
-                Some(unapplied) => {
-                    for (op, (deltas, proof)) in wire.iter_mut().zip(unapplied.carried) {
-                        op.deltas = deltas;
-                        op.access_proof = proof;
+            if applied {
+                let whole = (!named.is_empty()).then(|| wire.clone());
+                inner.commit_deltas(wire, &rows, &settled_images).await?;
+                // The nodes of the version its writer named are not all here:
+                // the authority has them, under that version.
+                for (index, (whole, named)) in whole.into_iter().flatten().zip(named).enumerate() {
+                    let op = &mut wire[index];
+                    if named.is_any() && inner.lacks_nodes(op).await? {
+                        *op = whole;
+                        named.restore(op);
                     }
                 }
-                None => inner.commit_deltas(wire, &rows, &settled_images).await?,
+            } else {
+                for (op, named) in wire.iter_mut().zip(named) {
+                    named.restore(op);
+                }
             }
         }
         // Each written row as this replica now holds it: the authority
@@ -22559,6 +22659,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     })
                                     .await
                                     .map_err(|error| (error, Vec::new()))?;
+                                let named = if self.is_client() {
+                                    Named::of(&ops)
+                                } else {
+                                    Vec::new()
+                                };
                                 let (ops, roots) = if applied {
                                     let (ops, mut roots) = db
                                         .resolve_deltas(policy, ops)
@@ -22592,6 +22697,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         &retention,
                                         false,
                                         applied,
+                                        named,
                                     )
                                     .await
                                 })
@@ -23264,6 +23370,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 &retention,
                 true,
                 true,
+                Vec::new(),
             )
             .await
         })
@@ -23289,6 +23396,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         retention: &BTreeSet<String>,
         trial: bool,
         applied: bool,
+        named: Vec<Named>,
     ) -> Result<(Vec<RowKey>, Vec<Echoable>), (Error, Vec<RowKey>)> {
         let active_schema = self.operation_schema();
         // A clock past what this store counts (its own plus the offset
@@ -23308,11 +23416,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         } else {
             let rows =
                 (self.inner.without_overlay().named_rows(&ops)).map_err(|e| (e, Vec::new()))?;
-            let carried = ops
-                .iter()
-                .map(|op| (op.deltas.clone(), op.access_proof.clone()))
-                .collect();
-            Some(Unapplied { rows, carried })
+            Some(Unapplied { rows })
         };
         let ops: Vec<StagedOp> = match ops.into_iter().map(from_wire).collect::<Result<_, _>>() {
             Ok(ops) => ops,
@@ -23762,6 +23866,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 origin: id,
                                 clock,
                                 bases,
+                                named,
                                 unapplied,
                             }),
                             None,
