@@ -80,7 +80,11 @@ export interface BrowserWorkerConnection {
   getWorkerRealmId?(): string | undefined;
   waitForServerConnection(): Promise<void>;
   updateAuth(authJson: string, sessionClaims: Record<string, unknown>): Promise<void>;
-  disconnect(): Promise<void>;
+  /**
+   * `repeat`: only as this tab was offline before it joined the worker, which
+   * ignores it if a tab has asked it to disconnect or reconnect since.
+   */
+  disconnect(options?: { repeat?: true }): Promise<void>;
   reconnect(authJson: string, sessionClaims: Record<string, unknown>): Promise<void>;
   /** Delete the store; resolves with how many unconfirmed writes it took, when the worker says. */
   deleteStorage(): Promise<{ pendingUploads?: number } | void>;
