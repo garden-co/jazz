@@ -190,3 +190,17 @@ export function unreadableTargetError(operation: "Update" | "Upsert", table: str
     { code: "permission_denied" },
   );
 }
+
+/**
+ * An update of a row this replica does not hold, while the server has not
+ * said whether it exists. Nothing was staged, so trying again cannot write
+ * twice.
+ */
+export function unansweredTargetError(operation: "Update", table: string): Error {
+  return Object.assign(
+    new Error(
+      `${operation} failed: the row in table ${table} isn't loaded on this device, and the server hasn't answered yet. Nothing was saved, so it is safe to try again.`,
+    ),
+    { code: "row_not_loaded" },
+  );
+}

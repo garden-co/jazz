@@ -83,6 +83,7 @@ import {
 import {
   isRowNotHeld,
   nativeCoreErrorCode,
+  unansweredTargetError,
   unreadableTargetError,
 } from "./native-runtime/native-error-code.js";
 import { writeRow } from "./write-row.js";
@@ -1605,15 +1606,16 @@ function transformInputColumns(
 
 /**
  * How long an update of a row this replica hasn't loaded waits for the
- * server to send it, before it is refused as a row the session can't find.
+ * server to answer, before it fails with {@link unansweredTargetError}.
  */
 const LOAD_ROW_WAIT_MS = 10_000;
 
 /**
  * Read one row by id from the server through the caller's session, so this
  * replica holds it before a write stages against it. The read waits for the
- * server at most {@link LOAD_ROW_WAIT_MS}: offline, it finds no row and the
- * update fails instead of hanging, with the writes queued behind it.
+ * server at most {@link LOAD_ROW_WAIT_MS}: offline, the update fails instead of
+ * hanging, with the writes queued behind it. Resolves whether the server
+ * answered, not whether it sent the row.
  */
 function loadRow(
   client: JazzClient,
@@ -1621,7 +1623,7 @@ function loadRow(
   id: string,
   session: Session | undefined,
   branch: NonNullable<ReturnType<typeof normalizeViewOptions>>["branch"],
-): Promise<unknown[]> {
+): Promise<boolean> {
   const built = JSON.stringify({
     table: table._table,
     conditions: [{ column: "id", op: "eq", value: id }],
@@ -1633,10 +1635,10 @@ function loadRow(
     session,
   );
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<unknown[]>((resolve) => {
-    timer = setTimeout(() => resolve([]), LOAD_ROW_WAIT_MS);
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), LOAD_ROW_WAIT_MS);
   });
-  return Promise.race([read, timeout]).finally(() => clearTimeout(timer));
+  return Promise.race([read.then(() => true), timeout]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -4445,19 +4447,22 @@ export class Db {
         // access, and only the authority decides whether the session may
         // write it. Stage again whatever came back, waiting here for a key
         // the loaded row turns out to need.
-        return loadRow(client, table, id, context?.readSession, normalized?.branch).then(() =>
-          client.retryAfterKey(() => {
-            try {
-              return submit(record);
-            } catch (retryError) {
-              // Still not held: the server sent no row, so it does not exist
-              // or the session may not read it, and the two are refused alike,
-              // with the denial's code, as the authority answers. Any other
-              // failure says nothing about the row and is thrown as it is.
-              if (!isRowNotHeld(retryError)) throw retryError;
-              throw unreadableTargetError("Update", table._table);
-            }
-          }),
+        return loadRow(client, table, id, context?.readSession, normalized?.branch).then(
+          (answered) =>
+            client.retryAfterKey(() => {
+              try {
+                return submit(record);
+              } catch (retryError) {
+                // Still not held: the server sent no row, so it does not exist
+                // or the session may not read it, and the two are refused alike,
+                // with the denial's code, as the authority answers. If it has not
+                // answered, nothing is known about the row. Any other failure
+                // says nothing about it either and is thrown as it is.
+                if (!isRowNotHeld(retryError)) throw retryError;
+                if (!answered) throw unansweredTargetError("Update", table._table);
+                throw unreadableTargetError("Update", table._table);
+              }
+            }),
         );
       }
     }
