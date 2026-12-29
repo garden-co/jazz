@@ -698,12 +698,24 @@ its own (one from before the relay's store was reset) cannot be named
 upstream: the write counts as built
 on the newest version of the row the relay holds accepted upstream, so it may
 be flagged over a version its writer saw but never the other way round. A
-base on a commit the relay rejected or never received rejects the write there
+base on a commit the relay rejected rejects the write there
 (`predecessor_rejected`). A `Commit` of another session's node that never
 reached the relay (its store came back without it) may still come: that
 session sends its unanswered commits again once it connects. So the relay holds
 the commit built on it, and what its session sent after it (§8.2.1), for up to
-5 seconds, once per node the session names, and then refuses it (`predecessor_rejected`).
+5 seconds, once per node the session names.
+
+What became of a commit the relay does not know, after that wait or at once
+for one of the session's own, only the upstream can tell: it may have landed
+before the relay lost its store. So the relay leaves that base as the session
+named it, and uploads the write without applying it, as it does one whose rows
+it lacks (§8.2). It refuses the write instead (`predecessor_rejected`) from a
+session of another identity than its own, and where Core would take any base,
+in a latest-only table (§4.9): the unknown commit could still arrive, land over
+the newer write and replace it without a word to its writer. Which tables are
+latest-only it knows only from its upstream's catalogue, so without one on a
+live connection it refuses too. A table switched to latest-only between that
+decision and the upload's arrival is a known limit.
 
 Core resolves each base before it applies the commit: `Seq(S)` is the
 accepted version at `S` (not checked against the row's history: a seq the

@@ -379,13 +379,68 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(Some(mask))
     }
 
+    /// The session's commit `base` names, with its writer's node: `sender`'s
+    /// own, or another session's. `None` for a version or a commit of this
+    /// relay's own.
+    fn session_commit(&self, sender: ([u8; 16], u64), base: &WireBase) -> Option<([u8; 16], u64)> {
+        match base.on {
+            BuiltOn::Own { back } => Some((sender.0, sender.1.checked_sub(back)?)),
+            BuiltOn::Commit { node, tx } if node != *self.identity.node.as_bytes() => {
+                Some((node, tx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `ops` build on a session's commit this relay never received,
+    /// or lost with its store. Only the upstream can tell what became of it,
+    /// so it decides the write (see [`Self::left_to_upstream`]).
+    pub(super) async fn builds_on_unknown(
+        &self,
+        sender: ([u8; 16], u64),
+        ops: &[WireOp],
+    ) -> Result<bool, Error> {
+        for base in ops.iter().flat_map(|op| &op.bases) {
+            if let Some((node, tx)) = self.session_commit(sender, base)
+                && !self.received_commit(node, tx).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `base`, of a write to `table` this relay uploads without
+    /// applying it, names a commit it does not know, for the upstream to
+    /// resolve. Never in a latest-only table: the upstream takes any base
+    /// there (SPEC 4 §4.9), so another session's older commit that arrives
+    /// later would replace the write, and nobody would hear of it. So only
+    /// while this relay knows the versions the upstream deployed. Two gaps
+    /// stay, both only when a table is switched to latest-only at that
+    /// moment: while the upload is on its way, and while it waits for a link
+    /// that went down before it was sent.
+    async fn left_to_upstream(
+        &self,
+        sender: ([u8; 16], u64),
+        table: &str,
+        base: &WireBase,
+    ) -> Result<bool, Error> {
+        let decides = self.knows_deployed() && !self.latest_only(table);
+        Ok(match self.session_commit(sender, base) {
+            Some((node, tx)) if decides => !self.received_commit(node, tx).await?,
+            _ => false,
+        })
+    }
+
     /// A session's bases, renamed for this relay's upstream (SPEC 4 §4.6),
     /// which knows the session's commits by their ids, as this relay
     /// uploads them: an accepted upstream seq and a base on one of the
     /// session's own commits stay; one of this relay's unsettled versions
     /// it shipped the session is named by the id of the commit that wrote
     /// it (this relay's own, or another session's it carries). A base on a
-    /// commit this relay rejected, or never received, rejects the write. An
+    /// commit this relay rejected rejects the write; one on a commit it does
+    /// not know stays, if it left the write unapplied (`applied` false, see
+    /// [`Self::left_to_upstream`]), and rejects it otherwise. An
     /// unsettled version of this relay's node that is not one of its
     /// commits (one from before a reset) cannot be named upstream: the
     /// write counts as built on the newest version of the row this relay
@@ -396,11 +451,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         sender: ([u8; 16], u64),
         ops: &[PreparedWrite],
         bases: Vec<(usize, WireBase)>,
+        applied: bool,
     ) -> Result<Vec<(usize, WireBase)>, Error> {
         let me = *self.identity.node.as_bytes();
         let pending = self.client().expect("a relay is a client").pending.clone();
         let mut out = Vec::with_capacity(bases.len());
         for (op, base) in bases {
+            let (table, _) = self.based_row(ops, op)?;
+            if !applied && self.left_to_upstream(sender, table, &base).await? {
+                out.push((op, base));
+                continue;
+            }
             // A version this relay shipped the session: one of the
             // commits it carries, by the writer's id, is its own here.
             let on = match base.on {
@@ -630,12 +691,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// in its own history, for the echo inference alone (see `Echoable`):
     /// its sessions also build on its unsettled versions, named as its
     /// commits, and on another session's commit it has since settled
-    /// upstream, which it resolves as `relay_bases` does.
+    /// upstream, which it resolves as `relay_bases` does. One it leaves to
+    /// the upstream landed nowhere here.
     pub(super) async fn relay_landed(
         &self,
         sender: ([u8; 16], u64),
         ops: &[PreparedWrite],
         bases: &[(usize, WireBase)],
+        applied: bool,
     ) -> Result<HashMap<RowKey, Pos>, Error> {
         let me = *self.identity.node.as_bytes();
         // A session commit this relay carries, by its writer's id: its
@@ -653,6 +716,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut landed = HashMap::new();
         for (op, base) in bases {
             let (table, row) = self.based_row(ops, *op)?;
+            if !applied && self.left_to_upstream(sender, table, base).await? {
+                continue;
+            }
             let at = match base.on {
                 BuiltOn::Seq(seq) => Pos::at(seq),
                 BuiltOn::Commit { node, tx } if node == me => self.own_pos(tx),

@@ -3549,9 +3549,9 @@ pub(crate) struct Relayed {
 }
 
 /// A session's commit its relay cannot apply yet, as it lacks a row the
-/// writer held (its store came back without its newest changes, or the
-/// session reached another relay). Only the authority decides it
-/// (`INV-TX-23`); it replays here once the rows arrive.
+/// writer held or the commit it built on (its store came back without its
+/// newest changes, or the session reached another relay). Only the authority
+/// decides it (`INV-TX-23`); it replays here once the rows arrive.
 struct Unapplied {
     /// The rows it writes, which no version stored here names.
     rows: Vec<RowKey>,
@@ -4256,8 +4256,8 @@ impl SettledBy {
 // ---- server state ---------------------------------------------------------
 
 /// How long a relay holds a session's commit built on another session's that
-/// never reached it, before it refuses it: long enough for a tab that is
-/// still open to connect and send its unanswered commits again.
+/// never reached it, before it goes on without that one: long enough for a
+/// tab that is still open to connect and send its unanswered commits again.
 pub(crate) const BASE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// An upstream subscription's identity: query, binding, include_deleted.
@@ -19551,8 +19551,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Whether a commit of session `index`, as `node`, waits: this relay has
     /// not received another session's commit it was built on, and that
     /// session may still send it again (its tab outlived this relay's store,
-    /// or has yet to reconnect). Bounded by [`BASE_WAIT`]; then it is
-    /// refused, as what it was built on is unknown.
+    /// or has yet to reconnect). Bounded by [`BASE_WAIT`]; then the upstream
+    /// decides it, or this relay refuses it (see `left_to_upstream`).
     async fn waits_for_base(
         &self,
         index: usize,
@@ -23245,6 +23245,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         let inner = self.inner.without_overlay();
                                         let schema = db.operation_schema();
                                         Ok(!inner.lacks_bases(&schema, &ops).await?
+                                            && !inner.builds_on_unknown((node, tx), &ops).await?
                                             && !inner.may_have_landed(&ops, clock).await?)
                                     })
                                     .await
@@ -24224,10 +24225,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Where the bases landed in this relay's own history, for
                 // the echo inference alone (see `Echoable`).
                 (async {
-                    let landed = inner.relay_landed(id, &prepared, &bases).await?;
+                    let landed = inner.relay_landed(id, &prepared, &bases, applied).await?;
                     {
                         inner
-                            .relay_bases(id, &prepared, bases)
+                            .relay_bases(id, &prepared, bases, applied)
                             .await
                             .map(|bases| (bases, HashMap::new(), landed))
                     }
