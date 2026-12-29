@@ -9,8 +9,10 @@ on:
     # Include removal so its no-op run joins the same concurrency group and
     # cancels a previously queued or running artifact build for this PR.
     types: [opened, reopened, synchronize, labeled, unlabeled]
+  # nightly-tests.yml runs these builds on main once a day.
+  workflow_call:
   push:
-    branches: [main, release]
+    branches: [release]
     paths:
       - "Cargo.lock"
       - "Cargo.toml"
@@ -31,7 +33,7 @@ env:
 concurrency:
   # An unlabeled run has no jobs, but still cancels stale work for this PR.
   group: rn-native-artifacts-${{ github.event.pull_request.number || github.ref }}
-  # Keep each qualifying main push intact; PR label changes replace stale work.
+  # Keep each qualifying release push intact; PR label changes replace stale work.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -75,7 +77,8 @@ jobs:
       - run: JAZZ_NATIVE_RELAY_SOURCE_REVISION="$(git rev-parse HEAD)" JAZZ_NATIVE_RELAY_CARGO_NDK_VERSION="${JAZZ_RN_CARGO_NDK_VERSION}" node crates/jazz-rn/scripts/verify-relay-artifacts.mjs android
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: jazz-rn-relay-android
+          # Not build-jazz-packages.yml's name: the nightly runs both.
+          name: rn-link-relay-android
           path: |
             crates/jazz-rn/android/src/main/jniLibs
             crates/jazz-rn/android/jazz-native-relay.manifest.json
@@ -110,7 +113,7 @@ jobs:
       - run: JAZZ_NATIVE_RELAY_SOURCE_REVISION="$(git rev-parse HEAD)" node crates/jazz-rn/scripts/verify-relay-artifacts.mjs ios
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: jazz-rn-relay-ios
+          name: rn-link-relay-ios
           path: |
             crates/jazz-rn/JazzNativeRelay.xcframework
             crates/jazz-rn/ios/jazz-native-relay.manifest.json
@@ -146,7 +149,7 @@ jobs:
           key: rn-artifacts-android-link-${{ hashFiles('pnpm-lock.yaml', 'examples/todo-client-localfirst-expo/**', 'crates/jazz-rn/android/**', 'crates/jazz-rn/native/**') }}
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          name: jazz-rn-relay-android
+          name: rn-link-relay-android
           path: crates/jazz-rn
       - name: Stage downloaded android payload package
         run: JAZZ_NATIVE_RELAY_SOURCE_REVISION="$(git rev-parse HEAD)" JAZZ_NATIVE_RELAY_CARGO_NDK_VERSION="${JAZZ_RN_CARGO_NDK_VERSION}" node dev/artifacts/rn-packages.mjs stage android
@@ -178,7 +181,7 @@ jobs:
           key: rn-artifacts-ios-link-macos-15-${{ hashFiles('pnpm-lock.yaml', 'examples/todo-client-localfirst-expo/**', 'crates/jazz-rn/ios/**', 'crates/jazz-rn/native/**', 'crates/jazz-rn/JazzRn.podspec') }}
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
         with:
-          name: jazz-rn-relay-ios
+          name: rn-link-relay-ios
           path: crates/jazz-rn
       - name: Stage downloaded ios payload package
         run: JAZZ_NATIVE_RELAY_SOURCE_REVISION="$(git rev-parse HEAD)" JAZZ_NATIVE_RELAY_CARGO_NDK_VERSION="${JAZZ_RN_CARGO_NDK_VERSION}" node dev/artifacts/rn-packages.mjs stage ios

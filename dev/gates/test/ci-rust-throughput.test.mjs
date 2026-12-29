@@ -112,6 +112,7 @@ const assertUsesBlacksmithRunner = (jobName, jobSource) => {
     "test-storage-compat",
     "test-durable-object-limits",
     "test-wasm-durable-object",
+    "test-binding-encryption",
     "test-ts",
     "test-react-native",
     "test-go",
@@ -208,6 +209,7 @@ const assertSuiteS3ConfigurationBoundary = (source) => {
     "test-storage-compat",
     "test-durable-object-limits",
     "test-wasm-durable-object",
+    "test-binding-encryption",
     "test-ts",
     "test-go",
     "test-go-ts-backend",
@@ -855,12 +857,7 @@ test("Rust CI keeps the bounded real differential oracle in its shared command p
   );
   assert.match(aggregate, /test "\$\{WORKSPACE_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{STORAGE_COMPAT_RESULT\}" = success/);
-  assert.match(aggregate, /test "\$\{DURABLE_OBJECT_LIMITS_RESULT\}" = success/);
-  assert.match(aggregate, /test "\$\{JAZZ_FFI_BINDINGS_RESULT\}" = success/);
   assert.match(aggregate, /test "\$\{CRATES_PACKAGE_RESULT\}" = success/);
-  assert.match(aggregate, /test "\$\{KOTLIN_RESULT\}" = success/);
-  assert.match(aggregate, /test "\$\{KOTLIN_ANDROID_RESULT\}" = success/);
-  assert.match(aggregate, /test "\$\{KOTLIN_ANDROID_EMULATOR_RESULT\}" = success/);
   // The macOS and Windows text merge corpus jobs run unless the change
   // detection succeeded and said the merge is unchanged; the aggregate's
   // handling of their outcomes is executed in the test below.
@@ -1025,6 +1022,7 @@ test("shared Rust cache writes are main and merge-group only while trusted PRs r
     "test-storage-compat",
     "test-durable-object-limits",
     "test-wasm-durable-object",
+    "test-binding-encryption",
     "test-ts",
     "test-go",
     "test-go-ts-backend",
@@ -1462,7 +1460,7 @@ test("React Native artifact builds are explicit same-repository label opt-ins", 
   assert.deepEqual(document.on.pull_request, {
     types: ["opened", "reopened", "synchronize", "labeled", "unlabeled"],
   });
-  assert.deepEqual(document.on.push.branches, ["main", "release"]);
+  assert.deepEqual(document.on.push.branches, ["release"]);
   assertRnNativeArtifactPushPaths(document.on.push.paths);
   assert.throws(
     () =>
@@ -2254,17 +2252,9 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
   for (const name of [
     "test-rust-workspace",
     "test-storage-compat",
-    "test-durable-object-limits",
-    "test-wasm-durable-object",
+    "test-binding-encryption",
     "test-ts",
-    "test-react-native",
-    "test-jazz-ffi-bindings",
     "test-crates-package",
-    "test-go",
-    "test-go-ts-backend",
-    "test-kotlin",
-    "test-kotlin-android",
-    "test-kotlin-android-emulator",
     "text-merge-changes",
   ])
     assert.equal(
@@ -2272,6 +2262,26 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
       "inputs.scope == 'full'",
       `${name} must run only in the full scope`,
     );
+  // These run nightly, and in a full run only when their own code changed or
+  // the detection did not say (nightly-suites.test.mjs).
+  for (const [name, changed] of Object.entries({
+    "test-durable-object-limits": "durable-object-limits",
+    "test-wasm-durable-object": "durable-object-runtime",
+    "test-react-native": "react-native",
+    "test-jazz-ffi-bindings": "bindings",
+    "test-go": "go",
+    "test-go-ts-backend": "go",
+    "test-kotlin": "kotlin",
+    "test-kotlin-android": "kotlin",
+    "test-kotlin-android-emulator": "kotlin",
+  })) {
+    assert.deepEqual(suite.jobs[name].needs, ["text-merge-changes"], name);
+    assert.equal(
+      suite.jobs[name].if,
+      `\${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.${changed} != 'false') }}`,
+      name,
+    );
+  }
   assert.equal(suite.jobs["test-rust"].if, "always() && inputs.scope == 'full'");
   // The Next.js trace test (B65-1) on ready PRs; its setup and trace steps
   // run only when the next-trace-decide partition finds the PR touches the
@@ -2281,6 +2291,7 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
     Object.keys(suite.jobs).sort(),
     [
       "lint",
+      "test-binding-encryption",
       "test-crates-package",
       "test-durable-object-limits",
       "test-go",
