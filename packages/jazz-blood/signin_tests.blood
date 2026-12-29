@@ -58,21 +58,12 @@ test "a request the app doesn't answer leaves the user signed in, and Jazz asks 
     }
 }
 
-@tag("relay")
 test "an answer that comes too late is not the next question's" {
-    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
-        let db = open_impatient(300)?
-        defer db.close(0)?
-        cause_request(db)?
-        assert db.token_request(5_000) is .Some(.Expired)
-        sleep_ms(500)
-        db.answer_token("nonsense")
-        assert db.token_request(5_000) is .Some(.Expired)
-        db.answer_token(jwt("alice", HOUR, 1))
-        // The server would refuse the late one, and Jazz would ask once more.
-        assert db.token_request(2_500) is .None
-        assert session(db)?.contains("signedIn")
-    }
+    let t = new_tokens("held", 50_000_000)?
+    t.state.with_mutex { mut s => s.opening = false }
+    let _ = t.answers.send(.Some("late"))
+    assert ask_at(t.ctx, .Expired) is .Some(.Failed { .. })
+    free_tokens(move t)
 }
 
 @tag("relay")
@@ -130,5 +121,45 @@ test "a device key gives the same account and rows on the next open" {
                 assert rows.len() == 1
             }
         }
+    }
+}
+
+test "a request the app never takes goes away with its question" {
+    let t = new_tokens("held", 50_000_000)?
+    t.state.with_mutex { mut s => s.opening = false }
+    assert ask_at(t.ctx, .Renew) is .Some(.Failed { .. })
+    assert t.asks.len() == 0
+    free_tokens(move t)
+}
+
+test "two questions at once each get an answer" {
+    provide { std.tasks.PoolTasks } {
+        let t = new_tokens("held", 5_000_000_000)?
+        t.state.with_mutex { mut s => s.opening = false }
+        let ctx = t.ctx
+        scope {
+            let one = fork { ask_at(ctx, .Connect) }
+            let two = fork { ask_at(ctx, .Renew) }
+            for token in ["a", "b"] {
+                assert t.asks.recv_timeout(5_000_000_000).is_ok()
+                let _ = t.answers.send(.Some(token.clone()))
+            }
+            assert std.tasks.Task.join_ok(move one) is .Some(.Token { .. })
+            assert std.tasks.Task.join_ok(move two) is .Some(.Token { .. })
+        }
+        free_tokens(move t)
+    }
+}
+
+test "a bearer's app is refused when no more handles are left" {
+    provide { std.sys.Host, Native } {
+        let app = fixture()?
+        let taken: Vec<u64> = []
+        while std.hot.try_box_new_shared(0u64) is .Ok(b) { taken.push(b) }
+        match try { open(app, Config { app_id: APP_ID, server_url: NOWHERE, auth: .Bearer { token: "t" } })? } {
+            .Ok(db) => { db.close(0)?; assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message == "this process has too many apps and subscriptions open" }
+        }
+        for b in taken { assert std.hot.try_box_drop<u64>(b) }
     }
 }
