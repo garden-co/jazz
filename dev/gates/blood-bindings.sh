@@ -36,7 +36,8 @@ if [ "$(blood --version 2>/dev/null | cut -d' ' -f2)" != "${blood_version}" ]; t
 fi
 blood --version
 export BLOOD_OFFLINE=1 BLOOD_PKG_CACHE="${work}/pkg-cache"
-git config --global --add safe.directory "${root}" || true
+# The CI container runs as another user than the one that owns the checkout.
+[ -z "${GITHUB_ACTIONS:-}" ] || git config --global --add safe.directory "${root}"
 
 cargo build -p jazz-ffi
 cargo build -p jazz-tools --bin jazz-tools
