@@ -22,9 +22,11 @@ app's `schema.ts`. [`example/`](example) is a small to-do app built that way, an
 - **Answer each token request within a minute.** With `.Bearer` sign-in, call
   `db.token_request` regularly and reply with `db.answer_token` or `db.sign_out`. A request
   left unanswered lapses: the user stays signed in, and Jazz asks again. `token_request`
-  returns `.None` when none comes in time, and fails with `Interrupted` in a cancelled task.
+  returns `.None` when none comes in time. A cancelled task still gets a request that is
+  already there; only when it would wait does the call fail with `Interrupted`.
 - **`live.next` takes a timeout** and returns `.None` when nothing arrives in time. Changes
-  wait in memory until you take them. An error ends the live query.
+  wait in memory until you take them. An error ends the live query, except `Interrupted`:
+  that says the task was cancelled, and the live query goes on.
 - **A write succeeding does not mean the server accepted it.** Call `db.wait_for_sync` to
   learn that the server refused one: `close` doesn't report it. If the wait runs out of time,
   the write is still sent later; a timeout of `0` always runs out.
@@ -53,6 +55,7 @@ dependency on `jazz` needs `allow_ffi: true`. A Git dependency also needs
 
 ## Not yet
 
+- The filters `in`, `notIn`, `startsWith` and `endsWith`, and joining filters with OR.
 - Options on reads, writes and transactions: durability tiers, serializable transactions,
   upsert and restore.
 - Related rows, and choosing which columns to read.
@@ -69,8 +72,9 @@ dependency on `jazz` needs `allow_ffi: true`. A Git dependency also needs
 The gate runs everything on Linux: it builds `jazz-ffi` and the test server, checks that an
 app installed from a library archive starts, runs `blood check`, `blood lint` and the
 programs in `refused/` that must not compile, then runs the tests plain and under
-AddressSanitizer. It needs Cargo, Node and Clang 16 or later, and downloads Blood if the
-right version is not on `PATH`.
+AddressSanitizer. It needs Cargo, Node and Clang 16 or later. If the right version of Blood
+is not on `PATH`, it downloads it and keeps it under `~/.cache/jazz-gates`. It copies the
+library it built into `lib/`, where the tests link it.
 
 ```sh
 node dev/gates/local-ci-equivalent.mjs --ci-partition blood

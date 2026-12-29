@@ -81,16 +81,18 @@ test "an answer that is no token leaves the user signed in" {
     }
 }
 
-@tag("relay", "slow")
+@tag("relay", "slow") @timeout(ms: 90_000)
 test "a token near its end is renewed before it ends" {
     provide { std.sys.Host, Native } {
-        let db = open_relay(.Bearer { token: jwt("alice", 31) })?
+        // Jazz renews ahead only a token with 30 s or more left once the app is open, and does it after 4/5 of
+        // what is left. With 40 s that is 24 to 32 s from here, even if opening took 10 s.
+        let made = std.sys.Clock.now()
+        let db = open_relay(.Bearer { token: jwt("alice", 40) })?
         defer db.close(0)?
         let start = std.sys.Clock.now()
-        assert db.token_request(30_000)? is .Some(.Renew)
-        let after = ms_since(start)
-        assert after > 20_000
-        assert after < 28_000
+        assert db.token_request(38_000)? is .Some(.Renew)
+        assert ms_since(start) > 20_000
+        assert ms_since(made) < 40_000
         db.answer_token(jwt("alice", HOUR))
         assert db.token_request(1_500)? is .None
         assert session(db)?.contains("signedIn")
@@ -218,11 +220,10 @@ test "freeing waits for a thread that is slow to let go" {
     }
 }
 
-/// Asks as `ask_at` does, but gives up after 300 ms.
+/// Asks as `ask_at` does, but gives up after 2 s, which is long enough for the app to take the request first.
 fn ask_briefly(ctx: u64, reason: TokenReason) -> Answer {
-    let ends = std.hot.with_box(ctx) { e: CallbackEnds =>
-        CallbackEnds { asks: e.asks.share(), asked: e.asked.share(), answers: e.answers.share(), state: e.state.share(), limit_ns: 300_000_000 }
-    }
+    let .Some(ends) = share_ends(ctx) else { return .Failed { message: "the box is gone" } }
+    ends.limit_ns = 2_000_000_000
     let reply = ask(ends, reason)
     free_ends(move ends)
     reply
@@ -284,6 +285,80 @@ test "answers that nothing asked for don't pile up, and the next question still 
             match std.tasks.Task.join_ok(move question) { .Some(.Token { text }) => { assert text == "asked" }, _ => { assert false } }
         }
         free_without_app(move db)
+    }
+}
+
+/// Two questions, one taken by the app and one not; returns whether a single answer ended both.
+fn one_answer_for_two(db: Db, ctx: u64) -> bool needs { std.tasks.Tasks } {
+    let ended = false
+    scope {
+        let taken = fork { ask_at(ctx, .Expired) }
+        let reason = try { db.token_request(5_000)? }
+        let queued_one = fork { ask_at(ctx, .Renew) }
+        if db.tokens is .Some(t) { let _ = queued(t, 1) }
+        db.answer_token("new")
+        let a = std.tasks.Task.join_ok(move taken)
+        let b = std.tasks.Task.join_ok(move queued_one)
+        // The one the app didn't take needs nothing more.
+        ended = reason is .Ok(.Some(.Expired)) && a is .Some(.Token { .. }) && b is .Some(.Token { .. }) && try { db.token_request(0)? } is .Ok(.None)
+    }
+    ended
+}
+
+test "one answer serves the request the app took and one it didn't, 300 times" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        let ended: u64 = 0
+        for _ in 0..300 { if one_answer_for_two(db, ctx) { ended += 1 } else { break } }
+        if db.tokens is .Some(t) { assert t.answers.len() == 0 }
+        free_without_app(move db)
+        assert ended == 300
+    }
+}
+
+test "an answer more than was needed is not kept" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        scope {
+            let question = fork { ask_at(ctx, .Expired) }
+            if db.tokens is .Some(t) {
+                assert queued(t, 1)
+                t.state.with_mutex { mut _s => for _ in 0..2 { let _ = t.answers.send(.Some("new")) } }
+            }
+            assert std.tasks.Task.join_ok(move question) is .Some(.Token { .. })
+        }
+        if db.tokens is .Some(t) { assert t.answers.len() == 0 }
+        free_without_app(move db)
+    }
+}
+
+/// Answers two questions once while a third comes; returns whether the first two both got the answer.
+fn answer_as_a_third_comes(db: Db, ctx: u64) -> bool needs { std.tasks.Tasks } {
+    let served = false
+    scope {
+        let one = fork { ask_at(ctx, .Expired) }
+        let two = fork { ask_at(ctx, .Renew) }
+        if db.tokens is .Some(t) { let _ = queued(t, 2) }
+        let third = fork { ask_at(ctx, .Connect) }
+        db.answer_token("first")
+        served = std.tasks.Task.join_ok(move one) is .Some(.Token { .. })
+        served = std.tasks.Task.join_ok(move two) is .Some(.Token { .. }) && served
+        // It came before the answer and was served too, or it comes to the app now.
+        while !std.tasks.Task.is_finished(third) {
+            if try { db.token_request(1)? } is .Ok(.Some(_)) { db.answer_token("second") }
+        }
+        served = std.tasks.Task.join_ok(move third) is .Some(.Token { .. }) && served
+    }
+    served
+}
+
+test "a question that comes as the app answers takes no other question's answer, 3,000 times" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        let served: u64 = 0
+        for _ in 0..3_000 { if answer_as_a_third_comes(db, ctx) { served += 1 } else { break } }
+        free_without_app(move db)
+        assert served == 3_000
     }
 }
 

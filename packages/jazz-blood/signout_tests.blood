@@ -51,15 +51,21 @@ test "a refused sign-out leaves the app open" {
 }
 
 test "a sign-out that fails leaves token requests as they were" {
-    let t = new_tokens("held", 5_000_000_000)?
-    t.state.with_mutex { mut s => s.opening = false }
-    set_leaving(t, true)
-    assert ask_at(t.ctx, .Refresh) is .Some(.Failed { .. })
-    set_leaving(t, false)
-    let _ = t.answers.send(.Some("late"))
-    t.state.with_mutex { mut s => s.waiting = [0] }
-    assert ask_at(t.ctx, .Refresh) is .Some(.Token { .. })
-    free_tokens(move t)
+    provide { std.tasks.PoolTasks } {
+        let t = new_tokens("held", 5_000_000_000)?
+        t.state.with_mutex { mut s => s.opening = false }
+        let ctx = t.ctx
+        set_leaving(t, true)
+        assert ask_at(ctx, .Refresh) is .Some(.Failed { .. })
+        set_leaving(t, false)
+        scope {
+            let question = fork { ask_at(ctx, .Refresh) }
+            assert queued(t, 1)
+            let _ = t.answers.send(.Some("new"))
+            assert std.tasks.Task.join_ok(move question) is .Some(.Token { .. })
+        }
+        free_tokens(move t)
+    }
 }
 
 fn holds_no_token(t: Tokens) -> bool {
@@ -77,7 +83,7 @@ fn open_with_tokens() -> (Db, u64) needs { Native, std.sys.Fs } fails { Error, s
     (Db { handle, tokens: move tokens }, ctx)
 }
 
-test "after signing out no token stays in memory, and a question fails" {
+test "after signing out no token is left to give, and a question fails" {
     provide { std.sys.Host, Native } {
         let (db, ctx) = open_with_tokens()?
         defer db.close(0)?
