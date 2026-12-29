@@ -213,7 +213,9 @@ Every call throws a `JazzError` (catch it with `catch let error as JazzError`). 
 `refused` (validation, permissions or not supported yet), `io`, `closed`, `decoding`,
 `cancelled` (the calling task was cancelled), `stillQueued` (cancelled after the write was saved
 locally: it may still reach the server, so don't retry it), `permissionDenied` (your backend's permissions
-refused it, seen when waiting for the `global` tier), `notSupported`, `conflict` (a serializable
+refused it, seen when waiting for the `global` tier), `outcomeUnknown` (the write may have been
+applied, or is saved on the device and waits: read its row before making it again), `notSupported`,
+`conflict` (a serializable
 transaction lost to another write: retry it), and for a `JazzSession`'s clients `replaced` and
 `noUser`.
 

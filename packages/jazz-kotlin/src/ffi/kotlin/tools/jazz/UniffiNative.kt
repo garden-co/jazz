@@ -146,6 +146,7 @@ public class UniffiNative internal constructor(private val root: JazzHandle) : N
                 is FfiException.Permission -> JazzException.Permission(e.reason)
                 is FfiException.NotSupported -> JazzException.NotSupported(e.reason)
                 is FfiException.Conflict -> JazzException.Conflict(e.reason)
+                is FfiException.OutcomeUnknown -> JazzException.OutcomeUnknown(e.reason)
                 is FfiException.Replaced -> JazzException.Replaced(e.reason)
                 is FfiException.NoUser -> JazzException.NoUser(e.status, e.reason)
                 // Cut short by its call's control, which only a cancelled coroutine

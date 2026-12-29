@@ -16,6 +16,7 @@ func TestErrorsMatchTheirSentinels(t *testing.T) {
 		{`{"kind":"refused","message":"not supported yet: includes"}`, ErrNotSupported},
 		{`{"kind":"permission","message":"insert on tasks","table":"tasks"}`, ErrPermission},
 		{`{"kind":"conflict","message":"serializable conflict"}`, ErrConflict},
+		{`{"kind":"outcomeUnknown","message":"saved on the device"}`, ErrOutcomeUnknown},
 		{`plain text`, ErrRefused},
 	} {
 		err := parseError(c.json)

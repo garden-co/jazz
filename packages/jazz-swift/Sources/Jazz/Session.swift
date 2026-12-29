@@ -126,11 +126,16 @@ public struct SyncError: Decodable, Hashable, Sendable {
     public var at: Date
 }
 
-/// A write the server refused (`Client.mutationErrors`).
+/// A write the server refused, or whose outcome is unknown
+/// (`Client.mutationErrors`).
 public struct MutationError: Decodable, Hashable, Sendable {
     /// The refused transaction's id.
     public var transaction: String
     public var message: String
+    /// TypeScript's `code`, such as `permission_denied`. With
+    /// `outcome_unknown` nothing refused the write: read its row before
+    /// making it again.
+    public var code: String
     /// Refused by the app's permissions (rather than, say, a conflict).
     public var denied: Bool
     /// From a serializable transaction.

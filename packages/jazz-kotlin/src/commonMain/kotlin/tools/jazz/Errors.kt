@@ -17,6 +17,14 @@ public sealed class JazzException(message: String, public val encryptionCode: St
     /** It conflicted with a concurrent change (a transaction lost). */
     public class Conflict(message: String) : JazzException(message)
 
+    /**
+     * A write waited on may have been applied, or is saved on the device
+     * and waits to be sent: nothing refused it. Read its row before making
+     * it again. [Jazz.mutationErrors] reports it too, with the
+     * code `outcome_unknown`.
+     */
+    public class OutcomeUnknown(message: String) : JazzException(message)
+
     /** Storage or network failed. */
     public class Io @JvmOverloads constructor(message: String, encryptionCode: String? = null) :
         JazzException(message, encryptionCode)
@@ -63,6 +71,7 @@ public sealed class JazzException(message: String, public val encryptionCode: St
             "permission" -> Permission(message)
             "notSupported" -> NotSupported(message)
             "conflict" -> Conflict(message)
+            "outcomeUnknown" -> OutcomeUnknown(message)
             "replaced" -> Replaced(message)
             else -> Subscription(message)
         }
@@ -78,13 +87,19 @@ public data class MutationError(
     val denied: Boolean,
     /** Whether it was a serializable transaction that conflicted. */
     val serializable: Boolean,
+    /**
+     * TypeScript's `code`, such as `permission_denied`. With
+     * `outcome_unknown` nothing refused the write: read its row before
+     * making it again.
+     */
+    val code: String = "",
 ) {
     internal companion object {
         fun parse(json: String): MutationError {
             val o = jazzJson.parseToJsonElement(json) as kotlinx.serialization.json.JsonObject
             fun str(k: String) = (o[k] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: ""
             fun bool(k: String) = (o[k] as? kotlinx.serialization.json.JsonPrimitive)?.content == "true"
-            return MutationError(str("transaction"), str("message"), bool("denied"), bool("serializable"))
+            return MutationError(str("transaction"), str("message"), bool("denied"), bool("serializable"), str("code"))
         }
     }
 }

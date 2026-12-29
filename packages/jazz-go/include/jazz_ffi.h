@@ -13,6 +13,8 @@
  * (with "contract": 2 in the open config, also "permission" (the app's
  * permissions refuse it), "notSupported" (not supported yet) and "conflict"
  * (a serializable transaction lost to another write; retry it),
+ * "outcomeUnknown" (a write waited on may have been applied, or is saved
+ * here and waits: read its row before making it again),
  * "bundleMismatch" (jazz_for_user: this client's permissions bundle isn't
  * the one the main backend serves; with "own" and "served", the two
  * bundle ids), "noAccount" (jazz_for_user: the user has no account yet;

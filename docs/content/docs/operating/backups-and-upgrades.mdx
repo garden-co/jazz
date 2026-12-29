@@ -97,6 +97,17 @@ once the new deployment has woken it, promoting the old deployment again doesn't
 To try an upgrade first, deploy it to a preview branch: with the per-branch setup, that preview gets
 a core of its own, separate from production's (a dry run with its own data, not a copy).
 
+## Upgrading from beta.12 or earlier
+
+TypeScript apps change nothing. This affects the experimental native clients:
+
+- **Swift and Kotlin:** `JazzError.outcomeUnknown` and `JazzException.OutcomeUnknown` are new, for a
+  write that may have been applied or that waits on the device. A `switch` over `JazzError` without a
+  `default`, and a `when` over `JazzException` without an `else`, stop compiling: add the case.
+- **Swift, Kotlin and Go:** a `MutationError` now has TypeScript's `code`. With `outcome_unknown`
+  nothing refused the write, so read its row before you make it again. In Go, a `MutationError`
+  literal without field names stops compiling: name the fields.
+
 ## Upgrading from beta.9
 
 History is narrower by default. A table without a `readHistory` rule now shows a past version to a

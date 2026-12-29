@@ -18,6 +18,11 @@ public enum JazzError: Error, Equatable, Sendable, CustomStringConvertible {
     case notSupported(String)
     /// A serializable transaction lost to another write: retrying may succeed.
     case conflict(String)
+    /// A write waited on may have been applied, or is saved on the device
+    /// and waits to be sent: nothing refused it. Read its row before making
+    /// it again. `mutationErrors` reports it too, with the code
+    /// `outcome_unknown`.
+    case outcomeUnknown(String)
     /// The calling task was cancelled. A wait on the server it ended
     /// changed nothing; a write it ended before the write was saved
     /// locally wasn't made.
@@ -41,6 +46,7 @@ public enum JazzError: Error, Equatable, Sendable, CustomStringConvertible {
         case .permissionDenied(let message): return "permission denied: \(message)"
         case .notSupported(let message): return "not supported yet: \(message)"
         case .conflict(let message): return "conflict: \(message)"
+        case .outcomeUnknown(let message): return "outcome unknown: \(message)"
         case .cancelled: return "cancelled"
         case .stillQueued(let message): return "still queued: \(message)"
         case .replaced(let message): return "replaced: \(message)"
@@ -71,6 +77,7 @@ public enum JazzError: Error, Equatable, Sendable, CustomStringConvertible {
         case .Permission(let message): return JazzError.permissionDenied(message)
         case .NotSupported(let message): return JazzError.notSupported(message)
         case .Conflict(let message): return JazzError.conflict(message)
+        case .OutcomeUnknown(let message): return JazzError.outcomeUnknown(message)
         // A backend client's (jazz-ffi's for_user and close with a
         // timeout); a Swift app never opens one, but the switch is
         // exhaustive.
@@ -610,6 +617,7 @@ final class Listener: SubscriptionListener, @unchecked Sendable {
         case "permission": return .permissionDenied(message)
         case "notSupported": return .notSupported(message)
         case "conflict": return .conflict(message)
+        case "outcomeUnknown": return .outcomeUnknown(message)
         case "replaced": return .replaced(message)
         case "noUser": return .noUser(message)
         default: return .io(message)

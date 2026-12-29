@@ -4296,10 +4296,17 @@ enum JazzError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
     )
     /**
      * Contract 2: encryption refused the operation (`code` names the
-     * refusal), or hit an I/O failure (`io`). Last, so the variants before
-     * it keep their indexes.
+     * refusal), or hit an I/O failure (`io`).
      */
     case Encryption(code: String, reason: String, io: Bool
+    )
+    /**
+     * Contract 2: a write waited on may have been applied, or be saved here
+     * and wait (TS's `code: "outcome_unknown"`): nothing refused it, so read
+     * its row before making it again. Last, so the variants before it keep
+     * their indexes.
+     */
+    case OutcomeUnknown(reason: String
     )
 
     
@@ -4375,6 +4382,9 @@ public struct FfiConverterTypeJazzError: FfiConverterRustBuffer {
             code: try FfiConverterString.read(from: &buf), 
             reason: try FfiConverterString.read(from: &buf), 
             io: try FfiConverterBool.read(from: &buf)
+            )
+        case 14: return .OutcomeUnknown(
+            reason: try FfiConverterString.read(from: &buf)
             )
 
          default: throw UniffiInternalError.unexpectedEnumCase
@@ -4459,6 +4469,11 @@ public struct FfiConverterTypeJazzError: FfiConverterRustBuffer {
             FfiConverterString.write(code, into: &buf)
             FfiConverterString.write(reason, into: &buf)
             FfiConverterBool.write(io, into: &buf)
+            
+        
+        case let .OutcomeUnknown(reason):
+            writeInt(&buf, Int32(14))
+            FfiConverterString.write(reason, into: &buf)
             
         }
     }

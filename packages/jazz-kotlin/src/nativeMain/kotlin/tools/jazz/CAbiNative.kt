@@ -475,6 +475,7 @@ internal fun takeError(err: CPointer<ByteVar>?): Throwable {
         "permission" -> JazzException.Permission(message)
         "notSupported" -> JazzException.NotSupported(message)
         "conflict" -> JazzException.Conflict(message)
+        "outcomeUnknown" -> JazzException.OutcomeUnknown(message)
         // Cut short by its call's control, which only a cancelled coroutine cancels:
         // the caller gets its own cancellation, unless a write was committed locally.
         "interrupted" ->

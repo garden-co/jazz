@@ -34,6 +34,10 @@ type MutationError struct {
 	// Transaction is the refused commit's id.
 	Transaction string `json:"transaction"`
 	Message     string `json:"message"`
+	// Code is TypeScript's, such as "permission_denied". With
+	// "outcome_unknown" nothing refused the write: read its row before
+	// making it again.
+	Code string `json:"code"`
 	// Denied: a permission refused it.
 	Denied bool `json:"denied"`
 	// Serializable: a serializable transaction's commit.

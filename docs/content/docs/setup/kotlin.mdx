@@ -278,7 +278,8 @@ An end user's persistent store goes in `dataDir/<account>/`, so each user of one
 
 Writes are local-first: a write the server's permissions refuse doesn't fail the call, it rolls
 back once the server answers. Write at `WriteTier.Global` (or call `waitForSync`) to see the
-refusal as a `JazzException.Permission`.
+refusal as a `JazzException.Permission`. A `JazzException.OutcomeUnknown` is no refusal: the write may
+have been applied, or is saved on the device and waits, so read its row before you make it again.
 
 The [Reading](/docs/reading/queries) and [Writing](/docs/writing/writing-data) pages have a Kotlin
 tab for each example. `examples/stage-plan/apps/kotlin-cli` in the repository is a complete

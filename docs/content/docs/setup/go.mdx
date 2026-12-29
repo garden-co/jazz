@@ -121,8 +121,10 @@ Writes are local-first: a write your permissions refuse returns no error. It is 
 other users never see it.
 
 Errors match their kind with `errors.Is`: `jazz.ErrPermission`, `jazz.ErrRefused`,
-`jazz.ErrNotSupported`, `jazz.ErrConflict`, `jazz.ErrIO` and `jazz.ErrClosed`. Use `errors.As` with a
-`*jazz.Error` for the details.
+`jazz.ErrNotSupported`, `jazz.ErrConflict`, `jazz.ErrOutcomeUnknown`, `jazz.ErrIO` and
+`jazz.ErrClosed`. Use `errors.As` with a `*jazz.Error` for the details. `ErrOutcomeUnknown` is no
+refusal: the write may have been applied, or is saved on the device and waits, so read its row before
+you make it again.
 
 A `*jazz.DB` is safe for concurrent use. Every call takes a `context.Context`. A cancelled context
 returns at once, but the call keeps running until it ends or the app closes, so a write may still

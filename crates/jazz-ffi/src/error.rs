@@ -62,14 +62,19 @@ pub enum JazzError {
         reason: String,
     },
     /// Contract 2: encryption refused the operation (`code` names the
-    /// refusal), or hit an I/O failure (`io`). Last, so the variants before
-    /// it keep their indexes.
+    /// refusal), or hit an I/O failure (`io`).
     #[error("{reason}")]
     Encryption {
         code: String,
         reason: String,
         io: bool,
     },
+    /// Contract 2: a write waited on may have been applied, or be saved here
+    /// and wait (TS's `code: "outcome_unknown"`): nothing refused it, so read
+    /// its row before making it again. Last, so the variants before it keep
+    /// their indexes.
+    #[error("{reason}")]
+    OutcomeUnknown { reason: String },
 }
 
 impl JazzError {
@@ -83,6 +88,7 @@ impl JazzError {
             Self::Permission { reason }
             | Self::NotSupported { reason }
             | Self::Conflict { reason }
+            | Self::OutcomeUnknown { reason }
             | Self::NoAccount { reason, .. } => Self::Refused { reason },
             Self::Unsynced { reason, .. } => Self::Io { reason },
             Self::Replaced { .. } => Self::Closed,
@@ -106,6 +112,7 @@ impl JazzError {
             Self::Permission { .. } => "permission",
             Self::NotSupported { .. } => "notSupported",
             Self::Conflict { .. } => "conflict",
+            Self::OutcomeUnknown { .. } => "outcomeUnknown",
             Self::NoAccount { .. } => "noAccount",
             Self::Unsynced { .. } => "unsynced",
             Self::Replaced { .. } => "replaced",
@@ -141,6 +148,7 @@ pub(crate) enum JazzErrorKind {
     Permission(String),
     NotSupported(String),
     Conflict(String),
+    OutcomeUnknown(String),
     NoAccount {
         user_id: String,
         reason: String,
@@ -176,6 +184,7 @@ impl From<JazzErrorKind> for JazzError {
             JazzErrorKind::Permission(reason) => Self::Permission { reason },
             JazzErrorKind::NotSupported(reason) => Self::NotSupported { reason },
             JazzErrorKind::Conflict(reason) => Self::Conflict { reason },
+            JazzErrorKind::OutcomeUnknown(reason) => Self::OutcomeUnknown { reason },
             JazzErrorKind::NoAccount { user_id, reason } => Self::NoAccount { user_id, reason },
             JazzErrorKind::Unsynced { pending, reason } => Self::Unsynced { pending, reason },
             JazzErrorKind::Replaced(reason) => Self::Replaced { reason },
@@ -219,6 +228,16 @@ pub(crate) fn unsupported(what: impl std::fmt::Display) -> JazzErrorKind {
     }
 }
 
+/// The kind of a write the engine reported with `code`.
+fn write_rejected(code: &str, message: String) -> JazzErrorKind {
+    match code {
+        "permission_denied" => JazzErrorKind::Permission(message),
+        "serialization_conflict" | "transaction_conflict" => JazzErrorKind::Conflict(message),
+        "outcome_unknown" => JazzErrorKind::OutcomeUnknown(message),
+        _ => JazzErrorKind::Refused(message),
+    }
+}
+
 /// Whether a rejection's reason is a permission denial, or a serializable
 /// transaction's conflict. The engine reports a write's rejection reason
 /// (`Reason::as_str`) inside its message; a typed reason is a follow-up.
@@ -252,11 +271,7 @@ impl From<jazz_app_support::Error> for JazzErrorKind {
         // contract 1 host sees exactly what it did before.
         match error {
             E::Rejected(reason) => rejection(&reason, message),
-            E::WriteRejected { code, .. } => match code.as_str() {
-                "permission_denied" => Self::Permission(message),
-                "serialization_conflict" | "transaction_conflict" => Self::Conflict(message),
-                _ => Self::Refused(message),
-            },
+            E::WriteRejected { code, .. } => write_rejected(&code, message),
             E::Unsupported(what) => unsupported(what),
             E::EncryptedSessionUnsupported => {
                 Self::NotSupported(format!("encryptedSessionUnsupported: {message}"))
@@ -342,7 +357,7 @@ impl From<jazz_app_support::Error> for JazzErrorKind {
 /// message shape is checked directly.
 #[cfg(test)]
 mod tests {
-    use super::{JazzError, JazzErrorKind};
+    use super::{JazzError, JazzErrorKind, write_rejected};
 
     /// The mapping is checked here because a foreign store's failure is
     /// already exercised through the runtime in jazz-app's tests.
@@ -398,6 +413,26 @@ mod tests {
                 .starts_with("encryptedSessionUnsupported: ")
         );
         assert_eq!(error.for_contract(1).kind(), "refused");
+    }
+
+    /// Alice waits for a write whose outcome nobody knows. A contract 2 host
+    /// can tell it from a refusal; a contract 1 host gets the kind it knows.
+    /// Tested directly: a store loses a text only when its disk fails.
+    #[test]
+    fn an_unknown_outcome_is_no_refusal() {
+        let error = |code| {
+            let message = "this write is saved on the device".to_owned();
+            JazzError::from(write_rejected(code, message))
+        };
+        let unknown = error("outcome_unknown");
+        assert_eq!(unknown.kind(), "outcomeUnknown");
+        assert!(
+            unknown
+                .to_string()
+                .contains("this write is saved on the device")
+        );
+        assert_eq!(unknown.for_contract(1).kind(), "refused");
+        assert_eq!(error("write_rejected").kind(), "refused");
     }
 
     /// A contract 1 host doesn't know the encryption kind: it gets the

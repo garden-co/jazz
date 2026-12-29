@@ -19,6 +19,10 @@ var (
 	ErrNotSupported = errors.New("jazz: not supported yet")
 	// ErrConflict: a serializable transaction conflicted; retry it.
 	ErrConflict = errors.New("jazz: conflict")
+	// ErrOutcomeUnknown: a write waited on may have been applied, or is
+	// saved here and waits to be sent: nothing refused it. Read its row
+	// before making it again.
+	ErrOutcomeUnknown = errors.New("jazz: outcome unknown")
 	// ErrIO: storage or the network failed.
 	ErrIO = errors.New("jazz: i/o")
 	// ErrNoAccount: ForUser's user has no account yet (a backend client
@@ -45,6 +49,7 @@ const (
 	KindPermission     = "permission"
 	KindNotSupported   = "notSupported"
 	KindConflict       = "conflict"
+	KindOutcomeUnknown = "outcomeUnknown"
 	KindIO             = "io"
 	KindNoAccount      = "noAccount"
 	KindUnsynced       = "unsynced"
@@ -87,6 +92,8 @@ func (e *Error) Unwrap() error {
 		return ErrNotSupported
 	case KindConflict:
 		return ErrConflict
+	case KindOutcomeUnknown:
+		return ErrOutcomeUnknown
 	case KindIO:
 		return ErrIO
 	case KindNoAccount:
@@ -146,6 +153,8 @@ func normalizeKind(kind, message string) string {
 		return KindNotSupported
 	case "conflict":
 		return KindConflict
+	case "outcomeunknown":
+		return KindOutcomeUnknown
 	case "noaccount":
 		return KindNoAccount
 	case "unsynced":

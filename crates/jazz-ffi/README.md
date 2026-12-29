@@ -440,7 +440,7 @@ its `jazz_close`: with calls in flight, use `"close"` first (see "Closing").
 Listeners run on a thread owned by the subscription, so they may call back
 into the handle. Every method blocks and is safe to call from any thread.
 
-On the C ABI, `*err` is `{"kind","message"}`, kind `"refused"`, `"io"` or `"closed"`; with `"contract": 2` also `"permission"`, `"notSupported"`, `"conflict"`, `"noAccount"` (with `"userId"`) and `"unsynced"` (with `"pending"`).
+On the C ABI, `*err` is `{"kind","message"}`, kind `"refused"`, `"io"` or `"closed"`; with `"contract": 2` also `"permission"`, `"notSupported"`, `"conflict"`, `"outcomeUnknown"`, `"noAccount"` (with `"userId"`) and `"unsynced"` (with `"pending"`).
 Returned strings belong to the caller, who frees them with
 `jazz_string_free`. Strings passed to a callback are valid only during that
 call.
