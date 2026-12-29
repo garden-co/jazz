@@ -1,0 +1,71 @@
+/// Runs the generated code for every column type, on an app in memory with no server.
+namespace app
+
+fn check(ok: bool, what: str) fails { jazz.Error } {
+    if !ok { fail jazz.Error { kind: .Unknown, message: "failed: $what" } }
+}
+
+fn sample(body: str) -> jazzapp.NewSample fails { jazz.Error } {
+    jazzapp.NewSample {
+        body: body.clone(), count: jazz.BigInt { value: 9007199254740993 }, taken_at: jazz.Timestamp { ms: 1700000000123 }
+        data: jazz.Bytes { data: [0, 255, 7] }, extra: jazz.Json.parse("{\"a\":[1,null]}")?
+        score: 1.5, scores: [0.5, 2.0], levels: [.High, .Low], r#match: true
+    }
+}
+
+fn one(db: jazz.Db, id: str) -> jazzapp.Sample needs { jazz.Native } fails { jazz.Error } {
+    let found = db.one(jazzapp.samples.query().filter(jazzapp.samples.id().eq(id.clone())))?
+    let .Some(found) = found else { fail jazz.Error { kind: .Unknown, message: "no such row" } }
+    found
+}
+
+fn run() needs { jazz.Native } fails { jazz.Error } {
+    let db = jazzapp.open(jazz.Config {
+        app_id: "0198c1f0-5a0e-7000-8000-000000000001"
+        server_url: "http://127.0.0.1:1/jazz"
+        auth: .DeviceKey { key: jazz.generate_device_key()? }
+    })?
+    defer db.close(0)?
+
+    let a = jazzapp.samples.insert(db, sample("defaults")?)?
+    check(a.level == .Low && a.note is .Some("none"), "insert: defaults for columns left out")?
+    check(a.maybe_level is .None && a.maybe_extra is .None && a.owner_id is .None, "insert: nullables left out are null")?
+    check(a.count.value == 9007199254740993, "insert: a bigint above 2^53")?
+    check(a.scores.len() == 2 && a.levels.len() == 2 && a.levels[0] == .High, "insert: lists")?
+    check(a.taken_at.ms == 1700000000123 && a.data.data == [0, 255, 7] && a.extra.text().contains("null"), "insert: timestamp, bytes, json")?
+
+    let full = sample("full")?
+    full.level = .Some(.InProgress)
+    full.note = .Some(.None)
+    full.maybe_score = .Some(-0.25)
+    let b = jazzapp.samples.insert(db, full)?
+    check(b.level == .InProgress && b.note is .None, "insert: an enum, and null over a default")?
+
+    let found = db.all(jazzapp.samples.query().filter(jazzapp.samples.level().eq(.InProgress)))?
+    check(found.len() == 1 && found[0].id == b.id, "query: by enum")?
+
+    jazzapp.samples.update(db, b.id, jazzapp.SamplePatch { body: .Some("changed"), maybe_score: .Some(.None), note: .Some(.Some("hi")) })?
+    let c = one(db, b.id)?
+    check(c.body == "changed" && c.note is .Some("hi"), "update: set")?
+    check(c.maybe_score is .None, "update: clear")?
+    check(c.level == .InProgress && c.score == 1.5, "update: keep")?
+
+    let zero = 0.0f64
+    let bad = sample("bad")?
+    // In a nullable column it would be stored as null and say nothing.
+    bad.maybe_score = .Some(zero / zero)
+    match try { let _ = jazzapp.samples.insert(db, bad)? } {
+        .Ok(_) => check(false, "a NaN is refused")?
+        .Err(e) => check(e.message.contains("samples.maybeScore"), "a NaN is refused by name")?
+    }
+    check(db.all(jazzapp.samples.query())?.len() == 2, "a refused insert stores nothing")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { jazz.Native } {
+        try { run()? } catch {
+            jazz.Error { message, .. } => { std.sys.Stdio.eprintln("jazz: $message"); return 1 }
+        }
+    }
+    0
+}

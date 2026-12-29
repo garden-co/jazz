@@ -12,8 +12,9 @@
  * starts. Runs against the jazz-tools CLI the TypeScript partition built.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -54,6 +55,33 @@ export function checkBindings(dirs, { cwd = root, run = defaultRun } = {}) {
   return { failures, checked: dirs.length };
 }
 
+/**
+ * `--check` asks only whether the Blood example's bindings are stale, not
+ * whether the generator now writes them differently: generate them in a copy
+ * without them and compare. Returns the failures, as `checkBindings` does.
+ */
+export function compareBloodExample({ cwd = root } = {}) {
+  const dir = "packages/jazz-blood/example";
+  const file = "jazz_app.blood";
+  const copy = mkdtempSync(join(tmpdir(), "blood-example-"));
+  try {
+    cpSync(join(cwd, dir), copy, {
+      recursive: true,
+      filter: (source) => ![file, "vendor", "todo-data", ".blood"].includes(basename(source)),
+    });
+    const result = spawnSync(process.execPath, [cli, "generate", "--schema-dir", copy], {
+      cwd: copy,
+      encoding: "utf8",
+    });
+    if (result.status !== 0) return [`${dir}: ${result.stderr.trim().split("\n").at(-1)}`];
+    const written = readFileSync(join(copy, file), "utf8");
+    if (written === readFileSync(join(cwd, dir, file), "utf8")) return [];
+    return [`${dir}: ${file} differs from what the generator writes now`];
+  } finally {
+    rmSync(copy, { recursive: true, force: true });
+  }
+}
+
 function defaultRun(dir) {
   return spawnSync(process.execPath, [cli, "generate", "--check", "--schema-dir", dir], {
     cwd: dir,
@@ -67,6 +95,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(1);
   }
   const { failures, checked } = checkBindings(exampleAppDirs());
+  failures.push(...compareBloodExample());
   if (failures.length > 0) {
     console.error(
       `example bindings: ${failures.length} of ${checked} apps fail \`jazz-tools generate --check\`:\n` +

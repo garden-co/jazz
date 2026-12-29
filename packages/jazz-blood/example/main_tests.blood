@@ -14,7 +14,7 @@ fn todo(words: Vec<str>) -> str
     }
 }
 
-/// Signs in with `key` set to `value`, then adds, watches, finishes and clears a to-do.
+/// Signs in with `key` set to `value`, then adds, finishes and watches a to-do.
 fn round_trip(key: str, value: str) needs { jazz.Native, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs }
     fails { jazz.Error, std.sys.IoError, std.Malformed }
 {
@@ -24,18 +24,36 @@ fn round_trip(key: str, value: str) needs { jazz.Native, std.sys.Env, std.sys.En
     let added = todo(["add", title.clone()])?
     let id = added[6..added.len() - 1].clone()
     assert todo(["list"])?.contains("[ ] $title  $id")
+    assert todo(["done", id.clone()])? == ""
+    assert todo(["list"])?.contains("[x] $title  $id")
+    watch_command()
 
     let db = jazzapp.open(config()?)?
     defer db.close(10_000)?
     let live = db.subscribe(jazzapp.todos.query())?
     defer live.close()
     let seen = provide { std.sys.Stdio.Capture } {
-        watch_until(db, live, "+ [ ] $title")?
-        jazzapp.todos.update(db, id.clone(), jazzapp.TodoPatch { done: .Some(true) })?
-        watch_until(db, live, "~ [x] $title")?
+        watch_until(db, live, "+ [x] $title")?
+        jazzapp.todos.update(db, id.clone(), jazzapp.TodoPatch { title: .Some("$title, twice") })?
+        watch_until(db, live, "~ [x] $title, twice")?
         std.sys.Stdio.Capture.stdout_text()?
     }
     assert seen.contains(id)
+}
+
+/// `watch` runs until the user is signed out, so this breaks its output to end it at the first to-do it shows.
+fn watch_command() needs { jazz.Native, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs } {
+    std.sys.Env.Test.clear_args()
+    std.sys.Env.Test.push_arg("watch")
+    provide { std.sys.Stdio.BrokenPipe } {
+        try {
+            run()?
+            assert false
+        } catch {
+            jazz.Error { .. } => assert false
+            std.sys.IoError { kind, .. } => assert kind == .BrokenPipe
+        }
+    }
 }
 
 fn watch_until(db: jazz.Db, live: jazz.Live<jazzapp.Todo>, line: str)
@@ -54,19 +72,28 @@ fn settings(name: str) -> Vec<str> needs { std.sys.Env } fails { jazz.Error } {
     [setting("JAZZ_APP_ID")?, setting("JAZZ_URL")?, "${setting("JAZZ_DATA_DIR")?}/$name"]
 }
 
-test "an empty token file is an error, and only a missing one means signed out" {
+test "with a token file, only a token signs in: never the device key" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Env.Test.set("TODO_TOKEN_FILE", "/token")
+        std.sys.Env.Test.set("TODO_DEVICE_KEY", "a key")
         assert token()? is .None
+        match try { config()? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "you are signed out: there is no /token"
+        }
 
         std.sys.write_text("/token", "")?
         assert try { token()? } is .Err(_)
-        // Nor does it fall back to the device key.
-        std.sys.Env.Test.set("TODO_DEVICE_KEY", "a key")
         match try { config()? } {
             .Ok(_) => assert false
             .Err(e) => assert e.message == "/token is empty"
         }
+
+        std.sys.write_text("/token", "\r\n")?
+        assert try { token()? } is .Err(_)
+        std.sys.write_text("/token", "abc\r\n")?
+        let .Some(read) = token()? else { assert false }
+        assert read == "abc"
     }
 }
 
@@ -80,7 +107,9 @@ test "a device key signs in, and watch shows a change" {
             std.sys.Env.Test.set("TODO_DATA", set[2])
             let key = todo(["key"])?
             round_trip("TODO_DEVICE_KEY", key[0..key.len() - 1].clone())?
+            let _ = todo(["add", "bread"])?
             assert todo(["clear"])? == ""
+            assert todo(["list"])?.contains("[ ] bread")
             assert !todo(["list"])?.contains("milk for TODO_DEVICE_KEY")
         }
     }

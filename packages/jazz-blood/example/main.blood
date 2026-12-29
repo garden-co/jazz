@@ -3,7 +3,8 @@
 ///     todo add <title> | done <id> | list | clear | watch
 ///
 /// Set JAZZ_APP_ID and JAZZ_URL, and either TODO_DEVICE_KEY (`todo key` makes one) or TODO_TOKEN_FILE,
-/// a file in which your sign-in keeps the user's current token. Removing that file signs the user out.
+/// a file in which your sign-in keeps the user's current token. Removing that file signs the user out,
+/// and with TODO_TOKEN_FILE set the device key is never used instead.
 namespace todo
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -32,11 +33,11 @@ fn run() needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { j
         "add" => {
             let todo = jazzapp.todos.insert(db, jazzapp.NewTodo { title: argument(args)?, done: false })?
             say("added ${todo.id}")?
-            db.wait_for_sync(10_000)?                      // fails if the server refuses the write
+            sent(db)?
         }
         "done" => {
             jazzapp.todos.update(db, argument(args)?, jazzapp.TodoPatch { done: .Some(true) })?
-            db.wait_for_sync(10_000)?
+            sent(db)?
         }
         "list" => {
             for todo in db.all(jazzapp.todos.query().order_by(jazzapp.todos.title().asc()))? { show(" ", todo)? }
@@ -58,6 +59,16 @@ fn run() needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { j
         _ => fail usage()
     }
     // #endregion setup-blood-commands
+}
+
+/// Waits up to 10 s for the server to take what you wrote, and fails if it refuses it. Out of time, as when
+/// you are offline, the write is kept here and sent on a later run.
+fn sent(db: jazz.Db) needs { jazz.Native, std.sys.Stdio } fails { jazz.Error, std.sys.IoError } {
+    match try { db.wait_for_sync(10_000)? } {
+        .Ok(_) => {}
+        .Err(e) if e.kind == .Interrupted => say("saved here; not sent yet")?
+        .Err(e) => fail e
+    }
 }
 
 // #region setup-blood-watch
@@ -88,7 +99,13 @@ fn watch_step(db: jazz.Db, live: jazz.Live<jazzapp.Todo>) -> bool
 fn config() -> jazz.Config needs { std.sys.Env, std.sys.Fs } fails { jazz.Error } {
     let auth: jazz.Auth = match token()? {
         .Some(current) => .Bearer { token: current }
-        .None => .DeviceKey { key: setting("TODO_DEVICE_KEY")? }
+        .None => {
+            // An app that signs in with tokens must not turn into the device account once signed out.
+            if std.sys.Env.var("TODO_TOKEN_FILE") is .Some(path) {
+                fail jazz.Error { kind: .NoUser, message: "you are signed out: there is no $path" }
+            }
+            .DeviceKey { key: setting("TODO_DEVICE_KEY")? }
+        }
     }
     jazz.Config {
         app_id: setting("JAZZ_APP_ID")?
@@ -109,7 +126,9 @@ fn token() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { jazz.Error }
         std.Malformed { .. } => fail jazz.Error { kind: .Io, message: "$path isn't text" }
     }
     for line in text.split("\n") {
-        if line.len() > 0 { return .Some(line.clone()) }
+        // A file written on Windows ends its lines with "\r\n".
+        let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+        if end > 0 { return .Some(line[0..end].clone()) }
     }
     fail jazz.Error { kind: .Io, message: "$path is empty" }
 }

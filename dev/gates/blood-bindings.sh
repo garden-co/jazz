@@ -160,6 +160,12 @@ Package {
     ]
 }
 EOF
+# And one program that runs the generated code for every column type.
+types="${work}/types"
+app_workspace "${types}" "${package}/fixtures/types/main.blood"
+cp crates/jazz-codegen/tests/blood-apps/types/jazz_app.blood "${types}/app/"
+mkdir -p "${types}/app/vendor/lib"
+cp "${target}/libjazz_ffi.a" "${types}/app/vendor/lib/"
 compile_apps() {
   local n
   for n in $(seq "${goldens}"); do
@@ -170,8 +176,12 @@ compile_apps() {
   (cd "${outside}" && env -u BLOOD_OFFLINE blood pkg lock && blood build todo.main -o "${work}/todo") || return 1
   "${work}/todo" key >/dev/null || return 1
   echo "blood-bindings: an app with the runtime as a Git dependency builds and starts"
+  (cd "${types}" && blood build app.main -o "${work}/types-run") || return 1
+  "${work}/types-run" || return 1
+  echo "blood-bindings: the generated code for every column type runs"
 }
-compile_apps >"${work}/compiles.log" 2>&1 &
+# A package cache of its own: the tests run while this fetches.
+BLOOD_PKG_CACHE="${work}/pkg-cache-compiles" compile_apps >"${work}/compiles.log" 2>&1 &
 compiles=$!
 
 # Each program is named for the one diagnostic that must refuse it, and has a
