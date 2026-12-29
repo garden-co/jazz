@@ -57,6 +57,19 @@ test "a missing app id is refused" {
     }
 }
 
+test "a missing or blank server URL is refused" {
+    provide { std.sys.Host, Native } {
+        let app = fixture()?
+        let key = generate_device_key()?
+        for url in ["", "   "] {
+            match try { open(app, Config { app_id: APP_ID, server_url: url.clone(), auth: .DeviceKey { key: key.clone() } })? } {
+                .Ok(db) => { db.close(0)?; assert false }
+                .Err(e) => { assert e.kind == .Refused; assert e.message == "the config needs a server_url" }
+            }
+        }
+    }
+}
+
 test "an app Jazz can't read is refused" {
     provide { Native } {
         match try { open_local("not an app")? } {
