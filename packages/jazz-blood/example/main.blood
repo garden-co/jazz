@@ -24,7 +24,12 @@ fn run(timeout_ms: u64 = 10_000)
 {
     let args = std.os.args()
     let command = if args.len() > 0 { args[0].clone() } else { "list" }
-    if command == "key" { return say(jazz.generate_device_key()?)? }
+    match command {
+        "key" if args.len() == 1 => return say(jazz.generate_device_key()?)?
+        "add" | "done" if args.len() == 2 => {}
+        "list" | "clear" | "watch" if args.len() <= 1 => {}
+        _ => fail usage()
+    }
 
     // #region setup-blood-open
     let db = jazzapp.open(config()?)?
@@ -36,16 +41,17 @@ fn run(timeout_ms: u64 = 10_000)
     let remote = jazz.ReadOptions { tier: .Remote, timeout_ms: timeout_ms }
     match command {
         "add" => {
-            let todo = jazzapp.todos.insert(db, jazzapp.NewTodo { title: argument(args)?, done: false })?
+            let todo = jazzapp.todos.insert(db, jazzapp.NewTodo { title: args[1].clone(), done: false })?
             say("added ${todo.id}")?
             sent(db, timeout_ms)?
         }
         "done" => {
-            let id = argument(args)?
+            let id = args[1].clone()
             let q = jazzapp.todos.query().filter(jazzapp.todos.id().eq(id.clone()))
             if db.one(q)? is .None && db.one(q, remote)? is .None {
                 fail jazz.Error { kind: .Refused, message: "no to-do with id $id" }
             }
+            // If another device deleted this to-do, `done` can succeed without changing anything.
             jazzapp.todos.update(db, id, jazzapp.TodoPatch { done: .Some(true) })?
             sent(db, timeout_ms)?
         }
@@ -162,11 +168,6 @@ fn token() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { jazz.Error }
 fn setting(name: str) -> str needs { std.sys.Env } fails { jazz.Error } {
     let .Some(value) = std.sys.Env.var(name) else { fail jazz.Error { kind: .Refused, message: "set $name" } }
     value
-}
-
-fn argument(args: Vec<str>) -> str fails { jazz.Error } {
-    if args.len() < 2 { fail usage() }
-    args[1].clone()
 }
 
 fn usage() -> jazz.Error { jazz.Error { kind: .Refused, message: "usage: todo add <title> | done <id> | list | clear | watch | key" } }

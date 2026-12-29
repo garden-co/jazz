@@ -225,3 +225,41 @@ test "offline, clear fails and keeps finished to-dos on this device" {
         }
     }
 }
+
+@tag("relay")
+test "clear with an extra argument leaves finished to-dos alone" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("clear-extra")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let id = add_first(set)?
+            assert todo(["done", id.clone()])? == ""
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("clear")
+            std.sys.Env.Test.push_arg("--help")
+            let status = main()
+            assert todo(["list"])?.contains("[x] milk  $id")
+            assert status != 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: todo")
+        }
+    }
+}
+
+@tag("relay")
+test "add with an extra argument leaves the list empty" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("add-extra")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.set("TODO_DATA", set[2])
+            std.sys.Env.Test.set("TODO_DEVICE_KEY", jazz.generate_device_key()?)
+            std.sys.Env.Test.push_arg("add")
+            std.sys.Env.Test.push_arg("two")
+            std.sys.Env.Test.push_arg("words")
+            let status = main()
+            assert todo([])? == ""
+            assert status != 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: todo")
+        }
+    }
+}

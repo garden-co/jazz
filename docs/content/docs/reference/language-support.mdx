@@ -141,7 +141,7 @@ It doesn't support yet:
   permission advice, and members;
 - edits inside mergeable text and JSON columns: a write replaces the whole value;
 - file uploads, and reading part of a large value;
-- end-to-end encryption, computed fields and transforms: Blood bindings are refused for apps that
-  declare them;
+- end-to-end encryption, computed fields and columns that use a transform: Blood bindings are refused
+  for apps with any of these;
 - nested rows, catalogue enums and transaction-id columns: Blood bindings are refused for these too;
 - non-finite floats (`NaN`, infinities): the generated `insert` and `update` refuse them.
