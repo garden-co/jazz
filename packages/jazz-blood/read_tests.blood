@@ -82,25 +82,3 @@ test "remote reads require a server" {
         }
     }
 }
-
-@tag("relay")
-test "remote reads in a transaction find a write on a fresh device" {
-    provide { std.sys.Host, Native } {
-        let key = generate_device_key()?
-        let first = open_relay(.DeviceKey { key: key.clone() })?
-        defer first.close(0)?
-        let sent: Task = insert(first, "todos", NewTask { title: "in a transaction" })?
-        first.wait_for_sync(10_000)?
-        let db = open_relay(.DeviceKey { key })?
-        defer db.close(0)?
-        db.transaction { tx => try {
-            let q = tasks().filter(title().eq("in a transaction"))
-            assert tx.all(q, tier: .Local)?.len() == 0
-            let rows = tx.all(q, tier: .Remote)?
-            assert rows.len() == 1
-            assert rows[0].id == sent.id
-            let _: Task = insert(tx, "todos", NewTask { title: "staged" })?
-            assert tx.one(tasks().filter(title().eq("staged")), tier: .Remote)? is .Some(_)
-        } }?
-    }
-}

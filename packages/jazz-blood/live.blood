@@ -1,7 +1,9 @@
 /// Live queries, and the callback Jazz sends their changes to.
 namespace jazz
 
-/// A change of a live query's result. The first has `reset` set, with the result at the chosen tier in `added`.
+/// A change of a live query's result. The first has `reset` set. By default `added` holds what this device
+/// knows, and rows it lacks come from the server in later changes. With `.Remote` the first change holds
+/// the server's answer.
 @derive(std.Json)
 pub struct Delta<R> {
     /// The result is `added` alone: start over from it.
