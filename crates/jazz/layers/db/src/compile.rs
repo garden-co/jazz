@@ -617,8 +617,23 @@ impl<'a> Ctx<'a> {
 
     fn rows_at(&mut self, table: &Table, columns: &str, cut: Option<Cut>) -> String {
         let name = quote(&table.stored);
+        let prior = cut
+            .as_ref()
+            .is_some_and(|cut| cut.kind == CutKind::PriorResult)
+            && self.cut_seq_sql.is_none();
         match self.cut_arms(table, columns, cut) {
             None => self.unwithheld(table, name),
+            Some(CutArms { visible, history }) if prior => {
+                // A reader's prior result judges many rows by the same past:
+                // SQLite makes the images of rows changed since once, and
+                // searches them. Their name is not that of a table they are
+                // read from.
+                let past = quote(&format!("{}__past", table.stored));
+                format!(
+                    "(SELECT {columns} FROM {name} WHERE {visible} UNION ALL SELECT * FROM \
+                     (WITH {past} AS MATERIALIZED ({history}) SELECT * FROM {past}))"
+                )
+            }
             Some(CutArms { visible, history }) => {
                 format!("(SELECT {columns} FROM {name} WHERE {visible} UNION ALL {history})")
             }
