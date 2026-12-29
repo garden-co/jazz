@@ -3,7 +3,7 @@
 ///     todo add <title> | done <id> | list | clear | watch
 ///
 /// Set JAZZ_APP_ID and JAZZ_URL, and either TODO_DEVICE_KEY (`todo key` makes one) or TODO_TOKEN_FILE,
-/// a file in which your sign-in keeps the user's current token.
+/// a file in which your sign-in keeps the user's current token. Removing that file signs the user out.
 namespace todo
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -73,9 +73,11 @@ fn watch_step(db: jazz.Db, live: jazz.Live<jazzapp.Todo>) -> bool
     }
     // One loop serves both, so a token request never waits for a to-do to change.
     if db.token_request(0) is .Some(_) {
-        match token() {
-            .Some(current) => db.answer_token(current)
-            .None => { db.sign_out()?; return false }
+        match try { token()? } {
+            .Ok(.Some(current)) => db.answer_token(current)
+            .Ok(.None) => { db.sign_out()?; return false }
+            // Left unanswered, the request lapses: the user stays signed in, and Jazz asks again.
+            .Err(e) => std.sys.Stdio.eprintln("todo: ${e.message}")
         }
     }
     true
@@ -84,7 +86,7 @@ fn watch_step(db: jazz.Db, live: jazz.Live<jazzapp.Todo>) -> bool
 
 // #region setup-blood-config
 fn config() -> jazz.Config needs { std.sys.Env, std.sys.Fs } fails { jazz.Error } {
-    let auth: jazz.Auth = match token() {
+    let auth: jazz.Auth = match token()? {
         .Some(current) => .Bearer { token: current }
         .None => .DeviceKey { key: setting("TODO_DEVICE_KEY")? }
     }
@@ -97,13 +99,19 @@ fn config() -> jazz.Config needs { std.sys.Env, std.sys.Fs } fails { jazz.Error 
 }
 // #endregion setup-blood-config
 
-/// The signed-in user's token, if a sign-in keeps one in TODO_TOKEN_FILE.
-fn token() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+/// The signed-in user's token, or `.None` when TODO_TOKEN_FILE is unset or its file is gone.
+/// A file that is there but has no token to give is an error, not a sign-out.
+fn token() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { jazz.Error } {
     let .Some(path) = std.sys.Env.var("TODO_TOKEN_FILE") else { return .None }
-    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
-    let .Some(text) = text else { return .None }
-    for line in text.split("\n") { return .Some(line.clone()) }
-    .None
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { kind, .. } => fail jazz.Error { kind: .Io, message: "can't read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail jazz.Error { kind: .Io, message: "$path isn't text" }
+    }
+    for line in text.split("\n") {
+        if line.len() > 0 { return .Some(line.clone()) }
+    }
+    fail jazz.Error { kind: .Io, message: "$path is empty" }
 }
 
 fn setting(name: str) -> str needs { std.sys.Env } fails { jazz.Error } {
