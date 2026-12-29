@@ -1,4 +1,5 @@
 import { NATIVE_ARTIFACT_MISMATCH } from "./native-artifact-mismatch-error.js";
+import { heldByAnotherWorker } from "./store-held-by-another-tab-error.js";
 
 /**
  * Why a session given a local-first client (`client`) runs thin instead:
@@ -9,7 +10,9 @@ import { NATIVE_ARTIFACT_MISMATCH } from "./native-artifact-mismatch-error.js";
  *   mismatched `.wasm` asset, a cache serving an old one, or packages of
  *   different Jazz versions. Retrying won't help until the asset matches.
  * - `load-failed`: the local-first client failed to load or open for another
- *   reason (a chunk that no longer loads, the network, storage).
+ *   reason (a chunk that no longer loads, the network, storage). While a tab
+ *   of another deployment holds the store, `error` is a
+ *   `StoreHeldByAnotherTabError`, and the session upgrades once it lets go.
  */
 export interface LocalFirstUnavailable {
   readonly reason: "wasm-mismatch" | "load-failed";
@@ -76,7 +79,9 @@ export function describeLocalFirstFailure(error: unknown): LocalFirstUnavailable
   }
   return Object.freeze({
     reason: "load-failed",
-    message: "local-first unavailable: the local-first client failed to load",
+    message: heldByAnotherWorker(error)
+      ? "local-first unavailable: a tab of another deployment holds the local store"
+      : "local-first unavailable: the local-first client failed to load",
     error: asError,
   });
 }
