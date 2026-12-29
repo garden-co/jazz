@@ -4,16 +4,17 @@ namespace jazz
 /// An open app. It belongs to one task, and `Db.close` must end it.
 pub linear struct Db {
     priv handle: std.ffi.Ptr<u8>
+    priv has_server: bool = true
     /// What a bearer sign-in needs until the app is closed.
     priv tokens: Option<Tokens> = .None
 }
 
 /// Where a read or a write runs: the app, or one transaction in it. Only for use during one call.
-priv struct Scope { handle: std.ffi.Ptr<u8>, tx: Option<str> = .None }
+priv struct Scope { handle: std.ffi.Ptr<u8>, has_server: bool, tx: Option<str> = .None }
 
 /// What a read or a write can run on. `scope` is private, so an app can't keep a handle that `Db.close` frees.
 pub trait Target { priv fn scope(t: Self) -> Scope }
-impl Target for Db { fn scope(t: Db) -> Scope { Scope { handle: t.handle } } }
+impl Target for Db { fn scope(t: Db) -> Scope { Scope { handle: t.handle, has_server: t.has_server } } }
 
 /// Opens an app as its signed-in user. `app` is the text of its jazz.app.json, which the generated `open` passes.
 pub fn open(app: str, config: Config) -> Db needs { Native } fails { Error } {

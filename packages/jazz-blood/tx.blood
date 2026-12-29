@@ -5,9 +5,10 @@ namespace jazz
 pub linear struct Tx {
     priv handle: std.ffi.Ptr<u8>
     priv id: str
+    priv has_server: bool
 }
 
-impl Target for Tx { fn scope(t: Tx) -> Scope { Scope { handle: t.handle, tx: .Some(t.id.clone()) } } }
+impl Target for Tx { fn scope(t: Tx) -> Scope { Scope { handle: t.handle, has_server: t.has_server, tx: .Some(t.id.clone()) } } }
 
 @derive(std.Json)
 priv struct TxId { tx: str }
@@ -16,9 +17,9 @@ priv struct TxId { tx: str }
 /// The transaction is mergeable: its writes merge with concurrent ones, and it never loses to them.
 pub fn Db.transaction<T>(db: Db, body: Tx -> Result<T, Error> from {}) -> T needs { Native } fails { Error } {
     let begun: TxId = decode(call(db.handle, "txBegin", r#"{"serializable":false}"#)?)?
-    let tx = Tx { handle: db.handle, id: begun.tx.clone() }
+    let tx = Tx { handle: db.handle, id: begun.tx.clone(), has_server: db.has_server }
     let done = body(tx)
-    let Tx { handle, id } = move tx
+    let Tx { handle, id, has_server: _ } = move tx
     let end = std.json.encode(TxId { tx: id })
     match move done {
         .Ok(value) => {
@@ -34,13 +35,11 @@ pub fn Db.transaction<T>(db: Db, body: Tx -> Result<T, Error> from {}) -> T need
 }
 
 /// The rows the query finds, as this transaction sees them.
-pub fn Tx.all<R: std.Json>(tx: Tx, q: Query<R>) -> Vec<R> needs { Native } fails { Error } {
-    let s = tx.scope()
-    decode(call(s.handle, "all", read_args(q, s.tx.clone())?)?)?
+pub fn Tx.all<R: std.Json>(tx: Tx, q: Query<R>, options: ReadOptions = ReadOptions {}) -> Vec<R> needs { Native } fails { Error } {
+    decode(read(tx.scope(), "all", q, options)?)?
 }
 
 /// The first row the query finds, as this transaction sees them, if any.
-pub fn Tx.one<R: std.Json>(tx: Tx, q: Query<R>) -> Option<R> needs { Native } fails { Error } {
-    let s = tx.scope()
-    decode(call(s.handle, "one", read_args(q, s.tx.clone())?)?)?
+pub fn Tx.one<R: std.Json>(tx: Tx, q: Query<R>, options: ReadOptions = ReadOptions {}) -> Option<R> needs { Native } fails { Error } {
+    decode(read(tx.scope(), "one", q, options)?)?
 }

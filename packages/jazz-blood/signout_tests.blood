@@ -79,7 +79,7 @@ fn open_with_tokens() -> (Db, u64) needs { Native, std.sys.Fs } fails { Error, s
     let handle = local.handle
     free_without_app(move local)
     let (stand_in, ctx) = without_app()?
-    let Db { handle: _, tokens } = move stand_in
+    let Db { handle: _, has_server: _, tokens } = move stand_in
     (Db { handle, tokens: move tokens }, ctx)
 }
 

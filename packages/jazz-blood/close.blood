@@ -10,7 +10,7 @@ priv struct CloseArgs { timeoutMs: u64 }
 /// of 0 neither waits nor reports lost writes.
 /// It doesn't report writes the server refused: only `wait_for_sync`, called before it, does.
 pub fn Db.close(move db: Db, timeout_ms: u64) needs { Native } fails { Error } {
-    let Db { handle, tokens } = move db
+    let Db { handle, has_server: _, tokens } = move db
     // Closing waits for a running token callback, so this must come first.
     if tokens is .Some(t) { stop_waiting(t) }
     let closed = try { call(handle, "close", std.json.encode(CloseArgs { timeoutMs: timeout_ms }))? }

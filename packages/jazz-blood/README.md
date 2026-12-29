@@ -39,6 +39,28 @@ app's `schema.ts`. [`example/`](example) is a small to-do app built that way, an
   Without one they are lost, and `close` fails with `Unsynced`. A timeout of `0` neither
   waits nor reports them.
 
+## Reading from the server
+
+`db.all(q)` and `db.one(q)` return what this device has now, including unsent writes. On a
+fresh device that can be empty. Choose a `tier` for either read, including inside a transaction,
+or for `db.subscribe`.
+
+- `.LocalFirst` (the default) starts with the device's rows and asks the server for updates.
+- `.Local` reads only this device.
+- `.Remote` waits for the server. On a fresh device, `db.all(q, tier: .Remote)` gets rows
+  another device has sent. A transaction also sees its own staged writes.
+
+`db.one(q, tier: .Remote, timeout_ms: 500)` waits up to half a second. Remote `all` and `one`
+default to 10 seconds. Offline, even with a matching unsent write, they fail with
+`Interrupted` at the limit. The write stays on the device. With no server configured,
+`.Remote` fails with `Refused`. A remote subscription waits for its first result at
+`live.next(timeout_ms)`, which returns `.None` if the wait expires.
+
+With a bearer token, answer waiting requests before a remote read and keep `timeout_ms` well
+under a minute. A read can succeed during renewal, but if it needs a token to connect, the
+same task can answer only after the read times out. Take the request with `db.token_request`,
+answer it and retry.
+
 ## Linking the library
 
 The release's `libjazz_ffi-<os>-<arch>.tar.gz` holds a static and a shared library. Take
@@ -56,8 +78,7 @@ dependency on `jazz` needs `allow_ffi: true`. A Git dependency also needs
 ## Not yet
 
 - The filters `in`, `notIn`, `startsWith` and `endsWith`, and joining filters with OR.
-- Options on reads, writes and transactions: durability tiers, serializable transactions,
-  upsert and restore.
+- Write durability tiers, serializable transactions, upsert and restore.
 - Related rows, and choosing which columns to read.
 - Session state: sync status, refreshing or linking an account, disconnecting, watching for
   changes, and storing the device key for you.

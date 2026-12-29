@@ -109,16 +109,54 @@ priv fn query_json<R>(q: Query<R>) -> str fails { Error } {
     json
 }
 
+/// Where to read the result of a query.
+@derive(Copy, Eq)
+pub enum ReadTier {
+    /// Only what this device knows.
+    Local
+    /// Read this device immediately and ask the server for updates.
+    LocalFirst
+    /// Wait for the server's answer.
+    Remote
+}
+
+@derive(Copy)
+pub struct ReadOptions {
+    pub tier: ReadTier = .LocalFirst
+    /// How long to wait for a remote read before failing with Interrupted.
+    pub timeout_ms: u64 = 10_000
+}
+
 /// The rows the query finds.
-pub fn Db.all<R: std.Json>(db: Db, q: Query<R>) -> Vec<R> needs { Native } fails { Error } {
-    let s = db.scope()
-    decode(call(s.handle, "all", read_args(q, s.tx.clone())?)?)?
+pub fn Db.all<R: std.Json>(db: Db, q: Query<R>, options: ReadOptions = ReadOptions {}) -> Vec<R> needs { Native } fails { Error } {
+    decode(read(db.scope(), "all", q, options)?)?
 }
 
 /// The first row the query finds, if any.
-pub fn Db.one<R: std.Json>(db: Db, q: Query<R>) -> Option<R> needs { Native } fails { Error } {
-    let s = db.scope()
-    decode(call(s.handle, "one", read_args(q, s.tx.clone())?)?)?
+pub fn Db.one<R: std.Json>(db: Db, q: Query<R>, options: ReadOptions = ReadOptions {}) -> Option<R> needs { Native } fails { Error } {
+    decode(read(db.scope(), "one", q, options)?)?
 }
 
-priv fn read_args<R>(q: Query<R>, tx: Option<str>) -> str fails { Error } { "{\"query\":${query_json(q)?}${tx_field(tx)}}" }
+priv fn read<R>(s: Scope, method: str, q: Query<R>, options: ReadOptions) -> str needs { Native } fails { Error } {
+    let tier = read_tier(options.tier, s.has_server)?
+    if options.tier != .Remote {
+        return call(s.handle, method, read_args(q, s.tx, tier)?)?
+    }
+
+    let limit: SyncCall = decode(call(s.handle, "callBegin", std.json.encode(SyncLimit { timeoutMs: options.timeout_ms }))?)?
+    let done = try { call(s.handle, method, read_args(q, s.tx, tier, .Some(limit.call.clone()))?)? }
+    let ended = try { call(s.handle, "callEnd", std.json.encode(limit))? }
+    let rows = done?
+    let _ = ended?
+    rows
+}
+
+priv fn read_tier(tier: ReadTier, has_server: bool) -> str fails { Error } {
+    if tier == .Remote && !has_server { fail Error { kind: .Refused, message: "a remote read needs a server" } }
+    match tier { .Local => "local", .LocalFirst => "localFirst", .Remote => "remote" }
+}
+
+priv fn read_args<R>(q: Query<R>, tx: Option<str>, tier: str = "localFirst", control: Option<str> = .None) -> str fails { Error } {
+    let limit = match control { .Some(id) => ",\"call\":${std.json.encode(id.clone())}", .None => "" }
+    "{\"query\":${query_json(q)?},\"tier\":\"$tier\"${tx_field(tx)}$limit}"
+}
