@@ -70,7 +70,7 @@ GitHub review or by its author's own approval comment once the agent review
 passes. The queue merges approved heads together on a `merge-group/<n>` branch,
 whose push runs the full suite once (its PR into main runs only lint); on green
 it merges each PR in order with its own merge commit. A group runs the Kotlin,
-Go, Swift, React Native and Durable Object suites only when it changes their
+Go, Swift, Blood, React Native and Durable Object suites only when it changes their
 own code (`dev/gates/nightly-suites.mjs`); `nightly-tests.yml` runs them all on
 main once a night, builds every release package, and posts the result as a
 `nightly` commit status. To run them earlier, dispatch the CI workflow on your
