@@ -69,6 +69,14 @@ tokens the original issued don't open it.
 Apart from that secret and the chunks, `jazz.sqlite` is the whole store: a copy of it opens as the
 same store, for the same app, with its large values where they were.
 
+**Restoring a backup from before your last schema change?** Start it with the current version of your
+app's backend, not the one from the time of the backup, and before anyone uses the app: on start, the
+backend applies the current schema. If Jazz's core runs separately, restart your backend after
+restoring the core.
+
+Until the current schema is applied, edits from updated apps are refused. Devices that synced after
+the backup was made can keep showing changes the server no longer has, until those rows change again.
+
 ## Upgrading between releases
 
 Upgrade by deploying your backend with the new `jazz-tools`. On start, it opens the data directory
