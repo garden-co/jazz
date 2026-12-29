@@ -247,6 +247,8 @@ mod recheck_sync;
 mod reconnect_fanout;
 #[path = "../rejected_retry_store.rs"]
 mod rejected_retry_store;
+#[path = "../related_rows_missing_claim.rs"]
+mod related_rows_missing_claim;
 #[path = "../relation_literal_types.rs"]
 mod relation_literal_types;
 #[path = "../relation_policies.rs"]
