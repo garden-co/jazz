@@ -81,10 +81,10 @@ pub fn generate(app: &App) -> Result<String, CodegenError> {
 }
 
 /// Whether `manifest` (a `package.blood`) is a package that uses the Blood
-/// runtime: one of its `Dep`s is named `jazz`.
+/// runtime: it lists `jazz` in `deps`.
 pub fn is_app_package(manifest: &str) -> bool {
     let tokens = tokens(manifest);
-    // The word before each open brace.
+    // Track the record type for each open brace and the field for each list.
     let mut open = Vec::new();
     tokens.iter().enumerate().any(|(i, token)| {
         match token.as_str() {
@@ -92,11 +92,12 @@ pub fn is_app_package(manifest: &str) -> bool {
                 i.checked_sub(1)
                     .map_or("", |before| tokens[before].as_str()),
             ),
-            "}" => {
+            "[" => open.push(i.checked_sub(2).map_or("", |field| tokens[field].as_str())),
+            "}" | "]" => {
                 open.pop();
             }
             "name" => {
-                return open.last() == Some(&"Dep")
+                return open.ends_with(&["deps", "Dep"])
                     && tokens.get(i + 1).is_some_and(|t| t == ":")
                     && tokens.get(i + 2).is_some_and(|t| t == "\"jazz\"");
             }
@@ -795,6 +796,11 @@ mod tests {
         assert!(!package(
             "deps: [Dep { name: \"http\", source: .Path { path: \"jazz\" } }]"
         ));
+        let tests = r#"test_deps: [Dep { name: "jazz" }]"#;
+        assert!(!package(tests));
+        assert!(package(&format!(
+            "{tests}\ndeps: [Dep {{ name: \"jazz\" }}]"
+        )));
         assert!(!is_app_package("Package { name: \"jazz\" }"));
         assert!(!is_app_package(""));
     }
