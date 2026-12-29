@@ -88,6 +88,12 @@ test "with a token file, only a token signs in: never the device key" {
             .Ok(_) => assert false
             .Err(e) => assert e.message == "/token is empty"
         }
+
+        std.sys.write_text("/token", "\r\n")?
+        assert try { token()? } is .Err(_)
+        std.sys.write_text("/token", "abc\r\n")?
+        let .Some(read) = token()? else { assert false }
+        assert read == "abc"
     }
 }
 

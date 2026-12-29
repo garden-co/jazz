@@ -116,7 +116,9 @@ fn token() -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { jazz.Error }
         std.Malformed { .. } => fail jazz.Error { kind: .Io, message: "$path isn't text" }
     }
     for line in text.split("\n") {
-        if line.len() > 0 { return .Some(line.clone()) }
+        // A file written on Windows ends its lines with "\r\n".
+        let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+        if end > 0 { return .Some(line[0..end].clone()) }
     }
     fail jazz.Error { kind: .Io, message: "$path is empty" }
 }
