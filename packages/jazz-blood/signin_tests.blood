@@ -81,16 +81,18 @@ test "an answer that is no token leaves the user signed in" {
     }
 }
 
-@tag("relay", "slow")
+@tag("relay", "slow") @timeout(ms: 90_000)
 test "a token near its end is renewed before it ends" {
     provide { std.sys.Host, Native } {
-        let db = open_relay(.Bearer { token: jwt("alice", 31) })?
+        // Jazz renews ahead only a token with 30 s or more left once the app is open, and does it after 4/5 of
+        // what is left. With 40 s that is 24 to 32 s from here, even if opening took 10 s.
+        let made = std.sys.Clock.now()
+        let db = open_relay(.Bearer { token: jwt("alice", 40) })?
         defer db.close(0)?
         let start = std.sys.Clock.now()
-        assert db.token_request(30_000)? is .Some(.Renew)
-        let after = ms_since(start)
-        assert after > 20_000
-        assert after < 28_000
+        assert db.token_request(38_000)? is .Some(.Renew)
+        assert ms_since(start) > 20_000
+        assert ms_since(made) < 40_000
         db.answer_token(jwt("alice", HOUR))
         assert db.token_request(1_500)? is .None
         assert session(db)?.contains("signedIn")
