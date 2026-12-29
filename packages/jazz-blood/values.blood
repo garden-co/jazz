@@ -1,0 +1,61 @@
+/// Column values that need a type of their own to read and write as Jazz does.
+namespace jazz
+
+/// A `bigint` column's value. In JSON it is decimal text, so that no digit is lost.
+@derive(Copy, Eq, Show)
+pub struct BigInt { pub value: i64 }
+
+/// A `timestamp` column's value: milliseconds since 1970-01-01 UTC.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Timestamp { pub ms: i64 }
+
+/// A `bytes` column's value. In JSON it is base64 text.
+@derive(Eq, Show)
+pub struct Bytes { pub data: Vec<u8> }
+
+/// A `json` column's value: one complete JSON value, as text.
+@derive(Eq, Show, std.Json)
+@std.Json(transparent)
+pub struct Json { @std.Json(raw) priv text: str }
+
+/// Fails with `Refused` when `text` isn't one JSON value, which would otherwise be written as null.
+pub fn Json.parse(text: str) -> Json fails { Error } {
+    let json: Json = try { std.json.decode<Json>(text)? } catch {
+        std.json.Bad { .. } => fail Error { kind: .Refused, message: "a json value must be one complete JSON value" }
+    }
+    json
+}
+
+pub fn Json.text(json: Json) -> str { json.text.clone() }
+
+impl std.Json for BigInt {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, "\"${x.value}\"") }
+    fn from_json(bytes: [u8], mut at: u64) -> BigInt fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        try { BigInt { value: std.num.parse_i64(text)? } } catch {
+            std.Malformed { .. } => fail std.json.Bad { at: start, expected: "bigint", found: .Str }
+            std.Overflow { .. } => fail std.json.Bad { at: start, expected: "bigint", found: .Str }
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> BigInt fails { std.json.Bad } { BigInt.from_json(bytes, mut at)? }
+    fn absent() -> BigInt fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "bigint", found: .Missing } }
+}
+
+impl std.Json for Bytes {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "\"${std.enc.base64_str(x.data.view_of(), .Standard)}\"")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Bytes fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        try { Bytes { data: std.enc.base64_decode_vec(std.bytes.of_str(text).view_of(), .Standard)? } } catch {
+            std.Malformed { .. } => fail std.json.Bad { at: start, expected: "base64", found: .Str }
+        }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Bytes fails { std.json.Bad } { Bytes.from_json(bytes, mut at)? }
+    fn absent() -> Bytes fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "base64", found: .Missing } }
+}
