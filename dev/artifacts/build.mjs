@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, delimiter, join, relative, resolve } from "node:path";
 import {
   artifactExtraFeatures,
   nativeArtifactFingerprint,
@@ -31,6 +31,7 @@ import {
   assertNoOmittedSqliteExtensions,
   stripSymbolHashesInFile,
 } from "./wasm-names.mjs";
+import { wasmOptBinDir } from "./wasm-opt.mjs";
 import { wasmBuildEnvironment } from "./wasm-toolchain.mjs";
 import { nativeBuildCache } from "./native-build-cache.mjs";
 
@@ -570,6 +571,11 @@ export function requireWasmPack(env = process.env, { run = spawnSync } = {}) {
         "(or `cargo install wasm-pack@0.13.1 --locked`), then rerun the build.",
     );
 }
+/** Put `dir` first on `env`'s PATH (spelled `Path` on Windows). */
+export function prependPath(env, dir) {
+  const name = Object.keys(env).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
+  env[name] = env[name] ? `${dir}${delimiter}${env[name]}` : dir;
+}
 export function buildArtifact(kind, profile = "release", extraArgs = []) {
   const selected = commands[kind]?.[profile];
   if (!selected)
@@ -594,6 +600,9 @@ export function buildArtifact(kind, profile = "release", extraArgs = []) {
   // Resolve prerequisites before taking the lease or staging any output.
   const buildEnv = isWasm ? wasmBuildEnvironment() : process.env;
   if (command === "wasm-pack") requireWasmPack(buildEnv);
+  // wasm-pack runs the first wasm-opt on PATH, and otherwise downloads its own
+  // version. Its dev profile (`fast`) runs none.
+  if (isWasm && profile !== "fast") prependPath(buildEnv, wasmOptBinDir());
   // No reader-facing generated file is touched before holding the clone-wide
   // lease. The fingerprint is pure source/tool metadata at this point.
   const artifactLock = acquireArtifactLease();

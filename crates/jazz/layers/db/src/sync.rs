@@ -3417,6 +3417,8 @@ pub(crate) struct Client {
     refused: Vec<SyncMessage>,
     /// The versions pending commits were made under (see `counting.rs`).
     pub(super) pending_versions: super::counting::KnownPendingVersions,
+    /// The version the current link's `Join` declared.
+    joined: Option<crate::ids::SchemaVersionId>,
     /// Commits the relay this non-durable replica writes through holds
     /// in its store, their fate still to come ([`SyncMessage::Stored`]).
     stored: HashSet<u64>,
@@ -11311,8 +11313,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
-    /// Whether `node` is one `identity` writes as (see [`Store::claim_node`]),
-    /// without claiming it.
+    /// Whether `identity` may commit as `node` (see [`Store::claim_node`]),
+    /// without claiming it: the node is its own, or one it takes over by
+    /// committing as it.
     async fn writes_as(&self, node: [u8; 16], identity: &AuthorSubject) -> Result<bool, Error> {
         let author = self.author_code(&author_key(identity)).await?;
         match self
@@ -11324,7 +11327,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await
         {
-            Ok(owner) => Ok(owner == Some(author)),
+            Ok(Some(owner)) if owner != author => self.takes_over_from(owner, identity).await,
+            Ok(owner) => Ok(owner.is_some()),
             Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
             Err(error) => Err(storage(error)),
         }
@@ -12287,12 +12291,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 conditions.push(format!("(v._state & {STATE_DELETED}) = 0"));
             }
             // Driven from the candidates: each searches the rows as of the
-            // cut by its key.
+            // cut by its key. The limit is bound last: a comparison with a
+            // claim the session lacks is false and leaves its value unused,
+            // and SQLite takes none past the last one a statement names.
+            ctx.params.push(Sql::Integer(1));
             let sql = format!(
                 "SELECT 1 FROM ({}) AS k WHERE EXISTS (SELECT 1 FROM {source} AS v WHERE {}) \
-                 LIMIT 1",
+                 LIMIT ?{}",
                 candidates.join(" UNION ALL "),
-                conditions.join(" AND ")
+                conditions.join(" AND "),
+                ctx.params.len()
             );
             if ctx.fits_otherwise(sql.len()) {
                 writes = written_since;
@@ -12798,7 +12806,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let expected = self.expected_rows(tx, &ops, &rows, &over).await?;
             let expected = (expected.len() == rows.len()).then_some(expected);
             // Refused here, connected or not, as a rejected fate.
-            let misread = self.misread_pending(&client.pending_versions.entries, tx, &ops);
+            let misread = self.misread_pending(
+                &client.pending_versions.entries,
+                tx,
+                &ops,
+                self.owner_version.get(),
+                &self.owner(),
+            );
             client.pending.borrow_mut().push(Pending {
                 tx,
                 clock,
@@ -13081,6 +13095,7 @@ impl Client {
             local_fates: HashSet::new(),
             refused: Vec::new(),
             pending_versions: Default::default(),
+            joined: None,
             stored: HashSet::new(),
             baselines: HashMap::new(),
             known: 0,
@@ -13254,7 +13269,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             });
             (port, resubscribe)
         };
-        let version = *inner.owner_version.get().as_bytes();
+        let joined = inner.joined_version();
+        let version = *joined.as_bytes();
         // The versions whose names this store keeps and whose schema it
         // holds: the server sends those it stores otherwise, or it has and
         // this store lacks. One only an earlier process admitted is sent
@@ -13270,6 +13286,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         inner.clear_unavailable();
         let reask = {
             let client = &mut *inner.client_mut().expect("client");
+            client.joined = Some(joined);
             client
                 .port
                 .queues
@@ -16644,7 +16661,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let client = inner.client().expect("client");
             !client.catalogued && !client.port.queues.unsent.borrow().is_empty()
         };
-        let hold = awaiting_catalogue && inner.namespace().await?.is_some();
+        let keeps = {
+            let client = inner.client().expect("client");
+            let features = client
+                .port
+                .transport
+                .borrow()
+                .as_ref()
+                .map_or(crate::wire::FEATURE_NONE, |transport| {
+                    transport.borrow().features()
+                });
+            inner.keeps_unsent(&client, features)
+        };
+        let hold = keeps || awaiting_catalogue && inner.namespace().await?.is_some();
         let mut commits = if hold {
             Vec::new()
         } else {
@@ -17413,9 +17442,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             }
             // An answer whose left-out rows are owed whole is served once
-            // they arrived.
-            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)))
-                && !client.owes(fetch.upstream);
+            // they arrived. One that covers a commit of the session whose
+            // fate is still held (see [`HeldFate`]) goes with that fate:
+            // told first, the session would leave its own write out of a
+            // Remote read as still pending.
+            let answered = match client.answers.get(&fetch.upstream) {
+                Some(Some(Ok((through, ..)))) => !client
+                    .held_fates
+                    .iter()
+                    .any(|held| held.session == index && held.at <= through.seq),
+                Some(Some(Err(_))) => true,
+                _ => false,
+            } && !client.owes(fetch.upstream);
             let given_up =
                 !fetch.strict && (!can_wait || fetch.until.is_some_and(|until| now >= until));
             if fetch.session != index || !answered && !given_up {
@@ -17819,6 +17857,106 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .and_then(|bundle| self.bundles.borrow().get(&bundle).cloned())
                 .map(|(version, _)| version)
         })
+    }
+
+    /// Whether this store was opened without tables: by a host that uploads
+    /// or wipes what it holds and doesn't know its app's schema.
+    fn opened_without_tables(&self) -> bool {
+        self.owner().jazz.tables.is_empty()
+    }
+
+    /// The versions this store holds besides its own, in admission order.
+    fn other_versions(&self) -> Vec<crate::ids::SchemaVersionId> {
+        let own = self.owner_version.get();
+        self.names()
+            .in_order()
+            .into_iter()
+            .map(|(version, _)| version)
+            .filter(|version| *version != own)
+            .collect()
+    }
+
+    /// The schema version this store joins its upstream under: its own. No
+    /// server deployed the version of a store opened without tables, and it
+    /// writes nothing under it: it joins under the one its newest unsent
+    /// commit was made under, which the server then reads it by, or under
+    /// the latest it holds where none is recorded.
+    fn joined_version(&self) -> crate::ids::SchemaVersionId {
+        let own = self.owner_version.get();
+        if !self.opened_without_tables() {
+            return own;
+        }
+        let held = self.other_versions();
+        self.client()
+            .and_then(|client| {
+                let newest = client.pending.borrow().iter().map(|p| p.tx).max()?;
+                Self::version_written(&client.pending_versions.entries, newest)
+            })
+            .filter(|version| held.contains(version))
+            .or(held.last().copied())
+            .unwrap_or(own)
+    }
+
+    /// Whether this link's server would misread a number that a pending
+    /// commit of a store opened without tables updates (see
+    /// [`Store::misread_pending`]), or can't tell how to read it.
+    fn misreads_unsent(&self, client: &Client) -> bool {
+        let Some(joined) = client.joined else {
+            return true;
+        };
+        let Some(read_by) = self.governed(joined) else {
+            return client.pending.borrow().iter().next().is_some();
+        };
+        let versions = &client.pending_versions.entries;
+        client.pending.borrow().iter().any(|pending| {
+            self.misread_pending(versions, pending.tx, &pending.ops, joined, &read_by)
+                .is_some()
+                || self.updates_unread_number(&pending.ops, &read_by)
+        })
+    }
+
+    /// Whether an encrypted app made a pending commit of this store, opened
+    /// without tables: only encryption hooks can tell whether such a commit
+    /// must wait for its key, and they need the app's tables. A version keeps
+    /// Jazz's system tables once an earlier one added them. Where no version
+    /// is recorded for a commit, any held one may have made it.
+    fn unsent_of_encrypted_app(&self, client: &Client) -> bool {
+        let names = self.names();
+        let encrypted: Vec<_> = names
+            .in_order()
+            .into_iter()
+            .filter(|(_, names)| {
+                let mut tables = names.tables.keys();
+                tables.any(|table| jazz_model::schema::is_system_table(table))
+            })
+            .map(|(version, _)| version)
+            .collect();
+        let versions = &client.pending_versions.entries;
+        !encrypted.is_empty()
+            && client.pending.borrow().iter().any(|pending| {
+                Self::version_written(versions, pending.tx)
+                    .is_none_or(|version| encrypted.contains(&version))
+            })
+    }
+
+    /// Whether this store, opened without tables, keeps its unsent commits
+    /// for now. A commit doesn't tell its server which version wrote it, and one of a
+    /// version the server lacks would be refused for good (INV-SYNC-52): all
+    /// wait until this link's server has confirmed every version held here.
+    /// They wait likewise on a link that can't merge encrypted text, as no
+    /// schema says here which columns are encrypted, while its server would
+    /// misread one of them, and for good if an encrypted app made one.
+    fn keeps_unsent(&self, client: &Client, features: crate::wire::WireFeatures) -> bool {
+        self.opened_without_tables()
+            && (!client.catalogued
+                || client.unadmitted
+                || features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE == 0
+                || self
+                    .other_versions()
+                    .iter()
+                    .any(|version| !self.names().confirmed(version))
+                || self.unsent_of_encrypted_app(client)
+                || self.misreads_unsent(client))
     }
 
     /// Whether this store admitted schema `version`.
@@ -23816,6 +23954,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // written row was built on (INV-TX-20), checked where it lands.
         let serializable = matches!(kind, WireKind::Serializable { .. });
         let mut merged = HashSet::new();
+        let mut copies = Vec::new();
         let landed_unit = conn
             .db_scope_then("upload", async || {
                 let inner = self.inner.without_overlay();
@@ -23838,6 +23977,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
+                    if !relay {
+                        copies = inner.copies_over_edits().await?;
+                    }
                     for op in prepared.iter().filter(|_| applied) {
                         let written = inner
                             .apply_as(op, who.clone(), seq, None, Some(retention))
@@ -23941,7 +24083,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if !relay {
                         let inner = self.inner.without_overlay();
                         inner
-                            .record_bases(&prepared, &by_row, &built, seq, &rows)
+                            .record_bases(&prepared, &by_row, (&built, &copies), seq, &rows)
                             .await?;
                         inner.record_as_sent(seq, id.0, &built, &rows).await?;
                     }

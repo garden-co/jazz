@@ -2932,7 +2932,12 @@ Rotation does not re-encrypt existing content: old cells stay under their
 versions, which the newest key opens. Every rotation adds a version; reads
 use the held key of each cell's version and equality queries compute one
 token per held version (§4.5). Until a member obtains the new version, it
-writes with the newest one it holds (§5.2).
+writes with the newest one it holds (§5.2). That is allowed, offline and
+online, also when its device has already read of the new version. A removed
+member may hold the key such a write uses; what keeps the write from them is
+that Jazz permissions no longer let them read the space's rows (§8). Once the
+device holds the new version, its next writes use it; a streamed value
+finishes under the version it began with.
 
 **Needs rotation.** A space **needs rotation** when its current version is
 held (§1.1) by an account that is no longer a member, or was sealed to an

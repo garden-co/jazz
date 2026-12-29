@@ -81,9 +81,10 @@ has the full list and the reasons.
 - A new member can read what was written to the space before they joined.
 - A new member waits for the key until a device that holds it is online.
 - Removing a member can't take back what they already read.
-- After a removal, writes use the old key until the key changes. That includes writes made
-  offline and writes from a device that hasn't heard of the removal yet. The server stops
-  sending the removed member rows, but the removed member holds the key those rows use.
+- After a removal, writes use the old key until the key changes and the writing device has the new
+  one. That includes writes made offline and writes from a device that hasn't heard of the removal
+  or hasn't received the new key yet. If only members may read the space's rows, the server doesn't
+  send them to the removed member, who still holds the key those rows use.
 - A member row written offline before a removal and synced after it makes the account a member
   again. Check the member list after a removal has synced.
 
