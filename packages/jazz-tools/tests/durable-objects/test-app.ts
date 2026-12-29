@@ -22,7 +22,6 @@ export const permissionsFile = {
   format: 1,
   tables: { todos: { read: "owner = session.user", insert: "owner = session.user" } },
 };
-const permissions = testPermissions(app, permissionsFile);
 
 async function listening(server: Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -33,7 +32,14 @@ export function inAnHour(): number {
   return Math.floor(Date.now() / 1000) + 3600;
 }
 
-export function setupTestApp(lifecycle: "hibernate" | "while-connected") {
+export function setupTestApp(
+  lifecycle: "hibernate" | "while-connected",
+  served: { app: CreateJazzOptions["app"]; permissions: typeof permissionsFile | object } = {
+    app,
+    permissions: permissionsFile,
+  },
+) {
+  const permissions = testPermissions(served.app as typeof app, served.permissions as never);
   let script: string;
   beforeAll(async () => {
     const entry = lifecycle === "hibernate" ? "observed-core-worker.mjs" : "real-core-worker.ts";
@@ -54,8 +60,8 @@ export function setupTestApp(lifecycle: "hibernate" | "while-connected") {
     cleanups.push(() => core.dispose());
     const transport = networkTransport();
     const jazz = await createJazz({
-      app,
-      permissions: permissionsFile,
+      app: served.app,
+      permissions: served.permissions as never,
       store: remote({
         appId: await core.appId(),
         url: core.url,
@@ -86,7 +92,7 @@ export function setupTestApp(lifecycle: "hibernate" | "while-connected") {
     const client = async (initial?: "device") => {
       const session = await createJazzClient({
         appId: jazz.appId,
-        app,
+        app: served.app as typeof app,
         permissions,
         serverUrl: `http://127.0.0.1:${port}${jazz.basePath}`,
         driver: { type: "memory" },

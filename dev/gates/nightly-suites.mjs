@@ -64,7 +64,8 @@ export const NIGHTLY_SUITES = Object.freeze({
     /^packages\/jazz-tools\/(src|tests)\/(native-host|react-native)\//,
     /^packages\/jazz-tools\/vitest\.react-native\.config\.ts$/,
   ],
-  // The SQL the engine writes, and the limits it is held to.
+  // The query compiler, the storage layer and the limits they are held to. SQL
+  // written elsewhere in layers/db waits for the nightly.
   "durable-object-limits": [
     /^crates\/jazz\/(layers\/db\/)?Cargo\.toml$/,
     /^crates\/jazz\/layers\/db\/src\/(compile|durable_object_limits|storage)/,
