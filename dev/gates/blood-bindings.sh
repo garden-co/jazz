@@ -192,7 +192,12 @@ run_tests() { # blood test flags
   start_servers
   (cd "${package}" && blood test "$@" --skip-tag offline)
   stop_servers
-  (cd "${package}" && blood test "$@" --tag offline)
+  # blood test fails when a tag matches nothing.
+  if grep -rqE '@tag\(.*"offline"' "${package}" --include='*.blood'; then
+    (cd "${package}" && blood test "$@" --tag offline)
+  else
+    echo "blood-bindings: no test is tagged offline"
+  fi
 }
 run_tests
 run_tests --asan
