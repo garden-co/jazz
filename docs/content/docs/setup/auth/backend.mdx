@@ -469,7 +469,8 @@ On a computer several people use, such as a family laptop or a library terminal:
 - **Pass `clearOnSignOut: true`** to `createJazzClient` (or `<JazzProvider config>`). The device then
   never remembers the user, and signing out wipes the account's local storage after waiting up to
   5 seconds for pending writes to upload; writes still unsynced then are lost, and the console
-  says how many. A sign-out Jazz notices on its own (your backend answers signed out, in this tab
+  says how many. If the local storage can't be opened, it's wiped all the same, and the console says
+  that unsent writes may have been lost. A sign-out Jazz notices on its own (your backend answers signed out, in this tab
   or another) wipes the same way.
 - **Tabs of one account share its local storage**, so it's wiped once the last tab open on that
   account signs out. A tab that signs out while another tab is still signed in (it signed out of

@@ -141,6 +141,8 @@ type RuntimeContext = {
   serverAuthJson: string;
   serverConnectionStarted: boolean;
   explicitlyDisconnected: boolean;
+  /** Whether a tab has asked this worker to disconnect or reconnect. */
+  transportChosen: boolean;
   transportTransition: Promise<void>;
   transportStateEpoch: number;
   transportStateWaiters: Set<() => void>;
@@ -1344,6 +1346,7 @@ function createContext(
     serverAuthJson: options.authJson,
     serverConnectionStarted: false,
     explicitlyDisconnected: false,
+    transportChosen: false,
     transportTransition: Promise.resolve(),
     transportStateEpoch: 0,
     transportStateWaiters: new Set(),
@@ -1709,6 +1712,14 @@ function enqueueTransportTransition(
   const queued = context.transportTransition.then(transition, transition);
   context.transportTransition = queued.catch(() => undefined);
   return queued;
+}
+
+/** Tells one tab whether the store it shares is explicitly offline. */
+function postTransportState(peer: TabPeer): void {
+  post(peer.port, {
+    type: "transport-state",
+    explicitlyDisconnected: peer.context.explicitlyDisconnected,
+  });
 }
 
 function publishExplicitOffline(context: RuntimeContext): void {
@@ -2103,11 +2114,11 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
             const pending = peer.pendingFrames.splice(0);
             pump.receive(pending);
           }
-          if (peer.context.explicitlyDisconnected) {
-            post(peer.port, { type: "transport-state", explicitlyDisconnected: true });
-          } else {
-            ensureServerConnection(peer.context);
-          }
+          // Once a tab has chosen, that is news to one that was offline
+          // before it joined, whichever way it went.
+          if (peer.context.explicitlyDisconnected || peer.context.transportChosen)
+            postTransportState(peer);
+          if (!peer.context.explicitlyDisconnected) ensureServerConnection(peer.context);
           if (peer.context.storageFailure !== null) {
             post(peer.port, { type: "storage-failure", message: peer.context.storageFailure });
           }
@@ -2171,6 +2182,10 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
     }
     if (message.type === "disconnect") {
       await enqueueTransportTransition(peer.context, async () => {
+        if (message.repeat && peer.context.transportChosen) {
+          postTransportState(peer);
+          return;
+        }
         const wasExplicitlyDisconnected = peer.context.explicitlyDisconnected;
         peer.context.explicitlyDisconnected = true;
         peer.context.serverConnectionStarted = false;
@@ -2185,6 +2200,7 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
           if (!wasExplicitlyDisconnected) ensureServerConnection(peer.context);
           throw error;
         }
+        peer.context.transportChosen = true;
         publishExplicitOffline(peer.context);
       });
       result(peer, message.id);
@@ -2238,6 +2254,7 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
         peer.context.serverAuthJson = authJson;
         if (own) await publishWorkerSessionClaims(peer.context, message.sessionClaims);
         peer.context.explicitlyDisconnected = false;
+        peer.context.transportChosen = true;
         peer.context.serverConnectionStarted = dial;
         publishExplicitOffline(peer.context);
       });

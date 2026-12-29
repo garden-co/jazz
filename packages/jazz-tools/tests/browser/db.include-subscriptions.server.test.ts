@@ -10,7 +10,7 @@ import {
 } from "./support.js";
 import { app, type Org } from "./apps/include-subscriptions/jazz.generated.js";
 import permissions from "./apps/include-subscriptions/jazz.permissions.json";
-import { deploy, getJazzServerInfo, startJazzApp } from "./testing-server.js";
+import { deploy, getJazzServerInfo, jazzAppUser, startJazzApp } from "./testing-server.js";
 
 // The app (apps/include-subscriptions): orgs, their todos, user checks and
 // check notes, every table open to every user.
@@ -354,6 +354,75 @@ describe("websocket include subscriptions", () => {
     including();
     refFiltered();
   }, 60_000);
+
+  // The comparison with a claim the user doesn't have is false, wherever in
+  // the permission it stands: the related rows it doesn't open are left out,
+  // and the read answers.
+  it("reads related rows whose permission ends with a claim the user lacks", async () => {
+    const core = await getJazzServerInfo(uniqueDbName("include-missing-claim"));
+    const read = "title = 'open' or session.claims.editor = true or session.claims.admin = true";
+    const restricted = {
+      ...permissions,
+      tables: { ...permissions.tables, todos: { ...permissions.tables.todos, read } },
+    };
+    await deploy({ ...core, app, permissions: restricted });
+    const backend = await startJazzApp(core, { schema: app, permissions: restricted });
+    const open = async (user: string, claims: Record<string, unknown>) =>
+      ctx.track(
+        await createBrowserTestDb({
+          ...(await jazzAppUser(backend, user, claims)),
+          driver: { type: "persistent", dbName: uniqueDbName(user) },
+        }),
+      );
+    const editor = await open("editor", { editor: true });
+    const org = await editor.insert(app.orgs, { name: "Acme" }).wait({ tier: "global" });
+    const add = (title: string) =>
+      editor.insert(app.todos, { title, org_id: org.id }).wait({ tier: "global" });
+    await add("open");
+    await add("draft");
+
+    const query = app.orgs.include({ todosViaOrg: true });
+    const titles = (rows: OrgWithDeepIncludes[]) =>
+      rows.flatMap((row) => (row.todosViaOrg ?? []).map((todo) => todo.title)).sort();
+    const lives: Array<{ shown: () => string; opened: string[]; user: string }> = [];
+    for (const [user, claims, readable] of [
+      ["no-claim", {}, ["open"]],
+      ["false-claim", { editor: false }, ["open"]],
+      ["true-claim", { editor: true }, ["draft", "open"]],
+    ] as const) {
+      const db = await open(user, claims);
+      const rows = await withTimeout(
+        db.all(query, { tier: "remote" }),
+        15_000,
+        `${user}: the one-time read did not answer`,
+      );
+      expect(titles(rows as OrgWithDeepIncludes[]), user).toEqual(readable);
+      let shown = "nothing";
+      ctx.trackSubscription(
+        db.subscribe(
+          query,
+          (rows) => {
+            shown = titles(rows as OrgWithDeepIncludes[]).join();
+          },
+          { tier: "remote" },
+        ),
+      );
+      await waitForCondition(
+        async () => shown === readable.join(),
+        10_000,
+        `${user}: the live read did not open`,
+      );
+      lives.push({ shown: () => shown, opened: [...readable, "open"], user });
+    }
+    await add("open");
+    for (const { shown, opened, user } of lives) {
+      await waitForCondition(
+        async () => shown() === [...opened].sort().join(),
+        10_000,
+        `${user}: the live read did not follow`,
+      );
+    }
+  }, 90_000);
 });
 
 async function openDb(

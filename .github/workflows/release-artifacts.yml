@@ -30,14 +30,14 @@ name: Release artifacts
 # versions reach the tarballs and the Kotlin jar. So only a run on the Version
 # Packages head (changeset-release/release, dispatched by
 # changesets-release-pr.yml, since GITHUB_TOKEN pushes trigger nothing), or
-# on a commit with the same tree, carries what a release ships. Runs on main
-# and release keep the build caches warm and catch packaging breakage after
-# merge. Consumers find a run by commit (head_sha) or by tree
+# on a commit with the same tree, carries what a release ships. Runs on release
+# catch packaging breakage after merge; nightly-tests.yml calls this on main
+# once a day, which also keeps the build caches warm. Consumers find a run by commit (head_sha) or by tree
 # (manifest.json `tree`, the way publish matches the release merge commit to
 # the Version Packages head).
 on:
   push:
-    branches: [main, release]
+    branches: [release]
   workflow_dispatch:
     inputs:
       ref:
@@ -57,12 +57,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  # A newer main commit supersedes an older one's build; release builds and
-  # dispatched builds always finish.
-  group: release-artifacts-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || format('{0}-{1}', inputs.ref || github.ref, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
   # Fail closed: only main, release and merge-group/** restore caches an

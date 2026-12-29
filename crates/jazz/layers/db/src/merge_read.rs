@@ -378,7 +378,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         .await?
                 }
                 Some(cut) => self
-                    .version_at(&table.stored, row.id, &base_key, cut)
+                    .existing_at(&table.stored, row.id, &base_key, Some(cut))
                     .await?
                     .filter(|(at, _)| at.accepted())
                     .map(|(at, _)| at.seq),

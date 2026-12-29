@@ -665,6 +665,7 @@ type SigningOutClient = {
   db?: {
     getAuthState?(): { error?: unknown };
     getSyncStatus?(): { pendingUploads: number };
+    storeUnopened?(): boolean;
     getConfig?(): { driver?: { type?: string } };
   };
 };
@@ -680,14 +681,22 @@ type SigningOutClient = {
  * on this device, under that account, and uploads them when it next opens;
  * one that keeps nothing (in memory, or thin) loses them. Any refusal counts,
  * an `expired` credential too: the user is leaving, and no one renews it once
- * they have. Any other failure (an outage) may pass, so it still fails the
- * sign-out for the app to retry.
+ * they have. A store that can't be opened doesn't hold the user either: it
+ * stays on the device. Any other failure (an outage) may pass, so it still
+ * fails the sign-out for the app to retry.
  */
 async function stopPastRefusal(client: SigningOutClient, lead: string) {
   try {
     await client.shutdown({ waitForSync: true });
   } catch (cause) {
     const db = client.db;
+    if (cause instanceof GracefulShutdownSyncError && db?.storeUnopened?.()) {
+      console.warn(
+        `${lead}, but its store on this device couldn't be opened. It stays there, with any writes the server hasn't received.`,
+        cause.cause,
+      );
+      return client.shutdown();
+    }
     if (!(cause instanceof GracefulShutdownSyncError) || !db?.getAuthState?.().error) throw cause;
     const writes = db.getSyncStatus?.().pendingUploads ?? 0;
     const kept = !isThinDb(db as Db) && db.getConfig?.().driver?.type !== "memory";
