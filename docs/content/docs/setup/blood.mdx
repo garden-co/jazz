@@ -134,7 +134,8 @@ mergeable, like TypeScript's `db.transaction`.
 </include>
 
 `live.next` takes a timeout in milliseconds, and returns `.None` when nothing changes in time. The
-first change has the whole result in `added`. End a live query with `live.close()`.
+first change has what this device already holds, in `added`: on a device that hasn't synced yet, that
+is nothing. Rows from the server follow as further changes. End a live query with `live.close()`.
 
 With `.Bearer` sign-in, Jazz asks for a new token when it needs one. Call `db.token_request` regularly,
 and answer within a minute with `db.answer_token` or `db.sign_out`. If you don't, the request lapses:
