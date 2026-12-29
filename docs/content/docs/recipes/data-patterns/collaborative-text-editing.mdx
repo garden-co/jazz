@@ -95,9 +95,32 @@ function NoteBody({ note }: { note: { id: string; body: string } }) {
 ```
 
 On a [thin client](/docs/setup/web-client/thin-client), a subscription shows a write only after
-the server applied it, so while someone types it delivers older versions of their own text. The
-sync recognizes those as its own writes coming back, not as edits, so use it there too rather
-than a controlled field that adopts every value that differs from what it shows.
+the server applied it, so while someone types it delivers older versions of their own text. While one
+person types, the sync recognizes those as its own writes coming back, not as edits. A controlled
+field would adopt every value that differs from what it shows.
+
+<Callout type="warn" title="On the thin client, letters can end up in the wrong place">
+  This happens when several people type in the same text at once, even in different places. Letters can
+  also get lost. We're working on a fix. Until then, open the app with the local-first client:
+
+```ts
+createJazzClient({
+  serverUrl: "/jazz",
+  client: () => import("jazz-tools/local-first"),
+  localFirst: "now",
+});
+```
+
+The app then downloads the Wasm engine before it first shows data (%bundle.wasmPlain% gzipped, or
+%bundle.wasm% with end-to-end encryption), so the first start takes longer. Without
+`localFirst: "now"`, the app starts on the thin client, and letters can still move until the upgrade
+finishes. Setting `tier: "local-first"` on the live query alone doesn't help.
+
+If people type at the very same spot, letters can still get mixed up on the local-first client, and
+some can get lost. [Saving one edit at a time](/docs/e2ee/text#save-one-edit-at-a-time) makes lost
+letters much rarer there.
+
+</Callout>
 
 Render it with `key={note.id}`, so that it starts over for each note. Keep the field
 uncontrolled, with a `defaultValue` that never changes: a controlled field resets its whole text
@@ -124,10 +147,14 @@ server's result arrives, the device shows its own text, then switches to the mer
 A few habits keep an editor pleasant to use with a text merge column:
 
 - **Write every change, as an edit.** Write the editor's value on each change, without
-  debouncing, with `editedFrom` set to the value the editor last showed or wrote. Until the
-  server's merge of a write comes back, the client keeps showing that write, so every merged value
-  that arrives already contains everything typed before it. An editor that holds edits back
-  instead has text the incoming value doesn't know about, and applying that value deletes it.
+  debouncing, with `editedFrom` set to the value the editor last showed or wrote. On the
+  local-first client, live queries keep showing your write until the server's merge of it comes
+  back, so every merged value that arrives already contains everything typed before it. On the thin
+  client, a value can arrive that doesn't have your latest letters yet. An editor that holds edits
+  back has text the incoming value doesn't know about, and applying that value deletes it. If you
+  hold edits back, also hold back incoming values until everything typed is saved, as the helper for
+  [saving one edit at a time](/docs/e2ee/text#save-one-edit-at-a-time) does. Encrypted text needs
+  that helper for now.
 - **Apply incoming values as a change, not a reset.** When the merged value arrives, compute the
   difference from what the editor shows and apply only that, so the cursor and selection stay where
   they are. Replacing the editor's whole content moves the cursor to the start.
