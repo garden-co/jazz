@@ -17,13 +17,3 @@ test "a token that can't be fetched fails the open" {
         }
     }
 }
-
-test "bearer sign-in is refused by name" {
-    provide { std.sys.Host, Native } {
-        let app = fixture()?
-        match try { open(app, Config { app_id: APP_ID, server_url: NOWHERE, auth: .Bearer { token: "t" } })? } {
-            .Ok(db) => { db.close(0)?; assert false }
-            .Err(e) => { assert e.kind == .NotSupported; assert e.message.contains("Bearer sign-in") }
-        }
-    }
-}

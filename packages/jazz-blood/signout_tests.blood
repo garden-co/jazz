@@ -1,0 +1,61 @@
+/// Signing out.
+namespace jazz
+
+@tag("relay")
+test "signing out ends a waiting request at once, and the user is signed out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        // Unless it is ended, the question holds the sign-out up for 3 s.
+        let db = open_impatient(3_000)?
+        defer db.close(0)?
+        cause_request(db)?
+        assert db.token_request(5_000) is .Some(.Expired)
+        let start = std.sys.Clock.now()
+        db.sign_out()?
+        assert ms_since(start) < 1_000
+        assert db.token_request(1_500) is .None
+        match try { session(db)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Closed }
+        }
+    }
+}
+
+@tag("relay")
+test "signing out without a request ends the app, twice over" {
+    provide { std.sys.Host, Native } {
+        for auth in [Auth.Bearer { token: jwt("alice", HOUR) }, Auth.DeviceKey { key: generate_device_key()? }] {
+            let db = open_relay(auth.clone())?
+            defer db.close(5_000)?
+            db.sign_out()?
+            db.sign_out()?
+            match try { session(db)? } {
+                .Ok(_) => { assert false }
+                .Err(e) => { assert e.kind == .Closed }
+            }
+        }
+    }
+}
+
+test "a refused sign-out leaves the app open" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        match try { db.sign_out()? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Refused }
+        }
+        let _ = call(db.handle, "insert", MILK)?
+    }
+}
+
+test "a sign-out that fails leaves token requests as they were" {
+    let t = new_tokens("held", 5_000_000_000)?
+    t.state.with_mutex { mut s => s.opening = false }
+    set_leaving(t, true)
+    assert ask_at(t.ctx, .Refresh) is .Some(.Failed { .. })
+    set_leaving(t, false)
+    let _ = t.answers.send(.Some("late"))
+    t.state.with_mutex { mut s => s.waiting = 1 }
+    assert ask_at(t.ctx, .Refresh) is .Some(.Token { .. })
+    free_tokens(move t)
+}

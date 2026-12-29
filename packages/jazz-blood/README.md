@@ -1,0 +1,78 @@
+# jazz-blood
+
+> **Experimental:** client only, backends are TypeScript. Tested on Linux x86_64; macOS is
+> untested, and WebAssembly is not supported.
+
+The Blood runtime for Jazz: package `jazz`, which opens an app as one of its users through
+the [`jazz-ffi`](../../crates/jazz-ffi) C ABI. It is written in Blood alone, with no C code
+of its own, and needs Blood 0.0.26.
+
+It has typed queries (filters, sorting, limit and offset), inserts, updates and deletes,
+transactions, live queries, and sign-in with a device account or the app's own token.
+Transactions are mergeable: they commit on `Ok` and roll back on `Err`.
+
+There are no generated bindings yet: you write the row types and name the tables and
+columns yourself (`Query.new`, `Column.new`, `insert`, `update`, `delete`).
+
+## What a user must know
+
+- **One `Db` belongs to one task.** It can't be handed to a forked task, and it must be
+  ended with `Db.close`. A live query must be ended with `Live.close`.
+- **Answer each token request within a minute.** With `.Bearer` sign-in, call
+  `db.token_request` regularly and reply with `db.answer_token` or `db.sign_out`. A request
+  left unanswered lapses: the user stays signed in, and Jazz asks again.
+- **`live.next` takes a timeout** and returns `.None` when nothing arrives in time. Changes
+  wait in memory until you take them. An error ends the live query.
+- **A write succeeding does not mean the server accepted it.** Call `db.wait_for_sync` to
+  learn that the server refused one. If it runs out of time, the write is still sent later.
+- **Closing** waits up to the timeout you give for writes to reach the server. With a
+  `data_dir`, unsent writes are kept and sent after the next open, and `close` succeeds.
+  Without one they are lost, and `close` fails with `Unsynced`. A timeout of `0` neither
+  waits nor reports them.
+
+## Linking the library
+
+The release's `libjazz_ffi-<os>-<arch>.tar.gz` holds a static and a shared library. Take
+only the static one: with both present, the linker picks the shared one and the app does
+not start.
+
+```sh
+mkdir -p vendor/lib && tar -xzf libjazz_ffi-linux-x86_64.tar.gz -C vendor/lib ./libjazz_ffi.a
+```
+
+The app's manifest adds `ffi: Ffi { common: Link { lib_dirs: ["vendor/lib"] } }`, and its
+dependency on `jazz` needs `allow_ffi: true`. A Git dependency also needs
+`allow_callbacks: ["jazz_blood_on_event", "jazz_blood_on_request"]`.
+
+## Not yet
+
+- Options on reads, writes and transactions: durability tiers, serializable transactions,
+  upsert and restore.
+- Related rows, and choosing which columns to read.
+- Session state: sync status, refreshing or linking an account, disconnecting, watching for
+  changes, and storing the device key for you.
+- Sharing an app between tasks, and cancelling calls.
+- History, deleted rows, creation and update columns, permission checks and members.
+- Collaborative text and JSON editing, and file uploads.
+- Sessions that follow whoever is signed in, and backend clients.
+- End-to-end encryption: an app that declares it is refused.
+
+## Tests
+
+The gate runs everything on Linux: it builds `jazz-ffi` and the test server, checks that an
+app installed from a library archive starts, runs `blood check`, `blood lint` and the
+programs in `refused/` that must not compile, then runs the tests plain and under
+AddressSanitizer. It needs Cargo, Node and Clang 16 or later, and downloads Blood if the
+right version is not on `PATH`.
+
+```sh
+node dev/gates/local-ci-equivalent.mjs --ci-partition blood
+```
+
+To run only the tests that need no server, from this folder:
+
+```sh
+cargo build -p jazz-ffi
+mkdir -p lib && cp ../../target/debug/libjazz_ffi.a lib/
+blood test --skip-tag relay,offline
+```

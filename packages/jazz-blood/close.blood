@@ -5,11 +5,16 @@ namespace jazz
 priv struct CloseArgs { timeoutMs: u64 }
 
 /// Closes the app, first waiting up to `timeout_ms` for its writes to reach the server.
-/// Fails with `Unsynced` when writes are left unsent; the app is closed all the same.
+/// With a data folder, writes left unsent are kept there and sent after the next open, and this succeeds.
+/// Without one they are lost, and this fails with `Unsynced`; the app is closed all the same. A `timeout_ms`
+/// of 0 neither waits nor reports lost writes.
 pub fn Db.close(move db: Db, timeout_ms: u64) needs { Native } fails { Error } {
     let Db { handle, tokens } = move db
+    // Closing waits for a running token callback, so this must come first.
+    if tokens is .Some(t) { stop_waiting(t) }
     let closed = try { call(handle, "close", std.json.encode(CloseArgs { timeoutMs: timeout_ms }))? }
     native_close(handle)
-    if move tokens is .Some(t) { let Tokens { ctx: _ } = move t }
+    // Only now can no callback use them.
+    match move tokens { .Some(t) => free_tokens(move t), .None => {} }
     let _ = closed?
 }

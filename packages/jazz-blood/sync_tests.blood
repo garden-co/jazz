@@ -1,0 +1,34 @@
+/// Waiting for the server.
+namespace jazz
+
+@tag("relay")
+test "waiting for the server succeeds once it has the write, and reports one it refuses" {
+    provide { std.sys.Host, Native } {
+        let db = open_relay(.DeviceKey { key: generate_device_key()? })?
+        defer db.close(0)?
+        let _ = call(db.handle, "insert", MILK)?
+        db.wait_for_sync(10_000)?
+        let _ = call(db.handle, "insert", r#"{"table":"notices","row":{"text":"not allowed"}}"#)?
+        match try { db.wait_for_sync(10_000)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Permission }
+        }
+        // It is reported once, and the app goes on.
+        db.wait_for_sync(10_000)?
+    }
+}
+
+test "waiting for a server that doesn't answer ends after its limit" {
+    provide { std.sys.Host, Native } {
+        let db = open(fixture()?, Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key: generate_device_key()? } })?
+        defer db.close(0)?
+        let _ = call(db.handle, "insert", MILK)?
+        let start = std.sys.Clock.now()
+        match try { db.wait_for_sync(300)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Interrupted }
+        }
+        assert ms_since(start) >= 300
+        assert ms_since(start) < 2_000
+    }
+}

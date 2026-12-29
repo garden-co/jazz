@@ -100,7 +100,7 @@ app_workspace "${work}/install" "${work}/smoke.blood"
 echo "blood-bindings: an app installed from the archive starts"
 
 mkdir -p "${package}/lib"
-cp "${target}/libjazz_ffi.a" "${package}/lib/"
+cp --remove-destination "${target}/libjazz_ffi.a" "${package}/lib/"
 (cd "${package}" && blood check && blood lint)
 
 # Each program is named for the one diagnostic that must refuse it, and has a
