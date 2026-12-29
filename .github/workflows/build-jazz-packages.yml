@@ -1566,17 +1566,11 @@ jobs:
           for tgz in "jazz-tools-${VERSION}.tgz" "create-jazz-${VERSION}.tgz" "jazz-napi-${VERSION}.tgz"; do
             tar -xOf "${tgz}" package/package.json | node -e 'let s="";process.stdin.on("data",(d)=>s+=d);process.stdin.on("end",()=>{const p=JSON.parse(s);for(const field of ["dependencies","optionalDependencies","peerDependencies"]){for(const [name,version] of Object.entries(p[field]||{})){if(typeof version==="string"&&version.startsWith("workspace:")){throw new Error(`${p.name}: ${field}.${name} uses workspace protocol (${version})`);}}}console.log(`Packed manifest OK for ${p.name}@${p.version}`);});'
           done
-          tar -tf "jazz-tools-${VERSION}.tgz" > tools.txt
-          grep -qx "package/dist/dev/inspector-overlay/embedded/embedded.html" tools.txt
-          grep -qx "package/dist/dev/inspector-overlay/embedded/backend.html" tools.txt
-          # Not `tar | grep -q`: under pipefail, grep's early exit makes tar
-          # fail with SIGPIPE once the file outgrows the pipe buffer.
-          tar -xOf "jazz-tools-${VERSION}.tgz" package/dist/backend/inspector-ui-files.js > inspector-ui-files.js
-          grep -Fq '"backend.html":' inspector-ui-files.js
+          node "${GITHUB_WORKSPACE}/dev/artifacts/verify-packed-inspector.mjs" "jazz-tools-${VERSION}.tgz"
           tar -tf "create-jazz-${VERSION}.tgz" > create.txt
           grep -qx "package/bin/create-jazz.js" create.txt
           grep -qx "package/dist/index.js" create.txt
-          rm -f wasm.txt tools.txt create.txt inspector-ui-files.js
+          rm -f wasm.txt create.txt
           # The RN receipt names tarballs by the absolute path they were packed
           # to; consumers resolve them next to rn-packages.json.
           node -e '

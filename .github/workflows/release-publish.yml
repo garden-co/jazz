@@ -313,9 +313,7 @@ jobs:
           node dev/artifacts/rn-packages.mjs pack "${out}"
           rm -f "${out}/rn-packages.json"
           node dev/artifacts/verify-packed-napi.mjs "${out}/jazz-napi-${VERSION}.tgz"
-          tar -tzf "${out}/jazz-tools-${VERSION}.tgz" > "${RUNNER_TEMP}/tools-files.txt"
-          grep -qx "package/dist/dev/inspector-overlay/embedded/embedded.html" "${RUNNER_TEMP}/tools-files.txt"
-          grep -qx "package/dist/dev/inspector-overlay/embedded/backend.html" "${RUNNER_TEMP}/tools-files.txt"
+          node dev/artifacts/verify-packed-inspector.mjs "${out}/jazz-tools-${VERSION}.tgz"
           (cd "${out}" && sha256sum *.tgz > NPM-SHA256SUMS && cat NPM-SHA256SUMS)
 
       - name: Manifest
