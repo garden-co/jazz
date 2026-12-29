@@ -2,7 +2,14 @@
   "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
   "$generated": {
     "by": "jazz-tools generate from schema.ts — edit the TypeScript, not this file",
-    "sha256": "2c007765d38c89af6219cef2df9e84aeceab66091658a846cc2578072245fd0a"
+    "sha256": "acf79493b38d825fb7b105641d9fc4419063a4e245c20bd29fb64c8ed4c276da"
   },
-  "tables": { "todos": { "read": "true", "insert": "true", "update": "true", "delete": "true" } }
+  "tables": {
+    "todos": {
+      "read": "$createdBy.account = session.user",
+      "insert": "$createdBy.account = session.user",
+      "update": "$createdBy.account = session.user",
+      "delete": "$createdBy.account = session.user"
+    }
+  }
 }

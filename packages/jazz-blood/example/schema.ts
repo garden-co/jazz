@@ -7,11 +7,16 @@ export const schema = s.defineSchema({
   }),
 });
 
-export const permissions = schema.definePermissions({
+const { definePermissions, session } = schema;
+
+// Each user sees and changes only the to-dos they created.
+const mine = { "$createdBy.account": session.user };
+
+export const permissions = definePermissions({
   todos: {
-    read: true,
-    insert: true,
-    update: true,
-    delete: true,
+    read: mine,
+    insert: mine,
+    update: mine,
+    delete: mine,
   },
 });
