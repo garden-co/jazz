@@ -10,7 +10,7 @@ pub enum TokenReason {
     Renew
     /// The server refused the current token, or an earlier request got no answer.
     Expired
-    /// The app asked for a new one.
+    /// Any other reason, such as a refresh Jazz decided on, or one this version doesn't know.
     Refresh
 }
 
