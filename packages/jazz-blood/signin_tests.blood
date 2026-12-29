@@ -11,7 +11,7 @@ test "a token signs its user in, and nothing more is asked" {
         let s = session(db)?
         assert s.contains("signedIn")
         assert s.contains("alice")
-        assert db.token_request(300) is .None
+        assert db.token_request(300)? is .None
     }
 }
 
@@ -33,11 +33,11 @@ test "an answer that takes 200 ms is used, and Jazz doesn't ask again" {
         let db = open_relay(.Bearer { token: jwt("alice", HOUR) })?
         defer db.close(0)?
         cause_request(db)?
-        assert db.token_request(5_000) is .Some(.Expired)
+        assert db.token_request(5_000)? is .Some(.Expired)
         sleep_ms(200)
         db.answer_token(jwt("alice", HOUR, 1))
         // A failed question comes back after a second.
-        assert db.token_request(1_500) is .None
+        assert db.token_request(1_500)? is .None
         assert session(db)?.contains("signedIn")
     }
 }
@@ -48,12 +48,12 @@ test "a request the app doesn't answer leaves the user signed in, and Jazz asks 
         let db = open_impatient(300)?
         defer db.close(0)?
         cause_request(db)?
-        assert db.token_request(5_000) is .Some(.Expired)
+        assert db.token_request(5_000)? is .Some(.Expired)
         sleep_ms(500)
         assert session(db)?.contains("signedIn")
-        assert db.token_request(5_000) is .Some(.Expired)
+        assert db.token_request(5_000)? is .Some(.Expired)
         db.answer_token(jwt("alice", HOUR, 1))
-        assert db.token_request(1_500) is .None
+        assert db.token_request(1_500)? is .None
         assert session(db)?.contains("signedIn")
     }
 }
@@ -73,9 +73,9 @@ test "an answer that is no token leaves the user signed in" {
             let db = open_relay(.Bearer { token: jwt("alice", HOUR) })?
             defer db.close(0)?
             cause_request(db)?
-            assert db.token_request(5_000) is .Some(.Expired)
+            assert db.token_request(5_000)? is .Some(.Expired)
             db.answer_token(bad)
-            assert db.token_request(5_000) is .Some(.Expired)
+            assert db.token_request(5_000)? is .Some(.Expired)
             assert session(db)?.contains("signedIn")
         }
     }
@@ -87,12 +87,12 @@ test "a token near its end is renewed before it ends" {
         let db = open_relay(.Bearer { token: jwt("alice", 31) })?
         defer db.close(0)?
         let start = std.sys.Clock.now()
-        assert db.token_request(30_000) is .Some(.Renew)
+        assert db.token_request(30_000)? is .Some(.Renew)
         let after = ms_since(start)
         assert after > 20_000
         assert after < 28_000
         db.answer_token(jwt("alice", HOUR))
-        assert db.token_request(1_500) is .None
+        assert db.token_request(1_500)? is .None
         assert session(db)?.contains("signedIn")
     }
 }
@@ -108,7 +108,7 @@ test "a device key gives the same account and rows on the next open" {
             let db = open_relay(.DeviceKey { key: key.clone() }, .Some(dir.path()))?
             defer db.close(5_000)?
             assert session(db)?.contains("signedIn")
-            assert db.token_request(60_000) is .None
+            assert db.token_request(60_000)? is .None
             let now: Option<str> = decode(call(db.handle, "account", "{}")?)?
             assert now is .Some(_)
             let rows: Vec<Todo> = decode(call(db.handle, "all", r#"{"query":{"table":"todos"}}"#)?)?
@@ -248,6 +248,27 @@ fn free_without_app(move db: Db) {
     match move tokens { .Some(t) => free_tokens(move t), .None => {} }
 }
 
+test "a cancelled task gets the request that is there, and is interrupted when it would wait" {
+    provide { std.tasks.PoolTasks } {
+        let (db, ctx) = without_app()?
+        scope {
+            let question = fork { ask_at(ctx, .Expired) }
+            if db.tokens is .Some(t) { assert queued(t, 1) }
+            scope {
+                std.tasks.scope_token().cancel()
+                assert try { db.token_request(5_000)? } is .Ok(.Some(.Expired))
+                match try { db.token_request(5_000)? } {
+                    .Ok(_) => { assert false }
+                    .Err(e) => { assert e.kind == .Interrupted }
+                }
+            }
+            db.answer_token("new")
+            assert std.tasks.Task.join_ok(move question) is .Some(.Token { .. })
+        }
+        free_without_app(move db)
+    }
+}
+
 test "answers that nothing asked for don't pile up, and the next question still asks" {
     provide { std.tasks.PoolTasks } {
         let (db, ctx) = without_app()?
@@ -258,7 +279,7 @@ test "answers that nothing asked for don't pile up, and the next question still 
         }
         scope {
             let question = fork { ask_at(ctx, .Expired) }
-            assert db.token_request(5_000) is .Some(.Expired)
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Expired))
             db.answer_token("asked")
             match std.tasks.Task.join_ok(move question) { .Some(.Token { text }) => { assert text == "asked" }, _ => { assert false } }
         }
@@ -271,10 +292,10 @@ test "a request that lapses after the app took it leaves the other one there" {
         let (db, ctx) = without_app()?
         scope {
             let brief = fork { ask_briefly(ctx, .Expired) }
-            assert db.token_request(5_000) is .Some(.Expired)
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Expired))
             let long = fork { ask_at(ctx, .Renew) }
             assert std.tasks.Task.join_ok(move brief) is .Failed { .. }
-            assert db.token_request(5_000) is .Some(.Renew)
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Renew))
             db.answer_token("new")
             assert std.tasks.Task.join_ok(move long) is .Some(.Token { .. })
         }
@@ -289,8 +310,8 @@ test "a request that lapses before the app took it is passed over, not the one b
             let long = fork { ask_at(ctx, .Renew) }
             if db.tokens is .Some(tokens) { assert queued(tokens, 1) }
             assert std.tasks.Task.join_ok(fork { ask_briefly(ctx, .Expired) }) is .Failed { .. }
-            assert db.token_request(5_000) is .Some(.Renew)
-            assert db.token_request(0) is .None
+            assert try { db.token_request(5_000)? } is .Ok(.Some(.Renew))
+            assert try { db.token_request(0)? } is .Ok(.None)
             db.answer_token("new")
             assert std.tasks.Task.join_ok(move long) is .Some(.Token { .. })
         }

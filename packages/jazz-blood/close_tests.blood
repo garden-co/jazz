@@ -17,7 +17,7 @@ test "200 closes while a token request waits" {
             // A close that didn't end the wait would take 5 s.
             for _ in 0..25 { apps.push_linear(open_impatient(5_000)?) }
             for db in apps { cause_request(db)? }
-            for db in apps { assert db.token_request(5_000) is .Some(.Expired) }
+            for db in apps { assert db.token_request(5_000)? is .Some(.Expired) }
             while !apps.is_empty_linear() {
                 let db = apps.pop_linear()?
                 let start = std.sys.Clock.now()

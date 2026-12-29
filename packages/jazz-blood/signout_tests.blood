@@ -8,11 +8,11 @@ test "signing out ends a waiting request at once, and the user is signed out" {
         let db = open_impatient(3_000)?
         defer db.close(0)?
         cause_request(db)?
-        assert db.token_request(5_000) is .Some(.Expired)
+        assert db.token_request(5_000)? is .Some(.Expired)
         let start = std.sys.Clock.now()
         db.sign_out()?
         assert ms_since(start) < 1_000
-        assert db.token_request(1_500) is .None
+        assert db.token_request(1_500)? is .None
         match try { session(db)? } {
             .Ok(_) => { assert false }
             .Err(e) => { assert e.kind == .Closed }

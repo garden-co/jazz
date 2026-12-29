@@ -30,10 +30,10 @@ test "without the server the user stays signed in, and Jazz keeps asking for a t
         defer db.close(0)?
         assert session(db)?.contains("signedIn")
         assert todos(db)?.len() == 1
-        assert db.token_request(10_000) is .Some(.Connect)
+        assert db.token_request(10_000)? is .Some(.Connect)
         sleep_ms(500)
         assert session(db)?.contains("signedIn")
-        assert db.token_request(10_000) is .Some(.Connect)
+        assert db.token_request(10_000)? is .Some(.Connect)
         db.answer_token(jwt("asks", HOUR, 1))
         assert session(db)?.contains("signedIn")
     }
@@ -82,14 +82,14 @@ test "the app's answer goes to the server, and so does its last token while the 
             let asked = try {
                 before = todos(db)?.len()
                 let _ = call(db.handle, "insert", MILK)?
-                db.token_request(10_000)
+                db.token_request(10_000)?
             }
             let answer = jwt("closes", HOUR, 1)
             db.answer_token(answer)
             let used = arrives(seen, answer)
             // This one comes after its question lapsed, so only closing can send it.
             let last = jwt("closes", HOUR, 2)
-            let again = db.token_request(10_000)
+            let again = try { db.token_request(10_000)? }
             sleep_ms(500)
             db.answer_token(last)
             let start = std.sys.Clock.now()
@@ -97,7 +97,7 @@ test "the app's answer goes to the server, and so does its last token while the 
             let took = ms_since(start)
             assert asked? is .Some(.Connect)
             assert used
-            assert again is .Some(.Connect)
+            assert again? is .Some(.Connect)
             assert took < 9_000
             assert arrives(seen, last)
             // The row that wasn't sent is there on the next open.

@@ -115,17 +115,24 @@ priv fn stop_waiting(t: Tokens) { std.sync.Channel.close(t.answers) }
 
 /// Waits up to `timeout_ms` for Jazz to need a token from a `Bearer` app, and says why. Answer each request
 /// with `answer_token` or `sign_out`. One left for a minute lapses: the user stays signed in, and Jazz asks again.
-/// An app with a device key never has one, and gets `.None` at once.
-pub fn Db.token_request(db: Db, timeout_ms: u64) -> Option<TokenReason> {
+/// An app with a device key never has one, and gets `.None` at once. A cancelled task still gets a request
+/// that is there, but doesn't wait for one: it fails with `Interrupted`.
+pub fn Db.token_request(db: Db, timeout_ms: u64) -> Option<TokenReason> fails { Error } {
     if db.tokens is .Some(t) {
         let ns = std.num.min(timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000
         let start = std.perf.now_ns()
         loop {
             let spent = std.num.min(std.perf.now_ns() - start, ns)
-            let .Ok(q) = t.asks.recv_timeout(ns - spent) else { return .None }
-            // One that lapsed, or was answered before the app took it, needs nothing more.
-            let waits = t.state.with_mutex { mut s => s.waiting.contains(q.id) }
-            if waits { return .Some(q.reason) }
+            match t.asks.recv_timeout(ns - spent) {
+                .Ok(q) => {
+                    // One that lapsed, or was answered before the app took it, needs nothing more.
+                    let waits = t.state.with_mutex { mut s => s.waiting.contains(q.id) }
+                    if waits { return .Some(q.reason) }
+                }
+                .Err(.Timeout) => return .None
+                // Nothing closes `asks` while the app is open, so this is a cancelled task.
+                .Err(.Closed) => fail Error { kind: .Interrupted, message: "the task was cancelled" }
+            }
         }
     } else { .None }
 }

@@ -20,7 +20,8 @@ columns yourself (`Query.new`, `Column.new`, `insert`, `update`, `delete`).
   ended with `Db.close`. A live query must be ended with `Live.close`.
 - **Answer each token request within a minute.** With `.Bearer` sign-in, call
   `db.token_request` regularly and reply with `db.answer_token` or `db.sign_out`. A request
-  left unanswered lapses: the user stays signed in, and Jazz asks again.
+  left unanswered lapses: the user stays signed in, and Jazz asks again. `token_request`
+  returns `.None` when none comes in time, and fails with `Interrupted` in a cancelled task.
 - **`live.next` takes a timeout** and returns `.None` when nothing arrives in time. Changes
   wait in memory until you take them. An error ends the live query.
 - **A write succeeding does not mean the server accepted it.** Call `db.wait_for_sync` to

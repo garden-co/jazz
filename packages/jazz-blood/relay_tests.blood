@@ -45,7 +45,7 @@ fn cause_request(db: Db) needs { Native, std.tasks.Tasks } fails { Error } {
     let asked: Option<TokenReason> = .None
     scope {
         let refresh = fork { try { call(handle, "refresh", "{}")? } }
-        asked = db.token_request(5_000)
+        if try { db.token_request(5_000)? } is .Ok(reason) { asked = reason }
         set_leaving(t, true)
         set_leaving(t, false)
         let ended = std.tasks.Task.join_ok(move refresh)
