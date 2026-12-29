@@ -836,6 +836,9 @@ export async function openJazzSession(
   // The bundle the main backend pins this trusted client's socket to.
   let servedAppId: string | undefined;
   let servedBundle: string | undefined;
+  let warned = false;
+  /** Keys the app restored accounts from: it keeps those itself. */
+  const appKeys = new Set<string>();
   if (transport) {
     try {
       ({ appId: servedAppId, bundle: servedBundle } = await admitBackendSecret(
@@ -857,6 +860,20 @@ export async function openJazzSession(
     openClient: async (account) => {
       const backend = getBackendAuth(account, registry);
       if (!backend) {
+        // Its data stays on disk; its key only in this process.
+        const key = deviceAccountSecretOf(account);
+        if (
+          !warned &&
+          !config.store &&
+          config.driver.type === "persistent" &&
+          key &&
+          !appKeys.has(key)
+        ) {
+          warned = true;
+          console.warn(
+            `Jazz created a device account, but createJazzClient has no account store to keep it in. When this process ends, the account is lost unless you keep its key: the next start gets a new one, and can't open what this one keeps in ${config.driver.dataPath}, writes the server hasn't received included. Pass \`store\`, an \`AccountStore\` that keeps the account, or keep the key yourself (\`exportDeviceKey()\`) and restore it at the next start (\`restoreDeviceAccount(key)\`). Whoever has the key is that account: keep it private.`,
+          );
+        }
         const encryption = await buildNodeEncryption({
           app: config.app,
           // The app id its account was founded under (or its backend named),
@@ -1076,7 +1093,10 @@ export async function openJazzSession(
   const guarded: SessionCore<JazzClient> = Object.freeze({
     ...owned,
     createLocalFirst: refuseGuest("createDeviceAccount", owned.createLocalFirst),
-    restoreLocalFirst: refuseGuest("restoreDeviceAccount", owned.restoreLocalFirst),
+    restoreLocalFirst: refuseGuest("restoreDeviceAccount", (key: string) => {
+      appKeys.add(key);
+      return owned.restoreLocalFirst(key);
+    }),
   });
   if (signInAsUser) {
     try {
