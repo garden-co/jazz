@@ -1,0 +1,143 @@
+---
+title: Blood
+description: "Use Jazz from a Blood app: sign in as an end user and sync through your main backend, with typed bindings generated from your app's schema."
+---
+
+**Experimental:** Blood support is new and may change in any release. It is for apps only. It is
+tested on Linux x86_64. macOS is untested, and WebAssembly is not supported.
+
+Run your backend in TypeScript. A Blood program is a client of your app: it signs in as one of your
+users and syncs through your main backend's `/jazz`, the route `createJazz` serves. Its typed
+bindings come from your app's TypeScript schema and permissions.
+
+## Install
+
+You need Blood 0.0.26, and a Jazz release later than `2.0.0-beta.11`.
+
+The Blood package links a library, `libjazz_ffi`, which each
+[GitHub release](https://github.com/garden-co/jazz/releases) has in an archive. Download it beside
+your `package.blood`, check it, and take out the static library:
+
+```bash
+VERSION="..." # the release you chose, without the "v"
+RELEASE="https://github.com/garden-co/jazz/releases/download/v$VERSION"
+FILE="libjazz_ffi-linux-x86_64.tar.gz"
+mkdir -p vendor/lib &&
+  curl -fL -o "$FILE" "$RELEASE/$FILE" &&
+  curl -fL -o SHA256SUMS-languages "$RELEASE/SHA256SUMS-languages" &&
+  grep " $FILE\$" SHA256SUMS-languages | sha256sum -c - &&
+  tar -xzf "$FILE" -C vendor/lib ./libjazz_ffi.a
+```
+
+Take only `libjazz_ffi.a`. The archive also has a shared library. If both are in the folder, the
+linker picks the shared one, and your app builds but doesn't start.
+
+Then name the folder and the `jazz` package in your manifest. This one is from the example app in
+the Jazz repository, so its `source` is a path:
+
+<include cwd lang="blood" meta='title="package.blood"'>
+  ../packages/jazz-blood/example/package.blood
+</include>
+
+In your own app, use the `.Git` source from the comment, with the tag of the release you downloaded
+the library from. Blood asks you to allow two things:
+
+- `allow_ffi: true`, because the package calls a C library;
+- `allow_callbacks`, for a Git dependency, because Jazz calls two functions of the package: one with
+  changes, and one to ask for a token.
+
+## Generate the bindings
+
+Write your app's schema and permissions in TypeScript, in a `schema.ts` beside your `package.blood`.
+If your app's TypeScript side already has one, re-export it:
+
+```ts title="schema.ts"
+export { schema, permissions } from "../web/schema";
+```
+
+Then run `npx jazz-tools generate` there:
+
+```bash
+npx jazz-tools generate            # writes jazz.app.json, jazz.permissions.json, jazz_app.blood
+npx jazz-tools generate --check    # in CI: fails if any of them is stale
+```
+
+Commit the generated files. `jazz_app.blood` is part of your own package, so you don't import it. It
+has `jazzapp.open`, and for a table `todos`:
+
+- `jazzapp.Todo`, a row;
+- `jazzapp.NewTodo`, the row to insert. You may leave out nullable and defaulted columns;
+- `jazzapp.TodoPatch`, which changes only the columns you set;
+- `jazzapp.todos`, with `query()`, `insert`, `update`, `delete` and a function for each column, such
+  as `jazzapp.todos.done()`. Each enum column has an enum type.
+
+Names follow Blood's style: a column `dueAt` is `due_at`. Error messages keep the name in your
+schema.
+
+`generate` refuses Blood bindings, and names the cause, for an app with:
+
+- computed fields, transforms or end-to-end encryption;
+- a column named `query`, `insert`, `update`, `delete` or `main`: each table's functions already use
+  those names, and Blood keeps `main` for programs;
+- two names that become the same name in Blood, such as `dueAt` and `due_at`.
+
+## Open the app as an end user
+
+Set `app_id` to your backend's app id: the `appId` you give `remote({ url, appId })`, or
+`jazz.appId` (after `await jazz.ready()`) for a store that keeps its own.
+
+`auth` says how the user signs in: with a token from your own sign-in (`.Bearer`), or with a device
+account (`.DeviceKey`). `jazz.generate_device_key()` makes a device key. Your app stores it: keep it
+like a password, and use the same one on every start.
+
+<include cwd lang="blood" meta='title="main.blood"'>
+  ../packages/jazz-blood/example/main.blood#setup-blood-config
+</include>
+
+Without a `data_dir`, data is only in memory and is gone when the app closes.
+
+<include cwd lang="blood" meta='title="main.blood"'>
+  ../packages/jazz-blood/example/main.blood#setup-blood-open
+</include>
+
+One `Db` belongs to one task: you can't hand it to another. End it with `close`, which first waits up
+to the timeout you give, in milliseconds, for writes to reach the server:
+
+- **With a `data_dir`,** writes that are still unsent are kept there and sent after the next open.
+  `close` succeeds.
+- **Without one,** they are lost, and `close` fails with `Unsynced`.
+
+A timeout of `0` neither waits nor reports lost writes.
+
+## Read and write
+
+<include cwd lang="blood" meta='title="main.blood"'>
+  ../packages/jazz-blood/example/main.blood#setup-blood-commands
+</include>
+
+A write is stored on the device first, so it can succeed there and still be refused by your
+permissions on the server. Call `db.wait_for_sync` to find out: it fails if the server refused a
+write. `close` doesn't report that. If the wait runs out of time, it fails with `Interrupted`, and the
+writes are still sent later.
+
+`db.transaction` commits when its block gives `Ok` and rolls back when it gives `Err`. It is
+mergeable, like TypeScript's `db.transaction`.
+
+## Follow changes and answer token requests
+
+<include cwd lang="blood" meta='title="main.blood"'>
+  ../packages/jazz-blood/example/main.blood#setup-blood-watch
+</include>
+
+`live.next` takes a timeout in milliseconds, and returns `.None` when nothing changes in time. The
+first change has the whole result in `added`. End a live query with `live.close()`.
+
+With `.Bearer` sign-in, Jazz asks for a new token when it needs one. Call `db.token_request` regularly,
+and answer within a minute with `db.answer_token` or `db.sign_out`. If you don't, the request lapses:
+the user stays signed in, and Jazz asks again. An app with a device key gets no requests.
+
+## Not supported yet
+
+[Language Support](/docs/reference/language-support#blood) lists what Blood doesn't do yet. The
+[example app](https://github.com/garden-co/jazz/tree/main/packages/jazz-blood/example) is a complete
+to-do list for the command line.

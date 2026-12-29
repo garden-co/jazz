@@ -8,11 +8,11 @@ writes each language's typed bindings from them. Your app's main backend runs in
 ([Vercel](/docs/setup/deployment/vercel), [your own server](/docs/setup/deployment/own-server),
 [Cloudflare](/docs/setup/deployment/cloudflare-durable-objects) or [Rivet](/docs/setup/deployment/rivet)).
 
-Rust, Swift, Kotlin and Go are **experimental**: they are clients of that TypeScript backend. All
-four can be apps, signed in as one of your users; Rust and Go also run as
+Rust, Swift, Kotlin, Go and Blood are **experimental**: they are clients of that TypeScript backend.
+All five can be apps, signed in as one of your users; Rust and Go also run as
 [backend clients](/docs/setup/backend-client), services that act with a machine credential. None of
-them runs a main backend yet. Each tab lists what that language supports and what it doesn't yet,
-compared with TypeScript.
+them runs a main backend yet. Each tab, and the [Blood](#blood) section below, lists what that
+language supports and what it doesn't yet, compared with TypeScript.
 
 <Tabs groupId="jazz-environment" items={["Rust", "Swift", "Kotlin", "Go"]} persist updateAnchor>
   <Tab value="Rust">
@@ -113,3 +113,34 @@ compared with TypeScript.
 
   </Tab>
 </Tabs>
+
+## Blood
+
+**Experimental.** Blood is for apps: a client of your app, signed in as one of its users through your
+TypeScript main backend's `/jazz`. It has queries with filters, sorting, `limit` and `offset`, inserts,
+updates and deletes, mergeable transactions, live queries, and sign-in with a device account or a
+bearer token. It is tested on Linux x86_64 with Blood 0.0.26. macOS is untested. See
+[Blood](/docs/setup/blood).
+
+It doesn't support yet:
+
+- running a backend in Blood, as your main backend or as a backend client: run your backend in
+  TypeScript;
+- WebAssembly;
+- the shared `libjazz_ffi` library: a Blood app links the static one;
+- filters with `in`, `notIn`, `startsWith` and `endsWith`, and filters joined with "or";
+- durability tiers, serializable transactions, upsert and restore;
+- related rows (includes, hops, gathers and unions), and choosing which columns to read;
+- reading who is signed in, sync status, a list of refused writes, refreshing a session, linking a
+  device account, `disconnect` and `reconnect`, and deleting the stored data;
+- storing the device key for you: the app keeps the key itself;
+- sessions that follow whoever is signed in, and guest (anonymous) users;
+- using one open app from several tasks, and cancelling a call;
+- history reads, deleted rows, the columns for when and by whom a row was created or updated,
+  permission advice, and members;
+- edits inside mergeable text and JSON columns: a write replaces the whole value;
+- file uploads, and reading part of a large value;
+- end-to-end encryption, computed fields and transforms: Blood bindings are refused for apps that
+  declare them;
+- nested rows, catalogue enums and transaction-id columns: Blood bindings are refused for these too;
+- non-finite floats (`NaN`, infinities): the generated `insert` and `update` refuse them.

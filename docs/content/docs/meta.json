@@ -16,6 +16,7 @@
     "setup/swift",
     "setup/kotlin",
     "setup/go",
+    "setup/blood",
     "setup/rust",
     "---Working with Data---",
     "schemas",
