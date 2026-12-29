@@ -173,7 +173,7 @@ mergeable, like TypeScript's `db.transaction`.
 
 `clear` asks the server for finished to-dos, then reads them again on this device. The transaction
 deletes all the finished to-dos from the second read at once. A to-do finished elsewhere between
-reads may stay until the next `clear`, and one reopened elsewhere after the second read may still
+reads may stay until the next `clear`, and one reopened elsewhere after the first read may still
 be deleted.
 
 ## Follow changes and answer token requests
