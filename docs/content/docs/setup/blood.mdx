@@ -83,8 +83,10 @@ npx jazz-tools generate            # writes jazz.app.json, jazz.permissions.json
 npx jazz-tools generate --check    # in CI: fails if any of them is stale
 ```
 
-Commit the generated files. `jazz_app.blood` is part of your own package, so you don't import it. It
-has `jazzapp.open`, and for a table `todos`:
+Commit the generated files. `jazz_app.blood` is part of your own package, so you don't import it.
+Leave `src` at its default in `package.blood` so Blood sees `jazz_app.blood` beside the manifest.
+
+`jazz_app.blood` has `jazzapp.open`, and for a table `todos`:
 
 - `jazzapp.Todo`, a row;
 - `jazzapp.NewTodo`, the row to insert. You may leave out nullable and defaulted columns;
