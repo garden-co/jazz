@@ -3495,6 +3495,9 @@ pub(crate) struct Client {
     /// Each with the version of it this store must also hold, if any: an
     /// own commit's, which it could not install (0 for none).
     whole: HashMap<WholeRow, u64>,
+    /// The rows an answer listed that this store lacked, asked for on the
+    /// connection they are kept with: once each, whatever the answer was.
+    lacked: (u64, HashSet<WholeRow>),
     /// By one-shot request id, the rows its answer left out though this
     /// store's view of the read admits them by rows the answer does not
     /// ship, asked for whole instead of evicted ([`admits_by_other_rows`]):
@@ -12966,6 +12969,7 @@ impl Client {
             catalogued: false,
             context: None,
             whole: HashMap::new(),
+            lacked: Default::default(),
             owed: HashMap::new(),
             deferred: VecDeque::new(),
             releasing: None,
@@ -13306,6 +13310,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// admits here and the answer leaves out is asked for whole instead of
     /// evicted. The server ships it as it is, or its eviction. Returns the
     /// rows asked for.
+    ///
+    /// Asks for the rows `listed` names that this store lacks
+    /// ([`Store::ask_lacking`]); no read waits for them.
     #[allow(clippy::too_many_arguments)]
     async fn evict_unanswered(
         &self,
@@ -13325,7 +13332,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(Vec::new());
         };
         let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
-        let (table, head, base) = {
+        let (table, head, base, default) = {
             let schema = active_schema.clone();
             let table = schema.table(&prepared.query.table)?;
             let (head, base) = match &read.view {
@@ -13338,7 +13345,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ),
                 _ => (None, None),
             };
-            (table.stored.clone(), head, base)
+            // The answer names no branch: without a view a row it lists may be
+            // on any, and is asked for on the default one, if there is one.
+            let default = table.selector_key(&BranchSelector::default()).ok();
+            (table.stored.clone(), head, base, default)
         };
         let mut previous = Vec::new();
         loop {
@@ -13349,6 +13359,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 Err(error) if crate::large::is_missing(&error) => return Ok(Vec::new()),
                 rows => rows?,
             };
+            if previous.is_empty() {
+                let shown: HashSet<[u8; 16]> =
+                    rows.iter().map(|row| *row.id.0.as_bytes()).collect();
+                let keys: Vec<Vec<u8>> = match &head {
+                    Some(head) => std::iter::once(head).chain(&base).cloned().collect(),
+                    None => default.iter().cloned().collect(),
+                };
+                let lacking = listed.difference(&shown);
+                inner
+                    .ask_lacking(&table, &keys, head.is_none(), lacking)
+                    .await?;
+            }
             let mut stale: Vec<RowUuid> = rows
                 .into_iter()
                 .filter(|row| row.union_arm.is_none() && !listed.contains(row.id.0.as_bytes()))
@@ -16897,7 +16919,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 };
                                 let at = image.at;
                                 inner.drop_row(table, *row, key, at, false).await?;
-                                inner.apply(&prepared, tx, retention).await.map(drop)
+                                inner.apply(&prepared, tx, retention).await?;
+                                // Theirs stays beneath as history, as under an
+                                // update: `baselines` does not outlive a restart,
+                                // and the server does not ship it again.
+                                inner.put_image(image, true).await
                             }
                             other => other.map(drop),
                         }?;
@@ -18005,6 +18031,43 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .push(SyncMessage::ResendWhole { rows: asked });
         }
         Ok(())
+    }
+
+    /// Ask for the rows of `table` an answer listed that this store lacks on
+    /// every branch of `keys`, though the upstream counts them as held: one
+    /// was lost here. With `any`, a copy on another branch will do, unless
+    /// deleted. The upstream ships each as it is, or its eviction. Not one a
+    /// pending write touches, and each once per connection.
+    async fn ask_lacking(
+        &self,
+        table: &str,
+        keys: &[Vec<u8>],
+        any: bool,
+        rows: impl Iterator<Item = &[u8; 16]>,
+    ) -> Result<(), Error> {
+        let mut lacking = Vec::new();
+        for id in rows {
+            let row = (table.to_owned(), RowUuid::from_bytes(*id), Vec::new());
+            if keys.is_empty() || self.pending_on_row(&row) {
+                continue;
+            }
+            let held = self
+                .images_where(table, false, "id = ?1", &[&id.to_vec()])
+                .await?;
+            let holds = |image: &Image| any && !image.deleted || keys.contains(&image.key);
+            if !held.iter().any(holds) {
+                lacking.extend(keys.iter().map(|key| (table.to_owned(), *id, key.clone())));
+            }
+        }
+        if !lacking.is_empty() {
+            let client = &mut *self.client_mut().expect("client");
+            if client.lacked.0 != client.connection {
+                client.lacked = (client.connection, HashSet::new());
+            }
+            let asked = &mut client.lacked.1;
+            lacking.retain(|row| !client.whole.contains_key(row) && asked.insert(row.clone()));
+        }
+        self.ask_whole_all(&lacking).await
     }
 
     async fn ask_whole(&self, (table, id, key): WholeRow, seq: u64) -> Result<(), Error> {
