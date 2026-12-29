@@ -1,0 +1,109 @@
+/// Opening without the server. The user must have signed in on this device before, so the first test here runs
+/// while the relay does and the others after it has stopped, all with the same JAZZ_DATA_DIR.
+namespace jazz
+
+/// Each offline test has a folder of its own, as one app at a time has a folder open.
+fn kept_folder(name: str) -> str needs { std.sys.Env } fails { Error } { "${setting("JAZZ_DATA_DIR")?}/$name" }
+
+fn todos(db: Db) -> Vec<Todo> needs { Native } fails { Error } {
+    decode(call(db.handle, "all", r#"{"query":{"table":"todos"}}"#)?)?
+}
+
+@tag("relay")
+test "a user signs in and keeps a row for opening without the server" {
+    provide { std.sys.Host, Native } {
+        for name in ["asks", "closes"] {
+            let db = open_relay(.Bearer { token: jwt(name, HOUR) }, .Some(kept_folder(name)?))?
+            defer db.close(5_000)?
+            let _ = call(db.handle, "insert", MILK)?
+            db.wait_for_sync(10_000)?
+        }
+    }
+}
+
+@tag("offline")
+test "without the server the user stays signed in, and Jazz keeps asking for a token" {
+    provide { std.sys.Host, Native } {
+        let token = jwt("asks", HOUR)
+        let config = relay(.Bearer { token: token.clone() }, .Some(kept_folder("asks")?))?
+        let db = open_bearer(config_json(fixture()?, config)?, token, 300_000_000)?
+        defer db.close(0)?
+        assert session(db)?.contains("signedIn")
+        assert todos(db)?.len() == 1
+        assert db.token_request(10_000) is .Some(.Connect)
+        sleep_ms(500)
+        assert session(db)?.contains("signedIn")
+        assert db.token_request(10_000) is .Some(.Connect)
+        db.answer_token(jwt("asks", HOUR, 1))
+        assert session(db)?.contains("signedIn")
+    }
+}
+
+/// Hangs up on every request without an answer, as if there were no server, and passes on the token it came with.
+fn hang_up(listener: std.os.Fd, seen: std.sync.Channel<str>) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head = std.bytes.Bytes.new()
+        while !(head.to_str() ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv(conn, mut head)? == 0 { break }
+        }
+        for line in (head.to_str() ?? "").split("\r\n") {
+            if line.lower().starts_with("authorization: bearer ") { let _ = seen.send(line[22..line.len()].clone()) }
+        }
+    }
+}
+
+/// Whether `token` reaches the server within ten seconds.
+fn arrives(seen: std.sync.Channel<str>, token: str) -> bool {
+    loop {
+        match seen.recv_timeout(10_000_000_000) { .Ok(t) => if t == token { return true }, .Err(_) => return false }
+    }
+}
+
+@tag("offline")
+test "the app's answer goes to the server, and so does its last token while the app closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move seen)
+        let first = jwt("closes", HOUR)
+        let config = Config {
+            server_url: "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/jazz"
+            ..relay(.Bearer { token: first.clone() }, .Some(kept_folder("closes")?))?
+        }
+        let json = config_json(fixture()?, config)?
+        scope {
+            let server = fork { try { hang_up(listener, seen)? } }
+            defer std.tasks.Task.cancel(move server)
+            let before: u64 = 0
+            let db = open_bearer(json, first, 300_000_000)?
+            let asked = try {
+                before = todos(db)?.len()
+                let _ = call(db.handle, "insert", MILK)?
+                db.token_request(10_000)
+            }
+            let answer = jwt("closes", HOUR, 1)
+            db.answer_token(answer)
+            let used = arrives(seen, answer)
+            // This one comes after its question lapsed, so only closing can send it.
+            let last = jwt("closes", HOUR, 2)
+            let again = db.token_request(10_000)
+            sleep_ms(500)
+            db.answer_token(last)
+            let start = std.sys.Clock.now()
+            db.close(6_000)?
+            let took = ms_since(start)
+            assert asked? is .Some(.Connect)
+            assert used
+            assert again is .Some(.Connect)
+            assert took < 9_000
+            assert arrives(seen, last)
+            // The row that wasn't sent is there on the next open.
+            let db = open_bearer(json, first)?
+            defer db.close(0)?
+            assert todos(db)?.len() == before + 1
+        }
+    }
+}

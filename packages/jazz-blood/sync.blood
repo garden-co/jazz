@@ -1,0 +1,19 @@
+/// Waiting for the server.
+namespace jazz
+
+@derive(Copy, std.Json)
+priv struct SyncLimit { timeoutMs: u64 }
+@derive(std.Json)
+priv struct SyncCall { call: str }
+@derive(std.Json)
+priv struct SyncArgs { tier: str, call: str }
+
+/// Waits until every write so far has reached the server, and fails if the server refused one.
+/// Fails with `Interrupted` after `timeout_ms`; the writes are still sent later.
+pub fn Db.wait_for_sync(db: Db, timeout_ms: u64) needs { Native } fails { Error } {
+    let limit: SyncCall = decode(call(db.handle, "callBegin", std.json.encode(SyncLimit { timeoutMs: timeout_ms }))?)?
+    let done = try { call(db.handle, "waitForSync", std.json.encode(SyncArgs { tier: "global", call: limit.call.clone() }))? }
+    let ended = try { call(db.handle, "callEnd", std.json.encode(limit))? }
+    let _ = done?
+    let _ = ended?
+}
