@@ -1312,9 +1312,14 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
     /// Bind `db`, opened as `identity`.
     /// Unless `db` is the authority, it is a replica from the start: what
     /// it writes before its upstream connects is uploaded once it does.
-    pub async fn new(db: Db<Driver>, identity: DbIdentity, trusted_backend: bool) -> Self {
+    /// Fails if the store cannot record that (see [`Db::become_replica`]).
+    pub async fn new(
+        db: Db<Driver>,
+        identity: DbIdentity,
+        trusted_backend: bool,
+    ) -> Result<Self, Error> {
         if !db.is_authority() {
-            db.become_replica().await;
+            db.become_replica().await?;
         }
         db.track_upstream_rejections();
         let hooks = Rc::<Hooks>::default();
@@ -1334,7 +1339,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
                 hooks.schedule_tick();
             }
         }));
-        Self {
+        Ok(Self {
             db: Rc::new(db),
             hooks,
             node: identity.node,
@@ -1346,7 +1351,7 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
             requeue: Rc::new(Cell::new(true)),
             waiting: Rc::default(),
             view: false,
-        }
+        })
     }
 
     /// Run the reads that wait for the server (a `Remote` read, a first

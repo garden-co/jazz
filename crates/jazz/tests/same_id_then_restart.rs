@@ -76,7 +76,7 @@ fn open(node: u8, author: AuthorSubject, path: &Path) -> Db {
     let config = DbConfig::new(compile_schema(&tables), DbIdentity { node, author });
     let db = block_on(Db::open_at(config, path, FileOptions::default())).unwrap();
     if author != AuthorSubject::SYSTEM {
-        block_on(db.become_replica());
+        block_on(db.become_replica()).unwrap();
         db.track_upstream_rejections();
     }
     db
@@ -565,7 +565,7 @@ fn docs(node: u8, author: AuthorSubject, path: &Path) -> Db {
     let config = DbConfig::new(schema, DbIdentity { node, author });
     let db = block_on(Db::open_at(config, path, FileOptions::default())).unwrap();
     if author != AuthorSubject::SYSTEM {
-        block_on(db.become_replica());
+        block_on(db.become_replica()).unwrap();
     }
     db
 }

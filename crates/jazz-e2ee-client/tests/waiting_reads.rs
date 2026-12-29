@@ -136,7 +136,7 @@ fn bob_on(server: &Db, store: Rc<dyn PrivateStore>, path: Option<&Path>, waiting
     let client = Rc::new(open_account(store, account(0xb0), settings.clone(), None));
     let (db, link) = session(&client, server, account(0xb0), &settings, BOB_NODE, path);
     activate(server, &client, &db);
-    let binding = block_on(Binding::new(db, bob_identity(), false));
+    let binding = block_on(Binding::new(db, bob_identity(), false)).unwrap();
     if waiting {
         binding.set_waiting_reader(Some(client.waiting_reader(&binding.db, None)));
     }
@@ -557,7 +557,7 @@ fn a_waiting_read_reads_the_same_offline_and_after_an_offline_restart() {
         )
         .with_e2ee(client.hooks());
         let db = block_on(Db::open_at(config, &path, jazz::db::FileOptions::default())).unwrap();
-        let binding = block_on(Binding::new(db, bob_identity(), false));
+        let binding = block_on(Binding::new(db, bob_identity(), false)).unwrap();
         assert!(block_on(client.prepare(&binding.db)).unwrap());
         binding.set_waiting_reader(Some(client.waiting_reader(&binding.db, None)));
         let restarted = Bob {
@@ -722,7 +722,7 @@ fn a_store_answer_a_waiting_subscription_waits_for_brings_a_tick() {
         };
         let (db, _link, wire) =
             recorded_session(&client, &server, account(0xb0), &settings, 3, None);
-        let binding = block_on(Binding::new(db, bob_identity(), false));
+        let binding = block_on(Binding::new(db, bob_identity(), false)).unwrap();
         let runtime = Encryption::new(
             Built {
                 spaces: json!({}),
@@ -816,7 +816,7 @@ fn bob_reading_the_past(server: &Db, waiting: bool) -> Bob {
         jazz::wire::FEATURE_HIDDEN_CURRENT,
     );
     activate(server, &client, &db);
-    let binding = block_on(Binding::new(db, bob_identity(), false));
+    let binding = block_on(Binding::new(db, bob_identity(), false)).unwrap();
     if waiting {
         binding.set_waiting_reader(Some(client.waiting_reader(&binding.db, None)));
     }
