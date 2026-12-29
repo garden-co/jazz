@@ -17,39 +17,64 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     0
 }
 
-fn run() needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { jazz.Error, std.sys.IoError } {
+fn run(timeout_ms: u64 = 10_000)
+    needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { jazz.Error, std.sys.IoError }
+{
     let args = std.os.args()
     let command = if args.len() > 0 { args[0].clone() } else { "list" }
     if command == "key" { return say(jazz.generate_device_key()?)? }
 
     // #region setup-blood-open
     let db = jazzapp.open(config()?)?
-    // Waits up to 10 s to send what you wrote. What is still unsent stays in todo-data for next time.
-    defer db.close(10_000)?
+    // Unsent writes stay in todo-data for next time.
+    defer db.close(timeout_ms)?
     // #endregion setup-blood-open
 
     // #region setup-blood-commands
+    let remote = jazz.ReadOptions { tier: .Remote, timeout_ms: timeout_ms }
     match command {
         "add" => {
             let todo = jazzapp.todos.insert(db, jazzapp.NewTodo { title: argument(args)?, done: false })?
             say("added ${todo.id}")?
-            sent(db)?
+            sent(db, timeout_ms)?
         }
         "done" => {
-            jazzapp.todos.update(db, argument(args)?, jazzapp.TodoPatch { done: .Some(true) })?
-            sent(db)?
+            let id = argument(args)?
+            let q = jazzapp.todos.query().filter(jazzapp.todos.id().eq(id.clone()))
+            if db.one(q)? is .None && db.one(q, remote)? is .None {
+                fail jazz.Error { kind: .Refused, message: "no to-do with id $id" }
+            }
+            jazzapp.todos.update(db, id, jazzapp.TodoPatch { done: .Some(true) })?
+            sent(db, timeout_ms)?
         }
         "list" => {
-            for todo in db.all(jazzapp.todos.query().order_by(jazzapp.todos.title().asc()))? { show(" ", todo)? }
+            let q = jazzapp.todos.query().order_by(jazzapp.todos.title().asc())
+            let rows = try { db.all(q, remote)? } catch {
+                jazz.Error { kind: .Interrupted | .Io, .. } => {
+                    std.sys.Stdio.eprintln("Can't reach the server. Local to-dos may be out of date.")
+                    db.all(q, tier: .Local)?
+                }
+                e => fail e
+            }
+            for todo in rows { show(" ", todo)? }
         }
         "clear" => {
-            // Deletes every finished to-do, all at once or not at all.
+            let q = jazzapp.todos.query().filter(jazzapp.todos.done().eq(true))
+            let _ = try { db.all(q, remote)? } catch {
+                e => fail jazz.Error {
+                    kind: e.kind
+                    message: "can't get finished to-dos from the server. Nothing cleared. ${e.message}"
+                }
+            }
+            // Delete all the finished to-dos this device sees in one transaction.
+            // A to-do finished elsewhere between reads may stay until the next clear.
             db.transaction { tx => try {
-                for todo in tx.all(jazzapp.todos.query().filter(jazzapp.todos.done().eq(true)))? {
+                for todo in tx.all(q)? {
                     jazzapp.todos.delete(tx, todo.id)?
                 }
             } }?
-            db.wait_for_sync(10_000)?
+            db.wait_for_sync(timeout_ms)?
         }
         "watch" => {
             let live = db.subscribe(jazzapp.todos.query())?
@@ -61,15 +86,15 @@ fn run() needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { j
     // #endregion setup-blood-commands
 }
 
-/// Waits up to 10 s for the server to take what you wrote, and fails if it refuses it. Out of time, as when
-/// you are offline, the write is kept here and sent on a later run.
-fn sent(db: jazz.Db) needs { jazz.Native, std.sys.Stdio } fails { jazz.Error, std.sys.IoError } {
-    match try { db.wait_for_sync(10_000)? } {
+// #region setup-blood-sync
+fn sent(db: jazz.Db, timeout_ms: u64) needs { jazz.Native, std.sys.Stdio } fails { jazz.Error, std.sys.IoError } {
+    match try { db.wait_for_sync(timeout_ms)? } {
         .Ok(_) => {}
         .Err(e) if e.kind == .Interrupted => say("saved here; not sent yet")?
         .Err(e) => fail e
     }
 }
+// #endregion setup-blood-sync
 
 // #region setup-blood-watch
 /// Shows what changed, and gives Jazz a token when it asks. False once the user is signed out.
