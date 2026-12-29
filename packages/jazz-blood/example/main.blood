@@ -1,0 +1,126 @@
+/// A to-do list on the command line, synced with Jazz.
+///
+///     todo add <title> | done <id> | list | clear | watch
+///
+/// Set JAZZ_APP_ID and JAZZ_URL, and either TODO_DEVICE_KEY (`todo key` makes one) or TODO_TOKEN_FILE,
+/// a file in which your sign-in keeps the user's current token.
+namespace todo
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { jazz.Native } {
+        try { run()? } catch {
+            jazz.Error { message, .. } => { std.sys.Stdio.eprintln("todo: $message"); return 1 }
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("todo: can't write the output"); return 1 }
+        }
+    }
+    0
+}
+
+fn run() needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { jazz.Error, std.sys.IoError } {
+    let args = std.os.args()
+    let command = if args.len() > 0 { args[0].clone() } else { "list" }
+    if command == "key" { return say(jazz.generate_device_key()?)? }
+
+    // #region setup-blood-open
+    let db = jazzapp.open(config()?)?
+    // Waits up to 10 s to send what you wrote. What is still unsent stays in todo-data for next time.
+    defer db.close(10_000)?
+    // #endregion setup-blood-open
+
+    // #region setup-blood-commands
+    match command {
+        "add" => {
+            let todo = jazzapp.todos.insert(db, jazzapp.NewTodo { title: argument(args)?, done: false })?
+            say("added ${todo.id}")?
+            db.wait_for_sync(10_000)?                      // fails if the server refuses the write
+        }
+        "done" => {
+            jazzapp.todos.update(db, argument(args)?, jazzapp.TodoPatch { done: .Some(true) })?
+            db.wait_for_sync(10_000)?
+        }
+        "list" => {
+            for todo in db.all(jazzapp.todos.query().order_by(jazzapp.todos.title().asc()))? { show(" ", todo)? }
+        }
+        "clear" => {
+            // Deletes every finished to-do, all at once or not at all.
+            db.transaction { tx => try {
+                for todo in tx.all(jazzapp.todos.query().filter(jazzapp.todos.done().eq(true)))? {
+                    jazzapp.todos.delete(tx, todo.id)?
+                }
+            } }?
+            db.wait_for_sync(10_000)?
+        }
+        "watch" => {
+            let live = db.subscribe(jazzapp.todos.query())?
+            defer live.close()
+            while watch_step(db, live)? {}
+        }
+        _ => fail usage()
+    }
+    // #endregion setup-blood-commands
+}
+
+// #region setup-blood-watch
+/// Shows what changed, and gives Jazz a token when it asks. False once the user is signed out.
+fn watch_step(db: jazz.Db, live: jazz.Live<jazzapp.Todo>) -> bool
+    needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { jazz.Error, std.sys.IoError }
+{
+    if live.next(200)? is .Some(delta) {
+        for todo in delta.added { show("+", todo)? }
+        for todo in delta.updated { show("~", todo)? }
+        for id in delta.removed { say("- $id")? }
+    }
+    // One loop serves both, so a token request never waits for a to-do to change.
+    if db.token_request(0) is .Some(_) {
+        match token() {
+            .Some(current) => db.answer_token(current)
+            .None => { db.sign_out()?; return false }
+        }
+    }
+    true
+}
+// #endregion setup-blood-watch
+
+// #region setup-blood-config
+fn config() -> jazz.Config needs { std.sys.Env, std.sys.Fs } fails { jazz.Error } {
+    let auth: jazz.Auth = match token() {
+        .Some(current) => .Bearer { token: current }
+        .None => .DeviceKey { key: setting("TODO_DEVICE_KEY")? }
+    }
+    jazz.Config {
+        app_id: setting("JAZZ_APP_ID")?
+        server_url: setting("JAZZ_URL")?
+        auth
+        data_dir: .Some(std.sys.Env.var("TODO_DATA") ?? "todo-data")
+    }
+}
+// #endregion setup-blood-config
+
+/// The signed-in user's token, if a sign-in keeps one in TODO_TOKEN_FILE.
+fn token() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = std.sys.Env.var("TODO_TOKEN_FILE") else { return .None }
+    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let .Some(text) = text else { return .None }
+    for line in text.split("\n") { return .Some(line.clone()) }
+    .None
+}
+
+fn setting(name: str) -> str needs { std.sys.Env } fails { jazz.Error } {
+    let .Some(value) = std.sys.Env.var(name) else { fail jazz.Error { kind: .Refused, message: "set $name" } }
+    value
+}
+
+fn argument(args: Vec<str>) -> str fails { jazz.Error } {
+    if args.len() < 2 { fail usage() }
+    args[1].clone()
+}
+
+fn usage() -> jazz.Error { jazz.Error { kind: .Refused, message: "usage: todo add <title> | done <id> | list | clear | watch | key" } }
+
+fn show(mark: str, todo: jazzapp.Todo) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let check = if todo.done { "x" } else { " " }
+    say("$mark [$check] ${todo.title}  ${todo.id}")?
+}
+
+fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }

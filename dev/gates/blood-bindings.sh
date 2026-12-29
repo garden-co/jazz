@@ -3,12 +3,15 @@
 # given the release's library archive starts, `blood check` and `blood lint`
 # pass, the programs it must refuse are refused, and its tests pass, plain and
 # under AddressSanitizer, against a jazz-tools server and Jazz's test relay on
-# 127.0.0.1. Linux only.
+# 127.0.0.1. Then what users build on it: the example app's bindings are current
+# and its tests sign in and pass, the generator's goldens compile, and an app
+# outside the workspace builds with the runtime as a Git dependency. Linux only.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${root}"
 package="${root}/packages/jazz-blood"
 fixture="${package}/fixtures/app"
+example="${package}/example"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/blood-gate-XXXXXX")"
 core="" relay=""
@@ -49,7 +52,7 @@ target="${CARGO_TARGET_DIR:-${root}/target}/debug"
 app_workspace() { # folder, program
   mkdir -p "$1/app"
   cp -R "${package}" "$1/jazz"
-  rm -rf "$1/jazz/lib" "$1/jazz/workspace.blood" "$1/jazz/.blood" "$1/jazz/refused"
+  rm -rf "$1/jazz/lib" "$1/jazz/workspace.blood" "$1/jazz/.blood" "$1/jazz/refused" "$1/jazz/example"
   cp "$2" "$1/app/main.blood"
   printf 'Workspace { members: ["jazz", "app"], toolchain: "%s" }\n' "${blood_version}" >"$1/workspace.blood"
   cat >"$1/app/package.blood" <<'EOF'
@@ -99,9 +102,56 @@ app_workspace "${work}/install" "${work}/smoke.blood"
 "${work}/smoke"
 echo "blood-bindings: an app installed from the archive starts"
 
-mkdir -p "${package}/lib"
+(cd "${example}" && "${target}/jazz-tools" generate --check)
+
+mkdir -p "${package}/lib" "${example}/vendor/lib"
 cp --remove-destination "${target}/libjazz_ffi.a" "${package}/lib/"
+cp --remove-destination "${target}/libjazz_ffi.a" "${example}/vendor/lib/"
 (cd "${package}" && blood check && blood lint)
+
+# The generator's committed goldens, each as the bindings of an app of its own.
+goldens=0
+while read -r golden; do
+  goldens=$((goldens + 1))
+  dir="${work}/golden-${goldens}"
+  app_workspace "${dir}" "${work}/smoke.blood"
+  cp "${golden}" "${dir}/app/jazz_app.blood"
+  (cd "${dir}" && blood check) || { echo "blood-bindings: ${golden} doesn't compile" >&2; exit 1; }
+done < <(git ls-files 'crates/jazz-codegen/tests/**/jazz_app.blood')
+[ "${goldens}" -ge 3 ] || { echo "blood-bindings: expected 3 goldens, found ${goldens}" >&2; exit 1; }
+
+# The example as an app of its own, with the runtime fetched from a local
+# one-commit repository: what a user's manifest says, which a path dependency
+# doesn't check.
+repo="${work}/repo" outside="${work}/outside"
+mkdir -p "${repo}" "${outside}/vendor/lib"
+git ls-files -z --cached --others --exclude-standard packages/jazz-blood |
+  xargs -0 cp --parents -t "${repo}"
+git -C "${repo}" init -q
+git -C "${repo}" add -A
+git -C "${repo}" -c user.name=gate -c user.email=gate@localhost -c commit.gpgsign=false commit -qm runtime
+cp "${example}/main.blood" "${example}/jazz_app.blood" "${outside}/"
+cp "${target}/libjazz_ffi.a" "${outside}/vendor/lib/"
+cat >"${outside}/package.blood" <<EOF
+Package {
+    name: "todo"
+    entry: "todo.main"
+    toolchain: "${blood_version}"
+    ffi: Ffi { common: Link { lib_dirs: ["vendor/lib"] } }
+    deps: [
+        Dep {
+            name: "jazz"
+            source: .Git { url: "file://${repo}", rev: "$(git -C "${repo}" rev-parse HEAD)", path: "packages/jazz-blood" }
+            allow_ffi: true
+            allow_callbacks: ["jazz_blood_on_event", "jazz_blood_on_request"]
+        }
+    ]
+}
+EOF
+# Locking fetches the dependency, which BLOOD_OFFLINE refuses.
+(cd "${outside}" && env -u BLOOD_OFFLINE blood pkg lock && blood build todo.main -o "${work}/todo")
+"${work}/todo" key >/dev/null
+echo "blood-bindings: an app with the runtime as a Git dependency builds and starts"
 
 # Each program is named for the one diagnostic that must refuse it, and has a
 # control in control/: the same program without the mistake, which must pass.
@@ -163,7 +213,7 @@ wait_line() { # file, pid, what: until the file holds a whole line
 }
 
 # A server and a relay in memory, with a random app id and random secrets.
-start_servers() {
+start_servers() { # the folder of the app's jazz.app.json
   local secrets
   JAZZ_APP_ID="$(cat /proc/sys/kernel/random/uuid)"
   secrets=(
@@ -177,7 +227,7 @@ start_servers() {
   wait_line "${work}/port" "${core}" "the server"
   env "${secrets[@]}" RUST_LOG=warn "${target}/jazz-app-test-relay" \
     --core "http://127.0.0.1:$(<"${work}/port")" --app-id "${JAZZ_APP_ID}" \
-    --app "${fixture}/jazz.app.json" --permissions "${fixture}/jazz.permissions.json" \
+    --app "$1/jazz.app.json" --permissions "$1/jazz.permissions.json" \
     >"${work}/url" 2>"${work}/relay.log" &
   relay=$!
   wait_line "${work}/url" "${relay}" "the relay"
@@ -190,15 +240,16 @@ start_servers() {
 run_tests() { # blood test flags
   JAZZ_DATA_DIR="$(mktemp -d "${work}/data-XXXXXX")"
   export JAZZ_DATA_DIR
-  start_servers
-  (cd "${package}" && blood test "$@" --skip-tag offline)
+  start_servers "${fixture}"
+  (cd "${package}" && blood test jazz "$@" --skip-tag offline)
   stop_servers
-  # blood test fails when a tag matches nothing.
-  if grep -rqE '@tag\(.*"offline"' "${package}" --include='*.blood'; then
-    (cd "${package}" && blood test "$@" --tag offline)
-  else
-    echo "blood-bindings: no test is tagged offline"
-  fi
+  (cd "${package}" && blood test jazz "$@" --tag offline)
 }
 run_tests
 run_tests --asan
+
+JAZZ_DATA_DIR="$(mktemp -d "${work}/data-XXXXXX")"
+export JAZZ_DATA_DIR
+start_servers "${example}"
+(cd "${package}" && blood test todo)
+stop_servers
