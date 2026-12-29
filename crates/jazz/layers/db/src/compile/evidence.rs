@@ -181,18 +181,17 @@ impl Ctx<'_> {
                     self.evidence_scan = Some(EvidenceScan { written, seen: 0 });
                     let rel = self.relation(rel, &scope);
                     self.evidence_scan = None;
-                    let rel = rel?;
+                    let mut rel = rel?;
                     let key = key
                         .into_inner()
                         .ok_or_else(|| query_error("a keyed relation policy with no key"))?;
                     let k = self.alias("k");
-                    let mut wheres = rel.wheres.clone();
-                    wheres.push(format!("{key} IS NOT NULL"));
+                    rel.wheres.push(format!("{key} IS NOT NULL"));
                     keys.push(format!(
                         "SELECT {v}.id, {v}._branch FROM (SELECT {key} AS id FROM {} WHERE {}) \
                          AS {k} CROSS JOIN {name} AS {v} ON {v}.id = {k}.id",
-                        rel.sql_from_clause(),
-                        and(&wheres)
+                        self.sources_sql(&rel)?,
+                        and(&rel.wheres)
                     ));
                 }
                 keys

@@ -491,6 +491,9 @@ const unsubscribe = db.onSyncStatusChange((status) => renderBadge(status));
 | `connected`  | Connected to the server                                                                                                                                                                                                                                                          |
 | `offline`    | Not connected. `reason` says why: `disconnected` after `db.disconnect()`, `network` when the server has been unreachable for a while (the client keeps retrying), `auth` when the server refused the credential, or `stopped` after a failure that only `db.reconnect()` retries |
 
+With the reason `update-required`, the server refuses this version of Jazz: update the app to sync
+again. A persistent store keeps its data.
+
 `offline` can also have the reason `authority-changed`: the server serves a different history than
 the client's local store, because the server's store was recreated (a deleted dev data directory, a
 restarted in-memory server, a new environment behind the same URL) or it is another app's server.
@@ -538,8 +541,14 @@ other's.
   from history) reloads too. If it loads the very same build again (a CDN that hasn't caught up, or
   a rollback to the previous build, which Jazz orders as older), it doesn't reload again in that tab's
   session: it waits as described above, and joins once the newer build's tabs have gone.
-- Builds Jazz can't order, because neither history contains the other (unrelated builds on one
-  origin) or one ships none, don't take the store from each other: the newer tab waits.
+- A build that [went back to an earlier schema version](/docs/schemas/migrations#going-back-to-an-earlier-version)
+  is newer than the one it went back from. If you then deploy the later version again unchanged, it is
+  the same build as before, which Jazz orders as older: its tabs reload once, then wait for tabs of the
+  build that went back to reload or close. After 30 seconds they report `held-by-another-tab`, and they
+  join on their own.
+- Builds Jazz can't order don't take the store from each other: the newer tab waits. That is so when
+  neither history contains the other (unrelated builds on one origin), when one ships none, or when both
+  ship the same versions and no migration leads from one build's version to the other's.
 
 To decide when the old tab reloads (after a "a new version is available" notice, or once a form is
 saved), pass `onNewerBuild` to `createJazzClient`. It gets the reload to call:

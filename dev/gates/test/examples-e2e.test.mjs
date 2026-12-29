@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { parse } from "yaml";
 
 import {
   ORIGIN,
   renderPnpmWorkspace,
   resolveManifest,
+  shardArgs,
   variantEnv,
 } from "../../examples-e2e/run.mjs";
 import { VARIANTS } from "../../examples-e2e/variants.mjs";
@@ -100,6 +102,49 @@ test("the workflow matrix lists exactly the registered variants", () => {
     listed,
     VARIANTS.map((v) => v.name),
   );
+});
+
+const workflowJobs = () =>
+  parse(fs.readFileSync(path.join(root, ".github/workflows/examples-e2e.yml"), "utf8")).jobs;
+
+test("a variant split over several jobs runs every part of its suite", () => {
+  const { variant, part, exclude, include } = workflowJobs().e2e.strategy.matrix;
+  assert.deepEqual(part, ["all"]);
+  const parts = Map.groupBy(include, (entry) => entry.variant);
+  assert.deepEqual(
+    exclude,
+    [...parts.keys()].map((name) => ({ variant: name, part: "all" })),
+    "exactly the split variants lose their whole run",
+  );
+  for (const [name, entries] of parts) {
+    assert.ok(variant.includes(name), name);
+    assert.deepEqual(
+      entries.map((entry) => entry.part),
+      entries.map((_, index) => `${index + 1}/${entries.length}`),
+      name,
+    );
+  }
+});
+
+test("a shard is passed to Playwright, and a malformed one is refused", () => {
+  assert.deepEqual(shardArgs(undefined), []);
+  assert.deepEqual(shardArgs("2/2"), ["--shard=2/2", "--fully-parallel", "--workers=1"]);
+  for (const shard of ["3/2", "0/2", "1", "1/2/3", ""]) assert.throws(() => shardArgs(shard));
+});
+
+test("the job that installs without our lockfile has no secrets and no shared caches", () => {
+  const job = workflowJobs().e2e;
+  assert.equal(job["cache-mode"], "none");
+  // Blacksmith's runners come with its own caches.
+  assert.equal(job["runs-on"], "ubuntu-24.04");
+  assert.deepEqual(job.permissions, { contents: "read" });
+  assert.equal(job.environment, undefined);
+  assert.doesNotMatch(JSON.stringify(job), /secrets\.|github\.token/);
+  const uses = job.steps.flatMap((step) => step.uses ?? []);
+  for (const action of uses)
+    assert.match(action, /^actions\/(checkout|setup-node|download-artifact|upload-artifact)@/);
+  const checkout = job.steps.find((step) => step.uses?.startsWith("actions/checkout@"));
+  assert.equal(checkout.with["persist-credentials"], false);
 });
 
 test("the encrypted BandChat app is registered for production browser tests", () => {

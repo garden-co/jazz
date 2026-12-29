@@ -90,6 +90,45 @@ describe("migration lenses from jazz.app.json", () => {
     ]);
   });
 
+  it("compiles a column made required", () => {
+    const forward = forwardLens(
+      { todos: { columns: { rank: "int?" } } },
+      { todos: { columns: { rank: "int" } } },
+      {
+        migrate: {
+          todos: {
+            rank: { require: "int", default: 3 },
+          },
+        },
+      },
+    );
+
+    expect(forward).toMatchObject([
+      {
+        operations: [
+          {
+            type: "require",
+            column: "rank",
+            column_type: { type: "Integer" },
+            value: { type: "Integer", value: 3 },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("refuses to make a column required without a default, or one optional", () => {
+    const change = (step: unknown) => () =>
+      forwardLens(
+        { todos: { columns: { rank: "int?" } } },
+        { todos: { columns: { rank: "int" } } },
+        { migrate: { todos: { rank: step } } },
+      );
+    expect(change({ require: "int" })).toThrow(/needs `default`/);
+    expect(change({ require: "int", default: null })).toThrow(/needs `default`/);
+    expect(change({ optional: "int", backwardsDefault: 3 })).toThrow();
+  });
+
   it("compiles table renames", () => {
     const forward = forwardLens(
       { users: { columns: { email: "string" } } },

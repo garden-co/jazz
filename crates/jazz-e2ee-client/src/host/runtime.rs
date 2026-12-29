@@ -17,15 +17,18 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::account::{AccountRead, AccountWatch};
-use crate::state::{RETRY_FIRST, RETRY_LAST};
+use crate::state::{AccountCheck, RETRY_FIRST, RETRY_LAST};
 use crate::{
     AccountStatus, ClientConfig, ClientError, DeviceStatus, E2eeClient, PendingApproval,
     PrivateStore, Report,
 };
 use futures::future::LocalBoxFuture;
-use jazz::db::{Db, ErrorCode};
+use jazz::db::{Db, ErrorCode, HeldFor};
 use jazz::e2ee::SpaceAddress;
+use jazz::ids::NodeUuid;
+use jazz::time::TxTime;
 use jazz::tools::public_schema::E2eeDeclarations;
+use jazz::tx::TxId;
 use jazz_e2ee::OsRandom;
 use jazz_e2ee::protocol::account::AccountState;
 use jazz_e2ee::protocol::derive::RecoverySecret;
@@ -385,28 +388,83 @@ pub enum ApprovalWatchFault {
 
 /// One runtime call at a time: two calls that each hold a database
 /// transaction open across awaits would lock one another out (the store is
-/// busy), so the loop and the calls from JavaScript take turns.
+/// busy), so the loop and the calls from JavaScript take turns. After a turn
+/// of the loop, a call that waits goes first, however the host orders its
+/// polls: the loop would otherwise take turn after turn before the call is
+/// polled.
 struct Gate {
     held: Cell<bool>,
     waiting: Cell<bool>,
+    /// The calls that wait for a turn.
+    calls: Cell<usize>,
+    /// The loop had its turn while a call waited: a call has the next one.
+    owed: Cell<bool>,
     wake: Rc<dyn Fn()>,
+    shared: Rc<crate::state::Shared>,
 }
 
-struct Turn<'a>(&'a Gate);
+struct Turn<'a>(&'a Gate, Turns);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turns {
+    Loop,
+    Call,
+}
+
+/// A call that waits for its turn, until it has it or is abandoned.
+struct Queued<'a>(&'a Gate, bool);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.calls.set(self.0.calls.get() - 1);
+            // The loop waits for no call that is gone.
+            if self.0.calls.get() == 0 && self.0.owed.replace(false) {
+                (self.0.wake)();
+            }
+        }
+    }
+}
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         self.0.held.set(false);
-        if self.0.waiting.replace(false) {
+        if self.1 == Turns::Loop {
+            self.0.owed.set(self.0.calls.get() > 0);
+        }
+        // A call that dropped the verified account leaves the loop, which
+        // may be asleep, its check to plan.
+        let owed = self.0.shared.account_check.get() == AccountCheck::Owed;
+        if self.0.waiting.replace(false) || owed {
             (self.0.wake)();
         }
     }
 }
 
 impl Gate {
+    /// A call's turn.
     async fn enter(&self) -> Turn<'_> {
+        let mut queued = Queued(self, false);
         std::future::poll_fn(|_| {
             if self.held.replace(true) {
+                if !std::mem::replace(&mut queued.1, true) {
+                    self.calls.set(self.calls.get() + 1);
+                }
+                self.waiting.set(true);
+                Poll::Pending
+            } else {
+                self.owed.set(false);
+                Poll::Ready(())
+            }
+        })
+        .await;
+        Turn(self, Turns::Call)
+    }
+
+    /// The loop's turn.
+    async fn enter_loop(&self) -> Turn<'_> {
+        std::future::poll_fn(|_| {
+            if self.owed.get() || self.held.replace(true) {
                 self.waiting.set(true);
                 Poll::Pending
             } else {
@@ -414,7 +472,7 @@ impl Gate {
             }
         })
         .await;
-        Turn(self)
+        Turn(self, Turns::Loop)
     }
 }
 
@@ -590,13 +648,17 @@ impl Encryption {
             client,
             reports,
         } = built;
+        let shared = Rc::clone(&client.shared);
         let encryption = Rc::new(Self {
             client,
             bridge_store,
             gate: Gate {
                 held: Cell::new(false),
                 waiting: Cell::new(false),
+                calls: Cell::new(0),
+                owed: Cell::new(false),
                 wake: Rc::clone(&wake),
+                shared,
             },
             wake,
             db,
@@ -785,6 +847,33 @@ impl Encryption {
     }
 
     /// The address of the space `id` of the space table `table`.
+    /// The app's writes that wait for a space's key, oldest first.
+    fn waiting_writes(&self) -> Value {
+        let keys = self.client.shared.keys.borrow();
+        let named = |scope: &str| keys.catalogue.as_ref()?.table_names.get(scope).cloned();
+        let writes = self.db.held_uploads().into_iter().map(|write| {
+            let rows: Vec<Value> = write
+                .rows
+                .iter()
+                .filter(|(table, _)| !table.starts_with("__"))
+                .map(|(table, id)| json!({ "table": table, "id": id.0.to_string() }))
+                .collect();
+            let waits_for = match &write.held_for {
+                HeldFor::Key(space) => {
+                    json!({ "type": "space-key", "space": space_json(space, named) })
+                }
+                HeldFor::Dependent => json!({ "type": "earlier-write" }),
+                HeldFor::UnknownKey | HeldFor::Replica => json!({ "type": "unknown-key" }),
+            };
+            json!({
+                "id": format!("{}-{}", write.id.time.0, write.id.node.0),
+                "rows": rows,
+                "waitsFor": waits_for,
+            })
+        });
+        writes.collect()
+    }
+
     async fn space_address(&self, table: &str, id: &str) -> Result<SpaceAddress, String> {
         let cached = self
             .client
@@ -1067,16 +1156,18 @@ impl Encryption {
             return outcome.map_err(describe);
         }
         match outcome {
-            Err(ClientError::NoAccount) => match &self.native {
-                Some(native) => match &*native.result.borrow() {
-                    Verification::Pending
-                    | Verification::AwaitingRecovery
-                    | Verification::Retry(_) => Ok(false),
-                    Verification::Failed(error) => Err(describe(error.clone())),
-                    Verification::Complete => Err(describe(ClientError::NoAccount)),
-                },
-                None => Err(describe(ClientError::NoAccount)),
-            },
+            Err(error @ (ClientError::NoAccount | ClientError::AccountDropped(_))) => {
+                match &self.native {
+                    Some(native) => match &*native.result.borrow() {
+                        Verification::Pending
+                        | Verification::AwaitingRecovery
+                        | Verification::Retry(_) => Ok(false),
+                        Verification::Failed(error) => Err(describe(error.clone())),
+                        Verification::Complete => Err(describe(error)),
+                    },
+                    None => Err(describe(error)),
+                }
+            }
             outcome => outcome.map_err(describe),
         }
     }
@@ -1192,12 +1283,16 @@ impl Encryption {
         }
     }
 
-    fn record_native_failure(&self, native: &NativeReadiness, error: ClientError) {
+    fn report_ready_failed(&self, error: &ClientError) {
         let text = describe(error.clone());
         let (code, message) = text.split_once(": ").expect("a host error has a code");
         self.reports
             .borrow_mut()
             .push(json!({ "type": "ready-failed", "code": code, "message": message }));
+    }
+
+    fn record_native_failure(&self, native: &NativeReadiness, error: ClientError) {
+        self.report_ready_failed(&error);
         native.recovery.borrow_mut().take();
         *native.result.borrow_mut() = Verification::Failed(error);
     }
@@ -1350,6 +1445,9 @@ impl Encryption {
             | "retryWrite"
             | "prepareSpace"
             | "retryWithCurrentKey"
+            | "waitingWrites"
+            // It may wait for the browser's worker.
+            | "discardWaitingWrite"
             | "spaceRow" => None,
             _ => Some(self.gate.enter().await),
         };
@@ -1506,7 +1604,7 @@ impl Encryption {
                             })
                             .collect::<Vec<_>>()
                     })
-                    .ok_or_else(|| describe(ClientError::NoAccount))?
+                    .ok_or_else(|| describe(client.no_account()))?
             ),
             "keysDeliver" => {
                 let (reply, answer) = futures::channel::oneshot::channel();
@@ -1665,6 +1763,12 @@ impl Encryption {
                     json!(self.prepare_host_write(&space, deadline).await?)
                 }
             }
+            "waitingWrites" => self.waiting_writes(),
+            "discardWaitingWrite" => {
+                let id = waiting_write_id(&text("id")?).ok_or("`id` is not a waiting write's")?;
+                let discarded = db.discard_held_upload(id).await;
+                json!(discarded.map_err(|error| describe(error.into()))?)
+            }
             "spaceRow" => {
                 let space = self.space_address(&text("table")?, &text("id")?).await?;
                 json!({ "scopeId": space.scope_id, "identifier": space.identifier })
@@ -1677,7 +1781,7 @@ impl Encryption {
                     client.rotate(db, &space).await
                 }
                 .map_err(|error| match error {
-                    ClientError::NoAccount
+                    ClientError::NoAccount | ClientError::AccountDropped(_)
                         if self.status.get() == Some(AccountStatus::AwaitingApproval) =>
                     {
                         "no-account: This device is waiting for approval".to_owned()
@@ -1729,6 +1833,7 @@ async fn main_loop(this: Rc<Encryption>) {
     }
     // The runtime needs the catalogue identities, known after one sync.
     this.set_stage("waiting for the app's table identities from the server");
+    client.serve_uploads_from_now();
     loop {
         match Box::pin(client.prepare(&db)).await {
             Ok(true) => {
@@ -1781,11 +1886,15 @@ async fn main_loop(this: Rc<Encryption>) {
     let mut spaces = None;
     let mut verify = true;
     // A verification that failed for a reason that may pass (the server is
-    // out of reach, the store failed) is tried again, later each time. A
-    // protocol refusal is reported and waits for the account to change.
+    // out of reach, the store failed) is tried again, later each time, and
+    // so are an account older than the verified one and any failure after a
+    // read dropped the verified account. Another protocol refusal is
+    // reported and waits for the account to change.
     // On the runtime clock, which a test may hold and step.
     let mut backoff = RETRY_FIRST;
     let mut retry_at: Option<web_time::Instant> = None;
+    // Whether a native host was told that its account is refused for now.
+    let mut told_refused = false;
     // A completion of another device's removal request that failed is tried
     // again with the verification that follows, after a wait of its own:
     // each successful verification resets `backoff`, so it would not grow.
@@ -1833,7 +1942,7 @@ async fn main_loop(this: Rc<Encryption>) {
         // not spin.
         let mut synced_ok = false;
         this.set_stage("waiting for its turn");
-        let turn = this.gate.enter().await;
+        let turn = this.gate.enter_loop().await;
         // Told offline after an outage, they wait for the connection, as
         // the loop's other account steps do (see `told_offline`):
         // their reads would wait for it inside the loop.
@@ -1954,6 +2063,7 @@ async fn main_loop(this: Rc<Encryption>) {
             match verified {
                 Ok(Some(status)) => {
                     backoff = RETRY_FIRST;
+                    told_refused = false;
                     if this.native.is_some() {
                         retry_at = None;
                     }
@@ -2076,8 +2186,24 @@ async fn main_loop(this: Rc<Encryption>) {
                     backoff = (backoff * 2).min(RETRY_LAST);
                 }
                 Err(error) => {
+                    // An account verified before stays wanted, whatever the
+                    // server shows of it for now: a refusal is tried again
+                    // too. So is an older account than this store verified: a
+                    // server restored from a backup shows it to a device
+                    // opened again until it has caught up.
+                    let wanted = client.shared.account_check.get() != AccountCheck::None
+                        || matches!(
+                            error,
+                            ClientError::Protocol(jazz_e2ee::protocol::ProtocolError::StaleState)
+                        );
                     let retry = if let Some(native) = &this.native {
-                        if native_may_retry(&error) {
+                        let passes = native_may_retry(&error);
+                        if wanted || passes {
+                            // Its readiness is not over, but the app learns
+                            // the reason before its deadline.
+                            if !passes && !std::mem::replace(&mut told_refused, true) {
+                                this.report_ready_failed(&error);
+                            }
                             *native.result.borrow_mut() = Verification::Retry(error.clone());
                             true
                         } else {
@@ -2085,7 +2211,7 @@ async fn main_loop(this: Rc<Encryption>) {
                             false
                         }
                     } else {
-                        may_pass_later(&error)
+                        wanted || may_pass_later(&error)
                     };
                     if retry {
                         retry_at = Some(client.shared.now() + backoff);
@@ -2360,6 +2486,20 @@ async fn main_loop(this: Rc<Encryption>) {
                         .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
                         .retry(requested, now, online);
                 }
+                // Spaces commits wait for, first: what the local store
+                // settles goes up at once, the rest is due at once.
+                if client.uploads_requested() {
+                    match Box::pin(client.serve_uploads(&db)).await {
+                        Ok(due) if !due.is_empty() => {
+                            let now = client.shared.now();
+                            background
+                                .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                                .add(due, now);
+                        }
+                        Ok(_) => {}
+                        Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
+                    }
+                }
                 // So do spaces whose pass outside the watch (a reconnect
                 // pass, or one the app called) stopped at its most batches
                 // with members left: due again at once while each such pass
@@ -2405,6 +2545,16 @@ async fn main_loop(this: Rc<Encryption>) {
                         Err(error) => *this.last_error.borrow_mut() = Some(describe(error)),
                     }
                 }
+                // So do spaces with a refused repair, once the connection is
+                // under permissions it was not refused under (protocol
+                // §3.2): the watch serves only spaces that changed.
+                let repairs = client.take_due_repairs(&db);
+                if !repairs.is_empty() {
+                    let now = client.shared.now();
+                    background
+                        .get_or_insert_with(|| BackgroundQueue::new(Vec::new(), now))
+                        .add(repairs, now);
+                }
                 // The pass counts as started only once its spaces are
                 // listed: a failed listing is tried again after a wait. It
                 // lists once the watch read the opening of its deliveries,
@@ -2444,7 +2594,12 @@ async fn main_loop(this: Rc<Encryption>) {
                 // reads this turn put in back-off wake the host on time.
                 this.set_background_deadline(pending_deadline(
                     &client,
-                    [retry_at, retry_challenge_at, recheck_at],
+                    [
+                        retry_at,
+                        retry_challenge_at,
+                        recheck_at,
+                        client.next_repair_retry(&db),
+                    ],
                     background.as_ref(),
                     [background_retry, watch_retry, sync_retry],
                 ));
@@ -2511,7 +2666,12 @@ async fn main_loop(this: Rc<Encryption>) {
                             this.set_background_deadline(Some(
                                 pending_deadline(
                                     &client,
-                                    [retry_at, retry_challenge_at, recheck_at],
+                                    [
+                                        retry_at,
+                                        retry_challenge_at,
+                                        recheck_at,
+                                        client.next_repair_retry(&db),
+                                    ],
                                     Some(queue),
                                     [background_retry, watch_retry, sync_retry],
                                 )
@@ -2569,7 +2729,11 @@ async fn main_loop(this: Rc<Encryption>) {
                                 "the background pass over this space ran past its 15 s bound",
                             ));
                             let reason = error.to_string();
-                            if step.told.as_ref() != Some(&reason) {
+                            // A repair takes as long as it takes: the keys
+                            // were delivered before it began.
+                            if step.told.as_ref() != Some(&reason)
+                                && !client.cut_in_repair(&step.space.space)
+                            {
                                 client.tell_delivery_failed(&step.space.space, &error);
                                 step.told = Some(reason);
                             }
@@ -2598,6 +2762,15 @@ async fn main_loop(this: Rc<Encryption>) {
             .filter(|_| background_now && client.waiting_reads_in_flight())
             .map(BackgroundQueue::starves_at)
             .filter(|at| *at > client.shared.now());
+        // A pass whose read contradicted the verified account dropped it, and
+        // nothing is delivered or acquired until it is verified again.
+        // A check still due, for want of the connection, runs with it.
+        if client.shared.account_check.get() != AccountCheck::None {
+            if retry_at.is_none() && !verify {
+                retry_at = Some(client.shared.now() + backoff);
+            }
+            client.shared.account_check.set(AccountCheck::Planned);
+        }
         this.set_stage(if background_now {
             "background pass"
         } else {
@@ -2610,7 +2783,12 @@ async fn main_loop(this: Rc<Encryption>) {
         this.set_background_deadline(
             pending_deadline(
                 &client,
-                [retry_at, retry_challenge_at, recheck_at],
+                [
+                    retry_at,
+                    retry_challenge_at,
+                    recheck_at,
+                    client.next_repair_retry(&db),
+                ],
                 background.as_ref(),
                 [background_retry, watch_retry, sync_retry],
             )
@@ -2655,7 +2833,15 @@ async fn main_loop(this: Rc<Encryption>) {
                 && approval.as_mut().is_some_and(|(_, watches)| {
                     watches.iter_mut().any(|rows| rows.take_in(|_| Some(())))
                 }));
+        // So is a check, or a look for a challenge, whose wait passed while
+        // this turn ran.
+        let now = client.shared.now();
+        let due = |at: Option<web_time::Instant>| at.is_some_and(|at| at <= now);
+        let retry_due = due(retry_at)
+            || (this.status.get() == Some(AccountStatus::AwaitingApproval)
+                && (due(retry_challenge_at) || (approval.is_some() && due(recheck_at))));
         if arrived
+            || retry_due
             || this.reconnected.get()
             || this.first_online.get()
             || (background_now && starves_at.is_none())
@@ -2663,7 +2849,10 @@ async fn main_loop(this: Rc<Encryption>) {
             || !this.commands.borrow().is_empty()
             || (this.status.get() == Some(AccountStatus::Active)
                 && spaces.is_some()
-                && (!this.uses.borrow().is_empty() || client.background_work_untaken()))
+                && (!this.uses.borrow().is_empty()
+                    || client.background_work_untaken()
+                    || client.uploads_requested()
+                    || client.repair_due(&db)))
             || (synced_ok && client.author_step_due())
         {
             (this.wake)();
@@ -2676,10 +2865,12 @@ async fn main_loop(this: Rc<Encryption>) {
 /// rotation's rest, a pass over a space whose members this client changed,
 /// a read in back-off, a background step's retry, or a
 /// retry of the background listing, of the key watch's opening or of a
-/// failed sync. No kind of work hides another's.
+/// failed sync. No kind of work hides another's: one already due is left
+/// out, as the host drops a deadline in the past and every later one with
+/// it. The end of the turn asks for the next turn instead.
 fn pending_deadline(
     client: &E2eeClient,
-    loop_retries: [Option<web_time::Instant>; 3],
+    loop_retries: [Option<web_time::Instant>; 4],
     background: Option<&BackgroundQueue>,
     session_retries: [Option<(u32, web_time::Instant)>; 3],
 ) -> Option<web_time::Instant> {
@@ -2687,6 +2878,7 @@ fn pending_deadline(
     loop_retries
         .into_iter()
         .flatten()
+        .filter(|at| *at > now)
         .chain(client.next_rotation_retry())
         .chain(client.next_member_pass_retry())
         .chain(client.next_settle_retry())
@@ -2833,10 +3025,28 @@ impl BackgroundQueue {
         self.steps.push_back(step);
     }
 
+    /// Queues `spaces` as steps due at once. A space already queued keeps
+    /// its step, due at once too, which does what both were queued for.
+    fn add(&mut self, spaces: Vec<crate::spaces::BackgroundSpace>, now: web_time::Instant) {
+        for step in Self::new(spaces, now).steps {
+            let queued = self
+                .steps
+                .iter_mut()
+                .find(|queued| queued.space.space == step.space.space);
+            match queued {
+                Some(queued) => {
+                    (queued.retry_at, queued.waits_online) = (None, false);
+                    queued.space.also(&step.space);
+                }
+                None => self.steps.push_back(step),
+            }
+        }
+    }
+
     /// Queues `spaces` that a failed attempt elsewhere left unserved, each
     /// as a step that failed once: offline it waits for the connection,
     /// online for its first retry time. A space already queued keeps its
-    /// step.
+    /// step, which does what both were queued for.
     fn retry(
         &mut self,
         spaces: Vec<crate::spaces::BackgroundSpace>,
@@ -2844,11 +3054,12 @@ impl BackgroundQueue {
         online: bool,
     ) {
         for space in spaces {
-            if self
+            let queued = self
                 .steps
-                .iter()
-                .any(|step| step.space.space == space.space)
-            {
+                .iter_mut()
+                .find(|step| step.space.space == space.space);
+            if let Some(queued) = queued {
+                queued.space.also(&space);
                 continue;
             }
             let step = BackgroundStep {
@@ -2920,16 +3131,17 @@ impl BackgroundQueue {
         self.partial(step, lacking, now, online);
     }
 
-    /// Keeps the steps of `queued` whose space this queue lacks, behind its
-    /// own.
+    /// Keeps the steps of `queued`: those whose space this queue lacks behind
+    /// its own, the others' work in its step for the space.
     fn keep(&mut self, queued: BackgroundQueue) {
         for step in queued.steps {
-            if !self
+            let own = self
                 .steps
-                .iter()
-                .any(|own| own.space.space == step.space.space)
-            {
-                self.steps.push_back(step);
+                .iter_mut()
+                .find(|own| own.space.space == step.space.space);
+            match own {
+                Some(own) => own.space.also(&step.space),
+                None => self.steps.push_back(step),
             }
         }
     }
@@ -3174,15 +3386,28 @@ fn secret(hex: &str) -> Result<RecoverySecret, String> {
     Ok(RecoverySecret::from_bytes(*bytes))
 }
 
+/// The ID [`Encryption::waiting_writes`] gives a write: its commit's time and
+/// node.
+fn waiting_write_id(id: &str) -> Option<TxId> {
+    let (time, node) = id.split_once('-')?;
+    Some(TxId {
+        time: TxTime(time.parse().ok()?),
+        node: NodeUuid(node.parse().ok()?),
+    })
+}
+
+/// A space as the JS events carry it.
+fn space_json(at: &SpaceAddress, table_name: impl Fn(&str) -> Option<String>) -> Value {
+    let mut value = json!({ "scopeId": at.scope_id, "id": at.identifier });
+    if let Some(table) = table_name(&at.scope_id) {
+        value["table"] = Value::String(table);
+    }
+    value
+}
+
 /// A report as the JS events carry it.
 fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> Value {
-    let space = |at: &SpaceAddress| {
-        let mut value = json!({ "scopeId": at.scope_id, "id": at.identifier });
-        if let Some(table) = table_name(&at.scope_id) {
-            value["table"] = Value::String(table);
-        }
-        value
-    };
+    let space = |at: &SpaceAddress| space_json(at, &table_name);
     match report {
         Report::Unreadable(unreadable) => json!({
             "type": "unreadable",
@@ -3322,6 +3547,12 @@ fn report_json(report: &Report, table_name: impl Fn(&str) -> Option<String>) -> 
         } => json!({
             "type": "undeliverable-member", "space": space(at), "account": account, "reason": reason,
         }),
+        Report::UncheckedSpaceKey { space: at, account } => json!({
+            "type": "unchecked-space-key", "space": space(at), "account": account,
+        }),
+        Report::WritesWaitForSpaceKey { space: at } => {
+            json!({ "type": "writes-wait-for-space-key", "space": space(at) })
+        }
         Report::Withdrawn {
             table,
             id,
@@ -3378,6 +3609,57 @@ mod tests {
         );
         assert_eq!(retry_after(Some((1, later)), now), Some(later));
         assert_eq!(retry_after(None, now), None);
+    }
+
+    /// The same for the loop's own retries, such as the account's next check.
+    #[test]
+    fn a_due_check_does_not_hide_a_later_deadline() {
+        let (_, _, declarations) = jazz::tools::deployment::artifact::load_client_encrypted(
+            include_bytes!("../../../jazz-codegen/tests/apps/encrypted/jazz.app.json"),
+            jazz::tools::AppId::from_name("due-check"),
+            "test",
+        )
+        .unwrap();
+        let built = run(build_client(
+            declarations.unwrap(),
+            uuid::Uuid::new_v4().to_string(),
+            Rc::new(crate::MemoryStore::new()),
+            None,
+        ))
+        .unwrap();
+        // Holds the clock where it is.
+        built.client.advance_settle_clock(Duration::ZERO);
+        let now = built.client.shared.now();
+        let later = now + Duration::from_secs(2);
+        let deadline = |retries| pending_deadline(&built.client, retries, None, [None, None, None]);
+        assert_eq!(deadline([Some(now), Some(later), None, None]), Some(later));
+        assert_eq!(deadline([Some(now), None, None, None]), None);
+    }
+
+    /// A space queued for its delivery pass whose keys then could not be
+    /// acquired: its one step does both, whichever queue it was in.
+    #[test]
+    fn a_queued_step_takes_on_what_its_space_is_queued_for_again() {
+        let now = web_time::Instant::now();
+        let step = |newer| crate::spaces::BackgroundSpace {
+            space: jazz_e2ee::protocol::records::space::SpaceAddress {
+                scope_id: "projects".into(),
+                identifier: "plans".into(),
+            },
+            held: true,
+            newer,
+        };
+        let newer = |queue: &BackgroundQueue| -> Vec<bool> {
+            queue.steps.iter().map(|step| step.space.newer).collect()
+        };
+
+        let mut queue = BackgroundQueue::new(vec![step(false)], now);
+        queue.retry(vec![step(true)], now, true);
+        assert_eq!(newer(&queue), [true]);
+
+        let mut listed = BackgroundQueue::new(vec![step(false)], now);
+        listed.keep(queue);
+        assert_eq!(newer(&listed), [true]);
     }
 
     fn run<T>(future: impl Future<Output = T>) -> T {
@@ -3804,7 +4086,7 @@ mod tests {
         let running = Rc::clone(&runtime);
         let loading = Rc::clone(&store);
         *runtime.main.borrow_mut() = Some(Box::pin(async move {
-            let _turn = running.gate.enter().await;
+            let _turn = running.gate.enter_loop().await;
             assert!(loading.load("alice", "keys").await.unwrap().is_none());
         }));
         runtime.drive();
@@ -3839,6 +4121,66 @@ mod tests {
         );
         runtime.drive();
         assert_eq!(wakes.get(), 1, "the freed gate schedules no idle wakes");
+        runtime.stop();
+    }
+
+    /// A call that waits behind the loop has the next turn, also on a host
+    /// that polls it only after another drive let the loop go on. One that
+    /// is abandoned holds the loop back no longer. The loop is replaced by
+    /// one that always wants another turn, each two drives long.
+    ///
+    /// ```text
+    /// drive     1      2      3        4      5       6
+    /// loop    turn───────┘   waits   waits  turn────────┘
+    /// call        asks           turn┘
+    /// ```
+    #[test]
+    fn a_waiting_call_has_its_turn_before_the_loop_has_another() {
+        let store = Rc::new(JsStore::default());
+        let wakes = Rc::new(Cell::new(0));
+        let count = Rc::clone(&wakes);
+        store.set_wake(Box::new(move || count.set(count.get() + 1)));
+        let runtime = native_runtime(true, true, Some(store));
+        let running = Rc::clone(&runtime);
+        let turns = Rc::new(Cell::new(0));
+        let taken = Rc::clone(&turns);
+        *runtime.main.borrow_mut() = Some(Box::pin(async move {
+            loop {
+                let turn = running.gate.enter_loop().await;
+                taken.set(taken.get() + 1);
+                yield_now().await;
+                drop(turn);
+                yield_now().await;
+            }
+        }));
+        let mut context = Context::from_waker(Waker::noop());
+        let mut call = Box::pin(runtime.gate.enter());
+
+        runtime.drive();
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        runtime.drive();
+        runtime.drive();
+        assert_eq!(turns.get(), 1, "the loop lets the call go first");
+        let Poll::Ready(turn) = call.as_mut().poll(&mut context) else {
+            panic!("the call has its turn");
+        };
+        wakes.set(0);
+        drop(turn);
+        assert_eq!(wakes.get(), 1, "the loop is asked for again");
+        runtime.drive();
+        assert_eq!(turns.get(), 2);
+
+        let mut abandoned = Box::pin(runtime.gate.enter());
+        assert!(abandoned.as_mut().poll(&mut context).is_pending());
+        runtime.drive();
+        runtime.drive();
+        assert_eq!(turns.get(), 2);
+        wakes.set(0);
+        drop(abandoned);
+        assert_eq!(wakes.get(), 1, "the loop is asked for again");
+        runtime.drive();
+        assert_eq!(turns.get(), 3);
+        drop(call);
         runtime.stop();
     }
 

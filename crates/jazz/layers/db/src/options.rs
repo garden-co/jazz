@@ -630,6 +630,9 @@ pub enum Reason {
     /// The write was built on an unsettled write the authority rejected,
     /// so it is rejected too (code `WriteRejected`, SPEC 4 §4.6).
     PredecessorRejected,
+    /// The app took back a write that waited for its space's key (code
+    /// `WriteRejected`, E2EE protocol §5.4): it never left this device.
+    WriteDiscarded,
     /// The write was made through a schema version the server has not
     /// deployed: the app was released ahead of its schema (code
     /// `WriteRejected`, SPEC 8.9).
@@ -704,7 +707,7 @@ pub enum Reason {
 
 impl Reason {
     /// Every reason, in declaration order.
-    pub const ALL: [Reason; 25] = [
+    pub const ALL: [Reason; 26] = [
         Reason::AuthorizationDenied,
         Reason::ClientClockTooFarAhead,
         Reason::SerializationConflict,
@@ -715,6 +718,7 @@ impl Reason {
         Reason::BranchMove,
         Reason::MissingChunks,
         Reason::PredecessorRejected,
+        Reason::WriteDiscarded,
         Reason::SchemaVersionNotDeployed,
         Reason::IdentityMismatch,
         Reason::SchemaVersionUnsupported,
@@ -753,6 +757,7 @@ impl Reason {
             Reason::BranchMove => "branch_move",
             Reason::MissingChunks => "missing_chunks",
             Reason::PredecessorRejected => "predecessor_rejected",
+            Reason::WriteDiscarded => "write_discarded",
             Reason::SchemaVersionNotDeployed => "schema_version_not_deployed",
             Reason::IdentityMismatch => "identity_mismatch",
             Reason::SchemaVersionUnsupported => "schema_version_unsupported",

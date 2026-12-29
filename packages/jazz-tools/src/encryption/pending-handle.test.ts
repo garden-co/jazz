@@ -226,13 +226,14 @@ describe("the stand-in's members", () => {
       "recovery",
       "keys",
       "members",
+      "waitingWrites",
     ].sort();
     expect(Object.keys(PENDING_HANDLE_MEMBERS).sort()).toEqual(
       publicTop.filter(
         (n) => !["call", "verified", "verify", "verifyOnce", "deliver", "emit"].includes(n),
       ),
     );
-    for (const group of ["devices", "recovery", "keys", "members"]) {
+    for (const group of ["devices", "recovery", "keys", "members", "waitingWrites"]) {
       const methods = own(Object.getPrototypeOf((real as never)[group])).filter(
         (n) => !["phraseSecret", "refuseForDeviceAccount"].includes(n),
       );

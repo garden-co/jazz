@@ -2075,25 +2075,28 @@ async fn key_refusal_on_transaction_write() {
 }
 
 /// Alice cannot create a root for a nonexistent project. Preparing the next
-/// write stops, and a transaction reports the original coded refusal.
+/// write stops at once. The next write waits on her device for the project's
+/// key, until the server shows that she is no member: then it is refused too
+/// (E2EE protocol §5.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preparation_after_root_refusal() {
     check_root_refusal(Some(Duration::ZERO)).await;
 }
 
-/// Alice's refused root still prevents writing after a delay.
+/// The same a moment after the refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delayed_preparation_after_root_refusal() {
     check_root_refusal(Some(Duration::from_millis(250))).await;
 }
 
 /// Alice receives the refusal of a locally committed write before preparing
-/// the space again. Preparation and her next write both report the missing root.
+/// the space again.
 ///
 /// ```text
 /// alice ──insert──► server ──refuse──► mutation_errors
 /// alice ◄──refusal── reporter
 /// alice ──prepareSpace──► false
+/// alice ──insert──► waits ──no member──► mutation_errors
 /// ```
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preparation_after_root_refusal_is_collected() {
@@ -2137,22 +2140,57 @@ async fn check_root_refusal(delay_after_durable_write: Option<Duration>) {
             .unwrap();
         assert_eq!(refusal.code, "permission_denied");
     }
-    assert_eq!(
-        alice
-            .encryption()
-            .call("prepareSpace", space.clone())
-            .await
-            .unwrap(),
-        false
-    );
-    let next = alice
+    // At once, also while the runtime looks at the space in the background.
+    let encryption = alice.encryption();
+    let prepared = encryption.call("prepareSpace", space);
+    let prepared = tokio::time::timeout(Duration::from_secs(5), prepared)
+        .await
+        .expect("no wait");
+    assert_eq!(prepared.unwrap(), false);
+
+    // The refusals up to here are told first.
+    let mut errors = alice.mutation_errors().await.unwrap();
+    alice
         .transaction(move |tx| async move { tx.insert(bindings::NewTask::new(project, "next")) })
         .await
+        .unwrap();
+    let told = async {
+        use futures_util::StreamExt;
+        while let Some(refusal) = errors.next().await {
+            assert_eq!(refusal.code, "permission_denied");
+            assert!(
+                refusal.message.contains("not a member"),
+                "{:?}",
+                refusal.message
+            );
+            let waiting = alice
+                .encryption()
+                .call("waitingWrites", json!({}))
+                .await
+                .unwrap();
+            let kept = alice.all(bindings::tasks::query()).await.unwrap();
+            if waiting == json!([]) && kept.is_empty() {
+                return;
+            }
+        }
+        panic!("the refusals ended");
+    };
+    tokio::time::timeout(Duration::from_secs(30), told)
+        .await
+        .expect("the write that waited is refused");
+    let next = add_task(&alice, &project.to_string(), "global")
+        .await
         .unwrap_err();
+    assert!(
+        matches!(&next, Error::WriteRejected { code, .. } if code == "permission_denied"),
+        "{next:?}"
+    );
+    // An edit of a task her device does not have still fails at once.
+    let missing = ObjectId::new();
     let edit = alice
         .transaction(move |tx| async move {
             tx.update_edited(
-                ObjectId::new(),
+                missing,
                 bindings::TaskUpdate {
                     project_id: Some(project),
                     title: Some("edited".into()),
@@ -2163,18 +2201,11 @@ async fn check_root_refusal(delay_after_durable_write: Option<Duration>) {
         })
         .await
         .unwrap_err();
-    let expected = format!(
-        "space {}/{} has no valid root",
-        space["scopeId"].as_str().unwrap(),
-        project
+    assert!(
+        matches!(&edit, Error::NotFound { table, id }
+        if *table == "tasks" && *id == missing.to_string()),
+        "{edit:?}"
     );
-    for error in [next, edit] {
-        assert!(
-            matches!(&error, Error::WriteRejected { code, reason, .. }
-            if code == "write_rejected" && reason == &expected),
-            "{error:?}"
-        );
-    }
     alice.shutdown().await.unwrap();
     app.stop().await;
 }

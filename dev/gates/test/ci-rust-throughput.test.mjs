@@ -892,6 +892,30 @@ test("Blacksmith setup can exclude nondeterministic jobs from the Rust artifact 
   );
 });
 
+test("Blacksmith setup turns incremental builds off for sccache", () => {
+  // rust-cache used to export this as a side effect. sccache hashes it into its
+  // keys, so dropping it makes every shared entry miss.
+  const sccache = parse(setupBlacksmithAction).runs.steps.find(
+    ({ name }) => name === "Start isolated sccache daemon",
+  );
+  assert.equal(sccache.if, undefined);
+  assert.match(sccache.run, /^echo "CARGO_INCREMENTAL=0" >> "\$\{GITHUB_ENV\}"$/m);
+});
+
+test("the CI suite leaves the Rust artifact cache off", () => {
+  // Main almost never runs the full suite, so its entries expired before a
+  // merge group could restore one, and restoring them made no build faster.
+  const setups = Object.entries(parse(workflowSuite).jobs).flatMap(([name, { steps = [] }]) =>
+    steps
+      .filter(({ uses }) => /^\.\/\.github\/actions\/setup-(blacksmith|build)$/.test(uses))
+      .map((step) => [name, step.with]),
+  );
+  assert.ok(setups.length > 0);
+  for (const [name, inputs] of setups)
+    // setup-build's restore-caches turns this cache off with all the others.
+    assert.ok(inputs["rust-cache"] === "false" || inputs["restore-caches"] === "false", name);
+});
+
 test("Rust CI uses a contention-tolerant but finite Nextest watchdog", () => {
   const nextest = fs.readFileSync(path.join(root, ".config/nextest.toml"), "utf8");
   const localProfile = nextest.match(/\[profile\.jazz\]([\s\S]*?)(?=\n\[|$)/)?.[1] ?? "";

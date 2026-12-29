@@ -1,0 +1,16 @@
+{
+  "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+  "tables": {
+    "todos": { "columns": { "title": "string", "completed": "boolean" } }
+  },
+  "history": {
+    "v2": {
+      "tables": {
+        "todos": {
+          "columns": { "title": "string", "completed": "boolean", "description": "string?" }
+        }
+      }
+    }
+  },
+  "migrations": [{ "to": "v2", "migrate": { "todos": { "description": { "add": "string" } } } }]
+}

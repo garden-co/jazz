@@ -44,6 +44,8 @@ mod claims_registry_refresh;
 mod column_defaults;
 #[path = "../column_operators.rs"]
 mod column_operators;
+#[path = "../column_optionality.rs"]
+mod column_optionality;
 #[path = "../commit_atomicity_frames.rs"]
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
@@ -209,6 +211,8 @@ mod order_by_unselected_column;
 mod ordered_window_through_cut;
 #[path = "../parameterized_subscription_routing.rs"]
 mod parameterized_subscription_routing;
+#[path = "../past_rules.rs"]
+mod past_rules;
 #[path = "../pending_commit_reopen.rs"]
 mod pending_commit_reopen;
 #[path = "../pending_rebase_scope.rs"]
@@ -319,6 +323,8 @@ mod shared_sqlite;
 mod sibling_builds;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
+#[path = "../snapshot_resume_versions.rs"]
+mod snapshot_resume_versions;
 #[path = "../snapshots.rs"]
 mod snapshots;
 #[path = "../staged_transaction_cancellation.rs"]
@@ -427,3 +433,21 @@ mod transaction_read_prefix;
 
 #[path = "../listed_view_required_relations.rs"]
 mod listed_view_required_relations;
+
+#[path = "../waiting_large_values.rs"]
+mod waiting_large_values;
+
+#[path = "../relay_missing_rows.rs"]
+mod relay_missing_rows;
+
+#[path = "../relay_missing_rows_long_values.rs"]
+mod relay_missing_rows_long_values;
+
+#[path = "../relay_missing_rows_settle.rs"]
+mod relay_missing_rows_settle;
+
+#[path = "../relay_missing_rows_branches.rs"]
+mod relay_missing_rows_branches;
+
+#[path = "../relay_missing_rows_identity.rs"]
+mod relay_missing_rows_identity;

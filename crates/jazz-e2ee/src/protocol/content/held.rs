@@ -539,6 +539,10 @@ pub enum MissingKey {
 pub struct HeldKeys {
     spaces: Vec<HeldSpace>,
     known: BTreeMap<SpaceAddress, KnownChain>,
+    /// The roots this run waits for no longer ([`Self::give_up_for_now`]).
+    given_up: BTreeSet<String>,
+    /// Keys that only open cells ([`Self::open_with`]).
+    reading: Vec<HeldSpace>,
 }
 
 impl HeldKeys {
@@ -566,6 +570,28 @@ impl HeldKeys {
         &self.spaces
     }
 
+    /// Opens cells with the keys of `space` while this run lasts, without
+    /// holding them: its root does not count yet (§3.2), so nothing else
+    /// takes them for the space's. Whether that is new.
+    pub fn open_with(&mut self, space: HeldSpace) -> bool {
+        let known = |held: &HeldSpace| held.root.id == space.root.id;
+        if self.spaces.iter().chain(&self.reading).any(known) {
+            return false;
+        }
+        self.reading.push(space);
+        true
+    }
+
+    /// The roots whose keys open cells of `address`, in root ID order: those
+    /// held, then those that only open cells.
+    fn opening<'s>(&'s self, address: &SpaceAddress) -> Vec<&'s HeldSpace> {
+        let mut roots = self.roots_of(address);
+        let only =
+            |space: &&HeldSpace| space.address() == address && self.space(&space.root.id).is_none();
+        roots.extend(self.reading.iter().filter(only));
+        roots
+    }
+
     /// Sets the checked depth of the held space of `stored`'s root to
     /// `stored`'s, after `stored` was saved as it is.
     pub fn set_checked_as(&mut self, stored: &HeldSpace) {
@@ -583,6 +609,24 @@ impl HeldKeys {
         for space in &mut self.spaces {
             space.verified_through = None;
         }
+    }
+
+    /// Takes no write under the `unpublished` key of `root_id` while this run
+    /// lasts, unless the space's chain turns out to have that root. Its mark
+    /// stays: only the authority's answer changes it (§5.4).
+    pub fn give_up_for_now(&mut self, root_id: &str) {
+        self.given_up.insert(root_id.to_owned());
+    }
+
+    /// A commit of `root_id` turned up after all: its key counts again.
+    pub fn expect_again(&mut self, root_id: &str) {
+        self.given_up.remove(root_id);
+    }
+
+    /// Whether the key of `space` is unsettled and was given up for now.
+    pub fn is_given_up(&self, space: &HeldSpace) -> bool {
+        self.given_up.contains(&space.root.id)
+            && matches!(space.mark(0), Some(KeyMark::Unpublished { .. }))
     }
 
     pub fn space(&self, root_id: &str) -> Option<&HeldSpace> {
@@ -617,7 +661,7 @@ impl HeldKeys {
     /// that are not `refused` take no write (the chain read is kept in
     /// memory only, so this holds after a restart until a read): the chain
     /// must be read first ([`WriteChoice::NeedsChainRead`]). Keys of one
-    /// root alone write without a read.
+    /// root alone write without a read; one given up for now does not count.
     /// Otherwise, with no key, the write fails
     /// `space-pending` when `creation_refused` (this device's creation of
     /// the space was refused while the client runs, §3.2) and no valid
@@ -632,6 +676,7 @@ impl HeldKeys {
         let space = match self.known.get(address) {
             Some(known) => roots.find(|space| space.root.id == known.root_id),
             None => {
+                let mut roots = roots.filter(|space| !self.is_given_up(space));
                 let first = roots.next();
                 if roots.next().is_some() {
                     return WriteChoice::NeedsChainRead;
@@ -656,6 +701,30 @@ impl HeldKeys {
         }
     }
 
+    /// One of several `unpublished` keys of `address`, if it has no other: a
+    /// write sealed under it stays on this device until it is known which one
+    /// counts, and is sealed again if that is another (§5.4).
+    pub fn undecided_key<'k>(&'k self, address: &SpaceAddress) -> Option<WriteKey<'k>> {
+        let live = |space: &&HeldSpace| {
+            space.mark(0) != Some(&KeyMark::Refused) && !self.is_given_up(space)
+        };
+        let mut roots = self.roots_of(address).into_iter().filter(live).peekable();
+        let space = *roots.peek()?;
+        roots
+            .all(|space| matches!(space.mark(0), Some(KeyMark::Unpublished { .. })))
+            .then_some(WriteKey { space, depth: 0 })
+    }
+
+    /// A key of a creation of `address` that was refused or lost: a write
+    /// sealed under it stays on this device until it is sealed again under
+    /// the space's own key (§5.4).
+    pub fn refused_key<'k>(&'k self, address: &SpaceAddress) -> Option<WriteKey<'k>> {
+        self.roots_of(address)
+            .into_iter()
+            .find(|space| space.mark(0) == Some(&KeyMark::Refused))
+            .map(|space| WriteKey { space, depth: 0 })
+    }
+
     /// Whether the held key of `space` at `depth` is a key of its address's
     /// own root, which alone may decide that a cell is invalid and counts as
     /// holding the version (§4.2, §4.3): once the device has read the
@@ -669,7 +738,7 @@ impl HeldKeys {
         }
     }
 
-    /// The held keys of `epoch_id` under `address`, in root ID order, each
+    /// The keys of `epoch_id` that open cells of `address`, held ones first, each
     /// with whether it decides a cell ([`Self::decides`]): any mark opens a
     /// cell (§4.2). Normally one; two roots of one address may name the
     /// same epoch, and only the right key authenticates.
@@ -678,11 +747,12 @@ impl HeldKeys {
         address: &SpaceAddress,
         epoch_id: &str,
     ) -> Vec<(&'k HeldSpace, &'k [u8; 32], bool)> {
-        self.roots_of(address)
+        self.opening(address)
             .into_iter()
             .filter_map(|space| {
                 let depth = space.depth_of(epoch_id)?;
-                Some((space, space.key_at(depth)?, self.decides(space, depth)))
+                let decides = self.space(&space.root.id).is_some() && self.decides(space, depth);
+                Some((space, space.key_at(depth)?, decides))
             })
             .collect()
     }
@@ -719,7 +789,7 @@ impl HeldKeys {
         &'k self,
         address: &SpaceAddress,
     ) -> Vec<(&'k str, &'k [u8; 32])> {
-        self.roots_of(address)
+        self.opening(address)
             .into_iter()
             .flat_map(|space| {
                 space.keys.iter().map(move |(depth, entry)| {
@@ -743,6 +813,29 @@ impl HeldKeys {
                 .depth_of(epoch_id)
                 .is_some_and(|depth| space.keys.contains_key(&depth) && self.decides(space, depth))
         })
+    }
+
+    /// The root of `address`: that of the chain last read, or before a read
+    /// the only one this device holds a key of that the authority accepted.
+    pub fn root_of(&self, address: &SpaceAddress) -> Option<&str> {
+        if let Some(known) = self.known.get(address) {
+            return Some(&known.root_id);
+        }
+        let accepted =
+            |space: &&HeldSpace| space.held().any(|(_, mark)| *mark == KeyMark::Published);
+        let mut roots = self.roots_of(address).into_iter().filter(accepted);
+        let root = roots.next()?;
+        roots.next().is_none().then_some(root.root_id())
+    }
+
+    /// The newest key of [`Self::root_of`] `address`, for a write that cannot
+    /// read the chain now: what is sealed under it stays on this device until
+    /// the authority answered (§5.4).
+    pub fn accepted_key<'k>(&'k self, address: &SpaceAddress) -> Option<WriteKey<'k>> {
+        let space = self.space(self.root_of(address)?)?;
+        let live = space.held().filter(|(_, mark)| **mark != KeyMark::Refused);
+        let depth = live.map(|(depth, _)| depth).max()?;
+        Some(WriteKey { space, depth })
     }
 
     /// The chain last read for `address`, if any.

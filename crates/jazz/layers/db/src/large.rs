@@ -2067,11 +2067,17 @@ async fn held_bytes<Driver: SqlConnection + Send>(
 /// source), which the upstream counts as the writer's (SPEC 19.4). A
 /// node held by the upstream for others proves nothing, so nothing else
 /// is skipped. `Err` lists the nodes this replica must fetch first.
+///
+/// `relayed`: the commit is a session's. Its writer pushed here every node
+/// not under the version it names, which this relay may lack or hold only
+/// partly: a node missing here is one the upstream has, or refuses the
+/// commit for.
 pub(crate) async fn to_push<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     chunks: &Chunks,
     value: &LargeValueRef,
     named: &BTreeSet<[u8; 32]>,
+    relayed: bool,
 ) -> Result<Result<Vec<(ChunkRequest, Vec<u8>)>, Vec<ChunkRequest>>, Error> {
     let covered = named_nodes(conn, named).await?;
     let mut out = Vec::new();
@@ -2084,6 +2090,7 @@ pub(crate) async fn to_push<Driver: SqlConnection + Send>(
         }
         let bytes = match stored_bytes(conn, chunks, &request).await {
             Ok(Some(bytes)) => bytes,
+            Ok(None) if relayed => continue,
             Ok(None) => {
                 absent.push(request);
                 continue;
@@ -2212,24 +2219,27 @@ pub(crate) async fn settle_receipts<Driver: SqlConnection + Send>(
     Ok(())
 }
 
+/// Whether a receipt expired by `now`. Servers ask every tick: a cached
+/// probe.
+pub(crate) async fn receipts_expired<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    now: i64,
+) -> Result<bool, Error> {
+    conn.cached_row(
+        "SELECT EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE expires <= ?1)",
+        [now],
+        |r| r.get(0),
+    )
+    .await
+    .map_err(storage)
+}
+
 /// Drop receipts that expired by `now`; their nodes are reclaimed unless a
-/// commit referenced them meanwhile. Servers run this every tick: a cached
-/// probe, and the writes only once a receipt expired.
+/// commit referenced them meanwhile.
 pub(crate) async fn expire_receipts<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     now: i64,
 ) -> Result<(), Error> {
-    let expired: bool = conn
-        .cached_row(
-            "SELECT EXISTS (SELECT 1 FROM _jazz_lv_receipt WHERE expires <= ?1)",
-            [now],
-            |r| r.get(0),
-        )
-        .await
-        .map_err(storage)?;
-    if !expired {
-        return Ok(());
-    }
     (async {
         let mut statement = conn.prepare(
             "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) \
@@ -2794,14 +2804,43 @@ pub(crate) async fn reclaim_pending(conn: &Storage<impl SqlConnection>) -> Resul
     .map_err(storage)
 }
 
-/// Delete up to `budget` unreferenced nodes. A root is reclaimed once no
-/// epoch references it and no parent branch holds it; deleting a branch
-/// releases its children, which are reclaimed in turn. Returns the number
-/// of nodes deleted.
+/// [`reclaim_unnamed`] where no commit is yet to settle.
+#[cfg(test)]
 pub(crate) async fn reclaim<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     chunks: &Chunks,
     budget: usize,
+) -> Result<usize, Error> {
+    reclaim_unnamed(conn, chunks, budget, |_| false).await
+}
+
+/// Trees a settled commit no longer needs sent: reclaimed unless a cell
+/// or another tree holds them.
+pub(crate) async fn release<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    roots: &[[u8; 32]],
+) -> Result<(), Error> {
+    for root in roots {
+        conn.execute(
+            "INSERT OR IGNORE INTO _jazz_lv_reclaim (root) VALUES (?1)",
+            [root.as_slice()],
+        )
+        .await
+        .map_err(storage)?;
+    }
+    Ok(())
+}
+
+/// Delete up to `budget` unreferenced nodes. A root is reclaimed once no
+/// epoch references it, no commit yet to settle names it (`named`; it is
+/// queued again as that settles) and no parent branch holds it; deleting a
+/// branch releases its children, which are reclaimed in turn. Returns the
+/// number of nodes deleted.
+pub(crate) async fn reclaim_unnamed<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    chunks: &Chunks,
+    budget: usize,
+    named: impl Fn(&[u8; 32]) -> bool,
 ) -> Result<usize, Error> {
     // An epoch interned for a write that then stored another cell is named
     // by none: free it, releasing its root.
@@ -2859,6 +2898,9 @@ pub(crate) async fn reclaim<Driver: SqlConnection + Send>(
             .as_slice()
             .try_into()
             .map_err(|_| corrupt(lv::Error::MalformedNode))?;
+        if named(&key) {
+            continue;
+        }
         let bytes = node(conn, &key).await?;
         (async {
             let _ = conn
@@ -3303,6 +3345,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            null_reads: None,
             counting: None,
         };
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();
@@ -3370,6 +3413,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            null_reads: None,
             counting: None,
         };
         let (a, b, c) = (column("a"), column("b"), column("c"));
@@ -3743,6 +3787,7 @@ mod tests {
             tags: None,
             merge: Default::default(),
             merge_fn: 1,
+            null_reads: None,
             counting: None,
         };
         crate::options::block_on(conn.execute_batch(&triggers(&table, &[&column], None))).unwrap();

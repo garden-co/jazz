@@ -55,6 +55,10 @@ export function compareRuntimeAdmission(
  * or histories neither contains (unrelated builds, a rollback), or a build
  * that ships none, can't be ordered: `"unknown"`, and the tab of the other
  * build waits, as before.
+ *
+ * Of two that ship the same history, one whose current version leads on to
+ * the other's came later: it can only know the later version by having gone
+ * back from it.
  */
 export function compareBuildLineage(
   open: ClientMigrations | undefined,
@@ -69,5 +73,20 @@ export function compareBuildLineage(
     outer.size > inner.size && [...inner].every((hash) => outer.has(hash));
   if (contains(requestedVersions, openVersions)) return "newer";
   if (contains(openVersions, requestedVersions)) return "older";
+  if (openVersions.size !== requestedVersions.size) return "unknown";
+  if (![...openVersions].every((hash) => requestedVersions.has(hash))) return "unknown";
+  // A build ships its current version last.
+  const openCurrent = open!.schemas.at(-1)!.hash;
+  const requestedCurrent = requested!.schemas.at(-1)!.hash;
+  if (leadsOn(requested!, requestedCurrent, openCurrent)) return "newer";
+  if (leadsOn(open!, openCurrent, requestedCurrent)) return "older";
   return "unknown";
+}
+
+/** Whether `lineage`'s migrations lead from the version `from` to the version `to`. */
+function leadsOn({ migrations }: ClientMigrations, from: string, to: string): boolean {
+  const reached = new Set([from]);
+  for (const hash of reached)
+    for (const { fromHash, toHash } of migrations) if (fromHash === hash) reached.add(toHash);
+  return from !== to && reached.has(to);
 }

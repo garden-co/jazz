@@ -378,3 +378,42 @@ it("sends a branch-view partial-value update, and refuses it explicitly on an ol
     db.updateLargeValuesWithOptions("docs", rowId, Uint8Array.of(9), [], { head }),
   ).toThrow(/in branch views are not supported by this native build yet/);
 });
+
+// The relay doesn't wake its app for a refusal a wait claimed. A wait whose
+// caller stopped waiting must therefore go on ticking until its write has an
+// outcome, or the refusal would wait for unrelated work to be reported.
+it("hands over a refusal nobody waits for any more without another tick", async () => {
+  const event = { code: "permission_denied", handled: true };
+  let ticks = 0;
+  const responses: Record<string, () => unknown> = {
+    waitForTransaction: () => ({ type: "pending", operation: 1 }),
+    poll: () =>
+      ticks < 3
+        ? { type: "pending", operation: 1 }
+        : { type: "operationError", message: "WriteRejected: authorization_denied" },
+    drainTickEvents: () => ({
+      type: "tickEvents",
+      eventsJson: JSON.stringify(ticks === 3 ? [event] : []),
+      authRejection: null,
+      upstreamFailure: null,
+    }),
+  };
+  let command = "";
+  const db = new NativeForegroundDb(
+    { execute: (bytes: Uint8Array) => bytes, tick: () => void ticks++, close: () => true },
+    {
+      encodeNativeForegroundCommand: ({ type }: { type: string }) => {
+        command = type;
+        return Uint8Array.of(1);
+      },
+      decodeNativeForegroundResponse: () => responses[command]!(),
+    } as never,
+  );
+  const reported = vi.fn();
+  db.onMutationError(reported);
+
+  // Its caller no longer looks at the result; nothing else ticks the database.
+  void db.waitForTransaction(new Uint8Array(16), "global").catch(() => undefined);
+
+  await vi.waitFor(() => expect(reported).toHaveBeenCalledExactlyOnceWith(event));
+});

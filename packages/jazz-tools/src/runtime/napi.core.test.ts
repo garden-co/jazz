@@ -12,7 +12,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { SubscriptionEvent as NapiSubscriptionEvent } from "jazz-napi";
 import type { ColumnType, Value, WasmSchema } from "../drivers/types.js";
 import type { MutationErrorEvent } from "./client.js";
-import { startLocalJazzServer, testApp, type LocalJazzServerHandle } from "../testing/index.js";
+import {
+  deploy,
+  startLocalJazzServer,
+  testApp,
+  type LocalJazzServerHandle,
+} from "../testing/index.js";
 import {
   FEATURE_PAYLOAD_ZSTD,
   WIRE_PROTOCOL_VERSION,
@@ -834,6 +839,52 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
     expect(event!.detail).not.toContain("authorization_denied");
   }, 15_000);
 
+  it("tells of an edit built on the app's own refused transaction", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime } = await refusingServerRuntime(
+      "core-napi-refused-predecessor",
+      "00000000-0000-0000-0000-00000000d008",
+    );
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event));
+
+    const session = { issuer: "https://issuer.example", user_id: ALICE_ID };
+    const transaction = createOpenTransactionId();
+    runtime.beginTransaction("serializable", transaction, JSON.stringify(session));
+    const inserted = runtime.insert(
+      "todos",
+      {
+        title: { type: "Text", value: "refused with its transaction" },
+        done: { type: "Boolean", value: false },
+        owner_id: { type: "Text", value: ALICE_ID },
+      },
+      JSON.stringify({ transaction_id: transaction, session }),
+    );
+    const refused = await runtime.commitTransaction(transaction);
+    const edited = await committedTxId(
+      runtime.update(
+        "todos",
+        inserted.id,
+        { title: { type: "Text", value: "built on it" } },
+        JSON.stringify(session),
+      ),
+    );
+
+    await waitFor(
+      async () => (events.length > 1 ? events : undefined),
+      "the refusals did not reach onMutationError",
+      10_000,
+    );
+    const rows = [{ table: "todos", id: inserted.id }];
+    expect(events).toMatchObject([
+      { code: "permission_denied", rows, transaction: { transactionId: refused } },
+      { code: "write_rejected", rows, transaction: { transactionId: edited } },
+    ]);
+    expect(events[1]!.reason).toMatch(
+      /^the write was built on a write the authority rejected \(permission denied: /,
+    );
+  }, 15_000);
+
   it("gives a refusal a global wait handled to an includeHandled listener only", async () => {
     globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
     const { runtime, insertAsAlice } = await refusingServerRuntime(
@@ -862,6 +913,102 @@ describe.skipIf(!hasJazzNapiBuild())("jazz-napi native runtime memory DB", () =>
       transaction: { transactionId },
     });
     expect(event!.detail).toMatch(/^INSERT policy denied the new row in `todos`/);
+  }, 15_000);
+
+  it("counts a refusal without a code of its own as reported by its wait", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { NapiDb } = await loadNapiModule();
+    const label = "core-napi-protocol-refusal";
+    const node = deterministicBytes(`${label}:node`);
+    const author = testAuthorBytes(`${label}:author`);
+    server = await startLocalJazzServer({
+      inMemory: true,
+      backendSecret: `${label}-backend`,
+      adminSecret: `${label}-admin`,
+    });
+    // The table turns latest-only after this client's version, so only the
+    // server knows that it takes no text over 64 KiB (code `protocol`).
+    const columns = { title: "string" } as const;
+    const before = { todos: { columns } };
+    const old = testApp({ tables: before });
+    const next = testApp({
+      tables: {
+        todos: {
+          columns: { ...columns, extra: { array: "string", default: [] } },
+          history: "latest",
+        },
+      },
+      history: { v1: { tables: before } },
+      migrations: [
+        { from: "v1", migrate: { todos: { extra: { add: { array: "string" }, default: [] } } } },
+      ],
+    });
+    const allowed = { read: "true", insert: "true", update: "true", delete: "true" };
+    const permissions = { format: 1, tables: { todos: allowed } } as const;
+    const { url: serverUrl, appId } = server;
+    const target = { serverUrl, appId, adminSecret: server.adminSecret!, permissions };
+    const { bundle } = await deploy({ ...target, app: old });
+    await deploy({ ...target, app: next, allowDroppingHistory: true });
+    const schema = old.wasmSchema;
+    const runtime = NativeRuntimeAdapter.fromDb(
+      NapiDb.openMemory(encodeSchema(schema), openConfig(node, author, 1, true)) as never,
+      schema,
+      node,
+      author,
+      1,
+      true,
+    );
+    runtimes.push(runtime);
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event), { includeHandled: true });
+    const inserted = runtime.insert(
+      "todos",
+      { title: { type: "Text", value: "x".repeat(70 * 1024) } },
+      JSON.stringify({ issuer: "https://issuer.example", user_id: ALICE_ID }),
+    );
+    const wait = runtime.waitForTransaction(await committedTxId(inserted), "global");
+    const reported = expect(wait).rejects.toMatchObject({ code: "protocol" });
+    runtime.connect(
+      webSocketUrl(serverUrl, appId),
+      JSON.stringify({ backend_secret: server.backendSecret, bundle }),
+    );
+    await reported;
+
+    await waitFor(
+      async () => (events.length > 0 ? events : undefined),
+      "the refusal did not reach the includeHandled listener",
+      10_000,
+    );
+    expect(events).toMatchObject([{ code: "protocol", handled: true }]);
+  }, 30_000);
+
+  it("tells onMutationError of a refusal whose global wait ended first", async () => {
+    globalThis.WebSocket ??= WebSocket as unknown as typeof globalThis.WebSocket;
+    const { runtime, insertAsAlice } = await refusingServerRuntime(
+      "core-napi-late-refusal",
+      "00000000-0000-0000-0000-00000000d008",
+    );
+    const events: MutationErrorEvent[] = [];
+    runtime.onMutationError((event) => events.push(event));
+
+    const inserted = insertAsAlice("refused row nobody waits for any more");
+    const transactionId = await committedTxId(inserted);
+    const control = new AbortController();
+    const wait = runtime.waitForTransaction(transactionId, "global", { signal: control.signal });
+    control.abort(new Error("stopped waiting"));
+    await expect(wait).rejects.toThrow("stopped waiting");
+
+    const [event] = await waitFor(
+      async () => (events.length > 0 ? events : undefined),
+      "the late refusal did not reach onMutationError",
+      10_000,
+    );
+    expect(event).toMatchObject({
+      code: "permission_denied",
+      handled: false,
+      rows: [{ table: "todos", id: inserted.id }],
+      transaction: { transactionId },
+    });
   }, 15_000);
 
   it("admits concurrent reads and cancels a subscription before callback admission", async () => {

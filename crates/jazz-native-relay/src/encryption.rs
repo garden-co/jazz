@@ -83,6 +83,13 @@ pub(crate) struct Built {
     pub add_creator_as_member: bool,
 }
 
+/// The hooks of a UI peer attached without a device.
 pub(crate) fn keyless(declarations: Declarations) -> Rc<dyn jazz::e2ee::E2eeHooks> {
     jazz_e2ee_client::KeylessHooks::hooks(declarations)
+}
+
+/// The hooks of the relay's own store, which asks the devices attached to it
+/// before a sealed write goes to the server (`E2EE_PROTOCOL.md` §5.4).
+pub(crate) fn relay(declarations: Declarations) -> Rc<dyn jazz::e2ee::E2eeHooks> {
+    jazz_e2ee_client::KeylessHooks::relay(declarations)
 }
