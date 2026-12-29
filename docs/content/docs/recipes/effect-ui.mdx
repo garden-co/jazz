@@ -132,8 +132,10 @@ Layer.launch(Main).pipe(Effect.runFork);
 ```
 
 - `sessionState(toMessage)` is a Subscription of the session's state, a `JazzSessionState` Schema value:
-  `Starting`, `Ready` (with `accountId`), `SignedOut`, `Transitioning`, `Failed` or `Closed`. Render each
-  screen from it in the root component.
+  `Starting`, `Ready` (with `accountId`), `SignedOut`, `SigningOut`, `Transitioning`, `Failed` or
+  `Closed`. Render each screen from it in the root component. `SigningOut` follows an offline sign-out:
+  the user is signed out, but nobody else can sign in on this page until their last writes have
+  uploaded.
 - `JazzSession.jazz` is a Layer that provides `Jazz` for the account that is signed in. The session
   replaces its database when the user changes, so provide the layer to a component keyed on the account.
   A new account then mounts a new instance, with a new `Jazz`:

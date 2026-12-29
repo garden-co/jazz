@@ -114,7 +114,8 @@ from `jazz-tools/client`, without a `client` loader.
       const { status, error } = session.getSnapshot();
       if (status === "starting" || status === "transitioning") showLoading();
       else if (status === "error") showError(error, () => void session.retry());
-      else if (status === "signed-out") showSignIn();
+      // "signing-out": signed out offline, with the last writes still to upload.
+      else if (status === "signed-out" || status === "signing-out") showSignIn();
       else if (status === "ready") showApp(session.db);
     };
     session.subscribe(render);

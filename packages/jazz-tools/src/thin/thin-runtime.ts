@@ -1528,9 +1528,16 @@ export class ThinRuntime implements Runtime {
     if (transaction.lost) return Promise.reject(new ThinTransactionLostError(id));
     // A staged write the server refused outright fails the commit; one its
     // row's state refused is the commit's own rejection, from the server.
+    let committing!: Promise<void>;
     const committed = Promise.all(transaction.requests).then(
-      () => this.write(this.admit({ type: "commit", transaction: id }), transaction.rows),
+      () => {
+        // From here it counts as the write it becomes.
+        this.committing.delete(committing);
+        return this.write(this.admit({ type: "commit", transaction: id }), transaction.rows);
+      },
       (error: unknown) => {
+        this.committing.delete(committing);
+        this.notifySyncStatus();
         void this.request(this.admit({ type: "rollback", transaction: id })).catch(() => undefined);
         throw error;
       },
@@ -1538,18 +1545,21 @@ export class ThinRuntime implements Runtime {
     // Until its staged requests are answered the commit is not a write yet:
     // `waitForPendingWrites` (the local-first upgrade's drain, a shutdown
     // that waits for sync) waits for it here, or it would close this runtime
-    // under a commit the app already made.
-    const committing = committed.then(
+    // under a commit the app already made. The sync status counts it too.
+    committing = committed.then(
       () => undefined,
       () => undefined,
     );
-    this.committing.add(committing);
-    void committing.finally(() => this.committing.delete(committing));
+    this.committing.set(committing, Date.now());
+    this.notifySyncStatus();
     return committed;
   }
 
-  /** Commits whose staged requests are still being answered (see {@link commitTransaction}). */
-  private readonly committing = new Set<Promise<void>>();
+  /**
+   * Commits whose staged requests are still being answered (see
+   * {@link commitTransaction}), and when the app made them.
+   */
+  private readonly committing = new Map<Promise<void>, number>();
 
   async rollbackTransaction(id: OpenTransactionId): Promise<boolean> {
     const transaction = this.transactions.get(id);
@@ -1688,9 +1698,9 @@ export class ThinRuntime implements Runtime {
     if (this.writtenRowsReader === read) this.writtenRowsReader = undefined;
   }
 
-  /** How many writes still wait for the server's answer. */
+  /** How many writes still wait for the server's answer, a transaction being committed included. */
   pendingUploadCount(): number {
-    return this.unanswered;
+    return this.unanswered + this.committing.size;
   }
 
   /** The writes waiting for the server's answer, and what it rejected, for the sync status. */
@@ -1701,8 +1711,10 @@ export class ThinRuntime implements Runtime {
       if (oldestPendingAt === null || write.madeAt < oldestPendingAt)
         oldestPendingAt = write.madeAt;
     }
+    for (const madeAt of this.committing.values())
+      if (oldestPendingAt === null || madeAt < oldestPendingAt) oldestPendingAt = madeAt;
     return {
-      pending: this.unanswered,
+      pending: this.pendingUploadCount(),
       oldestPendingAt,
       rejected: this.rejected,
       lastRejection: this.lastRejection,
@@ -1761,27 +1773,29 @@ export class ThinRuntime implements Runtime {
         while (!streams.aborted && this.streamsInFlight.size > 0)
           await Promise.race([Promise.all(this.streamsInFlight), ended]);
       }
-      // A commit made before this wait becomes a write once its staged
-      // requests are answered: it counts as made so far.
-      if (this.committing.size > 0) await Promise.all([...this.committing]);
-      // Only writes still waiting for their answer, like a local-first client:
-      // a rejection the app already had doesn't fail every later wait.
-      const dones = [...this.writes.values()]
-        .filter((write) => !write.answered)
-        .map((write) => write.done);
-      // Waiting for sync fails on the server's rejection. A write whose
-      // connection ended unanswered is not rejected, and the shutdown drain
-      // only waits for every write to be answered.
-      const settled: Promise<unknown> = options.throughOutage
-        ? Promise.all(
+      const settled = (async () => {
+        // A commit made before this wait becomes a write once its staged
+        // requests are answered: it counts as made so far.
+        if (this.committing.size > 0) await Promise.all([...this.committing.keys()]);
+        // Only writes still waiting for their answer, like a local-first client:
+        // a rejection the app already had doesn't fail every later wait.
+        const dones = [...this.writes.values()]
+          .filter((write) => !write.answered)
+          .map((write) => write.done);
+        // Waiting for sync fails on the server's rejection. A write whose
+        // connection ended unanswered is not rejected, and the shutdown drain
+        // only waits for every write to be answered.
+        if (options.throughOutage)
+          await Promise.all(
             dones.map((done) =>
               done.catch((error: unknown) => {
                 if (error instanceof ThinRemoteError) throw error;
               }),
             ),
-          )
-        : Promise.allSettled(dones);
-      if (options.throughOutage || dones.length === 0) return void (await settled);
+          );
+        else await Promise.allSettled(dones);
+      })();
+      if (options.throughOutage) return void (await settled);
       // The upgrade's drain (`inFlightStreams`) runs beside the app, which
       // may still renew a refused credential: it waits through a refusal
       // until the app shuts down (the signal aborts).

@@ -35,6 +35,8 @@ export const PlannerMessage = UiSchema.TaggedEnum({
   FailedWrite: { error: Schema.Union([JazzError, JazzWriteRejected]) },
   SelectedShow: { id: Schema.String },
   ClickedSignOut: {},
+  ClickedSignOutAnyway: {},
+  FailedUploadAtSignOut: {},
   FailedSignOut: { message: Schema.String },
   FailedJazz: { message: Schema.String },
 });
@@ -76,23 +78,42 @@ export class CreateShow extends Command.Service<CreateShow>()("stage-plan/Create
   );
 }
 
-/** Sign out of Better Auth, then Jazz follows the backend's answer. */
+class JazzSignOutFailed extends Schema.TaggedError<JazzSignOutFailed>()("JazzSignOutFailed", {
+  message: Schema.String,
+}) {}
+
+/**
+ * Sign out of Better Auth, then Jazz follows the backend's answer. The last
+ * changes upload first: they need the login, and this thin client keeps them
+ * only in memory. `anyway` gives up the ones that can't.
+ */
 export class SignOut extends Command.Service<SignOut>()("stage-plan/SignOut", {
-  args: {},
+  args: { anyway: Schema.Boolean },
   success: Schema.Union([PlannerMessage, Component.Noop]),
 }) {
   static readonly layer = this.toLayer(
     Effect.gen(function* () {
       const auth = yield* Auth;
-      const session = yield* JazzSession;
-      return () =>
-        auth.signOut.pipe(
-          Effect.andThen(session.refresh),
-          Effect.match({
-            onSuccess: () => Component.noop,
-            onFailure: (error) => PlannerMessage.FailedSignOut({ message: error.message }),
-          }),
-        );
+      const jazz = yield* Jazz;
+      const { refresh, session } = yield* JazzSession;
+      const outcome = Effect.match({
+        onSuccess: () => Component.noop,
+        onFailure: (error: { readonly message: string }) =>
+          PlannerMessage.FailedSignOut({ message: error.message }),
+      });
+      const discard = Effect.tryPromise({
+        try: () => session.signOut({ discardUnsynced: true }),
+        catch: (cause) => new JazzSignOutFailed({ message: String(cause) }),
+      });
+      return ({ anyway }) =>
+        anyway
+          ? auth.signOut.pipe(Effect.andThen(discard), outcome)
+          : jazz.waitForSync({ timeoutMs: 5_000 }).pipe(
+              Effect.matchEffect({
+                onSuccess: () => auth.signOut.pipe(Effect.andThen(refresh), outcome),
+                onFailure: () => Effect.succeed(PlannerMessage.FailedUploadAtSignOut()),
+              }),
+            );
     }),
   );
 }
@@ -108,6 +129,8 @@ const PlannerView = Html.component({
     profileName: Schema.String,
     showForm: ShowForm,
     error: Schema.optionalKey(Schema.String),
+    /** `saving`: uploading the last changes first. `unsaved`: they couldn't. */
+    signOut: Schema.Literals(["idle", "saving", "unsaved"]),
   }),
   message: PlannerMessage,
 }).make({
@@ -116,6 +139,7 @@ const PlannerView = Html.component({
     shows: [],
     profileName: "",
     showForm: emptyShowForm,
+    signOut: "idle" as const,
   }),
   subscriptions: ({ props }) => [
     liveQuery("profile", props.account, {
@@ -154,8 +178,14 @@ const PlannerView = Html.component({
     CompletedWrite: ($) => $.model,
     FailedWrite: ($, { error }) => $.set({ ...$.model, error: error.message }),
     SelectedShow: ($, { id }) => $.set({ ...$.model, selectedId: id }),
-    ClickedSignOut: ($) => $.run(SignOut.make({})),
-    FailedSignOut: ($, { message }) => $.set({ ...$.model, error: message }),
+    ClickedSignOut: ($) =>
+      $.model.signOut === "saving"
+        ? $.model
+        : $.evolve({ signOut: () => "saving" as const }).run(SignOut.make({ anyway: false })),
+    ClickedSignOutAnyway: ($) => $.run(SignOut.make({ anyway: true })),
+    FailedUploadAtSignOut: ($) => $.evolve({ signOut: () => "unsaved" as const }),
+    FailedSignOut: ($, { message }) =>
+      $.set({ ...$.model, error: message, signOut: "idle" as const }),
     FailedJazz: ($, { message }) => $.set({ ...$.model, error: message }),
   },
   view: (h, model) => {
@@ -232,22 +262,32 @@ const PlannerView = Html.component({
             ),
         }),
     });
-    return h.main
-      .class("shell")
-      .children(
-        h.header
-          .class("top")
+    return h.main.class("shell").children(
+      h.header.class("top").children(
+        h.h1.children("StagePlan"),
+        h.button
+          .attr("type", "button")
+          .class("ghost")
+          .on("click", PlannerMessage.ClickedSignOut())
+          .children(model.signOut === "saving" ? "Saving your changes…" : "Sign out"),
+      ),
+      model.signOut === "unsaved" &&
+        h.div
+          .class("error")
+          .attr("role", "alert")
           .children(
-            h.h1.children("StagePlan"),
+            h.p.children(
+              "Your last changes aren't saved yet, so you're still signed in. Try again once you're back online, or sign out and lose them.",
+            ),
             h.button
               .attr("type", "button")
               .class("ghost")
-              .on("click", PlannerMessage.ClickedSignOut())
-              .children("Sign out"),
+              .on("click", PlannerMessage.ClickedSignOutAnyway())
+              .children("Sign out anyway"),
           ),
-        model.error !== undefined && h.p.class("error").attr("role", "alert").children(model.error),
-        h.div.class("shell-body").children(body),
-      );
+      model.error !== undefined && h.p.class("error").attr("role", "alert").children(model.error),
+      h.div.class("shell-body").children(body),
+    );
   },
 });
 

@@ -217,6 +217,7 @@ describe("Vue JazzProvider", () => {
     app.unmount();
     await flush();
   });
+  // Unknown: the client's teardown fails. Graceful: the server is out of reach.
   it.each(["unknown", "graceful"] as const)(
     "detaches consumers before a %s sign-out failure, then signs out",
     async (failure) => {
@@ -244,11 +245,14 @@ describe("Vue JazzProvider", () => {
       await flush();
       const logged = vi.spyOn(console, "error").mockImplementation(() => {});
       if (failure === "graceful") {
-        // The client couldn't sync but still works: ready, with the error.
-        await expect(auth.signOut()).rejects.toThrow();
+        // Offline: signed out here, with the last writes still to upload.
+        await auth.signOut();
         await flush();
-        expect(auth.snapshot.value.status).toBe("ready");
+        expect(auth.snapshot.value.status).toBe("signing-out");
         expect(auth.snapshot.value.error?.message).toContain("could not synchronize");
+        expect(node.textContent).toBe("signed out");
+        expect(events).toContain("child-cleanup");
+        // The server is back.
         await auth.retry();
       } else {
         // The user asked to leave and teardown began: signed out, logged.
@@ -256,6 +260,8 @@ describe("Vue JazzProvider", () => {
       }
       logged.mockRestore();
       await flush();
+      expect(auth.snapshot.value.status).toBe("signed-out");
+      expect(auth.snapshot.value.error).toBeUndefined();
       expect(events.indexOf("child-cleanup")).toBeLessThan(events.indexOf("shutdown"));
       expect(node.textContent).toBe("signed out");
       app.unmount();

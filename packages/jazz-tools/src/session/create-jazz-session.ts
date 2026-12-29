@@ -30,6 +30,7 @@ import {
 } from "../runtime/local-first-upgrade.js";
 import {
   createJazzSessionOwner,
+  DiscardedDeviceAccountError,
   notifyJazzSessionClientChanged,
   replaceJazzSessionClient,
 } from "./state.js";
@@ -56,7 +57,10 @@ import {
 } from "./follow-user.js";
 import {
   holdReplicaStore,
+  pendingDiscardLedger,
+  releaseHoldOnShutdown,
   replicaLedger,
+  wipeAccountStoreNow,
   replicaLifecycle,
   type ReplicaLifecycle,
 } from "./replica-ledger.js";
@@ -365,6 +369,17 @@ export async function openBrowserSessionCore(
     }
     return "deleted" as const;
   };
+  // `signOut({ discardUnsynced })` wipes by account, under the store's lock,
+  // its encryption keys included.
+  const discards = loadLocalFirst
+    ? {
+        deleteSignedOutStore: (
+          account: string,
+          finishing?: { wanted(): boolean; forget(): Promise<void> },
+        ) => wipeAccountStoreNow(registry, account, deleteStore, undefined, finishing),
+        pendingDiscards: pendingDiscardLedger(registry),
+      }
+    : {};
   // The lifecycle of this device's per-account stores (see `replicaLifecycle`).
   const replicas = wipesOnSignOut && loadLocalFirst ? openReplicaLifecycle() : undefined;
   function openReplicaLifecycle() {
@@ -411,14 +426,7 @@ export async function openBrowserSessionCore(
         await release();
         throw error;
       }
-      const shutdown = client.shutdown.bind(client);
-      client.shutdown = async (options) => {
-        try {
-          await shutdown(options);
-        } finally {
-          await release();
-        }
-      };
+      releaseHoldOnShutdown(client, release);
       return client;
     } finally {
       opening.delete(account.id);
@@ -455,6 +463,7 @@ export async function openBrowserSessionCore(
       accounts,
       initial: "local-first",
       clearOnSignOut: wipesOnSignOut,
+      ...discards,
       wipeSignedOut: replicas ? wipeSignedOut : undefined,
       openClient: (account) =>
         keepsDataOnDevice
@@ -565,6 +574,7 @@ export async function openBrowserSessionCore(
     accounts,
     initial: coreInitial(initial),
     clearOnSignOut: wipesOnSignOut,
+    ...discards,
     ...(replicas
       ? {
           wipeSignedOut,
@@ -713,6 +723,15 @@ function upgradeInBackground(session: BrowserJazzSession, loader: LocalFirstLoad
     void afterPageLoad().then(() => {
       if (session.getSnapshot().client !== client) return;
       return client.db.upgradeToLocalFirst(loader).catch((error: unknown) => {
+        // Another tab discarded this device account as it upgraded: the
+        // session signed out (its snapshot says why), nothing stays thin.
+        if (error instanceof DiscardedDeviceAccountError) {
+          console.warn(
+            "Jazz signed out: another tab discarded this device account (signOut({ discardUnsynced })) while it upgraded to local-first.",
+            error,
+          );
+          return;
+        }
         if (session.getSnapshot().client !== client) return;
         console.warn(
           localFirstUnavailableWarning(
