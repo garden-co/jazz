@@ -583,8 +583,8 @@ fn blood_writes_check_floats() {
         "    if row.maybe_scores is .Some(value) { for item in value { jazzapp.finite(item, \"samples.maybeScores\")? } }\n",
         "    if patch.score is .Some(value) { jazzapp.finite(value, \"samples.score\")? }\n",
         "    if patch.scores is .Some(value) { for item in value { jazzapp.finite(item, \"samples.scores\")? } }\n",
-        "    if patch.maybe_score is .Some(.Some(value)) { jazzapp.finite(value, \"samples.maybeScore\")? }\n",
-        "    if patch.maybe_scores is .Some(.Some(value)) { for item in value { jazzapp.finite(item, \"samples.maybeScores\")? } }\n",
+        "    if patch.maybe_score is .Set(value) { jazzapp.finite(value, \"samples.maybeScore\")? }\n",
+        "    if patch.maybe_scores is .Set(value) { for item in value { jazzapp.finite(item, \"samples.maybeScores\")? } }\n",
     ] {
         assert!(generated.contains(expected), "{expected:?} in\n{generated}");
     }

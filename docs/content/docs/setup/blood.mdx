@@ -94,6 +94,10 @@ Leave `src` at its default in `package.blood` so Blood sees `jazz_app.blood` bes
 - `jazzapp.todos`, with `query()`, `insert`, `update`, `delete` and a function for each column, such
   as `jazzapp.todos.done()`. Each enum column has an enum type.
 
+For a nullable patch field, `.Unchanged` keeps the stored value, `.Clear` writes null and
+`.Set(value)` writes a value. A nullable insert field with a default uses the same choices, with
+`.Unchanged` selecting the default. Other nullable insert fields take `.None` or `.Some(value)`.
+
 In Blood, JSON `null` written to a nullable JSON column reads back as no value and clears the column
 in a patch, but Blood keeps `null` inside objects and arrays.
 

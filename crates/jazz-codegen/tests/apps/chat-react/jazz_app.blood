@@ -71,7 +71,7 @@ pub struct NewCanvas {
     @std.Json(rename: "chatId") pub chat_id: str
 }
 
-/// Changes to a row of `canvases`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `canvases`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct CanvasPatch {
     @std.Json(rename: "chatId", omit_empty) pub chat_id: Option<str> = .None
@@ -94,12 +94,12 @@ pub struct NewChatMember {
     @std.Json(rename: "joinCode", omit_empty) pub join_code: Option<str> = .None
 }
 
-/// Changes to a row of `chatMembers`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `chatMembers`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct ChatMemberPatch {
     @std.Json(rename: "chatId", omit_empty) pub chat_id: Option<str> = .None
     @std.Json(rename: "userId", omit_empty) pub user_id: Option<str> = .None
-    @std.Json(rename: "joinCode", omit_empty) pub join_code: Option<Option<str>> = .None
+    @std.Json(rename: "joinCode", omit_empty) pub join_code: std.FieldPatch<str> = .Unchanged
 }
 
 /// A row of `chats`.
@@ -119,12 +119,12 @@ pub struct NewChat {
     @std.Json(rename: "joinCode", omit_empty) pub join_code: Option<str> = .None
 }
 
-/// Changes to a row of `chats`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `chats`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct ChatPatch {
-    @std.Json(omit_empty) pub name: Option<Option<str>> = .None
+    @std.Json(omit_empty) pub name: std.FieldPatch<str> = .Unchanged
     @std.Json(rename: "isPublic", omit_empty) pub is_public: Option<bool> = .None
-    @std.Json(rename: "joinCode", omit_empty) pub join_code: Option<Option<str>> = .None
+    @std.Json(rename: "joinCode", omit_empty) pub join_code: std.FieldPatch<str> = .Unchanged
 }
 
 /// A row of `messages`.
@@ -144,7 +144,7 @@ pub struct NewMessage {
     @std.Json(rename: "senderId") pub sender_id: str
 }
 
-/// Changes to a row of `messages`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `messages`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct MessagePatch {
     @std.Json(rename: "chatId", omit_empty) pub chat_id: Option<str> = .None
@@ -169,12 +169,12 @@ pub struct NewProfile {
     @std.Json(omit_empty) pub avatar: Option<str> = .None
 }
 
-/// Changes to a row of `profiles`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `profiles`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct ProfilePatch {
     @std.Json(rename: "userId", omit_empty) pub user_id: Option<str> = .None
     @std.Json(omit_empty) pub name: Option<str> = .None
-    @std.Json(omit_empty) pub avatar: Option<Option<str>> = .None
+    @std.Json(omit_empty) pub avatar: std.FieldPatch<str> = .Unchanged
 }
 
 /// A row of `reactions`.
@@ -194,7 +194,7 @@ pub struct NewReaction {
     pub emoji: str
 }
 
-/// Changes to a row of `reactions`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `reactions`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct ReactionPatch {
     @std.Json(rename: "messageId", omit_empty) pub message_id: Option<str> = .None
@@ -221,7 +221,7 @@ pub struct NewStroke {
     @std.Json(rename: "pointsJson") pub points_json: str
 }
 
-/// Changes to a row of `strokes`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `strokes`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct StrokePatch {
     @std.Json(rename: "canvasId", omit_empty) pub canvas_id: Option<str> = .None

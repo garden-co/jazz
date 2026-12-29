@@ -36,7 +36,7 @@ fn run() needs { jazz.Native } fails { jazz.Error } {
 
     let full = sample("full")?
     full.level = .Some(.InProgress)
-    full.note = .Some(.None)
+    full.note = .Clear
     full.maybe_score = .Some(-0.25)
     let b = jazzapp.samples.insert(db, full)?
     check(b.level == .InProgress && b.note is .None, "insert: an enum, and null over a default")?
@@ -44,7 +44,12 @@ fn run() needs { jazz.Native } fails { jazz.Error } {
     let found = db.all(jazzapp.samples.query().filter(jazzapp.samples.level().eq(.InProgress)))?
     check(found.len() == 1 && found[0].id == b.id, "query: by enum")?
 
-    jazzapp.samples.update(db, b.id, jazzapp.SamplePatch { body: .Some("changed"), maybe_score: .Some(.None), note: .Some(.Some("hi")) })?
+    let patch = jazzapp.SamplePatch { body: .Some("changed"), maybe_score: .Clear, note: .Set("hi") }
+    let replay = try { std.json.decode<jazzapp.SamplePatch>(std.json.encode(patch))? } catch {
+        e => fail jazz.Error { kind: .Decode, message: e.format() }
+    }
+    check(replay.maybe_score is .Clear && replay.note is .Set("hi") && replay.maybe_count is .Unchanged, "patch round trip: clear, set and keep")?
+    jazzapp.samples.update(db, b.id, replay)?
     let c = one(db, b.id)?
     check(c.body == "changed" && c.note is .Some("hi"), "update: set")?
     check(c.maybe_score is .None, "update: clear")?

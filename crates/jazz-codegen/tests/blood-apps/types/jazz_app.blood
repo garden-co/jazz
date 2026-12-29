@@ -89,12 +89,12 @@ pub struct NewOption {
     @std.Json(omit_empty) pub limit: std.Option<i32> = .None
 }
 
-/// Changes to a row of `options`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `options`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct OptionPatch {
     @std.Json(omit_empty) pub name: std.Option<str> = .None
     @std.Json(omit_empty) pub values: std.Option<Vec<str>> = .None
-    @std.Json(omit_empty) pub limit: std.Option<std.Option<i32>> = .None
+    @std.Json(omit_empty) pub limit: std.FieldPatch<i32> = .Unchanged
 }
 
 /// A row of `samples`.
@@ -143,10 +143,10 @@ pub struct NewSample {
     @std.Json(rename: "maybeExtra", omit_empty) pub maybe_extra: std.Option<jazz.Json> = .None
     @std.Json(rename: "maybeScore", omit_empty) pub maybe_score: std.Option<f64> = .None
     @std.Json(rename: "maybeScores", omit_empty) pub maybe_scores: std.Option<Vec<f64>> = .None
-    @std.Json(omit_empty) pub note: std.Option<std.Option<str>> = .None
+    @std.Json(omit_empty) pub note: std.FieldPatch<str> = .Unchanged
 }
 
-/// Changes to a row of `samples`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `samples`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct SamplePatch {
     @std.Json(omit_empty) pub body: std.Option<str> = .None
@@ -159,15 +159,15 @@ pub struct SamplePatch {
     @std.Json(omit_empty) pub scores: std.Option<Vec<f64>> = .None
     @std.Json(omit_empty) pub levels: std.Option<Vec<jazzapp.SampleLevels>> = .None
     @std.Json(rename: "match", omit_empty) pub r#match: std.Option<bool> = .None
-    @std.Json(rename: "ownerId", omit_empty) pub owner_id: std.Option<std.Option<str>> = .None
-    @std.Json(rename: "maybeLevel", omit_empty) pub maybe_level: std.Option<std.Option<jazzapp.SampleMaybeLevel>> = .None
-    @std.Json(rename: "maybeCount", omit_empty) pub maybe_count: std.Option<std.Option<jazz.BigInt>> = .None
-    @std.Json(rename: "maybeAt", omit_empty) pub maybe_at: std.Option<std.Option<jazz.Timestamp>> = .None
-    @std.Json(rename: "maybeData", omit_empty) pub maybe_data: std.Option<std.Option<jazz.Bytes>> = .None
-    @std.Json(rename: "maybeExtra", omit_empty) pub maybe_extra: std.Option<std.Option<jazz.Json>> = .None
-    @std.Json(rename: "maybeScore", omit_empty) pub maybe_score: std.Option<std.Option<f64>> = .None
-    @std.Json(rename: "maybeScores", omit_empty) pub maybe_scores: std.Option<std.Option<Vec<f64>>> = .None
-    @std.Json(omit_empty) pub note: std.Option<std.Option<str>> = .None
+    @std.Json(rename: "ownerId", omit_empty) pub owner_id: std.FieldPatch<str> = .Unchanged
+    @std.Json(rename: "maybeLevel", omit_empty) pub maybe_level: std.FieldPatch<jazzapp.SampleMaybeLevel> = .Unchanged
+    @std.Json(rename: "maybeCount", omit_empty) pub maybe_count: std.FieldPatch<jazz.BigInt> = .Unchanged
+    @std.Json(rename: "maybeAt", omit_empty) pub maybe_at: std.FieldPatch<jazz.Timestamp> = .Unchanged
+    @std.Json(rename: "maybeData", omit_empty) pub maybe_data: std.FieldPatch<jazz.Bytes> = .Unchanged
+    @std.Json(rename: "maybeExtra", omit_empty) pub maybe_extra: std.FieldPatch<jazz.Json> = .Unchanged
+    @std.Json(rename: "maybeScore", omit_empty) pub maybe_score: std.FieldPatch<f64> = .Unchanged
+    @std.Json(rename: "maybeScores", omit_empty) pub maybe_scores: std.FieldPatch<Vec<f64>> = .Unchanged
+    @std.Json(omit_empty) pub note: std.FieldPatch<str> = .Unchanged
 }
 
 /// The table `options`: its columns, to filter and sort by, and its reads and writes.
@@ -236,8 +236,8 @@ pub fn insert<S: jazz.Target + ?Discard>(on: S, row: jazzapp.NewSample) -> jazza
 pub fn update<S: jazz.Target + ?Discard>(on: S, id: str, patch: jazzapp.SamplePatch) needs { jazz.Native } fails { jazz.Error } {
     if patch.score is .Some(value) { jazzapp.finite(value, "samples.score")? }
     if patch.scores is .Some(value) { for item in value { jazzapp.finite(item, "samples.scores")? } }
-    if patch.maybe_score is .Some(.Some(value)) { jazzapp.finite(value, "samples.maybeScore")? }
-    if patch.maybe_scores is .Some(.Some(value)) { for item in value { jazzapp.finite(item, "samples.maybeScores")? } }
+    if patch.maybe_score is .Set(value) { jazzapp.finite(value, "samples.maybeScore")? }
+    if patch.maybe_scores is .Set(value) { for item in value { jazzapp.finite(item, "samples.maybeScores")? } }
     jazz.update(on, "samples", id, patch)?
 }
 

@@ -15,6 +15,10 @@ Apps use it through typed bindings: `npx jazz-tools generate` writes `jazz_app.b
 app's `schema.ts`. [`example/`](example) is a small to-do app built that way, and
 [the setup page](../../docs/content/docs/setup/blood.mdx) explains it step by step.
 
+For a nullable patch field, `.Unchanged` keeps the stored value, `.Clear` writes null and
+`.Set(value)` writes a value. A nullable insert field with a default uses the same choices, with
+`.Unchanged` selecting the default. Other nullable insert fields take `.None` or `.Some(value)`.
+
 ## What a user must know
 
 - **One `Db` belongs to one task.** It can't be handed to a forked task, and it must be

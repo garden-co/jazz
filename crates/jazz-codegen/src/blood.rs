@@ -461,13 +461,9 @@ impl<'a> Writer<'a> {
              @derive(std.Json)\npub struct New{row} {{"
         );
         for f in &table.fields {
-            let mut ty = self.blood_type(f.ty, &f.enumeration);
-            // Null and the default are different things to ask for.
-            if f.nullable && f.default {
-                ty = self.option(&ty);
-            }
+            let ty = self.blood_type(f.ty, &f.enumeration);
             if f.nullable || f.default {
-                self.optional(f, &ty, out);
+                self.optional(f, &ty, f.nullable && f.default, out);
             } else {
                 let attribute = json_attribute(f.name, &f.ident, false);
                 let _ = writeln!(out, "    {attribute}pub {}: {ty}", f.ident);
@@ -475,27 +471,28 @@ impl<'a> Writer<'a> {
         }
         let _ = writeln!(
             out,
-            "}}\n\n/// Changes to a row of `{name}`. A field left out keeps its value, and `.Some(.None)` sets it to null.\n\
+            "}}\n\n/// Changes to a row of `{name}`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.\n\
              @derive(std.Json)\npub struct {row}Patch {{"
         );
         for f in &table.fields {
-            let mut ty = self.blood_type(f.ty, &f.enumeration);
-            if f.nullable {
-                ty = self.option(&ty);
-            }
-            self.optional(f, &ty, out);
+            let ty = self.blood_type(f.ty, &f.enumeration);
+            self.optional(f, &ty, f.nullable, out);
         }
         out.push_str("}\n");
     }
 
     /// A field that isn't written when it is left out.
-    fn optional(&self, f: &Field, ty: &str, out: &mut String) {
+    fn optional(&self, f: &Field, ty: &str, can_clear: bool, out: &mut String) {
+        let (ty, default) = if can_clear {
+            (format!("std.FieldPatch<{ty}>"), ".Unchanged")
+        } else {
+            (self.option(ty), ".None")
+        };
         let _ = writeln!(
             out,
-            "    {}pub {}: {} = .None",
+            "    {}pub {}: {ty} = {default}",
             json_attribute(f.name, &f.ident, true),
-            f.ident,
-            self.option(ty)
+            f.ident
         );
     }
 
@@ -528,19 +525,21 @@ impl<'a> Writer<'a> {
 
         let target = format!("jazz.Target + ?{}", self.builtin("Discard"));
         let clauses = "needs { jazz.Native } fails { jazz.Error }";
-        let checks = |of: &str, optional: fn(&Field) -> usize| {
+        let checks = |of: &str, patch: bool| {
             let mut checks = String::new();
             for f in table.fields.iter().filter(|f| holds_floats(f.ty)) {
                 let column = blood_string(&format!("{name}.{}", f.name));
                 let place = format!("{of}.{}", f.ident);
-                let check = match optional(f) {
-                    0 => check_finite(f.ty, &place, &column),
-                    options => format!(
-                        "if {place} is {}value{} {{ {} }}",
-                        ".Some(".repeat(options),
-                        ")".repeat(options),
-                        check_finite(f.ty, "value", &column)
-                    ),
+                let check = if patch || f.default || f.nullable {
+                    let variant = if f.nullable && (patch || f.default) {
+                        "Set"
+                    } else {
+                        "Some"
+                    };
+                    let body = check_finite(f.ty, "value", &column);
+                    format!("if {place} is .{variant}(value) {{ {body} }}")
+                } else {
+                    check_finite(f.ty, &place, &column)
                 };
                 let _ = writeln!(checks, "    {check}");
             }
@@ -551,14 +550,14 @@ impl<'a> Writer<'a> {
             "\n/// Stores a new row of `{name}` and returns it, with its id.\n\
              pub fn insert<S: {target}>(on: S, row: jazzapp.New{row}) -> jazzapp.{row} {clauses} {{\n\
              {}    jazz.insert(on, {table_name}, row)?\n}}",
-            checks("row", |f| usize::from(f.nullable) + usize::from(f.default))
+            checks("row", false)
         );
         let _ = writeln!(
             out,
             "\n/// Changes the fields `patch` sets of the row of `{name}` with `id`.\n\
              pub fn update<S: {target}>(on: S, id: str, patch: jazzapp.{row}Patch) {clauses} {{\n\
              {}    jazz.update(on, {table_name}, id, patch)?\n}}",
-            checks("patch", |f| 1 + usize::from(f.nullable))
+            checks("patch", true)
         );
         let _ = writeln!(
             out,

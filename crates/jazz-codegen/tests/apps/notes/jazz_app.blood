@@ -65,7 +65,7 @@ pub struct NewFolder {
     pub name: str
 }
 
-/// Changes to a row of `folders`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `folders`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct FolderPatch {
     @std.Json(omit_empty) pub name: Option<str> = .None
@@ -88,12 +88,12 @@ pub struct NewNote {
     @std.Json(rename: "folderId", omit_empty) pub folder_id: Option<str> = .None
 }
 
-/// Changes to a row of `notes`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `notes`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct NotePatch {
     @std.Json(omit_empty) pub body: Option<str> = .None
     @std.Json(omit_empty) pub pinned: Option<bool> = .None
-    @std.Json(rename: "folderId", omit_empty) pub folder_id: Option<Option<str>> = .None
+    @std.Json(rename: "folderId", omit_empty) pub folder_id: std.FieldPatch<str> = .Unchanged
 }
 
 /// The table `folders`: its columns, to filter and sort by, and its reads and writes.

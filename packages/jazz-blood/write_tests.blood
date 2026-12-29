@@ -1,12 +1,12 @@
 /// Writes through row types shaped like the generated ones.
 namespace jazz
 
-/// A column left out of the patch keeps its value; `.Some(.None)` sets it to null.
+/// A column left out of the patch keeps its value; `.Clear` sets it to null.
 @derive(std.Json)
 struct TaskPatch {
     @std.Json(omit_empty) title: Option<str> = .None
     @std.Json(omit_empty) done: Option<bool> = .None
-    @std.Json(omit_empty) note: Option<Option<str>> = .None
+    @std.Json(omit_empty) note: std.FieldPatch<str> = .Unchanged
 }
 
 /// The only row with this id.
@@ -42,10 +42,10 @@ test "a patch keeps, sets null or sets a value" {
         assert kept.title == "milk"
         assert kept.note is .Some("oat")
 
-        update(db, "todos", made.id, TaskPatch { note: .Some(.None) })?
+        update(db, "todos", made.id, TaskPatch { note: .Clear })?
         assert task(db, made.id)?.note is .None
 
-        update(db, "todos", made.id, TaskPatch { note: .Some(.Some("soy")), title: .Some("drink") })?
+        update(db, "todos", made.id, TaskPatch { note: .Set("soy"), title: .Some("drink") })?
         let set = task(db, made.id)?
         assert set.note is .Some("soy")
         assert set.title == "drink"

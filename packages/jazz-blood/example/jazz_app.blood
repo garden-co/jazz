@@ -36,7 +36,7 @@ pub struct NewTodo {
     pub done: bool
 }
 
-/// Changes to a row of `todos`. A field left out keeps its value, and `.Some(.None)` sets it to null.
+/// Changes to a row of `todos`. Leave a field out to keep it, or use `.Clear` to clear a nullable column.
 @derive(std.Json)
 pub struct TodoPatch {
     @std.Json(omit_empty) pub title: Option<str> = .None
