@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from "vitest";
+import { commands } from "vitest/browser";
 import { createJazzClient } from "../../src/session/create-jazz-session.js";
 import { startJazzClient } from "../../src/client/index.js";
 import { createDb as createLocalFirstDb } from "../../src/runtime/default-create-db.js";
@@ -241,3 +242,90 @@ it("two new tabs of one deployment both read an encrypted column once the other 
   for (const read of reads) expect(titles((await read) as { title: string }[])).toEqual(["secret"]);
   expect(tabs.every((tab) => tab.getSnapshot().localFirst)).toBe(true);
 }, 120_000);
+
+/** Counts how often a worker refused this page a connection. */
+function countRefusals(): () => number {
+  let refusals = 0;
+  const { SharedWorker } = globalThis;
+  globalThis.SharedWorker = class extends SharedWorker {
+    constructor(url: string | URL, options?: string | WorkerOptions) {
+      super(url, options);
+      this.port.addEventListener("message", ({ data }) => {
+        if (data?.type === "runtime-error") refusals += 1;
+      });
+    }
+  };
+  cleanups.push(async () => {
+    globalThis.SharedWorker = SharedWorker;
+  });
+  return () => refusals;
+}
+
+for (const count of [1, 2]) {
+  it(`${count} waiting tab(s) answer and keep every write when the other tab goes away just after they asked for the store`, async () => {
+    const { serverUrl, config } = await deployedAgain(
+      `earlier-deployment-just-asked-${count}`,
+      encryptedApp,
+      encryptedPermissions,
+    );
+    const encrypted = { ...config, encryption: { app: encryptedApp } } as never as typeof config;
+    const projectId = crypto.randomUUID();
+    const id = serverUrl;
+    await commands.encryptedSessionTab({ action: "open", id, serverUrl, guest: true });
+    cleanups.push(() => commands.encryptedSessionTab({ action: "crash", id }));
+    await commands.encryptedSessionTab({ action: "createProject", id, projectId });
+    await commands.encryptedSessionTab({ action: "tasks", id, projectId, insertTitle: "other" });
+
+    const refusals = countRefusals();
+    const tabs: Awaited<ReturnType<typeof createJazzClient>>[] = [];
+    while (tabs.length < count) {
+      if (tabs.length > 0) await halfARound();
+      const tab = await createJazzClient(encrypted);
+      cleanups.push(() => tab.close());
+      expect(isThinDb(tab.db)).toBe(true);
+      tabs.push(tab);
+    }
+    const task = (title: string) => ({ projectId, title }) as never;
+    const waited = tabs.flatMap((tab, index) => {
+      tab.db.insert(encryptedApp.tasks, task(`${index} not waited for`));
+      tab.db.insert(encryptedApp.notes, { text: `${index} note, not waited for` } as never);
+      return [
+        tab.db.insert(encryptedApp.tasks, task(`${index} waited for`)).wait({ tier: "global" }),
+        tab.db
+          .insert(encryptedApp.notes, { text: `${index} note` } as never)
+          .wait({ tier: "global" }),
+      ];
+    });
+
+    // Each tab's worker tells it at once that the store is held; its page goes
+    // on asking for about a second. The other tab goes away in between.
+    await waitForCondition(
+      async () => refusals() >= count,
+      15_000,
+      "every waiting tab should be refused",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await commands.encryptedSessionTab({ action: "crash", id });
+
+    await Promise.all(waited);
+    const all = tabs.flatMap((_, index) => [`${index} not waited for`, `${index} waited for`]);
+    const notes = tabs.flatMap((_, index) => [`${index} note`, `${index} note, not waited for`]);
+    for (const tab of tabs) {
+      const tasks = encryptedApp.tasks.where({ projectId } as never) as never;
+      await waitForCondition(
+        async () => {
+          const rows = (await tab.db.all(tasks)) as { title: string }[];
+          const plainRows = (await tab.db.all(encryptedApp.notes as never)) as { text: string }[];
+          return (
+            JSON.stringify(titles(rows)) === JSON.stringify([...all, "other"].sort()) &&
+            JSON.stringify(plainRows.map((row) => row.text).sort()) === JSON.stringify(notes.sort())
+          );
+        },
+        20_000,
+        "every tab should read every row",
+      );
+      expect(tab.getSnapshot().localFirst).toBe(true);
+    }
+    expect(await storeHolders(serverUrl)).toBe(1);
+  }, 120_000);
+}

@@ -25,6 +25,11 @@ export class BrowserPhysicalDatabaseBusyError extends Error {
   }
 }
 
+/** Whether `error` is a {@link BrowserPhysicalDatabaseBusyError}, also one a worker sent to its tab. */
+export function isBrowserPhysicalDatabaseBusyError(error: unknown): boolean {
+  return error instanceof Error && error.name === "BrowserPhysicalDatabaseBusyError";
+}
+
 export type BrowserPhysicalDatabaseEpoch = {
   readonly id: string;
   /** Resolves only once the browser has actually relinquished the Web Lock. */
