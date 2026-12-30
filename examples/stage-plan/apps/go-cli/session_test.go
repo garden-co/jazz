@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,5 +126,87 @@ func TestSessionDeviceAccounts(t *testing.T) {
 	restored := waitStatus(t, ow, jazz.SessionReady)
 	if restored.User == nil || created.User == nil || restored.User.Account != created.User.Account {
 		t.Fatalf("restored %+v, created %+v", restored.User, created.User)
+	}
+}
+
+// After LinkDeviceAccount, the session's DB writes as the linked login:
+// what the device wrote keeps the device's login, what the new DB writes
+// carries the linked one, and both are the same account's. (A plain
+// db.Link on an open app goes on writing with the device's login until it
+// reopens.)
+func TestWritesAfterASessionsLinkCarryTheLinkedLogin(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	srv := testServer(t)
+	var token atomic.Value
+	token.Store("")
+	s := openSession(t, ctx, srv, jazz.Token(func(context.Context, jazz.TokenReason) (string, error) {
+		return token.Load().(string), nil
+	}), jazz.SessionOptions{Start: jazz.StartWithDevice})
+	w, err := s.Watch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guest := waitStatus(t, w, jazz.SessionReady)
+	if guest.User == nil || guest.User.Account == "" {
+		t.Fatalf("ready without a guest: %+v", guest)
+	}
+	account := guest.User.Account
+	write := func(db *jazz.DB, name string) {
+		t.Helper()
+		if _, err := jazzapp.Shows.Insert(ctx, db, jazzapp.NewShow{
+			Name: name, Venue: "Hall", Date: "2026-12-01", Doors: "20:00", ChiefAccount: account,
+		}, jazz.WaitFor(jazz.WriteGlobal)); err != nil {
+			t.Fatalf("writing %q: %v", name, err)
+		}
+	}
+	asGuest, err := s.DB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(asGuest, "Before")
+
+	token.Store("token-carol-later")
+	if err := s.LinkDeviceAccount(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var linked jazz.SessionSnapshot
+	for linked.User == nil || linked.User.Kind != "backend" {
+		linked = waitStatus(t, w, jazz.SessionReady)
+	}
+	asCarol, err := s.DB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := asCarol.Account(ctx); err != nil || got != account {
+		t.Fatalf("the linked DB acts as %q (%v), want the guest's account %q", got, err, account)
+	}
+	write(asCarol, "After")
+
+	type login struct {
+		Issuer  string `json:"issuer"`
+		Subject string `json:"subject"`
+	}
+	createdBy := jazz.NewColumn[jazzapp.Show, login]("$createdBy.identity")
+	written := func(u *jazz.User) []string {
+		t.Helper()
+		shows, err := jazzapp.Shows.Query().
+			Where(createdBy.Eq(login{u.Issuer, u.Subject})).
+			Tier(jazz.ReadRemote).
+			All(ctx, asCarol)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := []string{}
+		for _, show := range shows {
+			names = append(names, show.Name)
+		}
+		return names
+	}
+	if got := written(linked.User); len(got) != 1 || got[0] != "After" {
+		t.Errorf("written as the linked login %+v: %v, want [After]", linked.User, got)
+	}
+	if got := written(guest.User); len(got) != 1 || got[0] != "Before" {
+		t.Errorf("written as the device's login %+v: %v, want [Before]", guest.User, got)
 	}
 }
