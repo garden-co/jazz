@@ -1,0 +1,49 @@
+{
+  "hero": "wequencer",
+  "stack": "jazz",
+  "variant": "thin",
+  "date": "2026-12-22T23:45:20.524Z",
+  "where": "local (Jazz inside the Next server)",
+  "simulated_rtt_ms": 40,
+  "runs": 7,
+  "samples": 20,
+  "wq_open_pattern": {
+    "median": 1130,
+    "p95": 1150,
+    "min": 1111,
+    "n": 7
+  },
+  "wq_reload": {
+    "median": 534,
+    "p95": 577,
+    "min": 510,
+    "n": 7
+  },
+  "loaded_js_gzip_kb": 526,
+  "wq_toggle_pad": {
+    "median": 47.2,
+    "p95": 51.7,
+    "min": 46.6,
+    "n": 20
+  },
+  "wq_cross_client": {
+    "median": 48.5,
+    "p95": 49.9,
+    "min": 47.5,
+    "n": 20
+  },
+  "wq_concurrent": {
+    "median": 132.8,
+    "p95": 139.8,
+    "min": 121.1,
+    "n": 5
+  },
+  "delay_check": {
+    "fetch_ms": 45,
+    "ws": [
+      {}
+    ]
+  },
+  "lost_samples": 0,
+  "self_reloads": 0
+}

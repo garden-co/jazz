@@ -7,10 +7,10 @@
 // - the label's admin adds the other members as POST /api/members does
 //   (backend email lookup, then a membership written as the admin);
 // - everything else (teams, catalogues, artists, releases, assignments) is
-//   written as the admin through forReqUser, so permissions.ts applies.
+//   written as the admin through forUser, so permissions.ts applies.
 // Prints the harness's ctx as JSON.
 import { auth } from "../src/lib/auth";
-import { jazz } from "../src/lib/jazz.server";
+import { jazz, jazzClient } from "../src/lib/jazz.server";
 import { ensurePersonalOrganization } from "../src/lib/bootstrap";
 import { addMember, findPersonByEmail } from "../src/lib/members";
 import { app } from "../jazz.generated";
@@ -19,7 +19,8 @@ import { bigLabelFixture, releasesNewestFirst, BENCH_LABEL, SECOND_LABEL } from 
 const fixture = bigLabelFixture();
 const origin = process.env.NEXT_PUBLIC_APP_ORIGIN!;
 const j = await jazz();
-type UserDb = Awaited<ReturnType<typeof j.forReqUser>>;
+const client = await jazzClient();
+type UserDb = Awaited<ReturnType<typeof client.forUser>>;
 const users: Record<string, { db: UserDb; userId: string; personId: string }> = {};
 
 for (const [key, user] of Object.entries(fixture.users)) {
@@ -30,10 +31,11 @@ for (const [key, user] of Object.entries(fixture.users)) {
   await j.createAccountFor(response.user.id);
   const cookie = headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
   const request = new Request(origin, { headers: { cookie } });
-  const userId = (await j.accountFor(request))!;
+  const session = (await j.sessionFor(request))!;
+  const userId = session.user!;
   await ensurePersonalOrganization(userId, user.name, user.email);
-  const person = (await j.db.one(app.people.where({ userId })))!;
-  users[key] = { db: await j.forReqUser(request), userId, personId: person.id };
+  const person = (await client.db.one(app.people.where({ userId })))!;
+  users[key] = { db: await client.forUser(session), userId, personId: person.id };
 }
 
 const ids = new Map<string, string>(); // fixture key -> Jazz id
@@ -44,7 +46,7 @@ for (const label of fixture.labels) {
   const admin = users[adminMembership.user];
 
   // The label and its first admin: backend authority, as /api/demo-data.
-  const created = await j.db.transaction((tx) => {
+  const created = await client.db.transaction((tx) => {
     const org = tx.insert(app.organizations, { name: label.name, slug: label.slug });
     tx.insert(app.memberships, { organizationId: org.id, personId: admin.personId, userId: admin.userId, role: "admin" });
     return org.id;
@@ -55,7 +57,7 @@ for (const label of fixture.labels) {
 
   // Other members: as /api/members, the backend only resolves the email.
   for (const m of others) {
-    const person = await findPersonByEmail(j.db, fixture.users[m.user].email);
+    const person = await findPersonByEmail(client.db, fixture.users[m.user].email);
     const status = await addMember(admin.db, { organizationId, person: person!, role: m.role });
     if (status !== "added") throw new Error(`adding ${m.user} to ${label.key}: ${status}`);
   }

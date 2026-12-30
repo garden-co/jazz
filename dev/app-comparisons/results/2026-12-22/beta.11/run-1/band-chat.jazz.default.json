@@ -1,0 +1,51 @@
+{
+  "hero": "band-chat",
+  "stack": "jazz",
+  "variant": "default",
+  "date": "2026-12-22T16:07:10.244Z",
+  "where": "local (Jazz in the app's Hono server)",
+  "runs": 7,
+  "samples": 20,
+  "bc_open_room": {
+    "median": 1119,
+    "p95": 1411,
+    "min": 995,
+    "n": 7
+  },
+  "bc_resume": {
+    "median": 1422,
+    "p95": 1627,
+    "min": 1286,
+    "n": 7
+  },
+  "loaded_js_gzip_kb": 467,
+  "bc_send": {
+    "median": 219.9,
+    "p95": 252.6,
+    "min": 203.8,
+    "n": 20
+  },
+  "bc_switch_room": {
+    "median": 132.8,
+    "p95": 344.8,
+    "min": 3.4,
+    "n": 20
+  },
+  "bc_cross_client": {
+    "median": 266.6,
+    "p95": 372.8,
+    "min": 236.6,
+    "n": 20
+  },
+  "bundle": {
+    "raw_kb": 2196,
+    "gzip_kb": 635,
+    "wasm_gzip_kb": 10131,
+    "worker_js_gzip_kb": 130
+  },
+  "rtt_ms": 1.1,
+  "lost_samples": 0,
+  "settle_ms": 5000,
+  "self_reloads": 0,
+  "self_reload_phases": {}
+}

@@ -1,0 +1,61 @@
+{
+  "hero": "big-label",
+  "stack": "jazz",
+  "variant": "thin",
+  "date": "2026-12-22T23:54:20.309Z",
+  "where": "local (Jazz inside the Next server)",
+  "simulated_rtt_ms": 40,
+  "runs": 7,
+  "samples": 20,
+  "bl_open_releases": {
+    "median": 983,
+    "p95": 1003,
+    "min": 968,
+    "n": 7
+  },
+  "bl_reload": {
+    "median": 398,
+    "p95": 413,
+    "min": 364,
+    "n": 7
+  },
+  "loaded_js_gzip_kb": 541,
+  "bl_search": {
+    "median": 5.9,
+    "p95": 56.3,
+    "min": 4.3,
+    "n": 20
+  },
+  "bl_next_page": {
+    "median": 54,
+    "p95": 90.7,
+    "min": 51.6,
+    "n": 20
+  },
+  "bl_switch_label": {
+    "median": 5.7,
+    "p95": 7.7,
+    "min": 5,
+    "n": 20
+  },
+  "bl_update_status": {
+    "median": 186,
+    "p95": 188.9,
+    "min": 184.4,
+    "n": 20
+  },
+  "bl_cross_client": {
+    "median": 186.4,
+    "p95": 188.7,
+    "min": 184.6,
+    "n": 20
+  },
+  "delay_check": {
+    "fetch_ms": 44.3,
+    "ws": [
+      {}
+    ]
+  },
+  "lost_samples": 0,
+  "self_reloads": 0
+}

@@ -1,14 +1,14 @@
 // Writes the StagePlan fixture through the trusted backend (no policy checks),
 // as the fixture's seed chief. Prints the ids the harness needs as JSON.
-import { createJazz, sqlite } from "jazz-tools/backend";
+import { createJazz, files, sqlite } from "jazz-tools/backend";
 import { app } from "../jazz.generated.js";
 import permissions from "../jazz.permissions.json" with { type: "json" };
 import { stagePlanFixture, BIG_SHOW } from "../../../../../dev/app-comparisons/fixtures/stage-plan.mjs";
 
 const dataDir = process.env.JAZZ_DATA_DIR ?? ".jazz";
 const fixture = stagePlanFixture();
-const jazz = createJazz({ app, permissions, store: sqlite({ path: dataDir }) });
-const db = jazz.db;
+const jazz = createJazz({ app, permissions, store: sqlite({ path: dataDir, blobs: files() }) });
+const { db } = await jazz.createClient();
 
 const chiefAccount = "00000000-0000-4000-8000-000000000001";
 const chief = await db.insert(app.crew, { account: chiefAccount, name: fixture.users.chief.name }).wait({ tier: "local" });
