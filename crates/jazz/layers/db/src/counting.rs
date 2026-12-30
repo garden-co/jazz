@@ -180,7 +180,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             self.exec(TOTALS_DDL, []).await.map_err(storage)?;
             self.created_table(TOTALS_TABLE);
         }
-        let first = self.totals_from.get().unwrap_or(seq);
+        // The position noted may be one no commit took (a write that was
+        // refused, a staging overlay undone), and a clock set back since then
+        // draws this one below it. Committed positions only rise, so the
+        // lower of the two still starts after every earlier open's range.
+        let first = self.totals_from.get().map_or(seq, |from| from.min(seq));
         self.totals_from.set(Some(first));
         self.exec(
             "INSERT INTO _jazz_counter_totals_v1 (first, last) VALUES (?1, ?2) \

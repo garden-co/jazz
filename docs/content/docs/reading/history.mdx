@@ -83,6 +83,9 @@ made, and ordering by `$acceptedAt` lists versions in the order the server appli
 is the current row. That holds for a write that sets `updatedAt` explicitly (a backfill or import)
 too: its `$acceptedAt` is still when the server accepted it, while its `$updatedAt` keeps the time
 you set.
+A transaction that runs in the server's own database, not in a client, can count from its first
+write: its versions then show when that write was made as `$acceptedAt`, not when the transaction
+committed.
 History imported from alpha.59 shows when the import wrote each version as `$acceptedAt`; the
 original times are in `$updatedAt`.
 
