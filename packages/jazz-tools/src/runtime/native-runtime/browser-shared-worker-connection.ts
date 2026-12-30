@@ -200,6 +200,23 @@ export function createBrowserSharedWorkerBaseName(
   return ["jazz-runtime", dbName, createBrowserWorkerAssetScope(runtimeSources)].join(":");
 }
 
+/**
+ * The realm that owns `dbName`'s store, and the sources to name to it. Every
+ * request to a broker worker takes both from here: a realm loads one WASM asset
+ * for life and refuses a request that names it any other way, so a request
+ * that sent the app's sources unresolved would be refused.
+ */
+function brokerRealmFor(
+  appSources: BrowserWorkerInitOptions["runtimeSources"],
+  dbName: string,
+): { runtimeSources: BrowserWorkerInitOptions["runtimeSources"]; workerName: string } {
+  const runtimeSources = resolveBrowserWorkerRuntimeSources(appSources);
+  return {
+    runtimeSources,
+    workerName: createBrowserSharedWorkerBaseName(runtimeSources, dbName),
+  };
+}
+
 /** How long a store delete may take before the page gives up on the worker (it tries again later). */
 const DELETE_STORE_TIMEOUT_MS = 30_000;
 
@@ -209,10 +226,10 @@ const DELETE_STORE_TIMEOUT_MS = 30_000;
  * realm owns it. Rejects when the worker fails or doesn't answer in time.
  */
 export function deleteBrowserStore(
-  runtimeSources: BrowserWorkerInitOptions["runtimeSources"],
+  appSources: BrowserWorkerInitOptions["runtimeSources"],
   dbName: string,
 ): Promise<"deleted" | "held"> {
-  const workerName = createBrowserSharedWorkerBaseName(runtimeSources, dbName);
+  const { runtimeSources, workerName } = brokerRealmFor(appSources, dbName);
   const worker = createBrokerSharedWorker(
     runtimeSources,
     `${workerName}:generation-${readWorkerGeneration(workerName)}`,
@@ -287,8 +304,7 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
   static async acquire(
     options: BrowserForegroundNodeLeaseOptions,
   ): Promise<SharedBrowserForegroundNodeLease> {
-    const runtimeSources = resolveBrowserWorkerRuntimeSources(options.runtimeSources);
-    const workerName = createBrowserSharedWorkerBaseName(runtimeSources, options.dbName);
+    const { runtimeSources, workerName } = brokerRealmFor(options.runtimeSources, options.dbName);
     const cleanupKey = foregroundLeaseCleanupKey(workerName, options.storageOwner);
     if (pendingForegroundLeaseCleanups.has(cleanupKey)) {
       throw new Error(
@@ -662,8 +678,7 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
     // worker asset. The physical namespace already includes the complete
     // app/environment/auth scope, so different accounts intentionally reach
     // separate workers and caches while same-scope tabs share one realm.
-    const runtimeSources = resolveBrowserWorkerRuntimeSources(options.runtimeSources);
-    const workerName = createBrowserSharedWorkerBaseName(runtimeSources, options.dbName);
+    const { runtimeSources, workerName } = brokerRealmFor(options.runtimeSources, options.dbName);
     this.workerName = workerName;
     this.dbName = options.dbName;
     const createWorker = (name: string) => createBrokerSharedWorker(runtimeSources, name);
