@@ -264,7 +264,7 @@ jobs:
           # is not generated today); skip unmatched globs instead of failing tar.
           shopt -s nullglob
           tar -czf browser-runtime.tar.gz \
-            packages/jazz-tools/dist crates/jazz-wasm/pkg \
+            packages/jazz-tools/dist crates/jazz-wasm/pkg crates/jazz-wasm/plain/pkg \
             crates/jazz-napi/.native-artifacts \
             crates/jazz-napi/*.cjs crates/jazz-napi/*.js \
             crates/jazz-napi/*.mjs crates/jazz-napi/*.d.ts
