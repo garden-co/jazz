@@ -10,9 +10,4 @@
 
 Floats already stored keep the value they were stored with.
 
-**Check before you upgrade** if your permissions or schema name a float that could be misread, such as `0.43295284981322557`:
-
-- **Permissions: a rule that compares with one can allow different rows, without an error.** It now uses the exact number in your published permissions. No row is deleted, but reads can lose or gain rows, and writes can be allowed or refused differently.
-  - Upgrade the core server and the backend together. Until both run this version, they can judge the same row differently.
-  - Swift, Kotlin, Go and C apps stored the changed number, so a rule with `=` hides their old rows. To keep the old rule, write the number as those rows show it (here `0.4329528498132256`) and publish again. TypeScript apps stored it exactly.
-- **JSON columns: `generate` can ask for a migration** if a bound in the column's schema, or its default, is such a number. Write it in `schema.ts` as `jazz.app.json` shows it instead, and nothing changes. Files you have already generated keep working.
+**JSON columns:** `generate` can ask for a migration if a bound in the column's schema, or its default, is a float that was misread before, such as `0.43295284981322557`. Write it in `schema.ts` as `jazz.app.json` shows it instead, and nothing changes. Files you have already generated keep working.
