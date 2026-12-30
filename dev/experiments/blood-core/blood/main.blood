@@ -1,0 +1,74 @@
+/// The benchmark program:
+///
+///     minijazz memory [COMMITS] [ROUNDS]   the core alone
+///     minijazz plain FILE                  SQL alone
+///     minijazz durable FILE [COMMITS]      the core, saving to SQLite
+namespace minijazz
+
+priv fn arg(args: Vec<str>, i: u64, default: u64) -> u64 {
+    if i < args.len() { std.num.parse_u64(args[i]) ?? default } else { default }
+}
+
+/// Time `work` and print its name, nanoseconds and checksum.
+priv fn time(name: str, work: || -> u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let sum = work()
+    let took = std.perf.now_ns() - start
+    std.sys.Stdio.write_out("$name $took $sum\n")?
+}
+
+priv fn memory(n: u64, rounds: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("check 0 ${run_all(2000)}\n")?
+    let all = commits(n, 42)
+    let base = Core.new(schema())
+    let accepted = ingest(mut base, all)
+    std.sys.Stdio.write_out("state $accepted ${state_sum(base)}\n")?
+    for _ in 0..rounds {
+        let plain = Core.new(schema())
+        time("ingest", { => ingest(mut plain, all) })?
+        let watched = Core.new(schema())
+        subscribe_projects(mut watched)
+        let messages: Vec<Vec<u8>> = []
+        time("fanout", { =>
+            messages = fanout(mut watched, all)
+            messages.len()
+        })?
+        time("replicate", { => replicate(messages) })?
+        time("query", { => queries(base, 50) })?
+        time("history", { => history(base, n * 10) })?
+        time("roundtrip", { => round_trip(n) })?
+    }
+}
+
+priv fn stored(file: std.ffi.CStr, mode: str, n: u64) -> Times needs { sqlite.Native } fails { sqlite.Error } {
+    let db = sqlite.Db.open(file)?
+    defer sqlite.Db.close(move db)
+    use_wal(db)?
+    if mode == "plain" { plain(db)? } else { durable(db, commits(n, 42))? }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let mode = if args.is_empty() { "memory" } else { args[0] }
+    if mode == "memory" { return memory(arg(args, 1, 60_000), arg(args, 2, 5))? }
+    if args.len() < 2 || (mode != "plain" && mode != "durable") {
+        std.sys.Stdio.eprintln("usage: minijazz memory [COMMITS] [ROUNDS] | plain FILE | durable FILE [COMMITS]")
+        std.sys.Process.exit(2)
+        return
+    }
+    provide { std.mem.Arena, sqlite.Native } {
+        let file = std.ffi.CStr.from_str(args[1]) catch { std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("the file name has a zero byte in it")
+            std.sys.Process.exit(2)
+            return
+        } }
+        let result = try stored(file, mode, arg(args, 2, 60_000))
+        match result {
+            .Ok(t) => std.sys.Stdio.write_out("write ${t.write} get ${t.get} list ${t.list} sum ${t.sum}\n")?
+            .Err(e) => {
+                std.sys.Stdio.eprintln("SQLite error ${e.code}")
+                std.sys.Process.exit(1)
+            }
+        }
+    }
+}

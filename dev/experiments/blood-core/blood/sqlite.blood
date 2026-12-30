@@ -1,0 +1,119 @@
+/// A small binding to the C SQLite: connections, prepared statements, bound values.
+///
+/// The library checks its own arguments (`SQLITE_ENABLE_API_ARMOR`), copies what is bound, and
+/// is only handed live handles: `Db` and `Stmt` are linear, so each is closed exactly once.
+namespace minijazz.sqlite
+
+/// A `sqlite3 *`.
+pub linear struct Db { priv raw: std.ffi.Ptr<u8> }
+/// A `sqlite3_stmt *`. Finish it before closing its database.
+pub linear struct Stmt { priv raw: std.ffi.Ptr<u8> }
+
+/// A SQLite result code other than success.
+@derive(Copy, Eq, Show)
+pub struct Error { pub code: i32 }
+
+/// The C functions. Wire `provide { minijazz.sqlite.Native }` at a program root or test.
+pub extern service Native {
+    priv fn open_v2(path: std.ffi.CStr, mut db: Option<std.ffi.Ptr<u8>>, flags: i32, vfs: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_open_v2";
+    priv fn close(db: std.ffi.Ptr<u8>) -> i32 = "sqlite3_close";
+    priv fn exec(db: std.ffi.Ptr<u8>, sql: std.ffi.CStr, callback: Option<std.ffi.Ptr<u8>>, arg: Option<std.ffi.Ptr<u8>>, message: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_exec";
+    priv fn prepare_v2(db: std.ffi.Ptr<u8>, sql: std.ffi.CStr, len: i32, mut st: Option<std.ffi.Ptr<u8>>, tail: Option<std.ffi.Ptr<u8>>) -> i32 = "sqlite3_prepare_v2";
+    priv fn step(st: std.ffi.Ptr<u8>) -> i32 = "sqlite3_step";
+    priv fn reset(st: std.ffi.Ptr<u8>) -> i32 = "sqlite3_reset";
+    priv fn finalize(st: std.ffi.Ptr<u8>) -> i32 = "sqlite3_finalize";
+    priv fn bind_int64(st: std.ffi.Ptr<u8>, i: i32, v: i64) -> i32 = "sqlite3_bind_int64";
+    priv fn bind_null(st: std.ffi.Ptr<u8>, i: i32) -> i32 = "sqlite3_bind_null";
+    priv fn bind_text(st: std.ffi.Ptr<u8>, i: i32, @ptr v: [u8], len: i32, free: std.ffi.CSsize) -> i32 = "sqlite3_bind_text";
+    priv fn bind_blob(st: std.ffi.Ptr<u8>, i: i32, @ptr v: [u8], len: i32, free: std.ffi.CSsize) -> i32 = "sqlite3_bind_blob";
+    priv fn column_int64(st: std.ffi.Ptr<u8>, i: i32) -> i64 = "sqlite3_column_int64";
+    priv fn column_blob(st: std.ffi.Ptr<u8>, i: i32) -> Option<std.ffi.Ptr<u8>> = "sqlite3_column_blob";
+    priv fn column_bytes(st: std.ffi.Ptr<u8>, i: i32) -> i32 = "sqlite3_column_bytes";
+    priv fn copy(@ptr mut to: [u8], from: std.ffi.Ptr<u8>, len: std.ffi.CSize) -> std.ffi.Ptr<u8> = "memcpy";
+}
+
+priv const MISUSE: i32 = 21
+priv const ROW: i32 = 100
+priv const DONE: i32 = 101
+/// `READWRITE | CREATE | URI | NOMUTEX`, as rusqlite opens.
+priv const OPEN_FLAGS: i32 = 0x8046
+/// `SQLITE_TRANSIENT`, a pointer-sized -1: SQLite copies the bytes before the call returns.
+priv fn transient() -> std.ffi.CSsize { std.ffi.CSsize.from_i64(-1) }
+
+@inline
+priv fn check(code: i32) fails { Error } { if code != 0 { fail Error { code } } }
+
+pub fn Db.open(path: std.ffi.CStr) -> Db needs { Native } fails { Error } {
+    let opened: Option<std.ffi.Ptr<u8>> = .None
+    let code = Native.open_v2(path, mut opened, OPEN_FLAGS, .None)
+    // Without the memory for a handle there is none, and nothing to close.
+    let .Some(raw) = opened else { fail Error { code } }
+    if code != 0 {
+        let _ = Native.close(raw)
+        fail Error { code }
+    }
+    Db { raw }
+}
+
+pub fn Db.close(move db: Db) needs { Native } {
+    let Db { raw } = move db
+    let _ = Native.close(raw)
+}
+
+/// Run one or more statements that take no values.
+pub fn Db.exec(db: Db, sql: std.ffi.CStr) needs { Native } fails { Error } {
+    check(Native.exec(db.raw, sql, .None, .None, .None))?
+}
+
+pub fn Db.prepare(db: Db, sql: std.ffi.CStr) -> Stmt needs { Native } fails { Error } {
+    let prepared: Option<std.ffi.Ptr<u8>> = .None
+    check(Native.prepare_v2(db.raw, sql, -1, mut prepared, .None))?
+    // SQLite prepares nothing from SQL that is only spaces or comments.
+    let .Some(raw) = prepared else { fail Error { code: MISUSE } }
+    Stmt { raw }
+}
+
+pub fn Stmt.finish(move st: Stmt) needs { Native } {
+    let Stmt { raw } = move st
+    let _ = Native.finalize(raw)
+}
+
+/// Advance to the next row: true for a row, false when there are no more.
+pub fn Stmt.step(st: Stmt) -> bool needs { Native } fails { Error } {
+    match Native.step(st.raw) {
+        ROW => true
+        DONE => false
+        code => fail Error { code }
+    }
+}
+
+pub fn Stmt.reset(st: Stmt) needs { Native } fails { Error } { check(Native.reset(st.raw))? }
+
+/// Run a statement that returns no rows, and make it ready to run again.
+pub fn Stmt.run(st: Stmt) needs { Native } fails { Error } {
+    // Resetting also reports what went wrong in the step.
+    let _ = Native.step(st.raw)
+    st.reset()?
+}
+
+// Values are numbered from 1, columns from 0, as in SQLite.
+pub fn Stmt.bind_int(st: Stmt, i: i32, v: i64) needs { Native } fails { Error } { check(Native.bind_int64(st.raw, i, v))? }
+pub fn Stmt.bind_null(st: Stmt, i: i32) needs { Native } fails { Error } { check(Native.bind_null(st.raw, i))? }
+pub fn Stmt.bind_text(st: Stmt, i: i32, v: str) needs { Native } fails { Error } {
+    check(Native.bind_text(st.raw, i, v, v.len().to_i32(), transient()))?
+}
+pub fn Stmt.bind_blob(st: Stmt, i: i32, v: [u8]) needs { Native } fails { Error } {
+    check(Native.bind_blob(st.raw, i, v, v.len().to_i32(), transient()))?
+}
+
+pub fn Stmt.column_int(st: Stmt, i: i32) -> i64 needs { Native } { Native.column_int64(st.raw, i) }
+
+/// Copy a text or blob column into `out`, replacing what it held.
+pub fn Stmt.column_into(st: Stmt, i: i32, mut out: std.bytes.Bytes) needs { Native } {
+    out.clear()
+    // Null for an empty value as well as for NULL.
+    let .Some(from) = Native.column_blob(st.raw, i) else { return }
+    let len = Native.column_bytes(st.raw, i).to_u64()
+    out.resize(len, 0)
+    if len > 0 { let _ = Native.copy(mut out.slice_mut(0, len), from, std.ffi.CSize.from_u64(len)) }
+}

@@ -1,0 +1,31 @@
+/// The Wasm exports, for calling from JavaScript. SQLite is in memory here.
+namespace minijazz
+
+/// Every in-memory workload at size `n`; returns the combined checksum.
+@export("mj_all")
+pub fn mj_all(n: u32) -> u64 { run_all(n.to_u64()) }
+
+/// `n` commits through the core, without saving.
+@export("mj_ingest")
+pub fn mj_ingest(n: u32) -> u64 {
+    let core = Core.new(schema())
+    let _ = ingest(mut core, commits(n.to_u64(), 42))
+    state_sum(core)
+}
+
+/// The same commits, with rows and history saved to SQLite and read back; 0 on an SQLite error.
+@export("mj_durable")
+pub fn mj_durable(n: u32) -> u64 {
+    provide { sqlite.Native } {
+        let result = try saved(commits(n.to_u64(), 42))
+        result.ok() ?? 0
+    }
+}
+
+priv fn saved(all: [Vec<u8>]) -> u64 needs { sqlite.Native } fails { sqlite.Error } {
+    let db = sqlite.Db.open(c":memory:")?
+    defer sqlite.Db.close(move db)
+    let core = Core.new(schema())
+    ingest_saved(db, mut core, all)?
+    history_sum(db, saved_lists(db, state_sum(core))?)?
+}

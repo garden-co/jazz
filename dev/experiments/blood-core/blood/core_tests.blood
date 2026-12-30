@@ -1,0 +1,131 @@
+/// The merge rules, the wire format, the client, and agreement with the Rust twin.
+namespace minijazz
+
+priv const ALICE: u64 = 1
+priv const BOB: u64 = 2
+
+priv fn commit(node: u64, time: u64, move ops: Vec<Op>) -> Commit { Commit { id: TxId { time, node }, author: node, ops } }
+priv fn issue(n: u64) -> RowId { row_id(0, n) }
+priv fn comment(n: u64) -> RowId { row_id(1, n) }
+priv fn op(kind: Kind, table: u32, row: RowId, move cells: Vec<Cell>) -> Op { Op { kind, table, row, base: .None, cells } }
+priv fn set(row: RowId, col: u32, move val: Value) -> Op { op(.Update, 0, row, [Cell { col, val }]) }
+
+/// A core holding one issue of Alice's, at position 1.
+priv fn with_issue() -> Core {
+    let core = Core.new(schema())
+    assert core.apply(commit(ALICE, 1, [op(.Insert, 0, issue(1), [Cell { col: 0, val: .Str("draft") }])])) == .Accepted(1)
+    core
+}
+
+test "the workloads give the Rust twin's checksum" {
+    assert run_all(2000) == 0x876654e5793c922c
+}
+
+test "the last write to arrive wins, counters add and sets union" {
+    let core = with_issue()
+    let ops: Vec<Op> = [set(issue(1), 0, .Str("a")), set(issue(1), 4, .Int(2)), set(issue(1), 5, .Set([3, 1, 3]))]
+    assert core.apply(commit(BOB, 9, move ops)) == .Accepted(2)
+    // Alice's clock is behind Bob's, but her commit arrives later.
+    let ops: Vec<Op> = [set(issue(1), 0, .Str("b")), set(issue(1), 4, .Int(-5)), set(issue(1), 5, .Set([2]))]
+    assert core.apply(commit(ALICE, 2, move ops)) == .Accepted(3)
+    let row = core.tables[0].current(0)
+    assert row.cells[0] == .Str("b")
+    assert row.cells[4] == .Int(-3)
+    assert row.cells[5] == .Set([1, 2, 3])
+}
+
+test "a commit applies whole or not at all" {
+    let core = with_issue()
+    let bad = commit(BOB, 1, [set(issue(1), 0, .Str("lost")), set(issue(2), 0, .Str("no such row"))])
+    assert core.apply(move bad) == .Rejected(.RowMissing)
+    assert core.seq == 1
+    assert core.tables[0].current(0).cells[0] == .Str("draft")
+}
+
+test "sending a commit again gives the first answer" {
+    let core = with_issue()
+    assert core.apply(commit(BOB, 1, [set(issue(1), 4, .Int(1))])) == .Accepted(2)
+    assert core.apply(commit(BOB, 1, [set(issue(1), 4, .Int(1))])) == .Accepted(2)
+    assert core.tables[0].current(0).cells[4] == .Int(1)
+}
+
+test "commits are refused for the reason they break" {
+    let core = with_issue()
+    assert core.apply(commit(BOB, 1, [op(.Insert, 0, issue(1), [])])) == .Rejected(.RowExists)
+    assert core.apply(commit(BOB, 2, [op(.Insert, 7, issue(1), [])])) == .Rejected(.UnknownTable)
+    assert core.apply(commit(BOB, 3, [set(issue(1), 9, .Null)])) == .Rejected(.UnknownColumn)
+    assert core.apply(commit(BOB, 4, [set(issue(1), 0, .Int(1))])) == .Rejected(.BadType)
+    let full: Vec<Op> = [set(issue(1), 4, .Int(i64.MAX)), set(issue(1), 4, .Int(1))]
+    assert core.apply(commit(BOB, 5, move full)) == .Rejected(.CounterRange)
+    // Written over Bob's commit 5, which was refused.
+    let after = set(issue(1), 4, .Int(1))
+    after.base = .Own(5)
+    assert core.apply(commit(BOB, 6, [after])) == .Rejected(.Predecessor)
+}
+
+test "only a comment's owner may change it" {
+    let core = Core.new(schema())
+    let cells: Vec<Cell> = [Cell { col: 0, val: .Str("hi") }, Cell { col: 2, val: .Int(ALICE.to_i64()) }]
+    assert core.apply(commit(ALICE, 1, [op(.Insert, 1, comment(1), move cells)])) == .Accepted(1)
+    assert core.apply(commit(BOB, 1, [op(.Delete, 1, comment(1), [])])) == .Rejected(.Denied)
+    assert core.apply(commit(ALICE, 2, [op(.Delete, 1, comment(1), [])])) == .Accepted(2)
+}
+
+test "history keeps every version, and reads at any position" {
+    let core = with_issue()
+    assert core.apply(commit(BOB, 1, [set(issue(1), 0, .Str("second"))])) == .Accepted(2)
+    assert core.at(0, 0, 0) is .None
+    let .Some(first) = core.at(0, 0, 1) else {
+        assert false
+        return
+    }
+    assert first.cells[0] == .Str("draft")
+    let .Some(last) = core.at(0, 0, 99) else {
+        assert false
+        return
+    }
+    assert last.cells[0] == .Str("second")
+}
+
+test "commits survive the wire, and cut or padded ones are refused" {
+    for bytes in commits(200, 7) {
+        let c = Commit.decode(bytes)?
+        let again = std.bytes.Bytes.new()
+        c.encode(mut again)
+        assert again.view_of() == bytes.view_of()
+        for n in 0..bytes.len() { assert (try Commit.decode(bytes[0..n])) is .Err(_) }
+        again.push_byte(0)
+        assert (try Commit.decode(again)) is .Err(_)
+    }
+}
+
+test "a client's write shows at once, and stays until the authority decides it" {
+    let core = Core.new(schema())
+    let all = core.subscribe(0, [])
+    let client = Client.new(ALICE, schema())
+    let out = std.bytes.Bytes.new()
+    client.write([op(.Insert, 0, issue(1), [Cell { col: 0, val: .Str("mine") }])], mut out)?
+    assert client.read(0, issue(1)) is .Some(_)
+    assert core.apply(Commit.decode(out)?) == .Accepted(1)
+    let news = std.bytes.Bytes.new()
+    assert core.drain(all, mut news) == 1
+    assert client.receive(news)? == 1
+    client.settle(1)
+    assert client.pending.is_empty()
+    let .Some(row) = client.read(0, issue(1)) else {
+        assert false
+        return
+    }
+    assert row.seq == 1
+    assert row.cells[0] == .Str("mine")
+}
+
+test "a client's impossible write fails and leaves nothing behind" {
+    let client = Client.new(ALICE, schema())
+    let out = std.bytes.Bytes.new()
+    let ops: Vec<Op> = [op(.Insert, 0, issue(1), []), set(issue(1), 0, .Int(1))]
+    assert (try client.write(move ops, mut out)) is .Err(.BadType)
+    assert out.is_empty()
+    assert client.read(0, issue(1)) is .None
+    assert client.pending.is_empty()
+}
