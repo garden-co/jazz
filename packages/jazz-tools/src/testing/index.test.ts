@@ -872,6 +872,29 @@ describe("expectDenied", () => {
     }
   }, 10_000);
 
+  it("stages an update of a seeded row the session hasn't read, but not of one that isn't there", async () => {
+    const policyTestApp = await createPolicyTestApp(todosApp, owned, expect);
+    try {
+      const alice = policyTestApp.as(session("alice", "00000000-0000-4000-8000-000000000001"));
+      const todo = await policyTestApp.seed((db) =>
+        db.insert(todosApp.todos, {
+          title: "Alice's",
+          done: false,
+          ownerId: "00000000-0000-4000-8000-000000000001",
+        }),
+      );
+      alice.expectAllowed((db) => db.update(todosApp.todos, todo.id, { title: "renamed" }));
+      expect((await alice.all(todosApp.todos)).map((row) => row.title)).toEqual(["Alice's"]);
+      expect(() =>
+        alice.expectAllowed((db) =>
+          db.update(todosApp.todos, crypto.randomUUID(), { title: "renamed" }),
+        ),
+      ).toThrow("NotObserved");
+    } finally {
+      await policyTestApp.shutdown();
+    }
+  }, 10_000);
+
   it("counts an update denied at once, of a row deleted on this replica", async () => {
     const policyTestApp = await createPolicyTestApp(todosApp, owned, expect);
     try {

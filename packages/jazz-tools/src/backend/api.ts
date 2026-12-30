@@ -16,6 +16,11 @@ export {
 } from "./create-jazz-context.js";
 export { isRequestAuthenticationError, RequestAuthenticationError } from "./request-auth.js";
 export { isNoJazzAccountError, NoJazzAccountError } from "./no-account-error.js";
+export {
+  isUserConnectionLimitError,
+  UserConnectionLimitError,
+  type UserConnectionOptions,
+} from "./user-connections.js";
 export { CoreRedirectError } from "./core-transport.js";
 export type { WasmSchema } from "../drivers/types.js";
 export type { PublicSession } from "../runtime/context.js";

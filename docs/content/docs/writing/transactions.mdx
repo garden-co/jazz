@@ -147,8 +147,8 @@ See [Durability Tiers](/docs/reference/durability-tiers) for the meaning of `loc
 A transaction can fail at three points:
 
 1. While the callback runs, a write can throw immediately or an awaited read can reject, for
-   example because its input is invalid. An update inside a transaction needs its row read first
-   in this process (with `tx.one(...)`, say); otherwise it throws a `not_observed` error.
+   example because its input is invalid. An update inside a transaction needs its row read first,
+   as [below](#rows-the-store-hasnt-loaded); otherwise it throws a `not_observed` error.
 2. The callback or local commit can fail. Jazz rolls back a callback transaction and rejects
    `db.transaction(...)` or `db.serializableTransaction(...)`.
 3. The authority can reject a committed transaction later. In TypeScript, `wait(...)` then rejects
@@ -193,6 +193,29 @@ A transaction can fail at three points:
 
 Use `db.onMutationError(...)` as a fallback for later rejections when your code does not keep and
 wait on the transaction result.
+
+### Rows the store hasn't loaded
+
+Some writes need the row in the store of the `Db` that makes them. A store holds what that `Db` has
+read or written, so a new process starts without any rows, and each user a backend acts for with
+`forUser` has a store of their own. Read the row first, in the same transaction if there is one:
+
+| Write                              | On a row the store hasn't loaded       |
+| ---------------------------------- | -------------------------------------- |
+| `update` in a transaction          | throws `not_observed`                  |
+| `updateStreaming`                  | throws `not_observed`                  |
+| `restore`                          | throws `not_observed`                  |
+| `upsert` with only some columns    | rejected with `write_rejected`         |
+| `upsert` or `delete`, serializable | rejected with `serialization_conflict` |
+
+```ts
+await db.transaction(async (tx) => {
+  if (await tx.one(app.todos.where({ id }))) tx.update(app.todos, id, { done: true });
+});
+```
+
+A deleted row is only read when you ask for it, so read it with `includeDeleted()` before you
+restore it: `await db.one(app.todos.includeDeleted().where({ id }))`.
 
 ## Know when permissions are checked
 

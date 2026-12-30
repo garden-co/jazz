@@ -29,7 +29,7 @@ use crate::handle::{Jazz, decode_result, insert, read_opts};
 use crate::include::Row;
 use crate::query::{Column, Query};
 use crate::read::ReadOptions;
-use crate::subscription::{self, Subscription};
+use crate::subscription::{self, LiveRead, Subscription};
 use crate::table::{Insert, Table, Updatable, Update};
 use crate::transaction::Transaction;
 use crate::value::ColumnValue;
@@ -323,8 +323,8 @@ impl OnBranch {
         let opts = read_opts(&query, tier);
         let query = query.into_untyped()?;
         let implementations = self.jazz.info.implementations.clone();
-        self.with_branch(move |client| async move {
-            let rows = client.query_with_opts(query, opts).await?;
+        let rows = self.jazz.rows(query, opts, Some(&self.view)).await?;
+        self.with_branch(move |_| async move {
             rows.into_iter()
                 .map(|row| decode_result::<T>(row, &implementations))
                 .collect()
@@ -364,12 +364,15 @@ impl OnBranch {
         }
         let (sender, receiver) = mpsc::channel(subscription::SUBSCRIPTION_ITEMS);
         let implementations = self.jazz.info.implementations.clone();
-        self.with_branch(move |client| async move {
-            let stream = client.subscribe_with_opts(query, opts).await?;
-            tokio::task::spawn_local(subscription::forward::<T>(stream, sender, implementations));
-            Ok(())
-        })
-        .await?;
+        let read = LiveRead {
+            query,
+            opts,
+            branch: Some(self.view.clone()),
+            user: self.jazz.scope.clone(),
+        };
+        self.jazz
+            .with_client(move |client| read.start(client, sender, implementations))
+            .await?;
         Ok(Subscription::new(receiver, self.jazz.clone()))
     }
 

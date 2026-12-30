@@ -90,11 +90,15 @@ export class ArtistHasReleasesError extends Error {
 /**
  * Deletes an artist that has no releases. Jazz has no foreign-key restrict
  * yet, so the serializable transaction reads the artist's releases and the
- * authority rejects the delete if one was added concurrently.
+ * authority rejects the delete if one was added concurrently. It also reads
+ * the artist: the authority refuses to delete a row this client never saw.
  */
 export function deleteArtist(db: Db, organizationId: string, artistId: string) {
   return db.serializableTransaction(async (tx) => {
-    const releases = await tx.all(app.releases.where({ organizationId, artistId }).limit(1));
+    const [releases] = await Promise.all([
+      tx.all(app.releases.where({ organizationId, artistId }).limit(1)),
+      tx.all(app.artists.where({ id: artistId })),
+    ]);
     if (releases.length > 0) throw new ArtistHasReleasesError();
     tx.delete(app.artists, artistId);
   });

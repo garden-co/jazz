@@ -85,6 +85,9 @@ backend decides what the client is, reported by `backend_client()` /
   two bundle ids) when the client's `permissions` aren't the ones the main
   backend serves: reopen it with the app's published
   `jazz.permissions.json`. Closing such a handle leaves its parent open.
+  Each user reads and writes over a connection of their own, which closes
+  30 s after its last use; at most 256 are open. A read that finds all of
+  them in use for 5 s fails with kind `"io"`.
   The session is the parent's, shared by every user: `session_state`,
   `refresh`, `link`, `sign_out` and watching the session fail with kind
   `"notSupported"` on such a handle.

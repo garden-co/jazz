@@ -91,11 +91,12 @@ nests. So a client refuses a read of the past that:
 - aggregates or flat joins.
 
 It would read those rows from its own copies, which aren't the versions of then, nor
-necessarily yours to read then. A trusted [backend client](/docs/setup/backend-client) also
-refuses a read of the past through `client.forUser()`: the server answers it as the client,
-not as that user. The error names
+necessarily yours to read then. The error names
 [issue #6702](https://github.com/garden-co/jazz/issues/6702), which tracks support. Read
 the related rows with a past read of their own table.
+
+Through a trusted [backend client](/docs/setup/backend-client)'s `client.forUser()`, the server
+answers a read of the past as that user.
 
 ## Permissions
 

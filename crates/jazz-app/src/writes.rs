@@ -218,7 +218,7 @@ pub(crate) async fn read_back<T: Table>(
 ) -> Result<T> {
     let query = crate::query::Query::<T>::all().id(id).into_untyped()?;
     let row = client
-        .query(query, jazz::tools::ReadTier::LocalFirst)
+        .query_local_first(query, std::time::Duration::ZERO)
         .await?
         .into_iter()
         .next()

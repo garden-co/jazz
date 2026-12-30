@@ -410,3 +410,32 @@ fn a_sync_wait_reports_a_refusal_that_settled_before_it() {
     assert!(block_on(client.wait_for_sync(DurabilityTier::Global, None)).is_err());
     block_on(client.wait_for_sync(DurabilityTier::Global, None)).unwrap();
 }
+
+/// ```text
+/// alice ──insert(in bob's name)──► core ──✗ refused ─┐ answered: both
+/// alice ──insert(her own)───────► core ──✓ accepted ─┘
+///         └ writes_answered(pending now)
+/// alice ──insert(her own)     not in it
+/// ```
+#[test]
+fn waiting_for_answers_covers_the_writes_so_far_and_reports_no_refusal() {
+    use futures::FutureExt as _;
+    use jazz::tx::DurabilityTier;
+    let server = authority();
+    let client = block_on(Db::open(DbConfig::new(schema(), identity(0xa1, alice())))).unwrap();
+    assert!(client.pending_writes().is_empty());
+    connect(&client, &server);
+    refused_note(&client, RowUuid::from_bytes([0x12; 16]));
+    own_note(&client);
+    let writes = client.pending_writes();
+    assert_eq!(writes.len(), 2);
+    let mut answered = Box::pin(client.writes_answered(writes));
+    assert!(answered.as_mut().now_or_never().is_none());
+    pump(&client, &server);
+    own_note(&client);
+    assert!(answered.now_or_never().is_some());
+    assert_eq!(client.pending_writes().len(), 1);
+    // The refusal is still to be reported.
+    pump(&client, &server);
+    assert!(block_on(client.wait_for_sync(DurabilityTier::Global, None)).is_err());
+}

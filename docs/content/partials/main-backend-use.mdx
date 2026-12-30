@@ -63,7 +63,9 @@ server actions, server components. Concurrent requests stay isolated.
 
 <Callout type="info" title="One handle per request">
   Call `client.forUser(session)` in each request that needs it. Don't keep the handle it returns in
-  module-level state: it belongs to that request's user.
+  module-level state: it belongs to that request's user. Handles for the same user and claims share
+  [one connection](/docs/setup/backend-client#connections-for-users), which stays open for 30
+  seconds after its last use, so a user's next request is quick.
 </Callout>
 
 ```ts title="app/api/todos/route.ts"

@@ -303,6 +303,8 @@ impl From<jazz_app_support::Error> for JazzErrorKind {
                 pending: pending as u64,
                 reason: message,
             },
+            // Users' connections in use now: a later read may have one.
+            E::UserConnectionLimit(_) => Self::Io(message),
             // A bearer the backend names no one by (e.g. a rejected link):
             // a refusal, not a network blip to retry.
             E::SignedOut => Self::Refused(message),
