@@ -1250,3 +1250,474 @@ fn an_explicit_updated_at_does_not_move_accepted_at() {
         cell(&backfilled[1], "$updatedAt")
     );
 }
+
+fn note_of(id: RowUuid) -> Query {
+    Query::from("notes").filter(eq(col("id"), lit(Value::Uuid(id.0))))
+}
+
+/// Alice reads `query` from the server, and holds the rows from then on.
+fn alice_has_read(synced: &Synced, query: &Query, opts: ReadOpts) -> Vec<String> {
+    let opts = ReadOpts {
+        tier: ReadTier::Remote,
+        ..opts
+    };
+    let read = titles(&synced.alice_reads(query, opts).unwrap());
+    synced.pump();
+    read
+}
+
+fn added(subscription: &mut jazz::db::SubscriptionStream) -> Vec<CurrentRow> {
+    let mut added = Vec::new();
+    while let Some(event) = subscription.try_next_event() {
+        if let jazz::db::SubscriptionEvent::Delta { added: rows, .. } = event {
+            added.extend(rows.iter().map(|row| (**row).clone()));
+        }
+    }
+    added
+}
+
+fn live(db: &Db, query: &Query, opts: ReadOpts) -> jazz::db::SubscriptionStream {
+    block_on(db.subscribe(&db.prepare_query(query).unwrap(), opts)).unwrap()
+}
+
+/// Alice has read a note that has one version, then subscribes to its
+/// history. She already holds the version; the server's answer adds only the
+/// transaction that wrote it, and with that the subscription lists it.
+///
+/// ```text
+/// server ──note: first──────────────► alice reads the note
+/// alice  ──subscribe(history)───────► server
+/// server ──first, its transaction───► alice's history: [first]
+/// ```
+#[test]
+fn a_history_subscription_lists_the_only_version_of_a_note_already_read() {
+    let synced = Synced::new();
+    let note = row(1);
+    let first = insert(&synced.server, note, "first");
+    synced.pump();
+    assert_eq!(
+        alice_has_read(&synced, &note_of(note), ReadOpts::default()),
+        ["first"]
+    );
+
+    let mut history = live(&synced.alice, &history_of(note), ReadOpts::default());
+    synced.pump();
+    let opened = added(&mut history);
+    assert_eq!(titles(&opened), ["first"]);
+    assert_eq!(transaction_id(&opened[0]), (first, SERVER_NODE));
+
+    update(&synced.bob, note, "second");
+    synced.pump();
+    assert_eq!(titles(&added(&mut history)), ["second"]);
+}
+
+/// The server writes two notes in one transaction, and Alice has read both.
+/// She subscribes to the history of one, then of the other: the second
+/// answer names a transaction she knows by then, and still lists its note.
+#[test]
+fn history_subscriptions_list_notes_already_read_that_share_a_transaction() {
+    let synced = Synced::new();
+    let tx = block_on(synced.server.mergeable_tx()).unwrap();
+    for (n, text) in [(1, "one"), (2, "two")] {
+        block_on(tx.insert(
+            "notes",
+            title(text),
+            jazz::db::InsertOptions {
+                row_id: Some(row(n)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+    block_on(tx.commit()).unwrap();
+    synced.pump();
+    let notes = Query::from("notes").order_by("title", OrderDirection::Asc);
+    assert_eq!(
+        alice_has_read(&synced, &notes, ReadOpts::default()),
+        ["one", "two"]
+    );
+
+    let mut one = live(&synced.alice, &history_of(row(1)), ReadOpts::default());
+    let mut two = live(&synced.alice, &history_of(row(2)), ReadOpts::default());
+    synced.pump();
+    assert_eq!(titles(&added(&mut one)), ["one"]);
+    assert_eq!(titles(&added(&mut two)), ["two"]);
+}
+
+/// Alice has read a note, then subscribes to the number of its versions.
+#[test]
+fn a_history_count_includes_the_only_version_of_a_note_already_read() {
+    let synced = Synced::new();
+    let note = row(1);
+    insert(&synced.server, note, "first");
+    synced.pump();
+    assert_eq!(
+        alice_has_read(&synced, &note_of(note), ReadOpts::default()),
+        ["first"]
+    );
+    let count = Query::from("history.notes")
+        .filter(eq(col("id"), lit(Value::Uuid(note.0))))
+        .count();
+    let mut counted = live(&synced.alice, &count, ReadOpts::default());
+    synced.pump();
+    let mut last = None;
+    while let Some(event) = counted.try_next_event() {
+        if let jazz::db::SubscriptionEvent::Delta { added, updated, .. } = event {
+            for row in added.iter().chain(updated.iter()) {
+                last = cell(row, "count");
+            }
+        }
+    }
+    assert_eq!(last, Some(Value::U64(1)));
+}
+
+/// Alice has read a note and edited it, and the server has not accepted the
+/// edit. Her history subscription lists the accepted version under it.
+#[test]
+fn a_history_subscription_lists_the_version_under_an_edit_not_yet_accepted() {
+    let synced = Synced::new();
+    let note = row(1);
+    insert(&synced.server, note, "first");
+    synced.pump();
+    assert_eq!(
+        alice_has_read(&synced, &note_of(note), ReadOpts::default()),
+        ["first"]
+    );
+    let mut history = live(&synced.alice, &history_of(note), ReadOpts::default());
+    // The subscription reaches the server, and its answer meets the edit.
+    block_on(synced.alice.tick()).unwrap();
+    block_on(synced.server.tick()).unwrap();
+    update(&synced.alice, note, "mine");
+    block_on(synced.alice.tick()).unwrap();
+    assert_eq!(titles(&added(&mut history)), ["first"]);
+    synced.pump();
+    assert_eq!(titles(&added(&mut history)), ["mine"]);
+}
+
+/// Alice has read one branch of a note, then subscribes to the history of
+/// that branch.
+#[test]
+fn a_branch_history_subscription_lists_the_only_version_of_a_note_already_read() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("branch_id", ColumnType::Uuid)
+                    .column("title", ColumnType::Text)
+                    .branch_by("branch_id")
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    );
+    let synced = Synced::with_schema(schema);
+    let note = row(1);
+    let draft = BranchSelector::new([("branch_id", Value::Uuid(uuid::Uuid::from_bytes([2; 16])))]);
+    block_on(synced.server.insert(
+        "notes",
+        title("draft"),
+        jazz::db::InsertOptions {
+            row_id: Some(note),
+            target: jazz::db::ExactWriteTarget::Branch(draft.clone()),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    synced.pump();
+    let in_draft = || ReadOpts::default().branch_view(draft.clone(), None);
+    assert_eq!(
+        alice_has_read(&synced, &note_of(note), in_draft()),
+        ["draft"]
+    );
+    let mut history = live(&synced.alice, &history_of(note), in_draft());
+    synced.pump();
+    assert_eq!(titles(&added(&mut history)), ["draft"]);
+}
+
+/// Alice's tab reads through her worker, and has read the note. Both hold
+/// its only version when the tab subscribes to its history.
+///
+/// ```text
+/// server ──► worker (holds the note) ──► tab (holds the note)
+///                                         └─ history: [first]
+/// ```
+#[test]
+fn a_history_subscription_through_a_relay_lists_the_only_version_already_read() {
+    let synced = Synced::new();
+    let note = row(1);
+    let first = insert(&synced.server, note, "first");
+    synced.pump();
+    let author = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let tab = open(notes_schema(), [0x04; 16], author);
+    block_on(tab.set_non_durable_client());
+    block_on(tab.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    let (tab_side, worker_side) = duplex();
+    std::mem::forget(block_on(tab.connect_upstream(tab_side)));
+    synced.alice.accept_subscriber(worker_side, author).unwrap();
+    let pump = || {
+        for _ in 0..4 {
+            block_on(tab.tick()).unwrap();
+            synced.pump();
+        }
+        block_on(tab.tick()).unwrap();
+    };
+    let mut current = live(&tab, &note_of(note), ReadOpts::default());
+    pump();
+    assert_eq!(titles(&added(&mut current)), ["first"]);
+
+    let mut history = live(&tab, &history_of(note), ReadOpts::default());
+    pump();
+    let opened = added(&mut history);
+    assert_eq!(titles(&opened), ["first"]);
+    assert_eq!(transaction_id(&opened[0]), (first, SERVER_NODE));
+}
+
+/// One end of a link that hands each row of a `Rows` over in a message of
+/// its own, the first with the names of every transaction: how an answer
+/// past the size of one message travels.
+struct RowByRow(Paced);
+
+impl Transport for RowByRow {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        let SyncMessage::Rows {
+            images,
+            mut tx_ids,
+            merges,
+            fates,
+        } = message
+        else {
+            return self.0.send(message);
+        };
+        assert!(merges.is_empty() && fates.is_empty());
+        for image in images {
+            self.0.send(SyncMessage::Rows {
+                images: vec![image],
+                tx_ids: std::mem::take(&mut tx_ids),
+                merges: Vec::new(),
+                fates: Vec::new(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.0.try_recv()
+    }
+}
+
+/// Alice has read a note and a task, then subscribes to the history of each.
+/// The answer comes in several messages, with a tick between any two, and
+/// only the first names transactions: those of both rows. White-box in its
+/// link: a real answer splits only past 64 MiB. The names belong to that
+/// answer: the task arriving once more, without a name, runs nothing again,
+/// whether the answer came whole or the link was lost after its first message.
+///
+/// ```text
+/// server ──note, both transactions──► alice's note history: [one]
+///        ──task─────────────────────► alice's task history: [two]
+/// ```
+#[test]
+fn a_history_answer_in_several_messages_lists_every_row_already_read() {
+    for link_lost in [false, true] {
+        split_history_answer(link_lost);
+    }
+}
+
+fn split_history_answer(link_lost: bool) {
+    let table = |name: &str| {
+        TableSchemaBuilder::new(name)
+            .column("title", ColumnType::Text)
+            .policies(allow_all_policies())
+    };
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(table("notes"))
+            .table(table("tasks"))
+            .build(),
+    );
+    let server = open(schema.clone(), SERVER_NODE, AuthorSubject::SYSTEM);
+    let author = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let alice = open(schema, ALICE_NODE, author);
+    let (up, down): (Queue, Queue) = Default::default();
+    let allowance = Rc::new(Cell::new(usize::MAX));
+    let connect = || {
+        up.borrow_mut().clear();
+        down.borrow_mut().clear();
+        let upstream = block_on(alice.connect_upstream(Box::new(Paced {
+            out: up.clone(),
+            inbox: down.clone(),
+            allowance: allowance.clone(),
+        })));
+        block_on(server.accept_subscriber(
+            Box::new(RowByRow(Paced {
+                out: down.clone(),
+                inbox: up.clone(),
+                allowance: Rc::new(Cell::new(usize::MAX)),
+            })),
+            author,
+        ))
+        .unwrap();
+        upstream
+    };
+    let upstream = connect();
+    for (table, id, text) in [("notes", row(1), "one"), ("tasks", row(2), "two")] {
+        block_on(server.insert(
+            table,
+            title(text),
+            jazz::db::InsertOptions {
+                row_id: Some(id),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    }
+
+    let mut current =
+        ["notes", "tasks"].map(|table| live(&alice, &Query::from(table), ReadOpts::default()));
+    for _ in 0..4 {
+        block_on(alice.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    block_on(alice.tick()).unwrap();
+    for read in &mut current {
+        assert_eq!(added(read).len(), 1);
+    }
+
+    let mut histories = [("history.notes", row(1)), ("history.tasks", row(2))].map(|(from, id)| {
+        let query = Query::from(from).filter(eq(col("id"), lit(Value::Uuid(id.0))));
+        live(&alice, &query, ReadOpts::default())
+    });
+    block_on(alice.tick()).unwrap();
+    block_on(server.tick()).unwrap();
+    let named: Vec<usize> = down
+        .borrow()
+        .iter()
+        .filter_map(|message| match message {
+            SyncMessage::Rows { tx_ids, .. } => Some(tx_ids.len()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(named, [2, 0], "one answer, its names in the first message");
+    let task = down
+        .borrow()
+        .iter()
+        .rfind(|message| matches!(message, SyncMessage::Rows { .. }))
+        .cloned()
+        .unwrap();
+    let arrives_again = || {
+        let woken = alice.fanout_stats().woken;
+        down.borrow_mut().push_front(task.clone());
+        allowance.set(1);
+        block_on(alice.tick()).unwrap();
+        assert_eq!(alice.fanout_stats().woken, woken, "link lost: {link_lost}");
+    };
+    let _again = link_lost.then(|| {
+        allowance.set(1);
+        block_on(alice.tick()).unwrap();
+        assert!(alice.detach_connection(&upstream));
+        let again = connect();
+        arrives_again();
+        again
+    });
+    for _ in 0..12 {
+        allowance.set(1);
+        block_on(alice.tick()).unwrap();
+        block_on(server.tick()).unwrap();
+    }
+    assert!(down.borrow().is_empty());
+    let listed = histories.each_mut().map(|history| titles(&added(history)));
+    assert_eq!(listed, [["one"], ["two"]], "link lost: {link_lost}");
+    arrives_again();
+}
+
+/// Alice's store fails while the server's answer to her history read is
+/// applied: after the version's transaction is recorded, before the version
+/// itself is. The failed tick keeps nothing of the answer, and on a new
+/// connection the history opens with the version. The failure is injected by
+/// hiding the note's stored table through a second connection to the file.
+///
+/// ```text
+/// server ──first, its transaction──► alice (storage error): []
+/// alice  ──reconnects──────────────► server
+/// server ──first, its transaction──► alice's history: [first]
+/// ```
+#[test]
+fn a_history_answer_cut_short_by_a_storage_error_is_complete_after_a_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let sql = |sql: &str| {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap()
+    };
+    let server = open(notes_schema(), SERVER_NODE, AuthorSubject::SYSTEM);
+    let author = AuthorSubject::for_test_bytes([0xa1; 16]);
+    let identity = DbIdentity {
+        node: NodeUuid::from_bytes(ALICE_NODE),
+        author,
+    };
+    let alice = block_on(Db::open_at(
+        DbConfig::new(notes_schema(), identity),
+        &path,
+        jazz::db::FileOptions::default(),
+    ))
+    .unwrap();
+    let down = Queue::default();
+    let connect = || {
+        let up = Queue::default();
+        down.borrow_mut().clear();
+        let end = |out: &Queue, inbox: &Queue| {
+            Box::new(Paced {
+                out: out.clone(),
+                inbox: inbox.clone(),
+                allowance: Rc::new(Cell::new(usize::MAX)),
+            })
+        };
+        let upstream = block_on(alice.connect_upstream(end(&up, &down)));
+        server.accept_subscriber(end(&down, &up), author).unwrap();
+        upstream
+    };
+    let pump = || {
+        for _ in 0..4 {
+            block_on(alice.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        block_on(alice.tick()).unwrap();
+    };
+    let upstream = connect();
+    let note = row(1);
+    let first = insert(&server, note, "first");
+    let mut current = live(&alice, &note_of(note), ReadOpts::default());
+    pump();
+    assert_eq!(titles(&added(&mut current)), ["first"]);
+
+    let mut history = live(&alice, &history_of(note), ReadOpts::default());
+    block_on(alice.tick()).unwrap();
+    block_on(server.tick()).unwrap();
+    let unnamed = down.borrow().iter().find_map(|message| match message {
+        SyncMessage::Rows { images, .. } => Some(SyncMessage::Rows {
+            images: images.clone(),
+            tx_ids: Vec::new(),
+            merges: Vec::new(),
+            fates: Vec::new(),
+        }),
+        _ => None,
+    });
+    sql("ALTER TABLE notes RENAME TO notes_hidden");
+    let failed = block_on(alice.tick()).expect_err("the note's table is hidden");
+    assert_eq!(failed.code, jazz::db::ErrorCode::Storage, "{failed:?}");
+    sql("ALTER TABLE notes_hidden RENAME TO notes");
+    let woken = alice.fanout_stats().woken;
+    down.borrow_mut().extend(unnamed);
+    assert_eq!(down.borrow().len(), 1);
+    block_on(alice.tick()).unwrap();
+    assert_eq!(alice.fanout_stats().woken, woken, "the names went with it");
+    assert!(added(&mut history).is_empty());
+
+    assert!(alice.detach_connection(&upstream));
+    let _upstream = connect();
+    pump();
+    let opened = added(&mut history);
+    assert_eq!(titles(&opened), ["first"]);
+    assert_eq!(transaction_id(&opened[0]), (first, SERVER_NODE));
+}

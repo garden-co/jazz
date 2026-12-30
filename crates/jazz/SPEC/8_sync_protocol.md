@@ -873,7 +873,8 @@ client reads a new server's rows through the same lenses the server would use.
 
 `tx_ids` names the transactions behind history versions among the images, as
 (seq, writer node, writer tx): a replica lists a history version only once it
-knows its `$transactionId`. It is empty for current rows.
+knows its `$transactionId`. It is empty for current rows. A version the replica
+already holds joins its live history results when its name arrives.
 
 On a link with `FEATURE_ENCRYPTED_TEXT_MERGE`, a message whose images
 have cells of an encrypted text column whose origin has a mark or copy
