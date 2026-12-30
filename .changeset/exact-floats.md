@@ -11,3 +11,5 @@
 Floats already stored keep the value they were stored with.
 
 **JSON columns:** `generate` can ask for a migration if a bound in the column's schema, or its default, is a float that was misread before, such as `0.43295284981322557`. Write it in `schema.ts` as `jazz.app.json` shows it instead, and nothing changes. Files you have already generated keep working.
+
+**Permission rules, migrations and encrypted columns:** check them if you wrote such a float in a rule, or as a default in a migration or on an encrypted column. The rule now compares with the exact number, so it can match different rows. With such a default, publishing or reading can fail after the upgrade: write the number as the server stored it (`0.4329528498132256` for the one above), then generate and publish again.
