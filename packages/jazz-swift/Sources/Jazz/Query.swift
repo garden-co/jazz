@@ -118,7 +118,14 @@ public struct Query<R: Row>: Sendable {
     }
 
     func json(_ userInfo: [CodingUserInfoKey: any Sendable]) throws -> String {
-        try Coding.json(JSONValue.object(object(withTable: true, userInfo: userInfo)))
+        var object = try object(withTable: true, userInfo: userInfo)
+        // Rows ordered by `$createdAt`/`$updatedAt` carry it, so `watch`
+        // can keep them in order.
+        let magic = Set(orders.map(\.column).filter { $0.hasPrefix("$") })
+        if !magic.isEmpty {
+            object["select"] = .array([.string("*")] + magic.sorted().map { .string($0) })
+        }
+        return try Coding.json(JSONValue.object(object))
     }
 
     func object(

@@ -272,7 +272,13 @@ you try. They return `true`, `false`, or `nil` when there's nothing to ask, such
   itself.
 - `Union(q1, q2)` reads every arm's rows; a row two arms match comes twice.
 - `query.history()`, read with `jazz.all`, gives every version the server accepted, as
-  `Version(row:transactionId:acceptedAt:)`.
+  `Version(row:transactionId:acceptedAt:)`. `jazz.watch(query.history())` gives them again,
+  oldest first, each time the server accepts another.
+- `query.withMetadata()`, read with `jazz.all` or `jazz.watch`, gives each row with its
+  [edit metadata](/docs/reading/metadata): `createdAt`, `createdBy`, `updatedAt` and `updatedBy`
+  (a `RowAuthor`: `account`, and `identity` with its `issuer` and `subject`). The row's own
+  columns read through: `task.title`. `JazzApp.Task.createdAt` and `JazzApp.Task.updatedAt` filter
+  and sort: `.orderBy(JazzApp.Task.createdAt.desc)`.
 - `query.includeDeleted()` reads deleted rows too; `jazz.restore(T.self, id:)` brings one back.
 - `jazz.upsert(id, newRow)` writes a row with a given id.
 - `jazz.upload(newRow, column:, from: chunks)` streams a large text or bytes value in from an
@@ -291,7 +297,6 @@ Not supported yet:
 - Keychain (or file) storage for device keys: keep the key from `Jazz.generateDeviceKey()` with
   your own code.
 - Anonymous (guest) users, as in TypeScript.
-- Subscribing to history queries.
 - Parts of large values inside includes: parts are for root queries.
 - `offset` in an include, and `required` on reverse relations or optional references.
 - Payload enums, nested rows and other column types the bindings can't type: they're refused when
