@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
 import { Heading } from "@astryxdesign/core/Heading";
@@ -31,29 +29,7 @@ import { heroExamples } from "@/lib/showcase/catalogue";
 import { adopterQuotes } from "@/lib/home-quotes";
 import { BlogAuthor } from "@/components/blog-author";
 import { blogSource } from "@/lib/source";
-
-/** The agent quickstart, shown in full in the call to action. */
-const quickstart = readFileSync(join(process.cwd(), "public/quickstart.md"), "utf8").trim();
-
-/**
- * The quickstart is hard-wrapped at 100 columns, which wraps again in a
- * narrow box. For display, join each paragraph or list item back into one
- * line; headings, list markers and "Default:" / "See" lines start new ones.
- */
-function unwrap(markdown: string) {
-  const out: string[] = [];
-  for (const line of markdown.split("\n")) {
-    const text = line.trim();
-    const previous = out[out.length - 1];
-    const startsBlock = /^(#|- |\d+\. |Default:|See )/.test(text);
-    if (text && previous?.trim() && !startsBlock && !previous.trim().startsWith("#")) {
-      out[out.length - 1] = `${previous} ${text}`;
-    } else {
-      out.push(line);
-    }
-  }
-  return out.join("\n");
-}
+import { quickstart, quickstartDisplay } from "@/lib/quickstart";
 
 export const metadata: Metadata = {
   title: "Jazz - The data layer that you own.",
@@ -605,7 +581,7 @@ export default function HomePage() {
             </div>
           </div>
           <div className="flex flex-col gap-4 lg:col-span-6 lg:items-end">
-            <AgentPrompt quickstart={quickstart} display={unwrap(quickstart)} />
+            <AgentPrompt quickstart={quickstart} display={quickstartDisplay} />
             <Text as="p" display="block" color="secondary">
               Or have it run <code>npm create jazz</code>. Read the{" "}
               <AppLink href="/docs/setup/run-locally">quickstart</AppLink> or join the{" "}
