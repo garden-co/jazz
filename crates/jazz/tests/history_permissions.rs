@@ -2373,3 +2373,97 @@ fn a_relay_passes_on_that_a_version_it_wrote_is_not_the_readers() {
         }
     }
 }
+
+/// Bob's worker, linked to a server, and his tab, linked to the worker,
+/// with a live history of the note in the tab.
+struct TabHistory {
+    server: Db,
+    worker: Db,
+    tab: Db,
+    live: jazz::db::SubscriptionStream,
+}
+
+impl TabHistory {
+    fn open() -> Self {
+        let schema = reviewer_history_schema();
+        let (server, worker) = synced(schema.clone(), bob());
+        let tab = block_on(Db::open(DbConfig::new(
+            schema,
+            DbIdentity {
+                node: NodeUuid::from_bytes([0x03; 16]),
+                author: bob(),
+            },
+        )))
+        .unwrap();
+        block_on(tab.set_non_durable_client());
+        link_with_features(&tab, &worker, jazz::wire::current_wire_features());
+        let prepared = tab.prepare_query(&history_of(note())).unwrap();
+        let live = block_on(tab.subscribe(&prepared, ReadOpts::default())).unwrap();
+        let net = Self {
+            server,
+            worker,
+            tab,
+            live,
+        };
+        net.settle();
+        net
+    }
+
+    /// The tab first, so that the worker takes what the tab wrote before
+    /// it hears from the server.
+    fn settle(&self) {
+        for _ in 0..8 {
+            for db in [&self.tab, &self.worker, &self.server, &self.worker] {
+                block_on(db.tick()).unwrap();
+            }
+        }
+    }
+
+    /// Settled, the tab and the worker list what the server lists for Bob.
+    fn assert_lists(&self, expected: &[&str], case: &str) {
+        self.settle();
+        assert_eq!(history(&self.server, bob()).unwrap(), expected, "{case}");
+        assert_eq!(local(&self.worker, &history_of(note())), expected, "{case}");
+        assert_eq!(local(&self.tab, &history_of(note())), expected, "{case}");
+    }
+}
+
+/// Bob's tab holds "reviewed" as history: the note's current version is
+/// not his. He then writes the note in the tab. His worker holds that
+/// write, not yet settled, over the version it holds as history; what it
+/// was told of the hidden version still stands. It passes that on, and
+/// the tab keeps the older version in its history. The server accepts the
+/// write if it gave the note back to Bob meanwhile, and refuses it if the
+/// current version is still not his.
+///
+/// ```text
+/// server: reviewed, private ──CurrentHidden, [reviewed]──► worker ──► tab
+/// server: again (not sent yet)
+/// tab ──Commit "bob's"──► worker ──CurrentHidden──► tab (keeps "reviewed")
+/// server ──[again, bob's]──► worker ──► tab: reviewed, again, bob's
+/// ```
+#[test]
+fn a_tabs_own_write_keeps_the_older_versions_its_worker_sent_it() {
+    for given_back in [false, true] {
+        let case = format!("given_back={given_back}");
+        let mut net = TabHistory::open();
+        reviewed_then_private(&net.server);
+        net.assert_lists(&["reviewed"], &case);
+        assert_eq!(drain(&mut net.live), (vec!["reviewed".into()], 0), "{case}");
+        if given_back {
+            write_versions_after(&net.server, (alice(), Some(bob()), "again"));
+        }
+        write_versions_after(&net.tab, (alice(), Some(bob()), "bob's"));
+        let (listed, added, current): (&[_], _, &[_]) = if given_back {
+            let added = vec!["again".to_owned(), "bob's".to_owned()];
+            (&["reviewed", "again", "bob's"], added, &["bob's"])
+        } else {
+            (&["reviewed"], vec![], &[])
+        };
+        net.assert_lists(listed, &case);
+        let (mut arrived, removed) = drain(&mut net.live);
+        arrived.sort();
+        assert_eq!((arrived, removed), (added, 0), "{case}");
+        assert_eq!(local(&net.tab, &the_note()), current, "{case}");
+    }
+}
