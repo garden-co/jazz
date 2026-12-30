@@ -83,3 +83,29 @@ test("the Kotlin smoke test runs the AAR that ships, beside the other gates", ()
   assert.match(runs, /fetch jazz-kotlin-maven/);
   assert.match(runs, /test-kotlin-android-emulator\.sh "\$\{RUNNER_TEMP\}\/maven"/);
 });
+
+test("three nightly tests gate the release, exactly as the nightly runs them", () => {
+  const nightly = parse(
+    fs.readFileSync(path.join(root, ".github/workflows/nightly-tests.yml"), "utf8"),
+  ).jobs;
+  // What the gate changes: when the job runs, which commit, and no caches.
+  const comparable = ({ needs, if: _if, steps, ...job }) => ({
+    ...job,
+    steps: steps.map((step) =>
+      step.uses ? { uses: step.uses, sccacheS3: step.with["sccache-s3"] } : step,
+    ),
+  });
+  for (const id of ["e2ee-text-merge-load", "browser-soak", "commit-seq-older-core"]) {
+    const job = jobs[id];
+    assert.deepEqual(comparable(job), comparable(nightly[id]), id);
+    assert.deepEqual(job.needs, "resolve", `${id} doesn't wait for the artifacts`);
+    assert.equal(job.if, "inputs.probe-tag == ''");
+    assert.equal(job.steps[0].with.ref, "${{ needs.resolve.outputs.sha }}");
+    const setup = job.steps.find((s) => s.uses === "./.github/actions/setup-blacksmith");
+    assert.equal(setup.with["restore-caches"], "false");
+    assert.equal(setup.with["rust-cache"], "false");
+    assert.ok(jobs.publish.needs.includes(id), `publish needs ${id}`);
+    assert.ok(jobs.publish.if.includes(`needs.${id}.result == 'success'`));
+    assert.ok(jobs.verdict.needs.includes(id), `the verdict counts ${id}`);
+  }
+});

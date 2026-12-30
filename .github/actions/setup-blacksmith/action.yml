@@ -12,6 +12,12 @@ inputs:
       this off: with sccache warm, restoring them made no build faster.
     required: false
     default: "true"
+  restore-caches:
+    description: >-
+      Restore the pnpm store. Release checks turn this and rust-cache off, so
+      that they restore nothing an untrusted ref could have written.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -41,6 +47,7 @@ runs:
         test "$(readlink -f /github/home/.cache/ms-playwright)" = "${PLAYWRIGHT_BROWSERS_PATH}"
 
     - name: Restore pnpm store
+      if: inputs.restore-caches == 'true'
       uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: /github/home/.local/share/pnpm/store

@@ -17,7 +17,10 @@ run-name: ${{ inputs.probe-tag != '' && format('Cloud RC probe only, {0}', input
 #   - the Kotlin AAR that ships, on an Android emulator
 #     (dev/scripts/test-kotlin-android-emulator.sh);
 #   - the release preview (preview-jazz-tools-alpha-release.yml, publish's
-#     dry run) on the artifacts' packages.
+#     dry run) on the artifacts' packages;
+#   - three of the nightly tests, built from source, so they don't wait for the
+#     artifacts: encrypted text merges under load, the worker-bridge browser
+#     soak, and this core and an older one taking turns on one store.
 # Checks that used to run here and now run in release-artifacts.yml, on the
 # same files: the server binaries' heap-profile check, the packed Linux NAPI
 # receipts, the packaged jazz-rn Android and iOS consumer builds, the jazz-wasm
@@ -369,6 +372,131 @@ jobs:
           JAZZ_TOOLS="${RUNNER_TEMP}/server/jazz-tools-linux-x64" \
             bash dev/scripts/test-kotlin-android-emulator.sh "${RUNNER_TEMP}/maven"
 
+  # Three of the nightly tests, on the commit being released. Nothing else runs
+  # them before a release, and nightly-tests.yml says what each one covers. They
+  # keep its commands and settings (dev/scripts/rc-gate-legs.test.mjs compares
+  # them). They build from source, so they start with the run instead of waiting
+  # for the artifacts, and restore no cache an untrusted ref could write.
+  e2ee-text-merge-load:
+    name: Encrypted text merges under concurrent load, exact text
+    needs: resolve
+    if: inputs.probe-tag == ''
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          restore-caches: "false"
+          rust-cache: "false"
+          sccache-s3: false
+      # Each line: writers, note KB, seconds of typing, seed. A failing run
+      # prints which paragraphs lost or doubled text; JAZZ_TM_DUMP keeps the
+      # notes. The 100 KB+ lines with 4+ writers corrupted text before jazz#6589.
+      - name: Run the load configs with exact text asserted
+        env:
+          JAZZ_TM_ASSERT_EXACT: "1"
+          JAZZ_TM_DRAIN_SECS: "15"
+        shell: bash
+        # GitHub runs bash with -e: each config's failure is caught below so
+        # every config runs, and the step fails at the end if any did.
+        run: |
+          set -uo pipefail
+          cargo bench -p jazz-sim --bench e2ee_text_merge_load --no-run
+          failed=0
+          while read -r writers kb secs seed; do
+            echo "::group::${writers} writers, ${kb} KB, ${secs} s, seed ${seed}"
+            if ! JAZZ_TM_WRITERS="$writers" JAZZ_TM_DOC_KB="$kb" JAZZ_TM_SECS="$secs" JAZZ_SEED="$seed" \
+              cargo bench -p jazz-sim --bench e2ee_text_merge_load </dev/null; then
+              echo "::error::not exact: ${writers} writers, ${kb} KB, seed ${seed}"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done <<'CONFIGS'
+          2 10 10 1146439
+          8 10 10 1146439
+          2 875 5 1146439
+          4 100 10 1146439
+          4 100 10 99
+          8 100 10 1146439
+          4 875 5 1146439
+          CONFIGS
+          exit "$failed"
+
+  browser-soak:
+    name: Worker-bridge browser soak
+    needs: resolve
+    if: inputs.probe-tag == ''
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          restore-caches: "false"
+          rust-cache: "false"
+          sccache-s3: false
+      - name: Build correctness artifacts
+        run: node dev/gates/ensure-correctness-artifacts.mjs
+      - name: Run the soak tests
+        env:
+          JAZZ_BROWSER_SOAK: "1"
+          NO_COLOR: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir packages/jazz-tools test:browser:focused -- \
+            tests/browser/worker-bridge.test.ts \
+            -t "survives (repeated durable writes across fresh SharedWorker lifecycles|randomized concurrent writes and SharedWorker restarts)" \
+            | tee "${RUNNER_TEMP}/browser-soak.log"
+          # A filter that silently matches nothing, or a soak flag that stops
+          # reaching the config, would otherwise pass with every test skipped.
+          grep -E "Tests +2 passed" "${RUNNER_TEMP}/browser-soak.log"
+
+  commit-seq-older-core:
+    name: Commit seq row across an older core
+    needs: resolve
+    if: inputs.probe-tag == ''
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 60
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          restore-caches: "false"
+          rust-cache: "false"
+          sccache-s3: false
+      - name: Fetch the older core's tag
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git fetch --depth=1 --no-tags origin "refs/tags/v2.0.0-beta.0:refs/tags/v2.0.0-beta.0"
+      - name: Round trip with beta.0
+        run: node dev/gates/commit-seq-older-core.mjs v2.0.0-beta.0
+
   preview:
     name: Release preview
     needs: artifacts
@@ -621,6 +749,9 @@ jobs:
         rn-device-acceptance,
         rn-device-acceptance-built,
         kotlin-android-smoke,
+        e2ee-text-merge-load,
+        browser-soak,
+        commit-seq-older-core,
         preview,
         adopter-verdict,
       ]
@@ -634,6 +765,9 @@ jobs:
        (needs.rn-device-acceptance.result == 'skipped' && needs.rn-device-acceptance-built.result == 'success')) &&
       needs.preview.result == 'success' &&
       needs.kotlin-android-smoke.result == 'success' &&
+      needs.e2ee-text-merge-load.result == 'success' &&
+      needs.browser-soak.result == 'success' &&
+      needs.commit-seq-older-core.result == 'success' &&
       (needs.adopter-verdict.outputs.status == 'PASS' || needs.adopter-verdict.outputs.status == 'NEEDS_REVIEW')
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -933,6 +1067,9 @@ jobs:
         rn-device-acceptance,
         rn-device-acceptance-built,
         kotlin-android-smoke,
+        e2ee-text-merge-load,
+        browser-soak,
+        commit-seq-older-core,
         preview,
         rc-tarballs,
         smoke,
