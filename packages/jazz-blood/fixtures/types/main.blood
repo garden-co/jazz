@@ -44,6 +44,15 @@ fn run() needs { jazz.Native } fails { jazz.Error } {
     let found = db.all(jazzapp.samples.query().filter(jazzapp.samples.level().eq(.InProgress)))?
     check(found.len() == 1 && found[0].id == b.id, "query: by enum")?
 
+    let zero = 0.0f64
+    let invalid = jazzapp.SamplePatch { body: .Some("bad"), maybe_score: .Set(zero / zero) }
+    match try { jazzapp.samples.update(db, b.id, invalid)? } {
+        .Ok(_) => check(false, "an update with a NaN is refused")?
+        .Err(e) => check(e.message.contains("samples.maybeScore"), "update: the error names the column")?
+    }
+    let kept = one(db, b.id)?
+    check(kept.body == b.body && kept.maybe_score == b.maybe_score, "a refused update leaves the row alone")?
+
     let patch = jazzapp.SamplePatch { body: .Some("changed"), maybe_score: .Clear, note: .Set("hi") }
     let replay = try { std.json.decode<jazzapp.SamplePatch>(std.json.encode(patch))? } catch {
         e => fail jazz.Error { kind: .Decode, message: e.format() }
@@ -55,7 +64,6 @@ fn run() needs { jazz.Native } fails { jazz.Error } {
     check(c.maybe_score is .None, "update: clear")?
     check(c.level == .InProgress && c.score == 1.5, "update: keep")?
 
-    let zero = 0.0f64
     let bad = sample("bad")?
     // In a nullable column it would be stored as null and say nothing.
     bad.maybe_score = .Some(zero / zero)

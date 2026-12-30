@@ -143,6 +143,65 @@ test "a bearer token signs in, and watch shows a change" {
     }
 }
 
+/// Drop the connection so Jazz opens offline. Check which token it sends on the next attempt.
+fn wait_for_token(listener: std.os.Fd, current: str, seen: std.sync.Channel<bool>) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head = std.bytes.Bytes.new()
+        while !(head.to_str() ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv(conn, mut head)? == 0 { break }
+        }
+        if (head.to_str() ?? "").lower().contains("authorization: bearer $current\r\n") {
+            let _ = seen.send(true)
+            return
+        }
+    }
+}
+
+fn base64url(text: str) -> str {
+    let out: Vec<u8> = std.Vec.filled(std.enc.base64_encoded_len(text.len(), .UrlNoPad), 0u8)
+    let _ = std.enc.base64_encode_into(std.bytes.of_str(text), .UrlNoPad, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+@tag("relay") @timeout(ms: 15_000)
+test "watch gives Jazz the new token from the file when it reconnects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, jazz.Native } {
+        let set = settings("watch-token")?
+        let path = "${set[2]}.token"
+        // Jazz can reopen offline once this issuer and user have signed in here.
+        let claims = base64url(r#"{"iss":"https://idp.test","sub":"watch"}"#)
+        std.sys.write_text(path, "header.$claims.sig")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let seen: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move seen)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.set("TODO_DATA", set[2])
+            std.sys.Env.Test.set("TODO_TOKEN_FILE", path)
+            let _ = todo(["list"])?
+            std.sys.Env.Test.set("JAZZ_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/jazz")
+            scope {
+                let server = fork { try { wait_for_token(listener, "token-watch.2", seen)? } }
+                defer std.tasks.Task.cancel(move server)
+                let db = jazzapp.open(config()?)?
+                defer db.close(0)?
+                let live = db.subscribe(jazzapp.todos.query())?
+                defer live.close()
+                std.sys.write_text(path, "token-watch.2")?
+                for _ in 0..40 {
+                    assert watch_step(db, live)?
+                    if seen.recv_timeout(0) is .Ok(true) { return }
+                }
+                fail jazz.Error { kind: .Unknown, message: "Jazz never sent the new token" }
+            }
+        }
+    }
+}
+
 @tag("relay") @timeout(ms: 15_000)
 test "watch shows the first device's to-do in an empty folder" {
     provide { std.sys.Host, jazz.Native } {
@@ -275,6 +334,35 @@ test "add with an extra argument leaves the list empty" {
             assert todo([])? == ""
             assert status != 0
             assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: todo")
+        }
+    }
+}
+
+@tag("relay")
+test "add reports a write the server refuses and exits with an error" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("refused")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let id = add_first(set)?
+
+            // Offline, a second user can reuse the id. The server refuses it when add sends both writes.
+            std.sys.Env.Test.set("TODO_DEVICE_KEY", jazz.generate_device_key()?)
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-second")
+            std.sys.Env.Test.set("JAZZ_URL", "http://127.0.0.1:1/jazz")
+            {
+                let db = jazzapp.open(config()?)?
+                defer db.close(0)?
+                let _: jazzapp.Todo = jazz.insert(db, "todos", jazzapp.Todo { id, title: "bread", done: false })?
+            }
+
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("add")
+            std.sys.Env.Test.push_arg("tea")
+            let status = main()
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("added ")
+            assert status != 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("write rejected")
         }
     }
 }

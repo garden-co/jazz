@@ -1,3 +1,3 @@
-// A program over the bindings the generator writes for this folder's jazz.app.json, which the gate runs. Its
-// own package, so that building `jazz` leaves it out.
+// The gate runs this program with the generator's `types` golden.
+// A separate package keeps it out of the `jazz` build.
 Package { name: "types" }

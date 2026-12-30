@@ -81,7 +81,7 @@ fn run(timeout_ms: u64 = 10_000)
                     jazzapp.todos.delete(tx, todo.id)?
                 }
             } }?
-            db.wait_for_sync(timeout_ms)?
+            sent(db, timeout_ms)?
         }
         "watch" => {
             let live = db.subscribe(jazzapp.todos.query())?
