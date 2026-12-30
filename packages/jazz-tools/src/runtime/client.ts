@@ -26,6 +26,7 @@ import { authFailureReasonOf, isRenewableAuthFailure } from "./auth-state.js";
 import { httpUrlToWs } from "./url.js";
 import type { RemoteLinkState } from "./remote-link-state.js";
 import type { LinkFailure, LinkStatus, UploadStatus } from "./sync-status.js";
+import { nativeCoreErrorCode } from "./native-runtime/native-error-code.js";
 import { toError } from "./util.js";
 import { parseUuidBytes } from "./hex.js";
 import { cloneRowData } from "./structural-values.js";
@@ -954,7 +955,29 @@ function rejectionFromRuntimeWaitError(error: unknown): PersistedWriteRejectedEr
 }
 
 /**
- * Error returned when a write fails to be persisted at a given durability tier.
+ * A conflict a transaction ended with outside the authority's verdict, as the
+ * typed rejection every other conflict is: a read its snapshot can no longer
+ * answer, or a thin client's commit. Null for any other error.
+ */
+function conflictRejection(
+  error: unknown,
+  transactionId: TxId | OpenTransactionId,
+): PersistedWriteRejectedError | null {
+  if (error instanceof PersistedWriteRejectedError) return null;
+  if (nativeCoreErrorCode(error) !== "transaction_conflict") return null;
+  const { message } = toError(error);
+  const rejection = new PersistedWriteRejectedError(
+    transactionId as string as TxId,
+    "transaction_conflict",
+    /(?:^|: )\(transaction_conflict\):\s*(.*)$/s.exec(message)?.[1] || message,
+  );
+  rejection.cause = error;
+  return rejection;
+}
+
+/**
+ * Error returned when a write fails to be persisted at a given durability tier,
+ * or when a serializable transaction conflicts, also while it still reads.
  */
 export class PersistedWriteRejectedError extends Error {
   readonly name = "PersistedWriteRejectedError";
@@ -1818,7 +1841,7 @@ export class JazzClient {
       },
       (error) => {
         if (state) state.committing = false;
-        throw error;
+        throw conflictRejection(error, id) ?? error;
       },
     );
     return new WriteHandle(this.reportCommittedWrite(txId, state), this);
@@ -2340,13 +2363,18 @@ export class JazzClient {
       ? JSON.stringify(serializeRuntimeSession(effectiveSession))
       : undefined;
     const optionsJson = encodeQueryExecutionOptions(normalizedOptions);
-    const results = await this.runtime.query(
-      query,
-      sessionJson,
-      normalizedOptions.tier,
-      optionsJson,
-    );
-    return results as Row[];
+    try {
+      const results = await this.runtime.query(
+        query,
+        sessionJson,
+        normalizedOptions.tier,
+        optionsJson,
+      );
+      return results as Row[];
+    } catch (error) {
+      const transaction = normalizedOptions.openTransactionId;
+      throw (transaction && conflictRejection(error, transaction)) || error;
+    }
   }
 
   /**
@@ -2770,6 +2798,11 @@ export class JazzClient {
       });
     });
     ended.catch(() => undefined);
+    let committed: TxId | undefined;
+    void Promise.resolve(txId).then(
+      (id) => (committed = id),
+      () => undefined,
+    );
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (timeoutMs !== undefined) {
       timer = setTimeout(
@@ -2788,7 +2821,7 @@ export class JazzClient {
       await Promise.race([Promise.all([ready, completion]), ended]);
     } catch (error) {
       if (control.signal.aborted && error === control.signal.reason) throw error;
-      throw this.normalizeTransactionWaitError(error);
+      throw this.normalizeTransactionWaitError(error, committed);
     } finally {
       clearTimeout(timer);
       if (!control.signal.aborted) control.abort(new Error("write wait ended"));
@@ -2824,8 +2857,12 @@ export class JazzClient {
     }
   }
 
-  private normalizeTransactionWaitError(error: unknown): Error {
-    return rejectionFromRuntimeWaitError(error) ?? toError(error);
+  private normalizeTransactionWaitError(error: unknown, txId: TxId | undefined): Error {
+    return (
+      rejectionFromRuntimeWaitError(error) ??
+      (txId === undefined ? null : conflictRejection(error, txId)) ??
+      toError(error)
+    );
   }
 
   /**

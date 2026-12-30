@@ -27,6 +27,18 @@ interface JazzAdapterConfig {
 
 export { UnsupportedBetterAuthQueryError } from "./utils.js";
 
+/** How often a mutation runs before a conflict that keeps coming back is thrown. */
+const MAX_CONFLICT_ATTEMPTS = 20;
+
+/**
+ * The pause before attempt `tries + 1`: random, and longer the more often it conflicted. Requests
+ * racing on one row would otherwise run again in step, and each round lets one of them through.
+ */
+const conflictPause = (tries: number) =>
+  new Promise<void>((resolve) =>
+    setTimeout(resolve, Math.random() * 20 * Math.min(2 ** tries, 32)),
+  );
+
 export const jazzAdapter = (config: JazzAdapterConfig) => {
   const prefix = config.prefix ?? "better_auth_";
 
@@ -280,15 +292,16 @@ export const jazzAdapter = (config: JazzAdapterConfig) => {
         error instanceof PersistedWriteRejectedError &&
         (error.code === "serialization_conflict" || error.code === "transaction_conflict");
 
-      /** Re-runs `attempt` until it is not rejected by a concurrent serializable transaction. */
+      /** Re-runs `attempt` while a concurrent write rejects it, a bounded number of times. */
       const retryOnSerializationConflict = async <T>(attempt: () => Promise<T>): Promise<T> => {
-        while (true) {
+        for (let tries = 1; ; tries++) {
           try {
             return await attempt();
           } catch (error) {
-            if (isRetryableSerializationConflict(error)) continue;
-            throw error;
+            if (tries >= MAX_CONFLICT_ATTEMPTS || !isRetryableSerializationConflict(error))
+              throw error;
           }
+          await conflictPause(tries);
         }
       };
 

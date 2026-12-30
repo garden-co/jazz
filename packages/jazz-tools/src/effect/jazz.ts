@@ -35,14 +35,11 @@ export interface WaitOptions {
 }
 
 /** Row-level operations shared by {@link JazzDb} and {@link JazzTransaction}. */
-interface JazzReads {
+interface JazzReads<E = JazzError> {
   /** Run a query once and return every matching row. */
-  all<T>(query: QueryBuilder<T>, options?: QueryOptions): Effect.Effect<T[], JazzError>;
+  all<T>(query: QueryBuilder<T>, options?: QueryOptions): Effect.Effect<T[], E>;
   /** Run a query once and return the first matching row, if any. */
-  one<T>(
-    query: QueryBuilder<T>,
-    options?: QueryOptions,
-  ): Effect.Effect<Option.Option<T>, JazzError>;
+  one<T>(query: QueryBuilder<T>, options?: QueryOptions): Effect.Effect<Option.Option<T>, E>;
 }
 
 /** A Jazz database as an Effect service. Obtain it with `yield* Jazz`. */
@@ -99,15 +96,16 @@ export interface JazzDb extends JazzReads {
    * the commit.
    */
   transaction<A, E, R>(
-    body: (tx: JazzTransaction) => Effect.Effect<A, E, R>,
+    body: (tx: JazzTransaction<JazzError>) => Effect.Effect<A, E, R>,
     options?: WaitOptions,
   ): Effect.Effect<A, E | JazzError | JazzWriteRejected, R>;
 
   /**
    * Run `body` in a serializable transaction, validated serializably by the
    * authority. Commits and rolls back like {@link transaction}, then waits for
-   * the authority's verdict: a conflicting transaction fails with
-   * {@link JazzWriteRejected}, which makes `Effect.retry` a natural fit.
+   * the authority's verdict: a conflicting transaction, also one that conflicts
+   * while it reads, fails with {@link JazzWriteRejected}, which makes
+   * `Effect.retry` a natural fit.
    * Interrupting the verdict wait does not withdraw the committed transaction.
    */
   serializableTransaction<A, E, R>(
@@ -148,8 +146,15 @@ export interface JazzDb extends JazzReads {
   waitForSync(options?: { timeoutMs?: number }): Effect.Effect<void, JazzError>;
 }
 
-/** Operations available inside {@link JazzDb.transaction}. */
-export interface JazzTransaction extends JazzReads {
+/**
+ * Operations available inside {@link JazzDb.transaction} and
+ * {@link JazzDb.serializableTransaction}. Reads in a serializable transaction
+ * can also fail with {@link JazzWriteRejected}, on a conflict; those in an
+ * ordinary one are typed `JazzTransaction<JazzError>`.
+ */
+export interface JazzTransaction<
+  ReadError = JazzError | JazzWriteRejected,
+> extends JazzReads<ReadError> {
   /** The underlying core transaction. Do not commit or roll it back yourself. */
   readonly transaction: Transaction;
   insert<T, Init>(
@@ -274,17 +279,18 @@ const splitWait = <O extends WaitOptions>(
   return [rest, wait];
 };
 
-const makeReads = (target: {
-  all<T>(query: QueryBuilder<T>, options?: QueryOptions): Promise<T[]>;
-}): JazzReads => ({
+const makeReads = <E>(
+  target: { all<T>(query: QueryBuilder<T>, options?: QueryOptions): Promise<T[]> },
+  toFailure: (operation: string) => (cause: unknown) => E,
+): JazzReads<E> => ({
   all: (query, options) =>
-    Effect.tryPromise({ try: () => target.all(query, options), catch: toJazzError("all") }),
+    Effect.tryPromise({ try: () => target.all(query, options), catch: toFailure("all") }),
   one: (query, options) =>
     Effect.tryPromise({
       // The same lowering as `Db.one` and `Transaction.one`, which return
       // `null` where this returns `Option.none()`.
       try: async () => (await target.all(limitQueryToOne(query), options))[0],
-      catch: toJazzError("one"),
+      catch: toFailure("one"),
     }).pipe(Effect.map(Option.fromUndefinedOr)),
 });
 
@@ -298,9 +304,10 @@ function makeJazzDb(db: Db): JazzDb {
       Effect.as(waitFor(operation, handle, wait), handle.value),
     );
 
-  const runTransaction = <A, E, R, K extends TransactionKind>(
-    kind: K,
-    body: (tx: JazzTransaction) => Effect.Effect<A, E, R>,
+  const runTransaction = <A, E, R, ReadError>(
+    kind: TransactionKind,
+    toReadFailure: (operation: string) => (cause: unknown) => ReadError,
+    body: (tx: JazzTransaction<ReadError>) => Effect.Effect<A, E, R>,
     wait: DurabilityTier | undefined,
   ): Effect.Effect<A, E | JazzError | JazzWriteRejected, R> =>
     Effect.uninterruptibleMask((restore) =>
@@ -312,7 +319,7 @@ function makeJazzDb(db: Db): JazzDb {
         });
         const rollback = Effect.ignore(Effect.tryPromise(() => transaction.rollback()));
         const exit = yield* Effect.exit(
-          restore(Effect.suspend(() => body(makeJazzTransaction(transaction)))),
+          restore(Effect.suspend(() => body(makeJazzTransaction(transaction, toReadFailure)))),
         );
         if (Exit.isFailure(exit)) {
           yield* rollback;
@@ -327,7 +334,7 @@ function makeJazzDb(db: Db): JazzDb {
         // surfaces here, and the transaction is rolled back like the core does.
         yield* Effect.tryPromise({
           try: () => committed.txId,
-          catch: toJazzError("commit"),
+          catch: toWriteError("commit"),
         }).pipe(Effect.tapError(() => rollback));
         if (kind === "serializable") {
           yield* restore(
@@ -354,7 +361,7 @@ function makeJazzDb(db: Db): JazzDb {
 
   return {
     db,
-    ...makeReads(db),
+    ...makeReads(db, toJazzError),
 
     stream: <T extends { id: string }>(query: QueryBuilder<T>, options?: QueryOptions) =>
       Stream.callback<T[], JazzError>(
@@ -406,8 +413,9 @@ function makeJazzDb(db: Db): JazzDb {
       return write("restore", wait, () => db.restore(table, id, data, rest));
     },
 
-    transaction: (body, options) => runTransaction("mergeable", body, options?.wait),
-    serializableTransaction: (body) => runTransaction("serializable", body, undefined),
+    transaction: (body, options) => runTransaction("mergeable", toJazzError, body, options?.wait),
+    serializableTransaction: (body) =>
+      runTransaction("serializable", toWriteError, body, undefined),
 
     canInsert: (table, data) =>
       Effect.tryPromise({ try: () => db.canInsert(table, data), catch: toJazzError("canInsert") }),
@@ -436,12 +444,15 @@ function makeJazzDb(db: Db): JazzDb {
   };
 }
 
-function makeJazzTransaction(transaction: Transaction): JazzTransaction {
+function makeJazzTransaction<ReadError>(
+  transaction: Transaction,
+  toReadFailure: (operation: string) => (cause: unknown) => ReadError,
+): JazzTransaction<ReadError> {
   const sync = <A>(operation: string, run: () => A): Effect.Effect<A, JazzError> =>
     Effect.try({ try: run, catch: toJazzError(operation) });
   return {
     transaction,
-    ...makeReads(transaction),
+    ...makeReads(transaction, toReadFailure),
     insert: (table, data, options) =>
       sync("insert", () => transaction.insert(table, data, options)),
     upsert: (table, id, data, options) =>

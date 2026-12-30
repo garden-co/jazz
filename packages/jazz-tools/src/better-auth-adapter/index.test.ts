@@ -16,6 +16,7 @@ import {
   permissionsFile as fixturePermissionsFile,
   wasmSchema as wasmSchemaExample,
 } from "./fixtures/app.js";
+import { PersistedWriteRejectedError } from "../runtime/client.js";
 import { jazzAdapter } from "./index.js";
 import { UnsupportedBetterAuthQueryError } from "./utils.js";
 import { accountRegistryUrl } from "../accounts/context.js";
@@ -478,6 +479,44 @@ describe("jazzAdapter", () => {
       await asyncAdapter.delete({ model: "user", where });
       expect(await asyncAdapter.findOne({ model: "user", where })).toBeNull();
     });
+
+    it("runs a mutation again after a conflict met while reading, a bounded number of times", async () => {
+      const db = context.asBackend(wasmSchemaExample);
+      const conflict = new PersistedWriteRejectedError(
+        "tx" as never,
+        "transaction_conflict",
+        "Retry the transaction",
+      );
+      const transact = vi.spyOn(db, "serializableTransaction");
+      const retrying = jazzAdapter({ db: () => db, schema: wasmSchemaExample })({});
+      const data = { name: "Racer", email: "racer@example.com", emailVerified: false };
+      transact.mockRejectedValueOnce(conflict).mockRejectedValueOnce(conflict);
+      const created = await retrying.create({ model: "user", data });
+      expect(transact).toHaveBeenCalledTimes(3);
+      const where = [{ field: "id", value: created.id }];
+      expect(await retrying.findOne({ model: "user", where })).toMatchObject(data);
+
+      transact.mockClear().mockRejectedValue(conflict);
+      await expect(
+        retrying.update({ model: "user", where, update: { name: "Never" } }),
+      ).rejects.toBe(conflict);
+      expect(transact).toHaveBeenCalledTimes(20);
+    });
+
+    it("lets every request racing for one row through", async () => {
+      const racing = jazzAdapter({
+        db: () => context.asBackend(wasmSchemaExample),
+        schema: wasmSchemaExample,
+      })({});
+      const data = { name: "Racer 0", email: "racers@example.com", emailVerified: false };
+      const { id } = await racing.create({ model: "user", data });
+      const where = [{ field: "id", value: id }];
+      const requests = Array.from({ length: 30 }, (_, i) =>
+        racing.update({ model: "user", where, update: { name: `Racer ${i}` } }),
+      );
+      const failed = (await Promise.allSettled(requests)).filter((r) => r.status === "rejected");
+      expect(failed).toEqual([]);
+    }, 60_000);
 
     it("lowers supported result bounds into the Jazz query", async () => {
       const boundedDb = context.asBackend(wasmSchemaExample);

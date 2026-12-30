@@ -4,7 +4,7 @@ import { afterEach, expect, it } from "vitest";
 import type { AccountStore } from "../accounts/persistence.js";
 import { startTestJazz, testApp, type TestJazz } from "../testing/index.js";
 import { isThinDb } from "../runtime/local-first-upgrade.js";
-import { createOpenTransactionId } from "../runtime/client.js";
+import { createOpenTransactionId, PersistedWriteRejectedError } from "../runtime/client.js";
 import type { ThinRuntime } from "../thin/thin-runtime.js";
 import type { ThinOp } from "../thin/wire.js";
 import { encodeCellsForRow, parseUuid } from "../runtime/native-runtime/native-runtime-adapter.js";
@@ -318,4 +318,54 @@ it("runs the transaction of a client built against an app that ships migrations"
     "after 1",
     "in a transaction",
   ]);
+}, 60_000);
+
+it("rejects a thin transaction's conflict as a typed rejection, at its commit and at a read", async () => {
+  const sharedApp = testApp({
+    tables: {
+      docs: { columns: { title: "string" } },
+      gates: { columns: { open: "boolean" } },
+    },
+  });
+  server = await startTestJazz({
+    app: sharedApp,
+    permissions: {
+      format: 1,
+      tables: {
+        docs: { read: "exists gates(open = true)", insert: "true", update: "true" },
+        gates: { read: "true", insert: "true", update: "true" },
+      },
+    },
+    coreOptions: { inMemory: true },
+  });
+  const session = await thinSession({
+    scope: server.appId,
+    serverUrl: server.url,
+    initial: "device",
+  });
+  const db = session.getSnapshot().client!.db;
+  expect(isThinDb(db)).toBe(true);
+  const gate = await db.insert(sharedApp.gates, { open: true }).wait({ tier: "global" });
+  const doc = await db.insert(sharedApp.docs, { title: "first" }).wait({ tier: "global" });
+  const failure = (run: Promise<unknown>) =>
+    run.then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+  const losing = db.beginSerializableTransaction();
+  expect(await losing.one(sharedApp.docs.where({ id: doc.id }))).toMatchObject({ title: "first" });
+  await db.update(sharedApp.docs, doc.id, { title: "second" }).wait({ tier: "global" });
+  losing.update(sharedApp.docs, doc.id, { title: "lost" });
+  const atCommit = await failure(losing.commit().wait());
+  expect(atCommit).toBeInstanceOf(PersistedWriteRejectedError);
+  expect(atCommit).toMatchObject({ code: "transaction_conflict" });
+
+  const reading = db.beginSerializableTransaction();
+  await reading.all(sharedApp.gates);
+  await db.update(sharedApp.gates, gate.id, { open: false }).wait({ tier: "global" });
+  const atRead = await failure(reading.all(sharedApp.docs, { tier: "remote" }));
+  expect(atRead).toBeInstanceOf(PersistedWriteRejectedError);
+  expect(atRead).toMatchObject({ code: "transaction_conflict" });
+  await reading.rollback();
 }, 60_000);
