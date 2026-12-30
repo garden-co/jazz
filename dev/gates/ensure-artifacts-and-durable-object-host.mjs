@@ -14,9 +14,12 @@
  * builds in its own Cargo target directory so the two do not serialize on
  * Cargo's build-directory lock. This fails if either fails, after both end.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { prepareWasmOpt } from "../../crates/jazz-wasm/size-build.mjs";
+import { prepareRustToolchain } from "./build-test-artifacts.mjs";
 
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
@@ -72,9 +75,38 @@ export async function ensureArtifactsAndDurableObjectHost(runStep = run) {
   if (failures.length) throw new Error(failures.join("; "));
 }
 
+/** wasm-pack downloads its own wasm-bindgen unless this version is on PATH. */
+export function hasPinnedWasmBindgen(
+  lock = readFileSync(join(root, "Cargo.lock"), "utf8"),
+  version = () => spawnSync("wasm-bindgen", ["--version"], { encoding: "utf8" }).stdout,
+) {
+  const pinned = /^name = "wasm-bindgen"\nversion = "([^"]+)"$/m.exec(lock)?.[1];
+  return pinned !== undefined && version()?.trim() === `wasm-bindgen ${pinned}`;
+}
+
+/**
+ * Install what the builds share before any of them starts: two builds fetching
+ * the same tool at once can break each other's download. The host script then
+ * builds its two WASMs together, unless each would still fetch wasm-bindgen.
+ */
+export async function prepareTools({
+  toolchain = prepareRustToolchain,
+  wasmOpt = prepareWasmOpt,
+  pinnedWasmBindgen = hasPinnedWasmBindgen,
+} = {}) {
+  await toolchain();
+  wasmOpt();
+  if (pinnedWasmBindgen()) return { JAZZ_PARALLEL_HOST_BUILDS: "1" };
+  console.log("durable-object-host: no pinned wasm-bindgen on PATH; building one WASM at a time");
+  return {};
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  ensureArtifactsAndDurableObjectHost().catch((error) => {
+  try {
+    Object.assign(process.env, await prepareTools());
+    await ensureArtifactsAndDurableObjectHost();
+  } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
-  });
+  }
 }

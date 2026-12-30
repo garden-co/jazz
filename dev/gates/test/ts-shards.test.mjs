@@ -17,6 +17,11 @@ import {
   planFor,
   runPlan,
 } from "../local-ci-equivalent.mjs";
+import { tmpdir } from "node:os";
+import {
+  hasPinnedWasmBindgen,
+  prepareTools,
+} from "../ensure-artifacts-and-durable-object-host.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const runner = path.join(root, "dev/gates/run-ts-tests.sh");
@@ -281,4 +286,152 @@ test("the -Oz host that ships runs the full Durable Object suite before every re
     "pnpm --filter jazz-wasm build:backend",
     "node dev/gates/run-ts-consumers.mjs --shard durable-objects",
   ]);
+});
+
+const hostScript = "packages/jazz-tools/scripts/ensure-durable-object-host.mjs";
+
+// A stand-in `pnpm` for `build:<profile>`. With WAIT_FOR_OTHER, it finishes
+// only once the other build has started too.
+const fakePnpm = `#!/usr/bin/env node
+const fs = require("node:fs");
+const profile = process.argv.find((arg) => arg.startsWith("build:")).slice("build:".length);
+const { LOG, WASM, FAIL, WAIT_FOR_OTHER } = process.env;
+const log = (event) =>
+  fs.appendFileSync(LOG, JSON.stringify({ event, profile, target: process.env.CARGO_TARGET_DIR, args: process.argv.slice(2) }) + "\\n");
+log("start");
+const deadline = Date.now() + 20_000;
+(function finish() {
+  if (WAIT_FOR_OTHER && fs.readFileSync(LOG, "utf8").split('"start"').length < 3) {
+    if (Date.now() > deadline) process.exit(9);
+    return setTimeout(finish, 10);
+  }
+  log("end");
+  if (FAIL === profile) process.exit(3);
+  const pkg = WASM + "/" + profile + "/pkg";
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(pkg + (profile === "backend" ? "/jazz_wasm_backend_bg.wasm" : "/jazz_wasm_do_bg.wasm"), profile);
+})();
+`;
+
+function ensure(t, env) {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), "jazz-do-host-")));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.cpSync(path.join(root, hostScript), path.join(dir, hostScript));
+  fs.cpSync(path.join(root, "dev/artifacts"), path.join(dir, "dev/artifacts"), { recursive: true });
+  fs.symlinkSync(path.join(root, "node_modules"), path.join(dir, "node_modules"));
+  const wasm = path.join(dir, "packages/jazz-tools/node_modules/jazz-wasm");
+  fs.mkdirSync(wasm, { recursive: true });
+  fs.writeFileSync(path.join(wasm, "package.json"), '{"name":"jazz-wasm"}');
+  fs.mkdirSync(path.join(dir, "bin"));
+  fs.writeFileSync(path.join(dir, "bin/pnpm"), fakePnpm, { mode: 0o755 });
+  const log = path.join(dir, "log");
+  const inherited = { ...process.env };
+  delete inherited.JAZZ_PARALLEL_HOST_BUILDS;
+  const result = spawnSync(
+    process.execPath,
+    [path.join(dir, hostScript), "--wasm-opt-level", "O1"],
+    {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...inherited,
+        PATH: `${path.join(dir, "bin")}${path.delimiter}${process.env.PATH}`,
+        CARGO_TARGET_DIR: path.join(dir, "target/host"),
+        LOG: log,
+        WASM: wasm,
+        ...env,
+      },
+    },
+  );
+  const events = fs.readFileSync(log, "utf8").trim().split("\n").map(JSON.parse);
+  return { dir, wasm, result, events };
+}
+
+test("CI builds the Durable Object core and the backend at the same time, apart from each other", (t) => {
+  const { dir, result, events } = ensure(t, {
+    JAZZ_PARALLEL_HOST_BUILDS: "1",
+    WAIT_FOR_OTHER: "1",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const started = events.filter(({ event }) => event === "start");
+  assert.deepEqual(
+    Object.fromEntries(started.map(({ profile, target }) => [profile, path.relative(dir, target)])),
+    { "durable-object": "target/host/durable-object", backend: "target/host/backend" },
+  );
+  for (const { profile, args } of started)
+    assert.deepEqual(args, ["--filter", "jazz-wasm", `build:${profile}`, "--wasm-opt-level", "O1"]);
+});
+
+test("either build failing fails the step, after both have ended", (t) => {
+  for (const FAIL of ["durable-object", "backend"]) {
+    const { result, events } = ensure(t, {
+      JAZZ_PARALLEL_HOST_BUILDS: "1",
+      WAIT_FOR_OTHER: "1",
+      FAIL,
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, new RegExp(`build:${FAIL} failed with exit 3`));
+    assert.equal(events.filter(({ event }) => event === "end").length, 2);
+  }
+});
+
+test("without the CI switch the two builds run one after the other in one target directory", (t) => {
+  const { dir, result, events } = ensure(t, {});
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(
+    events.map(({ event, profile, target }) => [event, profile, path.relative(dir, target)]),
+    [
+      ["start", "durable-object", "target/host"],
+      ["end", "durable-object", "target/host"],
+      ["start", "backend", "target/host"],
+      ["end", "backend", "target/host"],
+    ],
+  );
+});
+
+test("shared tools are installed before the builds, which run together only when none is left to fetch", async () => {
+  const prepare = async (pinned) => {
+    const calls = [];
+    const env = await prepareTools({
+      toolchain: async () => {
+        await new Promise((done) => setTimeout(done, 5));
+        calls.push("toolchain");
+      },
+      wasmOpt: () => calls.push("wasm-opt"),
+      pinnedWasmBindgen: () => pinned,
+    });
+    assert.deepEqual(calls, ["toolchain", "wasm-opt"]);
+    return env;
+  };
+  assert.deepEqual(await prepare(true), { JAZZ_PARALLEL_HOST_BUILDS: "1" });
+  assert.deepEqual(await prepare(false), {});
+
+  const lock = '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.117"\n';
+  assert.equal(
+    hasPinnedWasmBindgen(lock, () => "wasm-bindgen 0.2.117\n"),
+    true,
+  );
+  assert.equal(
+    hasPinnedWasmBindgen(lock, () => "wasm-bindgen 0.2.116\n"),
+    false,
+  );
+  assert.equal(
+    hasPinnedWasmBindgen(lock, () => undefined),
+    false,
+  );
+
+  const step = fs.readFileSync(
+    path.join(root, "dev/gates/ensure-artifacts-and-durable-object-host.mjs"),
+    "utf8",
+  );
+  assert.match(
+    step,
+    /await prepareTools\(\)\);\n\s+await ensureArtifactsAndDurableObjectHost\(\);/,
+  );
+});
+
+test("the CI image has the wasm-bindgen that Cargo.lock pins, so CI builds the two together", () => {
+  const image = fs.readFileSync(path.join(root, "dev/ci/toolchain/Dockerfile"), "utf8");
+  const version = /^ARG WASM_BINDGEN_VERSION=(.+)$/m.exec(image)?.[1];
+  assert.ok(hasPinnedWasmBindgen(undefined, () => `wasm-bindgen ${version}`));
 });

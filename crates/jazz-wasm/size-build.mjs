@@ -99,3 +99,6 @@ export function sizeTunedBuild({
   rmSync(join(outDir, ".gitignore"), { force: true });
   writeFileSync(join(outDir, "build.json"), `${JSON.stringify({ wasmOptLevel })}\n`);
 }
+
+/** Fetch wasm-opt if it is missing, before builds that would each fetch it start together. */
+export const prepareWasmOpt = () => void wasmOpt("prepare wasm-opt");
