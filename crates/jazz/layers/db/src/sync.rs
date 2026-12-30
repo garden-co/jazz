@@ -14703,16 +14703,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     /// [`Db::record_upload`] of ops already named by stored names.
-    /// `claims`: the claims its session writes were staged with, when they
-    /// were staged before now (a transaction); otherwise those its session
-    /// writes carry.
-    pub(crate) async fn record_stored_upload(
+    /// A transaction keeps the claims and text bases its writes were staged with.
+    pub(super) async fn record_stored_upload(
         &self,
         ops: Vec<StagedOp>,
         seq: u64,
         kind: Kind,
         relayed: Option<Relayed>,
-        claims: Option<BTreeMap<String, Value>>,
+        batch: Option<&super::Batch>,
         retention: Option<&BTreeSet<String>>,
     ) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
@@ -14736,7 +14734,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             None => Acting::Own,
             Some(author) if session => Acting::Session {
                 author: author.canonical().to_owned(),
-                claims: claims
+                claims: batch
+                    .and_then(|batch| batch.claims.clone())
                     .or_else(|| {
                         ops.iter()
                             .find_map(StagedOp::session_claims)
@@ -14754,9 +14753,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             None => inner.written_rows(&ops, seq).await?,
         };
         let mut baselines = Vec::new();
-        // What this replica built each row it wrote on (SPEC 4 §4.6): its
-        // newest pending commit to the row, else the settled image under
-        // its pending writes.
+        let name_staged = |base: &super::StagedTextBase| match inner.read_version(base.rank) {
+            (None, seq) => BuiltOn::Seq(seq),
+            (Some(node), tx) if node == *inner.identity.node.as_bytes() => {
+                BuiltOn::Own { back: seq - tx }
+            }
+            (Some(node), tx) => BuiltOn::Commit { node, tx },
+        };
+        let staged_bases: HashMap<_, _> = batch
+            .map(|batch| batch.text_bases().collect())
+            .unwrap_or_default();
+        // What this replica built each row it wrote on (SPEC 4 §4.6): the
+        // staged text base when present, else its newest pending commit to
+        // the row or the settled image under its pending writes.
         let mut bases = Vec::new();
         // The settled image of each written row, which its chunked values
         // go as deltas over (SPEC 19.8).
@@ -14810,6 +14819,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if on.is_some() {
                 over.insert(row_key.clone());
             }
+            // The row's first staged write may precede a concurrent edit.
+            // Chunk deltas still travel over the current settled image.
+            let on = match staged_bases.get(&(table.as_str(), *row, key.as_slice())) {
+                Some(base) if base.from.is_none() => Some(name_staged(base)),
+                // It copied another branch. Name that version below, even if a
+                // head version reached the replica before it committed.
+                Some(_) => None,
+                None => on,
+            };
             if relayed.is_none()
                 && let Some(on) = on
                 && let Some(&op) = by_row
@@ -14846,11 +14864,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 else {
                     continue;
                 };
-                if by_row
+                let Some(&first) = by_row
                     .get(&(name.clone(), *row))
                     .and_then(|ops| ops.first())
-                    != Some(&index)
-                {
+                else {
+                    continue;
+                };
+                if first != index && staged_bases.is_empty() {
                     continue;
                 }
                 // Stored-name ops key their selectors as the write layout
@@ -14864,11 +14884,25 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     table.branch_key_names = source.branch_by.clone();
                 }
                 let (head_key, base_key) = (table.selector_key(head)?, table.selector_key(base)?);
-                if head_key == base_key
+                let staged = staged_bases
+                    .get(&(name.as_str(), *row, head_key.as_slice()))
+                    .filter(|staged| staged.from.as_ref() == Some(&base_key));
+                if (first != index && staged.is_none())
+                    || head_key == base_key
                     || bases.iter().any(|(at, base): &(usize, WireBase)| {
-                        *at == index && (base.key == head_key || base.key == base_key)
+                        *at == first && (base.key == head_key || base.key == base_key)
                     })
                 {
+                    continue;
+                }
+                if let Some(staged) = staged {
+                    bases.push((
+                        first,
+                        WireBase {
+                            key: base_key,
+                            on: name_staged(staged),
+                        },
+                    ));
                     continue;
                 }
                 let base_row = (table.stored.clone(), *row, base_key.clone());
@@ -25020,7 +25054,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .enumerate()
             .flat_map(|(index, op)| op.bases.iter().map(move |base| (index, base.clone())))
             .collect();
-        let probes = crate::db::row_history::BaseProbe::of(&ops);
+        let probes = crate::db::row_history::BaseProbe::of(&ops, &active_schema);
         let unapplied = if applied {
             None
         } else {

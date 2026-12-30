@@ -20,8 +20,8 @@ use std::task::{Context, Poll, Waker};
 
 use duplex_transport::duplex;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, LargeValueUpdateSplice, ReadOpts, RemoteLinkHint, SubscriptionStream,
-    Upstream, block_on,
+    Db, DbConfig, DbIdentity, LargeValueUpdateSplice, ReadOpts, Reason, RemoteLinkHint,
+    SubscriptionStream, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::Query;
@@ -766,6 +766,299 @@ fn large_value_splices_and_appends_merge_too() {
     net.online(1);
     net.settle(1, bob);
     net.assert_everywhere(row, "body", &format!("Preface. {base}The end."));
+}
+
+/// Alice upserts an existing row, then updates it again. Both staged edits
+/// merge with Bob's edit, which she receives before committing.
+///
+/// Alice  stage ────────────► stage again ──► commit
+/// Bob           edit ──────┘
+#[test]
+fn transaction_merges_edits_received_before_commit() {
+    let net = Net::new(2);
+    let row = net.seed(
+        0,
+        &[
+            ("body", "one two"),
+            ("notes", "make this bold"),
+            ("page", "<p>one two</p>"),
+            ("title", "seed"),
+        ],
+    );
+    let tx = block_on(net.db(0).mergeable_tx()).unwrap();
+    block_on(tx.upsert(
+        "docs",
+        row,
+        cells(&[
+            ("body", "one two three"),
+            ("notes", "make **this** bold"),
+            ("page", "<p>one <b>two</b></p>"),
+            ("title", "alice"),
+        ]),
+        Default::default(),
+    ))
+    .unwrap();
+    let bob = net.edit(
+        1,
+        row,
+        &[
+            ("body", "zero one two"),
+            ("notes", "make this bold!"),
+            ("page", "<p>zero one two</p>"),
+            ("title", "bob"),
+        ],
+    );
+    net.settle(1, bob);
+    assert_eq!(Net::read(net.db(0), row, "body"), "zero one two");
+    block_on(tx.update(
+        "docs",
+        row,
+        cells(&[("body", "one two three four")]),
+        Default::default(),
+    ))
+    .unwrap();
+    let alice = block_on(tx.commit()).unwrap().0;
+    net.settle(0, alice);
+    net.assert_everywhere(row, "body", "zero one two three four");
+    net.assert_everywhere(row, "notes", "make **this** bold!");
+    net.assert_everywhere(row, "page", "<p>zero one <b>two</b></p>");
+    net.assert_everywhere(row, "title", "alice");
+}
+
+/// Alice changes a title and body in either order. Bob's text edit arrives
+/// before she commits, and both text edits survive on every replica.
+///
+/// Alice  stage title and body ──────────► commit
+/// Bob                         edit ─────┘
+#[test]
+fn transaction_merges_connected_title_and_body_edits_in_either_order() {
+    let title = ("title", "alice");
+    let body = ("body", "one two three");
+    for edits in [[title, body], [body, title]] {
+        let net = Net::new(2);
+        let row = net.seed(0, &[("body", "one two"), ("title", "seed")]);
+        let tx = block_on(net.db(0).mergeable_tx()).unwrap();
+        for edit in edits {
+            block_on(tx.update("docs", row, cells(&[edit]), Default::default())).unwrap();
+        }
+        let bob = net.edit(1, row, &[("body", "zero one two")]);
+        net.settle(1, bob);
+        assert_eq!(Net::read(net.db(0), row, "body"), "zero one two");
+        let alice = block_on(tx.commit()).unwrap().0;
+        net.settle(0, alice);
+        net.assert_everywhere(row, "body", "zero one two three");
+        net.assert_everywhere(row, "title", "alice");
+    }
+}
+
+/// Alice changes a title and body in either order. Bob edits the body on
+/// the same local database while her transaction is open.
+///
+/// Alice  stage title and body ────────► commit
+/// Bob                         edit ───┘
+#[test]
+fn transaction_merges_local_title_and_body_edits_in_either_order() {
+    let title = ("title", "alice");
+    let body = ("body", "one two three");
+    for edits in [[title, body], [body, title]] {
+        let db = open(CORE, AuthorSubject::SYSTEM);
+        let row = block_on(db.insert("docs", cells(&[("body", "one two")]), Default::default()))
+            .unwrap()
+            .row_uuid();
+        let tx = block_on(db.mergeable_tx()).unwrap();
+        for edit in edits {
+            block_on(tx.update("docs", row, cells(&[edit]), Default::default())).unwrap();
+        }
+        block_on(db.update(
+            "docs",
+            row,
+            cells(&[("body", "zero one two")]),
+            Default::default(),
+        ))
+        .unwrap();
+        block_on(tx.commit()).unwrap();
+        assert_eq!(Net::read(&db, row, "body"), "zero one two three");
+        assert_eq!(Net::read(&db, row, "title"), "alice");
+    }
+}
+
+/// Bob writes through the same local authority while Alice's transaction is open.
+///
+/// Alice  stage ─────────► commit
+/// Bob            edit ──┘
+#[test]
+fn transaction_merges_a_local_edit_before_commit() {
+    let db = open(CORE, AuthorSubject::SYSTEM);
+    let row = block_on(db.insert("docs", cells(&[("body", "one two")]), Default::default()))
+        .unwrap()
+        .row_uuid();
+    let tx = block_on(db.mergeable_tx()).unwrap();
+    block_on(tx.update(
+        "docs",
+        row,
+        cells(&[("body", "one two three")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(db.update(
+        "docs",
+        row,
+        cells(&[("body", "zero one two")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(tx.commit()).unwrap();
+    assert_eq!(Net::read(&db, row, "body"), "zero one two three");
+}
+
+/// After Alice's transaction merges Bob's edit, her direct update stores
+/// exactly the replacement she supplies.
+///
+/// Alice  stage ───────────► commit ──► replace body
+/// Bob           edit ─────┘
+#[test]
+fn transaction_merge_does_not_reuse_its_base_for_a_direct_update() {
+    let db = open(CORE, AuthorSubject::SYSTEM);
+    let row = block_on(db.insert("docs", cells(&[("body", "one two")]), Default::default()))
+        .unwrap()
+        .row_uuid();
+    let tx = block_on(db.mergeable_tx()).unwrap();
+    block_on(tx.update(
+        "docs",
+        row,
+        cells(&[("body", "one two three")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(db.update(
+        "docs",
+        row,
+        cells(&[("body", "zero one two")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(tx.commit()).unwrap();
+    assert_eq!(Net::read(&db, row, "body"), "zero one two three");
+
+    block_on(db.update(
+        "docs",
+        row,
+        cells(&[("body", "one two three four")]),
+        Default::default(),
+    ))
+    .unwrap();
+    assert_eq!(Net::read(&db, row, "body"), "one two three four");
+}
+
+/// Alice cannot commit a text edit once Bob has removed the version she edited.
+///
+/// Alice  stage ─────────────────────────► commit (BaseTruncated)
+/// Bob            scrub ──► truncate history
+#[test]
+fn transaction_refuses_an_edit_over_a_truncated_base() {
+    let db = open(CORE, AuthorSubject::SYSTEM);
+    block_on(db.set_authority()).unwrap();
+    let row = block_on(db.insert("docs", cells(&[("body", "original")]), Default::default()))
+        .unwrap()
+        .row_uuid();
+    let tx = block_on(db.mergeable_tx()).unwrap();
+    block_on(tx.update(
+        "docs",
+        row,
+        cells(&[("body", "original with an edit")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(db.update(
+        "docs",
+        row,
+        cells(&[("body", "scrubbed")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(db.tick()).unwrap();
+    block_on(db.truncate_history("docs", &[row])).unwrap();
+    let error = block_on(tx.commit()).expect_err("the staged base was truncated");
+    assert_eq!(error.reason, Some(Reason::BaseTruncated));
+    assert_eq!(Net::read(&db, row, "body"), "scrubbed");
+}
+
+/// Bob removes the row version Alice saw. Her title-only transaction
+/// can still commit on the local database, since it needs no text base.
+///
+/// Alice  stage title ──────────────────────► commit
+/// Bob               scrub ──► truncate history
+#[test]
+fn transaction_commits_a_plain_edit_over_a_truncated_base() {
+    let db = open(CORE, AuthorSubject::SYSTEM);
+    block_on(db.set_authority()).unwrap();
+    let row = block_on(db.insert("docs", cells(&[("body", "original")]), Default::default()))
+        .unwrap()
+        .row_uuid();
+    let tx = block_on(db.mergeable_tx()).unwrap();
+    block_on(tx.update(
+        "docs",
+        row,
+        cells(&[("title", "alice")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(db.update(
+        "docs",
+        row,
+        cells(&[("body", "scrubbed")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(db.tick()).unwrap();
+    block_on(db.truncate_history("docs", &[row])).unwrap();
+
+    block_on(tx.commit()).unwrap();
+    assert_eq!(Net::read(&db, row, "title"), "alice");
+    assert_eq!(Net::read(&db, row, "body"), "scrubbed");
+}
+
+/// Alice stages a title, then a text edit. Bob's truncation removes the
+/// text base, so the authority refuses her entire transaction.
+///
+/// Alice  stage title and body ─────────────────────► commit (BaseTruncated)
+/// Bob                         scrub ──► truncate
+#[test]
+fn transaction_refuses_a_connected_title_and_body_edit_over_a_truncated_base() {
+    let net = Net::new(2);
+    block_on(net.core.set_authority()).unwrap();
+    let row = net.seed(0, &[("body", "original"), ("title", "seed")]);
+    let tx = block_on(net.db(0).mergeable_tx()).unwrap();
+    block_on(tx.update(
+        "docs",
+        row,
+        cells(&[("title", "alice")]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(tx.update(
+        "docs",
+        row,
+        cells(&[("body", "original with an edit")]),
+        Default::default(),
+    ))
+    .unwrap();
+    let bob = net.edit(1, row, &[("body", "scrubbed")]);
+    net.settle(1, bob);
+    block_on(net.core.truncate_history("docs", &[row])).unwrap();
+    net.pump();
+
+    let alice = block_on(tx.commit()).unwrap().0;
+    let error = net
+        .drive(
+            net.db(0)
+                .wait_for_transaction(alice, DurabilityTier::Global),
+        )
+        .unwrap_err();
+    assert_eq!(error.reason, Some(Reason::BaseTruncated));
+    net.pump();
+    net.assert_everywhere(row, "title", "seed");
+    net.assert_everywhere(row, "body", "scrubbed");
 }
 
 #[test]
