@@ -5398,7 +5398,7 @@ export class Db {
         // Native initial snapshots may arrive synchronously. Defer the next
         // generation to avoid recursive installation as new inputs are found.
         queueMicrotask(() => {
-          if (!this.stopping) startNativeSubscription(replacement);
+          if (this.phase === "open") startNativeSubscription(replacement);
         });
       }
     };
@@ -5497,7 +5497,7 @@ export class Db {
     };
     const ready = initialReadiness
       ?.then(() => {
-        if (unsubscribed || terminalized || activeSubscription === null || this.stopping) {
+        if (unsubscribed || terminalized || activeSubscription === null || this.phase !== "open") {
           return;
         }
         deliveryReady = true;
@@ -5507,7 +5507,7 @@ export class Db {
         }
       })
       .catch((error: unknown) => {
-        if (unsubscribed || terminalized || activeSubscription === null || this.stopping) {
+        if (unsubscribed || terminalized || activeSubscription === null || this.phase !== "open") {
           return;
         }
         // Admission failed after native registration. Terminalize the same
@@ -5538,7 +5538,7 @@ export class Db {
       void Promise.all([connectionReady, encryptionReady])
         .then(() => startNativeSubscription(initialSubscription))
         .catch((error: unknown) => {
-          if (unsubscribed || readyAbort.signal.aborted || this.stopping) return;
+          if (unsubscribed || readyAbort.signal.aborted || this.phase !== "open") return;
           terminalizeSubscription(initialSubscription, error);
         });
     } else {
