@@ -1,0 +1,19 @@
+{
+  "audience": "2f0a7c1e-5b7d-4c36-8f0e-9a1b2c3d4e5f",
+  "now": 1800000000,
+  "ttlSeconds": 3600,
+  "challenge": "guest-key-fixture-challenge",
+  "expected": {
+    "subject": "a9e8402e-f1ea-5794-b64f-aced25cc1d69",
+    "publicKey": "36965264923be64daa8cca03e9e5b67e6455877be14f9d07c85db0178ca269dd",
+    "digests": {
+      "token": "sha256:c22a128f0591543bdf19944b78155a773ca87869a85b261ca8964b36a64b4d9b",
+      "thinToken": "sha256:c22a128f0591543bdf19944b78155a773ca87869a85b261ca8964b36a64b4d9b",
+      "challengeProof": "sha256:719a372b1308f9dd5a87d774ab227c61d31b3b9ce838b32f614837baf92f9f38",
+      "compositePublicKey": "sha256:cc03228f12d72a31953fecd7662e62f792184f43e48b9a04a9b9fc8b71e7877b",
+      "compositeToken": "sha256:141420ec98b13937ab7d3cf03503ddc78600087baf0601c978e58a3ee1ed18e0",
+      "compositeChallengeProof": "sha256:7af270633c03276182014a827952f49602fc457f3dfe217710e00aaa4e7d1d48",
+      "publication": "sha256:b1e5cfd4ecbaf07b5d20b147f3d44c41169bbb2d33c21d31fccc0225de15dbfd"
+    }
+  }
+}
