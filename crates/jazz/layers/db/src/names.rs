@@ -587,6 +587,12 @@ impl Names {
         (copies, dropped)
     }
 
+    /// Whether any admitted version gives stored table `table` branches.
+    pub(crate) fn has_branches(&self, table: &str) -> bool {
+        let columns = self.branches.get(table);
+        columns.is_some_and(|columns| !columns.is_empty())
+    }
+
     /// Physical tables owned by all admitted schemas, including branch tables.
     pub(crate) fn stored_tables(&self) -> BTreeSet<String> {
         self.versions

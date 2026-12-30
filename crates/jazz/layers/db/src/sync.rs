@@ -3040,7 +3040,7 @@ fn frozen_at(source: &ReadViewSourceSpec) -> Option<&SnapshotRef> {
 }
 
 /// The most changed rows, over all the tables a read depends on, that
-/// [`Store::resume_from`] resumes across.
+/// [`Store::resume_from`] resumes across, if none of them has branches.
 const RESUME_CHANGES_MAX: usize = 5_000;
 
 /// What a client knows about its path to the server.
@@ -12397,7 +12397,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
         }
-        if self.changed_past_limit(&inputs, since).await? {
+        // Sent whole, a read of a table with branches doesn't say which
+        // branch's copy of a row left: such a read always resumes.
+        let branched = inputs.iter().any(|table| self.names().has_branches(table));
+        if !branched && self.changed_past_limit(&inputs, since).await? {
             return Ok(None);
         }
         // A row this store purged after `since` left no version to find:
