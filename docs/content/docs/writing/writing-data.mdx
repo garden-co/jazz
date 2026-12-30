@@ -623,6 +623,11 @@ A mutation can fail when you call it or while you wait:
 - If a server later rejects the mutation, an active `wait(...)` call rejects: with
   `PersistedWriteRejectedError` on the local-first client, and with a `ThinRemoteError` (code
   `WriteRejected`) on the thin client.
+- To update a row that isn't loaded on the device outside a transaction, the local-first client first
+  reads it from the server. If the server is connected but doesn't answer within 10 seconds, or if you
+  called `db.disconnect()`, the update fails with the code `row_not_loaded`. If the server can't be
+  reached, it fails with the connection error instead. Either way nothing was saved, so you can safely
+  try again.
 
 <Tabs groupId="jazz-environment" items={["TypeScript", "Effect", "Rust", "Swift", "Kotlin", "Go"]} persist updateAnchor>
   <Tab value="TypeScript">
