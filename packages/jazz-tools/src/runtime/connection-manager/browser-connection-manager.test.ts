@@ -75,13 +75,17 @@ async function foregroundLeaseFixture() {
   };
 }
 
-async function leasedManagerFixture(admissionError?: Error, inspectorAttachment = false) {
+async function leasedManagerFixture(
+  admissionError?: Error,
+  inspectorAttachment = false,
+  admission?: Promise<void>,
+) {
   const leaseFixture = await foregroundLeaseFixture();
   const { lease } = leaseFixture;
   const connection: BrowserWorkerConnection = {
-    ready: vi.fn(async () => {
-      if (admissionError) throw admissionError;
-    }),
+    ready: vi.fn(
+      () => admission ?? (admissionError ? Promise.reject(admissionError) : Promise.resolve()),
+    ),
     waitForServerConnection: vi.fn(async () => undefined),
     waitForPendingWrites: vi.fn(async () => undefined),
     updateAuth: vi.fn(async () => undefined),
@@ -142,7 +146,7 @@ async function leasedManagerFixture(admissionError?: Error, inspectorAttachment 
   const manager = new BrowserConnectionManager(host as unknown as DbForConnection);
   await manager.start();
   manager.getClient({});
-  if (!admissionError) await manager.ensureReady("runtime");
+  if (!admissionError && !admission) await manager.ensureReady("runtime");
   return {
     manager,
     host,
@@ -306,6 +310,116 @@ describe("BrowserConnectionManager automatic worker recovery", () => {
       }
     },
   );
+
+  describe("a local read that starts before the replacement is opened", () => {
+    const outcomeOf = (read: Promise<void>) => {
+      const seen: { outcome: unknown } = { outcome: "pending" };
+      void read.then(
+        () => (seen.outcome = "ready"),
+        (error: unknown) => (seen.outcome = error),
+      );
+      return seen;
+    };
+    const withDeadWorker = async (
+      run: (
+        fixture: Awaited<ReturnType<typeof leasedManagerFixture>>,
+        dead: BrowserWorkerUnresponsiveError,
+      ) => Promise<void>,
+    ) => {
+      vi.useFakeTimers();
+      const fixture = await leasedManagerFixture();
+      const dead = new BrowserWorkerUnresponsiveError("worker gone");
+      try {
+        await run(fixture, dead);
+      } finally {
+        fixture.allowFinish();
+        fixture.acknowledge();
+        fixture.host.phase = "closing";
+        await fixture.manager.shutdown().catch(() => undefined);
+        vi.useRealTimers();
+      }
+    };
+
+    it("waits for it, while other work still fails with the worker's error", () =>
+      withDeadWorker(async ({ manager, fail, createConnection }, dead) => {
+        fail(dead);
+        const read = outcomeOf(manager.ensureReady("local-read"));
+        await expect(manager.ensureReady("runtime")).rejects.toBe(dead);
+        await expect(manager.ensureReady("upload")).rejects.toBe(dead);
+        await expect(manager.ensureReady("server")).rejects.toBe(dead);
+        await vi.advanceTimersByTimeAsync(249);
+        expect(read.outcome).toBe("pending");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(read.outcome).toBe("ready");
+        expect(createConnection).toHaveBeenCalledTimes(2);
+      }));
+
+    it("fails with the replacement's error, and later reads fail at once", () =>
+      withDeadWorker(async ({ manager, fail, connection, createConnection }, dead) => {
+        const stillDead = new BrowserWorkerUnresponsiveError("replacement unavailable");
+        vi.mocked(connection.ready).mockRejectedValueOnce(stillDead);
+        fail(dead);
+        const read = outcomeOf(manager.ensureReady("local-read"));
+        await vi.advanceTimersByTimeAsync(250);
+        expect(read.outcome).toBe(stillDead);
+        await expect(manager.ensureReady("local-read")).rejects.toBe(stillDead);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(createConnection).toHaveBeenCalledTimes(3);
+        await expect(manager.ensureReady("local-read")).resolves.toBeUndefined();
+      }));
+
+    it("fails with the error that kept the replacement from opening", () =>
+      withDeadWorker(async ({ manager, fail, createConnection }, dead) => {
+        const cannotOpen = new Error("cannot open a worker");
+        createConnection.mockImplementationOnce(() => {
+          throw cannotOpen;
+        });
+        fail(dead);
+        const read = outcomeOf(manager.ensureReady("local-read"));
+        await vi.advanceTimersByTimeAsync(250);
+        expect(read.outcome).toBe(cannotOpen);
+      }));
+
+    it("fails at once when no replacement is coming", () =>
+      withDeadWorker(async ({ manager, fail }) => {
+        const incompatible = new Error("incompatible persistent browser configuration");
+        fail(incompatible);
+        await expect(manager.ensureReady("local-read")).rejects.toBe(incompatible);
+      }));
+
+    it("isn't left waiting when the worker fails in the instant it became ready", async () => {
+      const admission = deferred();
+      const fixture = await leasedManagerFixture(undefined, false, admission.promise);
+      try {
+        // Its readiness, handled after the failure, calls the recovery off.
+        admission.resolve();
+        fixture.fail(new BrowserWorkerUnresponsiveError("worker gone"));
+        await admission.promise;
+        await expect(fixture.manager.ensureReady("local-read")).resolves.toBeUndefined();
+      } finally {
+        fixture.allowFinish();
+        fixture.acknowledge();
+        fixture.host.phase = "closing";
+        await fixture.manager.shutdown().catch(() => undefined);
+      }
+    });
+
+    it("stops waiting when it is aborted or the Db shuts down", () =>
+      withDeadWorker(async ({ manager, host, fail }, dead) => {
+        fail(dead);
+        const abort = new AbortController();
+        const aborted = outcomeOf(manager.ensureReady("local-read", abort.signal));
+        const read = outcomeOf(manager.ensureReady("local-read"));
+        host.phase = "closing";
+        abort.abort();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(aborted.outcome).toBe("ready");
+        expect(read.outcome).toBe("pending");
+        void manager.shutdown().catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(read.outcome).toBe("ready");
+      }));
+  });
 
   it("cancels a scheduled replacement when shutdown begins", async () => {
     vi.useFakeTimers();
