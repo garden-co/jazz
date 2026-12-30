@@ -269,6 +269,12 @@ export declare class NapiDb {
    * `Or`) hold for `author` with `claims`.
    */
   explainReadClauses(table: string, rows: Array<string>, author: Uint8Array, claims?: JsonValue | undefined | null): ExplainedReadClauses
+  /**
+   * What this store's own data says about whether the session `options`
+   * names may read the row, for a backend about to `update` it for them
+   * with the same arguments.
+   */
+  sessionRow(table: string, rowId: Uint8Array, patch: Uint8Array, options?: UpdateOptions | undefined | null): 'absent' | 'deleted' | 'readable' | 'unconfirmed' | 'unsettled'
   /** A pool that pooled subscriptions are read through, all in one call. */
   createSubscriptionPool(): SubscriptionPool
   subscribe(query: Uint8Array, opts?: { tier?: string; include_deleted?: boolean } | undefined | null, author?: Uint8Array | undefined | null, claims?: JsonValue | undefined | null): Subscription

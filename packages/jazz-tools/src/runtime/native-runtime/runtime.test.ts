@@ -2348,6 +2348,38 @@ describe("NativeRuntimeAdapter server transport", () => {
     expect(authoritative).toHaveBeenCalledTimes(6);
   });
 
+  it("fails a user's update clearly on a native runtime without sessionRow", () => {
+    const update = vi.fn();
+    const runtime = new NativeRuntimeAdapter(
+      null,
+      testSchema,
+      new Uint8Array(16),
+      TEST_RUNTIME_AUTHOR,
+      1,
+      true,
+      {
+        readAuthorizationHost: "trusted-serving",
+        backendMode: true,
+        db: fakeDb({ update, tick: () => undefined }),
+      },
+    );
+    const session = {
+      issuer: "https://issuer.example",
+      user_id: "requester",
+      claims: {},
+      authMode: "external" as const,
+    };
+    expect(() =>
+      runtime.sessionRow(
+        "todos",
+        "00000000-0000-0000-0000-000000000001",
+        {},
+        JSON.stringify({ session }),
+      ),
+    ).toThrow(/lacks sessionRow.*reinstall matching Jazz package versions/);
+    expect(update).not.toHaveBeenCalled();
+  });
+
   it("fails closed for malformed direct and pollable native permission advice", async () => {
     const runtime = new NativeRuntimeAdapter(
       {

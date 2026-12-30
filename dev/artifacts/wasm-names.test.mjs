@@ -177,6 +177,7 @@ test("rejects a browser module exporting what only the backend build has", () =>
     "wasmdb_releaseThinTransactions",
     "wasmdb_admitLocalFirstSession",
     "wasmdb_waitForSync",
+    "wasmdb_sessionRow",
     "__wbg_wasmthinrouter_free",
     "wasmthinrouter_new",
     "loadBackendApp",

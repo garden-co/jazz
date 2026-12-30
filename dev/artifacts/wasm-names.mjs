@@ -178,7 +178,7 @@ export function assertNoOmittedSqliteExtensions(module) {
 // (`wasmdb_serveThinTransaction`, `__wbg_wasmthinrouter_free`, ...). The
 // browser build leaves it out so browsers never download it.
 const BACKEND_EXPORT =
-  /serveThinTransaction|releaseThinTransactions|admitLocalFirstSession|wasmdb_waitForSync|wasmthinrouter|wasmthinstep|loadBackendApp/i;
+  /serveThinTransaction|releaseThinTransactions|admitLocalFirstSession|wasmdb_waitForSync|wasmdb_sessionRow|wasmthinrouter|wasmthinstep|loadBackendApp/i;
 
 /** Throw when `module` (the browser build) exports what only the backend build has. */
 export function assertNoBackendExports(module) {
