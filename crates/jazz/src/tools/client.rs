@@ -640,6 +640,8 @@ impl Forwarder {
         for row in &removed_rows {
             let held = self.rows.iter().position(|held| {
                 held.row_uuid() == row.row_uuid
+                    // A history lists several versions of one row.
+                    && held.root_version() == row.version
                     && held.table() == row.table
                     && held.joined_rows() == row.joined.as_slice()
                     && held.union_arm() == row.union_arm.as_deref()
@@ -661,6 +663,7 @@ impl Forwarder {
         for row in &updated_rows {
             let held = self.rows.iter().position(|held| {
                 held.row_uuid() == row.row_uuid()
+                    && held.root_version() == row.root_version()
                     && held.table() == row.table()
                     && held.joined_rows() == row.joined_rows()
                     && held.union_arm() == row.union_arm()

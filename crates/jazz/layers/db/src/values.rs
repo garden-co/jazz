@@ -2552,8 +2552,9 @@ impl CurrentRow {
         &self.joined
     }
 
-    /// A flat join's root version, when its root is a history source.
-    pub(crate) fn root_version(&self) -> Option<SourceVersion> {
+    /// The version a history read lists here (a flat join's: of its root);
+    /// `None` for a current row.
+    pub fn root_version(&self) -> Option<SourceVersion> {
         self.version
     }
 
