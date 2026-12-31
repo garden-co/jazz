@@ -88,6 +88,8 @@ use merge_sync::{MergeExtras, MergeFetch, ViewBase, ViewRows, with_fate_extras, 
 mod large_delta;
 pub use crate::options::{FirstLoad, RemoteLinkHint};
 
+#[path = "sync_answers.rs"]
+mod answers;
 #[path = "sync_conflicts.rs"]
 mod conflicts;
 
@@ -1584,6 +1586,13 @@ pub struct WirePull {
     pub span: Option<(u64, u64)>,
 }
 
+impl WirePull {
+    fn requests(&self) -> impl Iterator<Item = ChunkRequest> + '_ {
+        let nodes = self.nodes.iter();
+        nodes.map(|hash| ChunkRequest { object_hash: *hash })
+    }
+}
+
 impl WireChunkRef {
     fn request(&self) -> ChunkRequest {
         ChunkRequest {
@@ -1602,11 +1611,13 @@ impl WireChunk {
 
 /// Encoded node bytes per `PushChunks` or `Chunks` message: a batch is
 /// flushed once it reaches this, so with one more node at most and the
-/// message's framing it still fits one wire frame.
+/// message's framing it still fits one wire frame. A `Chunks` message with
+/// fewer ends its answer, and every answer has one ([`answers`]): part of
+/// the protocol, not to be changed on its own.
 const CHUNK_BATCH_BYTES: usize = jazz_protocol::protocol_limits::MAX_WIRE_FRAME_BYTES / 2;
 /// The most node bytes one range pull is answered with: a read past them
 /// pulls again for the rest.
-const PULL_BYTES: usize = 4 << 20;
+pub(crate) const PULL_BYTES: usize = 4 << 20;
 /// The most node bytes one `ChunkRequests` is answered with, across all
 /// its pulls: the rest is answered once that has been sent.
 const ANSWER_PULL_BYTES: usize = 4 * PULL_BYTES;
@@ -3282,6 +3293,9 @@ pub struct Upstream {
 struct UpstreamQueues {
     /// Large-value nodes asked for and not yet answered.
     requested: RefCell<BTreeSet<ChunkRequest>>,
+    /// The pulls those were asked with, and the nodes that wait for their
+    /// answers.
+    answers: RefCell<answers::Answers>,
     /// Nodes to ask for on the next send.
     wanted: RefCell<BTreeSet<ChunkRequest>>,
     /// Requests the server could not answer; never asked again.
@@ -10660,17 +10674,31 @@ fn decode_stored<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Erro
 impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Pulls of `wanted` nodes, each through the received row version
     /// whose tree holds it, with the ranges reads of each tree wait on
-    /// (SPEC 19.8). A node no received version holds is unavailable.
+    /// (SPEC 19.8). A node no received version holds is unavailable, if a
+    /// read still wants it (it is `lasting`): one that only waited for an
+    /// answer may be readable again when it is next wanted. One this store
+    /// holds by now is not asked for.
     async fn pulls(
         &self,
         wanted: Vec<ChunkRequest>,
         spans: &HashMap<[u8; 32], std::ops::Range<u64>>,
+        lasting: &BTreeSet<ChunkRequest>,
     ) -> Result<Vec<WirePull>, Error> {
         let mut by_root: BTreeMap<[u8; 32], WirePull> = BTreeMap::new();
+        let queues = self.client().expect("client").port.queues.clone();
         for request in wanted {
+            // It arrived after the read that wants it had looked.
+            if crate::large::has_node(&self.conn, &request.object_hash).await? {
+                queues.requested.borrow_mut().remove(&request);
+                continue;
+            }
             let Some((root, via)) = crate::large::via_of(&self.conn, &request.object_hash).await?
             else {
-                self.mark_unavailable(request);
+                if lasting.contains(&request) {
+                    self.mark_unavailable(request);
+                } else {
+                    queues.requested.borrow_mut().remove(&request);
+                }
                 continue;
             };
             by_root
@@ -10711,12 +10739,118 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
+    /// Those of `pulls` that go out now, by message, noted as asked for. Each
+    /// names what the reads lack of its range and no answer under way
+    /// brings, up to what one answer holds. The rest waits for an answer to
+    /// end ([`answers`]), if it is among what is `lasting`: a large value
+    /// stops soon after its last reader left.
+    async fn pulls_to_send(
+        &self,
+        pulls: Vec<WirePull>,
+        lasting: &BTreeSet<ChunkRequest>,
+    ) -> Result<Vec<Vec<WirePull>>, Error> {
+        // Short of a pull's budget by more than the encoding of the nodes
+        // adds, so that the last node named is still sent.
+        const BUDGET: u64 = PULL_BYTES as u64 - (128 << 10);
+        let budget = (BUDGET, PULL_BYTES as u64);
+        const LEAF: u64 = crate::large::LEAF_MAX_BYTES;
+        let queues = self.client().expect("client").port.queues.clone();
+        for request in pulls.iter().flat_map(WirePull::requests) {
+            queues.requested.borrow_mut().remove(&request);
+        }
+        let mut out: Vec<WirePull> = Vec::new();
+        let send = |pull: WirePull, size, covers, out: &mut Vec<WirePull>| {
+            let mut answers = queues.answers.borrow_mut();
+            if answers.full(&pull.root, size) {
+                return false;
+            }
+            answers.sent(&pull, size, covers);
+            queues.requested.borrow_mut().extend(pull.requests());
+            out.push(pull);
+            true
+        };
+        let send_by_name = |pull: WirePull, out: &mut Vec<WirePull>| {
+            for nodes in pull.nodes.chunks((PULL_BYTES as u64 / LEAF) as usize) {
+                let size = nodes.len() as u64 * LEAF;
+                let part = WirePull {
+                    nodes: nodes.to_vec(),
+                    span: None,
+                    ..pull.clone()
+                };
+                if !send(part.clone(), size, 0..0, out) {
+                    queues.answers.borrow_mut().wait_for_next(&part);
+                }
+            }
+        };
+        for pull in pulls {
+            let Some((start, end)) = pull.span else {
+                if queues.answers.borrow().pulls_range_of(&pull.root) {
+                    queues.answers.borrow_mut().wait_for_next(&pull);
+                } else {
+                    send_by_name(pull, &mut out);
+                }
+                continue;
+            };
+            let before = out.len();
+            loop {
+                let skip = |hash: &[u8; 32], at| {
+                    let request = ChunkRequest { object_hash: *hash };
+                    queues.requested.borrow().contains(&request)
+                        || queues.unavailable.borrow().contains(&request)
+                        || queues.answers.borrow().brings(&pull.root, at)
+                };
+                let absent =
+                    crate::large::absent_in(&self.conn, &pull.root, start..end, budget, skip)
+                        .await?;
+                let nodes = absent.nodes;
+                if nodes.is_empty() {
+                    break;
+                }
+                let part = WirePull {
+                    nodes,
+                    ..pull.clone()
+                };
+                if !send(part, absent.size, absent.covers, &mut out) {
+                    break;
+                }
+            }
+            let mut rest = pull;
+            if out.len() > before {
+                let lasts =
+                    |hash: &[u8; 32]| lasting.contains(&ChunkRequest { object_hash: *hash });
+                rest.nodes.retain(lasts);
+            } else if !queues.answers.borrow().any() {
+                // Nothing to wait for: they lie outside the range.
+                send_by_name(rest, &mut out);
+                continue;
+            }
+            if !rest.nodes.is_empty() {
+                queues.answers.borrow_mut().wait_for_next(&rest);
+            }
+        }
+        Ok(out.chunks(64).map(<[WirePull]>::to_vec).collect())
+    }
+
+    /// Ask for the nodes that waited for an answer now ended: the next send
+    /// takes those that did not arrive.
+    fn ask_freed(&self, freed: answers::Freed) {
+        let client = self.client().expect("client");
+        let mut wanted = client.port.queues.wanted.borrow_mut();
+        for (root, nodes, span) in freed {
+            wanted.extend(nodes);
+            let span = span.map(|(start, end)| (root, start..end));
+            self.chunks.add_demand([], span);
+        }
+    }
+
     /// Store requested nodes the server sent.
     async fn receive_chunks(
         &self,
         nodes: Vec<WireChunk>,
         missing: Vec<WireChunkRef>,
     ) -> Result<(), Error> {
+        let bytes: usize = nodes.iter().map(|node| node.bytes.len()).sum();
+        let ends = bytes < CHUNK_BATCH_BYTES;
         for node in nodes {
             let request = node.request();
             // Only nodes this replica asked for, or that a parent it holds
@@ -10743,6 +10877,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         for missing in missing {
             self.mark_unavailable(missing.request());
         }
+        let freed = {
+            let client = self.client().expect("client");
+            let requested = client.port.queues.requested.borrow();
+            let mut answers = client.port.queues.answers.borrow_mut();
+            answers.arrived(ends, |node| requested.contains(node))
+        };
+        self.ask_freed(freed);
         let client = &mut *self.client_mut().expect("client");
         client.arrived = true;
         // Pulls this relay parked for its sessions are answered now, and so
@@ -14079,7 +14220,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // The relay of the new link asks anew.
         #[cfg(feature = "e2ee-client")]
         inner.new_relay();
-        let (connection, refused) = {
+        let (connection, refused, freed) = {
             let client = &mut *inner.client_mut().expect("client");
             #[cfg(feature = "e2ee-client")]
             client.port.queues.recheck_held();
@@ -14100,13 +14241,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             let asked = client.port.queues.requested.take();
             client.port.queues.wanted.borrow_mut().extend(asked);
+            // Nor does it bring what the old one still had to.
+            let freed = client.port.queues.answers.borrow_mut().reset();
             client.unadmitted = false;
             client.catalogued = false;
             client.context = None;
             client.arrived_rows.clear();
             let connection = client.connection;
-            (connection, client.stranded)
+            (connection, client.stranded, freed)
         };
+        inner.ask_freed(freed);
         if refused {
             inner.refuse_upstream(stranded());
         }
@@ -16022,6 +16166,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             port.connected()
                 && (may_wait(port.hint.get()) || self.inner.non_durable.get())
                 && (!port.queues.requested.borrow().is_empty()
+                    || port.queues.answers.borrow().holds_any()
                     || port
                         .queues
                         .wanted
@@ -16058,11 +16203,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.upstream.borrow().as_ref().is_some_and(|port| {
             let requested = port.queues.requested.borrow();
             let unavailable = port.queues.unavailable.borrow();
+            let answers = port.queues.answers.borrow();
             port.connected()
-                && self
-                    .inner
-                    .chunks
-                    .has_demand_beyond(|r| requested.contains(r) || unavailable.contains(r))
+                && self.inner.chunks.has_demand_beyond(|r| {
+                    requested.contains(r) || unavailable.contains(r) || answers.holds(r)
+                })
         })
     }
 
@@ -17513,6 +17658,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(());
         }
         let demand = inner.chunks.take_demand();
+        // What is wanted for as long as it takes; anything else only waited
+        // for an answer, and its reader may have left since.
+        let mut lasting = demand.clone();
+        for session in inner.sessions.borrow().iter() {
+            lasting.extend(session.parked_pulls.iter().flat_map(WirePull::requests));
+        }
         let (mut out, mut reads, wanted) = {
             let client = &mut *inner.client_mut().expect("client");
             client.port.queues.wanted.borrow_mut().extend(demand);
@@ -17537,6 +17688,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .into_iter()
                 .filter(|r| {
                     !client.port.queues.requested.borrow().contains(r)
+                        // Whatever had room or no answer coming went out
+                        // already: it waits until an answer ends.
+                        && !client.port.queues.answers.borrow().holds(r)
                         && !client.port.queues.unavailable.borrow().contains(r)
                 })
                 .collect();
@@ -17549,11 +17703,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             (out, reads, wanted)
         };
         let spans = inner.chunks.take_spans();
-        let pulls = inner.pulls(wanted, &spans).await?;
-        for batch in pulls.chunks(64) {
-            out.push(SyncMessage::ChunkRequests {
-                pulls: batch.to_vec(),
-            });
+        let pulls = inner.pulls(wanted, &spans, &lasting).await?;
+        for pulls in inner.pulls_to_send(pulls, &lasting).await? {
+            out.push(SyncMessage::ChunkRequests { pulls });
         }
         // A store that follows an authority already uploads to a new link
         // only once its `Welcome` showed the same authority: one whose store
