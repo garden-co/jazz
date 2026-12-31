@@ -73,8 +73,7 @@ it merges each PR in order with its own merge commit. A group runs the Kotlin,
 Go, Swift, React Native and Durable Object suites only when it changes their
 own code (`dev/gates/nightly-suites.mjs`); `nightly-tests.yml` runs them all on
 main once a night, builds every release package, and posts the result as a
-`nightly` commit status. To run them earlier, dispatch the CI workflow on your
-branch. A main push whose tree
+`nightly` commit status. A main push whose tree
 equals a commit on a green group's first-parent chain skips the suite, so those
 merges don't rerun it. Only the group's tip was tested, so if the queue stops
 before merging every PR of a group, it dispatches CI on main. Group pushes run
@@ -96,6 +95,8 @@ review, only for:
 - dependency or toolchain updates,
 - large changes across the engine and the TypeScript client.
 
-It tests the branch as it is, not merged with main, so it posts `test-rust` but
-never `full-suite`. At most two such runs go at a time; the others wait, and a
-newer run on the same branch cancels the older one.
+It skips the same suites as a merge group when the branch doesn't change their
+code; `gh workflow run ci.yml --ref <branch> -f all-suites=true` runs them all.
+It tests the branch as it is, not merged with main, so it never posts
+`full-suite`, and it posts a green `test-rust` only if it skipped nothing. At
+most two such runs go at a time; the others wait, and a newer run on the same branch cancels the older one.

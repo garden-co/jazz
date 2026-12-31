@@ -139,6 +139,32 @@ fn array_cells_round_trip_by_their_declared_element_types() {
     );
 }
 
+/// Floats of 16 or 17 significant digits survive the JSON text an array is
+/// stored as: a parser that is off by the last bit changed or refused them.
+#[test]
+fn an_array_of_long_floats_reads_back_exactly() {
+    let db = open_db();
+    let scores = Value::Nullable(Some(Box::new(Value::Array(vec![
+        Value::F64(7.972877146661437e-10),
+        Value::F64(9.798104955800101e-10),
+        Value::F64(0.43295284981322557),
+    ]))));
+    insert(
+        &db,
+        1,
+        vec![
+            ("tags", strings(&[])),
+            ("owners", Value::Array(vec![])),
+            ("grid", Value::Array(vec![])),
+            ("scores", scores.clone()),
+        ],
+    );
+    let prepared = db.prepare_query(&Query::from("posts")).unwrap();
+    let rows = db.read(&prepared).unwrap();
+    let (_, read) = rows[0].cells().find(|(name, _)| *name == "scores").unwrap();
+    assert_eq!(read.cloned(), Some(scores));
+}
+
 #[test]
 fn array_filters_compare_whole_arrays_and_search_elements() {
     let db = open_db();

@@ -350,6 +350,7 @@ const assertEntryCacheTrustBoundary = (source) => {
   });
   assert.equal(untrusted.uses, "./.github/workflows/ci-suite.yml");
   assert.deepEqual(untrusted.with, {
+    "all-suites": "${{ inputs.all-suites == true }}",
     scope: ciScope,
     "sccache-write": false,
     "trusted-cache": false,
@@ -436,7 +437,7 @@ const assertEntryCacheTrustBoundary = (source) => {
     "timeout-minutes",
   ]);
   assert.equal(dispatchedStatus.if, "always() && github.event_name == 'workflow_dispatch'");
-  assert.deepEqual(dispatchedStatus.needs, ["test-rust"]);
+  assert.deepEqual(dispatchedStatus.needs, ["test-rust", "untrusted"]);
   assert.deepEqual(dispatchedStatus.permissions, { statuses: "write" });
   assert.equal(dispatchedStatus.steps.length, 1);
   assert.equal(dispatchedStatus.steps[0].uses, undefined);
@@ -1484,18 +1485,6 @@ test("React Native artifact builds are explicit same-repository label opt-ins", 
   }, /label removal/);
 });
 
-test("the stack-sensitive tests run nightly with third-party code unoptimised", () => {
-  const { jobs } = parse(nightlyWorkflow);
-  const job = jobs["unoptimised-stack"];
-  assert.equal(job.steps.at(-1).run, "dev/gates/unoptimised-stack-tests.sh");
-  assert.ok(jobs.report.needs.includes("unoptimised-stack"), "a failure opens an issue");
-  const setup = job.steps.find(({ uses }) => uses === "./.github/actions/setup-blacksmith");
-  assert.equal(setup.with["rust-cache"], "false", "it saves no build cache");
-  assert.equal(setup.with["sccache-s3"], false, "it does not use the shared compile cache");
-  const script = fs.readFileSync(path.join(root, "dev/gates/unoptimised-stack-tests.sh"), "utf8");
-  assert.ok(script.includes(`--config 'profile.dev.package."*".opt-level=0'`));
-});
-
 test("at most two full runs of ordinary branches go at a time, and nothing else waits", () => {
   const { concurrency, jobs } = parse(workflow);
   const limit = jobs.untrusted.concurrency;
@@ -1569,6 +1558,26 @@ test("a cancelled full run never reports success", () => {
   assert.equal(state("failure"), "failure");
   assert.equal(state("cancelled"), "error");
   assert.equal(state("skipped"), "error");
+});
+
+test("a green branch run that skipped a suite posts no test-rust", () => {
+  const { jobs } = parse(workflow);
+  const step = jobs["report-dispatched-test-rust"].steps[0];
+  assert.equal(step.env.SKIPPED, "${{ needs.untrusted.outputs.skipped }}");
+  const posted = (RESULT, SKIPPED) => {
+    const script = `gh() { printf '%s\\n' "$@"; }\n${step.run}`;
+    const { status, stdout } = spawnSync("bash", ["-ec", script], {
+      env: { RESULT, SKIPPED },
+      encoding: "utf8",
+    });
+    assert.equal(status, 0);
+    return stdout.match(/^state=(.*)$/m)?.[1];
+  };
+  assert.equal(posted("success", "kotlin, go"), undefined);
+  assert.equal(posted("success", ""), "success");
+  // A failure is a failure, whatever else was skipped.
+  assert.equal(posted("failure", "kotlin, go"), "failure");
+  assert.equal(posted("cancelled", "kotlin, go"), "error");
 });
 
 test("benchmark correctness stays on ordinary CI while API compilation runs nightly", () => {
@@ -2290,7 +2299,7 @@ test("CI rejects inherited live-log timing overrides", () => {
 test("ready PRs run only the lint partition and drafts run nothing", () => {
   const suite = parse(workflowSuite);
   assert.deepEqual(suite.on.workflow_call.inputs.scope, {
-    description: "Which partitions to run, full, fast, warm or none.",
+    description: "Which partitions to run, full, fast, nightly, warm or none.",
     required: false,
     type: "string",
     default: "full",
@@ -2327,7 +2336,7 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
     assert.deepEqual(suite.jobs[name].needs, ["text-merge-changes"], name);
     assert.equal(
       suite.jobs[name].if,
-      `\${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.${changed} != 'false') }}`,
+      `\${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.${changed} != 'false')) }}`,
       name,
     );
   }

@@ -54,7 +54,9 @@ pub enum JazzError {
     /// short, by `interruption` (`"cancelled"` or `"timeout"`). `queued`
     /// when it committed a write locally, which may still apply: its
     /// refusal, if one comes, reaches mutation errors and the next
-    /// waitForSync. Not queued, it did nothing the host must account for.
+    /// waitForSync. Also `queued` when it staged a write in a transaction,
+    /// which applies if that commits: roll it back. Not queued, it did
+    /// nothing the host must account for.
     #[error("{reason}")]
     Interrupted {
         interruption: String,
