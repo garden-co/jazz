@@ -21,9 +21,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint, SubscriberId,
-    SubscriptionEvent, SubscriptionStream, SyncMessage, Transport, TransportError, Upstream,
-    block_on,
+    Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, RemoteLinkHint,
+    SerializedReadResult, SubscriberId, SubscriptionEvent, SubscriptionStream, SyncMessage,
+    Transport, TransportError, Upstream, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::model::transaction::OpenTransactionId;
@@ -971,6 +971,155 @@ fn a_relay_whose_upstream_changed_authority_passes_on_the_fates_it_held() {
         Some(jazz::db::ErrorCode::AuthorityChanged)
     );
     assert!(matches!(poll(global.as_mut()), Poll::Ready(Ok(()))));
+}
+
+/// `db`'s Remote read of every doc, as a binding makes it (`Db::all` alone
+/// never asks the server): its rows' ids and titles.
+fn remote_read(db: &Db) -> Pin<Box<impl Future<Output = Vec<(RowUuid, Value)>> + '_>> {
+    Box::pin(async move {
+        let query = postcard::to_allocvec(&Query::from("docs")).unwrap();
+        let remote = ReadOpts::for_read_tier(ReadTier::Remote);
+        let result = db.all_serialized_query(&query, remote, None, None, None);
+        let SerializedReadResult::Rows(rows) = result.await.unwrap() else {
+            panic!("a row query");
+        };
+        rows.iter()
+            .map(|row| (row.row_uuid(), row.cell("title").unwrap()))
+            .collect()
+    })
+}
+
+/// What a Remote read asked after `write` answers, when the connection's
+/// position reaches the relay after the write's fate and the read's answer:
+/// nothing until then, unless it is wrong. `arrive` lets the position in.
+fn remote_read_after(
+    write: impl FnOnce(&Db),
+    arrive: impl FnOnce(&Db, &Db, &Db, Link),
+) -> Vec<(RowUuid, Value)> {
+    let server = open(0, AuthorSubject::SYSTEM);
+    let relay = open(1, user(1));
+    let tab = open(2, user(1));
+    block_on(tab.set_non_durable_client());
+    let link = connect(&server, &relay, user(1));
+    let _tab_link = connect(&relay, &tab, user(1));
+    insert(&server, 9, "a", "old");
+    let mut warm = remote_read(&tab);
+    assert!(poll(warm.as_mut()).is_pending());
+    pump3(&server, &relay, &tab);
+    assert!(poll(warm.as_mut()).is_ready());
+    link.hold_position();
+    write(&tab);
+    let mut read = remote_read(&tab);
+    assert!(poll(read.as_mut()).is_pending());
+    pump3(&server, &relay, &tab);
+    if let Poll::Ready(rows) = poll(read.as_mut()) {
+        return rows;
+    }
+    arrive(&server, &relay, &tab, link);
+    match poll(read.as_mut()) {
+        Poll::Ready(rows) => rows,
+        Poll::Pending => panic!("still waiting once the position arrived"),
+    }
+}
+
+fn position_arrives(server: &Db, relay: &Db, tab: &Db, link: Link) {
+    link.release();
+    pump3(server, relay, tab);
+}
+
+fn title(title: &str) -> Value {
+    Value::String(title.to_owned())
+}
+
+/// A Remote read a session asked for after its own write sees it: its relay
+/// holds the write's fate until the connection's position arrives, and the
+/// read's answer with it. Answered first, the session would leave the write
+/// out as still pending, though the server's answer has it.
+///
+/// ```
+/// server --Fate, Rows, Settled--> relay            tab: write pending
+/// server --ConnectionSettled----> relay --Fate, Rows, Settled--> tab
+/// ```
+#[test]
+fn a_relayed_remote_read_sees_the_sessions_own_insert() {
+    let mut rows = remote_read_after(|tab| insert(tab, 1, "a", "mine"), position_arrives);
+    rows.sort_by_key(|(id, _)| *id.0.as_bytes());
+    assert_eq!(rows, [(row(1), title("mine")), (row(9), title("old"))]);
+}
+
+#[test]
+fn a_relayed_remote_read_sees_the_sessions_own_update() {
+    let write = |tab: &Db| {
+        let cells = BTreeMap::from([("title".to_owned(), title("new"))]);
+        block_on(tab.update("docs", row(9), cells, Default::default())).unwrap();
+    };
+    let rows = remote_read_after(write, position_arrives);
+    assert_eq!(rows, [(row(9), title("new"))]);
+}
+
+#[test]
+fn a_relayed_remote_read_sees_the_sessions_own_delete() {
+    let write = |tab: &Db| {
+        block_on(tab.delete("docs", row(9), Default::default())).unwrap();
+    };
+    let rows = remote_read_after(write, position_arrives);
+    assert_eq!(rows, []);
+}
+
+/// The link drops before the position arrives: the next one brings it, and
+/// the read ends with it.
+#[test]
+fn a_relayed_remote_read_waiting_for_a_fate_ends_after_a_reconnect() {
+    let mut rows = remote_read_after(
+        |tab| insert(tab, 1, "a", "mine"),
+        |server, relay, tab, link| {
+            assert!(relay.detach_connection(&link._upstream));
+            pump3(server, relay, tab);
+            let _again = connect(server, relay, user(1));
+            pump3(server, relay, tab);
+        },
+    );
+    rows.sort_by_key(|(id, _)| *id.0.as_bytes());
+    assert_eq!(rows, [(row(1), title("mine")), (row(9), title("old"))]);
+}
+
+/// No position can come any more (the relay's host says it has no server):
+/// the relay passes the fate on, and the answer it already had with it.
+#[test]
+fn a_relayed_remote_read_waiting_for_a_fate_ends_without_a_server() {
+    let rows = remote_read_after(
+        |tab| insert(tab, 1, "a", "mine"),
+        |server, relay, tab, link| {
+            assert!(relay.detach_connection(&link._upstream));
+            block_on(relay.set_remote_link_hint(RemoteLinkHint::NoServer));
+            pump3(server, relay, tab);
+        },
+    );
+    assert_eq!(rows.len(), 2);
+}
+
+/// Only the writer's reads wait for its fate: another session of the same
+/// relay is answered at once.
+#[test]
+fn a_held_fate_delays_no_other_sessions_remote_read() {
+    let (server, relay, tab, link, _tab_link) = relay_holding_a_fate();
+    let other = open(3, user(1));
+    block_on(other.set_non_durable_client());
+    let _other_link = connect(&relay, &other, user(1));
+    let mut read = remote_read(&other);
+    let mut own = remote_read(&tab);
+    assert!(poll(read.as_mut()).is_pending());
+    assert!(poll(own.as_mut()).is_pending());
+    for _ in 0..8 {
+        for db in [&other, &tab, &relay, &server, &relay, &other, &tab] {
+            block_on(db.tick()).unwrap();
+        }
+    }
+    assert!(matches!(poll(read.as_mut()), Poll::Ready(rows) if rows.len() == 1));
+    assert!(poll(own.as_mut()).is_pending(), "its writer's waits");
+    link.release();
+    pump3(&server, &relay, &tab);
+    assert!(matches!(poll(own.as_mut()), Poll::Ready(rows) if rows.len() == 1));
 }
 
 /// A session that closes takes the fates its relay held for it along: the

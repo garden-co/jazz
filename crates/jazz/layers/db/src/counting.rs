@@ -250,19 +250,48 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// The version pending commit `tx` was made under, if recorded.
+    pub(super) fn version_written(
+        versions: &PendingVersions,
+        tx: u64,
+    ) -> Option<crate::ids::SchemaVersionId> {
+        let at = versions.partition_point(|(from, _)| *from <= tx);
+        at.checked_sub(1).map(|at| versions[at].1)
+    }
+
+    /// Whether `ops` update a number `read_by` lacks and versions disagree
+    /// on: an upstream that reads by it refuses them.
+    pub(super) fn updates_unread_number(&self, ops: &[StagedOp], read_by: &Schema) -> bool {
+        ops.iter().any(|op| {
+            let (StagedOp::Update(table, _, cells, _) | StagedOp::Upsert(table, _, cells, _, _)) =
+                op
+            else {
+                return false;
+            };
+            cells.keys().any(|column| {
+                self.disputed(table, column)
+                    && read_by
+                        .by_stored(table)
+                        .and_then(|table| table.by_stored_column(column))
+                        .is_none()
+            })
+        })
+    }
+
     /// Why pending commit `tx`, reloaded, must not be sent: it updates a
-    /// number its writer's version declared otherwise than the current one,
-    /// which its upstream reads it by, or one that versions disagree on when
-    /// the writer's is not known.
+    /// number its writer's version declared otherwise than `reader`, the
+    /// version its upstream reads it by, whose schema is `read_by`, or one
+    /// that versions disagree on when the writer's is not known.
     pub(super) fn misread_pending(
         &self,
         versions: &PendingVersions,
         tx: u64,
         ops: &[StagedOp],
+        reader: crate::ids::SchemaVersionId,
+        read_by: &Schema,
     ) -> Option<Error> {
-        let at = versions.partition_point(|(from, _)| *from <= tx);
-        let written = at.checked_sub(1).map(|at| versions[at].1);
-        if written == Some(self.owner_version.get()) {
+        let written = Self::version_written(versions, tx);
+        if written == Some(reader) {
             return None;
         }
         let written = written.and_then(|version| self.governed(version));
@@ -273,7 +302,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             };
             for column in cells.keys() {
-                let Some(now) = self.owner_counting(table, column) else {
+                let now = read_by
+                    .by_stored(table)
+                    .and_then(|table| table.by_stored_column(column)?.counting);
+                let Some(now) = now else {
                     continue;
                 };
                 let then = written

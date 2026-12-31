@@ -3097,6 +3097,9 @@ struct LiveRead {
     /// point may still count them as held (a support row released with
     /// no change to the result settles nothing), so losing one forgets it.
     released: HashMap<String, HashSet<[u8; 16]>>,
+    /// Its result rows that its first `Holds` on this connection left out,
+    /// until its answer tells whether the server reported them.
+    left: HashSet<(String, [u8; 16])>,
     /// Whether its resume point was settled in this process. One loaded
     /// from the store (a reload, or the read reopened) may count rows its
     /// holds here never named, so it is never kept until it settles again.
@@ -3215,6 +3218,10 @@ fn frozen_at(source: &ReadViewSourceSpec) -> Option<&SnapshotRef> {
         _ => None,
     }
 }
+
+/// The most changed rows, over all the tables a read depends on, that
+/// [`Store::resume_from`] resumes across, if none of them has branches.
+const RESUME_CHANGES_MAX: usize = 5_000;
 
 /// What a client knows about its path to the server.
 #[derive(Clone, Copy, Debug)]
@@ -3417,6 +3424,8 @@ pub(crate) struct Client {
     refused: Vec<SyncMessage>,
     /// The versions pending commits were made under (see `counting.rs`).
     pub(super) pending_versions: super::counting::KnownPendingVersions,
+    /// The version the current link's `Join` declared.
+    joined: Option<crate::ids::SchemaVersionId>,
     /// Commits the relay this non-durable replica writes through holds
     /// in its store, their fate still to come ([`SyncMessage::Stored`]).
     stored: HashSet<u64>,
@@ -3433,6 +3442,9 @@ pub(crate) struct Client {
     own_accepted: BTreeSet<(u64, u64)>,
     /// The commits that only encrypt rows again.
     reseals: reseal::Reseals,
+    /// The rows this connection sent while a live read still waits for its
+    /// answer: an answer that sent every row it lists was sent whole.
+    arrived_rows: HashSet<(String, [u8; 16])>,
     /// Per stored table, the newest accepted position of a version the
     /// upstream sent: a result reading no table past its position needs
     /// no cut.
@@ -4243,6 +4255,11 @@ impl SettledBy {
 
 // ---- server state ---------------------------------------------------------
 
+/// How long a relay holds a session's commit built on another session's that
+/// never reached it, before it refuses it: long enough for a tab that is
+/// still open to connect and send its unanswered commits again.
+pub(crate) const BASE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// An upstream subscription's identity: query, binding, include_deleted.
 type RemoteRead = (Query, BTreeMap<String, Value>, bool, ReadViewSourceSpec);
 
@@ -4330,9 +4347,18 @@ pub(crate) struct Session {
     /// Pushed chunk bytes admitted in the current staging-policy window,
     /// and when it started (the ingress rate limit).
     ingress: (Instant, usize),
-    /// Inbound messages held back by the rate limit, or reads waiting for
-    /// large-value chunks from this relay's upstream, in order.
+    /// Inbound messages held back by the rate limit, reads waiting for
+    /// large-value chunks from this relay's upstream, or a commit waiting
+    /// for the one it was built on (see `base_waits`), in order.
     backlog: VecDeque<SyncMessage>,
+    /// As a relay's: until when a commit of this session waits for one of
+    /// another session's node it was built on that never reached this relay
+    /// (see [`BASE_WAIT`]). Kept once over, so the session waits for each
+    /// node once.
+    base_waits: HashMap<[u8; 16], Instant>,
+    /// Whether that wait is what holds the first commit in `backlog`, not
+    /// one of the other reasons to hold it.
+    held_for_base: bool,
     /// The tables each read in `backlog` depends on (`None`: unknown), so a
     /// read held across ticks is not compiled again on each; valid while
     /// the schema (and its policies) it was worked out under is current.
@@ -4510,6 +4536,8 @@ impl Session {
             generation: 0,
             ingress: (Instant::now(), 0),
             backlog: VecDeque::new(),
+            base_waits: HashMap::new(),
+            held_for_base: false,
             backlog_reads: (None, HashMap::new()),
             version: None,
             bundle: None,
@@ -11001,6 +11029,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)
     }
 
+    /// The trees named by the commits that wait on the disk but not in
+    /// `queue`: their fate arrived, and the disk failed to save it. The
+    /// next open sends them again.
+    pub(super) async fn unsaved_roots(
+        &self,
+        queue: &RefCell<PendingQueue>,
+    ) -> Result<HashSet<[u8; 32]>, Error> {
+        let mut roots = HashSet::new();
+        for tx in pending::txs(&self.conn).await? {
+            if !queue.borrow().contains(tx) {
+                roots.extend(tree_roots(&pending::read(&self.conn, tx).await?));
+            }
+        }
+        Ok(roots)
+    }
+
     /// Forget settled commit `tx`: its items, rows and version go with it
     /// (`_jazz_pending_forget`).
     async fn forget_pending(&self, tx: u64) -> Result<(), Error> {
@@ -11311,8 +11355,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
-    /// Whether `node` is one `identity` writes as (see [`Store::claim_node`]),
-    /// without claiming it.
+    /// Whether `identity` may commit as `node` (see [`Store::claim_node`]),
+    /// without claiming it: the node is its own, or one it takes over by
+    /// committing as it.
     async fn writes_as(&self, node: [u8; 16], identity: &AuthorSubject) -> Result<bool, Error> {
         let author = self.author_code(&author_key(identity)).await?;
         match self
@@ -11324,7 +11369,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await
         {
-            Ok(owner) => Ok(owner == Some(author)),
+            Ok(Some(owner)) if owner != author => self.takes_over_from(owner, identity).await,
+            Ok(owner) => Ok(owner.is_some()),
             Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
             Err(error) => Err(storage(error)),
         }
@@ -11738,6 +11784,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Some(&(_, node, tx)) if node != *self.identity.node.as_bytes() => vec![(node, tx)],
             _ => Vec::new(),
         })
+    }
+
+    /// Whether this relay carries `node`'s commit `tx`, or knows how it ended.
+    async fn received_commit(&self, node: [u8; 16], tx: u64) -> Result<bool, Error> {
+        let carried = self.client().is_some_and(|client| {
+            let id = tx_id(node, tx);
+            client.pending.borrow().iter().any(|p| p.id == id)
+        });
+        Ok(carried || self.settled(node, tx).await?.is_some())
     }
 
     /// Where `node`'s commit `tx` landed: `Some(Some(position))`, rejected
@@ -12287,12 +12342,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 conditions.push(format!("(v._state & {STATE_DELETED}) = 0"));
             }
             // Driven from the candidates: each searches the rows as of the
-            // cut by its key.
+            // cut by its key. The limit is bound last: a comparison with a
+            // claim the session lacks is false and leaves its value unused,
+            // and SQLite takes none past the last one a statement names.
+            ctx.params.push(Sql::Integer(1));
             let sql = format!(
                 "SELECT 1 FROM ({}) AS k WHERE EXISTS (SELECT 1 FROM {source} AS v WHERE {}) \
-                 LIMIT 1",
+                 LIMIT ?{}",
                 candidates.join(" UNION ALL "),
-                conditions.join(" AND ")
+                conditions.join(" AND "),
+                ctx.params.len()
             );
             if ctx.fits_otherwise(sql.len()) {
                 writes = written_since;
@@ -12338,6 +12397,36 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
+    /// Whether more than [`RESUME_CHANGES_MAX`] rows of stored `tables`
+    /// together changed after `since`. Stops counting there.
+    async fn changed_past_limit(
+        &self,
+        tables: &BTreeSet<String>,
+        since: u64,
+    ) -> Result<bool, Error> {
+        let physical = self.physical();
+        let mut left = RESUME_CHANGES_MAX;
+        for table in tables
+            .iter()
+            .filter(|table| physical.tables.contains_key(*table))
+        {
+            let sql = format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM {} WHERE _clock > ?1 LIMIT ?2)",
+                quote(table)
+            );
+            let changed: i64 = self
+                .conn
+                .cached_row(&sql, [since as i64, left as i64 + 1], |r| r.get(0))
+                .await
+                .map_err(storage)?;
+            match left.checked_sub(changed as usize) {
+                Some(rest) => left = rest,
+                None => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     /// How a subscription resuming from `since` opens (see [`Resume`]):
     /// `None` opens it fresh, shipping the whole result.
     ///
@@ -12351,7 +12440,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
     /// policies may read differently), or one below a delete this store
     /// purged of a table the read depends on (the purged row left no
-    /// version to find). A session's claims are part of its read context:
+    /// version to find), or one more than [`RESUME_CHANGES_MAX`] changes
+    /// behind. A session's claims are part of its read context:
     /// the callers resume only from a `since` settled under the same
     /// context, so a live or one-shot read of a session with claims
     /// resumes as one without.
@@ -12488,6 +12578,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     return Ok(None);
                 }
             }
+        }
+        // Sent whole, a read of a table with branches doesn't say which
+        // branch's copy of a row left: such a read always resumes.
+        let branched = inputs.iter().any(|table| self.names().has_branches(table));
+        if !branched && self.changed_past_limit(&inputs, since).await? {
+            return Ok(None);
         }
         // A row this store purged after `since` left no version to find:
         // the replica may hold it live, so the read opens fresh.
@@ -12798,7 +12894,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let expected = self.expected_rows(tx, &ops, &rows, &over).await?;
             let expected = (expected.len() == rows.len()).then_some(expected);
             // Refused here, connected or not, as a rejected fate.
-            let misread = self.misread_pending(&client.pending_versions.entries, tx, &ops);
+            let misread = self.misread_pending(
+                &client.pending_versions.entries,
+                tx,
+                &ops,
+                self.owner_version.get(),
+                &self.owner(),
+            );
             client.pending.borrow_mut().push(Pending {
                 tx,
                 clock,
@@ -12948,6 +13050,14 @@ impl Client {
             .any(|rows| rows.contains(row))
     }
 
+    /// Whether a live read waits for its answer on this connection.
+    fn awaits_answer(&self) -> bool {
+        self.reads
+            .values()
+            .filter_map(ActiveRead::live)
+            .any(|live| matches!(live.link.phase, Phase::Unsent | Phase::Sent))
+    }
+
     /// Whether one-shot request `id`'s answer is still being judged, or
     /// rows it asked for whole have not arrived (see `Client::owed`).
     fn owes(&self, id: u64) -> bool {
@@ -13081,12 +13191,14 @@ impl Client {
             local_fates: HashSet::new(),
             refused: Vec::new(),
             pending_versions: Default::default(),
+            joined: None,
             stored: HashSet::new(),
             baselines: HashMap::new(),
             known: 0,
             persisted_known: 0,
             own_accepted: BTreeSet::new(),
             reseals: Default::default(),
+            arrived_rows: HashSet::new(),
             newest_foreign: HashMap::new(),
             visibility_moved: false,
             answers: HashMap::new(),
@@ -13184,9 +13296,16 @@ fn stranded() -> Error {
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Connect this database to its server. Writes from now on upload, and
     /// subscriptions attach remotely.
+    ///
+    /// # Panics
+    ///
+    /// If the store is no replica yet and cannot record that it is one: see
+    /// [`Self::become_replica`].
     pub async fn connect_upstream(&self, transport: Box<dyn Transport>) -> Upstream {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease()
+            .await
+            .expect("become a replica");
         let inner = self.inner.without_overlay();
         let (port, resubscribe) = {
             let client = &mut *inner.client_mut().expect("client");
@@ -13254,7 +13373,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             });
             (port, resubscribe)
         };
-        let version = *inner.owner_version.get().as_bytes();
+        let joined = inner.joined_version();
+        let version = *joined.as_bytes();
         // The versions whose names this store keeps and whose schema it
         // holds: the server sends those it stores otherwise, or it has and
         // this store lacks. One only an earlier process admitted is sent
@@ -13270,6 +13390,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         inner.clear_unavailable();
         let reask = {
             let client = &mut *inner.client_mut().expect("client");
+            client.joined = Some(joined);
             client
                 .port
                 .queues
@@ -13362,6 +13483,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             client.unadmitted = false;
             client.catalogued = false;
             client.context = None;
+            client.arrived_rows.clear();
             let connection = client.connection;
             (connection, client.stranded)
         };
@@ -13372,6 +13494,73 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             connection,
             port: Rc::downgrade(&port),
         }
+    }
+
+    /// The rows live read `id`'s includes, arrays and joins reach in this
+    /// store from the rows it shows.
+    async fn related_rows(&self, id: u64) -> Result<Vec<(String, [u8; 16])>, Error> {
+        let inner = self.inner.without_overlay();
+        let read = {
+            let client = inner.client().expect("client");
+            client.reads.get(&id).map(|read| {
+                let (query, binding) = (read.query.clone(), read.binding.clone());
+                (query, binding, read.include_deleted, read.view.clone())
+            })
+        };
+        let Some((mut query, binding, include_deleted, view)) = read else {
+            return Ok(Vec::new());
+        };
+        query.reachable.clear();
+        let schema = self.operation_schema();
+        let table = schema.table(&query.table)?;
+        let mut support = inner.query_support_of(&schema, &query)?;
+        support.extend(inner.array_support(&schema, table, &query.array_subqueries)?);
+        if support.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some((prepared, mut read)) = self
+            .listed_view(&query, &binding, include_deleted, &view, 0, false)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        read.cut = None;
+        let rows = match inner.run(&prepared, None, &read).await {
+            Err(error) if crate::large::is_missing(&error) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let mut watch = Watches::default();
+        watch.opened(id);
+        let mut follow = Follow {
+            owner: id,
+            identity: None,
+            policies: schema.clone(),
+            then: None,
+            out: &mut Vec::new(),
+            watch: &mut watch,
+            held: &mut Kept::default(),
+            gone: &mut Vec::new(),
+            followed: &mut HashMap::new(),
+        };
+        for row in rows {
+            let row = row.id.0.as_bytes().to_vec();
+            let images = inner
+                .images_where(&table.stored, false, "id = ?1", &[&row])
+                .await?;
+            for image in images {
+                inner
+                    .follow_support(&support, &image, None, &mut follow)
+                    .await?;
+            }
+        }
+        let rows = watch
+            .take_holds()
+            .into_iter()
+            .filter_map(|told| match told {
+                SyncMessage::Holds { added, .. } => Some(added),
+                _ => None,
+            });
+        Ok(rows.flatten().collect())
     }
 
     /// How the settled view of a remote query is read as of `through`, as
@@ -13460,6 +13649,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         listed: &[[u8; 16]],
         through: u64,
         ask_only: bool,
+        ask_held: bool,
     ) -> Result<Vec<WholeRow>, Error> {
         let active_schema = self.operation_schema();
         let Some((prepared, read)) = self
@@ -13469,7 +13659,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(Vec::new());
         };
         let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
-        let (table, head, base, default) = {
+        let (table, branched, head, base, default) = {
             let schema = active_schema.clone();
             let table = schema.table(&prepared.query.table)?;
             let (head, base) = match &read.view {
@@ -13485,7 +13675,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // The answer names no branch: without a view a row it lists may be
             // on any, and is asked for on the default one, if there is one.
             let default = table.selector_key(&BranchSelector::default()).ok();
-            (table.stored.clone(), head, base, default)
+            (
+                table.stored.clone(),
+                !table.branch_by.is_empty(),
+                head,
+                base,
+                default,
+            )
         };
         let mut previous = Vec::new();
         loop {
@@ -13514,9 +13710,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .map(|row| row.id)
                 .collect();
             // A row a live read holds stays: the server keeps it current
-            // for that read and would not ship it again.
+            // for that read and would not ship it again. Of a table with
+            // branches, that read may hold it on another one: with
+            // `ask_held`, the server is asked about the copy this view holds.
+            let mut held = HashSet::new();
             if let Some(client) = inner.client() {
-                stale.retain(|row| !client.holds_row(&table, row.0.as_bytes()));
+                stale.retain(|row| {
+                    let holds = client.holds_row(&table, row.0.as_bytes());
+                    let ask = holds && branched && ask_held;
+                    if ask {
+                        held.insert(*row);
+                    }
+                    !holds || ask
+                });
             }
             if stale.is_empty() || stale == previous {
                 return Ok(Vec::new());
@@ -13538,7 +13744,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if ask_only {
                         asked.push((table.clone(), *row.0.as_bytes(), image.key));
                     } else if head.as_ref().is_none_or(|head| *head == image.key) {
-                        evict.push((row, image.key));
+                        if held.contains(&row) {
+                            ask.push((table.clone(), *row.0.as_bytes(), image.key));
+                        } else {
+                            evict.push((row, image.key));
+                        }
                     } else if let (Some(head), Some(base)) = (&head, &base)
                         && *base == image.key
                     {
@@ -13613,41 +13823,42 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// the authority's positions, which its upstream numbers its own versions
     /// by, and was never recorded for upload, so such a store keeps it and
     /// refuses every upstream (see [`stranded`]).
-    pub async fn become_replica(&self) {
+    ///
+    /// Fails if the store cannot record it (a full disk, a locked store): the
+    /// store is then as it was, and a later call tries again. Connecting or a
+    /// remote link hint does the same for a store that is no replica yet, but
+    /// panics where this fails: a host calls this first.
+    pub async fn become_replica(&self) -> Result<(), Error> {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease().await
     }
 
-    async fn become_replica_under_lease(&self) {
+    async fn become_replica_under_lease(&self) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
         if inner.client().is_some() {
-            return;
+            return Ok(());
         }
-        let stranded =
-            !inner.authority.get() && inner.holds_rows().await.expect("read the store's tables");
-        inner
-            .me
-            .set(inner.own_code().await.expect("intern this replica's node"));
-        let node = *inner.identity.node.as_bytes();
-        let mut client = Client::new(node);
+        let me = inner.own_code().await?;
+        let stranded = !inner.authority.get() && inner.holds_rows().await?;
+        let mut client = Client::new(*inner.identity.node.as_bytes());
         client.stranded = stranded;
-        #[cfg(feature = "e2ee-client")]
+        // All or nothing: a replica that forgot it is stranded would upload.
         inner
-            .load_sent_uploads(&client, None)
-            .await
-            .expect("note that no commit was sent");
+            .conn
+            .db_scope("become_replica", async || {
+                if stranded {
+                    inner.persist_meta("stranded", 1).await?;
+                }
+                inner.persist_meta("client", 1).await?;
+                #[cfg(feature = "e2ee-client")]
+                inner.load_sent_uploads(&client, None).await?;
+                Ok(())
+            })
+            .await?;
+        inner.me.set(me);
         self.inner.pending.replace(Some(client.pending.clone()));
         inner.client.replace(Some(client));
-        if stranded {
-            inner
-                .persist_meta("stranded", 1)
-                .await
-                .expect("persist stranded flag");
-        }
-        inner
-            .persist_meta("client", 1)
-            .await
-            .expect("persist replica flag");
+        Ok(())
     }
 
     /// Report ready work or its deadline to the host without reentering the database.
@@ -13662,7 +13873,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
     pub async fn set_remote_link_hint(&self, hint: RemoteLinkHint) {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease()
+            .await
+            .expect("become a replica");
         let inner = self.inner.without_overlay();
         let client = inner.client().expect("client");
         let link = client.hint.get();
@@ -14235,6 +14448,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 visible: None,
                 holds: HashMap::new(),
                 released: HashMap::new(),
+                left: HashSet::new(),
                 settled_here: false,
             };
             live.publish();
@@ -15504,6 +15718,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Rows a live read held on an earlier connection and its first
         // `Holds` on this one leaves out (see `Db::client_apply`).
         let mut unheld: Vec<(u64, String, [u8; 16])> = Vec::new();
+        // The live reads the global authority answered, each with the
+        // position it asked to resume from and the rows its answer lists.
+        let mut answered_live: Vec<(u64, Option<u64>, Vec<[u8; 16]>)> = Vec::new();
         // The tables whose merge rows, inputs or annotations arrived: their
         // reads of encrypted text cells may derive what they could not
         // (E2EE §5.7).
@@ -15656,6 +15873,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 )
                             }))
                             .await?;
+                        {
+                            let client = &mut *inner.client_mut().expect("client");
+                            if client.awaits_answer() {
+                                let rows = images.iter().map(|i| (i.table.clone(), i.id));
+                                client.arrived_rows.extend(rows);
+                            }
+                        }
                         let received = (async {
                             let mut floors = Vec::new();
                             for mut image in images {
@@ -15867,6 +16091,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     } => {
                         // A read's settle speaks for that read alone.
                         let at = Pos::at(through);
+                        // Whether to ask about rows its listing leaves out: a
+                        // relay, which passes on answers too, may lack them.
+                        let ask_left = global && !inner.non_durable.get();
                         let live_watermark = {
                             let client = &mut *inner.client_mut().expect("client");
                             let resumable = client.whole.is_empty();
@@ -15914,6 +16141,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         if !live.answered(connection, global) {
                                             continue;
                                         }
+                                        if ask_left && let Some(listed) = &members {
+                                            answered_live.push((id, read.through, listed.clone()));
+                                        }
                                         if live
                                             .visible
                                             .is_none_or(|v| v.n != at.n || v.seq < at.seq)
@@ -15949,6 +16179,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         if save_after { read.watermark } else { None },
                                         asks,
                                         id,
+                                        ask_left,
                                     ));
                                 }
                             }
@@ -16459,8 +16690,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // replica's view of that result holds and the server's lacks lost
         // their listing (INV-SYNC-14), as rows a commit took away do. A
         // resumed opening lists its result too.
-        for (query, binding, include_deleted, view, listed, through, watermark, asks, id) in
-            answered_remotes
+        for (
+            query,
+            binding,
+            include_deleted,
+            view,
+            listed,
+            through,
+            watermark,
+            asks,
+            id,
+            ask_left,
+        ) in answered_remotes
         {
             // Carries out answer `id`: it removes nothing the answer lists.
             // `removal_source` is store-wide and held across the await
@@ -16479,6 +16720,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     &listed,
                     through,
                     asks.is_some(),
+                    ask_left,
                 )
                 .await;
             inner.removal_source.set(None);
@@ -16520,30 +16762,88 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // the support it rested on with it; nothing else would say so. A
         // row the listings above evicted is gone already, and not asked for.
         let inner = self.inner.without_overlay();
-        // Only support: the read's own result rows are the server's resume
-        // to reconcile (what left the result ships as it is now, or its
-        // eviction, and its listing judges the rest), while a supporting row
+        // The read's own result rows are the server's resume to reconcile
+        // (what left the result ships as it is now, or its eviction, and its
+        // listing judges the rest), so they are judged again only when the
+        // read was sent whole, which reports none of them. A supporting row
         // leaves the replica only through an `AccessLost` for a read that
         // still holds it, which a read that no longer does never gets.
         let mut unheld = {
-            let client = inner.client().expect("client");
-            let unheld: Vec<(String, [u8; 16])> = unheld
-                .into_iter()
-                .filter(|(id, table, _)| {
-                    let root = client.reads.get(id).and_then(|read| {
-                        inner
-                            .owner()
-                            .table(&read.query.table)
-                            .ok()
-                            .map(|root| root.stored.clone())
-                    });
-                    root.is_some_and(|root| root != *table)
-                })
-                .map(|(_, table, row)| (table, row))
-                .filter(|(table, row)| !client.holds_row(table, row))
-                .collect();
-            unheld
+            let owner = inner.owner();
+            let client = &mut *inner.client_mut().expect("client");
+            let mut support = Vec::new();
+            for (id, table, row) in unheld {
+                let Some(read) = client.reads.get_mut(&id) else {
+                    continue;
+                };
+                let root = owner.table(&read.query.table).ok();
+                match root.map(|root| root.stored == table) {
+                    // A tab never asks about them (`ask_left`).
+                    Some(true) if inner.non_durable.get() => {}
+                    Some(true) => {
+                        let live = read.live_mut().expect("a live read's holds");
+                        live.left.insert((table, row));
+                    }
+                    Some(false) => support.push((table, row)),
+                    None => {}
+                }
+            }
+            support
         };
+        for (id, since, listed) in answered_live {
+            let left = {
+                let mut client = inner.client_mut().expect("client");
+                let live = client.reads.get_mut(&id).and_then(ActiveRead::live_mut);
+                live.map(|live| std::mem::take(&mut live.left))
+            };
+            let mut left = left.unwrap_or_default();
+            let table = {
+                let client = inner.client().expect("client");
+                let query = client.reads.get(&id).map(|read| &read.query);
+                // Only its own rows and its related ones may have left.
+                let query = query.filter(|query| {
+                    let related = query.includes.len() + query.array_subqueries.len();
+                    !left.is_empty() || related + query.joins.len() > 0
+                });
+                query.and_then(|query| {
+                    let owner = inner.owner();
+                    let table = owner.table(&query.table).ok()?;
+                    Some(table.stored.clone())
+                })
+            };
+            let Some(table) = table else {
+                continue;
+            };
+            if inner.sent_whole(id, &table, since, &listed).await? {
+                // Nor does it say which related rows left: this store tells
+                // which it still shows, whatever this process held before.
+                // Asking about one forgets the read's resume point, which
+                // may count it as held.
+                let mut related = self.related_rows(id).await?;
+                let mut client = inner.client_mut().expect("client");
+                related.retain(|(table, row)| !client.holds_row(table, row));
+                if let Some(live) = client.reads.get_mut(&id).and_then(ActiveRead::live_mut) {
+                    for (table, row) in &related {
+                        let released = live.released.entry(table.clone()).or_default();
+                        released.insert(*row);
+                    }
+                }
+                drop(client);
+                left.extend(related);
+                // A row a pending write touches waits for that write's fate.
+                unheld.extend(left.into_iter().filter(|(table, row)| {
+                    let row = (table.clone(), RowUuid::from_bytes(*row), Vec::new());
+                    !inner.pending_on_row(&row)
+                }));
+            }
+        }
+        {
+            let client = &mut *inner.client_mut().expect("client");
+            unheld.retain(|(table, row)| !client.holds_row(table, row));
+            if !client.awaits_answer() {
+                client.arrived_rows.clear();
+            }
+        }
         unheld.sort();
         unheld.dedup();
         for (table, row) in unheld {
@@ -16644,7 +16944,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let client = inner.client().expect("client");
             !client.catalogued && !client.port.queues.unsent.borrow().is_empty()
         };
-        let hold = awaiting_catalogue && inner.namespace().await?.is_some();
+        let keeps = {
+            let client = inner.client().expect("client");
+            let features = client
+                .port
+                .transport
+                .borrow()
+                .as_ref()
+                .map_or(crate::wire::FEATURE_NONE, |transport| {
+                    transport.borrow().features()
+                });
+            inner.keeps_unsent(&client, features)
+        };
+        let hold = keeps || awaiting_catalogue && inner.namespace().await?.is_some();
         let mut commits = if hold {
             Vec::new()
         } else {
@@ -17413,9 +17725,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             }
             // An answer whose left-out rows are owed whole is served once
-            // they arrived.
-            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)))
-                && !client.owes(fetch.upstream);
+            // they arrived. One that covers a commit of the session whose
+            // fate is still held (see [`HeldFate`]) goes with that fate:
+            // told first, the session would leave its own write out of a
+            // Remote read as still pending.
+            let answered = match client.answers.get(&fetch.upstream) {
+                Some(Some(Ok((through, ..)))) => !client
+                    .held_fates
+                    .iter()
+                    .any(|held| held.session == index && held.at <= through.seq),
+                Some(Some(Err(_))) => true,
+                _ => false,
+            } && !client.owes(fetch.upstream);
             let given_up =
                 !fetch.strict && (!can_wait || fetch.until.is_some_and(|until| now >= until));
             if fetch.session != index || !answered && !given_up {
@@ -17821,6 +18142,106 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         })
     }
 
+    /// Whether this store was opened without tables: by a host that uploads
+    /// or wipes what it holds and doesn't know its app's schema.
+    fn opened_without_tables(&self) -> bool {
+        self.owner().jazz.tables.is_empty()
+    }
+
+    /// The versions this store holds besides its own, in admission order.
+    fn other_versions(&self) -> Vec<crate::ids::SchemaVersionId> {
+        let own = self.owner_version.get();
+        self.names()
+            .in_order()
+            .into_iter()
+            .map(|(version, _)| version)
+            .filter(|version| *version != own)
+            .collect()
+    }
+
+    /// The schema version this store joins its upstream under: its own. No
+    /// server deployed the version of a store opened without tables, and it
+    /// writes nothing under it: it joins under the one its newest unsent
+    /// commit was made under, which the server then reads it by, or under
+    /// the latest it holds where none is recorded.
+    fn joined_version(&self) -> crate::ids::SchemaVersionId {
+        let own = self.owner_version.get();
+        if !self.opened_without_tables() {
+            return own;
+        }
+        let held = self.other_versions();
+        self.client()
+            .and_then(|client| {
+                let newest = client.pending.borrow().iter().map(|p| p.tx).max()?;
+                Self::version_written(&client.pending_versions.entries, newest)
+            })
+            .filter(|version| held.contains(version))
+            .or(held.last().copied())
+            .unwrap_or(own)
+    }
+
+    /// Whether this link's server would misread a number that a pending
+    /// commit of a store opened without tables updates (see
+    /// [`Store::misread_pending`]), or can't tell how to read it.
+    fn misreads_unsent(&self, client: &Client) -> bool {
+        let Some(joined) = client.joined else {
+            return true;
+        };
+        let Some(read_by) = self.governed(joined) else {
+            return client.pending.borrow().iter().next().is_some();
+        };
+        let versions = &client.pending_versions.entries;
+        client.pending.borrow().iter().any(|pending| {
+            self.misread_pending(versions, pending.tx, &pending.ops, joined, &read_by)
+                .is_some()
+                || self.updates_unread_number(&pending.ops, &read_by)
+        })
+    }
+
+    /// Whether an encrypted app made a pending commit of this store, opened
+    /// without tables: only encryption hooks can tell whether such a commit
+    /// must wait for its key, and they need the app's tables. A version keeps
+    /// Jazz's system tables once an earlier one added them. Where no version
+    /// is recorded for a commit, any held one may have made it.
+    fn unsent_of_encrypted_app(&self, client: &Client) -> bool {
+        let names = self.names();
+        let encrypted: Vec<_> = names
+            .in_order()
+            .into_iter()
+            .filter(|(_, names)| {
+                let mut tables = names.tables.keys();
+                tables.any(|table| jazz_model::schema::is_system_table(table))
+            })
+            .map(|(version, _)| version)
+            .collect();
+        let versions = &client.pending_versions.entries;
+        !encrypted.is_empty()
+            && client.pending.borrow().iter().any(|pending| {
+                Self::version_written(versions, pending.tx)
+                    .is_none_or(|version| encrypted.contains(&version))
+            })
+    }
+
+    /// Whether this store, opened without tables, keeps its unsent commits
+    /// for now. A commit doesn't tell its server which version wrote it, and one of a
+    /// version the server lacks would be refused for good (INV-SYNC-52): all
+    /// wait until this link's server has confirmed every version held here.
+    /// They wait likewise on a link that can't merge encrypted text, as no
+    /// schema says here which columns are encrypted, while its server would
+    /// misread one of them, and for good if an encrypted app made one.
+    fn keeps_unsent(&self, client: &Client, features: crate::wire::WireFeatures) -> bool {
+        self.opened_without_tables()
+            && (!client.catalogued
+                || client.unadmitted
+                || features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE == 0
+                || self
+                    .other_versions()
+                    .iter()
+                    .any(|version| !self.names().confirmed(version))
+                || self.unsent_of_encrypted_app(client)
+                || self.misreads_unsent(client))
+    }
+
     /// Whether this store admitted schema `version`.
     fn deployed(&self, version: crate::ids::SchemaVersionId) -> bool {
         version == self.owner_version.get() || self.admitted().iter().any(|(id, _)| *id == version)
@@ -18215,6 +18636,44 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             lacking.retain(|row| !client.whole.contains_key(row) && asked.insert(row.clone()));
         }
         self.ask_whole_all(&lacking).await
+    }
+
+    /// Whether the answer to live read `id`, listing `listed` of `table`,
+    /// was sent whole though the read asked to resume from `since`. A resumed
+    /// answer leaves out the rows unchanged since then: one that this
+    /// connection didn't send, and that no other live read holds, tells.
+    async fn sent_whole(
+        &self,
+        id: u64,
+        table: &str,
+        since: Option<u64>,
+        listed: &[[u8; 16]],
+    ) -> Result<bool, Error> {
+        let Some(since) = since else {
+            return Ok(true);
+        };
+        for row in listed {
+            let sent = {
+                let client = self.client().expect("client");
+                client.arrived_rows.contains(&(table.to_owned(), *row))
+                    || client.reads.iter().any(|(other, read)| {
+                        let holds = read.live().and_then(|live| live.holds.get(table));
+                        *other != id && holds.is_some_and(|rows| rows.contains(row))
+                    })
+            };
+            if sent {
+                continue;
+            }
+            let row = row.to_vec();
+            let images = self.images_where(table, false, "id = ?1", &[&row]).await?;
+            if images
+                .iter()
+                .any(|image| image.at.accepted() && image.at.seq <= since)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn ask_whole(&self, (table, id, key): WholeRow, seq: u64) -> Result<(), Error> {
@@ -18819,6 +19278,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Err(TransportError::Failed(error)) = transport.flush() {
                 return Err(Error::new(ErrorCode::Protocol, error));
             }
+            session.held_for_base = false;
             let mut inbound = std::mem::take(&mut session.backlog);
             inbound.extend(
                 std::iter::from_fn(|| transport.try_recv())
@@ -18852,6 +19312,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 &view,
                 &listed,
                 through,
+                false,
                 false,
             )
             .await?;
@@ -18908,6 +19369,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .commit_waits(crate::db::shard::CommitRef::from(id), ops)
                     .await?
             {
+                self.note_held(&mut barrier, &message);
+                held.push_back(message);
+                continue;
+            }
+            if let SyncMessage::Commit { id, ops, .. } = &message
+                && self.waits_for_base(index, *id.node.as_bytes(), ops).await?
+            {
+                self.inner.without_overlay().sessions.borrow_mut()[index].held_for_base = true;
                 self.note_held(&mut barrier, &message);
                 held.push_back(message);
                 continue;
@@ -19055,6 +19524,63 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(())
     }
 
+    /// Tick again where a commit held for its base (see `waits_for_base`)
+    /// got it from a session served after its own.
+    async fn wake_answered_waits(&self, sessions: usize) -> Result<(), Error> {
+        let inner = self.inner.without_overlay();
+        for index in 0..sessions {
+            let held = {
+                let session = &inner.sessions.borrow()[index];
+                let commit = session.backlog.iter().find_map(|message| match message {
+                    SyncMessage::Commit { id, ops, .. } => Some((*id.node.as_bytes(), ops.clone())),
+                    _ => None,
+                });
+                commit.filter(|_| session.held_for_base)
+            };
+            if let Some((node, ops)) = held
+                && !self.waits_for_base(index, node, &ops).await?
+            {
+                // Once: what else may hold the commit wakes for itself.
+                inner.sessions.borrow_mut()[index].held_for_base = false;
+                inner.wakes.wake_now();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a commit of session `index`, as `node`, waits: this relay has
+    /// not received another session's commit it was built on, and that
+    /// session may still send it again (its tab outlived this relay's store,
+    /// or has yet to reconnect). Bounded by [`BASE_WAIT`]; then it is
+    /// refused, as what it was built on is unknown.
+    async fn waits_for_base(
+        &self,
+        index: usize,
+        node: [u8; 16],
+        ops: &[WireOp],
+    ) -> Result<bool, Error> {
+        if !self.is_client() {
+            return Ok(false);
+        }
+        let inner = self.inner.without_overlay();
+        let me = *inner.identity.node.as_bytes();
+        for base in ops.iter().flat_map(|op| &op.bases) {
+            let BuiltOn::Commit { node: writer, tx } = base.on else {
+                continue;
+            };
+            if writer == node || writer == me || inner.received_commit(writer, tx).await? {
+                continue;
+            }
+            let until = *(inner.sessions.borrow_mut()[index].base_waits.entry(writer))
+                .or_insert_with(|| Instant::now() + inner.base_wait.get());
+            if Instant::now() < until {
+                inner.wakes.wake_at(until);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `message` may be served ahead of what session `index` has
     /// held: an unsubscribe of a read not itself held, an advice request
     /// (advisory, it changes nothing), or a read that depends on no table
@@ -19193,6 +19719,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             }
         }
+        self.wake_answered_waits(sessions).await?;
         self.notify().await;
         let inner = self.inner.without_overlay();
         // From here the tick ships to its sessions: what one session's
@@ -23816,6 +24343,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // written row was built on (INV-TX-20), checked where it lands.
         let serializable = matches!(kind, WireKind::Serializable { .. });
         let mut merged = HashSet::new();
+        let mut copies = Vec::new();
         let landed_unit = conn
             .db_scope_then("upload", async || {
                 let inner = self.inner.without_overlay();
@@ -23838,6 +24366,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
+                    if !relay {
+                        copies = inner.copies_over_edits().await?;
+                    }
                     for op in prepared.iter().filter(|_| applied) {
                         let written = inner
                             .apply_as(op, who.clone(), seq, None, Some(retention))
@@ -23941,7 +24472,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if !relay {
                         let inner = self.inner.without_overlay();
                         inner
-                            .record_bases(&prepared, &by_row, &built, seq, &rows)
+                            .record_bases(&prepared, &by_row, (&built, &copies), seq, &rows)
                             .await?;
                         inner.record_as_sent(seq, id.0, &built, &rows).await?;
                     }
@@ -26120,6 +26651,7 @@ mod tests {
             visible: None,
             holds: HashMap::new(),
             released: HashMap::new(),
+            left: HashSet::new(),
             settled_here: false,
         };
         live.publish();

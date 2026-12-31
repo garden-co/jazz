@@ -1,4 +1,5 @@
 import { todoCrudTest } from "../../../../testing/todo-app-scenarios.js";
+import { appReady } from "../../../../testing/app-ready.js";
 import type { AccountStore, Db } from "jazz-tools";
 /**
  * E2E browser tests for the vanilla TS todo app.
@@ -115,7 +116,7 @@ describe("Vanilla TS Todo App E2E", () => {
     const db = session.db;
 
     // Wait for the app to render
-    await waitFor(() => el.querySelector("#todo-list") !== null, 5000, "App should render");
+    await appReady(el, "#todo-list");
 
     return { container: el, db };
   }

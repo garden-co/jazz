@@ -1,56 +1,53 @@
 /**
  * Measurements of whole example apps that CodSpeed does not run: how much data
- * an app holds before its server or client runs out of its memory budget.
- * Load times are on CodSpeed (dev/benchmarks/example-load-times) and come from
- * the perf timeline like every other benchmark. Each set records the build and
- * method it came from; re-run the named harness and replace the numbers.
+ * an app held in a memory test, and the memory it needed. Load times are on
+ * CodSpeed (dev/benchmarks/example-load-times) and come from the perf timeline
+ * like every other benchmark. Each set records the build and method it came
+ * from; re-run the named harness and replace the numbers.
  */
 
-export type MemoryCeiling = {
+export type MemoryTest = {
   /** The data shape that grows. */
   scenario: string;
-  /** The most data that stayed under both budgets, in the app's own unit. */
-  ceiling: number;
+  /** The largest amount that was fully measured, in the app's own unit. */
+  held: number;
   unit: string;
-  /** The same ceiling on the previous release, for comparison. */
-  previous: { label: string; ceiling: number } | null;
-  /** Which side crossed its budget first, and doing what. */
-  firstToCross: string;
+  /** The server's highest memory use at any size up to `held`, in MiB, rounded up. */
+  serverPeakMiB: number;
 };
 
-export type MemoryCeilingSet = {
+export type MemoryTestSet = {
   measured: string;
   build: string;
-  budgets: string;
+  limits: string;
   method: string;
   /** Repository-relative harness directory, once it is on main. */
   harness: string | null;
-  byExample: Record<string, MemoryCeiling[]>;
+  byExample: Record<string, MemoryTest[]>;
 };
 
-export const memoryCeilings: MemoryCeilingSet = {
-  measured: "2026-10-13",
-  build: "main 799f356b",
-  budgets:
-    "1 GiB for the server (a hosted app's default memory limit) and 512 MiB of client growth over its idle baseline",
+// https://github.com/garden-co/jazz/actions/runs/52378011656: no limit was
+// reached. "Many labels" stopped when an import step at 9,185 labels timed out.
+export const memoryTests: MemoryTestSet = {
+  measured: "2026-12-28",
+  build: "2.0.0-beta.10",
+  limits: "1 GiB for the server and 512 MiB of growth for a client",
   method:
-    "Real app users act through the app's deployed permission policies against that build's server binary, while the data grows by half each step until a side crosses its budget.",
+    "The data is imported in growing steps. At each size, app users edit it through the app's permission policies, and the server restarts while users reconnect.",
   harness: "dev/benchmarks/memory-ceiling",
   byExample: {
     "big-label": [
       {
         scenario: "Many labels on one server",
-        ceiling: 396,
+        held: 7065,
         unit: "labels",
-        previous: { label: "alpha.59", ceiling: 218 },
-        firstToCross: "The server, while a member edits a release under the label's policies.",
+        serverPeakMiB: 47,
       },
       {
         scenario: "One label growing",
-        ceiling: 6329,
+        held: 985518,
         unit: "releases",
-        previous: { label: "alpha.59", ceiling: 4219 },
-        firstToCross: "The server, on a restart with nine of the label's members reconnecting.",
+        serverPeakMiB: 119,
       },
     ],
   },

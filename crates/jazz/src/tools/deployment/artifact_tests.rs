@@ -451,6 +451,57 @@ fn written_files_read_back_to_the_engine_input() {
     }
 }
 
+/// `items`, with `number` as the lower bound a JSON column's schema sets and
+/// in another's default.
+fn app_with_number(number: f64) -> ArtifactInput {
+    let mut preset = ColumnDescriptor::new("preset", ColumnType::Json { schema: None });
+    preset.default = Some(Value::Text(serde_json::json!({ "x": number }).to_string()));
+    let bounded = ColumnType::Json {
+        schema: Some(serde_json::json!({ "type": "number", "minimum": number })),
+    };
+    let items = schema(vec![(
+        "items",
+        table(vec![ColumnDescriptor::new("reading", bounded), preset]),
+    )]);
+    ArtifactInput {
+        current: SchemaHash::compute(&items).to_string(),
+        schemas: vec![items],
+        migrations: Vec::new(),
+        permissions: Permissions::from([(TableName::from("items"), always())]),
+        codegen: Codegen::default(),
+    }
+}
+
+/// Generated files hold a long number as an earlier, inexact parser printed
+/// it. They keep the hash they were published under, so their stores still
+/// open: this one is from such a release.
+#[test]
+fn a_number_printed_by_an_earlier_release_keeps_its_schema_hash() {
+    let loaded = loaded(app_with_number(7.97287714666143e-10));
+    assert_eq!(
+        loaded.current_hash().to_string(),
+        "8e13b4e46027d2bc29be3286af6dd167024f2fa85b3a600ff17d0f12d5c50ec2"
+    );
+}
+
+/// Numbers the inexact parser read differently at each reading, float32's
+/// bounds (zod's `float32()`) among them, can be written to the app file.
+#[test]
+fn an_app_file_expresses_every_long_number() {
+    for number in [
+        f64::from(f32::MAX),
+        f64::from(f32::MIN),
+        7.972877146661437e-10,
+        9.798104955800101e-10,
+    ] {
+        let input = app_with_number(number);
+        let hash = input.current.clone();
+        let written = write(input).unwrap_or_else(|error| panic!("{number:e}: {error}"));
+        let loaded = load(written.app.as_bytes(), written.permissions.as_bytes()).unwrap();
+        assert_eq!(loaded.current_hash().to_string(), hash, "{number:e}");
+    }
+}
+
 #[test]
 fn a_loaded_app_feeds_clients_and_a_deployment() {
     let loaded = loaded(shared_todos());

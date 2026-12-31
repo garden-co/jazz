@@ -47,8 +47,8 @@ inventory omits either smoke binary or any named scenario case. The nightly
 `benchmark-api` job (`.github/workflows/nightly-tests.yml`) runs
 `dev/gates/benchmark-smoke.sh --compile-ci` to check all maintained benchmark
 APIs on the default branch each night and on manual runs. CodSpeed evaluates the
-example benchmark crates on benchmark-labeled PRs and on every default-branch
-push, coalescing bursts to the running and latest commit, so each PR compares
+example benchmark crates on a PR once each time the `benchmark` label is added,
+and on every default-branch push, coalescing bursts to the running and latest commit, so each PR compares
 against its exact main baseline or one at most a burst older (#3488). Native
 `jazz` and `jazz-sim` timing has no CI home since the realistic benchmark
 workflow was retired on 2026-10-15; its CodSpeed port is tracked separately.

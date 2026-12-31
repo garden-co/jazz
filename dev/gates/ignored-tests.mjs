@@ -61,7 +61,13 @@ function compiledRustIgnores() {
     ],
     // Keep JSON stdout private to the parser, but stream compiler progress
     // and failures instead of appearing idle throughout the workspace build.
-    { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+    // The list grows with every test and is past Node's default 1 MiB limit.
+    {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"],
+      maxBuffer: 64 * 1024 * 1024,
+    },
   );
   const inventory = JSON.parse(raw);
   const ignored = [];

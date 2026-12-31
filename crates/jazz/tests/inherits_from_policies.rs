@@ -1024,7 +1024,7 @@ fn an_unknown_table_identity_grants_nothing_until_the_names_are_confirmed() {
         },
     )))
     .unwrap();
-    block_on(replica.become_replica());
+    block_on(replica.become_replica()).unwrap();
     let project = id(0x10);
     // The replica holds the project and alice's member row, written in one
     // unit before it ever met its authority.
@@ -1228,7 +1228,7 @@ fn an_unknown_table_identity_grants_nothing_under_not() {
         },
     )))
     .unwrap();
-    block_on(replica.become_replica());
+    block_on(replica.become_replica()).unwrap();
     block_on(replica.insert(
         "notes",
         BTreeMap::from([("scopeId".to_owned(), projects)]),

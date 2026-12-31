@@ -245,6 +245,18 @@ takes the fast path: its merge could only give it back as sent. Both
 rest on the merge giving back the write as sent when the held value is
 the base, byte for byte, which every `MERGE_FN` guarantees (E2EE §5.7,
 "Determinism").
+
+A branch view's first copy (ch. 11 §11.4) names no version of the head, so the
+row's history alone cannot tell whether it was merged. In a table that merges
+text it keeps `_base` 0 when the head had a version by then, or a live base
+one the writer never saw: a newer one than they copied, or one their own edit
+of the base was merged with. Seqs start at 1, so 0 names no version. A write
+whose chain ends at such a copy missed an edit, so it never takes the fast
+path: it merges over the newest value its writer's own chain sent. Taken as
+sent, it would undo what the copy was merged with. Known limit: when the copy
+authored only other columns, the writer's next write of the text finds no base
+there, so its value stands as sent.
+
 The merge works as follows:
 
 - each value is cut into tokens (words, single whitespace and other
@@ -677,16 +689,21 @@ session's own id, and renames every base into names its upstream knows
 before it does: an upstream seq, the session's `Own` predecessor and the
 session's own `Commit` stay (Core knows the session's commits by their
 ids); its own unsettled version becomes `Commit { node, tx }` of the commit
-that wrote it (its own, or another session's it carries), or the upstream
-seq that commit already landed at, so Core never sees a relay's own
-positions. A pending version of the relay's that is no commit of
+that wrote it (its own, or another session's it carries), so Core never sees
+a relay's own positions. It stays that `Commit` once it has landed: the
+writer saw what the commit wrote, not what Core accepted before it, and the
+seq it landed at would claim both (another user's concurrent words would
+then read as deleted by the writer). A pending version of the relay's that is no commit of
 its own (one from before the relay's store was reset) cannot be named
 upstream: the write counts as built
 on the newest version of the row the relay holds accepted upstream, so it may
 be flagged over a version its writer saw but never the other way round. A
 base on a commit the relay rejected or never received rejects the write there
-(`predecessor_rejected`); a `Commit` of another node than the relay's or the
-sender's is refused.
+(`predecessor_rejected`). A `Commit` of another session's node that never
+reached the relay (its store came back without it) may still come: that
+session sends its unanswered commits again once it connects. So the relay holds
+the commit built on it, and what its session sent after it (§8.2.1), for up to
+5 seconds, once per node the session names, and then refuses it (`predecessor_rejected`).
 
 Core resolves each base before it applies the commit: `Seq(S)` is the
 accepted version at `S` (not checked against the row's history: a seq the
@@ -698,7 +715,8 @@ counts only for a node the link's identity writes as; one of any other node
 rejects the commit the same way, whether or not Core holds it, so a base
 cannot probe for another identity's commits. It keeps, in the version the commit wrote
 (the row table and history alike), `_base`: the resolved `Seq` as is, or
-the seq the named commit landed at negated; and `_touched`, the authored stored
+the seq the named commit landed at negated, or 0 for a branch view's first
+copy that landed over an edit its writer never saw (below); and `_touched`, the authored stored
 columns as a bitmask over their positions in the row table (stored tables
 only grow by `ADD COLUMN`, so a position never moves). A delete or restore
 authors `_state`, the version's state bits (bit 0: its commit wrote no content;
@@ -1169,9 +1187,8 @@ What reads or builds on the removed versions:
 
 Replicas keep the history they already received. Live readers are not told
 to drop it yet, and a replica that never resumes keeps its copy, so a
-truncation removes data from the authority, not from every device. Until
-the store scrubs freed SQLite pages, deleted versions may also remain on
-the authority's disk: the removal is logical.
+truncation removes data from the authority, not from every device. Removed
+data can remain in the database file until the database reuses the space.
 
 ### 4.11 Row erasure
 
@@ -1219,9 +1236,9 @@ What reads the erased row:
 
 Replicas that held the row keep the versions they received until they
 learn of the erasure. A device that already synced the row's ordinary
-deletion can keep its copy. Until the store scrubs freed SQLite pages the
-removal is logical on the authority's disk too, and backups taken before
-the erasure still hold the row.
+deletion can keep its copy. Removed data can remain in the database file
+until the database reuses the space. Backups taken before the erasure still
+hold the row.
 
 ## Open Questions
 

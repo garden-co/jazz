@@ -1454,7 +1454,7 @@ impl Net {
                 "identities from the store"
             );
         }
-        let binding = block_on(jazz::binding_host::Binding::new(db, identity(9), false));
+        let binding = block_on(jazz::binding_host::Binding::new(db, identity(9), false)).unwrap();
         binding.set_waiting_reader(Some(client.waiting_reader(&binding.db, None)));
         Waiting {
             _client: client,

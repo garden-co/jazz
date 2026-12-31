@@ -47,7 +47,7 @@ fn relay(node: u8, author: AuthorSubject, path: &Path) -> Db {
     // Its clock is past every write made before.
     std::thread::sleep(std::time::Duration::from_millis(3));
     let db = open(node, author, path);
-    block_on(db.become_replica());
+    block_on(db.become_replica()).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(3));
     db
 }

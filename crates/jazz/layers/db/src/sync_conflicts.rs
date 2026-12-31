@@ -61,8 +61,15 @@ pub(crate) enum Built {
 }
 
 impl Built {
+    /// What a branch view's first copy into its head was built on, when it
+    /// landed over an edit its writer never saw (a version of the head, or one
+    /// of the base): no version of the head. Seqs start at 1, so no
+    /// version has this one.
+    pub(crate) const COPY: Built = Built::Seq(0);
+
     /// As `_base` keeps it: an accepted seq as is, a landed commit's seq
-    /// negated (seqs start at 1, so the two never meet).
+    /// negated (seqs start at 1, so the two never meet), and
+    /// [`Self::COPY`] as 0.
     fn stored(self) -> i64 {
         match self {
             Built::Seq(seq) => seq as i64,
@@ -139,6 +146,10 @@ struct Version {
 struct Knowledge {
     floor: u64,
     also: BTreeSet<u64>,
+    /// Its writer's chain starts with a copy that landed over an edit the
+    /// writer never saw ([`Built::COPY`]): merged there, so the row holds more
+    /// than the writer's own links sent, whatever landed since.
+    copy: bool,
 }
 
 impl Knowledge {
@@ -151,7 +162,10 @@ impl Knowledge {
         let mut at = built;
         loop {
             match at {
-                Built::Seq(floor) => return Self { floor, also },
+                Built::Seq(floor) => {
+                    let copy = at == Built::COPY && !also.is_empty();
+                    return Self { floor, also, copy };
+                }
                 Built::On(on) => {
                     also.insert(on);
                     // A chain only runs back: a base newer than its write
@@ -160,7 +174,13 @@ impl Knowledge {
                         Some(next @ Built::Seq(seq) | next @ Built::On(seq)) if seq < on => {
                             at = next;
                         }
-                        _ => return Self { floor: 0, also },
+                        _ => {
+                            return Self {
+                                floor: 0,
+                                also,
+                                copy: false,
+                            };
+                        }
                     }
                 }
             }
@@ -198,7 +218,17 @@ fn predecessor_rejected() -> Error {
     Error::with_reason(
         ErrorCode::WriteRejected,
         Reason::PredecessorRejected,
-        "the write was built on a write the authority rejected",
+        "the write was built on a write the authority rejected or does not know",
+    )
+}
+
+/// Another session's commit this relay lost or never got, named by an edit
+/// made on top of it: refused as built on a write nobody can decide.
+fn lost_predecessor() -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        Reason::PredecessorRejected,
+        "the edit was made on top of another edit that this device cannot resolve",
     )
 }
 
@@ -383,11 +413,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     match local {
                         Some(tx) => BuiltOn::Commit { node: me, tx },
                         None => match self.settled(node, tx).await? {
-                            Some(Some(at)) if at.accepted() => BuiltOn::Seq(at.seq),
+                            // The session was shipped the commit's own
+                            // version, before the upstream decided it: it
+                            // never saw what was accepted before it, which
+                            // the seq it landed at would claim.
+                            Some(Some(at)) if at.accepted() => {
+                                let on = BuiltOn::Commit { node, tx };
+                                out.push((op, WireBase { on, ..base }));
+                                continue;
+                            }
                             // Another session's refusal: why it was refused
                             // is not this session's to learn.
                             Some(None) => return Err(predecessor_rejected()),
-                            _ => return Err(unknown_base("another node's commit")),
+                            _ => return Err(lost_predecessor()),
                         },
                     }
                 }
@@ -411,7 +449,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                                 tx: id.time.0,
                             }
                         }
-                        (false, Some(Some(at))) if at.accepted() => BuiltOn::Seq(at.seq),
+                        (false, Some(Some(at))) if at.accepted() => {
+                            let (node, tx) = self.settled_writer(tx, at).await?;
+                            BuiltOn::Commit { node, tx }
+                        }
                         (false, Some(Some(_))) => BuiltOn::Commit { node: me, tx },
                         // This relay's commit may carry another
                         // session's write: name no cause.
@@ -442,6 +483,31 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             out.push((op, WireBase { on, ..base }));
         }
         Ok(out)
+    }
+
+    /// The id this relay's commit `tx` went up under, once it settled at
+    /// `at`: the session's whose commit it carried, or its own.
+    async fn settled_writer(&self, tx: u64, at: Pos) -> Result<([u8; 16], u64), Error> {
+        let me = self.identity.node.as_bytes().to_vec();
+        let carried = self
+            .conn
+            .cached_row(
+                "SELECT n.node, t.tx FROM _jazz_transactions AS t JOIN _jazz_nodes AS n ON n.n = t.n \
+                 WHERE t.t = ?1 AND n.node <> ?2",
+                crate::storage::params![at.t(), me],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        Ok(match carried {
+            Some((node, tx)) => (
+                (node.try_into())
+                    .map_err(|_| crate::format::unsupported("bad node in _jazz_nodes"))?,
+                tx as u64,
+            ),
+            None => (*self.identity.node.as_bytes(), tx),
+        })
     }
 
     /// Refuse bases SPEC 8.2 does not allow: each travels on the commit's
@@ -608,7 +674,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 BuiltOn::Commit { node, tx } => match self.settled(node, tx).await? {
                     Some(Some(at)) if at.accepted() => at,
                     Some(None) => return Err(predecessor_rejected()),
-                    _ => return Err(unknown_base("another node's commit")),
+                    _ => return Err(lost_predecessor()),
                 },
             };
             landed.insert((table.to_owned(), row, base.key.clone()), at);
@@ -616,13 +682,50 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(landed)
     }
 
+    /// The head rows an upload copies from their view's base over an edit its
+    /// writer never saw: the head has a version by then, or a live base has one
+    /// the writer's chain of edits never saw ([`Built::COPY`]). Read before the
+    /// upload is applied, for tables that merge text alone: no other write
+    /// reads its base.
+    pub(super) async fn copies_over_edits(&self) -> Result<Vec<RowKey>, Error> {
+        let copies: Vec<_> = (self.inherited_merge_bases.borrow().iter())
+            .map(|(head, base)| (head.clone(), base.clone()))
+            .collect();
+        let mut over = Vec::new();
+        for ((table, row, head), (from, built, frozen)) in copies {
+            let merges_text = (self.physical().tables.get(&table))
+                .is_some_and(|table| table.stored().any(|c| c.merge.text_format().is_some()));
+            if !merges_text {
+                continue;
+            }
+            let over_edit = if self.newest_accepted(&table, row, &head).await?.is_some() {
+                true
+            } else if frozen {
+                false
+            } else {
+                // The base as it is now, by the chain of the version the
+                // writer copied: a newer version, or one their own edit of
+                // the base was merged with.
+                let (knew, window) = self
+                    .chain_window((&table, row, &from), built, u64::MAX >> 1)
+                    .await?;
+                knew.copy || window.iter().any(|v| !knew.saw(v.seq))
+            };
+            if over_edit {
+                over.push((table, row, head));
+            }
+        }
+        Ok(over)
+    }
+
     /// Keep, in each row version an accepted upload wrote at `seq`, what it
-    /// was built on and the columns it authored.
+    /// was built on (a row of `copies` on [`Built::COPY`]) and the columns it
+    /// authored.
     pub(super) async fn record_bases(
         &self,
         ops: &[PreparedWrite],
         by_row: &RowOps,
-        built: &HashMap<RowKey, Built>,
+        (built, copies): (&HashMap<RowKey, Built>, &[RowKey]),
         seq: u64,
         rows: &[RowKey],
     ) -> Result<(), Error> {
@@ -636,7 +739,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     quote(table),
                 ),
                 crate::storage::params![
-                    built.get(row_key).map(|built| built.stored()),
+                    (built.get(row_key).copied())
+                        .or_else(|| copies.contains(row_key).then_some(Built::COPY))
+                        .map(Built::stored),
                     self.authored(ops, indexes, table).await?,
                     row.0.as_bytes().to_vec(),
                     key,
@@ -851,6 +956,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut lo = before;
         let mut also = BTreeSet::new();
         let mut at = built;
+        let mut copy = false;
         let floor = loop {
             let (Built::Seq(seq) | Built::On(seq)) = at;
             if seq < lo {
@@ -865,13 +971,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     also.insert(on);
                     // As in [`Knowledge::of`], a chain only runs back.
                     match window.iter().find(|v| v.seq == on).and_then(|v| v.built) {
+                        // Known to have missed an edit: what is below it
+                        // need not be read to tell.
+                        Some(Built::COPY) => {
+                            copy = true;
+                            break 0;
+                        }
                         Some(next @ (Built::Seq(seq) | Built::On(seq))) if seq < on => at = next,
                         _ => break 0,
                     }
                 }
             }
         };
-        Ok((Knowledge { floor, also }, window))
+        Ok((Knowledge { floor, also, copy }, window))
     }
 
     /// The lowest version a write built on `built` names through its
@@ -893,7 +1005,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The value stored column `column` of a row had in the version a write
     /// landing after `before` was built on, when merging the write needs it
     /// (SPEC 4 §4.6): a version before `before` the writer never saw
-    /// authored the column. `None` takes the fast path: nothing to merge
+    /// authored the column, or the writer's chain starts with a copy that
+    /// was itself merged ([`Built::COPY`]). `None` takes the fast path: nothing to merge
     /// with, so the write's value stands as sent. Only `_base` and `_touched`
     /// are read to decide; the value is read only when a merge is needed.
     ///
@@ -916,9 +1029,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<Option<CellRef>, Error> {
         let (knew, window) = self.chain_window((table, row, key), built, before).await?;
         let code = self.column_code(table, column).await?;
-        let missed = window
-            .iter()
-            .any(|v| !knew.saw(v.seq) && authors(v.cols.as_deref(), code));
+        let missed = knew.copy
+            || window
+                .iter()
+                .any(|v| !knew.saw(v.seq) && authors(v.cols.as_deref(), code));
         let base = if missed {
             self.built_ref((table, row, key), built, column, &window)
                 .await?
@@ -972,10 +1086,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let knew = Knowledge::of(built, &history);
         let code = self.column_code(table, column).await?;
         let missed = |from: u64| {
-            history
-                .iter()
-                .take_while(|v| v.seq < before)
-                .any(|v| v.seq >= from && !knew.saw(v.seq) && authors(v.cols.as_deref(), code))
+            knew.copy
+                || history
+                    .iter()
+                    .take_while(|v| v.seq < before)
+                    .any(|v| v.seq >= from && !knew.saw(v.seq) && authors(v.cols.as_deref(), code))
         };
         let reads = self.decision_reads.get();
         let whole = if missed(0) {

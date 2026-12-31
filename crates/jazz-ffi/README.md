@@ -34,7 +34,7 @@ overrides. CI runs [`dev/gates/jazz-ffi.sh`](../../dev/gates/jazz-ffi.sh) in
 the `rust-workspace` partition. It links `libjazz_ffi.a` into
 [`tests/c/jazz_ffi_test.c`](tests/c/jazz_ffi_test.c) and runs it, writes both
 languages' sources to `target/jazz-ffi-bindings`, and uploads them as the
-`jazz-ffi-bindings` artifact. The `test-jazz-ffi-bindings` job runs
+`uniffi-bindings` artifact. The `test-jazz-ffi-bindings` job runs
 [`dev/gates/jazz-ffi-compile-bindings.sh`](../../dev/gates/jazz-ffi-compile-bindings.sh),
 which compiles the generated Kotlin (with JNA) and Swift sources together
 with small smoke programs ([`tests/kotlin`](tests/kotlin),
@@ -274,8 +274,9 @@ Values are plain JSON, typed by the schema:
 | array              | JSON array                                     |
 | optional           | `null`                                         |
 
-A float that isn't finite (NaN, ±infinity) reads as `null`; JSON can't
-write one. Text-merge
+A finite float reads back as the same float, so a row's value filters and
+pages exactly. One that isn't finite (NaN, ±infinity) reads as `null`; JSON
+can't write one. Text-merge
 columns (`merge: "text"`) take plain string writes.
 
 - **Query:** `{ "table", "where": [{ "column", "op", "value"? }], "orderBy":

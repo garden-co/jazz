@@ -66,6 +66,8 @@ mod deleted_rows;
 mod denial_messages;
 #[path = "../deployment_preparation.rs"]
 mod deployment_preparation;
+#[path = "../draft_first_edits.rs"]
+mod draft_first_edits;
 #[path = "../dynamic_schema_views.rs"]
 mod dynamic_schema_views;
 #[path = "../e2ee_author_columns.rs"]
@@ -195,6 +197,8 @@ mod maybe_conflicting;
 mod merge_after_reopen;
 #[path = "../mirrored_lens_defaults.rs"]
 mod mirrored_lens_defaults;
+#[path = "../missing_claim_snapshot_read.rs"]
+mod missing_claim_snapshot_read;
 #[path = "../mutation_admission.rs"]
 mod mutation_admission;
 #[path = "../negated_exists_policies.rs"]
@@ -247,6 +251,8 @@ mod recheck_sync;
 mod reconnect_fanout;
 #[path = "../rejected_retry_store.rs"]
 mod rejected_retry_store;
+#[path = "../related_rows_missing_claim.rs"]
+mod related_rows_missing_claim;
 #[path = "../relation_literal_types.rs"]
 mod relation_literal_types;
 #[path = "../relation_policies.rs"]
@@ -399,6 +405,8 @@ mod text_affix_predicates;
 mod text_merge;
 #[path = "../text_merge_fn_pinning.rs"]
 mod text_merge_fn_pinning;
+#[path = "../text_merge_two_tabs.rs"]
+mod text_merge_two_tabs;
 #[path = "../text_splices.rs"]
 mod text_splices;
 #[path = "../thin_origin_entry_ages.rs"]
@@ -442,6 +450,9 @@ mod waiting_large_values;
 #[path = "../relay_inserts_sent_twice.rs"]
 mod relay_inserts_sent_twice;
 
+#[path = "../relay_missing_edits.rs"]
+mod relay_missing_edits;
+
 #[path = "../relay_missing_rows.rs"]
 mod relay_missing_rows;
 
@@ -456,3 +467,6 @@ mod relay_missing_rows_branches;
 
 #[path = "../relay_missing_rows_identity.rs"]
 mod relay_missing_rows_identity;
+
+#[path = "../text_kept_until_saved.rs"]
+mod text_kept_until_saved;

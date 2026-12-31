@@ -2022,6 +2022,28 @@ describe("a refusal that arrives after a wait for its write ended", () => {
     expect(claimed(refused.runtime)).toBe(0);
   });
 
+  it("goes to onMutationError though a local wait failed on the device's own store", async () => {
+    const { runtime, listener, tiers, refuse } = await waitedWrite();
+    const disk = Object.assign(new Error("Storage: disk"), { code: "storage" });
+    const local = expect(runtime.waitForTransaction(TX, "local")).rejects.toBe(disk);
+    tiers.local.reject(disk);
+    await local;
+    await (await endedWait(runtime)).end();
+    await refuse();
+    expect(listener).toHaveBeenCalledExactlyOnceWith(refusal(TX, { handled: false }));
+  });
+
+  it("is forgotten when the runtime closes while a wait holds it back", async () => {
+    const { runtime, listener, refuse } = await waitedWrite();
+    const neverReady = new Promise<void>(() => undefined);
+    void runtime.waitForTransaction(TX, "global", { ready: neverReady }).catch(() => undefined);
+    await refuse();
+    await runtime.close();
+    const { claimedWaits } = runtime as unknown as { claimedWaits: Map<TxId, unknown> };
+    expect(claimedWaits.size).toBe(0);
+    expect(listener).not.toHaveBeenCalled();
+  });
+
   it("goes to onMutationError once a wait that held it back ends", async () => {
     const { runtime, listener, refuse } = await waitedWrite();
     const wait = await endedWait(runtime, new Promise<void>(() => undefined));

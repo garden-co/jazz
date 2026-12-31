@@ -40,7 +40,7 @@ type BrowserFollowerPortRpcRequest =
       inspectorBinding?: InspectorAttachmentBinding;
     }
   | { type: "wait-server" }
-  | { type: "disconnect" }
+  | { type: "disconnect"; repeat?: true }
   | { type: "flush-local" }
   | { type: "flush-pending-writes" }
   | { type: "close"; releaseContext?: boolean }
@@ -210,9 +210,9 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
     await this.request({ type: "wait-server" });
   }
 
-  async disconnect(): Promise<void> {
+  async disconnect(options?: { repeat?: true }): Promise<void> {
     await this.ready();
-    await this.request({ type: "disconnect" });
+    await this.request({ type: "disconnect", ...options });
   }
 
   async deleteStorage(): Promise<StorageDeletion> {

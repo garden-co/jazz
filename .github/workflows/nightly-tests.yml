@@ -26,9 +26,20 @@ name: Nightly tests
 #   JAZZ_TM_ASSERT_EXACT=1: concurrent writers on large notes must end with
 #   exactly what they typed, on every device, in both worlds. Its corruption
 #   configs (4+ writers on 100 KB+ notes) failed before jazz#6589.
+# - e2ee-text-merge-fuzz: 200 seeds of the encrypted text merge equivalence
+#   fuzz. Seed 197 is a known failure and gets its own result
+#   (e2ee-text-merge-fuzz-seed-197), so it can't hide another seed's.
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
+# - ci-suite: the Kotlin, Go, Swift, React Native and Durable Object suites of
+#   ci-suite.yml, which merge groups skip unless they change those suites' own
+#   code (dev/gates/nightly-suites.mjs). All of ci-suite.yml if no green merge
+#   group ran the rest on this tree (dev/ci/main-push-coverage.sh).
+# - release-packages: release-artifacts.yml, every release package built from
+#   main as a release builds it.
+# - rn-native-artifacts: the React Native relay linked into an Android and an
+#   iOS app.
 # - example-builds: `next build` of every Next.js example, installed fresh from
 #   packed packages, and the Expo bundle of the React Native device acceptance
 #   app (dev/gates/example-builds.mjs). Otherwise only a release run makes
@@ -36,7 +47,11 @@ name: Nightly tests
 #   first at a release. Before merging such an upgrade, start this workflow by
 #   hand on its branch: there it runs this job only.
 #
-# A scheduled failure opens (or reopens) one issue per job.
+# Each run on main ends in one `nightly` commit status on the commit it tested,
+# which names what failed, and opens (or reopens) one issue per failed job.
+# ci-suite, release-packages and rn-native-artifacts skip a commit whose
+# `nightly` status is already green. The other jobs draw new random seeds or
+# install what npm serves that night, so they always run.
 
 on:
   schedule:
@@ -52,6 +67,81 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  already-passed:
+    name: Look for a green nightly of this commit
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: read
+    outputs:
+      passed: ${{ steps.status.outputs.passed }}
+      covered: ${{ steps.coverage.outputs.covered }}
+    steps:
+      - id: status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          state="$(gh api "repos/${REPO}/commits/${SHA}/statuses?per_page=100" \
+            --jq '[.[] | select(.context == "nightly" and .creator.login == "github-actions[bot]")][0].state // ""')"
+          echo "nightly status of ${SHA}: ${state:-none}"
+          if [ "${state}" = success ]; then echo "passed=true" >> "${GITHUB_OUTPUT}"; fi
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        if: steps.status.outputs.passed != 'true'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Look for a merge group that already tested this tree
+        id: coverage
+        if: steps.status.outputs.passed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if group="$(dev/ci/main-push-coverage.sh "${SHA}")"; then
+            echo "::notice::${group} passed on this tree; running only the suites merge groups can skip"
+            echo "covered=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+  ci-suite:
+    needs: [already-passed]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.already-passed.outputs.passed != 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    uses: ./.github/workflows/ci-suite.yml
+    with:
+      trusted-cache: true
+      sccache-write: true
+      scope: ${{ needs.already-passed.outputs.covered == 'true' && 'nightly' || 'full' }}
+    secrets: inherit
+
+  # After ci-suite, so the two don't take every runner at once.
+  release-packages:
+    needs: [already-passed, ci-suite]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.already-passed.outputs.passed != 'true' }}
+    # What release-artifacts.yml's own jobs ask for. On main it attests and
+    # publishes nothing.
+    permissions:
+      contents: write
+      actions: read
+      attestations: write
+      id-token: write
+    uses: ./.github/workflows/release-artifacts.yml
+    with:
+      ref: ${{ github.sha }}
+
+  rn-native-artifacts:
+    needs: [already-passed, ci-suite]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.already-passed.outputs.passed != 'true' }}
+    uses: ./.github/workflows/rn-native-artifacts.yml
+
   oracle-300:
     name: 300-seed maintained-vs-one-shot oracle
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -78,7 +168,7 @@ jobs:
         run: JAZZ_SEED="$(seq -s, 1 300)" dev/t --test maintained_differential --exact maintained_one_shot_differential_oracle -- --ignored
 
   e2ee-text-merge-fuzz:
-    name: 200-seed encrypted text merge equivalence fuzz
+    name: Encrypted text merge equivalence fuzz, every seed but 197
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 120
@@ -94,12 +184,62 @@ jobs:
       - uses: ./.github/actions/setup-blacksmith
         with:
           sccache-s3: false
-      # A failing seed prints the line that replays it.
-      - name: Run 200 seeds of 60 steps
+      - name: Build the fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release -p jazz-sim --test e2ee_text_merge_equivalence --no-run --message-format=json-render-diagnostics |
+            jq -r 'select(.target.name? == "e2ee_text_merge_equivalence") | .executable // empty' > "${RUNNER_TEMP}/binary"
+          mkdir -p "${RUNNER_TEMP}/fuzz"
+          cp "$(cat "${RUNNER_TEMP}/binary")" "${RUNNER_TEMP}/fuzz/e2ee_text_merge_equivalence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2ee-text-merge-fuzz
+          path: ${{ runner.temp }}/fuzz
+          if-no-files-found: error
+          retention-days: 1
+      # The fuzz stops at its first failing seed, and seed 197 is a known
+      # failure: it gets its own result below, so it hides no other. A failing
+      # seed prints the line that replays it.
+      - name: Run seeds 1 to 196 and 198 to 200, and the file's other tests
         env:
-          JAZZ_E2EE_MERGE_FUZZ_SEEDS: "200"
+          FUZZ: encrypted_text_merges_read_as_the_plaintext_app_reads
           JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
-        run: cargo test --release -p jazz-sim --test e2ee_text_merge_equivalence -- --nocapture
+        shell: bash
+        run: |
+          set -uo pipefail
+          binary="${RUNNER_TEMP}/fuzz/e2ee_text_merge_equivalence"
+          failed=0
+          JAZZ_E2EE_MERGE_FUZZ_SEEDS=200 "${binary}" --nocapture --skip "${FUZZ}" || failed=1
+          JAZZ_E2EE_MERGE_FUZZ_SEEDS=196 "${binary}" --nocapture --exact "${FUZZ}" || failed=1
+          for seed in 198 199 200; do
+            JAZZ_E2EE_MERGE_FUZZ_SEED="${seed}" "${binary}" --nocapture --exact "${FUZZ}" || failed=1
+          done
+          exit "${failed}"
+
+  e2ee-text-merge-fuzz-seed-197:
+    name: Encrypted text merge equivalence fuzz, seed 197
+    needs: [e2ee-text-merge-fuzz]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: e2ee-text-merge-fuzz
+          path: fuzz
+      - name: Run seed 197
+        env:
+          JAZZ_E2EE_MERGE_FUZZ_SEED: "197"
+          JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
+        run: |
+          chmod +x fuzz/e2ee_text_merge_equivalence
+          fuzz/e2ee_text_merge_equivalence --nocapture --exact encrypted_text_merges_read_as_the_plaintext_app_reads
 
   e2ee-text-merge-editors:
     name: Encrypted text merge editors at scale
@@ -399,12 +539,17 @@ jobs:
         run: node dev/gates/example-builds.mjs
 
   report:
-    name: Report nightly failures
-    if: ${{ always() && github.event_name == 'schedule' }}
+    name: Report the nightly result
+    if: ${{ always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     needs:
       [
+        already-passed,
+        ci-suite,
+        release-packages,
+        rn-native-artifacts,
         oracle-300,
         e2ee-text-merge-fuzz,
+        e2ee-text-merge-fuzz-seed-197,
         e2ee-text-merge-editors,
         e2ee-text-merge-load,
         browser-soak,
@@ -417,8 +562,10 @@ jobs:
       ]
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       issues: write
+      statuses: write
     steps:
       - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
@@ -427,7 +574,42 @@ jobs:
           script: |
             const results = JSON.parse(process.env.RESULTS);
             const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const failed = Object.entries(results).filter(([, job]) => job.result !== "success");
+            // Skipped only because this commit's last nightly was green.
+            const passedBefore = results["already-passed"].outputs.passed === "true";
+            const skippable = ["ci-suite", "release-packages", "rn-native-artifacts"];
+            const failed = Object.entries(results).filter(
+              ([job, { result }]) =>
+                result !== "success" &&
+                !(passedBefore && result === "skipped" && skippable.includes(job)),
+            );
+            // A called workflow is one job here: name the jobs in it that failed.
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...context.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            const failedIn = (job) =>
+              jobs
+                .filter(({ name, conclusion }) =>
+                  name.startsWith(`${job} / `) && !["success", "skipped", null].includes(conclusion))
+                .map(({ name }) => name.slice(job.length + 3));
+            const names = failed.flatMap(([job]) => {
+              const inner = failedIn(job);
+              return inner.length ? inner : [job];
+            });
+            const summary = names.length ? `Failed: ${names.join(", ")}` : "Every nightly suite passed";
+            await core.summary
+              .addHeading(`Nightly on ${context.sha}`, 3)
+              .addRaw(summary)
+              .write();
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: context.sha,
+              context: "nightly",
+              state: names.length ? "failure" : "success",
+              description: summary.length > 140 ? `${summary.slice(0, 139)}…` : summary,
+              target_url: url,
+            });
             if (!failed.length) return;
             const issues = await github.paginate(github.rest.issues.listForRepo, {
               ...context.repo,
@@ -435,9 +617,10 @@ jobs:
               per_page: 100,
             });
             for (const [job, { result }] of failed) {
+              const inner = failedIn(job);
               const marker = `<!-- nightly-tests:${job} -->`;
               const title = `Nightly tests failing: ${job}`;
-              const body = `🤖 The nightly \`${job}\` job ended \`${result}\` on \`${context.sha}\`.\n${marker}\n\n[Run](${url})`;
+              const body = `🤖 The nightly \`${job}\` job ended \`${result}\` on \`${context.sha}\`.${inner.length ? ` Failed in it: ${inner.join(", ")}.` : ""}\n${marker}\n\n[Run](${url})`;
               const existing = issues.find((issue) => issue.body?.includes(marker));
               if (existing) {
                 await github.rest.issues.update({ ...context.repo, issue_number: existing.number, title, body, state: "open" });

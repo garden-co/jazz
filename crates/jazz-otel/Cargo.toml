@@ -16,6 +16,9 @@ opentelemetry_sdk = { version = "0.31", features = ["logs", "metrics"] }
 opentelemetry-otlp = { version = "0.31", features = [
   "http-json",
   "reqwest-blocking-client",
+  # Without it the exporter refuses `https` collectors. The roots are built in,
+  # as for the server's other HTTP clients.
+  "reqwest-rustls-webpki-roots",
   "logs",
   "metrics",
 ] }
