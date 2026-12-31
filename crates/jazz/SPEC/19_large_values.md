@@ -468,6 +468,19 @@ for each root it receives, the version it arrived in, and pulls through it. A
 relay answers from its own store when it holds the nodes and forwards upstream
 otherwise.
 
+An answer is one or more `Chunks` messages. Each but the last carries at least
+1 MiB of nodes and the last carries less, possibly none, so a requester knows
+where an answer ends. One answer may serve several requests. While an answer is
+under way the requester does not ask for what it brings: a read that runs again
+after the first message would otherwise have the rest sent twice. It asks for
+what starts beyond the answer meanwhile, and for what is still absent once the
+answer ended.
+
+A requester asks for no more than its upstream answers at once: 4 MiB per pull,
+8 MiB under way per value and 12 MiB per connection. An upstream keeps pulls
+beyond 16 MiB per request, and named nodes beyond a pull's 4 MiB, for a later
+tick, which may be long in coming. A new connection forgets what was under way.
+
 `INV-CONTENT-7`: epoch ids, cells and materializations never cross the wire;
 a value crosses as inline bytes, as a tree reference whose nodes are pulled
 through a readable version, or as edits extending a version of the same row
