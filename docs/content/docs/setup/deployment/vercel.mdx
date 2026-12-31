@@ -359,7 +359,11 @@ For a store that needs more, run the core on your own server with
 A core that starts on a cold Drive reads its store one page at a time at first, which is slow for
 a store of several GB: queries could take seconds and time out for minutes. So right after it
 opens its store, a core reads the store into memory with many reads at once, while it already
-serves, which takes seconds. It reads at most 70% of the core's memory, so a larger store is
+serves, which takes seconds on a Drive. A core you host yourself does the same. On a disk with a
+limited bandwidth or number of reads per second, such as most cloud volumes, that takes as long as
+the disk needs to read the store once (80 seconds for 10 GB at 125 MB/s). The core then reads
+with only one or two reads at once, to leave room for queries, but queries can still be slower
+until it is done. It reads at most 70% of the core's memory, so a larger store is
 only partly warmed. Its log says when it starts and ends, and `/health` reports `warming` with
 the bytes read so far. `warm: false` turns it off.
 
