@@ -162,8 +162,9 @@ gh workflow run release-publish.yml --ref main \
 
 - Before the approval it takes the prebuilt artifacts of a
   `release-artifacts.yml` run on `release` or `changeset-release/*` that
-  built the published tree: the release commit's own run first, else the
-  Version Packages head's. It checks them, runs `cargo package` on every crate, embeds and
+  built the published tree. The Version Packages head and the release commit
+  often both have one, and their files differ: once both are done, the run stops
+  and lists them, and needs `artifacts-run-id`. It checks them, runs `cargo package` on every crate, embeds and
   tests the Go module, and attaches every asset to the draft release (create
   the draft with its notes first, with `github-release.yml`).
 - Every publish leg (npm, crates.io, Go tag, Swift mirror, and Maven while
@@ -185,8 +186,8 @@ gh workflow run release-publish.yml --ref main \
   the re-run.
 - Each leg skips what is already published: after a partial failure, use
   "Re-run failed jobs" (the re-run waits for approval again).
-  A new run may take a different build of the same tree (the release commit's own,
-  once it is done): give it the first run's `artifacts-run-id`.
+  Give a new run the build the first one took, as `artifacts-run-id`: its
+  "Resolve the release and its artifacts" job names it.
 - While Maven Central is paused ([Kotlin](#kotlin)), the Maven leg needs no
   approval: it signs the bundle with a throwaway key, checks it and uploads
   nothing. It must still succeed. "Maven Central serves it" is skipped. The
