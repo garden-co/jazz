@@ -287,6 +287,8 @@ mod replica_lost_tail;
 mod required_relation_policies;
 #[path = "../row_erasure.rs"]
 mod row_erasure;
+#[path = "../row_removal_after_migration.rs"]
+mod row_removal_after_migration;
 #[path = "../same_id_then_restart.rs"]
 mod same_id_then_restart;
 #[path = "../same_version_bundles.rs"]

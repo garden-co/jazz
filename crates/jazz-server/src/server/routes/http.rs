@@ -374,9 +374,8 @@ pub(super) async fn truncate_history_handler(
     };
     rows_answer(
         runtime
-            .truncate_history(request.table.clone(), request.rows())
-            .await
-            .map(|result| result.map(Into::into)),
+            .remove_rows(crate::portable::history::Removal::Truncate, request)
+            .await,
     )
 }
 
@@ -393,9 +392,8 @@ pub(super) async fn erase_rows_handler(
     };
     rows_answer(
         runtime
-            .erase_rows(request.table.clone(), request.rows())
-            .await
-            .map(|result| result.map(Into::into)),
+            .remove_rows(crate::portable::history::Removal::Erase, request)
+            .await,
     )
 }
 

@@ -2824,9 +2824,13 @@ mod core_host {
 
         /// `jazz.truncateHistory` and `jazz.eraseRows`, as native's `POST
         /// admin/history/truncate` and `POST admin/rows/erase`.
-        fn remove_rows(&mut self, erase: bool, body: &[u8]) -> HttpAnswer {
+        fn remove_rows(
+            &mut self,
+            removal: jazz_server::portable::history::Removal,
+            body: &[u8],
+        ) -> HttpAnswer {
             use jazz::tools::transport_error::ErrorResponse;
-            use jazz_server::portable::history::{refusal_status, RowsRequest, RowsResponse};
+            use jazz_server::portable::history::{refusal_status, RowsRequest};
             let request = match serde_json::from_slice::<RowsRequest>(body) {
                 Ok(request) => request,
                 Err(error) => return refusal(400, ErrorResponse::bad_request(error.to_string())),
@@ -2834,13 +2838,11 @@ mod core_host {
             let Some(core) = self.core.as_mut() else {
                 return refusal(503, ErrorResponse::internal("no admitted schema"));
             };
-            let db = core.db();
-            let result: Result<RowsResponse, jazz::db::Error> = if erase {
-                jazz::db::block_on(db.erase_rows(&request.table, &request.rows())).map(Into::into)
-            } else {
-                jazz::db::block_on(db.truncate_history(&request.table, &request.rows()))
-                    .map(Into::into)
-            };
+            let result = jazz::db::block_on(jazz_server::portable::history::remove_rows(
+                core.db(),
+                removal,
+                &request,
+            ));
             match result {
                 Ok(response) => answer(200, response),
                 Err(error) => match refusal_status(&error) {
@@ -2886,9 +2888,11 @@ mod core_host {
                     Ok(index) => answer(200, published_bundles(&index)),
                     Err(error) => refusal(500, ErrorResponse::internal(error)),
                 },
-                ("POST", jazz_server::portable::history::ROUTE) => self.remove_rows(false, body),
+                ("POST", jazz_server::portable::history::ROUTE) => {
+                    self.remove_rows(jazz_server::portable::history::Removal::Truncate, body)
+                }
                 ("POST", jazz_server::portable::history::ERASE_ROUTE) => {
-                    self.remove_rows(true, body)
+                    self.remove_rows(jazz_server::portable::history::Removal::Erase, body)
                 }
                 // The core secret is configured and outlives every
                 // deployment, so the key derives from it (jazz#5553).
