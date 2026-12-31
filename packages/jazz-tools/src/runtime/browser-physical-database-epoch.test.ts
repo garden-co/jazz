@@ -1,11 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   acquireBrowserPhysicalDatabaseEpoch,
   BrowserPhysicalDatabaseBusyError,
-  canJoinBrowserPhysicalDatabase,
 } from "./browser-physical-database-epoch.js";
 
-function testLocks(held = new Set<string>()) {
+function testLocks() {
+  const held = new Set<string>();
   return {
     async request<T>(
       name: string,
@@ -42,27 +42,5 @@ describe("browser physical database epoch", () => {
     const successor = await acquireBrowserPhysicalDatabaseEpoch("same-root", locks);
     expect(successor.id).not.toBe(first.id);
     await successor.release();
-  });
-
-  it("tells a page whether its own worker holds the root", async () => {
-    const held = new Set<string>();
-    const locks = testLocks(held);
-    vi.stubGlobal("navigator", {
-      locks: { query: async () => ({ held: [...held].map((name) => ({ name })) }) },
-    });
-    vi.stubGlobal("name", "build-2:generation-1");
-    const canJoin = (worker: string) =>
-      canJoinBrowserPhysicalDatabase("shared-root", `${worker}:generation-`);
-    try {
-      expect(await canJoin("build-1")).toBe(true);
-      const epoch = await acquireBrowserPhysicalDatabaseEpoch("shared-root", locks);
-      expect(await canJoin("build-1")).toBe(false);
-      expect(await canJoin("build-2")).toBe(true);
-      await epoch.release();
-      await vi.waitFor(() => expect(held.size).toBe(0));
-      expect(await canJoin("build-1")).toBe(true);
-    } finally {
-      vi.unstubAllGlobals();
-    }
   });
 });

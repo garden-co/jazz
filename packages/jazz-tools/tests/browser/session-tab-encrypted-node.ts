@@ -20,10 +20,6 @@ export async function encryptedSessionTab(
     });
   }
   if (!page) throw new Error(`No encrypted session tab ${input.id} is open`);
-  if (input.action === "crash") {
-    tabs.delete(input.id);
-    return await page.close({ runBeforeUnload: false });
-  }
   try {
     return await evaluateHarnessOperation(
       page,
