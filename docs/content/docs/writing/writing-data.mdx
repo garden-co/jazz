@@ -572,7 +572,8 @@ A brief drop shows as `connecting`, not `offline`, so a status badge doesn't fli
 `true` when nothing waits for upload and the link is `connected` (or `local-only`).
 
 In Node and React Native, `pendingUploads` includes transactions recovered from local storage after a
-restart. In the browser, each tab counts only the transactions it committed itself. Transactions
+restart. In both, it includes them once the app has run its first query.
+In the browser, each tab counts only the transactions it committed itself. Transactions
 recovered after a reload, or written by another tab, are uploaded by the shared worker and are not
 counted, and `db.waitForSync()` does not wait for them. On a backend, every `Db` of one
 backend client reports the uploads of all of them.
@@ -600,6 +601,11 @@ write recovered after a reload or made in another tab may still be waiting when 
 ```ts
 await db.waitForSync({ timeoutMs: 10_000 });
 ```
+
+In Node, run a query first after a restart. Until then the client hasn't opened its store, and
+`db.waitForSync()` can return before changes from an earlier run are sent. In React Native, run a
+query and wait until `db.getSyncStatus().synced` is true instead: `db.waitForSync()` can return early
+there.
 
 ### Which rows are still waiting
 

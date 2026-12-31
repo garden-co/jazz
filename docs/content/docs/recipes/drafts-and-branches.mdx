@@ -280,6 +280,21 @@ const frozenDraft = {
 const documents = await db.all(app.documents, frozenDraft);
 ```
 
+If a draft is based on a snapshot of `main`, run each query once with `db.all` and `tier: "remote"`
+each time the app starts, before you subscribe to it. This needs a connection. Otherwise the
+subscription can fail on a new device, or leave out documents that were edited or deleted on `main`
+since the snapshot. Running it afterwards may not bring them back.
+
+```ts
+await db.all(app.documents, { ...frozenDraft, tier: "remote" });
+
+const unsubscribe = db.subscribe(
+  app.documents,
+  (documents) => renderDocuments(documents),
+  frozenDraft,
+);
+```
+
 The frozen draft keeps the captured base values as main changes. Draft edits remain visible above
 the frozen base and leave main untouched. Jazz applies the cut consistently to base rows and base
 data reached through joins and permissions.
@@ -315,6 +330,9 @@ That leaves the app in control of merge strategy and UX while Jazz transaction m
 precise contribution provenance. Concurrent offline merges are still subject to Jazz's normal
 mergeable transaction semantics; branch views do not introduce a distributed exactly-once or
 distributed uniqueness guarantee.
+
+When you merge a draft, don't treat a document missing from a live list as deleted. To find documents
+deleted in the draft, read it with `includeDeleted()` and check `$deletedAt`.
 
 See the [branching project planner example](https://github.com/garden-co/jazz/tree/main/examples/branching-project-planner-ts)
 for scenario rows, reference-based authorization, live and frozen bases, persisted snapshot

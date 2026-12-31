@@ -11,6 +11,7 @@ name: Release publish
 #     so one review approves them all), in parallel:
 #     npm             the prebuilt tarballs, dependencies first; then a job
 #                     without approval waits until npm serves them all
+#                     but the React Native ones
 #     crates.io       cargo publish in dependency order (already verified)
 #     Maven           the prebuilt jar/aar, bundled and checked; uploaded to
 #                     Maven Central only when dev/release-publish/kotlin-channel.sh
@@ -23,7 +24,7 @@ name: Release publish
 #   jazz-kotlin-maven-<version>.zip (a local Maven repository), next to the
 #   jar and AAR, which are unchanged.
 #   finalize: tag v<version> and publish the draft release, as Latest, once npm
-#     serves every package and every other leg but Swift, which waits for it, is done.
+#     serves them and every other leg but Swift, which waits for it, is done.
 #
 # Every leg skips what is already published, so "Re-run failed jobs" resumes
 # a partial publish. mode=dry-run (the default) does everything but publish:
@@ -735,7 +736,8 @@ jobs:
         id: publish
         run: node dev/release-publish/npm-publish.mjs npm "${VERSION}" ${{ inputs.mode == 'publish' && ' ' || '--dry-run' }}
 
-  # npm lists a version minutes after accepting it. A job of its own, so that
+  # npm lists a version minutes after accepting it, the React Native packages
+  # sometimes much later: those don't hold up the release. A job of its own, so that
   # "Re-run failed jobs" continues the wait without publishing or asking for
   # approval again. It only reads the public registry.
   npm-served:
