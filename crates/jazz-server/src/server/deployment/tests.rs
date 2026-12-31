@@ -84,6 +84,32 @@ async fn graph(router: &Router) -> Value {
     body
 }
 
+/// A completed deployment hands the memory it freed back to the system, once,
+/// also when it changed nothing, as on a restart; a refused one does not.
+///
+/// Counts the calls rather than the process's memory, which other tests in
+/// this process move.
+#[tokio::test]
+async fn a_completed_deployment_returns_freed_memory_once() {
+    let server = builder(None).build().await.unwrap();
+    let router = create_router(server.state.clone());
+    let returns = || server.state.deploy_hooks.memory_returns();
+    let base = schema(&[]);
+    let initial = request(&base, &[&base], vec![]);
+
+    let mut refused = initial.clone();
+    refused.as_object_mut().unwrap().remove("permissions");
+    let (status, _) = http(&router, "POST", "/bundles", refused).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(returns(), 0);
+
+    assert_eq!(deploy_ok(&router, initial.clone()).await["changed"], true);
+    assert_eq!(returns(), 1);
+    assert_eq!(deploy_ok(&router, initial).await["changed"], false);
+    assert_eq!(returns(), 2);
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn deploy_initial_permission_only_and_unchanged_requests() {
     let server = builder(None).build().await.unwrap();
