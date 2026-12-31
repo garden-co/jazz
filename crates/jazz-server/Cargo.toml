@@ -121,6 +121,9 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 uuid = { version = "1.18.1", features = ["js"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 flate2 = "1"
 jazz = { workspace = true, default-features = false, features = ["testing"] }

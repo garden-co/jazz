@@ -23,7 +23,24 @@ pub(crate) use crate::portable::deployment::DECLARATIONS;
 /// Validate and apply a deployment, with the app's encryption declarations
 /// when it has them (see [`portable::prepare_encrypted`]). The response
 /// carries the deploy's warnings.
+///
+/// Checking and compiling every version it ships takes far more memory than
+/// the server keeps, also when it turns out to change nothing (a restart that
+/// deploys what is already there). So a completed one hands the freed memory
+/// back to the system ([`crate::free_memory`]), once and beside the response.
 pub(crate) async fn deploy_body(
+    state: Arc<ServerState>,
+    body: DeployBody,
+) -> Result<DeploymentResponse, DeployError> {
+    // The body and the prepared versions are dropped by the time it returns.
+    let response = apply_body(Arc::clone(&state), body).await?;
+    #[cfg(any(test, feature = "test"))]
+    state.deploy_hooks.returned_memory();
+    drop(tokio::task::spawn_blocking(crate::free_memory::give_back));
+    Ok(response)
+}
+
+async fn apply_body(
     state: Arc<ServerState>,
     body: DeployBody,
 ) -> Result<DeploymentResponse, DeployError> {
@@ -175,6 +192,7 @@ pub(crate) async fn deploy_body(
 #[derive(Default)]
 pub(crate) struct DeployHooks {
     kept_read_queued: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    memory_returns: std::sync::atomic::AtomicUsize,
     #[allow(clippy::type_complexity)]
     before_apply: std::sync::Mutex<
         Option<(
@@ -209,6 +227,17 @@ impl DeployHooks {
         let (resume, resumed) = tokio::sync::oneshot::channel();
         *self.before_apply.lock().unwrap() = Some((reached, resumed));
         (paused, resume)
+    }
+
+    /// How many deployments handed freed memory back to the system.
+    pub(crate) fn memory_returns(&self) -> usize {
+        self.memory_returns
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn returned_memory(&self) {
+        self.memory_returns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn kept_read_queued(&self) {
