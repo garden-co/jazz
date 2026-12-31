@@ -5,9 +5,12 @@ name: Nightly tests
 # from a gate; each job names the suite it owns.
 #
 # - oracle-300: the canonical 300-seed maintained-vs-one-shot oracle
-#   (canonical gate) at churn depths 10 and 1000, the depths the continuous
-#   simulation soak already budgets. The 100000 depth stays manual until its
-#   runtime is measured. PR CI runs one bounded seed.
+#   (canonical gate) at churn depths 10 and 1000. The 100000 depth stays manual
+#   until its runtime is measured. PR CI runs one bounded seed.
+# - sync-soak: 100 seeds of concurrent writes from several clients, which must
+#   all end with exactly the server's rows (dev/gates/sync-convergence-soak.sh).
+#   PR CI runs 8 other seeds. It found devices keeping rows after their user
+#   lost access (jazz#4358).
 # - browser-soak: the two JAZZ_BROWSER_SOAK worker-bridge tests, which no
 #   other workflow enables.
 # - webkit-small-stack: reads many row versions in WebKit with a small stack
@@ -174,6 +177,30 @@ jobs:
           JAZZ_DIFFERENTIAL_STEP_COUNT: "60"
           JAZZ_DIFFERENTIAL_CHURN_DEPTHS: "10,1000"
         run: JAZZ_SEED="$(seq -s, 1 300)" dev/t --test maintained_differential --exact maintained_one_shot_differential_oracle -- --ignored
+
+  sync-soak:
+    name: 100-seed sync soak
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # GitHub's standard Linux machine. The job takes about 5 minutes there.
+    runs-on: ubuntu-24.04
+    cache-mode: none
+    timeout-minutes: 45
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      RUST_MIN_STACK: "4194304"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      # Not setup-blacksmith: the image has Rust and Node, and this needs no
+      # packages and no cache.
+      - name: Run the 100 seeds
+        run: dev/gates/sync-convergence-soak.sh
 
   e2ee-text-merge-fuzz:
     name: Encrypted text merge equivalence fuzz, every seed but 197
@@ -556,6 +583,7 @@ jobs:
         release-packages,
         rn-native-artifacts,
         oracle-300,
+        sync-soak,
         e2ee-text-merge-fuzz,
         e2ee-text-merge-fuzz-seed-197,
         e2ee-text-merge-editors,
