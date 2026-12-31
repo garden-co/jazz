@@ -155,13 +155,10 @@ test("resolve-artifacts.sh holds every input to the rule", () => {
   assert.match(script, /for query in "head_sha=\$\{SHA\}&" "branch=release&"/);
   // The inspector comes from that same run.
   assert.match(script, /echo "inspector_run_id=\$\{run\}"/);
-  // Legacy runs can't meet it: refused when publishing.
-  assert.match(
-    script,
-    /if \[ -n "\$\{LEGACY_RUN_IDS:-\}" \] && \[ "\$\{MODE\}" != dry-run \]; then[^\n]*\n[^\n]*\n  exit 1/,
-  );
-  // MODE is required: no mode, no default.
-  assert.match(script, /: "\$\{SHA:\?\}" "\$\{VERSION:\?\}" "\$\{GH_REPO:\?\}" "\$\{MODE:\?\}"/);
+  // The rule is the same for a dry run, and without a producer it fails.
+  assert.doesNotMatch(script, /\bMODE\b/);
+  assert.match(script, /\necho "::error::No successful [^\n]*\nexit 1\n$/);
+  assert.match(script, /: "\$\{SHA:\?\}" "\$\{VERSION:\?\}" "\$\{GH_REPO:\?\}"\n/);
 });
 
 test("unusable expected values fail closed", () => {
