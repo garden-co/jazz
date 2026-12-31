@@ -644,7 +644,7 @@ async function closeAfterUploads(
   const db = session.getSnapshot().client?.db;
   let left: { pending: number; why: unknown } | undefined;
   if (db && timeoutMs > 0) {
-    const uploaded = db.shutdown({ waitForSync: true }).then(
+    const uploaded = db.shutdown({ waitForSync: true, waitForKeys: true }).then(
       () => undefined,
       (error: unknown) => error,
     );

@@ -9,3 +9,5 @@ The check now follows, and the row is sent only after it. If the key was replace
 Updates, restores and streamed values still wait for the key first.
 
 `pendingUploads` and the warnings about writes lost on sign-out or close no longer count the first key Jazz makes for an encrypted space or texts it merged by itself. Every transaction with a write of the app in it still counts.
+
+A write that waits for its space's key before it is stored now counts in `pendingUploads` from the moment it is made: the first rows of a new space, and updates and restores while the key is being made or checked. A streamed value counts once it is stored. `waitForSync()` waits for it, and signing out waits up to 5 seconds.

@@ -1420,6 +1420,25 @@ export class NativeRuntimeAdapter implements Runtime {
     }
   }
 
+  /** When each write not stored yet was made: it waits for its space's key, or behind one that does. */
+  private readonly unwritten = new Map<Promise<unknown>, number>();
+
+  countUntilWritten(written: Promise<unknown>): void {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.countUntilWritten(written);
+    if (!this.encryptionState) return;
+    this.unwritten.set(written, Date.now());
+    const settled = () => {
+      this.unwritten.delete(written);
+      this.syncStatusPublisher.changed();
+    };
+    written.then(settled, settled);
+    this.syncStatusPublisher.changed();
+  }
+
+  unwrittenWrites(): Promise<unknown>[] {
+    return this.closed ? [] : [...this.ownerRuntime.unwritten.keys()];
+  }
+
   private endKeyWaits(): void {
     for (const leave of this.keyWaits) leave(keyWaitClosed());
     this.keyWaits.clear();
@@ -2263,7 +2282,14 @@ export class NativeRuntimeAdapter implements Runtime {
   uploadStatus(): UploadStatus {
     if (this !== this.ownerRuntime) return this.ownerRuntime.uploadStatus();
     if (this.closed) return NO_UPLOADS;
-    return this.db?.uploadStatus?.() ?? NO_UPLOADS;
+    const status = this.db?.uploadStatus?.() ?? NO_UPLOADS;
+    const [since] = this.unwritten.values();
+    if (since === undefined) return status;
+    return {
+      ...status,
+      pending: status.pending + this.unwritten.size,
+      oldestPendingAt: Math.min(status.oldestPendingAt ?? since, since),
+    };
   }
 
   /** Ids of `table`'s rows with a write the server has not decided yet; see {@link Runtime}. */

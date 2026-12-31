@@ -170,6 +170,30 @@ describe("a sign-out with clearOnSignOut as the page's first act", () => {
     expect(warnings()).toEqual([]);
   }, 90_000);
 
+  /** Contract: one just written, whose key isn't made yet, uploads too. */
+  it("uploads an encrypted write made right before the sign-out", async () => {
+    const server = await serve(encryptedApp, encryptedPermissions);
+    const alice = await server.visit();
+    expect(await alice.db.encryption.ready({ timeoutMs: 40_000 })).toBe("active");
+    const account = alice.session.getSnapshot().account!.id;
+    const projectId = crypto.randomUUID();
+    const self = await alice.db.encryption.members.row(
+      { table: "projects", id: projectId },
+      account,
+    );
+    const project = await alice.db.transaction((tx) => {
+      tx.insert(encryptedApp.projects, { name: "plans", ownerId: account }, { id: projectId });
+      tx.insert(encryptedApp.__e2ee_members, self);
+    });
+    await project.wait({ tier: "global" });
+    const warnings = server.watchWarnings();
+    alice.db.insert(encryptedApp.tasks, { projectId, title: "secret", label: "last-row" });
+    expect(alice.db.getSyncStatus().pendingUploads).toBe(1);
+    await alice.session.logout();
+    expect(await server.holds("last-row")).toBe(true);
+    expect(warnings()).toEqual([]);
+  }, 90_000);
+
   it.each([
     { page: "the app", encryption: true },
     { page: "a page without the app's encryption", encryption: false },

@@ -188,6 +188,8 @@ const SESSION_PROOF_MIN_REMAINING_SECONDS = 30;
 const LOCAL_FIRST_WAIT_MS = 30_000;
 /** How often a write tries a local-first client that has not synced yet again. */
 const NOT_OBSERVED_RETRY_MS = 50;
+/** How long a graceful shutdown waits for writes that need an encryption key. */
+const KEY_WAIT_MS = 5_000;
 
 type WasmLogLevel = "error" | "warn" | "info" | "debug" | "trace";
 type AnyRuntimeSource = RuntimeSource<any>;
@@ -2121,6 +2123,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
               () => ownerClient.commitTransaction(openTransactionId).txId,
             )
           : ownerClient.commitTransaction(openTransactionId).txId;
+      if (binding.committing) ownerClient.getRuntime().countUntilWritten?.(txId);
     }
     this.committing = true;
     const finishCommit = () => {
@@ -2174,12 +2177,15 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     if (preparation.pending || preparation.failed) {
       this.committing = true;
       let drained = true;
+      let end!: () => void;
+      ownerClient.getRuntime().countUntilWritten?.(new Promise<void>((r) => (end = r)));
       try {
         await preparation.drain();
       } catch {
         drained = false;
       } finally {
         this.committing = false;
+        end();
       }
       // A preparation that failed fails the commit, as for `commit`.
       if (!drained || ownerClient.hasStagedTransactionWrites(openTransactionId) !== false) {
@@ -2666,8 +2672,13 @@ export function beginDbTransactionAfter(
  * ```
  */
 export interface ShutdownOptions {
-  /** Wait for pending writes to reach the core before releasing resources. */
+  /**
+   * Wait for pending writes to reach the core before releasing resources:
+   * up to 5 seconds for those that need an encryption key, then with a warning.
+   */
   waitForSync?: boolean;
+  /** @internal Wait for keys as for the rest: the caller has a limit of its own. */
+  waitForKeys?: boolean;
 }
 
 /**
@@ -3268,7 +3279,8 @@ export class Db {
     return setWriteWaitReadiness(result, async (tier) => {
       // A write made before this Db handed over to a successor waits on its
       // own runtime's last uploads, which the drain keeps going.
-      if (this.drain) return;
+      // So does one stored while this Db drains for its own shutdown.
+      if (this.drain || this.gracefulDrain) return;
       await this.ensureReady(tier === "global" ? "upload" : "runtime");
     });
   }
@@ -3283,6 +3295,7 @@ export class Db {
     handle: THandle,
     written: Promise<WriteHandle<unknown, unknown>>,
   ): THandle {
+    this.currentRuntime()?.countUntilWritten?.(written);
     return waitAsWritten(handle, written, (error) =>
       this.handleMutationError(unmadeWriteEvent(error, ++this.writesMade)),
     );
@@ -4087,7 +4100,13 @@ export class Db {
             timeoutMs,
           );
     try {
+      const written = Promise.allSettled(this.unwrittenWrites());
+      const ended = new Promise<never>((_, reject) =>
+        control.signal.addEventListener("abort", () => reject(control.signal.reason)),
+      );
+      const refused = (await Promise.race([written, ended])).find((w) => w.status === "rejected");
       await this.waitForUpstreamSync(control.signal);
+      if (refused) throw refused.reason;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
       signal?.removeEventListener("abort", forward);
@@ -4869,8 +4888,9 @@ export class Db {
         ]).finally(() => clearTimeout(timer));
         if (inStore === expired) return left;
         const { link, pendingUploads } = this.getSyncStatus();
+        const unwritten = this.unwrittenWrites().length;
         // A write of this tab may not have reached the store yet.
-        if (inStore !== undefined) left = Math.max(inStore, pendingUploads);
+        if (inStore !== undefined) left = Math.max(inStore, pendingUploads - unwritten) + unwritten;
         const stopped = link.state === "local-only" || (link.state === "offline" && !link.retrying);
         if (left === 0 || (left !== undefined && stopped) || Date.now() >= deadline) return left;
         await new Promise((resolve) => setTimeout(resolve, 50));
@@ -5858,12 +5878,25 @@ export class Db {
       (async () => {
         try {
           await Promise.race([
-            this.runtimeSource.waitForPendingWrites?.(syncAbort.signal) ??
-              this.connection.waitForPendingWrites({
-                inFlightStreams: this.streamsMayFinish?.signal,
-              }),
+            this.settleUnwritten(syncAbort.signal, options.waitForKeys),
             cancelled,
           ]);
+          let unwritten: number;
+          do {
+            unwritten = this.unwrittenWrites().length;
+            await Promise.race([
+              this.runtimeSource.waitForPendingWrites?.(syncAbort.signal) ??
+                this.connection.waitForPendingWrites({
+                  inFlightStreams: this.streamsMayFinish?.signal,
+                }),
+              cancelled,
+            ]);
+            // One stored meanwhile uploads too.
+          } while (this.unwrittenWrites().length < unwritten);
+          if (unwritten > 0)
+            console.warn(
+              `Jazz closed while ${unwritten} write(s) still waited for an encryption key. They weren't stored yet and are lost.`,
+            );
         } catch (error) {
           syncAbort.abort();
           if (this.gracefulDrain === drain) this.gracefulDrain = null;
@@ -5882,6 +5915,23 @@ export class Db {
     );
     void cancelled.catch(() => {});
     return done;
+  }
+
+  /** The writes this Db hasn't stored yet: they wait for a key, or behind one that does. */
+  private unwrittenWrites(): Promise<unknown>[] {
+    return this.connection.getCurrentClient?.()?.getRuntime().unwrittenWrites?.() ?? [];
+  }
+
+  /** Waits up to {@link KEY_WAIT_MS} for them. No timer outlives `ended`: Node would stay up for it. */
+  private async settleUnwritten(ended: AbortSignal, waitForKeys?: boolean): Promise<void> {
+    const unwritten = this.unwrittenWrites();
+    if (unwritten.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<void>((resolve) => {
+      if (!waitForKeys) timer = setTimeout(resolve, KEY_WAIT_MS);
+    });
+    ended.addEventListener("abort", () => clearTimeout(timer));
+    await Promise.race([Promise.allSettled(unwritten), expired]);
   }
 
   /** @internal Credential invalidation must interrupt a graceful sync wait. */

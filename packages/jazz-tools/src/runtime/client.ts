@@ -157,6 +157,14 @@ export interface Runtime {
    */
   retryAfterKey?<T>(operation: () => T): T | Promise<T>;
   /**
+   * @internal Counts a write in {@link Runtime.uploadStatus} until `written`
+   * settles: it isn't stored yet, as it waits for its space's key or behind
+   * a write that does (an encrypted app only).
+   */
+  countUntilWritten?(written: Promise<unknown>): void;
+  /** @internal The writes {@link Runtime.countUntilWritten} counts now. */
+  unwrittenWrites?(): Promise<unknown>[];
+  /**
    * @internal The Db handed over to a successor: end reads not sent yet with
    * a `RuntimeClosedError` cause, so they ask the successor instead.
    */

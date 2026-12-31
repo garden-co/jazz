@@ -196,8 +196,14 @@ In a browser, such a write can also stay in `waitingWrites.list()` after the use
 that can't find out whether the server took a key it made keeps the write rather than lose it. Your
 app can discard it.
 
-With `clearOnSignOut`, sign-out deletes writes that still wait after up to 5 seconds. Look at
-`waitingWrites.list()` before you sign the user out, and tell them what would be lost.
+With `clearOnSignOut`, sign-out deletes writes that still wait after up to 5 seconds.
+
+Some writes wait for the key before they are stored: any write while the key of a new space is being made, and
+an update or restore while Jazz checks the key, for example right after the app starts. Every sign-out waits up
+to 5 seconds for them, then logs that they are lost. The write's `wait({ tier: "local" })` resolves once it is stored.
+
+`db.getSyncStatus().pendingUploads` counts both. Look at it before you sign the user out, and tell them what
+would be lost. Closing or reloading the page doesn't wait at all.
 
 **Let more than one member update a space's row.** Any of them can then create its key, so nobody
 depends on one person to write first. With an update rule such as `$createdBy.account =

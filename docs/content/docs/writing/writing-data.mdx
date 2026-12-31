@@ -574,7 +574,8 @@ recovered after a reload, or written by another tab, are uploaded by the shared 
 counted, and `db.waitForSync()` does not wait for them. On a backend, every `Db` of one
 backend client reports the uploads of all of them. With end-to-end encryption, Jazz also uploads the
 first key of a space and texts it merged by itself; a transaction with nothing else in it is not counted, and
-`db.waitForSync()` does not wait for it.
+`db.waitForSync()` does not wait for it. An encrypted write counts from the moment you make it, also while it
+still waits for its space's key. A streamed value counts once it is stored.
 
 The framework bindings expose the same object: `useSyncStatus()` in React and React Native (from `jazz-tools/react-native`, also in Expo apps; the
 object), in Solid (an accessor) and in Vue (a ref), and `syncStatus()` in Svelte (a store, read as
@@ -599,6 +600,11 @@ write recovered after a reload or made in another tab may still be waiting when 
 ```ts
 await db.waitForSync({ timeoutMs: 10_000 });
 ```
+
+With end-to-end encryption, it also waits for writes that still need their space's key. If no key comes for
+a write that isn't stored on the device yet, the write fails after about ten seconds, and `waitForSync()`
+rejects with its error. A write that is stored keeps waiting for its key, and so does `waitForSync()`: pass
+`timeoutMs`.
 
 ### Which rows are still waiting
 
