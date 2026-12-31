@@ -1,8 +1,8 @@
 //! Two tabs share a worker, and one edits on top of what the other just
 //! wrote. The worker comes back without its store before anything reached the
 //! server, and hears from the second tab first. It waits a little for the
-//! first tab to send its edit again, then refuses what was made on top of it
-//! (SPEC 4 §4.6, "Base of a write"; jazz#6847).
+//! first tab to send its edit again, then leaves what was made on top of it to
+//! the server (SPEC 4 §4.6, "Base of a write"; jazz#6847).
 
 use crate::common;
 use common::duplex_transport::duplex;
