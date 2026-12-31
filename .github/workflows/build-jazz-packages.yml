@@ -691,6 +691,7 @@ jobs:
           reader-role: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
           bucket: ${{ vars.SCCACHE_BUCKET }}
           region: ${{ vars.SCCACHE_REGION }}
+          store: ${{ vars.SCCACHE_STORE }}
 
       - name: Build the relay staticlib
         run: |
