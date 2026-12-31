@@ -1,0 +1,38 @@
+name: Temporary R2 read speed test
+# Never merged: runs once from a draft pull request, then the branch is deleted.
+on:
+  pull_request:
+    types: [opened, reopened]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  speed:
+    if: github.head_ref == 'tmp/r2-speed-test' && github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: blacksmith-16vcpu-ubuntu-2404, seed: "1" }
+          - { runner: blacksmith-8vcpu-ubuntu-2404, seed: "2" }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        with:
+          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.SCCACHE_REGION }}
+      - name: Compare read times
+        env:
+          S3_BUCKET: ${{ vars.SCCACHE_BUCKET }}
+          S3_REGION: ${{ vars.SCCACHE_REGION }}
+          S3_PREFIX: jazz-ci/v1/production/blacksmith-v1
+          R2_ACCOUNT: f314f7ffc14d8d5729bfe24290b362c9
+          R2_BUCKET: tmp-ci-cache-speed-test
+          R2_KEY_ID: ${{ secrets.TMP_R2_SPEED_TEST_KEY_ID }}
+          R2_SECRET: ${{ secrets.TMP_R2_SPEED_TEST_SECRET }}
+          SEED: ${{ matrix.seed }}
+        run: python3 -I dev/ci/tmp-r2-speed/speed.py | tee -a "$GITHUB_STEP_SUMMARY"
