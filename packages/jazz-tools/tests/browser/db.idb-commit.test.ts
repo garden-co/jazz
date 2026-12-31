@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { server } from "vitest/browser";
 import { generateAuthSecret } from "../../src/index.js";
 import { createBrowserTestDb as createDb, uniqueDbName, waitForCondition } from "./support.js";
 import {
@@ -12,8 +13,10 @@ describe("IndexedDB transactions of the browser store", () => {
 
   // In WebKit 26, a worker that goes away during an explicit `commit()` leaves
   // the database locked for every later tab. Newer versions don't, so this
-  // looks at the calls and not at the lock.
-  it("end by themselves, without an explicit commit()", async () => {
+  // looks at the calls and not at the lock. In the other engines a busy worker
+  // would store later without the call.
+  const commits = server.browser !== "webkit";
+  it(`${commits ? "end with" : "end by themselves, without"} an explicit commit()`, async () => {
     const name = uniqueDbName("idb-commit");
     const reports: string[] = [];
     const channel = new BroadcastChannel(name);
@@ -30,15 +33,18 @@ describe("IndexedDB transactions of the browser store", () => {
         }),
       );
       for (let index = 0; index < 5; index++) {
-        const before = reports.length;
+        const ended = () => reports.filter((report) => report === "complete").length;
+        const before = ended();
         await db.insert(todos, { title: `task ${index}`, done: false }).wait({ tier: "local" });
         await waitForCondition(
-          async () => reports.length > before,
+          async () => ended() > before,
           5_000,
           "a stored write should have ended an IndexedDB transaction",
         );
       }
-      expect(reports).not.toContain("commit() called");
+      const calls = reports.filter((report) => report === "commit() called").length;
+      if (commits) expect(calls).toBeGreaterThanOrEqual(5);
+      else expect(calls).toBe(0);
     } finally {
       channel.close();
     }
