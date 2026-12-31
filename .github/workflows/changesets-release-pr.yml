@@ -6,10 +6,7 @@ on:
       - release
   workflow_dispatch:
 
-permissions:
-  actions: write
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: changesets-release-pr-${{ github.ref }}
@@ -19,6 +16,11 @@ jobs:
   release-pr:
     if: github.ref == 'refs/heads/release'
     runs-on: blacksmith-4vcpu-ubuntu-2404
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      version-pr: ${{ steps.version-pr.outputs.expected }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -37,6 +39,14 @@ jobs:
           test -f .changeset/pre.json
           node -e 'const fs=require("fs");const pre=JSON.parse(fs.readFileSync(".changeset/pre.json","utf8"));if(pre.mode!=="pre"||!["alpha","beta"].includes(pre.tag)){throw new Error(`Expected .changeset/pre.json mode=pre tag=alpha|beta, got mode=${pre.mode} tag=${pre.tag}`);}console.log(`Changesets prerelease mode: ${pre.tag}`);fs.appendFileSync(process.env.GITHUB_OUTPUT,`tag=${pre.tag}\n`);'
 
+      # Before changesets/action changes the checkout.
+      - name: Is there anything to release?
+        id: version-pr
+        run: |
+          set -euo pipefail
+          expected="$(node dev/ci/release-version-pr.mjs)"
+          echo "expected=${expected}" >> "$GITHUB_OUTPUT"
+
       - name: Create or update release PR
         id: changesets
         uses: changesets/action@63a615b9cd06ba9a3e6d13796c7fbcb080a60a0b # v1
@@ -47,46 +57,34 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Trigger release CI, release artifacts and the release candidate gate
-        if: steps.changesets.outputs.hasChangesets == 'true'
+  # GITHUB_TOKEN's pushes and pull requests start no workflows, so this
+  # starts CI, the release artifacts and the release candidate's dry run on
+  # the version pull request's newest commit, after cancelling those of older
+  # ones. Without a version pull request it builds the release artifacts on
+  # release itself. Fails, visibly on the commit too, if a run doesn't start:
+  # publishing refuses a commit without them (dev/scripts/release-test-gate.mjs).
+  #
+  # Its own job, which installs nothing: no dependency's code runs with a token
+  # that may start and cancel runs or set commit statuses. It also runs when
+  # release-pr failed after pushing a new version commit.
+  start-runs:
+    name: Start the runs this push needs
+    needs: release-pr
+    if: ${{ !cancelled() && github.ref == 'refs/heads/release' && needs.release-pr.outputs.version-pr != '' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - run: node dev/ci/dispatch-release-checks.mjs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          BASE_BRANCH: ${{ github.ref_name }}
-        run: |
-          RELEASE_BRANCH="changeset-release/${BASE_BRANCH}"
-          PR_NUMBER=$(gh pr list --repo "${REPO}" --head "${RELEASE_BRANCH}" --base "${BASE_BRANCH}" --state open --json number -q '.[0].number')
-
-          if [ -z "${PR_NUMBER}" ]; then
-            echo "No open release PR found for ${RELEASE_BRANCH}; skipping preview dispatch."
-            exit 0
-          fi
-
-          RELEASE_SHA=$(gh pr view "${PR_NUMBER}" --repo "${REPO}" --json headRefOid -q .headRefOid)
-          assert_release_head() {
-            CURRENT_SHA=$(gh api "repos/${REPO}/git/ref/heads/${RELEASE_BRANCH}" --jq .object.sha)
-            PR_SHA=$(gh pr view "${PR_NUMBER}" --repo "${REPO}" --json headRefOid -q .headRefOid)
-            if [ "${CURRENT_SHA}" != "${RELEASE_SHA}" ] || [ "${PR_SHA}" != "${RELEASE_SHA}" ]; then
-              echo "::error::Release PR head changed during dispatch; rerun Changesets on release."
-              exit 1
-            fi
-          }
-          assert_release_head
-          # GITHUB_TOKEN-created PRs do not trigger pull_request workflows.
-          # Dispatch explicitly so protected release receives CI on this head.
-          gh workflow run ci.yml --repo "${REPO}" --ref "${RELEASE_BRANCH}"
-          assert_release_head
-          # Build every release artifact of this head once
-          # (release-artifacts.yml), then gate it: the release candidate gate's
-          # dry run verifies those artifacts with the release test tier (RN
-          # device acceptance, Examples E2E) and the release preview, in
-          # parallel. publish-jazz-tools-alpha.yml refuses to publish unless
-          # CI and that tier passed on this head (see
-          # dev/scripts/release-test-gate.mjs, which counts a successful gate
-          # run for the tier). Bot-created PR events stop at
-          # action_required, so dispatch them.
-          gh workflow run release-artifacts.yml --repo "${REPO}" --ref "${RELEASE_BRANCH}" -f ref="${RELEASE_SHA}"
-          assert_release_head
-          gh workflow run release-candidate.yml --repo "${REPO}" --ref "${RELEASE_BRANCH}" -f dry-run=true
-          assert_release_head
-          echo "Dispatched release CI, release artifacts and the release candidate gate for ${RELEASE_BRANCH} at ${RELEASE_SHA} (PR #${PR_NUMBER})."
+          RELEASE_SHA: ${{ github.sha }}
+          VERSION_PR: ${{ needs.release-pr.outputs.version-pr }}

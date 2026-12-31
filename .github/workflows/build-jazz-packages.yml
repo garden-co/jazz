@@ -1219,6 +1219,9 @@ jobs:
     if: inputs.include_rn && needs.assemble-jazz-rn.result == 'success'
     # 16 vCPUs: the C++ build for every ABI is most of this job.
     runs-on: blacksmith-16vcpu-ubuntu-2404
+    # Installs its fixture without a lockfile: no id-token from the caller.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -1233,12 +1236,12 @@ jobs:
       # of this job's own (the device acceptance one is shared with PRs).
       - name: Point Gradle at its sticky disk
         run: echo "GRADLE_USER_HOME=${RUNNER_TEMP}/gradle-home" >> "${GITHUB_ENV}"
-      # Committed only by release-artifacts' runs on pushes to release, never
-      # by a PR's run, which still mounts it.
+      # Committed only by main's nightly build, never by a PR's or a release
+      # run, which still mounts it.
       - uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
           key: rn-consumer-android-gradle-${{ github.repository_id }}-v2
-          commit: ${{ github.event_name == 'push' && github.ref == 'refs/heads/release' && 'true' || 'false' }}
+          commit: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
           path: ${{ runner.temp }}/gradle-home
 
       # Gradle would otherwise fetch these itself, once per run and without
@@ -1299,6 +1302,9 @@ jobs:
     needs: assemble-jazz-rn
     if: inputs.include_rn && needs.assemble-jazz-rn.result == 'success'
     runs-on: blacksmith-6vcpu-macos-15
+    # Installs its fixture without a lockfile: no id-token from the caller.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
