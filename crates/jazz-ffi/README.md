@@ -374,11 +374,22 @@ columns (`merge: "text"`) take plain string writes.
   patch naming another row's `id` is refused. Both
   return the row, take `"tx"` and `"tier"`, and are on `Transaction` too.
 - **Streaming uploads:** UniFFI `begin_upload(table, column, kind, id?,
-  row?) -> Upload` (`push(bytes)`, `finish() -> row`, `abort()`); C ABI
+  row?) -> Upload` (`row_id()`, `push(bytes)`, `finish() -> row`,
+  `finish_id() -> id`, `abort()`); C ABI
   `uploadBegin {table, column, kind?: "insert"|"update"|"upsert", id?,
-  row?}` → `{upload}`, `uploadPush {upload, bytes: base64}`, `uploadFinish
-  {upload, tier?}` → the row, `uploadAbort {upload}`. An insert takes the
-  row's other columns as `row` and no `id`; update and upsert take the `id`.
+  row?}` → `{id, upload}`, `uploadPush {upload, bytes: base64}`, `uploadFinish
+  {upload, tier?, answer?: "row"|"id"}` → the row or `{id}`, `uploadAbort
+  {upload}`. An insert takes the row's other columns as `row` and no `id`;
+  update and upsert take the `id`. The `id` in `uploadBegin`'s answer is the
+  row's: a new row's too, before anything is written.
+  Finishing reads the whole row back, which loads the uploaded value: several
+  times its size in memory. For a large file ask for the id (`finish_id`,
+  `"answer": "id"`), which doesn't read the row back. Two things can still
+  load the value: the write itself, for one short enough to be stored in the
+  row (up to 64 KiB), and a live query that selects the column. The write, its
+  tier and its refusals are the same. Another `answer` is refused. A library that knows
+  `answer` gives an `id` from `uploadBegin`; an older one gives none there,
+  ignores `answer` and gives the row.
   Not inside a transaction. Read a large value back in pages with `select`
   parts.
 - **Contract version:** `"contract": 1 | 2` in the open config (default 1).

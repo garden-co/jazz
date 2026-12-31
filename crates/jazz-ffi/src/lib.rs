@@ -475,14 +475,19 @@ impl JazzHandle {
         id: Option<String>,
         row_json: Option<String>,
     ) -> Result<Arc<Upload>> {
-        let upload = self.core().surface(
+        let (upload, row_id) = self.core().surface(
             self.core()
                 .upload_begin(&table, &column, &kind, id.as_deref(), row_json.as_deref())
-                .and_then(|id| core::parse_tx(&id)),
+                .and_then(|begun| convert::parse(&begun, "the upload"))
+                .and_then(|begun| {
+                    let text = |name: &str| begun[name].as_str().unwrap_or_default();
+                    Ok((core::parse_tx(text("upload"))?, text("id").to_owned()))
+                }),
         )?;
         Ok(Arc::new(Upload {
             handle: self,
             upload,
+            row_id,
             open: std::sync::atomic::AtomicBool::new(true),
         }))
     }
@@ -1034,6 +1039,7 @@ impl Watch {
 pub struct Upload {
     handle: Arc<JazzHandle>,
     upload: u64,
+    row_id: String,
     /// Not yet finished or aborted: dropped, it aborts.
     open: std::sync::atomic::AtomicBool,
 }
@@ -1046,8 +1052,25 @@ impl Drop for Upload {
     }
 }
 
+impl Upload {
+    fn finish_with(&self, answer: core::UploadAnswer) -> Result<String> {
+        self.open.store(false, std::sync::atomic::Ordering::Release);
+        self.handle.core().surface(self.handle.core().upload_finish(
+            self.upload,
+            &Default::default(),
+            answer,
+        ))
+    }
+}
+
 #[uniffi::export]
 impl Upload {
+    /// The id of the row the upload is for: a new row's too, before anything
+    /// is written.
+    pub fn row_id(&self) -> String {
+        self.row_id.clone()
+    }
+
     pub fn push(&self, bytes: Vec<u8>) -> Result<()> {
         self.handle
             .core()
@@ -1056,12 +1079,14 @@ impl Upload {
 
     /// Commits the row with its value; returns the row.
     pub fn finish(&self) -> Result<String> {
-        self.open.store(false, std::sync::atomic::Ordering::Release);
-        self.handle.core().surface(
-            self.handle
-                .core()
-                .upload_finish(self.upload, &Default::default()),
-        )
+        self.finish_with(core::UploadAnswer::Row)
+    }
+
+    /// As `finish`, but returns only the row's id: it doesn't read the row
+    /// back, as `finish` does, which loads the whole uploaded value.
+    pub fn finish_id(&self) -> Result<String> {
+        self.finish_with(core::UploadAnswer::Id)?;
+        Ok(self.row_id())
     }
 
     pub fn abort(&self) -> Result<()> {

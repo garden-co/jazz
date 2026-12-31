@@ -891,9 +891,19 @@ void uniffi_jazz_ffi_fn_method_upload_abort(uint64_t ptr, RustCallStatus *_Nonnu
 RustBuffer uniffi_jazz_ffi_fn_method_upload_finish(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_FINISH_ID
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_FINISH_ID
+RustBuffer uniffi_jazz_ffi_fn_method_upload_finish_id(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_PUSH
 void uniffi_jazz_ffi_fn_method_upload_push(uint64_t ptr, RustBuffer bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_ROW_ID
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_METHOD_UPLOAD_ROW_ID
+RustBuffer uniffi_jazz_ffi_fn_method_upload_row_id(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_FN_CLONE_WATCH
@@ -1717,9 +1727,21 @@ uint16_t uniffi_jazz_ffi_checksum_method_upload_finish(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_FINISH_ID
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_FINISH_ID
+uint16_t uniffi_jazz_ffi_checksum_method_upload_finish_id(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_PUSH
 #define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_PUSH
 uint16_t uniffi_jazz_ffi_checksum_method_upload_push(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_ROW_ID
+#define UNIFFI_FFIDEF_UNIFFI_JAZZ_FFI_CHECKSUM_METHOD_UPLOAD_ROW_ID
+uint16_t uniffi_jazz_ffi_checksum_method_upload_row_id(void
     
 );
 #endif
