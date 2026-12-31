@@ -40,6 +40,27 @@ installJazzBrokerWorker({
   },
 });
 
+// Also scoped to one test's worker URL: report how its IndexedDB transactions end.
+const idbReportsName = globalThis.location
+  ? new URL(globalThis.location.href).searchParams.get("idbReports")
+  : null;
+if (idbReportsName) {
+  const reports = new BroadcastChannel(idbReportsName);
+  const { commit } = IDBTransaction.prototype;
+  IDBTransaction.prototype.commit = function () {
+    reports.postMessage("commit() called");
+    commit.call(this);
+  };
+  const { transaction } = IDBDatabase.prototype;
+  IDBDatabase.prototype.transaction = function (...args) {
+    const started = transaction.apply(this, args);
+    if (started.mode === "readwrite") {
+      started.addEventListener("complete", () => reports.postMessage("complete"));
+    }
+    return started;
+  };
+}
+
 // A URL-scoped capability isolates destructive liveness faults to one test
 // realm. No production request, runtime option or broker hook enables these.
 // ABI verification evaluates the bundle outside a worker, without a location.
