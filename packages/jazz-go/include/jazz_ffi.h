@@ -135,9 +135,17 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *              With a tier it returns once the write got there, with the row
  *              as written here.
  *   "restore"  {"table", "id", "patch"?}         -> the row (patch: a whole row)
- *   "uploadBegin"  {"table", "column", "kind"?, "id"?, "row"?} -> {"upload"}
+ *   "uploadBegin"  {"table", "column", "kind"?, "id"?, "row"?}
+ *                                                 -> {"id", "upload"}
+ *              ("id" is the row's: a new row's too, before anything is
+ *              written)
  *   "uploadPush"   {"upload", "bytes": base64}                -> null
- *   "uploadFinish" {"upload", "tier"?}                        -> the row
+ *   "uploadFinish" {"upload", "tier"?, "answer"?: "row"|"id"}
+ *                                                 -> the row, or {"id"}
+ *              ("row", the default, reads the whole row back, so it loads the
+ *              uploaded value. "id" doesn't read it back. A library that knows
+ *              "answer" gives an "id" from uploadBegin; an older one gives
+ *              none there, ignores "answer" and gives the row)
  *   "uploadAbort"  {"upload"}                                 -> null
  *   "session"  {}  -> {"status": "signedIn"|"expired"|"signedOut", "user"?}
  *                     | null (a local app)

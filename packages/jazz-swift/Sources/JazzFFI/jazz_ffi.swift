@@ -3833,7 +3833,19 @@ public protocol UploadProtocol: AnyObject, Sendable {
      */
     func finish() throws  -> String
     
+    /**
+     * As `finish`, but returns only the row's id: it doesn't read the row
+     * back, as `finish` does, which loads the whole uploaded value.
+     */
+    func finishId() throws  -> String
+    
     func push(bytes: Data) throws 
+    
+    /**
+     * The id of the row the upload is for: a new row's too, before anything
+     * is written.
+     */
+    func rowId()  -> String
     
 }
 /**
@@ -3913,6 +3925,19 @@ open func finish()throws  -> String  {
 })
 }
     
+    /**
+     * As `finish`, but returns only the row's id: it doesn't read the row
+     * back, as `finish` does, which loads the whole uploaded value.
+     */
+open func finishId()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_upload_finish_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
 open func push(bytes: Data)throws   {try rustCallWithError(FfiConverterTypeJazzError_lift) {
         uniffiCallStatus in
     uniffi_jazz_ffi_fn_method_upload_push(
@@ -3920,6 +3945,19 @@ open func push(bytes: Data)throws   {try rustCallWithError(FfiConverterTypeJazzE
         FfiConverterData.lower(bytes),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * The id of the row the upload is for: a new row's too, before anything
+     * is written.
+     */
+open func rowId() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_upload_row_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
 
@@ -5030,7 +5068,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_upload_finish() != 46722) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_jazz_ffi_checksum_method_upload_finish_id() != 979) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_jazz_ffi_checksum_method_upload_push() != 61787) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_upload_row_id() != 18955) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_watch_cancel() != 64151) {

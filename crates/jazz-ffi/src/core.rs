@@ -13,7 +13,7 @@ use jazz_app_support::jazz::tools::{
     TableSchema, Value,
 };
 use jazz_app_support::{AccountId, AppFiles, AppId, Backend, Config, Jazz, Storage};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 
 use crate::JazzError;
 use crate::closing::{Closed, closed_if};
@@ -185,6 +185,31 @@ pub(crate) fn write_tier(tier: &str) -> Result<DurabilityTier> {
         other => Err(refused(format!(
             "a write tier is \"local\" or \"global\", not {other:?}"
         ))),
+    }
+}
+
+/// What finishing an upload answers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UploadAnswer {
+    /// The whole row, read back with the uploaded value.
+    Row,
+    /// `{"id"}`: the row, and so the uploaded value, isn't read back.
+    Id,
+}
+
+impl UploadAnswer {
+    /// From the optional `"answer"` of a call's arguments.
+    pub(crate) fn parse(answer: Option<&Json>) -> Result<Self> {
+        match answer.filter(|answer| !answer.is_null()) {
+            None => Ok(Self::Row),
+            Some(answer) => match answer.as_str() {
+                Some("row") => Ok(Self::Row),
+                Some("id") => Ok(Self::Id),
+                _ => Err(refused(format!(
+                    "an upload's \"answer\" is \"row\" or \"id\", not {answer}"
+                ))),
+            },
+        }
     }
 }
 
@@ -1236,7 +1261,8 @@ impl Core {
 
     /// Begins uploading a large value of `column` piece by piece: of a new
     /// row (`id` none: an insert, its other columns `row_json`), or of the
-    /// row with `id` (`kind` `update` or `upsert`). Returns the upload's id.
+    /// row with `id` (`kind` `update` or `upsert`). Returns
+    /// `{"id", "upload"}`: the row's id and the upload's.
     pub fn upload_begin(
         &self,
         table_name: &str,
@@ -1279,7 +1305,7 @@ impl Core {
         let upload_id = self.next_tx.fetch_add(1, Ordering::Relaxed);
         let (name, column) = (table_name.to_owned(), column_name.to_owned());
         let open = self.open.clone();
-        self.wait(self.open_jazz()?.with_client(move |client| async move {
+        let id = self.wait(self.open_jazz()?.with_client(move |client| async move {
             open.check()?;
             let (id, upload) = client
                 .begin_streaming_upload_for(kind, &name, id, cells.into_iter().collect(), &column)
@@ -1299,9 +1325,9 @@ impl Core {
                 )
             });
             open.owned().insert(upload_id);
-            Ok(())
+            Ok(id)
         }))?;
-        Ok(upload_id.to_string())
+        Ok(json!({ "id": id.to_string(), "upload": upload_id.to_string() }).to_string())
     }
 
     /// Feeds the next piece of an upload.
@@ -1328,14 +1354,14 @@ impl Core {
         Ok(())
     }
 
-    /// Finishes an upload, committing the row with its value; returns the
-    /// row.
-    pub fn upload_finish(&self, upload: u64, opts: &Opts) -> Result<String> {
+    /// Finishes an upload, committing the row with its value; returns what
+    /// `answer` asks for.
+    pub fn upload_finish(&self, upload: u64, opts: &Opts, answer: UploadAnswer) -> Result<String> {
         self.own(upload, "upload")?;
         self.reachable(opts.write_tier)?;
         let tier = opts.write_tier;
         let open = self.open.clone();
-        let row = self.wait_answer(self.open_jazz()?.with_client(move |client| async move {
+        let answer = self.wait_answer(self.open_jazz()?.with_client(move |client| async move {
             open.owned().remove(&upload);
             let entry = UPLOADS
                 .with(|u| u.borrow_mut().0.remove(&upload))
@@ -1346,9 +1372,12 @@ impl Core {
                 .finish_streaming_upload(entry.upload, entry.kind, Some(entry.id))
                 .await?;
             settle(&client, committed, tier).await?;
-            read_back(&client, &entry.table, &entry.name, id).await
+            match answer {
+                UploadAnswer::Row => read_back(&client, &entry.table, &entry.name, id).await,
+                UploadAnswer::Id => Ok(json!({ "id": id.to_string() })),
+            }
         }))?;
-        Ok(row.to_string())
+        Ok(answer.to_string())
     }
 
     /// Abandons an upload: nothing is written.

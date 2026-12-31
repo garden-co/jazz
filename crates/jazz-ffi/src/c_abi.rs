@@ -16,7 +16,7 @@ use serde_json::{Value as Json, json};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::JazzError;
-use crate::core::{Core, Event, Opts, SubscriptionCore, parse_tx, write_tier};
+use crate::core::{Core, Event, Opts, SubscriptionCore, UploadAnswer, parse_tx, write_tier};
 use crate::error::{FfiError, refused};
 
 /// An open app (opaque to C).
@@ -367,14 +367,13 @@ pub unsafe extern "C" fn jazz_call(
                     .filter(|r| !r.is_null())
                     .map(Json::to_string);
                 let kind = args.get("kind").and_then(Json::as_str).unwrap_or("insert");
-                json!({ "upload": core.upload_begin(
+                core.upload_begin(
                     &string("table")?,
                     &string("column")?,
                     kind,
                     args.get("id").and_then(Json::as_str),
                     row.as_deref(),
-                )? })
-                .to_string()
+                )?
             }
             "uploadPush" => {
                 use base64::Engine as _;
@@ -390,7 +389,11 @@ pub unsafe extern "C" fn jazz_call(
                         "streaming uploads inside a transaction",
                     ));
                 }
-                core.upload_finish(parse_tx(&string("upload")?)?, &opts(false)?)?
+                core.upload_finish(
+                    parse_tx(&string("upload")?)?,
+                    &opts(false)?,
+                    UploadAnswer::parse(args.get("answer"))?,
+                )?
             }
             "uploadAbort" => {
                 core.upload_abort(parse_tx(&string("upload")?)?)?;
