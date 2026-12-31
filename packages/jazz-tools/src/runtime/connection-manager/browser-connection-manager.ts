@@ -25,6 +25,7 @@ import {
 import { registerBrowserInspectorControl } from "../../dev/inspector-overlay/browser-control-registry.js";
 import { assertBrowserStorageOwnerUnchanged } from "../browser-worker-config.js";
 import { waitForInspectorOpening } from "../native-runtime/inspector-control-lifecycle.js";
+import { isBrowserPhysicalDatabaseBusyError } from "../browser-physical-database-epoch.js";
 import { toError } from "../util.js";
 import { holdAcrossPageCache } from "../page-cache.js";
 import {
@@ -32,6 +33,17 @@ import {
   newerBuildReloadAllowed,
   reloadForNewerBuild,
 } from "../newer-build-reload.js";
+
+/**
+ * Whether a tab whose connection failed with `error` connects again by itself:
+ * its worker stopped answering, or a worker of another deployment still held
+ * the store.
+ */
+function recoversByItself(error: unknown): boolean {
+  return (
+    error instanceof BrowserWorkerUnresponsiveError || isBrowserPhysicalDatabaseBusyError(error)
+  );
+}
 
 interface BrowserConnectionScope {
   readonly connection: BrowserWorkerConnection;
@@ -365,8 +377,7 @@ export class BrowserConnectionManager extends ConnectionManager {
     // shuts it down itself.
     if (!refused && !connection.canRetryInitialConfigurationAdmission?.())
       void connection.shutdown().catch(() => undefined);
-    if (error instanceof BrowserWorkerUnresponsiveError || refused)
-      this.scheduleWorkerRecovery(connection);
+    if (recoversByItself(error) || refused) this.scheduleWorkerRecovery(connection);
   }
 
   /**
@@ -512,7 +523,7 @@ export class BrowserConnectionManager extends ConnectionManager {
           await this.connectionReady;
           return;
         }
-        if (!(this.connectionError instanceof BrowserWorkerUnresponsiveError)) return;
+        if (!recoversByItself(this.connectionError)) return;
         // Preserve the in-memory runtime, its transaction identities, and its
         // pending durability waiters. Native transport replacement replays the
         // retained outbox through the normal sync and permission path.

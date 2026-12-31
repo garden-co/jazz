@@ -540,6 +540,9 @@ other's.
   session: it waits as described above, and joins once the newer build's tabs have gone.
 - Builds Jazz can't order, because neither history contains the other (unrelated builds on one
   origin) or one ships none, don't take the store from each other: the newer tab waits.
+- When the deploy also gave Jazz's worker file a new address, the older tab isn't asked to reload: the
+  newer one [starts without the local store or waits for it](/docs/setup/web-client/local-first-client),
+  depending on `localFirst`.
 
 To decide when the old tab reloads (after a "a new version is available" notice, or once a form is
 saved), pass `onNewerBuild` to `createJazzClient`. It gets the reload to call:
