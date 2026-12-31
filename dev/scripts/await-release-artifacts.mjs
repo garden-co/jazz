@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * The release candidate gate verifies the release-artifacts.yml run of the
- * commit it was dispatched on (pushes to main and release start one after
- * every merge). Find that run, wait for it while it is still building, and
+ * commit it was dispatched on (pushes to release start one after every
+ * merge). Find that run, wait for it while it is still building, and
  * report its ID as the `run_id` step output. The gate needs only some of the
  * artifacts (REQUIRED_ARTIFACTS: comma-separated names), so a run still
  * building others (the Swift and Maven ones) is ready as soon as those are

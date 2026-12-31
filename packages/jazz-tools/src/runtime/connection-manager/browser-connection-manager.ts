@@ -25,6 +25,7 @@ import {
 import { registerBrowserInspectorControl } from "../../dev/inspector-overlay/browser-control-registry.js";
 import { assertBrowserStorageOwnerUnchanged } from "../browser-worker-config.js";
 import { waitForInspectorOpening } from "../native-runtime/inspector-control-lifecycle.js";
+import { isBrowserPhysicalDatabaseBusyError } from "../browser-physical-database-epoch.js";
 import { toError } from "../util.js";
 import { holdAcrossPageCache } from "../page-cache.js";
 import {
@@ -32,6 +33,17 @@ import {
   newerBuildReloadAllowed,
   reloadForNewerBuild,
 } from "../newer-build-reload.js";
+
+/**
+ * Whether a tab whose connection failed with `error` connects again by itself:
+ * its worker stopped answering, or a worker of another deployment still held
+ * the store.
+ */
+function recoversByItself(error: unknown): boolean {
+  return (
+    error instanceof BrowserWorkerUnresponsiveError || isBrowserPhysicalDatabaseBusyError(error)
+  );
+}
 
 interface BrowserConnectionScope {
   readonly connection: BrowserWorkerConnection;
@@ -52,6 +64,8 @@ export class BrowserConnectionManager extends ConnectionManager {
   private connectionReady: Promise<void> | null = null;
   private initialExplicitOfflineStateKnown = false;
   private connectionError: Error | null = null;
+  /** The app called `disconnect()` before there was a worker to tell. */
+  private disconnectUnsent = false;
   private disconnected = false;
   /** Reported by the worker that owns the upstream socket. */
   private workerRemoteLink: RemoteLinkState = "connecting";
@@ -330,7 +344,14 @@ export class BrowserConnectionManager extends ConnectionManager {
       const ready = this.connectionReady;
       void this.enqueueTransportTransition(async () => {
         await ready;
-        await connection.disconnect();
+        if (this.connection !== connection) return;
+        if (this.disconnectUnsent) {
+          await connection.disconnect();
+          this.keepCall("disconnect");
+        } else if (this.disconnected) {
+          // This tab or another may have reconnected since: the worker knows.
+          await connection.disconnect({ repeat: true });
+        }
       }).catch(() => undefined);
     }
     return connection;
@@ -365,8 +386,7 @@ export class BrowserConnectionManager extends ConnectionManager {
     // shuts it down itself.
     if (!refused && !connection.canRetryInitialConfigurationAdmission?.())
       void connection.shutdown().catch(() => undefined);
-    if (error instanceof BrowserWorkerUnresponsiveError || refused)
-      this.scheduleWorkerRecovery(connection);
+    if (recoversByItself(error) || refused) this.scheduleWorkerRecovery(connection);
   }
 
   /**
@@ -512,7 +532,7 @@ export class BrowserConnectionManager extends ConnectionManager {
           await this.connectionReady;
           return;
         }
-        if (!(this.connectionError instanceof BrowserWorkerUnresponsiveError)) return;
+        if (!recoversByItself(this.connectionError)) return;
         // Preserve the in-memory runtime, its transaction identities, and its
         // pending durability waiters. Native transport replacement replays the
         // retained outbox through the normal sync and permission path.
@@ -654,35 +674,85 @@ export class BrowserConnectionManager extends ConnectionManager {
     if (!this.host.config.serverUrl) {
       throw new Error("Db.disconnect() requires a configured serverUrl.");
     }
-    await this.enqueueTransportTransition(async () => {
-      await this.connectionReady;
-      await this.connection?.disconnect();
-      // Report explicit offline only after the worker confirms disconnect.
-      this.disconnected = true;
-      this.publishExplicitOfflineState();
-    });
+    await this.enqueueTransportTransition(() =>
+      this.withReplacedWorker("disconnect", async () => {
+        const connection = await this.attachedConnection();
+        await connection?.disconnect();
+        // Report explicit offline only after the worker confirms disconnect.
+        this.keepCall("disconnect");
+        this.disconnectUnsent = connection === null;
+      }),
+    );
   }
 
   async reconnect(): Promise<void> {
     if (!this.host.config.serverUrl) {
       throw new Error("Db.reconnect() requires a configured serverUrl.");
     }
-    await this.enqueueTransportTransition(async () => {
-      if (this.shutdownStarted) throw new Error("Browser connection manager is shut down");
-      if (this.pageAway) await this.pageAway.reopened;
-      if (this.recoverableConnectionFailure) this.reopenFailedFollower();
-      await this.connectionReady;
-      if (this.connectionError) throw this.connectionError;
-      const connection = this.connection;
-      if (!connection) throw new Error("Browser worker connection is unavailable");
-      await connection.reconnect(
-        JSON.stringify(runtimeAuth(this.host.config)),
-        runtimeSessionClaims(this.host.config),
-      );
-      this.disconnected = false;
-      this.publishExplicitOfflineState();
-    });
+    await this.enqueueTransportTransition(() =>
+      this.withReplacedWorker("reconnect", async () => {
+        if (this.shutdownStarted) throw new Error("Browser connection manager is shut down");
+        if (this.pageAway) await this.pageAway.reopened;
+        if (this.recoverableConnectionFailure) this.reopenFailedFollower();
+        const connection = await this.attachedConnection();
+        if (this.connectionError) throw this.connectionError;
+        if (!connection) throw new Error("Browser worker connection is unavailable");
+        await connection.reconnect(
+          JSON.stringify(runtimeAuth(this.host.config)),
+          runtimeSessionClaims(this.host.config),
+        );
+        this.keepCall("reconnect");
+      }),
+    );
     if (!this.disconnected) this.resolveReconnectWaiters();
+  }
+
+  /** The connection, once a page that is away is back and has opened one. */
+  private async attachedConnection(): Promise<BrowserWorkerConnection | null> {
+    do {
+      await this.pageAway?.reopened;
+      await this.connectionReady;
+    } while (this.pageAway);
+    return this.connection;
+  }
+
+  /** The app's last call decides whether this tab is offline. */
+  private keepCall(call: "disconnect" | "reconnect"): void {
+    this.disconnectUnsent = false;
+    this.disconnected = call === "disconnect";
+    this.publishExplicitOfflineState();
+  }
+
+  /**
+   * Runs `toggle`, which takes the tab on- or offline as the app asked with
+   * `call`, and once more with a new worker if it found that the old one is
+   * gone: nobody noticed while the tab was offline. Doing either twice
+   * changes nothing. If the new one is gone too, the tab joins the next one as
+   * the app asked, unless another tab has chosen there by then.
+   */
+  private async withReplacedWorker(
+    call: "disconnect" | "reconnect",
+    toggle: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await toggle();
+    } catch (error) {
+      if (!this.workerIsGone()) throw error;
+      this.keepCall(call);
+      this.reopenFailedFollower();
+      await toggle();
+    }
+  }
+
+  /** Whether the connection failed as its worker stopped answering. */
+  private workerIsGone(): boolean {
+    return (
+      this.recoverableConnectionFailure &&
+      this.connectionError instanceof BrowserWorkerUnresponsiveError &&
+      !this.shutdownStarted &&
+      !this.dbClosing &&
+      !this.storageReset
+    );
   }
 
   override updateAuth(auth: AuthUpdate): void {
@@ -736,6 +806,11 @@ export class BrowserConnectionManager extends ConnectionManager {
     const deletion = await this.connection.deleteStorage();
     await this.storageReset;
     return deletion;
+  }
+
+  override openStoreToUpload(): boolean {
+    if (!this.connection && !this.getCurrentClient() && !this.storageReset) this.getClient({});
+    return true;
   }
 
   override async storePendingUploads(): Promise<number | undefined> {
@@ -993,7 +1068,8 @@ export class BrowserConnectionManager extends ConnectionManager {
    * must make the same explicit-offline choice for its reads.
    */
   private setExplicitOffline(connection: BrowserWorkerConnection, offline: boolean): void {
-    if (this.connection !== connection) return;
+    // A call the worker has not heard yet is newer than what it knows.
+    if (this.connection !== connection || this.disconnectUnsent) return;
     this.disconnected = offline;
     this.publishExplicitOfflineState();
     if (!offline) this.resolveReconnectWaiters();

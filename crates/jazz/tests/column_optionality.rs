@@ -7,11 +7,12 @@
 //! does (a filter, an index, a wake, the rows a server sends), shows.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::common::net::cells;
 use crate::common::{allow_all_policies, allow_all_writes, compile_schema, exists, outer_eq};
 use jazz::db::*;
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -205,13 +206,6 @@ fn pump<'a>(server: &Db, clients: impl IntoIterator<Item = &'a Db> + Clone) {
     for client in clients {
         block_on(client.tick()).unwrap();
     }
-}
-
-fn cells(cells: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    cells
-        .iter()
-        .map(|(column, value)| ((*column).to_owned(), value.clone()))
-        .collect()
 }
 
 fn insert(db: &Db, table: &str, n: u8, row: &[(&str, Value)]) {

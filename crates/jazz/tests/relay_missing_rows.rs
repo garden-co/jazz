@@ -5,6 +5,7 @@
 //! the row (jazz#6847).
 
 use crate::common;
+use crate::common::net::cells;
 use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
 use jazz::db::*;
@@ -62,12 +63,6 @@ fn pump(dbs: &[&Db]) {
 
 fn text(value: &str) -> Value {
     Value::String(value.to_owned())
-}
-
-fn cells(cells: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    (cells.iter())
-        .map(|(name, value)| ((*name).to_owned(), value.clone()))
-        .collect()
 }
 
 fn hold(db: &Db) -> SubscriptionStream {

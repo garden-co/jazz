@@ -11,6 +11,11 @@ this document or public receipts.
 - Merge approved changes. Cut the reviewed candidate from `main` into the protected, long-lived `release`
   branch. Confirm Changesets refreshes `changeset-release/release` targeting
   `release`; ordinary development continues on `main`.
+- Merge groups skip the suites and package builds that run once a night. The cut
+  PR, the `release` branch and `changeset-release/release` run all of them, so a
+  release never relies on a merge group's `full-suite` status. Still check the
+  `nightly` commit status on `main` first: it names what fails. If the commit to
+  cut has none, start one with `gh workflow run nightly-tests.yml --ref main`.
 - Audit changesets against the previous release: include important user-visible
   fixes, migrations and compatibility changes, with detailed commit/PR references.
   Keep announcement prose separate from the detailed package changelog.
@@ -158,8 +163,7 @@ gh workflow run release-publish.yml --ref main \
 - Before the approval it takes the prebuilt artifacts of a
   `release-artifacts.yml` run on `release` or `changeset-release/*` that
   built the published tree: the release commit's own run first, else the
-  Version Packages head's (a dry run may name old workflows' runs with
-  `legacy-run-ids` instead). It checks them, runs `cargo package` on every crate, embeds and
+  Version Packages head's. It checks them, runs `cargo package` on every crate, embeds and
   tests the Go module, and attaches every asset to the draft release (create
   the draft with its notes first, with `github-release.yml`).
 - Every publish leg (npm, crates.io, Go tag, Swift mirror, and Maven while

@@ -1449,6 +1449,87 @@ fn a_writer_behind_a_relay_gets_its_mark_with_its_fate() {
     );
 }
 
+/// Two of Alice's tabs type in the sealed body offline, the second on top of
+/// the first. Their relay loses both; the first edit reaches the authority
+/// another way, and b writes over it. The new relay cannot know the first, and
+/// passes the second on as sent: the authority marks it over b's alone, and
+/// both relay and tab get that mark (jazz#6847).
+#[test]
+fn an_edit_on_one_the_relay_never_had_is_marked_all_the_same() {
+    let mut net = Net::new();
+    let b = net.join(0x52, "red");
+    let all = current_wire_features();
+    let alice = author(0x60);
+    let [first, second, lost, relay] = [0x61, 0x62, 0x63, 0x64].map(|node| {
+        let db = open_as(node, true, alice);
+        block_on(db.set_identity_claims(alice, claims("red")));
+        db
+    });
+    let link = |server: &Db, client: &Db| link_kept(server, client, alice, "red", (all, all)).2;
+    let pump = |dbs: &[&Db]| {
+        for _ in 0..12 {
+            for db in dbs.iter().chain(dbs.iter().rev()) {
+                block_on(db.tick()).unwrap();
+            }
+        }
+    };
+    let write = |tab: &Db, text: &str| {
+        let cells = BTreeMap::from([("body".to_owned(), Value::Bytes(seal(text)))]);
+        block_on(tab.update("docs", doc(), cells, UpdateOptions::default())).unwrap();
+    };
+    for tab in [&first, &second] {
+        block_on(tab.set_non_durable_client());
+    }
+    for db in [&first, &second, &lost, &relay] {
+        block_on(db.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    }
+    let _subs = [&first, &second].map(subscribe_doc);
+    let up = link(&net.core, &lost);
+    let links = [&first, &second].map(|tab| link(&lost, tab));
+    pump(&[&first, &second, &lost, &net.core]);
+    assert!(lost.detach_connection(&up));
+    block_on(lost.set_remote_link_hint(jazz::db::RemoteLinkHint::Failed));
+    write(&first, "from first");
+    pump(&[&first, &lost, &second]);
+    write(&second, "from first and second");
+    pump(&[&second, &lost]);
+    for (tab, link) in [&first, &second].into_iter().zip(&links) {
+        assert!(tab.detach_connection(link));
+    }
+
+    let direct = link(&net.core, &first);
+    pump(&[&first, &net.core]);
+    assert!(first.detach_connection(&direct));
+    let built_on = latest_seq(&net.core);
+    net.sync();
+    net.write_body(b, "from first and b");
+    net.sync();
+    assert!(net.marks().is_empty(), "b had seen the first");
+
+    relay.set_base_wait_for_test(std::time::Duration::ZERO);
+    let _up = link(&net.core, &relay);
+    let _link = link(&relay, &second);
+    second.track_upstream_rejections();
+    pump(&[&second, &relay, &net.core]);
+    assert!(second.take_upstream_rejections().is_empty());
+    assert_eq!(second.pending_upload_count(), 0);
+    let marks = net.marks();
+    assert_eq!(marks.len(), 1, "marked once");
+    assert!(marks[0] > built_on + 1);
+    for db in [&net.core, &relay, &second] {
+        let query = db.prepare_query(&Query::from("docs")).unwrap();
+        let rows = block_on(db.all(&query, ReadOpts::default())).unwrap();
+        let sent = Value::Bytes(seal("from first and second"));
+        assert_eq!(rows[0].cell("body"), Some(sent));
+    }
+    assert_eq!(
+        second
+            .received_origin_for_test("docs", doc(), MAIN, "body", marks[0])
+            .unwrap(),
+        Some(CellOrigin::Pending(MAIN.to_vec(), marks[0]))
+    );
+}
+
 /// Alice edits the sealed body and the plain title offline, and comes back
 /// through a relay that lacks the doc: the relay passes the edit on as she
 /// sent it, so the authority marks it over b's and she gets that mark, as
@@ -1528,6 +1609,51 @@ fn an_offline_edit_through_a_relay_that_lacks_the_doc_is_marked_all_the_same() {
             drop(relay_sub);
         }
     }
+}
+
+/// SPEC 4 §4.6: Alice types on top of what the user just wrote in Bob's tab,
+/// behind the same relay. Bob's edit is merged with Carol's before the relay
+/// hears of Alice's. Alice never saw Carol's words, so hers is marked too,
+/// rather than counted as having removed them.
+#[test]
+fn an_edit_on_another_tab_s_is_marked_for_what_neither_saw() {
+    let mut net = Net::new();
+    let carol = net.join(0x52, "red");
+    let all = current_wire_features();
+    let relay = open(0x60, true);
+    let [alice, bob] = [0x61, 0x62].map(|node| open(node, true));
+    for db in [&relay, &alice, &bob] {
+        block_on(db.set_identity_claims(author(0x60), claims("red")));
+    }
+    link_with(&net.core, &relay, author(0x60), "red", (all, all));
+    for tab in [&alice, &bob] {
+        link_with(&relay, tab, author(0x60), "red", (all, all));
+    }
+    let _subs = [&alice, &bob].map(subscribe_doc);
+    let pump = |dbs: &[&Db]| {
+        for _ in 0..12 {
+            for db in dbs {
+                block_on(db.tick()).unwrap();
+            }
+        }
+    };
+    let write = |tab: &Db, text: &str| {
+        let body = BTreeMap::from([("body".to_owned(), Value::Bytes(seal(text)))]);
+        block_on(tab.update("docs", doc(), body, UpdateOptions::default())).unwrap();
+    };
+    pump(&[&alice, &bob, &relay, &net.core]);
+    net.write_body(carol, "seed carol");
+    net.sync_only(&[carol]);
+    write(&bob, "bob seed");
+    pump(&[&bob, &relay, &alice]);
+    write(&alice, "bob seed alice");
+    pump(&[&relay, &net.core]);
+    let bobs = latest_seq(&net.core);
+    assert_eq!(net.marks(), [bobs]);
+    pump(&[&alice, &bob, &relay, &net.core]);
+    let alices = latest_seq(&net.core);
+    assert!(alices > bobs);
+    assert_eq!(net.marks(), [bobs, alices]);
 }
 
 /// SPEC 8 §8.1.1: a link that did not negotiate the feature carries none of

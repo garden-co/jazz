@@ -12,6 +12,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
@@ -53,6 +54,20 @@ class CancellableWaitTest {
         override fun waitForSync(tier: String): Unit = waitForCancel()
 
         override fun insertAt(table: String, rowJson: String, tier: String): String = waitForCancel()
+
+        val ended = java.util.Collections.synchronizedList(ArrayList<String>())
+
+        /** Its upsert stages the row, then waits to read it back. */
+        override fun begin(): NativeTransaction = object : NativeTransaction {
+            override fun all(queryJson: String): String = "[]"
+            override fun one(queryJson: String): String? = null
+            override fun insert(table: String, rowJson: String): String = error("not used")
+            override fun update(table: String, id: String, patchJson: String) = error("not used")
+            override fun delete(table: String, id: String) = error("not used")
+            override fun upsert(table: String, id: String, rowJson: String): String = waitForCancel()
+            override fun commit(tier: String?) { ended += "commit" }
+            override fun rollback() { ended += "rollback" }
+        }
     }
 
     private suspend fun open(native: Native): Jazz {
@@ -102,6 +117,63 @@ class CancellableWaitTest {
             kotlinx.coroutines.withTimeoutOrNull(200) { jazz.insert(Items, ItemInsert("t", 1.0, ItemKind.C), WriteTier.Global) }
         }.exceptionOrNull()
         assertIs<JazzException.StillQueued>(orNull)
+    }
+
+    /** Inside a transaction the write is only staged, and the rollback discards it: nothing is still queued. */
+    @Test
+    fun a_staged_write_cut_short_in_a_transaction_is_a_plain_cancellation(): Unit = runBlocking {
+        val native = Waiting(queued = true)
+        val jazz = open(native)
+        val item = ItemInsert("t", 1.0, ItemKind.C)
+        val timedOut = runCatching {
+            withTimeout(200) { jazz.transaction(serializable = true) { it.upsert(Items, "a", item) } }
+        }.exceptionOrNull()
+        assertIs<TimeoutCancellationException>(timedOut)
+        assertEquals(listOf("rollback"), native.ended.toList())
+
+        var thrown: Throwable? = null
+        val caller = launch(Dispatchers.Default) {
+            try {
+                jazz.transaction(serializable = true) { it.upsert(Items, "a", item) }
+            } catch (e: Throwable) {
+                thrown = e
+                throw e
+            }
+        }
+        delay(200)
+        caller.cancel()
+        caller.join()
+        assertIs<CancellationException>(thrown)
+        assertEquals(listOf("rollback", "rollback"), native.ended.toList())
+        assertEquals(2, native.cancels)
+    }
+
+    /** A write of the app itself isn't part of the transaction around it: the rollback doesn't undo it. */
+    @Test
+    fun an_app_write_cut_short_inside_a_transaction_is_still_queued(): Unit = runBlocking {
+        val native = Waiting(queued = true)
+        val jazz = open(native)
+        val thrown = runCatching {
+            withTimeout(200) {
+                jazz.transaction(serializable = true) { jazz.insert(Items, ItemInsert("t", 1.0, ItemKind.C), WriteTier.Global) }
+            }
+        }.exceptionOrNull()
+        assertIs<JazzException.StillQueued>(thrown)
+        assertEquals(listOf("rollback"), native.ended.toList())
+    }
+
+    /** Nobody cancelled the caller: what the native core reports stands. */
+    @Test
+    fun a_staged_write_reported_queued_without_a_cancellation_says_so(): Unit = runBlocking {
+        val staged = object : NativeTransaction by Waiting().begin() {
+            override fun upsert(table: String, id: String, rowJson: String): String = throw JazzException.StillQueued("staged")
+        }
+        val jazz = open(object : Native by FakeNative() {
+            override fun begin(): NativeTransaction = staged
+        })
+        assertFailsWith<JazzException.StillQueued> {
+            jazz.transaction(serializable = true) { it.upsert(Items, "a", ItemInsert("t", 1.0, ItemKind.C)) }
+        }
     }
 
     @Test

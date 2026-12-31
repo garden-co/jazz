@@ -849,6 +849,40 @@ fn by_rank() -> Query {
     Query::from("todos").order_by("rank", OrderDirection::Asc)
 }
 
+/// Alice inserts two copies of the same task behind the first page.
+/// The server still sends only the one task she asked for.
+#[test]
+fn a_mergeable_page_over_branch_copies_keeps_the_requested_limit() {
+    let (server, client, shipped) = connected();
+    put(&server, &branch(1), 1, "first", 1);
+    put(&server, &branch(1), 2, "second", 2);
+    let open = OpenTransactionId::new();
+    block_on(client.begin_mergeable(open)).unwrap();
+    let tx = client.tx_ref(open);
+    for on in [branch(1), branch(2)] {
+        let cells = BTreeMap::from([
+            ("title".to_owned(), Value::String("later".to_owned())),
+            ("rank".to_owned(), Value::I32(3)),
+        ]);
+        let opts = InsertOptions {
+            row_id: Some(RowUuid::from_bytes([3; 16])),
+            target: ExactWriteTarget::Branch(on),
+            ..Default::default()
+        };
+        drive(&server, &client, tx.insert("todos", cells, opts)).unwrap();
+    }
+    let first = client.prepare_query(&by_rank().limit(1)).unwrap();
+    let rows = drive(
+        &server,
+        &client,
+        tx.all_prepared_at(&first, false, None, ReadTier::Remote),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].row_uuid(), RowUuid::from_bytes([1; 16]));
+    assert_eq!(*shipped.borrow(), 1);
+}
+
 /// Alice resumes her synced page between two branch copies of the same task.
 #[test]
 fn a_synced_cursor_distinguishes_branch_copies() {

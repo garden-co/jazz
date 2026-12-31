@@ -6,11 +6,16 @@ import {
 import { app } from "../fixtures/encrypted/jazz.generated.js";
 import type { jazzAppRequest } from "./testing-server-node.js";
 
-export type EncryptedTabCommand = { id: string } & (
-  | { action: "open"; appId: string; serverUrl: string }
-  | { action: "tasks"; projectId: string; insertTitle?: string }
-  | { action: "close" }
-);
+export type EncryptedTabCommand = { id: string } &
+  // Signed in with the backend, or as this device's guest.
+  (
+    | { action: "open"; appId?: string; serverUrl: string; guest?: boolean }
+    | { action: "createProject"; projectId: string }
+    | { action: "tasks"; projectId: string; insertTitle?: string }
+    | { action: "close" }
+    // Its page goes away without closing its session.
+    | { action: "crash" }
+  );
 
 declare module "vitest/browser" {
   interface BrowserCommands {
@@ -44,15 +49,29 @@ export async function runEncryptedTabCommand(input: EncryptedTabCommand): Promis
         scope: input.appId,
         serverUrl: input.serverUrl,
         fetch,
-        clearOnSignOut: true,
+        ...(input.guest ? { initial: "device" } : { clearOnSignOut: true }),
         localFirst: "now",
         client: async () => ({ createClient: createLocalFirstDb }),
         encryption: { app },
       } as never);
       session = opened;
-      if (opened.getSnapshot().status !== "ready") await opened.reauthenticate();
+      if (!input.guest && opened.getSnapshot().status !== "ready") await opened.reauthenticate();
       const status = await opened.getSnapshot().client!.db.encryption.ready({ timeoutMs: 20_000 });
       if (status !== "active") throw new Error(`The second tab's keys are ${status}`);
+      return;
+    }
+    case "createProject": {
+      const { account, client } = session!.getSnapshot();
+      const id = input.projectId;
+      const member = await client!.db.encryption.members.row(
+        { table: "projects", id },
+        account!.id,
+      );
+      const created = await client!.db.transaction((tx) => {
+        tx.insert(app.projects, { name: "shared project", ownerId: account!.id }, { id });
+        tx.insert(app.__e2ee_members, member);
+      });
+      await created.wait({ tier: "global" });
       return;
     }
     case "tasks": {
