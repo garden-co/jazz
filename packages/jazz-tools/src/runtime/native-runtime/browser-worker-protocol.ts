@@ -15,6 +15,9 @@ export class BrowserWorkerUnresponsiveError extends Error {
   override readonly name = "BrowserWorkerUnresponsiveError";
 }
 
+/** Certain, unlike silence: the worker this tab used is gone (see `BrowserSharedWorkerGreeting`). */
+export class BrowserWorkerReplacedError extends BrowserWorkerUnresponsiveError {}
+
 /**
  * Structured-clone-safe Error representation used across browser worker
  * MessagePorts. Error's own fields are not consistently enumerable or retained
@@ -545,7 +548,29 @@ export type BrowserDeleteStoreResponse =
   | { type: "delete-store-result"; outcome: "deleted" | "held" }
   | { type: "delete-store-error"; error: BrowserRelayError };
 
+/**
+ * What the worker says to every page port it gets, before anything else and
+ * unasked. WebKit may replace a shared worker whose page stays open (after
+ * another tab closed) without telling the page. Either sign is certain:
+ * - the new, empty worker mostly gets the page's port, and greets it again;
+ * - if it doesn't, the browser still lets go of the old worker's own lock,
+ *   which that worker holds, and names here, for as long as it lives.
+ */
+export type BrowserSharedWorkerGreeting =
+  | { type: "worker-connected" }
+  | { type: "worker-lock"; name: string };
+
+/** Calls `gone` once the worker that named this lock has ended, unless `signal` aborts first. */
+export function watchWorkerLock(name: string, signal: AbortSignal, gone: () => void): void {
+  globalThis.navigator?.locks
+    ?.request(name, { mode: "shared", signal }, () => {
+      if (!signal.aborted) gone();
+    })
+    .catch(() => undefined);
+}
+
 export type BrowserSharedWorkerConnectResponse =
+  | BrowserSharedWorkerGreeting
   | { type: "worker-alive" }
   | { type: "runtime-ready" }
   /** Admitted, store open, server dialled: waiting for `attach-runtime`. */
@@ -812,5 +837,6 @@ export type BrowserFollowerPortEvent =
    * or waits).
    */
   | { type: "closed-for-newer-build" }
+  | BrowserSharedWorkerGreeting
   | { type: "relay-trace"; entries: BrowserRelayTrace[] }
   | { type: "error"; error: BrowserRelayError };

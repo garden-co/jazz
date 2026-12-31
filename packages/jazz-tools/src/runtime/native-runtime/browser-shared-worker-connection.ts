@@ -12,7 +12,9 @@ import {
   BrowserWorkerUnresponsiveError,
   deserializeBrowserRelayError,
   type BrowserSharedWorkerConnectRequest,
+  watchWorkerLock,
   type BrowserSharedWorkerConnectResponse,
+  type BrowserSharedWorkerGreeting,
   type BrowserSharedWorkerAttachRequest,
   type BrowserSharedWorkerBootstrapCancelRequest,
   type BrowserSharedWorkerBootstrapLivenessRequest,
@@ -161,6 +163,10 @@ const FOREGROUND_NODE_LEASE_ADMISSION_TIMEOUT_MS = 10_000;
 // first request, as a slow device may still be opening the store for it.
 const FOREGROUND_NODE_LEASE_ASK_AGAIN_MS = [3_000, 6_000];
 const MAX_SHARED_WORKER_GENERATION_ATTEMPTS = 8;
+/** Once the worker this page knew has ended, ask again after this long, then twice as long, and so on. */
+const RUNTIME_ASK_AGAIN_MS = 1_000;
+/** The lock of the last worker this page heard from, by the worker's name. */
+const knownWorkerLocks = new Map<string, string>();
 const MAX_FOREGROUND_NODE_LEASE_BUSY_ATTEMPTS = 8;
 const FOREGROUND_NODE_LEASE_RETRY_INITIAL_DELAY_MS = 25;
 const FOREGROUND_NODE_LEASE_RETRY_MAX_DELAY_MS = 250;
@@ -286,6 +292,9 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
   private finishWaiter: { resolve: () => void; reject: (error: Error) => void } | null = null;
   private listeningForFinish = false;
   private terminalRequestSent = false;
+  private workerReplaced = false;
+  private workerLock: string | undefined;
+  private readonly workerWatch = new AbortController();
 
   private constructor(
     readonly node: Uint8Array,
@@ -345,7 +354,12 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
             answered,
           ),
         );
-        if (outcome.type === "ready") return outcome.lease;
+        if (outcome.type === "ready") {
+          const { workerLock } = outcome.lease;
+          if (workerLock)
+            knownWorkerLocks.set(`${workerName}:generation-${generation}`, workerLock);
+          return outcome.lease;
+        }
         if (outcome.type === "worker-closing") {
           // Only an explicitly terminating realm sends this receipt. Idle
           // close is still cancelable by its bootstrap reservation and never
@@ -427,6 +441,7 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     const port = worker.port;
     return new Promise<ForegroundNodeLeaseAttemptOutcome>((resolve, reject) => {
       let cancellationRequested = false;
+      let workerLock: string | undefined;
       let publicResultSettled = false;
       let leaseRequested = false;
       let cleanupRetained = false;
@@ -479,8 +494,16 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
         port.removeEventListener("message", onMessage);
         port.removeEventListener("messageerror", onMessageError);
       };
-      const onMessage = (event: MessageEvent<BrowserForegroundNodeLeaseAcquireResponse>) => {
+      const onMessage = (
+        event: MessageEvent<
+          BrowserForegroundNodeLeaseAcquireResponse | BrowserSharedWorkerGreeting
+        >,
+      ) => {
         const message = event.data;
+        if (message?.type === "worker-lock") {
+          workerLock = message.name;
+          return;
+        }
         if (message?.type === "foreground-node-lease-worker-alive") {
           if (message.attemptId !== attemptId || cancellationRequested) return;
           leaseRequested = true;
@@ -539,6 +562,8 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
         );
         lease.worker = worker;
         lease.port = port;
+        lease.workerLock = workerLock;
+        port.addEventListener("message", lease.onGreeting);
         publicResultSettled = true;
         resolve({ type: "ready", lease });
       };
@@ -624,6 +649,10 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     if (this.closed)
       return Promise.reject(new Error("Shared browser foreground lease is already closed"));
     if (this.finishPromise) return this.finishPromise;
+    if (this.workerReplaced) {
+      this.closeFinishPort();
+      return Promise.resolve();
+    }
     const port = this.port;
     if (!port)
       return Promise.reject(new Error("Shared browser foreground lease port is unavailable"));
@@ -631,6 +660,9 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     this.finishPromise = new Promise<void>((resolve, reject) => {
       this.finishWaiter = { resolve, reject };
     });
+    // Not before: a lock this page asks for keeps it out of the back/forward cache.
+    if (this.workerLock)
+      watchWorkerLock(this.workerLock, this.workerWatch.signal, () => this.releaseWithWorker());
     this.terminalRequestSent = true;
     try {
       port.postMessage(message);
@@ -645,6 +677,22 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     this.listeningForFinish = true;
     this.port?.addEventListener("message", this.onFinishResult);
     this.port?.addEventListener("messageerror", this.onFinishError);
+  }
+
+  private readonly onGreeting = (event: MessageEvent<BrowserSharedWorkerGreeting>) => {
+    if (event.data?.type === "worker-lock") this.workerLock = event.data.name;
+    if (event.data?.type === "worker-connected") this.releaseWithWorker();
+  };
+
+  /**
+   * The browser replaced the worker that issued this lease: nobody is left to
+   * take it back, and a lease that is never returned isn't issued again.
+   */
+  private releaseWithWorker(): void {
+    this.workerReplaced = true;
+    if (!this.finishWaiter) return;
+    this.finishWaiter.resolve();
+    this.closeFinishPort();
   }
 
   private readonly onFinishResult = (event: MessageEvent<BrowserForegroundNodeLeasePortEvent>) => {
@@ -664,6 +712,8 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
   private closeFinishPort(): void {
     this.finishWaiter = null;
     this.closed = true;
+    this.workerWatch.abort();
+    this.port?.removeEventListener("message", this.onGreeting);
     this.port?.removeEventListener("message", this.onFinishResult);
     this.port?.removeEventListener("messageerror", this.onFinishError);
     this.worker?.port.close();
@@ -809,6 +859,10 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
         generationName,
         createWorker,
         livenessLock,
+        // The last request waits out the whole startup budget.
+        attempt + 1 < MAX_SHARED_WORKER_GENERATION_ATTEMPTS
+          ? RUNTIME_ASK_AGAIN_MS * 2 ** attempt
+          : null,
       );
       if (outcome.error) throw outcome.error;
       if (this.closed) return;
@@ -817,6 +871,8 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
         if (livenessLock && this.worker) this.announceLivenessLock(livenessLock, this.worker.port);
         return;
       }
+      // The worker that replaced it has the same name: ask that one.
+      if (outcome.askAgain) continue;
       generation = advanceWorkerGeneration(workerName, generation);
     }
     throw new Error("Shared browser runtime did not answer after its previous realm closed");
@@ -828,8 +884,9 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
     fingerprint: string,
     workerName: string,
     createWorker: (name: string) => SharedWorker,
-    livenessLock?: { name: string; granted: Promise<void> },
-  ): Promise<{ connected: boolean; error?: Error }> {
+    livenessLock: { name: string; granted: Promise<void> } | undefined,
+    askAgainMs: number | null,
+  ): Promise<{ connected: boolean; askAgain?: true; error?: Error }> {
     // A runtime still being made attaches once it exists (see the constructor).
     const deferred = runtime instanceof Promise ? runtime : null;
     let attached: NativeRuntimeAdapter | null = deferred ? null : (runtime as NativeRuntimeAdapter);
@@ -837,8 +894,18 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
     this.worker = worker;
     const port = worker.port;
     port.start();
-    return new Promise<{ connected: boolean; error?: Error }>((resolve) => {
+    return new Promise<{ connected: boolean; askAgain?: true; error?: Error }>((resolve) => {
       let settled = false;
+      let greeted = false;
+      let workerLock: string | undefined;
+      const workerWatch = new AbortController();
+      // The browser replaced the worker: nobody is left to answer.
+      const replaced = () => {
+        cleanup();
+        port.close();
+        if (this.worker === worker) this.worker = null;
+        settle({ connected: false, askAgain: true });
+      };
       let cancelled = false;
       let closingLatePeer = false;
       let lastTick = Date.now();
@@ -848,14 +915,14 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
       let deadline = lastTick + RUNTIME_STARTUP_TIMEOUT_MS;
       let suspended = typeof document !== "undefined" && document.hidden;
       let bootstrapTimer: ReturnType<typeof setTimeout> | undefined;
-      const settle = (outcome: { connected: boolean; error?: Error }) => {
+      const settle = (outcome: { connected: boolean; askAgain?: true; error?: Error }) => {
         if (settled) return;
         settled = true;
         stopClock();
         if (this.cancelBootstrap === cancelForShutdown) this.cancelBootstrap = null;
         resolve(outcome);
       };
-      const cancel = (outcome: { connected: boolean; error?: Error }) => {
+      const cancel = (outcome: { connected: boolean; askAgain?: true; error?: Error }) => {
         if (settled) return;
         cancelled = true;
         settle(outcome);
@@ -907,7 +974,20 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
           Math.min(RUNTIME_STARTUP_CLOCK_INTERVAL_MS, deadline - now),
         );
       };
+      // WebKit can lose the request, port and all, with a worker it is just
+      // replacing. If the new one is merely slow, it drops the first request.
+      let askAgainTimer: ReturnType<typeof setTimeout> | undefined;
+      const known = knownWorkerLocks.get(workerName);
+      if (known && askAgainMs !== null)
+        watchWorkerLock(known, workerWatch.signal, () => {
+          if (greeted) return;
+          askAgainTimer = setTimeout(
+            () => cancel({ connected: false, askAgain: true }),
+            askAgainMs,
+          );
+        });
       const stopClock = () => {
+        clearTimeout(askAgainTimer);
         clearTimeout(bootstrapTimer);
         bootstrapTimer = undefined;
         if (typeof document !== "undefined")
@@ -917,6 +997,18 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
       const onMessage = (
         event: MessageEvent<BrowserSharedWorkerConnectResponse | BrowserFollowerPortEvent>,
       ) => {
+        if (event.data?.type === "worker-connected") {
+          clearTimeout(askAgainTimer);
+          if (greeted) replaced();
+          greeted = true;
+          return;
+        }
+        if (event.data?.type === "worker-lock") {
+          workerLock = event.data.name;
+          knownWorkerLocks.set(workerName, workerLock);
+          watchWorkerLock(workerLock, workerWatch.signal, replaced);
+          return;
+        }
         if (cancelled) {
           if (event.data?.type === "runtime-ready") {
             if (closingLatePeer) return;
@@ -1012,6 +1104,7 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
           },
           options.logLevel === "trace",
         );
+        if (workerLock) connection.watchWorker(workerLock);
         this.connection = connection;
         void connection.ready().then(
           () => settle({ connected: true }),
@@ -1036,6 +1129,7 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
         });
       };
       const cleanup = () => {
+        workerWatch.abort();
         stopClock();
         stopWatchingStart();
         port.removeEventListener("message", onMessage);

@@ -188,30 +188,31 @@ function runtimeBootstrapFixture(aliveDelayMs = 0, runtimeStillMade?: Promise<ne
     reportRemoteMutationError: vi.fn(),
     flushLocalSettlements: async () => undefined,
   } as never;
-  const connection = new SharedBrowserWorkerConnection(
-    runtimeStillMade ? runtimeStillMade.then(() => runtime) : runtime,
-    {
-      schema: {},
-      dbName: "runtime-budget-controls",
-      author: new Uint8Array(16),
-      initialSyncFlushEvery: 1,
-      appId: "app",
-      storageOwner: "owner",
-      authSessionKey: "scope",
-      authJson: "{}",
-      sessionClaims: {},
-    },
-    "runtime-fingerprint",
-    {
-      onAuthFailure: vi.fn(),
-      onAuthRestored: vi.fn(),
-      onExplicitOfflineChange: vi.fn(),
-      onFailure: vi.fn(),
-      onStorageReset: vi.fn(),
-      onStorageInvalidated: vi.fn(),
-    },
-  );
-  return { connection, port, sent };
+  const connectAnother = () =>
+    new SharedBrowserWorkerConnection(
+      runtimeStillMade ? runtimeStillMade.then(() => runtime) : runtime,
+      {
+        schema: {},
+        dbName: "runtime-budget-controls",
+        author: new Uint8Array(16),
+        initialSyncFlushEvery: 1,
+        appId: "app",
+        storageOwner: "owner",
+        authSessionKey: "scope",
+        authJson: "{}",
+        sessionClaims: {},
+      },
+      "runtime-fingerprint",
+      {
+        onAuthFailure: vi.fn(),
+        onAuthRestored: vi.fn(),
+        onExplicitOfflineChange: vi.fn(),
+        onFailure: vi.fn(),
+        onStorageReset: vi.fn(),
+        onStorageInvalidated: vi.fn(),
+      },
+    );
+  return { connection: connectAnother(), connectAnother, port, sent };
 }
 
 class InspectorPort {
@@ -256,6 +257,21 @@ describe("browser foreground lease terminal abandonment", () => {
     );
     return { lease, port, sent, close };
   }
+
+  it("returns a lease at once when the browser replaced the worker that issued it", async () => {
+    const before = await acquireLease();
+    before.port.emit({ type: "worker-connected" });
+    await expect(before.lease.returnWithHighWater(42n)).resolves.toBeUndefined();
+    expect(before.sent).not.toContain("return-foreground-node-lease");
+    expect(before.close).toHaveBeenCalledTimes(1);
+
+    const during = await acquireLease();
+    const returned = during.lease.returnWithHighWater(42n);
+    expect(during.sent).toContain("return-foreground-node-lease");
+    during.port.emit({ type: "worker-connected" });
+    await expect(returned).resolves.toBeUndefined();
+    expect(during.close).toHaveBeenCalledTimes(1);
+  });
 
   it.each(["before finish", "during retirement"] as const)(
     "rejects local finish %s without awaiting a retirement receipt",
@@ -1065,6 +1081,45 @@ describe("browser SharedWorker realm identity", () => {
     expect(outcome).toBe("failed");
     port.emit({ type: "runtime-bootstrap-cancelled" });
     await connection.shutdown();
+  });
+
+  it("asks the new worker when the browser replaced the one it was connecting to", async () => {
+    const { connection, port, sent } = runtimeBootstrapFixture();
+    const asked = () => sent.filter((message) => message.type === "connect-runtime").length;
+    port.emit({ type: "worker-connected" });
+    expect(asked()).toBe(1);
+    port.emit({ type: "worker-connected" });
+    await vi.waitFor(() => expect(asked()).toBe(2));
+    port.emit({ type: "worker-connected" });
+    port.emit({ type: "runtime-ready" });
+    await expect(connection.ready()).resolves.toBeUndefined();
+    expect(asked()).toBe(2);
+  });
+
+  it("asks again, and once more, when the worker it knew ended before any answer", async () => {
+    const { port, sent, connection, connectAnother } = runtimeBootstrapFixture();
+    const name = `test-worker-lock-${crypto.randomUUID()}`;
+    let end!: () => void;
+    const ended = new Promise<void>((resolve) => (end = resolve));
+    await new Promise<void>((resolve) => {
+      void navigator.locks.request(name, () => {
+        resolve();
+        return ended;
+      });
+    });
+    port.emit({ type: "worker-connected" });
+    port.emit({ type: "worker-lock", name });
+    port.emit({ type: "runtime-ready" });
+    await connection.ready();
+    const asked = () => sent.filter((message) => message.type === "connect-runtime").length;
+    const second = connectAnother();
+    expect(asked()).toBe(2);
+    end();
+    await vi.waitFor(() => expect(asked()).toBe(4), { timeout: 5_000 });
+    port.emit({ type: "worker-connected" });
+    port.emit({ type: "runtime-ready" });
+    await expect(second.ready()).resolves.toBeUndefined();
+    expect(asked()).toBe(4);
   });
 
   it("moves a runtime bootstrap out of an inspector-terminating realm", async () => {

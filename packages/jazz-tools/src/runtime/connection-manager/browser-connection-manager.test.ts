@@ -5,6 +5,7 @@ import { NativeRuntimeAdapter } from "../native-runtime/native-runtime-adapter.j
 import {
   BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN,
   BROWSER_STORE_HELD_BY_ANOTHER_BUILD,
+  BrowserWorkerReplacedError,
   BrowserWorkerUnresponsiveError,
 } from "../native-runtime/browser-worker-protocol.js";
 import type { BrowserWorkerConnection, BrowserWorkerConnectionContext } from "../runtime-source.js";
@@ -158,6 +159,63 @@ async function leasedManagerFixture(admissionError?: Error, inspectorAttachment 
 }
 
 describe("BrowserConnectionManager automatic worker recovery", () => {
+  it("joins the new worker at once when the browser replaced it, and nothing asked meanwhile fails", async () => {
+    const fixture = await leasedManagerFixture();
+    const old = deferred();
+    const asked = [fixture.connection.waitForServerConnection, fixture.connection.reconnect];
+    for (const ask of asked) vi.mocked(ask).mockImplementationOnce(() => old.promise);
+    const before = [fixture.manager.ensureReady("server"), fixture.manager.waitForPendingWrites()];
+    await vi.waitFor(() => expect(asked[0]).toHaveBeenCalledTimes(1));
+    // Last: readiness for the server waits for it.
+    before.push(fixture.manager.reconnect());
+    await vi.waitFor(() => {
+      for (const ask of asked) expect(ask).toHaveBeenCalledTimes(1);
+    });
+    const admission = deferred();
+    vi.mocked(fixture.connection.ready).mockImplementation(() => admission.promise);
+
+    const replaced = new BrowserWorkerReplacedError("replaced");
+    fixture.fail(replaced);
+    old.reject(replaced);
+    expect(fixture.createConnection).toHaveBeenCalledTimes(2);
+    const during = fixture.manager.ensureReady("runtime");
+    admission.resolve();
+    await Promise.all([...before, during]);
+    for (const ask of asked) expect(ask).toHaveBeenCalledTimes(2);
+    expect(fixture.createConnection).toHaveBeenCalledTimes(2);
+
+    fixture.allowFinish();
+    fixture.host.phase = "closing";
+    await fixture.manager.shutdown();
+  });
+
+  it("stops joining new workers at once when they keep ending, and says so", async () => {
+    vi.useFakeTimers();
+    const fixture = await leasedManagerFixture();
+    const limit = BrowserConnectionManager.REPLACEMENTS_A_MINUTE;
+    const replaced = new BrowserWorkerReplacedError("replaced");
+    try {
+      for (let count = 0; count < limit; count += 1) {
+        fixture.fail(replaced);
+        await fixture.manager.ensureReady("runtime");
+      }
+      expect(fixture.createConnection).toHaveBeenCalledTimes(1 + limit);
+
+      fixture.fail(replaced);
+      await expect(fixture.manager.ensureReady("runtime")).rejects.toBe(replaced);
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(fixture.createConnection).toHaveBeenCalledTimes(1 + limit);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(fixture.createConnection).toHaveBeenCalledTimes(2 + limit);
+      await fixture.manager.ensureReady("runtime");
+    } finally {
+      fixture.allowFinish();
+      fixture.host.phase = "closing";
+      await fixture.manager.shutdown().catch(() => undefined);
+      vi.useRealTimers();
+    }
+  });
+
   it("releases the predecessor lease when shutdown starts before replacement readiness", async () => {
     vi.useFakeTimers();
     const fixture = await leasedManagerFixture();

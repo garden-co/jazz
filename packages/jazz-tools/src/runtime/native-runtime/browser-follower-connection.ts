@@ -5,8 +5,10 @@ import type {
 } from "../runtime-source.js";
 import { BrowserWorkerTransportPump, transferableFrames } from "./browser-worker-transport.js";
 import {
+  BrowserWorkerReplacedError,
   BrowserWorkerUnresponsiveError,
   deserializeBrowserRelayError,
+  watchWorkerLock,
   type BrowserFollowerPortEvent,
   type BrowserFollowerPortRequest,
   type BrowserWorkerLinkFate,
@@ -78,6 +80,7 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
   private inspectorAttachmentPhysicalDbName: string | null = null;
   private peerAuthority?: { node: Uint8Array; epoch: bigint; features: number };
   private workerRealmId?: string;
+  private readonly workerWatch = new AbortController();
   private readonly pending = new Map<number, PendingRequest>();
   private nextRequestId = 1;
   private closed = false;
@@ -523,6 +526,15 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
       );
       return;
     }
+    if (message.type === "worker-connected") {
+      // The first greeting came before this follower existed.
+      this.workerReplaced();
+      return;
+    }
+    if (message.type === "worker-lock") {
+      this.watchWorker(message.name);
+      return;
+    }
     if (message.type === "storage-invalidated") {
       this.callbacks.onStorageInvalidated?.();
       this.dispose(new Error("IndexedDB storage was externally invalidated"));
@@ -599,6 +611,23 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
     return this.workerRealmId;
   }
 
+  /** Notice at once when the worker that holds this lock is gone. */
+  watchWorker(lock: string): void {
+    if (!this.closed) watchWorkerLock(lock, this.workerWatch.signal, () => this.workerReplaced());
+  }
+
+  /**
+   * As after a worker failure: the manager connects again and replays what
+   * isn't confirmed, now rather than when the next probe goes unanswered.
+   */
+  private workerReplaced(): void {
+    this.fail(
+      new BrowserWorkerReplacedError(
+        "The browser replaced this tab's shared worker. Pending operation outcomes are unknown; operations were not retried.",
+      ),
+    );
+  }
+
   private fail(error: Error): void {
     if (this.failed || this.closed) return;
     this.failed = error;
@@ -619,6 +648,7 @@ export class MessagePortBrowserFollowerConnection implements BrowserFollowerConn
   private dispose(error: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.workerWatch.abort();
     this.clearWatchdog();
     globalThis.removeEventListener?.("pageshow", this.onResume);
     globalThis.document?.removeEventListener("visibilitychange", this.onVisibilityChange);

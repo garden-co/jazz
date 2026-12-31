@@ -14,7 +14,10 @@ import type { RemoteLinkState } from "../remote-link-state.js";
 import { CONNECTED, CONNECTING, offlineLink, type LinkStatus } from "../sync-status.js";
 import { reloadAfterStorageInvalidation } from "../browser-storage-invalidation.js";
 import { runCleanupSteps } from "../run-cleanup-steps.js";
-import { BrowserWorkerUnresponsiveError } from "../native-runtime/browser-worker-protocol.js";
+import {
+  BrowserWorkerReplacedError,
+  BrowserWorkerUnresponsiveError,
+} from "../native-runtime/browser-worker-protocol.js";
 import { StoreHeldByAnotherTabError } from "../store-held-by-another-tab-error.js";
 import {
   ConnectionManager,
@@ -386,6 +389,19 @@ export class BrowserConnectionManager extends ConnectionManager {
     // shuts it down itself.
     if (!refused && !connection.canRetryInitialConfigurationAdmission?.())
       void connection.shutdown().catch(() => undefined);
+    if (error instanceof BrowserWorkerReplacedError && this.mayRecover(connection)) {
+      const now = Date.now();
+      this.replacements = [...this.replacements.filter((at) => now - at < 60_000), now];
+      if (this.replacements.length <= BrowserConnectionManager.REPLACEMENTS_A_MINUTE) {
+        // The new worker is there already: join it now, so that what this tab
+        // is asked meanwhile waits for it instead of failing.
+        this.reopenFailedFollower();
+        return;
+      }
+      // Its workers keep ending: something is wrong with them. Say so to what
+      // this tab is asked, and try again now and then.
+      this.workerRecoveryDelayMs = 30_000;
+    }
     if (recoversByItself(error) || refused) this.scheduleWorkerRecovery(connection);
   }
 
@@ -395,6 +411,11 @@ export class BrowserConnectionManager extends ConnectionManager {
    * worker as soon as the browser drops the page.
    */
   static readonly HELD_BY_ANOTHER_TAB_PATIENCE_MS = 30_000;
+
+  /** Each time one of its tabs closes, WebKit may replace the worker. More than that is a fault. */
+  static readonly REPLACEMENTS_A_MINUTE = 20;
+  /** When this tab's worker was replaced within the last minute. */
+  private replacements: number[] = [];
 
   private startHeldPatience(): void {
     if (this.heldPatienceTimer !== null || this.heldTooLong) return;
@@ -504,17 +525,19 @@ export class BrowserConnectionManager extends ConnectionManager {
     for (const check of [...this.replacementWaiters]) check();
   }
 
-  private scheduleWorkerRecovery(failed: BrowserWorkerConnection): void {
-    if (
-      this.workerRecoveryTimer !== null ||
+  private mayRecover(failed: BrowserWorkerConnection): boolean {
+    return !(
       this.shutdownStarted ||
       this.dbClosing ||
       this.storageReset ||
       // A tab the inspector attached recovers only on an explicit call, but
       // waiting for another tab's sign-in is no failure of its own.
       (this.connectionScope?.inspectorAttachment && !this.admissionRefused(failed))
-    )
-      return;
+    );
+  }
+
+  private scheduleWorkerRecovery(failed: BrowserWorkerConnection): void {
+    if (this.workerRecoveryTimer !== null || !this.mayRecover(failed)) return;
     const delay = this.workerRecoveryDelayMs;
     this.workerRecoveryDelayMs = Math.min(delay * 2, 30_000);
     this.workerRecoveryTimer = setTimeout(() => {
@@ -549,6 +572,15 @@ export class BrowserConnectionManager extends ConnectionManager {
   private clearWorkerRecoveryTimer(): void {
     if (this.workerRecoveryTimer !== null) clearTimeout(this.workerRecoveryTimer);
     this.workerRecoveryTimer = null;
+  }
+
+  /** Whether `error` ended `connection` and this tab already joins the worker that replaced its own. */
+  private joinsNewWorker(connection: BrowserWorkerConnection | null, error: unknown): boolean {
+    return (
+      error instanceof BrowserWorkerReplacedError &&
+      this.connection !== null &&
+      this.connection !== connection
+    );
   }
 
   async ensureReady(requirement: ConnectionRequirement, signal?: AbortSignal): Promise<void> {
@@ -586,6 +618,10 @@ export class BrowserConnectionManager extends ConnectionManager {
           connection = this.connection ?? (await this.configurationAdmissionRetry);
           continue;
         }
+        if (this.joinsNewWorker(connection, error)) {
+          connection = this.connection;
+          continue;
+        }
         if (
           connection === this.connection &&
           connection?.canRetryInitialConfigurationAdmission?.()
@@ -609,7 +645,15 @@ export class BrowserConnectionManager extends ConnectionManager {
       }
     }
     if (this.host.config.serverUrl && requirement === "server") {
-      await this.connection?.waitForServerConnection();
+      for (;;) {
+        const asked = this.connection;
+        try {
+          await asked?.waitForServerConnection();
+          break;
+        } catch (error) {
+          if (!this.joinsNewWorker(asked, error)) throw error;
+        }
+      }
     }
   }
 
@@ -737,7 +781,7 @@ export class BrowserConnectionManager extends ConnectionManager {
     try {
       await toggle();
     } catch (error) {
-      if (!this.workerIsGone()) throw error;
+      if (!(error instanceof BrowserWorkerReplacedError) && !this.workerIsGone()) throw error;
       this.keepCall(call);
       this.reopenFailedFollower();
       await toggle();
