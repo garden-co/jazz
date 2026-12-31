@@ -4321,6 +4321,203 @@ fn a_tabs_branch_lists_sent_whole_match_the_servers() {
     branch_lists_come_back_whole(true, delete_main_copy);
 }
 
+/// When a table got its branch column.
+#[derive(Clone, Copy, PartialEq)]
+enum Branches {
+    Never,
+    FromTheStart,
+    InALaterVersion,
+}
+
+/// Alice lists 20 documents: those of the main branch, and those of a draft
+/// over it, if the table has branches. While she is away one is deleted, more
+/// than 5,000 other rows of the table are written and, with `restart`, the
+/// server is started again from its file. Her lists then match the server's.
+/// With `tab`, she reads in a tab that stays connected to her device. Returns
+/// how many rows the server sent.
+fn documents_return_past_the_limit(branches: Branches, restart: bool, tab: bool) -> usize {
+    use jazz::db::{DeleteOptions, ExactWriteTarget, InsertOptions, WriteTarget};
+    use jazz::protocol::{BranchSelector, BranchViewBase, LensOp, MigrationLens, TableLens};
+
+    let public = |branched| {
+        let table = TableSchemaBuilder::new("documents").column("title", ColumnType::Text);
+        let table = match branched {
+            true => table
+                .column_with_default(
+                    "branch",
+                    ColumnType::Text,
+                    jazz::tools::Value::Text("main".into()),
+                )
+                .branch_by("branch"),
+            false => table,
+        };
+        let table = table.policies(allow_all_policies());
+        SchemaBuilder::new().table(table).build()
+    };
+    let schema = |branched| compile_schema(&public(branched));
+    let branched = branches != Branches::Never;
+    let config = |node, author, schema| {
+        let node = NodeUuid::from_bytes([node; 16]);
+        DbConfig::new(schema, DbIdentity { node, author })
+    };
+    // The later version's migration: the documents so far are main's.
+    let added = || {
+        let (first, later) = (schema(false), schema(true));
+        let documents = TableLens {
+            source_table: "documents".into(),
+            target_table: "documents".into(),
+            ops: vec![LensOp::AddColumn {
+                column: "branch".into(),
+                default: Value::String("main".into()),
+            }],
+        };
+        MigrationLens::new(first.version_id(), later.version_id(), vec![documents]).unwrap()
+    };
+    let later = branches == Branches::InALaterVersion;
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        let first = schema(branches == Branches::FromTheStart);
+        let config = config(0, AuthorSubject::SYSTEM, first);
+        let path = dir.path().join("server.sqlite");
+        let server = block_on(Db::open_at(config, &path, Default::default())).unwrap();
+        block_on(server.set_authority()).unwrap();
+        server
+    };
+    let branch = |name: &str| BranchSelector::new([("branch", Value::String(name.into()))]);
+    let base = || Some(BranchViewBase::Current(branch("main")));
+    let views = || match branched {
+        true => vec![
+            ReadOpts::default().branch_view(branch("main"), None),
+            ReadOpts::default().branch_view(branch("draft"), base()),
+        ],
+        false => vec![ReadOpts::default()],
+    };
+
+    let mut server = start();
+    if later {
+        block_on(server.admit_schema_with_lenses(schema(true), &[added()])).unwrap();
+    }
+    let app = block_on(server.register_schema_view(schema(branched))).unwrap();
+    let write = |n, title: &str| {
+        let options = InsertOptions {
+            row_id: Some(id(3, n)),
+            target: match branched {
+                true => ExactWriteTarget::Branch(branch("main")),
+                false => ExactWriteTarget::Root,
+            },
+            ..Default::default()
+        };
+        let values = cells(&[("title", Value::String(title.into()))]);
+        block_on(app.insert("documents", values, options)).unwrap();
+    };
+    for n in 0..20 {
+        write(n, "hers");
+    }
+
+    let open = |node| {
+        let config = config(node, alice(), schema(branched));
+        let config = match later {
+            true => config.with_migrations(vec![schema(false)], vec![added()]),
+            false => config,
+        };
+        block_on(Db::open(config)).unwrap()
+    };
+    let device = open(1);
+    let connect = |server: &Db| {
+        let bundle = block_on(server.publish_bundle(&public(branched))).unwrap();
+        let (client_side, server_side, shipped) = pipe();
+        let upstream = block_on(device.connect_upstream(client_side));
+        let accepted = server.accept_pinned_subscriber(server_side, alice(), None, Some(bundle));
+        block_on(accepted).unwrap();
+        (upstream, shipped)
+    };
+    let (upstream, _) = connect(&server);
+    let tab = tab.then(|| {
+        let tab = open(4);
+        block_on(tab.set_non_durable_client());
+        let _ = reconnect(&device, &tab);
+        tab
+    });
+    let client = tab.as_ref().unwrap_or(&device);
+    let query = Query::from("documents").filter(eq(col("title"), lit("hers")));
+    let documents = client.prepare_query(&query).unwrap();
+    let subscribe = |view| block_on(client.subscribe(&documents, view)).unwrap();
+    let _streams: Vec<_> = views().into_iter().map(subscribe).collect();
+    settle_through(&server, &device, tab.as_ref());
+    let listed = |view: ReadOpts| {
+        let tier = ReadTier::LocalOnly;
+        let rows = block_on(client.all(&documents, ReadOpts { tier, ..view })).unwrap();
+        let mut rows: Vec<_> = rows.iter().map(|row| row.row_uuid()).collect();
+        rows.sort();
+        rows
+    };
+    let all: Vec<_> = (0..20).map(|n| id(3, n)).collect();
+    for view in views() {
+        assert_eq!(listed(view), all);
+    }
+    assert!(device.detach_connection(&upstream));
+
+    let target = match branched {
+        true => WriteTarget::BranchView {
+            head: branch("main"),
+            base: None,
+        },
+        false => WriteTarget::Root,
+    };
+    let options = DeleteOptions {
+        target,
+        ..Default::default()
+    };
+    block_on(app.delete("documents", id(3, 0), options)).unwrap();
+    for n in 0..5_000 {
+        write(100 + n, "other");
+    }
+    drop(app);
+    if restart {
+        block_on(server.close()).unwrap();
+        drop(server);
+        server = start();
+    }
+
+    let (_upstream, shipped) = connect(&server);
+    settle_through(&server, &device, tab.as_ref());
+    for view in views() {
+        assert_eq!(listed(view), all[1..]);
+    }
+    *shipped.borrow()
+}
+
+/// Lists over branches are sent what changed in them, here one deletion.
+#[test]
+fn branch_lists_past_the_limit_are_sent_their_changes() {
+    for restart in [false, true] {
+        for tab in [false, true] {
+            let sent = documents_return_past_the_limit(Branches::FromTheStart, restart, tab);
+            assert_eq!(sent, 1, "restart {restart}, tab {tab}");
+        }
+    }
+}
+
+/// So are lists over a table a later version of the app gave branches.
+#[test]
+fn later_branch_lists_past_the_limit_are_sent_their_changes() {
+    for restart in [false, true] {
+        for tab in [false, true] {
+            let sent = documents_return_past_the_limit(Branches::InALaterVersion, restart, tab);
+            assert_eq!(sent, 1, "restart {restart}, tab {tab}");
+        }
+    }
+}
+
+/// A list over a table without branches is sent whole.
+#[test]
+fn a_plain_list_past_the_limit_is_sent_whole_by_a_restarted_server() {
+    for restart in [false, true] {
+        let sent = documents_return_past_the_limit(Branches::Never, restart, false);
+        assert_eq!(sent, 19, "restart {restart}");
+    }
+}
+
 /// Alice's tab lists her room's messages. It comes back to a relay that has
 /// none of them and no server yet: the list stays as it was, and keeps the
 /// messages the server has once the relay reaches it.
