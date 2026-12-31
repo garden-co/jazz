@@ -95,6 +95,12 @@ const RELATION_LABEL_COLUMN_PRIORITY = [
 
 const PAGE_SIZE_OPTIONS = [10, 25, 50] as const;
 const DEFAULT_PAGE_SIZE = 25;
+// The overlay's own client has none of the page's encryption, and a database
+// refuses to open an app that declares it without: no table opens, encrypted or not.
+const ENCRYPTED_APP_IN_OVERLAY =
+  "This app has encrypted columns, so the Inspector can't show its rows inside the page, " +
+  "not even those of tables without encrypted columns. To browse the tables without encrypted " +
+  "columns, open your backend's Inspector page, by default at /jazz/inspect/.";
 const EMPTY_ROWS: DynamicTableRow[] = [];
 const CELL_UPDATE_ANIMATION_MS = 1_200;
 const ROW_ADDED_ANIMATION_MS = 2_000;
@@ -1457,7 +1463,10 @@ export function TableDataGrid() {
         <div className={styles.gridFrame}>
           {queryError ? (
             <div className={styles.emptyState} role="alert">
-              Could not load rows: {queryError.message}
+              {runtime === "overlay" &&
+              queryError.message.includes("declares end-to-end encryption")
+                ? ENCRYPTED_APP_IN_OVERLAY
+                : `Could not load rows: ${queryError.message}`}
             </div>
           ) : isInitialLoading ? (
             <GridSkeleton />
