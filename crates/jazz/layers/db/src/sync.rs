@@ -3549,9 +3549,9 @@ pub(crate) struct Relayed {
 }
 
 /// A session's commit its relay cannot apply yet, as it lacks a row the
-/// writer held (its store came back without its newest changes, or the
-/// session reached another relay). Only the authority decides it
-/// (`INV-TX-23`); it replays here once the rows arrive.
+/// writer held or the commit it built on (its store came back without its
+/// newest changes, or the session reached another relay). Only the authority
+/// decides it (`INV-TX-23`); it replays here once the rows arrive.
 struct Unapplied {
     /// The rows it writes, which no version stored here names.
     rows: Vec<RowKey>,
@@ -4255,9 +4255,10 @@ impl SettledBy {
 
 // ---- server state ---------------------------------------------------------
 
-/// How long a relay holds a session's commit built on another session's that
-/// never reached it, before it refuses it: long enough for a tab that is
-/// still open to connect and send its unanswered commits again.
+/// How long a relay holds a session's commit built on one that never reached
+/// it, before it goes on without that one: long enough for a tab that is still
+/// open to connect and send its unanswered commits again, or for this relay to
+/// hear from its upstream.
 pub(crate) const BASE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// An upstream subscription's identity: query, binding, include_deleted.
@@ -4351,10 +4352,10 @@ pub(crate) struct Session {
     /// large-value chunks from this relay's upstream, or a commit waiting
     /// for the one it was built on (see `base_waits`), in order.
     backlog: VecDeque<SyncMessage>,
-    /// As a relay's: until when a commit of this session waits for one of
-    /// another session's node it was built on that never reached this relay
-    /// (see [`BASE_WAIT`]). Kept once over, so the session waits for each
-    /// node once.
+    /// As a relay's: until when a commit of this session waits as this relay
+    /// never got the one it was built on, by that one's node (see
+    /// `waits_for_base`). Kept once over, so the session waits for each node
+    /// once.
     base_waits: HashMap<[u8; 16], Instant>,
     /// Whether that wait is what holds the first commit in `backlog`, not
     /// one of the other reasons to hold it.
@@ -19374,7 +19375,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 continue;
             }
             if let SyncMessage::Commit { id, ops, .. } = &message
-                && self.waits_for_base(index, *id.node.as_bytes(), ops).await?
+                && self.waits_for_base(index, *id, ops).await?
             {
                 self.inner.without_overlay().sessions.borrow_mut()[index].held_for_base = true;
                 self.note_held(&mut barrier, &message);
@@ -19532,13 +19533,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let held = {
                 let session = &inner.sessions.borrow()[index];
                 let commit = session.backlog.iter().find_map(|message| match message {
-                    SyncMessage::Commit { id, ops, .. } => Some((*id.node.as_bytes(), ops.clone())),
+                    SyncMessage::Commit { id, ops, .. } => Some((*id, ops.clone())),
                     _ => None,
                 });
                 commit.filter(|_| session.held_for_base)
             };
-            if let Some((node, ops)) = held
-                && !self.waits_for_base(index, node, &ops).await?
+            if let Some((id, ops)) = held
+                && !self.waits_for_base(index, id, &ops).await?
             {
                 // Once: what else may hold the commit wakes for itself.
                 inner.sessions.borrow_mut()[index].held_for_base = false;
@@ -19548,27 +19549,28 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(())
     }
 
-    /// Whether a commit of session `index`, as `node`, waits: this relay has
-    /// not received another session's commit it was built on, and that
-    /// session may still send it again (its tab outlived this relay's store,
-    /// or has yet to reconnect). Bounded by [`BASE_WAIT`]; then it is
-    /// refused, as what it was built on is unknown.
-    async fn waits_for_base(
-        &self,
-        index: usize,
-        node: [u8; 16],
-        ops: &[WireOp],
-    ) -> Result<bool, Error> {
+    /// Whether a commit of session `index`, with this `id`, waits: this
+    /// relay has not received the commit it was built on. Another session may
+    /// still send its own again (its tab outlived this relay's store, or has
+    /// yet to reconnect). The session's own never comes again, but the
+    /// upstream may have it, and this relay leaves it to an upstream only once
+    /// it has its catalogue. Bounded by [`BASE_WAIT`]; then the upstream
+    /// decides it, or this relay refuses it (see `left_to_upstream`).
+    async fn waits_for_base(&self, index: usize, id: TxId, ops: &[WireOp]) -> Result<bool, Error> {
         if !self.is_client() {
             return Ok(false);
         }
         let inner = self.inner.without_overlay();
-        let me = *inner.identity.node.as_bytes();
+        let sender = (*id.node.as_bytes(), id.time.0);
+        // Only a commit this relay may leave to its upstream.
+        let own_waits = !inner.knows_deployed()
+            && inner.sessions.borrow()[index].identity == inner.identity.author
+            && !inner.client().is_some_and(|client| client.no_server());
         for base in ops.iter().flat_map(|op| &op.bases) {
-            let BuiltOn::Commit { node: writer, tx } = base.on else {
+            let Some((writer, tx)) = inner.session_commit(sender, base) else {
                 continue;
             };
-            if writer == node || writer == me || inner.received_commit(writer, tx).await? {
+            if writer == sender.0 && !own_waits || inner.received_commit(writer, tx).await? {
                 continue;
             }
             let until = *(inner.sessions.borrow_mut()[index].base_waits.entry(writer))
@@ -23245,6 +23247,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         let inner = self.inner.without_overlay();
                                         let schema = db.operation_schema();
                                         Ok(!inner.lacks_bases(&schema, &ops).await?
+                                            && !inner.builds_on_unknown((node, tx), &ops).await?
                                             && !inner.may_have_landed(&ops, clock).await?)
                                     })
                                     .await
@@ -24224,10 +24227,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Where the bases landed in this relay's own history, for
                 // the echo inference alone (see `Echoable`).
                 (async {
-                    let landed = inner.relay_landed(id, &prepared, &bases).await?;
+                    let landed = inner.relay_landed(id, &prepared, &bases, applied).await?;
                     {
                         inner
-                            .relay_bases(id, &prepared, bases)
+                            .relay_bases(id, &prepared, bases, applied)
                             .await
                             .map(|bases| (bases, HashMap::new(), landed))
                     }
@@ -24736,8 +24739,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .is_some_and(|mut client| std::mem::take(&mut client.relay_ready));
         if ready {
             self.server_tick().await?;
-            // Chunks a relayed read found missing go upstream now.
-            if self.owes_chunk_requests() {
+            // Chunks a relayed read found missing go upstream now, and a
+            // commit that waited for the catalogue (see `waits_for_base`).
+            let inner = self.inner.without_overlay();
+            let owes = inner.client().is_some_and(|c| c.port.queues.owes());
+            if owes || self.owes_chunk_requests() {
                 self.client_send().await?;
             }
         }
