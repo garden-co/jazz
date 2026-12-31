@@ -145,7 +145,9 @@ export async function verifyWorkerBundleSize(dirArg, version) {
         cwd: work,
         encoding: "utf8",
         maxBuffer: 64 * MIB,
-        env: { ...process.env, WRANGLER_SEND_METRICS: "false", CI: "1" },
+        // Registry code: it gets no token from this job's environment, and no
+        // saved Cloudflare login from its home directory.
+        env: { PATH: process.env.PATH, HOME: work, WRANGLER_SEND_METRICS: "false", CI: "1" },
       },
     );
     process.stdout.write(`${bundled.stdout ?? ""}${bundled.stderr ?? ""}`);
