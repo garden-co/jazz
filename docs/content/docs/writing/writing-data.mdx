@@ -575,7 +575,9 @@ counted, and `db.waitForSync()` does not wait for them. On a backend, every `Db`
 backend client reports the uploads of all of them. With end-to-end encryption, Jazz also uploads the
 first key of a space and texts it merged by itself; a transaction with nothing else in it is not counted, and
 `db.waitForSync()` does not wait for it. An encrypted write counts from the moment you make it, also while it
-still waits for its space's key. A streamed value counts once it is stored.
+still waits for its space's key. The exception is a first visit: a write made before the full client has loaded
+isn't counted until it is stored, and signing out before that can lose it without a warning. To be sure, wait for
+`insert.wait({ tier: "local" })` before you sign the user out. A streamed value counts once it is stored.
 
 The framework bindings expose the same object: `useSyncStatus()` in React and React Native (from `jazz-tools/react-native`, also in Expo apps; the
 object), in Solid (an accessor) and in Vue (a ref), and `syncStatus()` in Svelte (a store, read as

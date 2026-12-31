@@ -199,8 +199,9 @@ app can discard it.
 Signing out waits up to 5 seconds for keys that don't come, then goes on and logs how many writes are left:
 
 - **Stored writes** stay on the device. They upload once the same account signs in there again and has the key.
-  With `clearOnSignOut`, or a client that keeps its data only in memory, they are lost. Offline, signing out
-  without `clearOnSignOut` waits for the connection first, as it does for any stored write.
+  With `clearOnSignOut`, or a client that keeps its data only in memory, they are lost.
+  Without `clearOnSignOut`, signing out first waits until all other writes are uploaded, however long that takes.
+  Only then do the 5 seconds for writes that wait for a key start. Offline, it waits for the connection first.
 - **Writes that aren't stored yet** are lost. Some writes wait for the key first: any write while the key of a
   new space is being made, and an update or restore while Jazz checks the key, for example right after the app
   starts. The write's `wait({ tier: "local" })` resolves once it is stored.
