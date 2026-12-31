@@ -10,8 +10,9 @@ use std::path::Path;
 use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
 use jazz::db::{
-    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, Migrations, ReadOpts, RemoteLinkHint,
-    SubscriptionStream, SyncMessage, Transport, Upstream, block_on, current_version,
+    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, Migrations, ReadOpts, Reason,
+    RemoteLinkHint, SubscriptionStream, SyncMessage, Transport, Upstream, block_on,
+    current_version,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -318,6 +319,59 @@ fn a_client_opened_alone_syncs_with_a_server_holding_a_newer_version() {
         pump(&bob, &[&core]);
         assert_eq!(read(&bob, row, &["name", "label"]), ["c", "l"]);
         assert_eq!(read(&carol, row, &["name", "note"]), ["c", "n"]);
+    }
+}
+
+/// bob's page is newer than its server, which has yet to deploy his version.
+/// Opened alone, he fares as when he admits the whole history: his reads wait
+/// and his write is refused, because his version is not deployed. Once it is,
+/// the same page is sent the server's row, and its next write arrives: carol,
+/// on the server's earlier version, reads it by hers.
+///
+/// ```text
+/// bob (v4 alone) ── insert ──► core (v1..v3): refused
+///                              core deploys v4
+/// bob (v4 alone) ── insert ──► core ──► carol (v3)
+/// ```
+#[test]
+fn a_client_opened_alone_ahead_of_its_server_writes_once_it_deploys() {
+    for alone in [false, true] {
+        let core = core(3);
+        let carol = whole(2, 3);
+        let _carol = attach(&carol, &[&core]);
+        let before = insert(&carol, &[("name", "a"), ("label", "l")]);
+        pump(&carol, &[&core]);
+
+        let bob = if alone { memory(3, 2) } else { whole(3, 2) };
+        let _bob = attach(&bob, &[&core]);
+        let count = |db: &Db| {
+            let all = db.prepare_query(&Query::from("docs")).unwrap();
+            block_on(db.all(&all, ReadOpts::default())).unwrap().len()
+        };
+        assert_eq!(count(&bob), 0, "his read waits for the deploy");
+        insert(&bob, &[("name", "early"), ("label", "m")]);
+        for _ in 0..12 {
+            block_on(bob.tick()).unwrap();
+            block_on(core.tick()).unwrap();
+        }
+        let refused = bob.take_upstream_rejections();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(
+            refused[0].error.reason,
+            Some(Reason::SchemaVersionNotDeployed)
+        );
+
+        let (versions, at) = (versions(), 3);
+        let lenses = lenses(&versions);
+        block_on(core.admit_schema_with_lenses(versions[at].clone(), &lenses[at - 1..at])).unwrap();
+        pump(&bob, &[&core]);
+        assert_eq!(read(&bob, before, &["name", "note"]), ["a", "null"]);
+        let row = insert(&bob, &[("name", "b"), ("label", "m"), ("note", "n")]);
+        pump(&bob, &[&core]);
+        pump(&carol, &[&core]);
+        assert_eq!(read(&carol, row, &["name", "label"]), ["b", "m"]);
+        assert_eq!(read(&bob, row, &["name", "note"]), ["b", "n"]);
+        assert_eq!([count(&carol), count(&bob)], [2, 2], "not the refused one");
     }
 }
 
