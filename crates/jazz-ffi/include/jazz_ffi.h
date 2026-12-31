@@ -22,7 +22,8 @@
  * left unsent; with "pending") and, only for a call made with a "call"
  * (see "callBegin"), "interrupted" (its control cut it short; with
  * "reason": "cancelled" | "timeout", and "queued": true when it committed
- * a write locally, which may still apply))
+ * a write locally, which may still apply, or staged one in a transaction,
+ * which applies if that commits))
  * (*err is set to NULL on success). Encryption failures also include "code".
  * Functions block until done. Calls on
  * one handle may come from any threads at once, except the ones that free
@@ -193,8 +194,10 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *              once the control ended does nothing. What a cut-short call
  *              committed may still apply ("queued": true): its refusal, if
  *              one comes, reaches "mutationErrors" and the next
- *              waitForSync. Roll back a transaction whose call was
- *              cancelled before txCommit: txRollback (and uploadAbort)
+ *              waitForSync. Roll back a transaction whose call was cut
+ *              short before txCommit: a write may be staged already
+ *              ("queued": true), and a txCommit would apply it. A read cut
+ *              short leaves nothing behind. txRollback (and uploadAbort)
  *              ignore controls, so a clean-up always runs.
  *   "cancel"  {"call"} -> null: ends the control's calls' waits now. May
  *              run beside any other call, and on a closed handle.

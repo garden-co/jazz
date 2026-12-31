@@ -2,6 +2,11 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      all-suites:
+        description: Also run the client suites whose code this branch doesn't change
+        type: boolean
+        default: false
   # Deliberately unfiltered so every layer of a stacked PR receives CI even
   # when its base is another feature branch. ready_for_review starts the fast
   # check when a draft is marked ready.
@@ -75,6 +80,23 @@ jobs:
 
   untrusted:
     if: github.event_name != 'push' && !(github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association))
+    # At most two full runs of ordinary branches at a time, for the whole
+    # project; the others wait. A concurrency group runs one job at a time, so
+    # there are two, and the run number (even or odd) picks one. main, release,
+    # the Version Packages branch (publishing waits for its run), merge groups
+    # and pull requests never wait: each gets a group of its own. The limit is on
+    # this job because `queue: max` can't be combined with cancel-in-progress,
+    # which the workflow needs: a newer run on a branch cancels the older one,
+    # also while that waits here. A branch without these lines isn't limited.
+    concurrency:
+      group: >-
+        ${{ github.event_name == 'workflow_dispatch'
+        && !contains(fromJSON('["refs/heads/main","refs/heads/release","refs/heads/changeset-release/release"]'), github.ref)
+        && !startsWith(github.ref, 'refs/heads/merge-group/')
+        && ((endsWith(github.run_number, '0') || endsWith(github.run_number, '2') || endsWith(github.run_number, '4') || endsWith(github.run_number, '6') || endsWith(github.run_number, '8'))
+        && 'full-branch-run-even' || 'full-branch-run-odd')
+        || format('ci-suite-{0}', github.run_id) }}
+      queue: max
     permissions:
       contents: read
       id-token: none
@@ -83,6 +105,9 @@ jobs:
     with:
       trusted-cache: false
       sccache-write: false
+      # A dispatched run of an ordinary branch skips the client suites it
+      # doesn't change (dev/gates/nightly-suites.mjs), unless asked for all.
+      all-suites: ${{ inputs.all-suites == true }}
       # Ready PRs get lint and typecheck only; the Review Loop proves them with
       # the full suite on a merge-group/* push. Drafts run nothing.
       scope: ${{ github.event_name != 'pull_request' && 'full' || github.base_ref == 'release' && 'full' || github.event.pull_request.draft && 'none' || 'fast' }}
@@ -153,9 +178,11 @@ jobs:
   # dispatches CI on the bot-opened Version Packages PR, whose own pull_request
   # runs wait for manual approval (#3790). Mirror the dispatched result as a
   # commit status on the same SHA, which rulesets match whatever event ran it.
+  # release requires that status, so a green run that skipped suites doesn't
+  # post it. A run that failed always does.
   report-dispatched-test-rust:
     if: always() && github.event_name == 'workflow_dispatch'
-    needs: [test-rust]
+    needs: [test-rust, untrusted]
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 2
     permissions:
@@ -167,8 +194,13 @@ jobs:
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
           RESULT: ${{ needs.test-rust.result }}
+          SKIPPED: ${{ needs.untrusted.outputs.skipped }}
           TARGET_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          if [ "${RESULT}" = success ] && [ -n "${SKIPPED}" ]; then
+            echo "::notice::Passed without the unchanged suites (${SKIPPED}), so test-rust is not reported. Dispatch with all-suites to run them."
+            exit 0
+          fi
           case "${RESULT}" in
             success) state=success ;;
             failure) state=failure ;;

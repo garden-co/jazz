@@ -26,12 +26,16 @@ name: Nightly tests
 #   JAZZ_TM_ASSERT_EXACT=1: concurrent writers on large notes must end with
 #   exactly what they typed, on every device, in both worlds. Its corruption
 #   configs (4+ writers on 100 KB+ notes) failed before jazz#6589.
+# - e2ee-text-merge-fuzz: 200 seeds of the encrypted text merge equivalence
+#   fuzz. Seed 197 is a known failure and gets its own result
+#   (e2ee-text-merge-fuzz-seed-197), so it can't hide another seed's.
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
-# - ci-suite: all of ci-suite.yml. Merge groups skip its Kotlin, Go, Swift,
-#   React Native and Durable Object suites unless they change those suites'
-#   own code (dev/gates/nightly-suites.mjs).
+# - ci-suite: the Kotlin, Go, Swift, React Native and Durable Object suites of
+#   ci-suite.yml, which merge groups skip unless they change those suites' own
+#   code (dev/gates/nightly-suites.mjs). All of ci-suite.yml if no green merge
+#   group ran the rest on this tree (dev/ci/main-push-coverage.sh).
 # - release-packages: release-artifacts.yml, every release package built from
 #   main as a release builds it.
 # - rn-native-artifacts: the React Native relay linked into an Android and an
@@ -49,8 +53,8 @@ name: Nightly tests
 # `nightly` status is already green. The other jobs draw new random seeds or
 # install what npm serves that night, so they always run.
 #
-# The nightly's long jobs ask for Blacksmith's flex scheduling: less paid machine
-# time, but a job may start up to 24 hours late. At most one such job lies
+# The nightly's long jobs ask for Blacksmith's flex scheduling: they run when
+# machines are idle, up to 24 hours late. At most one such job lies
 # between the nightly's start and its result, so the result is at most a day
 # late: ci-suite and every job that needs a flexible one start at once. A run
 # started by hand never waits: start one when a release needs the result now.
@@ -77,9 +81,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       statuses: read
     outputs:
       passed: ${{ steps.status.outputs.passed }}
+      covered: ${{ steps.coverage.outputs.covered }}
     steps:
       - id: status
         env:
@@ -91,6 +97,24 @@ jobs:
             --jq '[.[] | select(.context == "nightly" and .creator.login == "github-actions[bot]")][0].state // ""')"
           echo "nightly status of ${SHA}: ${state:-none}"
           if [ "${state}" = success ]; then echo "passed=true" >> "${GITHUB_OUTPUT}"; fi
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        if: steps.status.outputs.passed != 'true'
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Look for a merge group that already tested this tree
+        id: coverage
+        if: steps.status.outputs.passed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          if group="$(dev/ci/main-push-coverage.sh "${SHA}")"; then
+            echo "::notice::${group} passed on this tree; running only the suites merge groups can skip"
+            echo "covered=true" >> "${GITHUB_OUTPUT}"
+          fi
 
   ci-suite:
     needs: [already-passed]
@@ -103,6 +127,7 @@ jobs:
     with:
       trusted-cache: true
       sccache-write: true
+      scope: ${{ needs.already-passed.outputs.covered == 'true' && 'nightly' || 'full' }}
     secrets: inherit
 
   # After ci-suite, so the two don't take every runner at once.
@@ -151,7 +176,7 @@ jobs:
         run: JAZZ_SEED="$(seq -s, 1 300)" dev/t --test maintained_differential --exact maintained_one_shot_differential_oracle -- --ignored
 
   e2ee-text-merge-fuzz:
-    name: 200-seed encrypted text merge equivalence fuzz
+    name: Encrypted text merge equivalence fuzz, every seed but 197
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: blacksmith-16vcpu-ubuntu-2404${{ github.event_name == 'schedule' && ';scheduling=flex' || '' }}
     timeout-minutes: 120
@@ -167,12 +192,62 @@ jobs:
       - uses: ./.github/actions/setup-blacksmith
         with:
           sccache-s3: false
-      # A failing seed prints the line that replays it.
-      - name: Run 200 seeds of 60 steps
+      - name: Build the fuzz
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release -p jazz-sim --test e2ee_text_merge_equivalence --no-run --message-format=json-render-diagnostics |
+            jq -r 'select(.target.name? == "e2ee_text_merge_equivalence") | .executable // empty' > "${RUNNER_TEMP}/binary"
+          mkdir -p "${RUNNER_TEMP}/fuzz"
+          cp "$(cat "${RUNNER_TEMP}/binary")" "${RUNNER_TEMP}/fuzz/e2ee_text_merge_equivalence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2ee-text-merge-fuzz
+          path: ${{ runner.temp }}/fuzz
+          if-no-files-found: error
+          retention-days: 1
+      # The fuzz stops at its first failing seed, and seed 197 is a known
+      # failure: it gets its own result below, so it hides no other. A failing
+      # seed prints the line that replays it.
+      - name: Run seeds 1 to 196 and 198 to 200, and the file's other tests
         env:
-          JAZZ_E2EE_MERGE_FUZZ_SEEDS: "200"
+          FUZZ: encrypted_text_merges_read_as_the_plaintext_app_reads
           JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
-        run: cargo test --release -p jazz-sim --test e2ee_text_merge_equivalence -- --nocapture
+        shell: bash
+        run: |
+          set -uo pipefail
+          binary="${RUNNER_TEMP}/fuzz/e2ee_text_merge_equivalence"
+          failed=0
+          JAZZ_E2EE_MERGE_FUZZ_SEEDS=200 "${binary}" --nocapture --skip "${FUZZ}" || failed=1
+          JAZZ_E2EE_MERGE_FUZZ_SEEDS=196 "${binary}" --nocapture --exact "${FUZZ}" || failed=1
+          for seed in 198 199 200; do
+            JAZZ_E2EE_MERGE_FUZZ_SEED="${seed}" "${binary}" --nocapture --exact "${FUZZ}" || failed=1
+          done
+          exit "${failed}"
+
+  e2ee-text-merge-fuzz-seed-197:
+    name: Encrypted text merge equivalence fuzz, seed 197
+    needs: [e2ee-text-merge-fuzz]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: e2ee-text-merge-fuzz
+          path: fuzz
+      - name: Run seed 197
+        env:
+          JAZZ_E2EE_MERGE_FUZZ_SEED: "197"
+          JAZZ_E2EE_MERGE_FUZZ_STEPS: "60"
+        run: |
+          chmod +x fuzz/e2ee_text_merge_equivalence
+          fuzz/e2ee_text_merge_equivalence --nocapture --exact encrypted_text_merges_read_as_the_plaintext_app_reads
 
   e2ee-text-merge-editors:
     name: Encrypted text merge editors at scale
@@ -482,6 +557,7 @@ jobs:
         rn-native-artifacts,
         oracle-300,
         e2ee-text-merge-fuzz,
+        e2ee-text-merge-fuzz-seed-197,
         e2ee-text-merge-editors,
         e2ee-text-merge-load,
         browser-soak,

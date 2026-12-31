@@ -1019,9 +1019,8 @@ jobs:
 
       - name: Sync jazz-napi platform package versions and optional deps
         run: |
-          cd crates/jazz-napi
-          pnpm exec napi version --npm-dir npm
-          node -e 'const fs=require("fs");const rootPath="package.json";const pkg=JSON.parse(fs.readFileSync(rootPath,"utf8"));const deps=[];for(const entry of fs.readdirSync("npm",{withFileTypes:true})){if(!entry.isDirectory())continue;const child=JSON.parse(fs.readFileSync(`npm/${entry.name}/package.json`,"utf8"));deps.push([child.name,pkg.version]);}deps.sort((a,b)=>a[0].localeCompare(b[0]));pkg.optionalDependencies=Object.fromEntries(deps);fs.writeFileSync(rootPath,`${JSON.stringify(pkg,null,2)}\n`);'
+          (cd crates/jazz-napi && pnpm exec napi version --npm-dir npm)
+          node dev/artifacts/sync-napi-optional-deps.mjs
 
       - name: Stage and verify jazz-napi provenance manifests
         run: |
@@ -1520,9 +1519,8 @@ jobs:
       # As publish does (assemble already did it; idempotent).
       - name: Sync jazz-napi platform package versions and optional deps
         run: |
-          cd crates/jazz-napi
-          pnpm exec napi version --npm-dir npm
-          node -e 'const fs=require("fs");const rootPath="package.json";const pkg=JSON.parse(fs.readFileSync(rootPath,"utf8"));const deps=[];for(const entry of fs.readdirSync("npm",{withFileTypes:true})){if(!entry.isDirectory())continue;const child=JSON.parse(fs.readFileSync(`npm/${entry.name}/package.json`,"utf8"));deps.push([child.name,pkg.version]);}deps.sort((a,b)=>a[0].localeCompare(b[0]));pkg.optionalDependencies=Object.fromEntries(deps);fs.writeFileSync(rootPath,`${JSON.stringify(pkg,null,2)}\n`);'
+          (cd crates/jazz-napi && pnpm exec napi version --npm-dir npm)
+          node dev/artifacts/sync-napi-optional-deps.mjs
 
       - name: Stage inspector overlay assets into jazz-tools
         run: |
@@ -1578,17 +1576,11 @@ jobs:
           for tgz in "jazz-tools-${VERSION}.tgz" "create-jazz-${VERSION}.tgz" "jazz-napi-${VERSION}.tgz"; do
             tar -xOf "${tgz}" package/package.json | node -e 'let s="";process.stdin.on("data",(d)=>s+=d);process.stdin.on("end",()=>{const p=JSON.parse(s);for(const field of ["dependencies","optionalDependencies","peerDependencies"]){for(const [name,version] of Object.entries(p[field]||{})){if(typeof version==="string"&&version.startsWith("workspace:")){throw new Error(`${p.name}: ${field}.${name} uses workspace protocol (${version})`);}}}console.log(`Packed manifest OK for ${p.name}@${p.version}`);});'
           done
-          tar -tf "jazz-tools-${VERSION}.tgz" > tools.txt
-          grep -qx "package/dist/dev/inspector-overlay/embedded/embedded.html" tools.txt
-          grep -qx "package/dist/dev/inspector-overlay/embedded/backend.html" tools.txt
-          # Not `tar | grep -q`: under pipefail, grep's early exit makes tar
-          # fail with SIGPIPE once the file outgrows the pipe buffer.
-          tar -xOf "jazz-tools-${VERSION}.tgz" package/dist/backend/inspector-ui-files.js > inspector-ui-files.js
-          grep -Fq '"backend.html":' inspector-ui-files.js
+          node "${GITHUB_WORKSPACE}/dev/artifacts/verify-packed-inspector.mjs" "jazz-tools-${VERSION}.tgz"
           tar -tf "create-jazz-${VERSION}.tgz" > create.txt
           grep -qx "package/bin/create-jazz.js" create.txt
           grep -qx "package/dist/index.js" create.txt
-          rm -f wasm.txt tools.txt create.txt inspector-ui-files.js
+          rm -f wasm.txt create.txt
           # The RN receipt names tarballs by the absolute path they were packed
           # to; consumers resolve them next to rn-packages.json.
           node -e '

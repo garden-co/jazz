@@ -1919,7 +1919,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// The stored tables `table`'s read policy reads, `table` itself
     /// included when the policy reads other rows of it.
-    fn policy_reads(
+    pub(super) fn policy_reads(
         &self,
         policies: &Schema,
         table: &str,

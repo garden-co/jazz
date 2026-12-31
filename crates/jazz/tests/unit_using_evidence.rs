@@ -9,6 +9,7 @@
 //! team; an account moves its own membership.
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use crate::common::duplex_transport;
@@ -22,8 +23,8 @@ use std::task::{Context, Poll, Waker};
 
 use jazz::db::{
     Acting, Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, ReadTier,
-    RestoreOptions, SyncMessage, Transport, TransportError, UpdateOptions, WireKind, WireOp,
-    WireTarget, WireWrite, WriteIdentity, block_on,
+    RestoreOptions, SyncMessage, Transport, UpdateOptions, WireKind, WireOp, WireTarget, WireWrite,
+    WriteIdentity, block_on,
 };
 use jazz::db::{ExactWriteTarget, WriteTarget};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -404,21 +405,6 @@ fn bobs_note_intact(db: &Db, row: RowUuid) {
 // Raw uploads: a client sends its unit's versions in an order it picks.
 
 type Q = Rc<RefCell<VecDeque<SyncMessage>>>;
-
-struct Pipe {
-    out: Q,
-    inbound: Q,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
-}
 
 /// (server side, client->server queue, server->client queue)
 fn pipe() -> (Box<dyn Transport>, Q, Q) {

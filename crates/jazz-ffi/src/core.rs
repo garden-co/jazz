@@ -288,7 +288,9 @@ fn forgetting(count: usize) {
     }
 }
 
-/// The client a call runs with: the transaction's, or the app's.
+/// The client a call runs with: the transaction's, or the app's. `client`
+/// is the call's own, whose limit and cancel hold in a transaction too: the
+/// transaction's was made by `txBegin`, and has only that call's.
 fn client_for(client: JazzClient, tx: Option<u64>) -> jazz_app_support::Result<JazzClient> {
     let Some(tx) = tx else {
         return Ok(client);
@@ -298,12 +300,15 @@ fn client_for(client: JazzClient, tx: Option<u64>) -> jazz_app_support::Result<J
         let (transaction, _) = transactions.0.get(&tx).ok_or_else(|| {
             jazz_app_support::Error::Config(format!("transaction {tx} is not open"))
         })?;
-        Ok(transaction.client().clone())
+        Ok(transaction.client().clone().ending_waits_as(&client))
     })
 }
 
-/// Records that a write inside `tx` succeeded, so its commit commits.
+/// Records that a write succeeded, before anything the call still waits for:
+/// cut short from here on, the call is `queued`, also when the write is only
+/// staged in `tx`, whose commit then commits it.
 fn mark_wrote(tx: Option<u64>) {
+    jazz_app_support::note_committed();
     if let Some(tx) = tx {
         TRANSACTIONS.with(|transactions| {
             if let Some((_, wrote)) = transactions.borrow_mut().0.get_mut(&tx) {

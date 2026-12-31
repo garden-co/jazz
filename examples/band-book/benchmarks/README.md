@@ -134,7 +134,8 @@ cargo run --profile perf -p jazz-example-band-book-benchmark --features jazz-ben
 
 Record checkout SHA, executable hash, features, allocator and host alongside
 local receipts. Do not time while builds/tests/profilers compete on the host.
-The `benchmark` label enables the CodSpeed native workload matrix. The fixture
+Adding the `benchmark` label to a PR runs the CodSpeed native workload matrix
+once. The fixture
 uses only invented data. Composite indexes change the physical index layout;
 compare against a freshly seeded `single` fixture, not an old-format store.
 

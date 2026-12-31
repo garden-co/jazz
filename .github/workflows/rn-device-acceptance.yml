@@ -55,8 +55,8 @@ concurrency:
 jobs:
   android-source-scaffold:
     name: Android source scaffold verification (not device acceptance)
-    # Pull requests: GitHub's own machines, free for public repositories. A
-    # release candidate keeps Blacksmith's.
+    # Pull requests: GitHub's standard machines. A release candidate keeps
+    # Blacksmith's.
     runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'blacksmith-4vcpu-ubuntu-2404' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -77,8 +77,8 @@ jobs:
 
   ios-source-scaffold:
     name: iOS source scaffold verification (not device acceptance)
-    # Pull requests: GitHub's own machines, free for public repositories. A
-    # release candidate keeps Blacksmith's.
+    # Pull requests: GitHub's standard machines. A release candidate keeps
+    # Blacksmith's.
     runs-on: ${{ github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-6vcpu-macos-15' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6

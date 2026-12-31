@@ -953,10 +953,13 @@ impl<'a> Ctx<'a> {
     }
 
     /// Whether a rule makes the images of rows changed since `cut` once per
-    /// statement ([`past_once`]): a snapshot's position is the same for
-    /// every row judged, where a `past` condition's is each version's own.
+    /// statement ([`past_once`]): the position of a snapshot, or of a
+    /// reader's prior result, is the same for every row judged, where a
+    /// `past` condition's is each version's own.
     fn reads_past_once(&self, cut: &Cut) -> bool {
-        cut.kind == CutKind::AsOf && self.cut_seq_sql.is_none() && self.past_once
+        matches!(cut.kind, CutKind::AsOf | CutKind::PriorResult)
+            && self.cut_seq_sql.is_none()
+            && self.past_once
     }
 
     /// The arms of a plain read's root rows through a cut, when its window
@@ -4717,6 +4720,8 @@ fn past_once(
     images: impl FnOnce(&str) -> String,
 ) -> String {
     let name = quote(&table.stored);
+    // Not the name of a table the images are read from.
+    let past = quote(&format!("{}__past", table.stored));
     let mut kept = "h.id, h._branch, h._clock, h._writer, h._state".to_owned();
     let mut arm =
         "CAST(NULL AS INTEGER), i.id, i._branch, i._clock, i._writer, i._state".to_owned();
@@ -4741,7 +4746,7 @@ fn past_once(
         String::new()
     };
     format!(
-        "SELECT * FROM (WITH past AS MATERIALIZED ({}) SELECT {arm} FROM past AS i{values}) \
+        "SELECT * FROM (WITH {past} AS MATERIALIZED ({}) SELECT {arm} FROM {past} AS i{values}) \
          WHERE EXISTS (SELECT 1 FROM {name} WHERE _clock > {seq})",
         images(&kept)
     )

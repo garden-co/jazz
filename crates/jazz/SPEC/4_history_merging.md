@@ -699,8 +699,11 @@ upstream: the write counts as built
 on the newest version of the row the relay holds accepted upstream, so it may
 be flagged over a version its writer saw but never the other way round. A
 base on a commit the relay rejected or never received rejects the write there
-(`predecessor_rejected`); a `Commit` of another node than the relay's or the
-sender's is refused.
+(`predecessor_rejected`). A `Commit` of another session's node that never
+reached the relay (its store came back without it) may still come: that
+session sends its unanswered commits again once it connects. So the relay holds
+the commit built on it, and what its session sent after it (§8.2.1), for up to
+5 seconds, once per node the session names, and then refuses it (`predecessor_rejected`).
 
 Core resolves each base before it applies the commit: `Seq(S)` is the
 accepted version at `S` (not checked against the row's history: a seq the
@@ -1184,9 +1187,8 @@ What reads or builds on the removed versions:
 
 Replicas keep the history they already received. Live readers are not told
 to drop it yet, and a replica that never resumes keeps its copy, so a
-truncation removes data from the authority, not from every device. Until
-the store scrubs freed SQLite pages, deleted versions may also remain on
-the authority's disk: the removal is logical.
+truncation removes data from the authority, not from every device. Removed
+data can remain in the database file until the database reuses the space.
 
 ### 4.11 Row erasure
 
@@ -1234,9 +1236,9 @@ What reads the erased row:
 
 Replicas that held the row keep the versions they received until they
 learn of the erasure. A device that already synced the row's ordinary
-deletion can keep its copy. Until the store scrubs freed SQLite pages the
-removal is logical on the authority's disk too, and backups taken before
-the erasure still hold the row.
+deletion can keep its copy. Removed data can remain in the database file
+until the database reuses the space. Backups taken before the erasure still
+hold the row.
 
 ## Open Questions
 
