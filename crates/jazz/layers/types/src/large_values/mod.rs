@@ -3758,7 +3758,10 @@ pub enum JsonPointerPrefix {
 
 /// Resolve pointers whose first component is an array index from a source
 /// prefix. Once that complete array element has parsed, later source bytes
-/// cannot change its value. Object-root pointers deliberately use the full
+/// cannot change its value. A number that ends where the prefix does may go
+/// on after it, so it needs more: inside an array, a byte always follows a
+/// complete number. A path below a number finds nothing, however it goes on.
+/// Object-root pointers deliberately use the full
 /// document path because serde_json's literal semantics retain the last
 /// duplicate key.
 pub fn json_pointer_prefix(source: &[u8], pointer: &str) -> Result<JsonPointerPrefix, Error> {
@@ -3784,6 +3787,9 @@ pub fn json_pointer_prefix(source: &[u8], pointer: &str) -> Result<JsonPointerPr
         return Ok(JsonPointerPrefix::RequiresFullDocument);
     }
     position += 1;
+    let ends_in_number_byte = source
+        .last()
+        .is_some_and(|byte| matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'));
     for index in 0..=target_index {
         position = skip_json_ws(source, position);
         match source.get(position) {
@@ -3796,11 +3802,16 @@ pub fn json_pointer_prefix(source: &[u8], pointer: &str) -> Result<JsonPointerPr
         let value = match values.next() {
             Some(Ok(value)) => value,
             Some(Err(error)) if error.is_eof() => return Ok(JsonPointerPrefix::NeedMore),
+            // A number cut before its exponent can be out of range so far.
+            Some(Err(_)) if ends_in_number_byte => return Ok(JsonPointerPrefix::NeedMore),
             Some(Err(_)) | None => return Err(Error::InvalidJson),
         };
         position = position
             .checked_add(values.byte_offset())
             .ok_or(Error::MetricOverflow)?;
+        if value.is_number() && position == source.len() && remaining.is_empty() {
+            return Ok(JsonPointerPrefix::NeedMore);
+        }
         if index == target_index {
             let mut selected = Some(&value);
             for component in &remaining {
@@ -7705,6 +7716,84 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(mapped, logical[range]);
             }
+        }
+    }
+
+    /// A pointer into an array is answered from the shortest prefix that
+    /// settles it, and never from part of a number. A number is settled by
+    /// the byte after it; any other value by its own last byte. Nothing is
+    /// below a number, so a path that goes on there is settled by its first
+    /// digit.
+    ///
+    /// ```
+    /// [12│34]   /0   ──► NeedMore      (not 12)
+    /// [1234]│   /0   ──► Found(1234)
+    /// [12│34]   /0/x ──► Found(None)
+    /// ```
+    ///
+    /// A unit test, not a black-box one: a query shows only the answer, not
+    /// how few bytes it took, and reads a document 16 KiB at a time, so it
+    /// cannot cut one at every byte.
+    #[test]
+    fn a_json_pointer_is_answered_by_the_shortest_prefix_that_settles_it() {
+        // Too large for a float until its exponent is read.
+        let long = format!("1{}e-390", "0".repeat(400));
+        let nested = format!(r#"{{"a":[{long},-1.5e+2]}}"#);
+        let items = [
+            "1234",
+            "-12",
+            "1.5",
+            "-0.25",
+            "1e5",
+            "12.5E-3",
+            "0",
+            "18446744073709551616",
+            &long,
+            "true",
+            "null",
+            r#""12 \u00e9 \ud83d\ude00 é😀""#,
+            "[1,23]",
+            &nested,
+            "7",
+        ];
+        for separator in [",", " ,\n "] {
+            let source = format!("[{}]", items.join(separator));
+            let whole: serde_json::Value = serde_json::from_str(&source).unwrap();
+            let check = |pointer: &str, settled: usize| {
+                for cut in 0..=source.len() {
+                    let prefix = &source.as_bytes()[..cut];
+                    let seen = String::from_utf8_lossy(prefix);
+                    match json_pointer_prefix(prefix, pointer) {
+                        Ok(JsonPointerPrefix::Found(found)) if cut >= settled => {
+                            assert_eq!(found.as_ref(), whole.pointer(pointer), "{pointer}: {seen}");
+                        }
+                        Ok(JsonPointerPrefix::NeedMore) if cut < settled => {}
+                        // Nothing says yet that the root is an array.
+                        Ok(JsonPointerPrefix::RequiresFullDocument) if cut == 0 => {}
+                        other => panic!("{pointer}: {other:?} from {seen}"),
+                    }
+                }
+            };
+            let mut end = 1;
+            for (index, item) in items.iter().enumerate() {
+                // An integer, whose every prefix from its first digit on is one.
+                if item
+                    .trim_start_matches('-')
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                {
+                    let sign = usize::from(item.starts_with('-'));
+                    check(&format!("/{index}/x"), end + sign + 1);
+                }
+                end += item.len();
+                let number = whole[index].is_number();
+                check(&format!("/{index}"), end + usize::from(number));
+                if *item == nested {
+                    check(&format!("/{index}/a/1"), end);
+                }
+                end += separator.len();
+            }
+            check(&format!("/{}", items.len()), source.len());
         }
     }
 }

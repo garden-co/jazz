@@ -14,7 +14,7 @@ use jazz::db::{
     LargeValueUpdatePage, LargeValueUpdateSplice, ReadOpts, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-use jazz::query::{OrderDirection, Query, col, contains, eq, gt, in_list, lit, lt, ne};
+use jazz::query::{OrderDirection, Part, Query, col, contains, eq, gt, in_list, lit, lt, ne};
 use jazz::records::Value;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 
@@ -938,6 +938,58 @@ fn partial_updates_splice_utf16_pages_and_set_json_members() {
         .is_err(),
         "missing parents are never created"
     );
+}
+
+/// A query that selects an array item by JSON pointer reads the document
+/// 16 KiB at a time, and returns the whole of a number that such a step cuts.
+///
+/// ```
+/// ["xxx…",1│23456,"xxx…"]   /1 ──► 123456   (not 1)
+///          └── the first 16 KiB end here
+/// ```
+#[test]
+fn a_json_pointer_select_returns_a_number_whole_across_reads() {
+    let db = db();
+    let step = jazz::large_values::LEAF_MIN_BYTES;
+    // An integer too large for a float until its exponent is read.
+    let long = format!("1{}e-390", "0".repeat(400));
+    // Each number, and how many of its bytes the first step holds.
+    for (n, (number, held)) in [
+        ("123456", 1),
+        ("-12", 2),
+        ("1.5", 1),
+        ("2e5", 1),
+        (long.as_str(), 390),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = format!("[\"{}\",", "x".repeat(step - held - 4));
+        assert_eq!(before.len() + held, step);
+        let doc = format!("{before}{number},\"{}\"]", "x".repeat(LARGE));
+        let whole: serde_json::Value = serde_json::from_str(&doc).unwrap();
+        let id = row(n as u8 + 1);
+        block_on(db.insert(
+            "notes",
+            BTreeMap::from([("doc".to_owned(), Value::String(doc))]),
+            InsertOptions {
+                row_id: Some(id),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert!(db.large_value_nodes_for_test().unwrap().0 > 0, "chunked");
+        let query = Query::from("notes")
+            .filter(eq(col("id"), lit(Value::Uuid(id.0))))
+            .select(["doc"])
+            .select_part("doc", Part::JsonPointer("/1".into()));
+        let rows = block_on(db.all(&db.prepare_query(&query).unwrap(), ReadOpts::default()));
+        assert_eq!(
+            cell(&rows.unwrap()[0], "doc"),
+            Value::String(whole[1].to_string()),
+            "{number}"
+        );
+    }
 }
 
 #[test]
