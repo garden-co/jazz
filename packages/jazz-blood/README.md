@@ -11,8 +11,14 @@ It has typed queries (filters, sorting, limit and offset), inserts, updates and 
 transactions, live queries, and sign-in with a device account or the app's own token.
 Transactions are mergeable: they commit on `Ok` and roll back on `Err`.
 
-There are no generated bindings yet: you write the row types and name the tables and
-columns yourself (`Query.new`, `Column.new`, `insert`, `update`, `delete`).
+Apps use it through typed bindings: `npx jazz-tools generate` writes `jazz_app.blood` from the
+app's `schema.ts`. [`example/`](example) is a small to-do app built that way, and
+[the setup page](../../docs/content/docs/setup/blood.mdx) explains it step by step.
+
+For a nullable patch field, `.Unchanged` keeps the stored value, `.Clear` writes null and
+`.Set(value)` writes a value. A nullable insert field whose default isn't null uses the
+same choices, with `.Unchanged` selecting the default. Other nullable insert fields take `.None` or
+`.Some(value)`.
 
 ## What a user must know
 
@@ -33,7 +39,7 @@ columns yourself (`Query.new`, `Column.new`, `insert`, `update`, `delete`).
 - **An `insert` that fails with `Decode` has stored its row.** Trying again would store it
   twice.
 - **A NaN or infinite float is stored as null** in a nullable column, by `insert` and
-  `update`. The generated functions will refuse one. A filter that compares with one is refused.
+  `update`. The generated functions refuse one. A filter that compares with one is refused.
 - **Closing** waits up to the timeout you give for writes to reach the server. With a
   `data_dir`, unsent writes are kept and sent after the next open, and `close` succeeds.
   Without one they are lost, and `close` fails with `Unsynced`. A timeout of `0` neither

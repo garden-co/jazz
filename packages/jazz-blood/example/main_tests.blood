@@ -1,0 +1,368 @@
+/// The to-do program as a user runs it, against the server and relay the gate starts.
+namespace todo
+
+/// Runs one command and returns what it printed.
+fn todo(words: Vec<str>, timeout_ms: u64 = 10_000) -> str
+    needs { jazz.Native, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs }
+    fails { jazz.Error, std.sys.IoError, std.Malformed }
+{
+    std.sys.Env.Test.clear_args()
+    for word in words { std.sys.Env.Test.push_arg(word) }
+    provide { std.sys.Stdio.Capture } {
+        run(timeout_ms)?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+/// Starts with one to-do sent to the server and returns its id.
+fn add_first(set: Vec<str>) -> str
+    needs { jazz.Native, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs }
+    fails { jazz.Error, std.sys.IoError, std.Malformed }
+{
+    std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+    std.sys.Env.Test.set("JAZZ_URL", set[1])
+    std.sys.Env.Test.set("TODO_DATA", set[2])
+    std.sys.Env.Test.set("TODO_DEVICE_KEY", jazz.generate_device_key()?)
+    let added = todo(["add", "milk"])?
+    added.trim().split(" ")[1].clone()
+}
+
+/// Signs in with `key` set to `value`, then adds, finishes and watches a to-do.
+fn round_trip(key: str, value: str) needs { jazz.Native, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs }
+    fails { jazz.Error, std.sys.IoError, std.Malformed }
+{
+    std.sys.Env.Test.set(key, value)
+
+    let title = "milk for $key"
+    let added = todo(["add", title.clone()])?
+    let id = added.trim().split(" ")[1].clone()
+    assert todo(["list"])?.contains("[ ] $title  $id")
+    assert todo(["done", id.clone()])? == ""
+    assert todo(["list"])?.contains("[x] $title  $id")
+    watch_command()
+
+    let db = jazzapp.open(config()?)?
+    defer db.close(10_000)?
+    let live = db.subscribe(jazzapp.todos.query())?
+    defer live.close()
+    let seen = provide { std.sys.Stdio.Capture } {
+        watch_until(db, live, "+ [x] $title")?
+        jazzapp.todos.update(db, id.clone(), jazzapp.TodoPatch { title: .Some("$title, twice") })?
+        watch_until(db, live, "~ [x] $title, twice")?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    assert seen.contains(id)
+}
+
+/// `watch` runs until the user is signed out, so this breaks its output to end it at the first to-do it shows.
+fn watch_command() needs { jazz.Native, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs } {
+    std.sys.Env.Test.clear_args()
+    std.sys.Env.Test.push_arg("watch")
+    provide { std.sys.Stdio.BrokenPipe } {
+        try {
+            run()?
+            assert false
+        } catch {
+            jazz.Error { .. } => assert false
+            std.sys.IoError { kind, .. } => assert kind == .BrokenPipe
+        }
+    }
+}
+
+fn watch_until(db: jazz.Db, live: jazz.Live<jazzapp.Todo>, line: str)
+    needs { jazz.Native, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { jazz.Error, std.sys.IoError, std.Malformed }
+{
+    for _ in 0..100 {
+        assert watch_step(db, live)?
+        if std.sys.Stdio.Capture.stdout_text()?.contains(line) { return }
+    }
+    fail jazz.Error { kind: .Unknown, message: "watch never showed: $line" }
+}
+
+/// What both sign-ins need. `name` keeps their data apart.
+fn settings(name: str) -> Vec<str> needs { std.sys.Env } fails { jazz.Error } {
+    [setting("JAZZ_APP_ID")?, setting("JAZZ_URL")?, "${setting("JAZZ_DATA_DIR")?}/$name"]
+}
+
+test "with a token file, only a token signs in: never the device key" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TODO_TOKEN_FILE", "/token")
+        std.sys.Env.Test.set("TODO_DEVICE_KEY", "a key")
+        assert token()? is .None
+        match try { config()? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "you are signed out: there is no /token"
+        }
+
+        std.sys.write_text("/token", "")?
+        assert try { token()? } is .Err(_)
+        match try { config()? } {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message == "/token is empty"
+        }
+
+        std.sys.write_text("/token", "\r\n")?
+        assert try { token()? } is .Err(_)
+        std.sys.write_text("/token", "abc\r\n")?
+        let .Some(read) = token()? else { assert false }
+        assert read == "abc"
+    }
+}
+
+@tag("relay")
+test "a device key signs in, and watch shows a change" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("device-key")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.set("TODO_DATA", set[2])
+            let key = todo(["key"])?
+            round_trip("TODO_DEVICE_KEY", key[0..key.len() - 1].clone())?
+            let _ = todo(["add", "bread"])?
+            assert todo(["clear"])? == ""
+            assert todo(["list"])?.contains("[ ] bread")
+            assert !todo(["list"])?.contains("milk for TODO_DEVICE_KEY")
+        }
+    }
+}
+
+@tag("relay")
+test "a bearer token signs in, and watch shows a change" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("bearer")?
+        let token_file = "${setting("JAZZ_DATA_DIR")?}/token"
+        std.sys.write_text(token_file, "token-alice\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.set("TODO_DATA", set[2])
+            round_trip("TODO_TOKEN_FILE", token_file)?
+        }
+    }
+}
+
+/// Drop the connection so Jazz opens offline. Check which token it sends on the next attempt.
+fn wait_for_token(listener: std.os.Fd, current: str, seen: std.sync.Channel<bool>) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move conn)
+        let head = std.bytes.Bytes.new()
+        while !(head.to_str() ?? "").contains("\r\n\r\n") {
+            if std.sys.Net.recv(conn, mut head)? == 0 { break }
+        }
+        if (head.to_str() ?? "").lower().contains("authorization: bearer $current\r\n") {
+            let _ = seen.send(true)
+            return
+        }
+    }
+}
+
+fn base64url(text: str) -> str {
+    let out: Vec<u8> = std.Vec.filled(std.enc.base64_encoded_len(text.len(), .UrlNoPad), 0u8)
+    let _ = std.enc.base64_encode_into(std.bytes.of_str(text), .UrlNoPad, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+@tag("relay") @timeout(ms: 15_000)
+test "watch gives Jazz the new token from the file when it reconnects" {
+    provide { std.sys.Host, std.tasks.PoolTasks, jazz.Native } {
+        let set = settings("watch-token")?
+        let path = "${set[2]}.token"
+        // Jazz can reopen offline once this issuer and user have signed in here.
+        let claims = base64url(r#"{"iss":"https://idp.test","sub":"watch"}"#)
+        std.sys.write_text(path, "header.$claims.sig")?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        defer std.sys.Net.close_quiet(move listener)
+        let seen: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move seen)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.set("TODO_DATA", set[2])
+            std.sys.Env.Test.set("TODO_TOKEN_FILE", path)
+            let _ = todo(["list"])?
+            std.sys.Env.Test.set("JAZZ_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/jazz")
+            scope {
+                let server = fork { try { wait_for_token(listener, "token-watch.2", seen)? } }
+                defer std.tasks.Task.cancel(move server)
+                let db = jazzapp.open(config()?)?
+                defer db.close(0)?
+                let live = db.subscribe(jazzapp.todos.query())?
+                defer live.close()
+                std.sys.write_text(path, "token-watch.2")?
+                for _ in 0..40 {
+                    assert watch_step(db, live)?
+                    if seen.recv_timeout(0) is .Ok(true) { return }
+                }
+                fail jazz.Error { kind: .Unknown, message: "Jazz never sent the new token" }
+            }
+        }
+    }
+}
+
+@tag("relay") @timeout(ms: 15_000)
+test "watch shows the first device's to-do in an empty folder" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("watch")?
+        provide { std.sys.Env.Test } {
+            let id = add_first(set)?
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-second")
+            watch_command()
+            let db = jazzapp.open(config()?)?
+            defer db.close(0)?
+            assert db.one(jazzapp.todos.query(), tier: .Local)? is .Some(row) && row.id == id
+        }
+    }
+}
+
+@tag("relay")
+test "list shows a to-do from another device on the first run" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("list")?
+        provide { std.sys.Env.Test } {
+            let id = add_first(set)?
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-second")
+            assert todo(["list"])?.contains("[ ] milk  $id")
+        }
+    }
+}
+
+@tag("relay")
+test "done finishes a to-do from another device on the first run" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("done")?
+        provide { std.sys.Env.Test } {
+            let id = add_first(set)?
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-second")
+            assert todo(["done", id.clone()])? == ""
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-third")
+            assert todo(["list"])?.contains("[x] milk  $id")
+        }
+    }
+}
+
+@tag("relay")
+test "clear removes finished to-dos from another device on the first run" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("clear")?
+        provide { std.sys.Env.Test } {
+            let id = add_first(set)?
+            assert todo(["done", id.clone()])? == ""
+            let _ = todo(["add", "bread"])?
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-second")
+            assert todo(["clear"])? == ""
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-third")
+            let rows = todo(["list"])?
+            assert rows.contains("[ ] bread")
+            assert !rows.contains(id)
+        }
+    }
+}
+
+@tag("relay")
+test "offline, done saves here and list shows the change with a warning" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("offline-list")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let id = add_first(set)?
+            std.sys.Env.Test.set("JAZZ_URL", "http://127.0.0.1:1/jazz")
+            assert todo(["done", id.clone()], 200)?.contains("saved here")
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("list")
+            run(200)?
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("[x] milk  $id")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("out of date")
+        }
+    }
+}
+
+@tag("relay")
+test "offline, clear fails and keeps finished to-dos on this device" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("offline-clear")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let id = add_first(set)?
+            assert todo(["done", id.clone()])? == ""
+            std.sys.Env.Test.set("JAZZ_URL", "http://127.0.0.1:1/jazz")
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("clear")
+            try {
+                run(200)?
+                assert false
+            } catch {
+                jazz.Error { message, .. } => assert message.contains("Nothing cleared")
+                std.sys.IoError { .. } => assert false
+            }
+            assert todo(["list"], 200)?.contains("[x] milk  $id")
+        }
+    }
+}
+
+@tag("relay")
+test "clear with an extra argument leaves finished to-dos alone" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("clear-extra")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let id = add_first(set)?
+            assert todo(["done", id.clone()])? == ""
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("clear")
+            std.sys.Env.Test.push_arg("--help")
+            let status = main()
+            assert todo(["list"])?.contains("[x] milk  $id")
+            assert status != 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: todo")
+        }
+    }
+}
+
+@tag("relay")
+test "add with an extra argument leaves the list empty" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("add-extra")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("JAZZ_APP_ID", set[0])
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.set("TODO_DATA", set[2])
+            std.sys.Env.Test.set("TODO_DEVICE_KEY", jazz.generate_device_key()?)
+            std.sys.Env.Test.push_arg("add")
+            std.sys.Env.Test.push_arg("two")
+            std.sys.Env.Test.push_arg("words")
+            let status = main()
+            assert todo([])? == ""
+            assert status != 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: todo")
+        }
+    }
+}
+
+@tag("relay")
+test "add reports a write the server refuses and exits with an error" {
+    provide { std.sys.Host, jazz.Native } {
+        let set = settings("refused")?
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let id = add_first(set)?
+
+            // Offline, a second user can reuse the id. The server refuses it when add sends both writes.
+            std.sys.Env.Test.set("TODO_DEVICE_KEY", jazz.generate_device_key()?)
+            std.sys.Env.Test.set("TODO_DATA", "${set[2]}-second")
+            std.sys.Env.Test.set("JAZZ_URL", "http://127.0.0.1:1/jazz")
+            {
+                let db = jazzapp.open(config()?)?
+                defer db.close(0)?
+                let _: jazzapp.Todo = jazz.insert(db, "todos", jazzapp.Todo { id, title: "bread", done: false })?
+            }
+
+            std.sys.Env.Test.set("JAZZ_URL", set[1])
+            std.sys.Env.Test.clear_args()
+            std.sys.Env.Test.push_arg("add")
+            std.sys.Env.Test.push_arg("tea")
+            let status = main()
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("added ")
+            assert status != 0
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("write rejected")
+        }
+    }
+}

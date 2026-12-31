@@ -76,7 +76,7 @@ enum Commands {
         #[arg(long, default_value = ".")]
         dir: std::path::PathBuf,
         /// The bindings' language (repeatable); by default each whose
-        /// marker (package.json, Cargo.toml, Package.swift, build.gradle(.kts), go.mod) sits beside jazz.app.json.
+        /// marker (package.json, Cargo.toml, Package.swift, build.gradle(.kts), go.mod, package.blood) sits beside jazz.app.json.
         #[arg(long)]
         lang: Vec<String>,
         /// Fail when the files or bindings are stale; change nothing.
@@ -361,7 +361,7 @@ enum MigrationsAction {
         #[arg(long, default_value = ".")]
         dir: std::path::PathBuf,
         /// The bindings' language (repeatable); by default each whose
-        /// marker (package.json, Cargo.toml, Package.swift, build.gradle(.kts), go.mod) sits beside jazz.app.json.
+        /// marker (package.json, Cargo.toml, Package.swift, build.gradle(.kts), go.mod, package.blood) sits beside jazz.app.json.
         #[arg(long)]
         lang: Vec<String>,
     },
@@ -407,7 +407,7 @@ const JSON_ONLY_APP: &str = "TS is the source in alpha.66: this app has jazz.app
      the schema hashes and bundle id; see \
      https://jazz.tools/docs/operating/backups-and-upgrades#upgrading-from-alpha70-to-beta0), \
      then edit schema.ts beside your app's manifest (package.json, Cargo.toml, go.mod, \
-     Package.swift, build.gradle, …) and run `npx jazz-tools generate`.";
+     Package.swift, build.gradle, package.blood, …) and run `npx jazz-tools generate`.";
 
 /// `jazz-tools upgrade` is gone: shared with `npx jazz-tools`
 /// (`packages/jazz-tools/src/cli.ts`).

@@ -434,6 +434,7 @@ pub fn read(lang: Lang, bindings: &str) -> Result<Recorded, CodegenError> {
         Lang::Swift => crate::swift::read(bindings),
         Lang::Go => crate::go::read(bindings),
         Lang::Kotlin => crate::kotlin::read(bindings),
+        Lang::Blood => crate::blood::read(bindings),
     }
 }
 

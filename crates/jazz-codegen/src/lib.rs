@@ -8,6 +8,7 @@
 //! - [`rust`]: the Rust back end (`src/jazz_app.rs`).
 //! - [`swift`]: the Swift back end (`JazzApp.swift`).
 //! - [`go`]: the Go back end (`jazzapp/jazz_app.go`).
+//! - [`blood`]: the Blood back end (`jazz_app.blood`).
 //! - [`migrations`]: `migrations create`, the schema diff and stub writer.
 //! - [`bindings`]: what committed bindings record, for staleness checks.
 //!
@@ -15,6 +16,7 @@
 //! and a [`Lang`] variant. Plain string writers, no templates.
 
 pub mod bindings;
+pub mod blood;
 pub mod effect;
 pub mod go;
 mod json_schema;
@@ -106,6 +108,7 @@ pub enum Lang {
     Swift,
     Go,
     Kotlin,
+    Blood,
 }
 
 impl Lang {
@@ -117,8 +120,9 @@ impl Lang {
             "swift" => Ok(Lang::Swift),
             "kotlin" | "kt" => Ok(Lang::Kotlin),
             "go" | "golang" => Ok(Lang::Go),
+            "blood" => Ok(Lang::Blood),
             other => Err(CodegenError::unsupported(format!(
-                "generating bindings in `{other}` is not supported yet; supported: ts, rust, swift, kotlin, go"
+                "generating bindings in `{other}` is not supported yet; supported: ts, rust, swift, kotlin, go, blood"
             ))),
         }
     }
@@ -130,6 +134,7 @@ impl Lang {
         Lang::Swift,
         Lang::Kotlin,
         Lang::Go,
+        Lang::Blood,
     ];
 
     /// The file whose presence beside `jazz.app.json` says the app is
@@ -141,6 +146,7 @@ impl Lang {
             Lang::Swift => "Package.swift",
             Lang::Go => "go.mod",
             Lang::Kotlin => kotlin::MARKER,
+            Lang::Blood => "package.blood",
         }
     }
 
@@ -148,7 +154,8 @@ impl Lang {
     /// written in this language: a TS app has a `package.json`; a Rust app
     /// a `Cargo.toml` with a `[package]` that depends on `jazz-app-support` (a
     /// workspace root or another crate beside a TS app's files is not
-    /// one); a Go app a `go.mod` that requires the Go runtime module.
+    /// one); a Go app a `go.mod` that requires the Go runtime module; a
+    /// Blood app a `package.blood` that depends on the Blood runtime.
     /// Committed bindings say so too; the caller checks those.
     pub fn detected_in(self, dir: &std::path::Path) -> bool {
         let marker = dir.join(self.marker());
@@ -178,6 +185,8 @@ impl Lang {
             Lang::Go => {
                 std::fs::read_to_string(marker).is_ok_and(|go_mod| go::is_app_module(&go_mod))
             }
+            Lang::Blood => std::fs::read_to_string(marker)
+                .is_ok_and(|manifest| blood::is_app_package(&manifest)),
         }
     }
 
@@ -189,6 +198,7 @@ impl Lang {
             Lang::Swift => swift::FORMAT,
             Lang::Go => go::FORMAT,
             Lang::Kotlin => kotlin::FORMAT,
+            Lang::Blood => blood::FORMAT,
         }
     }
 
@@ -200,6 +210,7 @@ impl Lang {
             Lang::Swift => swift::FILE,
             Lang::Go => go::FILE,
             Lang::Kotlin => kotlin::FILE,
+            Lang::Blood => blood::FILE,
         }
     }
 }
@@ -222,6 +233,7 @@ pub fn generate_app(lang: Lang, app: &App) -> Result<String, CodegenError> {
         Lang::Swift => swift::generate(app),
         Lang::Go => go::generate(app),
         Lang::Kotlin => kotlin::generate(app),
+        Lang::Blood => blood::generate(app),
     }
 }
 

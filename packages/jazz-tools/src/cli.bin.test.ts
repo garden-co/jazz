@@ -148,7 +148,7 @@ describe("bin integration", () => {
         "TS is the source in alpha.66: this app has jazz.app.json but no schema.ts. " +
           "Write schema.ts from it with `npx jazz-tools@2.0.0-alpha.70 upgrade` (it keeps the schema hashes and bundle id; " +
           "see https://jazz.tools/docs/operating/backups-and-upgrades#upgrading-from-alpha70-to-beta0), " +
-          "then edit schema.ts beside your app's manifest (package.json, Cargo.toml, go.mod, Package.swift, build.gradle, …) " +
+          "then edit schema.ts beside your app's manifest (package.json, Cargo.toml, go.mod, Package.swift, build.gradle, package.blood, …) " +
           "and run `npx jazz-tools generate`.",
       );
       expect(await readFile(join(root, "jazz.app.json"), "utf8")).toBe(before);

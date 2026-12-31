@@ -1,0 +1,15 @@
+Package {
+    name: "todo"
+    entry: "todo.main"
+    // The folder you unpacked libjazz_ffi.a into.
+    ffi: Ffi { common: Link { lib_dirs: ["vendor/lib"] } }
+    deps: [
+        Dep {
+            // In your own app: source: .Git { url: "https://github.com/garden-co/jazz.git", tag: "...", path: "packages/jazz-blood" }
+            // with allow_callbacks: ["jazz_blood_on_event", "jazz_blood_on_request"].
+            name: "jazz"
+            source: .Path { path: ".." }
+            allow_ffi: true
+        }
+    ]
+}

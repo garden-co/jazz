@@ -151,7 +151,7 @@ impl From<Lang> for Selected {
 /// The languages `dir`'s app is written in: those given, or else each that
 /// [`Lang::detected_in`] finds there (a `package.json`; a `Cargo.toml` of
 /// a crate depending on `jazz-app-support`; a `Package.swift` depending on Jazz;
-/// a `go.mod` requiring `jazz-go`) or
+/// a `go.mod` requiring `jazz-go`; a `package.blood` depending on `jazz`) or
 /// whose bindings are committed there.
 pub fn languages(dir: &Path, given: &[Lang]) -> Result<Vec<Selected>, String> {
     languages_or(dir, given, None)
@@ -169,6 +169,7 @@ pub const LANGUAGE_MANIFESTS: &[&str] = &[
     "settings.gradle",
     "settings.gradle.kts",
     "go.mod",
+    "package.blood",
 ];
 
 /// [`languages`], and `fallback` when nothing is detected and no
@@ -209,7 +210,7 @@ pub fn languages_or(
     if found.is_empty() {
         return Err(format!(
             "{}: nothing beside {APP_FILE} says which language to generate bindings in \
-             (a package.json, the Cargo.toml of a crate depending on jazz-app-support, a Package.swift depending on Jazz (jazz-swift), a build.gradle.kts or build.gradle depending on jazz-kotlin, or a go.mod requiring jazz-go); pass --lang",
+             (a package.json, the Cargo.toml of a crate depending on jazz-app-support, a Package.swift depending on Jazz (jazz-swift), a build.gradle.kts or build.gradle depending on jazz-kotlin, a go.mod requiring jazz-go, or a package.blood depending on jazz); pass --lang",
             shown(&dir),
         ));
     }
@@ -1484,6 +1485,51 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn a_blood_app_is_found_by_its_dependency_on_the_runtime() {
+        const PACKAGE: &str = "Package { name: \"todo\", deps: [Dep { name: \"jazz\" }] }\n";
+        let dir = dir();
+        std::fs::write(dir.join(APP_FILE), V1).unwrap();
+        std::fs::write(dir.join("package.blood"), "Package { name: \"todo\" }\n").unwrap();
+        assert!(
+            languages(&dir, &[])
+                .unwrap_err()
+                .contains("a package.blood depending on jazz")
+        );
+        std::fs::write(dir.join("package.blood"), PACKAGE).unwrap();
+        let langs = languages(&dir, &[]).unwrap();
+        assert_eq!(
+            langs,
+            [Selected {
+                lang: Lang::Blood,
+                detected: true
+            }]
+        );
+        let outcome = generate(&dir, &langs, false).unwrap();
+        assert_eq!(outcome.written, ["jazz_app.blood"]);
+        generate(&dir, &langs, true).unwrap();
+
+        // What Blood can't bind is skipped beside another language, and an
+        // error where Blood was asked for.
+        std::fs::remove_file(dir.join("jazz_app.blood")).unwrap();
+        std::fs::write(dir.join(APP_FILE), V1.replace("title", "query")).unwrap();
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        let langs = languages(&dir, &[]).unwrap();
+        let outcome = generate(&dir, &langs, false).unwrap();
+        assert_eq!(outcome.written, ["jazz.generated.ts"]);
+        assert!(
+            outcome.warnings.iter().any(|w| w.contains("`todos.query`")),
+            "{outcome:?}"
+        );
+        assert!(!dir.join("jazz_app.blood").exists());
+        assert!(
+            generate(&dir, &[Lang::Blood.into()], false)
+                .unwrap_err()
+                .contains("`todos.query`")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Two enum values Rust names alike, which TS bindings express and Rust
     /// bindings refuse.
     const RUST_UNSUPPORTED: &str = r#"{ "format": 1, "tables": { "todos": { "columns": { "status": { "enum": ["in-progress", "in_progress"] } } } } }"#;
@@ -1571,7 +1617,12 @@ mod layout_tests {
             languages_or(&other, &[], Some(Lang::TypeScript)).unwrap(),
             vec![Selected::from(Lang::TypeScript)]
         );
-        for manifest in ["Package.swift", "build.gradle.kts", "go.mod"] {
+        for manifest in [
+            "Package.swift",
+            "build.gradle.kts",
+            "go.mod",
+            "package.blood",
+        ] {
             std::fs::write(other.join(manifest), "").unwrap();
             assert!(
                 languages_or(&other, &[], Some(Lang::TypeScript)).is_err(),

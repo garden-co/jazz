@@ -19,7 +19,7 @@ Pass `--schema-dir <path>` to point them elsewhere.
 
 Projects in other languages, such as a Rust backend client, generate their bindings with
 `npx jazz-tools generate` too, from a `schema.ts` beside their own manifest (`Cargo.toml`, `go.mod`,
-`Package.swift`, `build.gradle.kts`); no `package.json` is needed. `schema.ts` is the only source:
+`Package.swift`, `build.gradle.kts`, `package.blood`); no `package.json` is needed. `schema.ts` is the only source:
 `jazz.app.json` and `jazz.permissions.json` are generated, so don't edit them. In an app with
 `jazz.app.json` but no `schema.ts` (an alpha.65 Rust, Go, Swift or Kotlin app), `generate` and
 `migrations create` refuse: write `schema.ts` from the JSON files as
