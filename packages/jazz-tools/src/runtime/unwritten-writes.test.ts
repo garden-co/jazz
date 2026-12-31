@@ -36,6 +36,8 @@ const app = testApp({
     notes: { columns: { text: "string" } },
   },
 });
+const rooms = app.rooms as typeof app.rooms & { readonly _encryptionSpace: true };
+const members = (app as unknown as Record<string, never>)["__e2ee_members"];
 const member = "exists __e2ee_members(scopeId = table_id('rooms'), identifier = ";
 const inRoom = `${member}this.roomId, accountId = session.user)`;
 const permissions = {
@@ -75,7 +77,7 @@ beforeEach(async () => {
   const self = await db.encryption.members.row({ table: "rooms", id: roomId }, account());
   const room = await db.transaction((tx) => {
     tx.insert(app.rooms, { name: "band" }, { id: roomId });
-    tx.insert(app.__e2ee_members, self);
+    tx.insert(members, self);
   });
   await room.wait(GLOBAL);
 
@@ -91,7 +93,11 @@ beforeEach(async () => {
   limits = new Map();
   looks = new Set();
   const { setTimeout: set, clearTimeout: clear } = globalThis;
-  vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms, ...rest) => {
+  vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+    run: () => void,
+    ms?: number,
+    ...rest: unknown[]
+  ) => {
     if (ms === 200) {
       const look = set(() => (looks.delete(look), run()), 20);
       looks.add(look);
@@ -160,7 +166,7 @@ it("counts an update made right after the client opened", async () => {
   const open = () =>
     openEncryptedTestDevice(host, { app, permissions, ...stores, dataPath }, cleanups);
   const bob = await open();
-  await db.encryption.members.add(app.rooms, roomId, bob.account).wait(GLOBAL);
+  await db.encryption.members.add(rooms, roomId, bob.account).wait(GLOBAL);
   const { id } = await say("one").wait(GLOBAL);
   const seen = async (from: Db) =>
     vi.waitFor(async () => {
@@ -351,7 +357,7 @@ it("uploads a write that is stored just before the 5 seconds end", async () => {
 it("uploads what is stored once the connection is back", async () => {
   answer("made");
   const bob = await openEncryptedTestDevice(host, { app, permissions }, cleanups);
-  await db.encryption.members.add(app.rooms, roomId, bob.account).wait(GLOBAL);
+  await db.encryption.members.add(rooms, roomId, bob.account).wait(GLOBAL);
   await say("one").wait(GLOBAL);
   await db.disconnect();
   await say("two").wait({ tier: "local" });
@@ -370,7 +376,7 @@ it("uploads what is stored once the connection is back", async () => {
 async function withoutKey(dataPath?: string) {
   answer("made");
   const bob = await openEncryptedTestDevice(host, { app, permissions, dataPath }, cleanups);
-  await db.encryption.members.add(app.rooms, roomId, bob.account).wait(GLOBAL);
+  await db.encryption.members.add(rooms, roomId, bob.account).wait(GLOBAL);
   await vi.waitFor(async () => {
     expect(await bob.db.all(app.rooms, { tier: "remote" })).toHaveLength(1);
   }, 10_000);
