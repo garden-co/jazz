@@ -175,6 +175,8 @@ gh workflow run release-publish.yml --ref main \
   waits up to 20 min, then fails and names what is missing; the release stays a
   draft. "Re-run failed jobs" waits again, without a new npm approval or upload.
   If a package stays missing, see on npmjs.com whether it awaits approval.
+  It also fails, at once, if npm's file differs from this run's: the release was
+  partly published from another build. Continue with that build (`artifacts-run-id`).
 - The Swift leg starts with the others, but pushes its tag only once the public
   release serves the library its package downloads (up to 45 min). If another
   leg fails, the release stays a draft and Swift gives up soon after, with
@@ -183,6 +185,8 @@ gh workflow run release-publish.yml --ref main \
   the re-run.
 - Each leg skips what is already published: after a partial failure, use
   "Re-run failed jobs" (the re-run waits for approval again).
+  A new run may take a different build of the same tree (the release commit's own,
+  once it is done): give it the first run's `artifacts-run-id`.
 - While Maven Central is paused ([Kotlin](#kotlin)), the Maven leg needs no
   approval: it signs the bundle with a throwaway key, checks it and uploads
   nothing. It must still succeed. "Maven Central serves it" is skipped. The
