@@ -303,6 +303,21 @@ describe("TableDataGrid", () => {
     expect(screen.queryByText("No rows")).toBeNull();
   });
 
+  it("says why the overlay shows no rows of an app with encrypted columns", () => {
+    mockUseAll.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      error: new Error("this client can't open an app that declares end-to-end encryption yet"),
+    });
+
+    renderGrid();
+
+    const alert = screen.getByRole("alert").textContent;
+    expect(alert).toContain("This app has encrypted columns");
+    expect(alert).toContain("/jazz/inspect/");
+    expect(alert).not.toContain("Could not load rows");
+  });
+
   it("can hide the creator and updater columns", () => {
     renderGrid();
 

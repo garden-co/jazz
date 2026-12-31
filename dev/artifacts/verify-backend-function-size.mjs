@@ -23,7 +23,7 @@ const NFT_VERSION = "1.11.12";
 const PLATFORM_PACKAGE = "@garden-co/jazz-napi-linux-x64-gnu";
 const LINUX_BINARY = "jazz-napi.linux-x64-gnu.node";
 
-function tarballFor(dir, files, name, version) {
+export function tarballFor(dir, files, name, version) {
   const file = `${name.replace(/^@/, "").replace("/", "-")}-${version}.tgz`;
   if (!files.includes(file)) throw new Error(`${dir} has no ${file}`);
   return join(dir, file);
@@ -78,7 +78,7 @@ export function isNetworkFailure(output) {
   return NETWORK_ERROR.test(output);
 }
 
-async function installWithRetry(
+export async function installWithRetry(
   work,
   { attempts = INSTALL_ATTEMPTS, backoff = INSTALL_BACKOFF_MS } = {},
 ) {
@@ -114,20 +114,27 @@ async function installWithRetry(
   }
 }
 
+/**
+ * npm overrides pointing every jazz package at its tarball in `dir`, so
+ * nothing at `version` comes from the registry (it isn't there before publish).
+ */
+export function tarballOverrides(dir, files, version) {
+  const overrides = {};
+  for (const name of ["jazz-wasm", "jazz-napi"])
+    overrides[name] = `file:${tarballFor(dir, files, name, version)}`;
+  for (const file of files) {
+    const match = /^garden-co-(jazz-napi-[a-z0-9-]+)-\d.*\.tgz$/.exec(file);
+    if (match) overrides[`@garden-co/${match[1]}`] = `file:${join(dir, file)}`;
+  }
+  return overrides;
+}
+
 export async function verifyBackendFunctionSize(dirArg, version) {
   const dir = resolve(dirArg);
   const files = readdirSync(dir);
   const work = mkdtempSync(join(tmpdir(), "jazz-backend-size-"));
   try {
-    // Every jazz tarball as an override, so nothing at <version> comes from
-    // the registry (it isn't there before publish).
-    const overrides = {};
-    for (const name of ["jazz-wasm", "jazz-napi"])
-      overrides[name] = `file:${tarballFor(dir, files, name, version)}`;
-    for (const file of files) {
-      const match = /^garden-co-(jazz-napi-[a-z0-9-]+)-\d.*\.tgz$/.exec(file);
-      if (match) overrides[`@garden-co/${match[1]}`] = `file:${join(dir, file)}`;
-    }
+    const overrides = tarballOverrides(dir, files, version);
     if (!overrides[PLATFORM_PACKAGE]) throw new Error(`${dir} has no ${PLATFORM_PACKAGE} tarball`);
     writeFileSync(
       join(work, "package.json"),

@@ -14,7 +14,7 @@
 // into .next/standalone, which is the file set Vercel ships. It then moves the
 // app's own node_modules away, starts the standalone server and requests the
 // route. It also checks that the build ships no Jazz WASM, and that the
-// Inspector still serves its page and both WASM builds from those files.
+// Inspector still serves its page and the overlay's gzipped WASM from those files.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -33,6 +33,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const repo = join(packageDir, "..", "..");
@@ -286,6 +287,7 @@ async function get(url, deadline, read = (response) => response.json()) {
       return {
         status: response.status,
         type: response.headers.get("content-type"),
+        encoding: response.headers.get("content-encoding"),
         body: await read(response),
       };
     } catch (error) {
@@ -358,8 +360,9 @@ test(
         );
         assert.deepEqual(body, { ok: true, body: "traced" });
 
-        // The Inspector, from the same traced files: its page, and each WASM
-        // build it loads, served from inspector-ui-files' modules.
+        // The Inspector, from the same traced files: its page, and the one WASM
+        // build its overlay loads (gzipped, see packages/inspector/embedded-build.ts),
+        // served from inspector-ui-files' modules.
         const text = (response) => response.text();
         const page = await get(`http://127.0.0.1:${port}/jazz/inspect/`, Date.now() + 10_000, text);
         assert.equal(page.status, 200, `the Inspector page answered ${page.status}\n${output}`);
@@ -377,20 +380,23 @@ test(
             ),
           ).href
         );
-        const wasmAssets = Object.keys(INSPECTOR_UI_FILES ?? {}).filter((path) =>
-          path.endsWith(".wasm"),
+        const runtimes = Object.keys(INSPECTOR_UI_FILES ?? {}).filter((path) =>
+          /\.(wasm|gz)$/.test(path),
         );
-        assert.ok(wasmAssets.length >= 2, `the Inspector carries both WASM builds: ${wasmAssets}`);
-        for (const path of wasmAssets) {
-          const asset = await get(
-            `http://127.0.0.1:${port}/jazz/inspect/${path}`,
-            Date.now() + 10_000,
-            async (response) => (await response.arrayBuffer()).byteLength,
-          );
-          assert.equal(asset.status, 200, `${path} answered ${asset.status}\n${output}`);
-          assert.equal(asset.type, "application/wasm", path);
-          assert.ok(asset.body > 1_000_000, `${path} is ${asset.body} bytes`);
-        }
+        assert.equal(runtimes.length, 1, `the Inspector carries one WASM build: ${runtimes}`);
+        assert.match(runtimes[0], /^assets\/jazz_wasm_plain_bg-[^/]+\.gz$/);
+        const [path] = runtimes;
+        const asset = await get(
+          `http://127.0.0.1:${port}/jazz/inspect/${path}`,
+          Date.now() + 10_000,
+          async (response) => Buffer.from(await response.arrayBuffer()),
+        );
+        assert.equal(asset.status, 200, `${path} answered ${asset.status}\n${output}`);
+        assert.equal(asset.type, "application/gzip", path);
+        assert.equal(asset.encoding, null, "the overlay unzips it, not the browser");
+        const wasm = gunzipSync(asset.body);
+        assert.equal(wasm.subarray(0, 4).toString("latin1"), "\0asm", path);
+        assert.ok(wasm.byteLength > 1_000_000, `${path} is ${wasm.byteLength} bytes`);
       } finally {
         server.kill();
       }
