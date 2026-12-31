@@ -41,6 +41,7 @@ indexed_db_futures = "0.6.4"
 rsqlite-vfs = "0.1"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
+web-sys = { version = "0.3", features = ["DomException", "IdbTransaction"] }
 
 [dev-dependencies]
 wasm-bindgen-test = "0.3"
