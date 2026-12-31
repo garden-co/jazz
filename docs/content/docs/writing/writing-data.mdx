@@ -403,6 +403,11 @@ confirmation the caller waits for:
 
 <WriteTierDiagram />
 
+In a browser, a write is safe once its `wait({ tier: "local" })` has finished, usually within a fraction of a
+second: it is then stored on the device, or Core has accepted it. If the page is closed or reloaded before that,
+the write can be lost without a warning. The exception is a client that keeps its data only in memory: there,
+wait for `tier: "global"`, because a reload loses any write that Core hasn't accepted yet.
+
 Offline, only `local` can resolve. A `global` wait stays pending until the device
 reconnects and Core accepts or rejects the queued write, however long the outage
 lasts. Both choices apply the initial mutation locally and upload it when connected.
