@@ -1,3 +1,8 @@
+import {
+  heldByAnotherWorker,
+  isStoreHeldByAnotherTabError,
+  otherWorkerReleased,
+} from "../store-held-by-another-tab-error.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createBrowserSharedWorkerBaseName,
@@ -687,6 +692,41 @@ describe("browser SharedWorker realm identity", () => {
     const retired = lease.retire();
     await vi.runAllTimersAsync();
     await retired;
+  });
+
+  it("names a worker that keeps the store, and whether it still does", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "SharedWorker",
+      class {
+        readonly port = new DelayedLeasePort(0, true, true, 0, false, "owned by another realm");
+      },
+    );
+    let query = async () => ({ held: [{ name: "jazz:browser-physical-database:kept-root" }] });
+    vi.stubGlobal("navigator", { locks: { query: () => query() } });
+
+    const acquiring = SharedBrowserForegroundNodeLease.acquire({
+      dbName: "kept-root",
+      storageOwner: "owner",
+    }).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    const error = await acquiring;
+    expect(isStoreHeldByAnotherTabError(error)).toBe(true);
+    if (!heldByAnotherWorker(error)) throw error;
+
+    let released: boolean | undefined;
+    void otherWorkerReleased(error, () => false).then((answer) => (released = answer));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(released).toBeUndefined();
+    // A page the browser is putting away gets no answer: that isn't a release.
+    query = async () => {
+      throw new DOMException("not fully active", "InvalidStateError");
+    };
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(released).toBeUndefined();
+    query = async () => ({ held: [{ name: "jazz:browser-physical-database:other-root" }] });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(released).toBe(true);
   });
 
   it("rejects readiness when an alive runtime never finishes its five-minute startup grace", async () => {
