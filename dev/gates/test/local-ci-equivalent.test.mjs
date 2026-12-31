@@ -45,7 +45,7 @@ const sccacheExportStep = Object.freeze({
   run:
     [
       'if [ "${CACHE_STORE}" = "r2" ]; then',
-      '  node dev/ci/r2-cache-credentials.mjs || echo "JAZZ_SHARED_CACHE=off" >> "${GITHUB_ENV}"',
+      '  node dev/ci/r2-cache-credentials.mjs || echo "SHARED_COMPILE_CACHE=off" >> "${GITHUB_ENV}"',
       "  exit 0",
       "fi",
       'echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"',

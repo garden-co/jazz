@@ -6,7 +6,7 @@
 // within the hour. This script exports them, with the cache's address, to the
 // job's later steps, in place of the AWS ones.
 //
-// Never fails the job: without credentials it exports JAZZ_SHARED_CACHE=off,
+// Never fails the job: without credentials it exports SHARED_COMPILE_CACHE=off,
 // drops the AWS ones, and the job compiles without the shared cache. It tries
 // once and never falls back to other access.
 import { createHash, createHmac } from "node:crypto";
@@ -108,7 +108,7 @@ export async function run({
     log(`Compile cache: R2, through ${env.CACHE_FUNCTION}`);
   } catch (error) {
     exported = {
-      JAZZ_SHARED_CACHE: "off",
+      SHARED_COMPILE_CACHE: "off",
       AWS_ACCESS_KEY_ID: "",
       AWS_SECRET_ACCESS_KEY: "",
       AWS_SESSION_TOKEN: "",
@@ -121,7 +121,7 @@ export async function run({
       .map(([name, value]) => `${name}=${value}\n`)
       .join(""),
   );
-  return exported.JAZZ_SHARED_CACHE !== "off";
+  return exported.SHARED_COMPILE_CACHE !== "off";
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) await run();

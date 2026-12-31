@@ -183,7 +183,7 @@ runs:
           sccache_dir="${RUNNER_TEMP}/sccache"
           sccache_socket="${sccache_dir}/server.sock"
           mkdir -p "${sccache_dir}"
-          if [[ "${ENABLE_S3}" == "true" && "${JAZZ_SHARED_CACHE:-}" == "off" ]]; then
+          if [[ "${ENABLE_S3}" == "true" && "${SHARED_COMPILE_CACHE:-}" == "off" ]]; then
             ENABLE_S3=false
           fi
           if [[ "${ENABLE_S3}" == "true" ]]; then

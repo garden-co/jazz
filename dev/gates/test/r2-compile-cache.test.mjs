@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
 import { run, signedHeaders } from "../../ci/r2-cache-credentials.mjs";
+import { exactCiEnvironment } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const yaml = (file) => parse(fs.readFileSync(path.join(root, file), "utf8"));
@@ -26,7 +27,7 @@ const signedIn = {
   CACHE_FUNCTION: "jazz-ci-r2-cache-read",
 };
 const off = {
-  JAZZ_SHARED_CACHE: "off",
+  SHARED_COMPILE_CACHE: "off",
   AWS_ACCESS_KEY_ID: "",
   AWS_SECRET_ACCESS_KEY: "",
   AWS_SESSION_TOKEN: "",
@@ -136,6 +137,12 @@ test("any failure turns the shared cache off, once, without printing the answer"
   assert.equal(calls.length, 0);
 });
 
+test("the CI partitions accept what a job without credentials exports", async (t) => {
+  const { exported } = await credentials(t, { respond: () => new Response("", { status: 403 }) });
+  assert.deepEqual(exported, off);
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin", ...exported }), { PATH: "/bin", ...off });
+});
+
 // A stand-in for sccache whose server starts only if the chain it is given works.
 const startSteps = [
   [".github/actions/setup-blacksmith/action.yml", "Start isolated sccache daemon"],
@@ -208,7 +215,7 @@ for (const step of startSteps) {
       const without = start(
         t,
         step,
-        { ENABLE_S3: "true", JAZZ_SHARED_CACHE: "off" },
+        { ENABLE_S3: "true", SHARED_COMPILE_CACHE: "off" },
         { remoteWorks: false },
       );
       assert.equal(without.status, 0, without.stderr);
@@ -216,11 +223,43 @@ for (const step of startSteps) {
     });
 }
 
+test("macOS jobs sign in only where a role trusts the ref", (t) => {
+  const { run: script } = yaml(".github/actions/apple-sccache/action.yml").runs.steps.find(
+    ({ id }) => id === "tier",
+  );
+  const role = (EVENT, REF, TRUSTED_PR = "false") => {
+    const output = path.join(temporary(t), "output");
+    const { status, stderr } = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_OUTPUT: output,
+        EVENT,
+        REF,
+        TRUSTED_PR,
+        WRITER: "writer",
+        READER: "reader",
+      },
+    });
+    assert.equal(status, 0, stderr);
+    return exportsIn(output).role;
+  };
+  for (const event of ["push", "schedule", "workflow_dispatch"])
+    assert.equal(role(event, "refs/heads/main"), "writer", event);
+  assert.equal(role("pull_request", "refs/pull/1/merge", "true"), "reader");
+  assert.equal(role("pull_request", "refs/pull/1/merge"), "");
+  for (const ref of ["release", "changeset-release/main", "a-branch"])
+    for (const event of ["push", "workflow_dispatch"])
+      assert.equal(role(event, `refs/heads/${ref}`), "", `${event} on ${ref}`);
+});
+
 test("one variable chooses the store, and each job calls only the function of its role", () => {
   const { jobs } = yaml(".github/workflows/ci-suite.yml");
   let seen = 0;
   for (const [name, { steps = [] }] of Object.entries(jobs)) {
-    for (const step of steps.filter((step) => step.name?.startsWith("Authenticate trusted sccache")))
+    for (const step of steps.filter((step) =>
+      step.name?.startsWith("Authenticate trusted sccache"),
+    ))
       assert.equal(step["continue-on-error"], "${{ vars.SCCACHE_STORE == 'r2' }}", name);
     const step = steps.find((step) => step.name === "Export trusted sccache configuration");
     if (!step) continue;
