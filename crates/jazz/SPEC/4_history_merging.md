@@ -1148,6 +1148,14 @@ the change superseded. It is refused outright for:
   derive from merge inputs kept in history (E2EE protocol §5.7);
 - system tables.
 
+Schema versions share stored tables (ch. 10), so the first two apply when
+any admitted version that shares the table declares them, whichever version
+the call names it by. The backend states its schema version's hash with
+the request, and `table` is looked up in that version's names; a table it
+does not have, or a request that states no version, is looked up in the
+schema the store opened with. A version the authority never admitted is
+refused. Erasure (§4.11) finds its table the same way.
+
 A truncation is a write of the authority's own. Each truncated row gets a
 new version at a fresh position: it keeps the row's cells and deletion
 state, authors no column (state `NO_CONTENT`), and carries the state bit
@@ -1220,8 +1228,8 @@ the refusal tells it nothing.
 
 An erasure is refused, as a truncation is, while a cross-shard commit
 holds one of the rows or a row has changes not yet fanned out, and
-outright for a table with `branchBy` (a branch view's frozen base reads
-the row from history) and for system tables.
+outright for a table any admitted version gives `branchBy` (a branch view's
+frozen base reads the row from history) and for system tables.
 
 What reads the erased row:
 
