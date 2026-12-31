@@ -12,9 +12,11 @@ use std::collections::BTreeMap;
 
 use duplex_transport::duplex;
 use jazz::db::{
-    Db, DbConfig, DbIdentity, ErrorCode, ReadOpts, ReadTier, SubscriptionEvent, block_on,
+    Db, DbConfig, DbIdentity, ErrorCode, ExactWriteTarget, InsertOptions, ReadOpts, ReadTier,
+    SubscriptionEvent, SubscriptionStream, UpdateOptions, WriteTarget, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
+use jazz::protocol::{BranchSelector, BranchViewBase};
 use jazz::query::{ArraySubquery, ArraySubqueryRequirement, Query};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
@@ -171,6 +173,106 @@ fn a_relation_subscription_beside_a_plain_one_keeps_its_relations() {
         panic!("categories are an array");
     };
     assert_eq!(categories.len(), 2);
+}
+
+/// Only the related table is branched, so the root reads the same in every
+/// view: lists of one query open in several branch views each nest their own
+/// view's rows, whichever opened first, as they open and as rows change.
+#[test]
+fn lists_in_several_branch_views_each_nest_their_own_rows() {
+    let schema = || {
+        compile_schema(
+            &SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("spaces")
+                        .column("name", ColumnType::Text)
+                        .policies(allow_all_policies()),
+                )
+                .table(
+                    TableSchemaBuilder::new("pages")
+                        .fk_column("space", "spaces")
+                        .column("title", ColumnType::Text)
+                        .column("branch_id", ColumnType::Uuid)
+                        .branch_by("branch_id")
+                        .policies(allow_all_policies()),
+                )
+                .build(),
+        )
+    };
+    let on = |n: u8| BranchSelector::new([("branch_id", Value::Uuid(id(9, n).0))]);
+    let main = || ReadOpts::default().branch_view(on(1), None);
+    let over = || ReadOpts::default().branch_view(on(2), Some(BranchViewBase::Current(on(1))));
+    let draft = || ReadOpts::default().branch_view(on(2), None);
+    type View<'a> = (&'a dyn Fn() -> ReadOpts, &'a str, &'a str);
+    let views: [View; 3] = [
+        (&main, "main", "main again"),
+        (&over, "draft", "draft again"),
+        (&draft, "draft", "draft again"),
+    ];
+    for first in 0..views.len() {
+        let config = DbConfig::new(
+            schema(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([0; 16]),
+                author: AuthorSubject::SYSTEM,
+            },
+        );
+        let db = block_on(Db::open(config)).unwrap();
+        seed(&db, "spaces", id(1, 1), &[("name", text("space"))]);
+        for (branch, title) in [(1, "main"), (2, "draft")] {
+            let cells = BTreeMap::from([
+                ("space".to_owned(), Value::Uuid(id(1, 1).0)),
+                ("title".to_owned(), text(title)),
+            ]);
+            let options = InsertOptions {
+                row_id: Some(id(2, 1)),
+                target: ExactWriteTarget::Branch(on(branch)),
+                ..Default::default()
+            };
+            block_on(db.insert("pages", cells, options)).unwrap();
+        }
+        let query = Query::from("spaces")
+            .array_subquery(ArraySubquery::new("pages", "pages", "space", "id"));
+        let query = db.prepare_query(&query).unwrap();
+        let mut open: Vec<(SubscriptionStream, View)> = (0..views.len())
+            .map(|n| views[(first + n) % views.len()])
+            .map(|view| (block_on(db.subscribe(&query, view.0())).unwrap(), view))
+            .collect();
+        let mut titles = |later: bool| {
+            for (stream, (_, opened, changed)) in &mut open {
+                let rows = delivered(std::iter::from_fn(|| stream.try_next_event()));
+                let [row] = &rows[..] else {
+                    panic!("one space, not {rows:?}")
+                };
+                let expected = if later { *changed } else { *opened };
+                let Value::Array(pages) = cell(row, "pages") else {
+                    panic!("pages are an array");
+                };
+                let shown: Vec<bool> = pages
+                    .iter()
+                    .map(|page| match page {
+                        Value::Record(page) => page.to_values().unwrap().contains(&text(expected)),
+                        other => panic!("a page is a record, not {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(shown, [true], "first {first}: only {expected}");
+            }
+        };
+        titles(false);
+        for (branch, title) in [(1, "main again"), (2, "draft again")] {
+            let options = UpdateOptions {
+                target: WriteTarget::BranchView {
+                    head: on(branch),
+                    base: None,
+                },
+                ..Default::default()
+            };
+            let cells = BTreeMap::from([("title".to_owned(), text(title))]);
+            block_on(db.update("pages", id(2, 1), cells, options)).unwrap();
+        }
+        block_on(db.tick()).unwrap();
+        titles(true);
+    }
 }
 
 #[test]

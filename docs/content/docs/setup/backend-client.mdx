@@ -208,6 +208,11 @@ doesn't fail or answer from the local store. Give a job its own timeout, or read
 explicitly when an answer now matters more than a fresh one: `db.all(query, { tier: "local-first" })`
 in TypeScript, `jazz.all_with(query, ReadTier::LocalFirst)` in Rust.
 
+**In Go, pass a tier to read from your main backend.** A Go read without one returns only what this
+client has already loaded and doesn't ask the main backend, so it can miss rows that other clients
+wrote. `query.Tier(jazz.ReadRemote).All(ctx, client)` waits for the main backend's answer. A
+subscription without a tier does pick up other clients' writes by itself.
+
 The session opens as whatever your main backend trusts the token as: with backend authority for a
 trusted machine, or signed in as its user for a scoped one. Your main backend's API routes see the
 same identity, so `jazz.sessionFor(request)` works for requests that

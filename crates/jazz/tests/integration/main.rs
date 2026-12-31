@@ -52,6 +52,8 @@ mod commit_atomicity_frames;
 mod composite_indexes;
 #[path = "../counters_across_versions.rs"]
 mod counters_across_versions;
+#[path = "../create_without_branch.rs"]
+mod create_without_branch;
 #[path = "../created_by_index.rs"]
 mod created_by_index;
 #[path = "../created_by_seek.rs"]
@@ -207,6 +209,8 @@ mod negated_exists_policies;
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
 mod nested_relation_reuse;
+#[path = "../one_time_reads_after_access_changes.rs"]
+mod one_time_reads_after_access_changes;
 #[path = "../open_long_lineage.rs"]
 mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
@@ -281,10 +285,18 @@ mod relayed_read_refusal;
 mod remote_read_after_bulk_writes;
 #[path = "../reopened_admitted_versions.rs"]
 mod reopened_admitted_versions;
+#[path = "../repeated_reads_across_branches.rs"]
+mod repeated_reads_across_branches;
+#[path = "../repeated_window_reads.rs"]
+mod repeated_window_reads;
 #[path = "../replica_lost_tail.rs"]
 mod replica_lost_tail;
 #[path = "../required_relation_policies.rs"]
 mod required_relation_policies;
+#[path = "../resume_after_row_removal.rs"]
+mod resume_after_row_removal;
+#[path = "../resume_older_schema.rs"]
+mod resume_older_schema;
 #[path = "../row_erasure.rs"]
 mod row_erasure;
 #[path = "../same_id_then_restart.rs"]
@@ -325,6 +337,8 @@ mod session_write_checks;
 mod session_write_claims;
 #[path = "../shard_role.rs"]
 mod shard_role;
+#[path = "../sharding_version_ids.rs"]
+mod sharding_version_ids;
 #[path = "../shared_sqlite.rs"]
 mod shared_sqlite;
 #[path = "../sibling_builds.rs"]
@@ -383,6 +397,8 @@ mod sync_sessions;
 mod sync_support;
 #[path = "../sync_support_access.rs"]
 mod sync_support_access;
+#[path = "../sync_unread_delete.rs"]
+mod sync_unread_delete;
 #[path = "../sync_untrusted_clients.rs"]
 mod sync_untrusted_clients;
 #[path = "../sync_wire_corpus.rs"]
@@ -467,6 +483,9 @@ mod relay_missing_rows_branches;
 
 #[path = "../relay_missing_rows_identity.rs"]
 mod relay_missing_rows_identity;
+
+#[path = "../relayed_writes_of_unheld_rows.rs"]
+mod relayed_writes_of_unheld_rows;
 
 #[path = "../text_kept_until_saved.rs"]
 mod text_kept_until_saved;
