@@ -3479,6 +3479,9 @@ pub(crate) struct Client {
     /// The rows this connection sent while a live read still waits for its
     /// answer: an answer that sent every row it lists was sent whole.
     arrived_rows: HashSet<(String, [u8; 16])>,
+    /// The last rows named the transactions of a history answer, and those
+    /// that follow at once are its later parts (see [`rows_messages`]).
+    names_history: bool,
     /// Per stored table, the newest accepted position of a version the
     /// upstream sent: a result reading no table past its position needs
     /// no cut.
@@ -13960,6 +13963,7 @@ impl Client {
             own_accepted: BTreeSet::new(),
             reseals: Default::default(),
             arrived_rows: HashSet::new(),
+            names_history: false,
             newest_foreign: HashMap::new(),
             visibility_moved: false,
             answers: HashMap::new(),
@@ -16443,8 +16447,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Not covered here (`Store::cover_commit_seq`): a replica ticks
         // when it only reads, and must leave its file as it was.
         let conn = self.inner.without_overlay().conn.clone();
+        let mut resent = Vec::new();
+        let mut names_history = {
+            let inner = self.inner.without_overlay();
+            inner.client().is_some_and(|client| client.names_history)
+        };
         let applied = conn
-            .db_scope("sync_tick", async || self.client_apply().await)
+            .db_scope("sync_tick", async || {
+                self.client_apply(&mut resent, &mut names_history).await
+            })
             .await;
         if applied.is_err() {
             // The tick's markers (their table, position column and rows)
@@ -16458,6 +16469,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
         }
         applied?;
+        // Only now: a tick that rolled back or was cancelled leaves nothing.
+        let inner = self.inner.without_overlay();
+        inner.resent.borrow_mut().append(&mut resent);
+        inner.client_mut().expect("client").names_history = names_history;
         // What this tick's position (`ConnectionSettled`) or link now
         // covers of the sessions' held Global fates goes out with it.
         self.inner.without_overlay().release_held_fates();
@@ -16475,7 +16490,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.client_send().await
     }
 
-    async fn client_apply(&self) -> Result<(), Error> {
+    /// Apply what the upstream sent. `resent` gets the rows whose image a
+    /// history answer brought again and changed nothing, if a history is live.
+    /// `names_history` is [`Client::names_history`] as this tick moves it.
+    async fn client_apply(
+        &self,
+        resent: &mut Vec<RowKey>,
+        names_history: &mut bool,
+    ) -> Result<(), Error> {
         // What a rebase restores and replays: the rows whose baseline or
         // pending commits changed, or everything (`None`).
         let mut rebase = false;
@@ -16582,6 +16604,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 let Some(message) = queue.pop_front() else {
                     break;
                 };
+                match &message {
+                    SyncMessage::Rows { tx_ids, .. } => *names_history |= !tx_ids.is_empty(),
+                    // A deferred one is put ahead of what arrived.
+                    SyncMessage::Fate { .. } => {}
+                    _ => *names_history = false,
+                }
+                let relists = *names_history && inner.fan.borrow().has_histories();
                 match message {
                     // Install the annotated images before processing their fates.
                     SyncMessage::Rows {
@@ -16702,7 +16731,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 // An image under a pending write's baseline,
                                 // or of a branch a pending write through a
                                 // branch view copied its row from.
+                                let mark = inner.changed.borrow().len();
                                 let overlaid = inner.receive_image(image).await?;
+                                if relists && inner.changed.borrow().len() == mark {
+                                    resent.push(row_key.clone());
+                                }
                                 if overlaid || inner.pending_on_row(&row_key) {
                                     rebase = true;
                                     if let Some(changed) = changed.as_mut() {

@@ -221,6 +221,168 @@ async fn history_subscription_tracks_locally_retained_versions() {
         .await;
 }
 
+/// Alice has read a task, so her device holds its current version. Its history
+/// lists that version from the first remote read on, also where it is the whole
+/// answer: the only version there is, or the newest with a limit of one.
+///
+/// ```text
+/// bob ──insert, update──► server ──task──────► alice
+///                         server ──history───► alice: the version she holds
+/// ```
+#[tokio::test(flavor = "current_thread")]
+async fn a_remote_history_lists_the_version_the_device_already_holds() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let schema = SchemaBuilder::new()
+                .table(TableSchema::builder("tasks").column("title", ColumnType::Text))
+                .allow_all()
+                .build();
+            let (server, bob) = backend(schema.clone()).await;
+            for titles in [vec!["first"], vec!["first", "second", "third"]] {
+                let newest = vec![Some(Value::Text((*titles.last().unwrap()).into()))];
+                let (row, _, tx) = bob
+                    .insert("tasks", row_input!("title" => titles[0]))
+                    .unwrap();
+                settled(&bob, tx).await;
+                for title in &titles[1..] {
+                    let change = vec![("title".into(), Value::Text((*title).into()))];
+                    settled(&bob, bob.update("tasks", row, change).unwrap()).await;
+                }
+                let page = Query::from("history.tasks")
+                    .filter(eq(col("id"), lit(jazz::records::Value::Uuid(*row.uuid()))))
+                    .order_by("$acceptedAt", OrderDirection::Desc)
+                    .limit(1);
+                // One device reads the history once, the other follows it, as
+                // either read would teach a device the version's transaction.
+                for follows in [false, true] {
+                    let alice = TestingClient::builder()
+                        .with_server(&server)
+                        .with_schema(schema.clone())
+                        .with_user_id("alice")
+                        .ready_on("tasks", Duration::from_secs(30))
+                        .connect()
+                        .await;
+                    let task = Query::from("tasks")
+                        .filter(eq(col("id"), lit(jazz::records::Value::Uuid(*row.uuid()))));
+                    assert_eq!(
+                        alice.query(task, ReadTier::Remote).await.unwrap().len(),
+                        1,
+                        "alice holds the task"
+                    );
+                    let listed: Vec<_> = if follows {
+                        let mut stream = alice
+                            .subscribe_with_read_tier(page.clone(), ReadTier::Remote)
+                            .await
+                            .unwrap();
+                        // The very first event, which `next` skips if empty.
+                        let first = tokio::time::timeout(Duration::from_secs(10), stream.next());
+                        let Some(SubscriptionStreamItem::Delta(first)) = first.await.unwrap()
+                        else {
+                            panic!("the live history failed");
+                        };
+                        first
+                            .added
+                            .iter()
+                            .map(|added| added.row.get("title").cloned())
+                            .collect()
+                    } else {
+                        let rows = alice.query(page.clone(), ReadTier::Remote).await.unwrap();
+                        rows.iter().map(|row| row.get("title").cloned()).collect()
+                    };
+                    assert_eq!(
+                        listed,
+                        newest,
+                        "{} version(s), follows: {follows}",
+                        titles.len()
+                    );
+                    alice.shutdown().await.unwrap();
+                }
+            }
+            bob.shutdown().await.unwrap();
+        })
+        .await;
+}
+
+/// Alice has read two tasks, one of them deleted since. The very first event of
+/// each history she then follows has all its versions: of both tasks, of the
+/// deleted one, and beside the current task in a join.
+#[tokio::test(flavor = "current_thread")]
+async fn the_first_event_of_a_history_has_the_versions_the_device_holds() {
+    use jazz::query::in_list;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let schema = SchemaBuilder::new()
+                .table(TableSchema::builder("tasks").column("title", ColumnType::Text))
+                .allow_all()
+                .build();
+            let (server, bob) = backend(schema.clone()).await;
+            let mut tasks = Vec::new();
+            for title in ["kept", "deleted"] {
+                let (row, _, tx) = bob.insert("tasks", row_input!("title" => title)).unwrap();
+                settled(&bob, tx).await;
+                tasks.push(row);
+            }
+            settled(&bob, bob.delete("tasks", tasks[1]).unwrap()).await;
+            let id = |row: &ObjectId| lit(jazz::records::Value::Uuid(*row.uuid()));
+            let of = |column: &str, rows: &[ObjectId]| {
+                in_list(col(column.to_owned()), rows.iter().map(id))
+            };
+            let opts = |include_deleted| jazz::db::ReadOpts {
+                tier: ReadTier::Remote,
+                read_view: jazz::protocol::ReadViewSpec {
+                    include_deleted,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let versions = |rows: &[ObjectId]| {
+                Query::from("history.tasks")
+                    .filter(of("id", rows))
+                    .order_by("$acceptedAt", OrderDirection::Asc)
+            };
+            let join = Query::from("tasks")
+                .flat_join("history.tasks", "tasks.id", "history.tasks.id")
+                .filter(of("tasks.id", &tasks));
+            for (query, include_deleted, column, expected) in [
+                (versions(&tasks), true, "title", vec!["kept", "deleted"]),
+                (versions(&tasks[1..]), true, "title", vec!["deleted"]),
+                (join, false, "history.tasks.title", vec!["kept"]),
+            ] {
+                let alice = TestingClient::builder()
+                    .with_server(&server)
+                    .with_schema(schema.clone())
+                    .with_user_id("alice")
+                    .ready_on("tasks", Duration::from_secs(30))
+                    .connect()
+                    .await;
+                let held = Query::from("tasks").filter(of("id", &tasks));
+                let held = alice.query_with_opts(held, opts(true)).await.unwrap();
+                assert_eq!(held.len(), 2, "alice holds both tasks");
+                let mut stream = alice
+                    .subscribe_with_opts(query, opts(include_deleted))
+                    .await
+                    .unwrap();
+                let first = tokio::time::timeout(Duration::from_secs(10), stream.next());
+                let Some(SubscriptionStreamItem::Delta(first)) = first.await.unwrap() else {
+                    panic!("the live history failed");
+                };
+                let listed: Vec<_> = first
+                    .added
+                    .iter()
+                    .map(|added| added.row.get(column).cloned())
+                    .collect();
+                let expected: Vec<_> = expected
+                    .into_iter()
+                    .map(|title| Some(Value::Text(title.into())))
+                    .collect();
+                assert_eq!(listed, expected);
+                alice.shutdown().await.unwrap();
+            }
+            bob.shutdown().await.unwrap();
+        })
+        .await;
+}
+
 /// Alice's history follows current permissions, including a separate access row.
 /// Bob changes those rows on the backend; subscriptions react without a query
 /// being issued to drive delivery.

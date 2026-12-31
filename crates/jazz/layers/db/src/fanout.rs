@@ -950,6 +950,9 @@ pub(super) struct Fanout {
     key_columns: HashMap<String, BTreeSet<String>>,
     related: HashMap<String, BTreeSet<u64>>,
     evidence: HashMap<String, BTreeSet<u64>>,
+    /// The groups that read a history relation, alone or in a flat join,
+    /// with the rows whose versions they list ([`history_ids`]).
+    histories: HashMap<u64, Option<Vec<RowUuid>>>,
     pub(super) stats: Rc<RefCell<FanoutStats>>,
     /// Bumped by every dropped stream, so `collect` scans only when needed.
     pub(super) dropped: Rc<std::cell::Cell<usize>>,
@@ -1091,7 +1094,47 @@ impl Fanout {
         }
     }
 
+    /// Whether a live read lists versions, so that a row the upstream sends
+    /// again can matter.
+    pub(super) fn has_histories(&self) -> bool {
+        !self.histories.is_empty()
+    }
+
+    /// The histories that may list versions of the `resent` rows. Each looks
+    /// its own rows up, so the cost is what was sent plus what is followed.
+    fn histories_listing(&self, resent: &[(String, RowUuid, Vec<u8>)]) -> Vec<u64> {
+        if resent.is_empty() || self.histories.is_empty() {
+            return Vec::new();
+        }
+        let mut tables: HashMap<&str, HashMap<RowUuid, Vec<&Vec<u8>>>> = HashMap::new();
+        for (table, row, key) in resent {
+            let rows = tables.entry(table).or_default();
+            rows.entry(*row).or_default().push(key);
+        }
+        self.histories
+            .iter()
+            .filter(|(gid, ids)| {
+                let Some(group) = self.groups.get(gid) else {
+                    return false;
+                };
+                let group = group.borrow();
+                let Some(ids) = ids else {
+                    return tables.keys().any(|table| group.tables.contains(*table));
+                };
+                let Some(rows) = tables.get(group.root.as_str()) else {
+                    return false;
+                };
+                let branches = group.branches.get(&group.root);
+                ids.iter().filter_map(|id| rows.get(id)).any(|keys| {
+                    branches.is_none_or(|read| keys.iter().any(|key| read.contains(key)))
+                })
+            })
+            .map(|(gid, _)| *gid)
+            .collect()
+    }
+
     fn drop_group(&mut self, gid: u64) {
+        self.histories.remove(&gid);
         if let Some(group) = self.groups.remove(&gid) {
             let group = group.borrow();
             {
@@ -1360,6 +1403,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.fan.borrow_mut().next += 1;
         self.fan.borrow_mut().index(gid, &watches);
         self.fan.borrow_mut().by_key.insert(key.clone(), gid);
+        let query = &prepared.query;
+        let joined = query.flat_join.iter().flat_map(|flat| &flat.sources);
+        if is_history_table(&query.table)
+            || joined
+                .into_iter()
+                .any(|source| is_history_table(&source.table))
+        {
+            let ids = history_ids(query, &prepared.binding);
+            self.fan.borrow_mut().histories.insert(gid, ids);
+        }
         let unreadable = Arc::default();
         let held = self.fan.borrow().held.clone();
         let handle = Rc::new(GroupSlot::new(
@@ -2001,8 +2054,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         );
     }
 
-    /// Wake the groups a commit's changed rows hit, re-run and diff them.
-    pub(super) async fn dispatch(&self, mut changes: Vec<(String, RowUuid, Vec<u8>)>) {
+    /// Wake the groups a commit's changed rows hit, and the histories of the
+    /// rows `resent` as they were held; re-run and diff them.
+    pub(super) async fn dispatch(
+        &self,
+        mut changes: Vec<(String, RowUuid, Vec<u8>)>,
+        resent: &[(String, RowUuid, Vec<u8>)],
+    ) {
         changes.sort();
         // Rows written more than once since the last dispatch (a
         // transaction's repeated writes, a replica applying several
@@ -2136,6 +2194,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     }
                 }
             }
+        }
+        for gid in self.fan.borrow().histories_listing(resent) {
+            woken.insert(gid, None);
         }
         // Tables watched by correlation: the groups whose relation levels
         // hold the row, or a parent its old or new link names.
@@ -4878,6 +4939,43 @@ fn moved_rows(
         .zip(in_order)
         .filter(|(_, in_order)| !in_order)
         .map(|((id, _), _)| id.clone())
+        .collect()
+}
+
+/// The rows whose versions a history read lists, by the `id` filter that
+/// bounds it; `None` when that doesn't say (a flat join, a value of another
+/// kind).
+fn history_ids(query: &Query, binding: &BTreeMap<String, Value>) -> Option<Vec<RowUuid>> {
+    use crate::query::{Operand, Predicate};
+    if query.flat_join.is_some() {
+        return None;
+    }
+    let bound = query
+        .filters
+        .iter()
+        .find_map(crate::compile::history::bounding_id)?;
+    let values = match bound {
+        Predicate::Eq(Operand::Column(_), value) | Predicate::Eq(value, Operand::Column(_)) => {
+            std::slice::from_ref(value)
+        }
+        Predicate::In(_, values) => values,
+        // An empty list, as validation writes it.
+        Predicate::Any(_) => &[],
+        _ => return None,
+    };
+    values
+        .iter()
+        .map(|value| {
+            let value = match value {
+                Operand::Literal(value) => value,
+                Operand::Param(name) => binding.get(name)?,
+                _ => return None,
+            };
+            match value {
+                Value::Uuid(id) => Some(RowUuid(*id)),
+                _ => None,
+            }
+        })
         .collect()
 }
 
