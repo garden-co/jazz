@@ -75,9 +75,12 @@ const NATIVE_RELAY_FOREGROUND_COMMAND_MAX_BYTES: usize = 1024 * 1024;
 /// Direct C callers are a test/embedding seam, never a platform JSI runtime.
 /// Keep their aliases distinct from every platform-issued runtime token.
 const DIRECT_FOREGROUND_RUNTIME_TOKEN: u64 = u64::MAX;
-/// Trusted platform admission carries schema and validated claims, but must
-/// remain bounded independently of the generic peer-frame budget.
+/// Trusted platform admission carries validated claims, but must remain
+/// bounded independently of the generic peer-frame budget.
 const NATIVE_RELAY_ADMISSION_MAX_BYTES: usize = 1024 * 1024;
+/// A schema attachment carries every schema version the app has shipped, in
+/// full, so it grows with each migration and has a budget of its own.
+const NATIVE_RELAY_SCHEMA_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// Codec-owned commands accepted by the native relay C ABI.
 ///
@@ -936,6 +939,9 @@ pub enum JazzNativeRelayStatus {
     /// does not read. Opening it was refused before any record was read or
     /// changed; the application deletes the store and resyncs from Core.
     UnsupportedStorageCodecs = 10,
+    /// The app's schema, with the versions and migrations it ships, is over
+    /// `NATIVE_RELAY_SCHEMA_MAX_BYTES`.
+    SchemaTooLarge = 11,
 }
 
 /// Explicit host-owned lifecycle registry for JNI/Swift. No global relay map.
@@ -2770,6 +2776,18 @@ unsafe fn bounded_bytes_arg<'a>(
     unsafe { bytes_arg(ptr, len) }
 }
 
+/// Borrow a schema attachment, telling one over its budget apart from a
+/// missing one: the app's schema history can grow into it.
+///
+/// # Safety
+/// A non-null `ptr` must point to `len` readable bytes for this call.
+unsafe fn schema_arg<'a>(ptr: *const u8, len: usize) -> Result<&'a [u8], JazzNativeRelayStatus> {
+    if len > NATIVE_RELAY_SCHEMA_MAX_BYTES {
+        return Err(JazzNativeRelayStatus::SchemaTooLarge);
+    }
+    unsafe { bounded_bytes_arg(ptr, len, NATIVE_RELAY_SCHEMA_MAX_BYTES) }
+}
+
 /// Copy an opaque 256-bit admission capability argument.
 ///
 /// # Safety
@@ -3084,9 +3102,7 @@ pub unsafe extern "C" fn jazz_native_relay_host_attach_canonical_schema_json(
         unsafe { reset_out(out, JazzNativeRelayBytes::EMPTY)? };
         let host = unsafe { live_arg(host)? };
         let capability = unsafe { capability_arg(session_capability, capability_len)? };
-        let schema = unsafe {
-            bounded_bytes_arg(schema_json, schema_len, NATIVE_RELAY_ADMISSION_MAX_BYTES)?
-        };
+        let schema = unsafe { schema_arg(schema_json, schema_len)? };
         let schema =
             std::str::from_utf8(schema).map_err(|_| JazzNativeRelayStatus::InvalidCommand)?;
         let capability = host.lock()?.attach_canonical_schema(capability, schema)?;

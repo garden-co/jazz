@@ -380,6 +380,8 @@ const char *relayStatusCode(jazz_native_relay_status status) {
       return "remote_plaintext_endpoint";
     case JAZZ_NATIVE_RELAY_UNSUPPORTED_STORAGE_CODECS:
       return "unsupported_storage_codecs";
+    case JAZZ_NATIVE_RELAY_SCHEMA_TOO_LARGE:
+      return "schema_too_large";
   }
   return "unknown_status";
 }
@@ -433,6 +435,11 @@ const char *relayStatusCode(jazz_native_relay_status status) {
                                   "written by an older version and cannot be opened during ") +
                           operation + "; delete it and resync from Core",
                       "unsupported_storage_codecs");
+    case JAZZ_NATIVE_RELAY_SCHEMA_TOO_LARGE:
+      throwCodedError(runtime,
+                      "This app's schema is too large for Jazz on React Native: with every "
+                      "schema version and migration the app ships, it is over 16 MiB",
+                      "schema_too_large");
     default:
       // The status travels as `error.code`, so JS tells an unknown command
       // (an older native build) from a lifecycle or encode failure without

@@ -349,8 +349,7 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_attach_account_schema_json
         unsafe { reset_out(out, JazzNativeRelayBytes::EMPTY)? };
         let lease = unsafe { live_arg(lease)? };
         let capability = unsafe { capability_arg(capability, capability_len)? };
-        let schema =
-            unsafe { bounded_bytes_arg(schema, schema_len, NATIVE_RELAY_ADMISSION_MAX_BYTES)? };
+        let schema = unsafe { schema_arg(schema, schema_len)? };
         let schema =
             std::str::from_utf8(schema).map_err(|_| JazzNativeRelayStatus::InvalidCommand)?;
         let mut host = lease.lock()?;
@@ -1348,6 +1347,87 @@ mod tests {
                 let owner = host.account_session_owners.values().next().unwrap();
                 assert_eq!(owner.founding.as_deref(), Some(APP));
             }
+            jazz_native_relay_host_lease_free(lease);
+            jazz_native_relay_host_free(host);
+        }
+    }
+
+    /// An app ships every version of its schema, so an attachment grows with
+    /// each migration (#7014): it may be far larger than the session's setup,
+    /// and one over its own limit says so.
+    #[test]
+    fn a_schema_attachment_may_outgrow_the_session_setup_up_to_its_own_limit() {
+        use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+        let root = tempfile::tempdir().unwrap();
+        let root_bytes = root.path().to_str().unwrap().as_bytes();
+        let schema = JazzSchema::new(
+            &SchemaBuilder::new()
+                .table(TableSchemaBuilder::new("notes").column("title", ColumnType::Text))
+                .build(),
+        )
+        .unwrap();
+        let schema = serde_json::to_vec(schema.public_schema()).unwrap();
+        // Trailing white space is JSON too: the same schema at any size.
+        let padded = |len: usize| {
+            let mut padded = schema.clone();
+            padded.resize(len, b' ');
+            padded
+        };
+        let mut setup = serde_json::to_vec(&external("alice")).unwrap();
+        let host = jazz_native_relay_host_new();
+        // The host and lease are owned here until their frees below.
+        unsafe {
+            let lease = jazz_native_relay_host_retain(host, 1);
+            let begin = |request: &[u8]| {
+                let mut out = JazzNativeRelayBytes::EMPTY;
+                let status = jazz_native_relay_host_lease_begin_account_session_json(
+                    lease,
+                    request.as_ptr(),
+                    request.len(),
+                    root_bytes.as_ptr(),
+                    root_bytes.len(),
+                    &mut out,
+                );
+                let capability = (status == JazzNativeRelayStatus::Ok)
+                    .then(|| std::slice::from_raw_parts(out.data, out.len).to_vec());
+                jazz_native_relay_bytes_free(&mut out);
+                capability.ok_or(status)
+            };
+            for (schema, expected) in [
+                (
+                    padded(NATIVE_RELAY_ADMISSION_MAX_BYTES + 1),
+                    JazzNativeRelayStatus::Ok,
+                ),
+                (
+                    padded(NATIVE_RELAY_SCHEMA_MAX_BYTES),
+                    JazzNativeRelayStatus::Ok,
+                ),
+                (
+                    padded(NATIVE_RELAY_SCHEMA_MAX_BYTES + 1),
+                    JazzNativeRelayStatus::SchemaTooLarge,
+                ),
+                (Vec::new(), JazzNativeRelayStatus::InvalidArgument),
+            ] {
+                let capability = begin(&setup).unwrap();
+                let mut out = JazzNativeRelayBytes::EMPTY;
+                assert_eq!(
+                    jazz_native_relay_host_lease_attach_account_schema_json(
+                        lease,
+                        capability.as_ptr(),
+                        capability.len(),
+                        schema.as_ptr(),
+                        schema.len(),
+                        &mut out,
+                    ),
+                    expected,
+                    "{} bytes",
+                    schema.len()
+                );
+                jazz_native_relay_bytes_free(&mut out);
+            }
+            // The setup itself keeps its smaller limit.
+            setup.resize(NATIVE_RELAY_ADMISSION_MAX_BYTES + 1, b' ');
+            assert_eq!(begin(&setup), Err(JazzNativeRelayStatus::InvalidArgument));
             jazz_native_relay_host_lease_free(lease);
             jazz_native_relay_host_free(host);
         }
