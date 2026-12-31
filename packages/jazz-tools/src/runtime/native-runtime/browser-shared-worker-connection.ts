@@ -1,5 +1,3 @@
-import { canJoinBrowserPhysicalDatabase } from "../browser-physical-database-epoch.js";
-import { storeHeldByAnotherWorkerError } from "../store-held-by-another-tab-error.js";
 import {
   createBrowserWorkerAssetScope,
   resolveBrowserWorkerRuntimeSources,
@@ -317,10 +315,6 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     let generation = readWorkerGeneration(workerName);
     let busyAttempt = 0;
     let lastBusyMessage: string | null = null;
-    const heldError = (busy: string) =>
-      storeHeldByAnotherWorkerError(busy, () =>
-        canJoinBrowserPhysicalDatabase(options.dbName, `${workerName}:generation-`),
-      );
     for (
       let generationAttempt = 0;
       generationAttempt < MAX_SHARED_WORKER_GENERATION_ATTEMPTS;
@@ -329,9 +323,9 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
       while (true) {
         const remainingAdmissionMs = admissionDeadline - Date.now();
         if (remainingAdmissionMs <= 0) {
-          throw lastBusyMessage
-            ? heldError(lastBusyMessage)
-            : new Error("Shared browser runtime did not issue a foreground node lease");
+          throw new Error(
+            lastBusyMessage ?? "Shared browser runtime did not issue a foreground node lease",
+          );
         }
         const outcome = await this.firstAnswer(remainingAdmissionMs, (timeoutMs, answered) =>
           this.acquireFromWorkerGeneration(
@@ -356,20 +350,20 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
         lastBusyMessage = outcome.message;
         busyAttempt += 1;
         if (busyAttempt >= MAX_FOREGROUND_NODE_LEASE_BUSY_ATTEMPTS) {
-          throw heldError(lastBusyMessage);
+          throw new Error(lastBusyMessage);
         }
         const retryDelayMs = Math.min(
           FOREGROUND_NODE_LEASE_RETRY_INITIAL_DELAY_MS * 2 ** (busyAttempt - 1),
           FOREGROUND_NODE_LEASE_RETRY_MAX_DELAY_MS,
           Math.max(0, admissionDeadline - Date.now()),
         );
-        if (retryDelayMs <= 0) throw heldError(lastBusyMessage);
+        if (retryDelayMs <= 0) throw new Error(lastBusyMessage);
         await new Promise<void>((resolve) => setTimeout(resolve, retryDelayMs));
       }
     }
-    throw lastBusyMessage
-      ? heldError(lastBusyMessage)
-      : new Error("Shared browser foreground lease worker did not answer after closing");
+    throw new Error(
+      lastBusyMessage ?? "Shared browser foreground lease worker did not answer after closing",
+    );
   }
 
   /** @internal A context-scoped lease port minted by Inspector control. */

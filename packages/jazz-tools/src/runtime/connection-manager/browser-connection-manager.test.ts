@@ -262,27 +262,6 @@ describe("BrowserConnectionManager automatic worker recovery", () => {
     }
   });
 
-  it("connects again when another deployment's worker still held the store", async () => {
-    vi.useFakeTimers();
-    const busy = new Error("held by another worker");
-    // As a worker's error reaches its tab: by name.
-    busy.name = "BrowserPhysicalDatabaseBusyError";
-    const fixture = await leasedManagerFixture(busy);
-    try {
-      await expect(fixture.manager.ensureReady("runtime")).rejects.toBe(busy);
-      vi.mocked(fixture.connection.ready).mockResolvedValue(undefined);
-      await vi.advanceTimersByTimeAsync(250);
-      expect(fixture.createConnection).toHaveBeenCalledTimes(2);
-      expect(fixture.createClient).toHaveBeenCalledOnce();
-      await expect(fixture.manager.ensureReady("runtime")).resolves.toBeUndefined();
-    } finally {
-      fixture.allowFinish();
-      fixture.host.phase = "closing";
-      await fixture.manager.shutdown().catch(() => undefined);
-      vi.useRealTimers();
-    }
-  });
-
   it("backs off when a replacement worker is also unresponsive", async () => {
     vi.useFakeTimers();
     const fixture = await leasedManagerFixture();

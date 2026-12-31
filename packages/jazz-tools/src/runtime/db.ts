@@ -148,7 +148,6 @@ import {
 } from "./local-first-upgrade.js";
 import { EncryptedGuard } from "../thin/encrypted-guard.js";
 import { EncryptionNeedsLocalFirstError } from "./encryption-needs-local-first.js";
-import { startOnceReleased } from "./store-held-by-another-tab-error.js";
 import { DbReplacedError, type DbReplacedReason } from "./db-replaced-error.js";
 import { RuntimeClosedError } from "./runtime-closed-error.js";
 import {
@@ -3429,16 +3428,9 @@ export class Db {
     const started = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<never>((_, reject) => {
-      if (deadline) timer = setTimeout(() => reject(failed("timeout", held)), LOCAL_FIRST_WAIT_MS);
+      if (deadline) timer = setTimeout(() => reject(failed("timeout")), LOCAL_FIRST_WAIT_MS);
     });
-    // While a tab of another deployment holds the store, the wait goes on.
-    let held: unknown;
-    let over = false;
-    const upgraded = startOnceReleased(
-      () => upgradeDbToLocalFirst(this, loader),
-      () => over,
-      (error) => (held = error),
-    ).catch((cause: unknown) => {
+    const upgraded = upgradeDbToLocalFirst(this, loader).catch((cause: unknown) => {
       throw this.replaced ?? failed("load-failed", cause);
     });
     for (const outcome of [ended, timedOut, upgraded]) outcome.catch(() => undefined);
@@ -3468,7 +3460,6 @@ export class Db {
           .finally(() => clearTimeout(cap));
       })
       .finally(() => {
-        over = true;
         clearTimeout(timer);
         this.localFirstWaitEnders.delete(end);
         stopOnShutdown();

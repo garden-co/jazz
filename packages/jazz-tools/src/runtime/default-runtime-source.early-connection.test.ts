@@ -4,7 +4,6 @@
 // down, its runtime refused.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { app as plainApp } from "../../tests/typed-app/apps/thin/jazz.generated.js";
-import { BrowserPhysicalDatabaseBusyError } from "./browser-physical-database-epoch.js";
 import type { DbConfig } from "./db.js";
 import type { BrowserWorkerConnectionContext } from "./runtime-source.js";
 
@@ -13,7 +12,6 @@ const { opened } = vi.hoisted(() => ({
     runtime: Promise<unknown>;
     options: unknown;
     fingerprint: string;
-    fail: (error: Error) => void;
     shutdown: ReturnType<typeof vi.fn>;
   }>,
 }));
@@ -23,15 +21,9 @@ vi.mock("./native-runtime/browser-shared-worker-connection.js", async (importOri
   >()),
   SharedBrowserWorkerConnection: class {
     readonly shutdown = vi.fn(async () => undefined);
-    constructor(
-      runtime: Promise<unknown>,
-      options: unknown,
-      fingerprint: string,
-      callbacks: { onFailure: (error: Error) => void },
-    ) {
+    constructor(runtime: Promise<unknown>, options: unknown, fingerprint: string) {
       runtime.catch(() => undefined);
-      const fail = (error: Error) => callbacks.onFailure(error);
-      opened.push({ runtime, options, fingerprint, fail, shutdown: this.shutdown });
+      opened.push({ runtime, options, fingerprint, shutdown: this.shutdown });
     }
   },
 }));
@@ -111,20 +103,6 @@ describe("an early browser worker connection", () => {
     expect(early.adopt(context({}, other))).toBeUndefined();
     await expect(connection.runtime).rejects.toThrow("not adopted");
     await vi.waitFor(() => expect(connection.shutdown).toHaveBeenCalledOnce());
-  });
-
-  it("isn't adopted once another deployment's worker still held the store when it asked", async () => {
-    const { early, connection, context } = await earlyConnection();
-    connection.fail(new BrowserPhysicalDatabaseBusyError("the store"));
-    expect(early.adopt(context())).toBeUndefined();
-    await vi.waitFor(() => expect(connection.shutdown).toHaveBeenCalledOnce());
-  });
-
-  it("is adopted when it failed for another reason, which its client then reports", async () => {
-    const { early, connection, context } = await earlyConnection();
-    connection.fail(new Error("incompatible persistent browser configuration"));
-    expect(early.adopt(context())).toBeDefined();
-    expect(connection.shutdown).not.toHaveBeenCalled();
   });
 
   it("is shut down, its runtime refused, when it is closed before any client adopts it", async () => {

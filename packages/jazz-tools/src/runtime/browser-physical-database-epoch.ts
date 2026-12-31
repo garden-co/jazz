@@ -25,11 +25,6 @@ export class BrowserPhysicalDatabaseBusyError extends Error {
   }
 }
 
-/** Whether `error` is a {@link BrowserPhysicalDatabaseBusyError}, also one a worker sent to its tab. */
-export function isBrowserPhysicalDatabaseBusyError(error: unknown): boolean {
-  return error instanceof Error && error.name === "BrowserPhysicalDatabaseBusyError";
-}
-
 export type BrowserPhysicalDatabaseEpoch = {
   readonly id: string;
   /** Resolves only once the browser has actually relinquished the Web Lock. */
@@ -67,38 +62,6 @@ type LockManagerLike = {
   ): Promise<T>;
 };
 
-function physicalDatabaseLockName(databaseName: string): string {
-  return `jazz:browser-physical-database:${databaseName}`;
-}
-
-/** A lock the worker named `workerName` holds for as long as it holds a database. */
-function databaseWorkerLockName(workerName: string): string {
-  return `jazz:browser-database-worker:${workerName}`;
-}
-
-/**
- * Whether a page whose worker's name begins with `workerName` could open the
- * database now, as far as the page can see: no worker holds it, or its own
- * does (another tab of the same build got there first).
- */
-export async function canJoinBrowserPhysicalDatabase(
-  databaseName: string,
-  workerName: string,
-): Promise<boolean> {
-  const locks = (globalThis.navigator as Navigator | undefined)?.locks;
-  if (!locks?.query) return true;
-  const name = physicalDatabaseLockName(databaseName);
-  // A page on its way out or in the back/forward cache gets no answer.
-  const answer = await locks.query().catch(() => null);
-  if (!answer) return false;
-  const held = answer.held ?? [];
-  const ownWorker = databaseWorkerLockName(workerName);
-  return (
-    !held.some((lock) => lock.name === name) ||
-    held.some((lock) => lock.name?.startsWith(ownWorker))
-  );
-}
-
 /** Acquire the liveness fence for exactly one physical IndexedDB database. */
 export async function acquireBrowserPhysicalDatabaseEpoch(
   databaseName: string,
@@ -132,7 +95,7 @@ export async function acquireBrowserPhysicalDatabaseEpoch(
 
   void lockManager
     .request(
-      physicalDatabaseLockName(databaseName),
+      `jazz:browser-physical-database:${databaseName}`,
       { mode: "exclusive", ifAvailable: true },
       async (lock) => {
         if (!lock) {
@@ -150,16 +113,6 @@ export async function acquireBrowserPhysicalDatabaseEpoch(
           },
         };
         liveEpochs.set(owner, { databaseName, active: () => !releaseRequested, claimed: false });
-        // Tells this build's other tabs that the holder is their own worker.
-        const workerName = (globalThis as { name?: unknown }).name;
-        if (typeof workerName === "string" && workerName)
-          void lockManager
-            .request(
-              databaseWorkerLockName(workerName),
-              { mode: "exclusive", ifAvailable: true },
-              () => released,
-            )
-            .catch(() => {});
         resolveEpoch(owner);
         await released;
       },
