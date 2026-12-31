@@ -22,8 +22,9 @@ use jazz::tools::{
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-/// How long a worker waits for another tab's lost edit in these tests.
-const WAIT: Duration = Duration::from_millis(20);
+/// How long a worker waits for a lost edit in these tests: until the test
+/// ends the wait (see `Net::end_the_wait`), however slow the machine.
+const WAIT: Duration = Duration::from_secs(600);
 
 /// The user both tabs and their worker are signed in as.
 fn user() -> AuthorSubject {
@@ -206,11 +207,16 @@ impl Net {
         self.worker.set_base_wait_for_test(WAIT);
     }
 
+    /// The worker's wait is over at its next tick.
+    fn end_the_wait(&self) {
+        self.worker.set_base_wait_for_test(Duration::ZERO);
+    }
+
     /// Alice's tab reaches the worker, which waits as long as it ever does.
     fn alice_connects_and_waits(&mut self) {
         self.links.push(connect(&self.alice, &self.worker));
         self.sync();
-        std::thread::sleep(2 * WAIT);
+        self.end_the_wait();
         self.sync();
     }
 
@@ -370,7 +376,8 @@ fn a_latest_only_edit_on_a_refused_one_is_told_after_another_restart() {
     net.lose_both_edits(false);
     net.links.push(connect(&net.alice, &net.worker));
     pump(&[&net.alice, &net.worker]);
-    std::thread::sleep(2 * WAIT);
+    assert_eq!(told(&net.alice), 0, "it waits");
+    net.end_the_wait();
     pump(&[&net.worker]);
     write(&net.alice, net.row, "alice again");
     block_on(net.alice.tick()).unwrap();
@@ -427,7 +434,7 @@ fn an_offline_worker_refuses_an_edit_to_a_table_switched_to_latest_only() {
 /// Alice's tab ──first──► worker ✗ ──► server
 /// Alice's tab ──second, on the first──► new worker ··· its list ··· ──► server
 /// ```
-fn alice_types_on(notes: Notes, wait: Duration) -> Net {
+fn alice_types_on(notes: Notes) -> Net {
     let mut net = Net::new(notes);
     write(
         &net.alice,
@@ -445,7 +452,6 @@ fn alice_types_on(notes: Notes, wait: Duration) -> Net {
     pump(&[&net.alice, &net.worker]);
     assert_eq!(net.alice.pending_upload_count(), 1, "{notes:?}");
     net.lose_the_worker(4);
-    net.worker.set_base_wait_for_test(wait);
     net.links.push(connect(&net.alice, &net.worker));
     net.sync();
     net
@@ -457,7 +463,7 @@ fn alice_types_on(notes: Notes, wait: Duration) -> Net {
 #[test]
 fn an_edit_on_the_tab_s_own_waits_for_the_server_s_list() {
     for notes in [Notes::Merged, Notes::Long, Notes::LatestOnly] {
-        let mut net = alice_types_on(notes, Duration::from_secs(600));
+        let mut net = alice_types_on(notes);
         let third = notes.text(["one alice", "two alice", "three alice", "four"]);
         write(&net.alice, net.row, &third);
         net.sync();
@@ -483,7 +489,7 @@ fn an_edit_on_the_tab_s_own_waits_for_the_server_s_list() {
 /// list: nothing else wakes it before the wait is over.
 #[test]
 fn an_edit_that_waited_goes_up_with_the_server_s_list() {
-    let mut net = alice_types_on(Notes::Merged, Duration::from_secs(600));
+    let mut net = alice_types_on(Notes::Merged);
     net.worker_online();
     for db in [&net.worker, &net.server, &net.worker, &net.server] {
         block_on(db.tick()).unwrap();
@@ -496,7 +502,7 @@ fn an_edit_that_waited_goes_up_with_the_server_s_list() {
 /// uploaded, and lands once she is back.
 #[test]
 fn an_edit_that_waits_is_not_lost_with_its_link() {
-    let mut net = alice_types_on(Notes::Merged, Duration::from_secs(600));
+    let mut net = alice_types_on(Notes::Merged);
     let link = net.links.pop().unwrap();
     assert!(net.alice.detach_connection(&link));
     net.worker_online();
@@ -516,17 +522,16 @@ fn an_edit_that_waits_is_not_lost_with_its_link() {
 /// that has no server at all does so at once.
 #[test]
 fn an_edit_on_the_tab_s_own_waits_no_longer_than_it_helps() {
-    let net = alice_types_on(Notes::Merged, WAIT);
+    let net = alice_types_on(Notes::Merged);
     assert_eq!(told(&net.alice), 0, "it waits");
-    std::thread::sleep(2 * WAIT);
+    net.end_the_wait();
     net.sync();
     assert_eq!(told(&net.alice), 1);
     assert_eq!(net.alice.pending_upload_count(), 0);
 
-    let mut net = alice_types_on(Notes::Merged, Duration::from_secs(600));
+    let mut net = alice_types_on(Notes::Merged);
     assert_eq!(told(&net.alice), 0, "it waits");
     net.lose_the_worker(5);
-    net.worker.set_base_wait_for_test(Duration::from_secs(600));
     block_on(net.worker.set_remote_link_hint(RemoteLinkHint::NoServer));
     net.links.push(connect(&net.alice, &net.worker));
     net.sync();

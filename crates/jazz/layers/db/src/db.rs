@@ -3718,10 +3718,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     /// Tests only: how long this relay holds a commit built on another
-    /// session's that never reached it, instead of [`sync::BASE_WAIT`].
+    /// session's that never reached it, instead of [`sync::BASE_WAIT`]. A
+    /// wait already running starts again, so zero ends it at the next tick.
     #[cfg(any(test, feature = "testing"))]
     pub fn set_base_wait_for_test(&self, wait: std::time::Duration) {
         self.inner.base_wait.set(wait);
+        for session in self.inner.sessions.borrow_mut().iter_mut() {
+            session.base_waits.clear();
+        }
     }
 
     /// Run this store's wall clock at `ms` (Unix ms) from now on, or the
