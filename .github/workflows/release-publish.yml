@@ -35,8 +35,7 @@ name: Release publish
 #
 # The artifacts come from a release-artifacts.yml run of this repository on
 # `release` or `changeset-release/*` that built a commit with the published
-# tree (the published
-# commit's own run first), whose release-manifest names
+# tree (if several did, artifacts-run-id must name one), whose release-manifest names
 # that commit, the tree and the version (dev/release-publish/producer-run.mjs);
 # see dev/release-publish/resolve-artifacts.sh.
 #
@@ -77,7 +76,7 @@ on:
         default: false
         type: boolean
       artifacts-run-id:
-        description: "A release-artifacts.yml run to take the artifacts from; it must have built <sha>'s tree on release or changeset-release/*. Empty: the newest that did, <sha>'s own first."
+        description: "A release-artifacts.yml run to take the artifacts from; it must have built <sha>'s tree on release or changeset-release/*. Empty: the only one that did; with several, the run stops and lists them."
         required: false
         type: string
 
