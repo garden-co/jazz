@@ -8,7 +8,7 @@ import statistics, sys, threading, time, urllib.parse, xml.etree.ElementTree as 
 
 BUDGET = float(os.environ.get("BUDGET_SECONDS", "270"))
 COUNT = int(os.environ.get("COUNT", "1000"))
-MAX_TOTAL = 700 * 1024 * 1024
+MAX_TOTAL = 600 * 10**6
 START = time.monotonic()
 left = lambda: BUDGET - (time.monotonic() - START)
 sha = lambda b: hashlib.sha256(b).hexdigest()
@@ -74,7 +74,7 @@ def sample(s3, prefix):
     """Objects from random places in the cache: keys are hashes, so this is a fair sample."""
     ns, found = "{http://s3.amazonaws.com/doc/2006-03-01/}", {}
     rng = random.Random(int(os.environ.get("SEED", "1")))
-    while len(found) < COUNT:
+    while len(found) < COUNT * 3 // 2:
         a = f"{rng.randrange(4096):03x}"
         after = f"{prefix}/{a[0]}/{a[1]}/{a[2]}/"
         status, body = s3.request("GET", params={
@@ -83,12 +83,27 @@ def sample(s3, prefix):
             sys.exit(f"listing S3: {status} {error_code(body)}")
         for c in ET.fromstring(body).iter(ns + "Contents"):
             found[c.findtext(ns + "Key")] = int(c.findtext(ns + "Size"))
-    items, total = [], 0
-    for key, size in found.items():
-        if size and len(items) < COUNT and total + size <= MAX_TOTAL:
-            items.append((key, size))
-            total += size
+    # Jobs read about 0.4 to 1 MB per file on average; the bucket also holds rare large files.
+    # Leave out the largest until COUNT files fit in MAX_TOTAL.
+    pool = [(k, s) for k, s in found.items() if s]
+    for cap in (64, 32, 16, 8, 6, 5, 4, 3, 2.5, 2, 1.5, 1):
+        items = [x for x in pool if x[1] <= cap * 1e6][:COUNT]
+        if sum(s for _, s in items) <= MAX_TOTAL:
+            break
+    print(f"{len(pool)} sampled, average {sum(s for _, s in pool) / len(pool) / 1e6:.2f} MB; kept those up to {cap} MB")
     return items
+
+
+def reread(r2, prefix):
+    """R2 only: the previous run's files again, to see whether reads slow down after a pause."""
+    status, body = r2.request("GET", params={"list-type": "2", "prefix": prefix + "/", "max-keys": "1000"})
+    ns = "{http://s3.amazonaws.com/doc/2006-03-01/}"
+    items = [(c.findtext(ns + "Key"), int(c.findtext(ns + "Size"))) for c in ET.fromstring(body).iter(ns + "Contents")]
+    items = [x for x in items if not x[0].endswith("/probe")]
+    for n in (1, 2):
+        wall, times = read_all(r2, items, 8)
+        print(f"previous files again, pass {n}: {len(items)} files, {wall * 1000 / len(items):.1f} s per 1,000,"
+              f" median {statistics.median(times) * 1e3:.0f} ms")
 
 
 def read_all(store, items, workers):
@@ -152,7 +167,7 @@ def main():
                e["AWS_ACCESS_KEY_ID"], e["AWS_SECRET_ACCESS_KEY"], e["AWS_SESSION_TOKEN"])
     host = f"{e['R2_ACCOUNT']}.r2.cloudflarestorage.com"
     r2 = Store("R2", host, e["R2_BUCKET"], "auto", e["R2_KEY_ID"], e["R2_SECRET"])
-    run(s3, r2, e["S3_PREFIX"], e["R2_ACCOUNT"], "speed-" + e.get("SEED", "1"))
+    run(s3, r2, e["S3_PREFIX"], e["R2_ACCOUNT"], "second-" + e.get("SEED", "1"))
 
 
 def run(s3, r2, s3_prefix, account, prefix):
@@ -183,10 +198,12 @@ def run(s3, r2, s3_prefix, account, prefix):
         list(pool.map(put, mine))
     print(f"uploaded to R2 in {time.perf_counter() - t:.1f} s")
 
+    if os.environ.get("REREAD"):
+        reread(r2, os.environ["REREAD"])
     results = {}
     print("## Reads\n| at once | round | store | s per 1,000 files | median ms | slowest 5% from ms |\n|---|---|---|---|---|---|")
     slowest = 0
-    for number, workers in enumerate((8, 16, 8, 16, 8, 16), 1):
+    for number, workers in enumerate((8, 16, 8, 16, 8), 1):
         if left() < slowest * 2.5 + 5:
             print(f"stopped before round {number}: time budget")
             break

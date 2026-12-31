@@ -52,4 +52,6 @@ jobs:
           R2_KEY_ID: ${{ secrets.TMP_R2_SPEED_TEST_KEY_ID }}
           R2_SECRET: ${{ secrets.TMP_R2_SPEED_TEST_SECRET }}
           SEED: ${{ matrix.seed }}
+          REREAD: speed-${{ matrix.seed }}
+        shell: bash
         run: python3 -I dev/ci/tmp-r2-speed/speed.py | tee -a "$GITHUB_STEP_SUMMARY"
