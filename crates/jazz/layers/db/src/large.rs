@@ -65,6 +65,26 @@ pub fn full_materializations_for_test() -> usize {
 
 /// Cells of one epoch: a chunked cell is `epoch * SPAN + n`.
 const SPAN: i64 = epoch::EPOCH_CELL_SPAN;
+
+/// The `_jazz_meta` key of the store's highest epoch id so far. Ids only go
+/// up: each new epoch takes the next one ([`next_epoch`]).
+///
+/// A trigger raises it, not the code that inserts: it lives in the file and
+/// also runs for an older build that writes to the store.
+///
+/// The row and the trigger come with the store's first new epoch, as opening
+/// a store must not write to it.
+const ISSUED_META: &str = "lv_epoch.v1";
+#[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+pub(crate) const ISSUED_TRIGGER: &str = "_jazz_lv_epoch_issued";
+const ISSUED_DDL: &str = "\
+CREATE TRIGGER IF NOT EXISTS _jazz_lv_epoch_issued AFTER INSERT ON _jazz_lv_epoch BEGIN \
+ UPDATE _jazz_meta SET v = NEW.id WHERE k = 'lv_epoch.v1' AND v < NEW.id; END;";
+
+/// How far above its newest epoch a store without the row starts, which has
+/// no record of its highest id. A cell still stays below 2^53, which
+/// JavaScript hosts keep exact, for 2^40 more epochs.
+const ISSUED_GAP: i64 = 1 << 32;
 /// Unpinned epochs a file store keeps cached.
 const CACHE_EPOCHS: usize = 4096;
 
@@ -1726,25 +1746,106 @@ pub(crate) async fn intern<Driver: SqlConnection + Send>(
             .map_err(storage)?;
             id
         }
-        None => {
-            (async {
-                let mut statement = conn.prepare(
-                    "INSERT INTO _jazz_lv_epoch (root, base, edits, count) VALUES (?1, ?2, ?3, ?4)",
-                    true,
-                )?;
-                {
-                    statement
-                        .execute(crate::storage::params![root, encoded_base, edits, n as i64])
-                        .await
-                }
-            })
-            .await
-            .map_err(storage)?;
-            conn.last_insert_rowid().await.map_err(storage)?
-        }
+        None => (async {
+            let id = next_epoch(conn).await?;
+            conn.prepare(
+                "INSERT INTO _jazz_lv_epoch (id, root, base, edits, count) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                true,
+            )?
+            .execute(crate::storage::params![
+                id,
+                root,
+                encoded_base,
+                edits,
+                n as i64
+            ])
+            .await?;
+            Ok::<_, crate::storage::SqlError>(id)
+        })
+        .await
+        .map_err(storage)?,
     };
     chunks.put_epoch(id, &base, &edits, n);
     Ok(id * SPAN + n as i64)
+}
+
+/// The next epoch id ([`ISSUED_META`]).
+async fn next_epoch<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> crate::storage::SqlResult<i64> {
+    let issued: Option<i64> = conn
+        .cached_row(
+            "SELECT v FROM _jazz_meta WHERE k = ?1",
+            [ISSUED_META],
+            |row| row.get(0),
+        )
+        .await
+        .optional()?;
+    let newest: i64 = conn
+        .cached_row(
+            "SELECT coalesce(max(id), 0) FROM _jazz_lv_epoch",
+            [],
+            |row| row.get(0),
+        )
+        .await?;
+    if let Some(issued) = issued.filter(|issued| *issued >= newest) {
+        return Ok(issued + 1);
+    }
+    // No row yet, or one below the store's ids, as in a file put together
+    // from others.
+    let start = newest + ISSUED_GAP;
+    conn.execute_batch(ISSUED_DDL).await?;
+    conn.prepare(
+        "INSERT INTO _jazz_meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT (k) DO UPDATE SET v = excluded.v",
+        true,
+    )?
+    .execute(crate::storage::params![ISSUED_META, start])
+    .await?;
+    Ok(start + 1)
+}
+
+/// Count the epochs `cells` name once more, until [`let_go`]: around an
+/// `UPDATE` that sets several large-capable columns. Columns of different
+/// schema versions have triggers of their own, and the statement may run those
+/// that release a value one column held before those that count it for the
+/// column it moves to. Without this the epoch would be freed in between.
+pub(crate) async fn hold<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    cells: &[i64],
+) -> Result<(), Error> {
+    add_refs(conn, cells, 1).await
+}
+
+/// Undo [`hold`]; an epoch no cell names by now is freed.
+pub(crate) async fn let_go<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    cells: &[i64],
+) -> Result<(), Error> {
+    add_refs(conn, cells, -1).await
+}
+
+/// Add `by` to the count of each epoch, once per cell given.
+async fn add_refs<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    cells: &[i64],
+    by: i64,
+) -> Result<(), Error> {
+    for cell in cells {
+        let (id, _) = split(*cell)?;
+        (async {
+            conn.prepare(
+                "UPDATE _jazz_lv_epoch SET refs = refs + ?2 WHERE id = ?1",
+                true,
+            )?
+            .execute(crate::storage::params![id, by])
+            .await
+        })
+        .await
+        .map_err(storage)?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn mark_unpushed<Driver: SqlConnection + Send>(
@@ -2923,6 +3024,11 @@ pub(crate) async fn reclaim<Driver: SqlConnection + Send>(
 mod tests {
     use super::*;
 
+    /// This module's tables and the `_jazz_meta` every store has.
+    fn store_ddl() -> String {
+        format!("CREATE TABLE _jazz_meta (k TEXT PRIMARY KEY, v BLOB NOT NULL); {DDL}")
+    }
+
     fn text(seed: u64, len: usize) -> Vec<u8> {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         (0..len)
@@ -2938,7 +3044,7 @@ mod tests {
     fn chunks() -> (crate::storage::Storage, Arc<Chunks>) {
         let conn = Storage::open_in_memory().unwrap();
         let chunks = Chunks::new(None, None, false);
-        crate::options::block_on(conn.execute_batch(DDL)).unwrap();
+        crate::options::block_on(conn.execute_batch(&store_ddl())).unwrap();
         (conn, chunks)
     }
 
@@ -3709,7 +3815,7 @@ mod tests {
             Some(store.clone()),
             false,
         );
-        crate::options::block_on(conn.execute_batch(DDL)).unwrap();
+        crate::options::block_on(conn.execute_batch(&store_ddl())).unwrap();
         crate::options::block_on(open_offload(&conn, &chunks)).unwrap();
         crate::options::block_on(conn.execute_batch(
             "CREATE TABLE t (id INTEGER PRIMARY KEY, body);

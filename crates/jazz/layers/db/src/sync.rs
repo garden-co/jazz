@@ -23889,6 +23889,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 inner.possession.replace(Some(Rc::new(possession)));
                 inner.merge_bases.replace(std::mem::take(&mut built));
                 inner.as_sent.borrow_mut().clear();
+                // A unit undone took its holds along.
+                inner.as_sent_held.borrow_mut().clear();
                 inner.forget_decisions();
                 inner.start_decision_log();
                 inner.deciding.set(!relay);
@@ -24002,6 +24004,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             .await?;
                         inner.record_as_sent(seq, id.0, &built, &rows).await?;
                     }
+                    self.inner.without_overlay().let_go_as_sent().await?;
                     Ok(rows)
                 })
                 .await;

@@ -438,3 +438,9 @@ mod listed_view_required_relations;
 
 #[path = "../relayed_writes_of_unheld_rows.rs"]
 mod relayed_writes_of_unheld_rows;
+
+#[path = "../large_value_ids.rs"]
+mod large_value_ids;
+
+#[path = "../large_value_moves.rs"]
+mod large_value_moves;

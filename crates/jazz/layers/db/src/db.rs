@@ -2659,6 +2659,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 last_stamp: Cell::new((0, 0)),
                 hlc_last: Cell::new(0),
                 as_sent: RefCell::new(BTreeMap::new()),
+                as_sent_held: RefCell::new(Vec::new()),
                 stored_view: RefCell::new(None),
                 retention: RefCell::default(),
                 retention_by_version: RefCell::default(),
@@ -10397,6 +10398,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             Some((merged, cell)) => (Some(merged), Some((value.clone(), cell))),
             None => (None, None),
         };
+        if let Some((_, Sql::Integer(cell))) = sent {
+            crate::large::hold(&self.conn, &[cell]).await?;
+            self.as_sent_held.borrow_mut().push(cell);
+        }
         self.as_sent
             .borrow_mut()
             .entry(version)
@@ -10685,6 +10690,13 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .map_err(storage)?;
         }
         Ok(())
+    }
+
+    /// End the holds on the unit's cells as sent, once their versions are
+    /// written.
+    async fn let_go_as_sent(&self) -> Result<(), Error> {
+        let held = self.as_sent_held.take();
+        crate::large::let_go(&self.conn, &held).await
     }
 
     /// How many as-sent versions ([`STATE_AS_SENT`]) the store keeps.
@@ -11001,6 +11013,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                  | {deletion} | (_state & {STATE_HISTORY_DROPPED})"
             ),
         ];
+        // What the large-capable columns written here are set to, and how many
+        // they are.
+        let (mut chunked, mut large) = (Vec::new(), 0);
         for (name, value) in cells {
             let cell = match table.column(name) {
                 Some(column) => {
@@ -11014,6 +11029,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
                 None => Self::bind_value(value)?,
             };
+            if table.column(name).is_some_and(crate::large::large_capable) {
+                large += 1;
+                if let Sql::Integer(cell) = cell {
+                    chunked.push(cell);
+                }
+            }
             values.push(cell);
             sets.push(format!(
                 "{} = ?{}",
@@ -11034,9 +11055,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             values.len() - 1,
             values.len()
         );
+        // Only a value that moves between columns needs holding, and only while
+        // the statement runs.
+        if large < 2 {
+            chunked.clear();
+        }
+        crate::large::hold(&self.conn, &chunked).await?;
+        // A failed statement may have ended the transaction, and the hold with
+        // it.
         self.exec(&sql, params_from_iter(values.iter()))
             .await
             .map_err(storage)?;
+        crate::large::let_go(&self.conn, &chunked).await?;
         self.changed
             .borrow_mut()
             .push((table.stored.clone(), row, key.to_vec()));
@@ -13088,6 +13118,12 @@ struct Store<
     /// bound cell (kept by [`Store::record_as_sent`]); `None` for one left
     /// as sent.
     as_sent: RefCell<AsSent>,
+    /// The chunked cells noted in `as_sent`, held ([`large::hold`]) until
+    /// the unit's end: nothing else may name their values meanwhile, and the
+    /// unit may delete what did.
+    ///
+    /// [`large::hold`]: crate::large::hold
+    as_sent_held: RefCell<Vec<i64>>,
     /// The current schema named by stored names, which replicated writes
     /// apply under ([`Schema::stored_view`]), keyed by the owner it was
     /// built from, with the physical schema and latest-only tables it was
