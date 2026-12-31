@@ -153,6 +153,11 @@ export type BrowserForegroundNodeLeaseOptions = Pick<
 // a shorter probe timeout. A realm that accepted termination explicitly says
 // it is closing so the client can safely advance to another generation.
 const FOREGROUND_NODE_LEASE_ADMISSION_TIMEOUT_MS = 10_000;
+// A browser can end a worker with requests under way and start it again: they
+// are then never answered (WebKit, when a tab of another deployment closes).
+// The page asks again on a new port after these times. It doesn't give up the
+// first request, as a slow device may still be opening the store for it.
+const FOREGROUND_NODE_LEASE_ASK_AGAIN_MS = [3_000, 6_000];
 const MAX_SHARED_WORKER_GENERATION_ATTEMPTS = 8;
 const MAX_FOREGROUND_NODE_LEASE_BUSY_ATTEMPTS = 8;
 const FOREGROUND_NODE_LEASE_RETRY_INITIAL_DELAY_MS = 25;
@@ -166,11 +171,14 @@ type ForegroundNodeLeaseAttemptOutcome =
   | { type: "busy"; message: string };
 
 /**
- * A timed-out admission must keep its port alive until the worker retires a
- * possible late lease. Coalesce that background cleanup per physical worker
- * root so callers retrying a wedged open do not retain unbounded ports.
+ * A cancelled admission must keep its port alive until the worker retires a
+ * possible late lease. A worker that is gone never says so, so a start that
+ * failed doesn't keep the page from trying again. Only the number of retained
+ * ports per physical worker root is bounded, for callers that keep retrying
+ * a wedged open.
  */
-const pendingForegroundLeaseCleanups = new Map<string, symbol>();
+const MAX_PENDING_FOREGROUND_LEASE_CLEANUPS = 12;
+const pendingForegroundLeaseCleanups = new Map<string, number>();
 
 /**
  * Ask a newly started worker to fetch, compile and instantiate its WASM while the lease,
@@ -290,7 +298,9 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     const runtimeSources = resolveBrowserWorkerRuntimeSources(options.runtimeSources);
     const workerName = createBrowserSharedWorkerBaseName(runtimeSources, options.dbName);
     const cleanupKey = foregroundLeaseCleanupKey(workerName, options.storageOwner);
-    if (pendingForegroundLeaseCleanups.has(cleanupKey)) {
+    if (
+      (pendingForegroundLeaseCleanups.get(cleanupKey) ?? 0) >= MAX_PENDING_FOREGROUND_LEASE_CLEANUPS
+    ) {
       throw new Error(
         "Shared browser foreground lease cancellation cleanup is still pending for this database; wait for the previous worker admission to finish",
       );
@@ -317,15 +327,17 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
             lastBusyMessage ?? "Shared browser runtime did not issue a foreground node lease",
           );
         }
-        const worker = createWorker(`${workerName}:generation-${generation}`);
-        const outcome = await this.acquireFromWorkerGeneration(
-          worker,
-          options,
-          cleanupKey,
-          crypto.randomUUID(),
-          remainingAdmissionMs,
-          workerWasmPrefetch(runtimeSources),
-          runtimeSources,
+        const outcome = await this.firstAnswer(remainingAdmissionMs, (timeoutMs, answered) =>
+          this.acquireFromWorkerGeneration(
+            createWorker(`${workerName}:generation-${generation}`),
+            options,
+            cleanupKey,
+            crypto.randomUUID(),
+            timeoutMs,
+            workerWasmPrefetch(runtimeSources),
+            runtimeSources,
+            answered,
+          ),
         );
         if (outcome.type === "ready") return outcome.lease;
         if (outcome.type === "worker-closing") {
@@ -370,6 +382,31 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     return outcome.lease;
   }
 
+  /**
+   * Ask, and ask again while no answer comes. The first answer counts; the
+   * other requests are cancelled, and a lease they still get is retired.
+   */
+  private static firstAnswer(
+    timeoutMs: number,
+    ask: (timeoutMs: number, answered: AbortSignal) => Promise<ForegroundNodeLeaseAttemptOutcome>,
+  ): Promise<ForegroundNodeLeaseAttemptOutcome> {
+    return new Promise((resolve, reject) => {
+      const answered = new AbortController();
+      const askAfter = (delayMs: number) =>
+        // Async, so that a worker that can't be created rejects like any failure.
+        void (async () => ask(timeoutMs - delayMs, answered.signal))()
+          .then(resolve, reject)
+          .finally(() => {
+            timers.forEach(clearTimeout);
+            answered.abort();
+          });
+      const timers = FOREGROUND_NODE_LEASE_ASK_AGAIN_MS.filter((delay) => delay < timeoutMs).map(
+        (delay) => setTimeout(askAfter, delay, delay),
+      );
+      askAfter(0);
+    });
+  }
+
   private static acquireFromWorkerGeneration(
     worker: Pick<SharedWorker, "port"> &
       Partial<Pick<SharedWorker, "addEventListener" | "removeEventListener">>,
@@ -379,12 +416,14 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     timeoutMs: number,
     wasmPrefetch?: BrowserForegroundNodeLeaseProbeRequest["wasmPrefetch"],
     runtimeSources?: BrowserWorkerInitOptions["runtimeSources"],
+    answered?: AbortSignal,
   ): Promise<ForegroundNodeLeaseAttemptOutcome> {
     const port = worker.port;
     return new Promise<ForegroundNodeLeaseAttemptOutcome>((resolve, reject) => {
       let cancellationRequested = false;
       let publicResultSettled = false;
-      let cleanupToken: symbol | null = null;
+      let leaseRequested = false;
+      let cleanupRetained = false;
       let admissionTimeout: ReturnType<typeof setTimeout> | null = null;
       const timeoutError = new Error(
         "Shared browser runtime did not issue a foreground node lease",
@@ -394,34 +433,42 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
         publicResultSettled = true;
         reject(error);
       };
-      const beginAdmissionTimeout = () =>
-        setTimeout(() => {
-          // Do not close the port immediately. The worker might be between the
-          // durable allocation and its ready reply; it must observe this cancel
-          // and retire such a lease before this acquire rejects. Otherwise a
-          // merely slow cold open would burn one node identity per timeout.
-          cancellationRequested = true;
-          cleanupToken = Symbol("foreground-lease-cleanup");
-          pendingForegroundLeaseCleanups.set(cleanupKey, cleanupToken);
-          port.postMessage({ type: "cancel-foreground-node-lease" });
-          // Public startup remains bounded. The open port and listeners stay
-          // alive in the background until the worker observes cancellation and
-          // retires any late lease; closing them here would recreate the orphan
-          // race this cancellation protocol exists to prevent.
+      const cancel = () => {
+        if (publicResultSettled) return;
+        cancellationRequested = true;
+        if (!leaseRequested) {
+          // The worker never answered the probe: it has no lease to retire.
+          cleanup();
+          port.close();
           rejectPublic(timeoutError);
-        }, timeoutMs);
+          return;
+        }
+        // Do not close the port immediately. The worker might be between the
+        // durable allocation and its ready reply; it must observe this cancel
+        // and retire such a lease before it acknowledges. Otherwise a merely
+        // slow cold open would burn one node identity per timeout.
+        cleanupRetained = true;
+        pendingForegroundLeaseCleanups.set(
+          cleanupKey,
+          (pendingForegroundLeaseCleanups.get(cleanupKey) ?? 0) + 1,
+        );
+        port.postMessage({ type: "cancel-foreground-node-lease" });
+        // Public startup remains bounded. The open port and listeners stay
+        // alive in the background until the worker observes cancellation and
+        // retires any late lease; closing them here would recreate the orphan
+        // race this cancellation protocol exists to prevent.
+        rejectPublic(timeoutError);
+      };
       const cleanup = () => {
         if (admissionTimeout) clearTimeout(admissionTimeout);
         admissionTimeout = null;
         stopWatchingStart();
-        // A successful concurrent admission never owned this retained cleanup.
-        // Only its timeout owner may clear the shared key; otherwise it could
-        // let a third caller accumulate another orphan-risking port.
-        if (
-          cleanupToken !== null &&
-          pendingForegroundLeaseCleanups.get(cleanupKey) === cleanupToken
-        ) {
-          pendingForegroundLeaseCleanups.delete(cleanupKey);
+        answered?.removeEventListener("abort", cancel);
+        if (cleanupRetained) {
+          cleanupRetained = false;
+          const others = pendingForegroundLeaseCleanups.get(cleanupKey)! - 1;
+          if (others > 0) pendingForegroundLeaseCleanups.set(cleanupKey, others);
+          else pendingForegroundLeaseCleanups.delete(cleanupKey);
         }
         port.removeEventListener("message", onMessage);
         port.removeEventListener("messageerror", onMessageError);
@@ -429,7 +476,8 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
       const onMessage = (event: MessageEvent<BrowserForegroundNodeLeaseAcquireResponse>) => {
         const message = event.data;
         if (message?.type === "foreground-node-lease-worker-alive") {
-          if (message.attemptId !== attemptId || admissionTimeout === null) return;
+          if (message.attemptId !== attemptId || cancellationRequested) return;
+          leaseRequested = true;
           port.postMessage({
             type: "acquire-foreground-node-lease",
             attemptId,
@@ -504,7 +552,8 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
       port.addEventListener("message", onMessage);
       port.addEventListener("messageerror", onMessageError);
       port.start();
-      admissionTimeout = beginAdmissionTimeout();
+      admissionTimeout = setTimeout(cancel, timeoutMs);
+      answered?.addEventListener("abort", cancel, { once: true });
       port.postMessage({
         type: "probe-foreground-node-lease-worker",
         attemptId,
