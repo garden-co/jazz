@@ -1,5 +1,12 @@
 # cojson-core-rn
 
+## 2.0.0-beta.13
+
+### Patch Changes
+
+- jazz-rn-ios@2.0.0-beta.13
+- jazz-rn-android@2.0.0-beta.13
+
 ## 2.0.0-beta.12
 
 ### Patch Changes
