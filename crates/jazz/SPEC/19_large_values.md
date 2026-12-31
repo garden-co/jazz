@@ -440,6 +440,11 @@ session pushed, and the authority rejects the commit if it lacks another.
 A client keeps the trees its waiting commits name until they settle, also
 when its rows hold them no more, so that it can send them again on a new
 link.
+This includes the tree a delta's value is over. A store that opens rebuilds
+each waiting delta's value over the version it names and replays the commit
+with it, so the writer sees its own edit all along; the commit is still sent
+with the delta. If the store no longer holds that version, the replay leaves
+the column as the row has it.
 
 **Relays.** A relay resolves its sessions' deltas against its own store and
 re-encodes against what its upstream link knows, per direction, as above. When
