@@ -638,7 +638,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             })
             .filter(|(.., value)| matches!(value, Value::Large(_)))
             .collect();
-        let replaced = tree_roots(commit);
+        let replaced = tree_roots(&self.whole_ops(ops).await?);
         let SyncMessage::Commit { ops, .. } = commit else {
             return Ok(false);
         };
@@ -663,7 +663,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             pending.expected = None;
         }
         *ops = sealed;
-        let roots = tree_roots(commit);
+        let roots = tree_roots(&self.whole_ops(ops).await?);
         self.client()
             .expect("client")
             .pending

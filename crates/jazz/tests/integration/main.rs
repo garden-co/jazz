@@ -496,3 +496,6 @@ mod text_kept_until_saved;
 
 #[path = "../relay_passes_edits_on.rs"]
 mod relay_passes_edits_on;
+
+#[path = "../offline_edits_after_restart.rs"]
+mod offline_edits_after_restart;

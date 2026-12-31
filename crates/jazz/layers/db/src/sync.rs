@@ -2485,8 +2485,9 @@ struct Pending {
     /// older schema version, or the upstream's catalogue changed since. Nor
     /// where it has not applied the commit (see [`Unapplied`]).
     expected: Option<Vec<Expected>>,
-    /// The roots of its chunked values that travel as trees: their nodes
-    /// stay stored until it settles, for it to be sent (again).
+    /// The roots of its chunked values: their nodes stay stored until it
+    /// settles, for it to be sent (again) and replayed. One that travels as
+    /// a delta counts too: its value is over the same tree.
     roots: Vec<[u8; 32]>,
 }
 
@@ -2499,11 +2500,8 @@ fn large_values(value: &Value, out: &mut Vec<jazz_types::large_values::LargeValu
     }
 }
 
-/// The roots of the chunked values a commit carries as trees.
-fn tree_roots(commit: &SyncMessage) -> Vec<[u8; 32]> {
-    let SyncMessage::Commit { ops, .. } = commit else {
-        return Vec::new();
-    };
+/// The roots of the chunked values `ops` hold whole.
+fn tree_roots(ops: &[WireOp]) -> Vec<[u8; 32]> {
     let mut values = Vec::new();
     for op in ops {
         let (cells, created) = match &op.write {
@@ -11575,7 +11573,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut roots = HashSet::new();
         for tx in pending::txs(&self.conn).await? {
             if !queue.borrow().contains(tx) {
-                roots.extend(tree_roots(&pending::read(&self.conn, tx).await?));
+                let commit = pending::read(&self.conn, tx).await?;
+                if let SyncMessage::Commit { ops, .. } = &commit {
+                    roots.extend(tree_roots(&self.whole_ops(ops).await?));
+                }
             }
         }
         Ok(roots)
@@ -13623,9 +13624,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .borrow_mut()
                 .insert(tx, (clock, *id.node.as_bytes(), id.time.0));
             let serializable = matches!(kind, WireKind::Serializable { .. });
+            // It is sent as stored, and replays with its values whole.
+            let ops = self.whole_ops(ops).await?;
+            let roots = tree_roots(&ops);
             let mut ops = ops
-                .iter()
-                .cloned()
+                .into_iter()
                 .map(from_wire)
                 .collect::<Result<Vec<_>, _>>()?;
             if let Some(author) = acting.author().map(AuthorSubject::from_canonical) {
@@ -13670,7 +13673,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 ops,
                 rows,
                 expected,
-                roots: tree_roots(&commit),
+                roots,
             });
             if let Some(error) = misread {
                 client.refused.push(SyncMessage::Fate {
@@ -14941,6 +14944,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         };
         let applied = unapplied.is_none();
         let mut wire: Result<Vec<WireOp>, Error> = ops.iter().map(to_wire).collect();
+        let roots = wire.as_deref().map_or_else(|_| Vec::new(), tree_roots);
         if let Ok(wire) = &mut wire {
             for (op, base) in bases {
                 // A relay's bases come from `relay_bases`, which refused any
@@ -15028,7 +15032,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         ops,
                         rows: rows.clone(),
                         expected,
-                        roots: tree_roots(&commit),
+                        roots,
                     });
                     // A commit that orders before one already pending on a row
                 }
@@ -19239,6 +19243,51 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         self.version_image(table, row, key, Pos::at(seq)).await
+    }
+
+    /// A stored commit's `ops` with their deltas made whole over the versions
+    /// they name (SPEC 19.8), as they were written: the commit travels with
+    /// the deltas, and replays with the values. Where the store no longer
+    /// holds such a version, the op leaves its column as the row has it: the
+    /// NULL standing in for the value is not what was written.
+    async fn whole_ops(&self, ops: &[WireOp]) -> Result<Vec<WireOp>, Error> {
+        let mut ops = ops.to_vec();
+        for op in &mut ops {
+            let table = op.table().to_owned();
+            let row = RowUuid::from_bytes(op.write.row());
+            for delta in std::mem::take(&mut op.deltas) {
+                let base = self
+                    .version_image(&table, row, &delta.key, Pos::at(delta.delta.seq))
+                    .await?;
+                let old = match base
+                    .as_ref()
+                    .and_then(|base| base.cells.iter().find(|(name, _)| *name == delta.column))
+                {
+                    Some((_, old)) => self.large_of(&table, &delta.column, old).await?,
+                    None => None,
+                };
+                let value = old.and_then(|old| large_delta::apply(&old, &delta.delta));
+                let (WireWrite::Insert { cells, .. }
+                | WireWrite::Update { cells, .. }
+                | WireWrite::Upsert { cells, .. }
+                | WireWrite::Restore {
+                    cells: Some(cells), ..
+                }) = &mut op.write
+                else {
+                    continue;
+                };
+                match value {
+                    Some(value) => {
+                        let value = large_delta::wrap(Value::Large(Box::new(value)), delta.depth);
+                        cells.insert(delta.column, value);
+                    }
+                    None => {
+                        cells.remove(&delta.column);
+                    }
+                }
+            }
+        }
+        Ok(ops)
     }
 
     /// A commit's chunked values that extend the same column's value in
