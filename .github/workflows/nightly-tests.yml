@@ -151,8 +151,7 @@ jobs:
   sync-soak:
     name: 100-seed sync soak
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    # GitHub's own machine, which costs nothing for a public repository. The job
-    # takes about 5 minutes there.
+    # GitHub's standard Linux machine. The job takes about 5 minutes there.
     runs-on: ubuntu-24.04
     cache-mode: none
     timeout-minutes: 45
