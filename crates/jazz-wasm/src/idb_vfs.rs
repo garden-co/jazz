@@ -62,6 +62,9 @@
 //!   commit's own write that fails calls the file's
 //!   [`IdbVfsUtil::on_write_failed`] hook, so the host starts retrying even
 //!   when nothing waits on a flush.
+//!
+//! No transaction is ended with `IDBTransaction.commit()`, as upstream does:
+//! each ends by itself once its requests are done (see [`finished`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -73,8 +76,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use indexed_db_futures::database::Database;
+use indexed_db_futures::internals::SystemRepr;
 use indexed_db_futures::prelude::*;
-use indexed_db_futures::transaction::TransactionMode;
+use indexed_db_futures::transaction::{Transaction, TransactionMode};
 use js_sys::{Number, Object, Reflect, Uint8Array};
 use rsqlite_vfs::{
     bail, check_option, check_result,
@@ -87,7 +91,8 @@ use rsqlite_vfs::{
     SQLiteVfs, SQLiteVfsFile, VfsAppData, VfsError, VfsFile, VfsResult, VfsStore,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
 
 type Result<T> = std::result::Result<T, IdbVfsError>;
 
@@ -108,6 +113,43 @@ pub enum IdbVfsError {
     Persist(String),
     #[error("{0}")]
     Generic(String),
+}
+
+/// Wait until `transaction`, whose requests are all queued, has ended: `Ok`
+/// once it is complete, so stored, or why it was aborted.
+///
+/// It ends by itself. An explicit `commit()` would end it a little sooner,
+/// but in WebKit 26 a worker that goes away during one (its last tab
+/// reloads or closes) leaves the whole database locked: every later
+/// transaction waits until all tabs of the origin are closed.
+///
+/// Call it in the task that made the transaction, before anything else is
+/// awaited: a transaction that has already ended reports nothing.
+async fn finished(transaction: &Transaction<'_>) -> std::result::Result<(), String> {
+    let raw: &web_sys::IdbTransaction = transaction.as_sys();
+    let (sender, mut ended) = tokio::sync::mpsc::unbounded_channel();
+    let on_complete = Closure::<dyn FnMut()>::new({
+        let sender = sender.clone();
+        move || {
+            let _ = sender.send(true);
+        }
+    });
+    // A request that fails aborts its transaction, so this covers both.
+    let on_abort = Closure::<dyn FnMut()>::new(move || {
+        let _ = sender.send(false);
+    });
+    raw.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+    raw.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+    let complete = ended.recv().await == Some(true);
+    raw.set_oncomplete(None);
+    raw.set_onabort(None);
+    if complete {
+        return Ok(());
+    }
+    Err(match raw.error() {
+        Some(error) => format!("{}: {}", error.name(), error.message()),
+        None => "the transaction was aborted".into(),
+    })
 }
 
 fn page_read<T, G: Fn(usize) -> Option<T>, R: Fn(T, &mut [u8], (usize, usize))>(
@@ -404,8 +446,7 @@ impl IdbVfs {
             .build()?;
         let store = transaction.object_store("blocks")?;
         store.delete(key_range(file, 0)).build()?;
-        transaction.commit().await?;
-        Ok(())
+        finished(&transaction).await.map_err(IdbVfsError::Generic)
     }
 
     /// Write every page of `file` changed since its last successful write
@@ -459,14 +500,15 @@ impl IdbVfs {
                 }
             }
         };
-        // The borrow ends above: SQLite runs between here and the commit.
+        // The borrow ends above: SQLite runs between here and the end of the
+        // transaction.
 
-        let committed = transaction.commit().await;
+        let committed = finished(&transaction).await;
 
         let mut name2file = self.name2file.borrow_mut();
         // A file deleted meanwhile keeps nothing to retry.
         let Some(IdbFile::Main(idb_blocks)) = name2file.get_mut(file) else {
-            return committed.map_err(|error| IdbVfsError::Persist(error.to_string()));
+            return committed.map_err(IdbVfsError::Persist);
         };
         match committed {
             Ok(()) => {
@@ -475,8 +517,8 @@ impl IdbVfs {
             }
             Err(error) => {
                 idb_blocks.tx_blocks.extend(written);
-                idb_blocks.persist_error = Some(error.to_string());
-                Err(IdbVfsError::Persist(error.to_string()))
+                idb_blocks.persist_error = Some(error.clone());
+                Err(IdbVfsError::Persist(error))
             }
         }
     }

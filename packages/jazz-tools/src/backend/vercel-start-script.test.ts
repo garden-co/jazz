@@ -221,6 +221,15 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     }
   }
 
+  /** Waits until a script wrote `path`: how long that takes depends on the machine. */
+  async function written(path: string) {
+    const deadline = Date.now() + 10_000;
+    while (!read(path)) {
+      if (Date.now() > deadline) throw new Error(`nothing wrote ${path}`);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  }
+
   const alive = (pid: string | undefined) => !!pid && spawnSync("kill", ["-0", pid]).status === 0;
 
   it("starts a core whose large values go to S3 under the project's role", async () => {
@@ -416,12 +425,12 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
       "bash",
       [
         "-c",
-        `exec 9>"$R/tmp/jazz.lock"; flock 9; sleep 0.5; echo $$ > "$R/tmp/jazz.pid"; exec 9>&-; exec "$R/fakebin/node" -e launcher "$R/data/bin/jazz-napi-1.0.0.node" app '{}'`,
+        `exec 9>"$R/tmp/jazz.lock"; flock 9; echo held > "$R/tmp/late-start"; sleep 0.5; echo $$ > "$R/tmp/jazz.pid"; exec 9>&-; exec "$R/fakebin/node" -e launcher "$R/data/bin/jazz-napi-1.0.0.node" app '{}'`,
       ],
       { env: { ...process.env, R: root }, stdio: "ignore" },
     );
     children.push(lateStart);
-    await new Promise((r) => setTimeout(r, 100));
+    await written("tmp/late-start");
     writeFileSync(join(root, "data/handover-fence"), '{"attempt":"a","since":1}');
     // The cutover's stop waits for that start, then stops its core.
     const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
@@ -443,7 +452,7 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     );
     const late = spawn("bash", [script], { env: { ...process.env, R: root }, stdio: "ignore" });
     children.push(late);
-    await new Promise((r) => setTimeout(r, 200));
+    await written("tmp/jazz.pid");
     const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
     expect(stopped.status).toBe(0);
     await new Promise((r) => setTimeout(r, 300));

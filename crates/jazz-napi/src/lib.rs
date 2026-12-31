@@ -2402,7 +2402,8 @@ impl NapiDb {
             )),
         }
         .map_err(|error| napi_core_error(&error))?;
-        let binding = block_on(Binding::new(db, identity, trusted));
+        let binding = block_on(Binding::new(db, identity, trusted))
+            .map_err(|error| napi_core_error(&error))?;
         let owner = Self::runtime_owner(binding);
         if let Some(runtime) = runtime {
             let inner = owner.inner.borrow();

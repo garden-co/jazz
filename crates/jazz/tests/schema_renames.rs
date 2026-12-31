@@ -11,6 +11,7 @@
 //! value.
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
@@ -20,7 +21,7 @@ use std::rc::Rc;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, ReadTier, SubscriptionEvent,
-    SyncMessage, Transport, TransportError, UpdateOptions, block_on,
+    SyncMessage, Transport, UpdateOptions, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -571,22 +572,6 @@ fn renaming_a_branch_column_is_not_supported_yet() {
 }
 
 // ---- sync between versions -------------------------------------------------
-
-struct Pipe {
-    out: Rc<RefCell<VecDeque<SyncMessage>>>,
-    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
-}
 
 /// (client side, server side)
 fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>) {
@@ -1225,7 +1210,7 @@ fn a_catalogue_the_store_cannot_mirror_refuses_remote_reads_and_keeps_local_ones
         // Offline under v1, then v3 without the lenses between: `tasks` is
         // stored here as a new table, beside v1's `todos`.
         let client = open_at(v1(), &path);
-        jazz::db::block_on(client.become_replica());
+        jazz::db::block_on(client.become_replica()).unwrap();
         insert(&client, "todos", 2, "title", "v1 row");
     }
     let client = block_on(Db::open_at(

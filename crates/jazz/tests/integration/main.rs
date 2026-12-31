@@ -450,6 +450,9 @@ mod waiting_large_values;
 #[path = "../relay_inserts_sent_twice.rs"]
 mod relay_inserts_sent_twice;
 
+#[path = "../relay_missing_edits.rs"]
+mod relay_missing_edits;
+
 #[path = "../relay_missing_rows.rs"]
 mod relay_missing_rows;
 
@@ -464,3 +467,9 @@ mod relay_missing_rows_branches;
 
 #[path = "../relay_missing_rows_identity.rs"]
 mod relay_missing_rows_identity;
+
+#[path = "../text_kept_until_saved.rs"]
+mod text_kept_until_saved;
+
+#[path = "../relay_passes_edits_on.rs"]
+mod relay_passes_edits_on;

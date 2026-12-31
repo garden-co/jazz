@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // Which of the suites that otherwise run once a night this tree must run now:
 // the `nightly-suite-changes` CI partition. nightly-tests.yml runs them all
-// on main every night. A merge group or a push to main runs one only when it
-// changes that suite's own code or what builds and runs it. Every other full
-// run (release, its pull requests, dispatches, the nightly itself) runs all.
+// on main every night. A merge group, a push to main or a dispatched run of an
+// ordinary branch runs one only when it changes that suite's own code or what
+// builds and runs it. Every other full run (release, its pull requests, the
+// Version Packages branch, dispatches on main, the nightly itself, and a
+// dispatch that asks for all suites) runs all.
 //
 // Prints and (in GitHub Actions) writes `<suite>=true|false` for each suite,
 // and `skipped=<suites>`, to $GITHUB_OUTPUT. It never fails open: if the base
@@ -80,10 +82,22 @@ export function suitesFor(files) {
   return names.filter((name) => touches(SHARED) || touches(NIGHTLY_SUITES[name]));
 }
 
+/** Branches whose dispatched runs stand for a release or for main: never partial. */
+const ALWAYS_FULL = ["main", "release", "changeset-release/release"];
+
+/** Whether this run may skip a suite that nothing changed. */
+function maySkip({ event, ref = "", all }) {
+  const branch = ref.match(/^refs\/heads\/(.+)$/)?.[1];
+  if (!branch || all) return false;
+  const group = branch.startsWith("merge-group/");
+  if (event === "push") return group || branch === "main";
+  return event === "workflow_dispatch" && !group && !ALWAYS_FULL.includes(branch);
+}
+
 /** The suites to run for this GitHub event; `listChanged` takes the diff's base. */
-export function decide({ event, ref, before }, listChanged = changedFiles) {
+export function decide({ event, ref, before, all }, listChanged = changedFiles) {
+  if (!maySkip({ event, ref, all })) return names;
   const main = ref === "refs/heads/main";
-  if (event !== "push" || !(main || ref?.startsWith("refs/heads/merge-group/"))) return names;
   try {
     // main itself has no merge base to diff against: use what it was before.
     if (main && !/^(?!0+$)[0-9a-f]{40}$/.test(before ?? "")) throw new Error("no previous main");
@@ -95,8 +109,13 @@ export function decide({ event, ref, before }, listChanged = changedFiles) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_OUTPUT, PUSH_BEFORE } = process.env;
-  const run = decide({ event: GITHUB_EVENT_NAME, ref: GITHUB_REF, before: PUSH_BEFORE });
+  const { ALL_SUITES, GITHUB_EVENT_NAME, GITHUB_REF, GITHUB_OUTPUT, PUSH_BEFORE } = process.env;
+  const run = decide({
+    event: GITHUB_EVENT_NAME,
+    ref: GITHUB_REF,
+    before: PUSH_BEFORE,
+    all: ALL_SUITES === "true",
+  });
   const lines = names.map((name) => `${name}=${run.includes(name)}`);
   lines.push(`skipped=${names.filter((name) => !run.includes(name)).join(", ")}`);
   console.log(lines.map((line) => `nightly-suites: ${line}`).join("\n"));

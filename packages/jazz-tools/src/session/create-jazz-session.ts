@@ -36,6 +36,7 @@ import {
 import {
   clearLocalFirstUnavailable,
   describeLocalFirstFailure,
+  localFirstUnavailableOf,
   localFirstUnavailableWarning,
   markLocalFirstUnavailable,
 } from "../runtime/local-first-unavailable.js";
@@ -45,6 +46,11 @@ import {
   ownJazzSession,
   type JazzSession,
 } from "./jazz-session.js";
+import {
+  heldByAnotherWorker,
+  otherWorkerReleased,
+  startOnceReleased,
+} from "../runtime/store-held-by-another-tab-error.js";
 import { clientScope, DEFAULT_SERVER_URL, refuseClientAppId } from "../runtime/client-scope.js";
 import { browserBackendWatchEvents } from "./backend-watch.js";
 import {
@@ -163,12 +169,16 @@ export type JazzClientConfig = Omit<OpenJazzClientConfig, "account" | "serverUrl
      * When the local-first client (`client`) opens:
      * - `"background"` (the default): start thin and upgrade once the page
      *   has loaded, unless this account upgraded in this browser before.
-     *   The first paint needs no WASM.
+     *   The first paint needs no WASM. While a tab of another deployment
+     *   holds the local store, the session runs thin, and upgrades once that
+     *   tab lets go.
      * - `"now"`: open the local-first client straight away, for every
      *   account. For apps that must work offline from the first render, or
      *   that need encrypted columns from the first operation.
      *   If the local-first client can't load, the session fails (`retry()`
-     *   tries again) rather than running thin.
+     *   tries again) rather than running thin. It also fails, with a
+     *   `StoreHeldByAnotherTabError`, when a tab of another deployment holds
+     *   the local store for more than a few seconds.
      *
      * Needs `client`: `"now"` without it is refused.
      */
@@ -425,6 +435,18 @@ export async function openBrowserSessionCore(
     }
   };
   /**
+   * Open `account`'s local-first client where the session can't run thin: a
+   * tab of another deployment that holds the store gets a few seconds to
+   * close before the start fails and says so.
+   */
+  const openReplicaPatiently = (createDb: CreateAccountDb, account: AccountHandle) => {
+    const deadline = Date.now() + HELD_BY_ANOTHER_WORKER_PATIENCE_MS;
+    return startOnceReleased(
+      () => openReplica(createDb, account),
+      () => Date.now() >= deadline,
+    );
+  };
+  /**
    * How this page signs a local-first account out under `clearOnSignOut`:
    * upload what the store holds (every tab's writes, and earlier visits') as
    * far as the server accepts it, count the rest, close this tab's client (letting go of its hold), then
@@ -461,7 +483,7 @@ export async function openBrowserSessionCore(
       wipeSignedOut: replicas ? wipeSignedOut : undefined,
       openClient: (account) =>
         keepsDataOnDevice
-          ? openReplica(createClient, account)
+          ? openReplicaPatiently(createClient, account)
           : openLocalFirst(createClient, account),
       // No backend says who is signed in: there is nothing to ask again.
       decorate: () => ({ reauthenticate: async () => {} }),
@@ -559,7 +581,19 @@ export async function openBrowserSessionCore(
           "Jazz could not load the local-first client; starting thin.",
         );
       }
-      return openReplica(module.createClient, account);
+      if (localFirst === "now") return openReplicaPatiently(module.createClient, account);
+      try {
+        return await openReplica(module.createClient, account);
+      } catch (error) {
+        if (!heldByAnotherWorker(error)) throw error;
+        // Nobody knows when that tab closes: the server has the data too, and
+        // the background upgrade moves to the store once it is free.
+        return openThinBecause(
+          account,
+          error,
+          "A tab of another deployment holds Jazz's local store; starting thin until it lets go.",
+        );
+      }
     }
     return openThin(account);
   };
@@ -651,6 +685,9 @@ function watchReplicas(session: BrowserJazzSession, replicas: ReplicaLifecycle) 
     });
 }
 
+/** How long a start that needs the store waits for a tab of another deployment before it fails. */
+const HELD_BY_ANOTHER_WORKER_PATIENCE_MS = 5_000;
+
 /** Resolves once `session` is ready or signed out. */
 function settledSession(session: BrowserJazzSession): Promise<void> {
   return new Promise((resolve) => {
@@ -713,20 +750,52 @@ function upgradeInBackground(session: BrowserJazzSession, loader: LocalFirstLoad
     const { status, client } = session.getSnapshot();
     if (status !== "ready" || !client || attempted.has(client)) return;
     attempted.add(client);
-    void afterPageLoad().then(() => {
-      if (session.getSnapshot().client !== client) return;
-      return client.db.upgradeToLocalFirst(loader).catch((error: unknown) => {
+    const superseded = () => {
+      const now = session.getSnapshot();
+      return (
+        now.status === "closed" ||
+        now.status === "signed-out" ||
+        (!!now.client && now.client !== client)
+      );
+    };
+    const upgrade = async () => {
+      let refusals = 0;
+      let held: unknown = localFirstUnavailableOf(client)?.error;
+      while (!superseded()) {
+        // A tab of another deployment holds the store: try once it lets go.
+        if (heldByAnotherWorker(held)) {
+          if (!(await otherWorkerReleased(held, superseded, refusals))) return;
+          // An operation of the session is under way: it may keep this client.
+          if (session.getSnapshot().client !== client) continue;
+        }
         if (session.getSnapshot().client !== client) return;
-        console.warn(
-          localFirstUnavailableWarning(
-            describeLocalFirstFailure(error),
-            "Jazz could not upgrade to the local-first client; staying thin.",
-            "staying thin",
-          ),
-          error,
-        );
-      });
-    });
+        try {
+          return await client.db.upgradeToLocalFirst(loader);
+        } catch (error) {
+          if (heldByAnotherWorker(error)) {
+            if (refusals === 0 && !heldByAnotherWorker(held))
+              console.warn(
+                "A tab of another deployment holds Jazz's local store; staying thin until it lets go.",
+                error,
+              );
+            refusals += 1;
+            held = error;
+            continue;
+          }
+          if (session.getSnapshot().client !== client) return;
+          console.warn(
+            localFirstUnavailableWarning(
+              describeLocalFirstFailure(error),
+              "Jazz could not upgrade to the local-first client; staying thin.",
+              "staying thin",
+            ),
+            error,
+          );
+          return;
+        }
+      }
+    };
+    void afterPageLoad().then(upgrade);
   };
   const stop = session.subscribe(() => {
     if (session.getSnapshot().status === "closed") {

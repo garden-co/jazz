@@ -3097,6 +3097,9 @@ struct LiveRead {
     /// point may still count them as held (a support row released with
     /// no change to the result settles nothing), so losing one forgets it.
     released: HashMap<String, HashSet<[u8; 16]>>,
+    /// Its result rows that its first `Holds` on this connection left out,
+    /// until its answer tells whether the server reported them.
+    left: HashSet<(String, [u8; 16])>,
     /// Whether its resume point was settled in this process. One loaded
     /// from the store (a reload, or the read reopened) may count rows its
     /// holds here never named, so it is never kept until it settles again.
@@ -3215,6 +3218,10 @@ fn frozen_at(source: &ReadViewSourceSpec) -> Option<&SnapshotRef> {
         _ => None,
     }
 }
+
+/// The most changed rows, over all the tables a read depends on, that
+/// [`Store::resume_from`] resumes across, if none of them has branches.
+const RESUME_CHANGES_MAX: usize = 5_000;
 
 /// What a client knows about its path to the server.
 #[derive(Clone, Copy, Debug)]
@@ -3435,6 +3442,9 @@ pub(crate) struct Client {
     own_accepted: BTreeSet<(u64, u64)>,
     /// The commits that only encrypt rows again.
     reseals: reseal::Reseals,
+    /// The rows this connection sent while a live read still waits for its
+    /// answer: an answer that sent every row it lists was sent whole.
+    arrived_rows: HashSet<(String, [u8; 16])>,
     /// Per stored table, the newest accepted position of a version the
     /// upstream sent: a result reading no table past its position needs
     /// no cut.
@@ -3539,9 +3549,9 @@ pub(crate) struct Relayed {
 }
 
 /// A session's commit its relay cannot apply yet, as it lacks a row the
-/// writer held (its store came back without its newest changes, or the
-/// session reached another relay). Only the authority decides it
-/// (`INV-TX-23`); it replays here once the rows arrive.
+/// writer held or the commit it built on (its store came back without its
+/// newest changes, or the session reached another relay). Only the authority
+/// decides it (`INV-TX-23`); it replays here once the rows arrive.
 struct Unapplied {
     /// The rows it writes, which no version stored here names.
     rows: Vec<RowKey>,
@@ -4245,6 +4255,12 @@ impl SettledBy {
 
 // ---- server state ---------------------------------------------------------
 
+/// How long a relay holds a session's commit built on one that never reached
+/// it, before it goes on without that one: long enough for a tab that is still
+/// open to connect and send its unanswered commits again, or for this relay to
+/// hear from its upstream.
+pub(crate) const BASE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// An upstream subscription's identity: query, binding, include_deleted.
 type RemoteRead = (Query, BTreeMap<String, Value>, bool, ReadViewSourceSpec);
 
@@ -4332,9 +4348,18 @@ pub(crate) struct Session {
     /// Pushed chunk bytes admitted in the current staging-policy window,
     /// and when it started (the ingress rate limit).
     ingress: (Instant, usize),
-    /// Inbound messages held back by the rate limit, or reads waiting for
-    /// large-value chunks from this relay's upstream, in order.
+    /// Inbound messages held back by the rate limit, reads waiting for
+    /// large-value chunks from this relay's upstream, or a commit waiting
+    /// for the one it was built on (see `base_waits`), in order.
     backlog: VecDeque<SyncMessage>,
+    /// As a relay's: until when a commit of this session waits as this relay
+    /// never got the one it was built on, by that one's node (see
+    /// `waits_for_base`). Kept once over, so the session waits for each node
+    /// once.
+    base_waits: HashMap<[u8; 16], Instant>,
+    /// Whether that wait is what holds the first commit in `backlog`, not
+    /// one of the other reasons to hold it.
+    held_for_base: bool,
     /// The tables each read in `backlog` depends on (`None`: unknown), so a
     /// read held across ticks is not compiled again on each; valid while
     /// the schema (and its policies) it was worked out under is current.
@@ -4512,6 +4537,8 @@ impl Session {
             generation: 0,
             ingress: (Instant::now(), 0),
             backlog: VecDeque::new(),
+            base_waits: HashMap::new(),
+            held_for_base: false,
             backlog_reads: (None, HashMap::new()),
             version: None,
             bundle: None,
@@ -11003,6 +11030,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .map_err(storage)
     }
 
+    /// The trees named by the commits that wait on the disk but not in
+    /// `queue`: their fate arrived, and the disk failed to save it. The
+    /// next open sends them again.
+    pub(super) async fn unsaved_roots(
+        &self,
+        queue: &RefCell<PendingQueue>,
+    ) -> Result<HashSet<[u8; 32]>, Error> {
+        let mut roots = HashSet::new();
+        for tx in pending::txs(&self.conn).await? {
+            if !queue.borrow().contains(tx) {
+                roots.extend(tree_roots(&pending::read(&self.conn, tx).await?));
+            }
+        }
+        Ok(roots)
+    }
+
     /// Forget settled commit `tx`: its items, rows and version go with it
     /// (`_jazz_pending_forget`).
     async fn forget_pending(&self, tx: u64) -> Result<(), Error> {
@@ -11744,6 +11787,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         })
     }
 
+    /// Whether this relay carries `node`'s commit `tx`, or knows how it ended.
+    async fn received_commit(&self, node: [u8; 16], tx: u64) -> Result<bool, Error> {
+        let carried = self.client().is_some_and(|client| {
+            let id = tx_id(node, tx);
+            client.pending.borrow().iter().any(|p| p.id == id)
+        });
+        Ok(carried || self.settled(node, tx).await?.is_some())
+    }
+
     /// Where `node`'s commit `tx` landed: `Some(Some(position))`, rejected
     /// (`Some(None)`), or unknown here (`None`). A row with no `seq` reads as
     /// rejected: every `record_fate` is paired with a `record_settled` in the
@@ -12346,6 +12398,36 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
+    /// Whether more than [`RESUME_CHANGES_MAX`] rows of stored `tables`
+    /// together changed after `since`. Stops counting there.
+    async fn changed_past_limit(
+        &self,
+        tables: &BTreeSet<String>,
+        since: u64,
+    ) -> Result<bool, Error> {
+        let physical = self.physical();
+        let mut left = RESUME_CHANGES_MAX;
+        for table in tables
+            .iter()
+            .filter(|table| physical.tables.contains_key(*table))
+        {
+            let sql = format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM {} WHERE _clock > ?1 LIMIT ?2)",
+                quote(table)
+            );
+            let changed: i64 = self
+                .conn
+                .cached_row(&sql, [since as i64, left as i64 + 1], |r| r.get(0))
+                .await
+                .map_err(storage)?;
+            match left.checked_sub(changed as usize) {
+                Some(rest) => left = rest,
+                None => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     /// How a subscription resuming from `since` opens (see [`Resume`]):
     /// `None` opens it fresh, shipping the whole result.
     ///
@@ -12359,7 +12441,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
     /// policies may read differently), or one below a delete this store
     /// purged of a table the read depends on (the purged row left no
-    /// version to find). A session's claims are part of its read context:
+    /// version to find), or one more than [`RESUME_CHANGES_MAX`] changes
+    /// behind. A session's claims are part of its read context:
     /// the callers resume only from a `since` settled under the same
     /// context, so a live or one-shot read of a session with claims
     /// resumes as one without.
@@ -12496,6 +12579,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     return Ok(None);
                 }
             }
+        }
+        // Sent whole, a read of a table with branches doesn't say which
+        // branch's copy of a row left: such a read always resumes.
+        let branched = inputs.iter().any(|table| self.names().has_branches(table));
+        if !branched && self.changed_past_limit(&inputs, since).await? {
+            return Ok(None);
         }
         // A row this store purged after `since` left no version to find:
         // the replica may hold it live, so the read opens fresh.
@@ -12962,6 +13051,14 @@ impl Client {
             .any(|rows| rows.contains(row))
     }
 
+    /// Whether a live read waits for its answer on this connection.
+    fn awaits_answer(&self) -> bool {
+        self.reads
+            .values()
+            .filter_map(ActiveRead::live)
+            .any(|live| matches!(live.link.phase, Phase::Unsent | Phase::Sent))
+    }
+
     /// Whether one-shot request `id`'s answer is still being judged, or
     /// rows it asked for whole have not arrived (see `Client::owed`).
     fn owes(&self, id: u64) -> bool {
@@ -13102,6 +13199,7 @@ impl Client {
             persisted_known: 0,
             own_accepted: BTreeSet::new(),
             reseals: Default::default(),
+            arrived_rows: HashSet::new(),
             newest_foreign: HashMap::new(),
             visibility_moved: false,
             answers: HashMap::new(),
@@ -13199,9 +13297,16 @@ fn stranded() -> Error {
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Connect this database to its server. Writes from now on upload, and
     /// subscriptions attach remotely.
+    ///
+    /// # Panics
+    ///
+    /// If the store is no replica yet and cannot record that it is one: see
+    /// [`Self::become_replica`].
     pub async fn connect_upstream(&self, transport: Box<dyn Transport>) -> Upstream {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease()
+            .await
+            .expect("become a replica");
         let inner = self.inner.without_overlay();
         let (port, resubscribe) = {
             let client = &mut *inner.client_mut().expect("client");
@@ -13379,6 +13484,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             client.unadmitted = false;
             client.catalogued = false;
             client.context = None;
+            client.arrived_rows.clear();
             let connection = client.connection;
             (connection, client.stranded)
         };
@@ -13389,6 +13495,73 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             connection,
             port: Rc::downgrade(&port),
         }
+    }
+
+    /// The rows live read `id`'s includes, arrays and joins reach in this
+    /// store from the rows it shows.
+    async fn related_rows(&self, id: u64) -> Result<Vec<(String, [u8; 16])>, Error> {
+        let inner = self.inner.without_overlay();
+        let read = {
+            let client = inner.client().expect("client");
+            client.reads.get(&id).map(|read| {
+                let (query, binding) = (read.query.clone(), read.binding.clone());
+                (query, binding, read.include_deleted, read.view.clone())
+            })
+        };
+        let Some((mut query, binding, include_deleted, view)) = read else {
+            return Ok(Vec::new());
+        };
+        query.reachable.clear();
+        let schema = self.operation_schema();
+        let table = schema.table(&query.table)?;
+        let mut support = inner.query_support_of(&schema, &query)?;
+        support.extend(inner.array_support(&schema, table, &query.array_subqueries)?);
+        if support.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some((prepared, mut read)) = self
+            .listed_view(&query, &binding, include_deleted, &view, 0, false)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        read.cut = None;
+        let rows = match inner.run(&prepared, None, &read).await {
+            Err(error) if crate::large::is_missing(&error) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let mut watch = Watches::default();
+        watch.opened(id);
+        let mut follow = Follow {
+            owner: id,
+            identity: None,
+            policies: schema.clone(),
+            then: None,
+            out: &mut Vec::new(),
+            watch: &mut watch,
+            held: &mut Kept::default(),
+            gone: &mut Vec::new(),
+            followed: &mut HashMap::new(),
+        };
+        for row in rows {
+            let row = row.id.0.as_bytes().to_vec();
+            let images = inner
+                .images_where(&table.stored, false, "id = ?1", &[&row])
+                .await?;
+            for image in images {
+                inner
+                    .follow_support(&support, &image, None, &mut follow)
+                    .await?;
+            }
+        }
+        let rows = watch
+            .take_holds()
+            .into_iter()
+            .filter_map(|told| match told {
+                SyncMessage::Holds { added, .. } => Some(added),
+                _ => None,
+            });
+        Ok(rows.flatten().collect())
     }
 
     /// How the settled view of a remote query is read as of `through`, as
@@ -13477,6 +13650,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         listed: &[[u8; 16]],
         through: u64,
         ask_only: bool,
+        ask_held: bool,
     ) -> Result<Vec<WholeRow>, Error> {
         let active_schema = self.operation_schema();
         let Some((prepared, read)) = self
@@ -13486,7 +13660,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(Vec::new());
         };
         let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
-        let (table, head, base, default) = {
+        let (table, branched, head, base, default) = {
             let schema = active_schema.clone();
             let table = schema.table(&prepared.query.table)?;
             let (head, base) = match &read.view {
@@ -13502,7 +13676,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // The answer names no branch: without a view a row it lists may be
             // on any, and is asked for on the default one, if there is one.
             let default = table.selector_key(&BranchSelector::default()).ok();
-            (table.stored.clone(), head, base, default)
+            (
+                table.stored.clone(),
+                !table.branch_by.is_empty(),
+                head,
+                base,
+                default,
+            )
         };
         let mut previous = Vec::new();
         loop {
@@ -13531,9 +13711,19 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .map(|row| row.id)
                 .collect();
             // A row a live read holds stays: the server keeps it current
-            // for that read and would not ship it again.
+            // for that read and would not ship it again. Of a table with
+            // branches, that read may hold it on another one: with
+            // `ask_held`, the server is asked about the copy this view holds.
+            let mut held = HashSet::new();
             if let Some(client) = inner.client() {
-                stale.retain(|row| !client.holds_row(&table, row.0.as_bytes()));
+                stale.retain(|row| {
+                    let holds = client.holds_row(&table, row.0.as_bytes());
+                    let ask = holds && branched && ask_held;
+                    if ask {
+                        held.insert(*row);
+                    }
+                    !holds || ask
+                });
             }
             if stale.is_empty() || stale == previous {
                 return Ok(Vec::new());
@@ -13555,7 +13745,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if ask_only {
                         asked.push((table.clone(), *row.0.as_bytes(), image.key));
                     } else if head.as_ref().is_none_or(|head| *head == image.key) {
-                        evict.push((row, image.key));
+                        if held.contains(&row) {
+                            ask.push((table.clone(), *row.0.as_bytes(), image.key));
+                        } else {
+                            evict.push((row, image.key));
+                        }
                     } else if let (Some(head), Some(base)) = (&head, &base)
                         && *base == image.key
                     {
@@ -13630,41 +13824,42 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// the authority's positions, which its upstream numbers its own versions
     /// by, and was never recorded for upload, so such a store keeps it and
     /// refuses every upstream (see [`stranded`]).
-    pub async fn become_replica(&self) {
+    ///
+    /// Fails if the store cannot record it (a full disk, a locked store): the
+    /// store is then as it was, and a later call tries again. Connecting or a
+    /// remote link hint does the same for a store that is no replica yet, but
+    /// panics where this fails: a host calls this first.
+    pub async fn become_replica(&self) -> Result<(), Error> {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease().await
     }
 
-    async fn become_replica_under_lease(&self) {
+    async fn become_replica_under_lease(&self) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
         if inner.client().is_some() {
-            return;
+            return Ok(());
         }
-        let stranded =
-            !inner.authority.get() && inner.holds_rows().await.expect("read the store's tables");
-        inner
-            .me
-            .set(inner.own_code().await.expect("intern this replica's node"));
-        let node = *inner.identity.node.as_bytes();
-        let mut client = Client::new(node);
+        let me = inner.own_code().await?;
+        let stranded = !inner.authority.get() && inner.holds_rows().await?;
+        let mut client = Client::new(*inner.identity.node.as_bytes());
         client.stranded = stranded;
-        #[cfg(feature = "e2ee-client")]
+        // All or nothing: a replica that forgot it is stranded would upload.
         inner
-            .load_sent_uploads(&client, None)
-            .await
-            .expect("note that no commit was sent");
+            .conn
+            .db_scope("become_replica", async || {
+                if stranded {
+                    inner.persist_meta("stranded", 1).await?;
+                }
+                inner.persist_meta("client", 1).await?;
+                #[cfg(feature = "e2ee-client")]
+                inner.load_sent_uploads(&client, None).await?;
+                Ok(())
+            })
+            .await?;
+        inner.me.set(me);
         self.inner.pending.replace(Some(client.pending.clone()));
         inner.client.replace(Some(client));
-        if stranded {
-            inner
-                .persist_meta("stranded", 1)
-                .await
-                .expect("persist stranded flag");
-        }
-        inner
-            .persist_meta("client", 1)
-            .await
-            .expect("persist replica flag");
+        Ok(())
     }
 
     /// Report ready work or its deadline to the host without reentering the database.
@@ -13679,7 +13874,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
     pub async fn set_remote_link_hint(&self, hint: RemoteLinkHint) {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease()
+            .await
+            .expect("become a replica");
         let inner = self.inner.without_overlay();
         let client = inner.client().expect("client");
         let link = client.hint.get();
@@ -14252,6 +14449,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 visible: None,
                 holds: HashMap::new(),
                 released: HashMap::new(),
+                left: HashSet::new(),
                 settled_here: false,
             };
             live.publish();
@@ -15521,6 +15719,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Rows a live read held on an earlier connection and its first
         // `Holds` on this one leaves out (see `Db::client_apply`).
         let mut unheld: Vec<(u64, String, [u8; 16])> = Vec::new();
+        // The live reads the global authority answered, each with the
+        // position it asked to resume from and the rows its answer lists.
+        let mut answered_live: Vec<(u64, Option<u64>, Vec<[u8; 16]>)> = Vec::new();
         // The tables whose merge rows, inputs or annotations arrived: their
         // reads of encrypted text cells may derive what they could not
         // (E2EE §5.7).
@@ -15673,6 +15874,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 )
                             }))
                             .await?;
+                        {
+                            let client = &mut *inner.client_mut().expect("client");
+                            if client.awaits_answer() {
+                                let rows = images.iter().map(|i| (i.table.clone(), i.id));
+                                client.arrived_rows.extend(rows);
+                            }
+                        }
                         let received = (async {
                             let mut floors = Vec::new();
                             for mut image in images {
@@ -15884,6 +16092,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     } => {
                         // A read's settle speaks for that read alone.
                         let at = Pos::at(through);
+                        // Whether to ask about rows its listing leaves out: a
+                        // relay, which passes on answers too, may lack them.
+                        let ask_left = global && !inner.non_durable.get();
                         let live_watermark = {
                             let client = &mut *inner.client_mut().expect("client");
                             let resumable = client.whole.is_empty();
@@ -15931,6 +16142,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         if !live.answered(connection, global) {
                                             continue;
                                         }
+                                        if ask_left && let Some(listed) = &members {
+                                            answered_live.push((id, read.through, listed.clone()));
+                                        }
                                         if live
                                             .visible
                                             .is_none_or(|v| v.n != at.n || v.seq < at.seq)
@@ -15966,6 +16180,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         if save_after { read.watermark } else { None },
                                         asks,
                                         id,
+                                        ask_left,
                                     ));
                                 }
                             }
@@ -16476,8 +16691,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // replica's view of that result holds and the server's lacks lost
         // their listing (INV-SYNC-14), as rows a commit took away do. A
         // resumed opening lists its result too.
-        for (query, binding, include_deleted, view, listed, through, watermark, asks, id) in
-            answered_remotes
+        for (
+            query,
+            binding,
+            include_deleted,
+            view,
+            listed,
+            through,
+            watermark,
+            asks,
+            id,
+            ask_left,
+        ) in answered_remotes
         {
             // Carries out answer `id`: it removes nothing the answer lists.
             // `removal_source` is store-wide and held across the await
@@ -16496,6 +16721,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     &listed,
                     through,
                     asks.is_some(),
+                    ask_left,
                 )
                 .await;
             inner.removal_source.set(None);
@@ -16537,30 +16763,88 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // the support it rested on with it; nothing else would say so. A
         // row the listings above evicted is gone already, and not asked for.
         let inner = self.inner.without_overlay();
-        // Only support: the read's own result rows are the server's resume
-        // to reconcile (what left the result ships as it is now, or its
-        // eviction, and its listing judges the rest), while a supporting row
+        // The read's own result rows are the server's resume to reconcile
+        // (what left the result ships as it is now, or its eviction, and its
+        // listing judges the rest), so they are judged again only when the
+        // read was sent whole, which reports none of them. A supporting row
         // leaves the replica only through an `AccessLost` for a read that
         // still holds it, which a read that no longer does never gets.
         let mut unheld = {
-            let client = inner.client().expect("client");
-            let unheld: Vec<(String, [u8; 16])> = unheld
-                .into_iter()
-                .filter(|(id, table, _)| {
-                    let root = client.reads.get(id).and_then(|read| {
-                        inner
-                            .owner()
-                            .table(&read.query.table)
-                            .ok()
-                            .map(|root| root.stored.clone())
-                    });
-                    root.is_some_and(|root| root != *table)
-                })
-                .map(|(_, table, row)| (table, row))
-                .filter(|(table, row)| !client.holds_row(table, row))
-                .collect();
-            unheld
+            let owner = inner.owner();
+            let client = &mut *inner.client_mut().expect("client");
+            let mut support = Vec::new();
+            for (id, table, row) in unheld {
+                let Some(read) = client.reads.get_mut(&id) else {
+                    continue;
+                };
+                let root = owner.table(&read.query.table).ok();
+                match root.map(|root| root.stored == table) {
+                    // A tab never asks about them (`ask_left`).
+                    Some(true) if inner.non_durable.get() => {}
+                    Some(true) => {
+                        let live = read.live_mut().expect("a live read's holds");
+                        live.left.insert((table, row));
+                    }
+                    Some(false) => support.push((table, row)),
+                    None => {}
+                }
+            }
+            support
         };
+        for (id, since, listed) in answered_live {
+            let left = {
+                let mut client = inner.client_mut().expect("client");
+                let live = client.reads.get_mut(&id).and_then(ActiveRead::live_mut);
+                live.map(|live| std::mem::take(&mut live.left))
+            };
+            let mut left = left.unwrap_or_default();
+            let table = {
+                let client = inner.client().expect("client");
+                let query = client.reads.get(&id).map(|read| &read.query);
+                // Only its own rows and its related ones may have left.
+                let query = query.filter(|query| {
+                    let related = query.includes.len() + query.array_subqueries.len();
+                    !left.is_empty() || related + query.joins.len() > 0
+                });
+                query.and_then(|query| {
+                    let owner = inner.owner();
+                    let table = owner.table(&query.table).ok()?;
+                    Some(table.stored.clone())
+                })
+            };
+            let Some(table) = table else {
+                continue;
+            };
+            if inner.sent_whole(id, &table, since, &listed).await? {
+                // Nor does it say which related rows left: this store tells
+                // which it still shows, whatever this process held before.
+                // Asking about one forgets the read's resume point, which
+                // may count it as held.
+                let mut related = self.related_rows(id).await?;
+                let mut client = inner.client_mut().expect("client");
+                related.retain(|(table, row)| !client.holds_row(table, row));
+                if let Some(live) = client.reads.get_mut(&id).and_then(ActiveRead::live_mut) {
+                    for (table, row) in &related {
+                        let released = live.released.entry(table.clone()).or_default();
+                        released.insert(*row);
+                    }
+                }
+                drop(client);
+                left.extend(related);
+                // A row a pending write touches waits for that write's fate.
+                unheld.extend(left.into_iter().filter(|(table, row)| {
+                    let row = (table.clone(), RowUuid::from_bytes(*row), Vec::new());
+                    !inner.pending_on_row(&row)
+                }));
+            }
+        }
+        {
+            let client = &mut *inner.client_mut().expect("client");
+            unheld.retain(|(table, row)| !client.holds_row(table, row));
+            if !client.awaits_answer() {
+                client.arrived_rows.clear();
+            }
+        }
         unheld.sort();
         unheld.dedup();
         for (table, row) in unheld {
@@ -18355,6 +18639,44 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.ask_whole_all(&lacking).await
     }
 
+    /// Whether the answer to live read `id`, listing `listed` of `table`,
+    /// was sent whole though the read asked to resume from `since`. A resumed
+    /// answer leaves out the rows unchanged since then: one that this
+    /// connection didn't send, and that no other live read holds, tells.
+    async fn sent_whole(
+        &self,
+        id: u64,
+        table: &str,
+        since: Option<u64>,
+        listed: &[[u8; 16]],
+    ) -> Result<bool, Error> {
+        let Some(since) = since else {
+            return Ok(true);
+        };
+        for row in listed {
+            let sent = {
+                let client = self.client().expect("client");
+                client.arrived_rows.contains(&(table.to_owned(), *row))
+                    || client.reads.iter().any(|(other, read)| {
+                        let holds = read.live().and_then(|live| live.holds.get(table));
+                        *other != id && holds.is_some_and(|rows| rows.contains(row))
+                    })
+            };
+            if sent {
+                continue;
+            }
+            let row = row.to_vec();
+            let images = self.images_where(table, false, "id = ?1", &[&row]).await?;
+            if images
+                .iter()
+                .any(|image| image.at.accepted() && image.at.seq <= since)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn ask_whole(&self, (table, id, key): WholeRow, seq: u64) -> Result<(), Error> {
         self.forget_watermarks_holding(&table, &[id]).await?;
         let client = &mut *self.client_mut().expect("client");
@@ -18957,6 +19279,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             if let Err(TransportError::Failed(error)) = transport.flush() {
                 return Err(Error::new(ErrorCode::Protocol, error));
             }
+            session.held_for_base = false;
             let mut inbound = std::mem::take(&mut session.backlog);
             inbound.extend(
                 std::iter::from_fn(|| transport.try_recv())
@@ -18990,6 +19313,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 &view,
                 &listed,
                 through,
+                false,
                 false,
             )
             .await?;
@@ -19046,6 +19370,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .commit_waits(crate::db::shard::CommitRef::from(id), ops)
                     .await?
             {
+                self.note_held(&mut barrier, &message);
+                held.push_back(message);
+                continue;
+            }
+            if let SyncMessage::Commit { id, ops, .. } = &message
+                && self.waits_for_base(index, *id, ops).await?
+            {
+                self.inner.without_overlay().sessions.borrow_mut()[index].held_for_base = true;
                 self.note_held(&mut barrier, &message);
                 held.push_back(message);
                 continue;
@@ -19193,6 +19525,64 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(())
     }
 
+    /// Tick again where a commit held for its base (see `waits_for_base`)
+    /// got it from a session served after its own.
+    async fn wake_answered_waits(&self, sessions: usize) -> Result<(), Error> {
+        let inner = self.inner.without_overlay();
+        for index in 0..sessions {
+            let held = {
+                let session = &inner.sessions.borrow()[index];
+                let commit = session.backlog.iter().find_map(|message| match message {
+                    SyncMessage::Commit { id, ops, .. } => Some((*id, ops.clone())),
+                    _ => None,
+                });
+                commit.filter(|_| session.held_for_base)
+            };
+            if let Some((id, ops)) = held
+                && !self.waits_for_base(index, id, &ops).await?
+            {
+                // Once: what else may hold the commit wakes for itself.
+                inner.sessions.borrow_mut()[index].held_for_base = false;
+                inner.wakes.wake_now();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a commit of session `index`, with this `id`, waits: this
+    /// relay has not received the commit it was built on. Another session may
+    /// still send its own again (its tab outlived this relay's store, or has
+    /// yet to reconnect). The session's own never comes again, but the
+    /// upstream may have it, and this relay leaves it to an upstream only once
+    /// it has its catalogue. Bounded by [`BASE_WAIT`]; then the upstream
+    /// decides it, or this relay refuses it (see `left_to_upstream`).
+    async fn waits_for_base(&self, index: usize, id: TxId, ops: &[WireOp]) -> Result<bool, Error> {
+        if !self.is_client() {
+            return Ok(false);
+        }
+        let inner = self.inner.without_overlay();
+        let sender = (*id.node.as_bytes(), id.time.0);
+        // Only a commit this relay may leave to its upstream.
+        let own_waits = !inner.knows_deployed()
+            && inner.sessions.borrow()[index].identity == inner.identity.author
+            && !inner.client().is_some_and(|client| client.no_server());
+        for base in ops.iter().flat_map(|op| &op.bases) {
+            let Some((writer, tx)) = inner.session_commit(sender, base) else {
+                continue;
+            };
+            if writer == sender.0 && !own_waits || inner.received_commit(writer, tx).await? {
+                continue;
+            }
+            let until = *(inner.sessions.borrow_mut()[index].base_waits.entry(writer))
+                .or_insert_with(|| Instant::now() + inner.base_wait.get());
+            if Instant::now() < until {
+                inner.wakes.wake_at(until);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `message` may be served ahead of what session `index` has
     /// held: an unsubscribe of a read not itself held, an advice request
     /// (advisory, it changes nothing), or a read that depends on no table
@@ -19331,6 +19721,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             }
         }
+        self.wake_answered_waits(sessions).await?;
         self.notify().await;
         let inner = self.inner.without_overlay();
         // From here the tick ships to its sessions: what one session's
@@ -22856,6 +23247,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         let inner = self.inner.without_overlay();
                                         let schema = db.operation_schema();
                                         Ok(!inner.lacks_bases(&schema, &ops).await?
+                                            && !inner.builds_on_unknown((node, tx), &ops).await?
                                             && !inner.may_have_landed(&ops, clock).await?)
                                     })
                                     .await
@@ -23835,10 +24227,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Where the bases landed in this relay's own history, for
                 // the echo inference alone (see `Echoable`).
                 (async {
-                    let landed = inner.relay_landed(id, &prepared, &bases).await?;
+                    let landed = inner.relay_landed(id, &prepared, &bases, applied).await?;
                     {
                         inner
-                            .relay_bases(id, &prepared, bases)
+                            .relay_bases(id, &prepared, bases, applied)
                             .await
                             .map(|bases| (bases, HashMap::new(), landed))
                     }
@@ -24347,8 +24739,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .is_some_and(|mut client| std::mem::take(&mut client.relay_ready));
         if ready {
             self.server_tick().await?;
-            // Chunks a relayed read found missing go upstream now.
-            if self.owes_chunk_requests() {
+            // Chunks a relayed read found missing go upstream now, and a
+            // commit that waited for the catalogue (see `waits_for_base`).
+            let inner = self.inner.without_overlay();
+            let owes = inner.client().is_some_and(|c| c.port.queues.owes());
+            if owes || self.owes_chunk_requests() {
                 self.client_send().await?;
             }
         }
@@ -26262,6 +26657,7 @@ mod tests {
             visible: None,
             holds: HashMap::new(),
             released: HashMap::new(),
+            left: HashSet::new(),
             settled_here: false,
         };
         live.publish();

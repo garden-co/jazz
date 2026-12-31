@@ -9,6 +9,7 @@
 //! from #4366, carried onto the one catalogue (`_jazz_names`).
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
@@ -18,7 +19,7 @@ use std::rc::Rc;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, ReadOpts, RemoteLinkHint,
-    SubscriptionEvent, SyncMessage, Transport, TransportError, block_on,
+    SubscriptionEvent, Transport, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -140,22 +141,6 @@ fn open_at(schema: JazzSchema, node: u8, path: &Path) -> Db {
 
 fn not_observed<T: std::fmt::Debug>(result: Result<T, jazz::db::Error>) {
     assert_eq!(result.unwrap_err().code, ErrorCode::NotObserved);
-}
-
-struct Pipe {
-    out: Rc<RefCell<VecDeque<SyncMessage>>>,
-    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
 }
 
 /// (client side, server side)
@@ -955,7 +940,7 @@ fn a_pending_write_under_a_retyped_column_lands_where_the_authority_stores_it() 
             .with_migrations(vec![tasks(ColumnType::Boolean)], vec![retype]),
     ))
     .unwrap();
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     let doing = Value::Nullable(Some(Box::new(text("doing"))));
     block_on(client.insert(
         "tasks",

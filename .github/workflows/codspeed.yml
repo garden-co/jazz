@@ -1,8 +1,10 @@
 name: CodSpeed Example Benchmarks
 
 on:
+  # Adding the `benchmark` label starts one run, on the PR as it is then. Later
+  # pushes don't start another: remove the label and add it again for that.
   pull_request:
-    types: [labeled, synchronize, reopened]
+    types: [labeled]
   # Every main merge queues a baseline (bursts coalesce, see concurrency).
   # Without it CodSpeed compares PRs against the newest older main run and
   # attributes intervening merges to the PR (#3488). Use a manual dispatch on
@@ -29,14 +31,16 @@ permissions:
   contents: read
   id-token: write
 
-# PR runs cancel superseded pushes. Main runs share one group and are never
+# On a PR, adding the label again cancels the run before. Adding another label
+# also starts this workflow, with every job skipped: its own group keeps it from
+# cancelling a benchmark run. Main runs share one group and are never
 # cancelled mid-run: GitHub keeps one running plus one pending, and each newer
 # merge replaces the pending one. A burst of merges measures the commit already
 # running and the latest one; a PR based on a skipped commit compares against
 # the nearest earlier main run (footnoted by CodSpeed), at most one burst old.
 # Nightly runs have their own group, so a merge never replaces a pending one.
 concurrency:
-  group: codspeed-example-benchmarks-${{ github.event.pull_request.number || github.ref }}${{ (github.event_name == 'schedule' || inputs.suite == 'nightly') && '-nightly' || '' }}
+  group: codspeed-example-benchmarks-${{ github.event.pull_request.number || github.ref }}${{ (github.event_name == 'schedule' || inputs.suite == 'nightly') && '-nightly' || '' }}${{ github.event_name == 'pull_request' && github.event.label.name != 'benchmark' && '-other-label' || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -46,7 +50,7 @@ env:
 
 jobs:
   native-workloads-plan:
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'benchmark')
+    if: github.event_name != 'pull_request' || github.event.label.name == 'benchmark'
     name: List wall-time workload groups
     runs-on: ubuntu-latest
     timeout-minutes: 5

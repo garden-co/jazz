@@ -136,7 +136,7 @@ export async function dispatchReleaseChecks({
       for (const { file } of checks) runs[file] = await runsOf(file, { branch, per_page: 50 });
       for (const run of supersededRuns(runs, { head, merged })) {
         log(`cancelling ${run.name} run ${run.id} of ${run.head_sha}: ${head} replaces it`);
-        // It may have finished meanwhile, and a leftover only costs time.
+        // It may have finished meanwhile, and a leftover run does no harm.
         await api
           .post(`actions/runs/${run.id}/cancel`)
           .catch((error) => log(`::warning::couldn't cancel run ${run.id}: ${error.message}`));

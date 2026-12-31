@@ -41,7 +41,7 @@ fn open(node: u8, path: Option<&Path>) -> Binding {
     }
     .unwrap();
     jazz::db::block_on(db.set_authority()).unwrap();
-    jazz::db::block_on(Binding::new(db, identity, true))
+    jazz::db::block_on(Binding::new(db, identity, true)).unwrap()
 }
 
 fn title(value: &str) -> Vec<u8> {
@@ -132,7 +132,7 @@ fn the_original_node_can_wait_through_a_schema_view_and_after_reopen() {
         let alice = open(1, Some(&path));
         let receipt = insert(&alice, "retained");
         let view = block_on(alice.db.register_schema_view(schema())).unwrap();
-        let sibling = jazz::db::block_on(Binding::new(view, identity(1), true));
+        let sibling = jazz::db::block_on(Binding::new(view, identity(1), true)).unwrap();
         let cloned = receipt.clone();
         block_on(sibling.wait_for_write(&cloned, "global", None).unwrap()).unwrap();
         receipt
