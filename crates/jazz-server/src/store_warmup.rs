@@ -69,6 +69,14 @@ const PACE_WINDOW: Duration = Duration::from_millis(200);
 /// or stalled disk lasts until they are read, so `Pace` never takes "too
 /// little read to tell" for "no slower".
 const PACE_WINDOW_BLOCKS: u64 = 4;
+/// Windows without a single byte read after which the warm-up takes a read
+/// for stuck and starts another reader in its place.
+const STUCK_WINDOWS: u32 = 5;
+/// The most stuck reads it replaces at once: a disk that hangs altogether
+/// gets no more than these on top.
+const MAX_STUCK: usize = 4;
+/// Failed reads after which the warm-up gives up on a file.
+const MAX_ERRORS: u64 = 16;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -279,7 +287,8 @@ impl WarmupProgress {
 ///
 /// It needs to know nothing about the disk, or about the queries running
 /// beside it, and a wrong step (a window that read cached blocks, or shared
-/// the disk with a burst of queries) is tried again a few seconds later.
+/// the disk with a burst of queries) is tried again `PACE_HOLD` windows
+/// later: 3 s, or longer on a slow disk, whose windows last longer.
 #[derive(Debug)]
 struct Pace {
     readers: usize,
@@ -298,7 +307,7 @@ enum PaceStep {
     Hold(u32),
 }
 
-/// Windows between two tries: 3 s.
+/// Windows between two tries: 3 s, if none lasts longer than `PACE_WINDOW`.
 const PACE_HOLD: PaceStep = PaceStep::Hold(15);
 
 impl Pace {
@@ -373,8 +382,9 @@ pub struct WarmupOutcome {
     pub elapsed: Duration,
     /// Whether it stopped early because it was asked to.
     pub stopped: bool,
-    /// Reads that failed. A failed read ends the reading of that file: the
-    /// warm-up only ever speeds reads up, so it gives up rather than retries.
+    /// Reads that failed. The warm-up skips their blocks, and gives up on a
+    /// file at `MAX_ERRORS`: it only ever speeds reads up, so it never
+    /// retries.
     pub errors: u64,
     /// The most readers it used at once.
     pub peak_readers: usize,
@@ -390,6 +400,27 @@ pub fn warm(
     block: usize,
     stop: &AtomicBool,
 ) -> WarmupOutcome {
+    warm_with(
+        plan,
+        progress,
+        max_readers,
+        block,
+        stop,
+        PACE_WINDOW,
+        read_at,
+    )
+}
+
+/// [`warm`], with the pace's window and the read itself given, for tests.
+fn warm_with(
+    plan: &WarmupPlan,
+    progress: &WarmupProgress,
+    max_readers: usize,
+    block: usize,
+    stop: &AtomicBool,
+    pace_window: Duration,
+    read_at: impl Fn(&File, &mut [u8], u64) -> std::io::Result<usize> + Sync,
+) -> WarmupOutcome {
     let started = Instant::now();
     progress.read_bytes.store(0, Ordering::Relaxed);
     progress.of_bytes.store(plan.bytes(), Ordering::Relaxed);
@@ -401,14 +432,21 @@ pub fn warm(
     let mut stopped = false;
     for file in &plan.files {
         let cursor = AtomicU64::new(0);
-        // Readers past this many return; the pace may start them again.
+        // The readers from `first` on, this many, read; the others return
+        // after their read. The pace may start later ones again; the ones
+        // before `first` were stuck, and others took their place.
         let readers = AtomicUsize::new(pace.readers);
+        let first = AtomicUsize::new(0);
         // Set by the first reader that finds nothing more to read.
         let ended = AtomicBool::new(false);
         let (end, file_end) = mpsc::channel();
         let read = |index: usize| {
             let mut buf = vec![0u8; block.max(4096)];
-            while index < readers.load(Ordering::Relaxed) {
+            loop {
+                let first = first.load(Ordering::Relaxed);
+                if !(first..first + readers.load(Ordering::Relaxed)).contains(&index) {
+                    return false;
+                }
                 let offset = cursor.fetch_add(buf.len() as u64, Ordering::Relaxed);
                 if stop.load(Ordering::Relaxed)
                     || ended.load(Ordering::Relaxed)
@@ -427,19 +465,24 @@ pub fn warm(
                             .fetch_add(read as u64, Ordering::Relaxed);
                     }
                     Err(_) => {
-                        errors.fetch_add(1, Ordering::Relaxed);
-                        return true;
+                        if errors.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_ERRORS {
+                            return true;
+                        }
                     }
                 }
             }
-            false
         };
         let (read, ended) = (&read, &ended);
         std::thread::scope(|scope| {
             let mut running: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
             loop {
-                peak_readers = peak_readers.max(pace.readers);
-                for index in 0..pace.readers {
+                let from = first.load(Ordering::Relaxed);
+                let stuck = running[..from]
+                    .iter()
+                    .filter(|reader| !reader.is_finished())
+                    .count();
+                peak_readers = peak_readers.max(stuck + pace.readers);
+                for index in from..from + pace.readers {
                     if running
                         .get(index)
                         .is_some_and(|reader| !reader.is_finished())
@@ -462,17 +505,21 @@ pub fn warm(
                 let window = Instant::now();
                 let before = read_bytes.load(Ordering::Relaxed);
                 let enough = PACE_WINDOW_BLOCKS * (pace.readers * block.max(4096)) as u64;
-                let read = loop {
-                    if file_end.recv_timeout(PACE_WINDOW).is_ok() {
+                let (mut read, mut quiet) = (0, 0);
+                while read < enough && quiet < STUCK_WINDOWS {
+                    if file_end.recv_timeout(pace_window).is_ok() {
                         // The scope waits for the reads in flight.
                         return;
                     }
-                    let read = read_bytes.load(Ordering::Relaxed) - before;
-                    if read >= enough {
-                        break read;
-                    }
-                };
-                pace.next(read as f64 / window.elapsed().as_secs_f64());
+                    let now = read_bytes.load(Ordering::Relaxed) - before;
+                    quiet = if now == read { quiet + 1 } else { 0 };
+                    read = now;
+                }
+                if read >= enough {
+                    pace.next(read as f64 / window.elapsed().as_secs_f64());
+                } else if stuck < MAX_STUCK {
+                    first.store(from + 1, Ordering::Relaxed);
+                }
                 readers.store(pace.readers, Ordering::Relaxed);
             }
         });
@@ -560,9 +607,14 @@ pub fn spawn(
             );
             if outcome.errors > 0 {
                 warn!(
-                    "{line}; {} read{} failed, so it ended early",
+                    "{line}; {} read{} failed{}",
                     outcome.errors,
-                    if outcome.errors == 1 { "" } else { "s" }
+                    if outcome.errors == 1 { "" } else { "s" },
+                    if outcome.errors >= MAX_ERRORS {
+                        ", so it ended early"
+                    } else {
+                        ""
+                    }
                 );
             } else {
                 info!("{line}");
@@ -662,6 +714,104 @@ mod tests {
         let files = store(dir.path(), 200_000, 0);
         let outcome = run(&WarmupPlan::new(&files, GIB, 70), 64, 64 * 1024);
         assert_eq!((outcome.bytes, outcome.peak_readers), (200_000, 1));
+    }
+
+    /// Warm a store of `blocks` 4 KiB blocks with up to 64 readers, 5 ms
+    /// windows and `read` in place of the disk's reads, which gets each
+    /// read's block number.
+    fn warm_from(blocks: usize, read: impl Fn(u64) -> std::io::Result<()> + Sync) -> WarmupOutcome {
+        let dir = tempfile::tempdir().unwrap();
+        let files = store(dir.path(), blocks * 4096, 0);
+        warm_with(
+            &WarmupPlan::new(&files, GIB, 70),
+            &WarmupProgress::default(),
+            64,
+            4096,
+            &AtomicBool::new(false),
+            Duration::from_millis(5),
+            |_, buf, offset| read(offset / 4096).map(|()| buf.len()),
+        )
+    }
+
+    /// One unreadable spot costs only its own block.
+    #[test]
+    fn a_failed_read_skips_its_block() {
+        let outcome = warm_from(100, |block| match block {
+            10 => Err(std::io::ErrorKind::Other.into()),
+            _ => Ok(()),
+        });
+        assert_eq!((outcome.bytes, outcome.errors), (99 * 4096, 1));
+    }
+
+    /// A disk whose reads all fail is not read to the end: the warm-up gives
+    /// up after `MAX_ERRORS`.
+    #[test]
+    fn many_failed_reads_end_the_warm_up() {
+        let outcome = warm_from(10_000, |_| Err(std::io::ErrorKind::Other.into()));
+        assert_eq!(outcome.bytes, 0);
+        // Each reader may have one more read in flight.
+        let most = MAX_ERRORS + outcome.peak_readers as u64;
+        assert!((MAX_ERRORS..most).contains(&outcome.errors), "{outcome:?}");
+    }
+
+    /// The first read hangs until everything else is read, while there is
+    /// only one reader: another one takes its place.
+    #[test]
+    fn a_stuck_read_does_not_stop_the_warm_up() {
+        let others = Mutex::new(0);
+        let read_all = std::sync::Condvar::new();
+        let held_up = AtomicBool::new(false);
+        let outcome = warm_from(200, |block| {
+            let mut read = others.lock().unwrap();
+            if block > 0 {
+                *read += 1;
+                read_all.notify_all();
+                return Ok(());
+            }
+            let (_read, waited) = read_all
+                .wait_timeout_while(read, Duration::from_secs(30), |read| *read < 199)
+                .unwrap();
+            held_up.store(waited.timed_out(), Ordering::Relaxed);
+            Ok(())
+        });
+        assert!(!held_up.into_inner(), "the stuck read held up the others");
+        assert_eq!((outcome.bytes, outcome.errors), (200 * 4096, 0));
+    }
+
+    /// A disk that hangs altogether gets only `MAX_STUCK` readers on top of
+    /// its one, however long it hangs, and is read whole once it is back.
+    #[test]
+    fn a_hanging_disk_gets_few_readers() {
+        let hangs_until = Instant::now() + Duration::from_millis(500);
+        let waiting = AtomicUsize::new(0);
+        let most_waiting = AtomicUsize::new(0);
+        let outcome = warm_from(200, |_| {
+            let left = hangs_until.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                most_waiting.fetch_max(
+                    waiting.fetch_add(1, Ordering::Relaxed) + 1,
+                    Ordering::Relaxed,
+                );
+                std::thread::sleep(left);
+            }
+            Ok(())
+        });
+        assert_eq!(outcome.bytes, 200 * 4096);
+        assert!(most_waiting.into_inner() <= 1 + MAX_STUCK);
+    }
+
+    /// A disk that is only slow, each read taking longer than a window and
+    /// one at a time, is not taken for stuck: it keeps few readers.
+    #[test]
+    fn a_slow_disk_gets_few_readers() {
+        let disk = Mutex::new(());
+        let outcome = warm_from(60, |_| {
+            let _one_at_a_time = disk.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(8));
+            Ok(())
+        });
+        assert_eq!(outcome.bytes, 60 * 4096);
+        assert!(outcome.peak_readers <= 8, "{outcome:?}");
     }
 
     /// Pace a warm-up for `windows` windows on a disk that gives each reader
