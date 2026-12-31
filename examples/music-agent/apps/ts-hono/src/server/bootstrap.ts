@@ -39,7 +39,7 @@ const CALENDAR = [
   [24, "show", "Radio session", "Chicago"],
 ] as const;
 
-export const FIRST_PROMPT =
+const FIRST_PROMPT =
   "Here's the rough mix of our new single. Which Chicago venues would suit a release show, and which weekend nights are we free?";
 
 /**
@@ -48,7 +48,7 @@ export const FIRST_PROMPT =
  * with backend authority and is idempotent: the profile row is the marker,
  * and the serializable transaction makes concurrent first opens seed only once.
  */
-export async function ensureWorkspace(accountId: string, authUserId: string, displayName: string) {
+async function ensureWorkspace(accountId: string, authUserId: string, displayName: string) {
   const db = (await backendJazzClient()).db;
   // A concurrent first open that wins the race makes this attempt conflict; the
   // retry then finds its profile and returns null.

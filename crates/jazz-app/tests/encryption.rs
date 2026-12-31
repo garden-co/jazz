@@ -6,7 +6,6 @@
 //! in-process `JazzServer`.
 #![cfg(feature = "e2ee-client")]
 
-#[allow(dead_code)]
 #[path = "bindings/encrypted.rs"]
 mod bindings;
 #[path = "relay/encrypted_app.rs"]
@@ -2076,25 +2075,28 @@ async fn key_refusal_on_transaction_write() {
 }
 
 /// Alice cannot create a root for a nonexistent project. Preparing the next
-/// write stops, and a transaction reports the original coded refusal.
+/// write stops at once. The next write waits on her device for the project's
+/// key, until the server shows that she is no member: then it is refused too
+/// (E2EE protocol §5.4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preparation_after_root_refusal() {
     check_root_refusal(Some(Duration::ZERO)).await;
 }
 
-/// Alice's refused root still prevents writing after a delay.
+/// The same a moment after the refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delayed_preparation_after_root_refusal() {
     check_root_refusal(Some(Duration::from_millis(250))).await;
 }
 
 /// Alice receives the refusal of a locally committed write before preparing
-/// the space again. Preparation and her next write both report the missing root.
+/// the space again.
 ///
 /// ```text
 /// alice ──insert──► server ──refuse──► mutation_errors
 /// alice ◄──refusal── reporter
 /// alice ──prepareSpace──► false
+/// alice ──insert──► waits ──no member──► mutation_errors
 /// ```
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preparation_after_root_refusal_is_collected() {
@@ -2138,22 +2140,57 @@ async fn check_root_refusal(delay_after_durable_write: Option<Duration>) {
             .unwrap();
         assert_eq!(refusal.code, "permission_denied");
     }
-    assert_eq!(
-        alice
-            .encryption()
-            .call("prepareSpace", space.clone())
-            .await
-            .unwrap(),
-        false
-    );
-    let next = alice
+    // At once, also while the runtime looks at the space in the background.
+    let encryption = alice.encryption();
+    let prepared = encryption.call("prepareSpace", space);
+    let prepared = tokio::time::timeout(Duration::from_secs(5), prepared)
+        .await
+        .expect("no wait");
+    assert_eq!(prepared.unwrap(), false);
+
+    // The refusals up to here are told first.
+    let mut errors = alice.mutation_errors().await.unwrap();
+    alice
         .transaction(move |tx| async move { tx.insert(bindings::NewTask::new(project, "next")) })
         .await
+        .unwrap();
+    let told = async {
+        use futures_util::StreamExt;
+        while let Some(refusal) = errors.next().await {
+            assert_eq!(refusal.code, "permission_denied");
+            assert!(
+                refusal.message.contains("not a member"),
+                "{:?}",
+                refusal.message
+            );
+            let waiting = alice
+                .encryption()
+                .call("waitingWrites", json!({}))
+                .await
+                .unwrap();
+            let kept = alice.all(bindings::tasks::query()).await.unwrap();
+            if waiting == json!([]) && kept.is_empty() {
+                return;
+            }
+        }
+        panic!("the refusals ended");
+    };
+    tokio::time::timeout(Duration::from_secs(30), told)
+        .await
+        .expect("the write that waited is refused");
+    let next = add_task(&alice, &project.to_string(), "global")
+        .await
         .unwrap_err();
+    assert!(
+        matches!(&next, Error::WriteRejected { code, .. } if code == "permission_denied"),
+        "{next:?}"
+    );
+    // An edit of a task her device does not have still fails at once.
+    let missing = ObjectId::new();
     let edit = alice
         .transaction(move |tx| async move {
             tx.update_edited(
-                ObjectId::new(),
+                missing,
                 bindings::TaskUpdate {
                     project_id: Some(project),
                     title: Some("edited".into()),
@@ -2164,18 +2201,11 @@ async fn check_root_refusal(delay_after_durable_write: Option<Duration>) {
         })
         .await
         .unwrap_err();
-    let expected = format!(
-        "space {}/{} has no valid root",
-        space["scopeId"].as_str().unwrap(),
-        project
+    assert!(
+        matches!(&edit, Error::NotFound { table, id }
+        if *table == "tasks" && *id == missing.to_string()),
+        "{edit:?}"
     );
-    for error in [next, edit] {
-        assert!(
-            matches!(&error, Error::WriteRejected { code, reason, .. }
-            if code == "write_rejected" && reason == &expected),
-            "{error:?}"
-        );
-    }
     alice.shutdown().await.unwrap();
     app.stop().await;
 }
@@ -2684,5 +2714,227 @@ async fn a_single_waiting_read_returns_a_row_whose_key_is_still_being_saved() {
         bob.shutdown().await.unwrap();
     }
     alice.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// Offline, a member writes a space under the key it holds (E2EE protocol
+/// §3.5): only an online write waits for the check of the space's mark, and
+/// the client tells its runtime when it disconnects. Bob holds the key
+/// (he read Alice's task) but never wrote the space, so its mark is not
+/// evaluated; a runtime that still took Bob for online refused every
+/// write with `key-pending` until he reconnected. The write is tried once,
+/// with no wait for a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_member_writes_under_the_key_it_holds() {
+    use bindings::Project;
+
+    let app = App::start().await;
+    let alice = app.device().await;
+    let bob = app.device().await;
+    assert_eq!(ready(&alice).await, "active");
+    assert_eq!(ready(&bob).await, "active");
+    let project = make_project(&alice, "notes").await;
+    alice
+        .add_member::<Project>(
+            ObjectId::from_uuid(project.parse().unwrap()),
+            bob.account().unwrap(),
+        )
+        .await
+        .unwrap();
+    deliver(&alice).await;
+    add_task(&alice, &project, "from alice").await.unwrap();
+    assert_eq!(titles(&bob, 1).await, ["from alice"]);
+
+    bob.disconnect().await.unwrap();
+    let cells = HashMap::from([
+        ("projectId".to_owned(), uuid(&project)),
+        ("title".to_owned(), text("from bob, offline")),
+    ]);
+    let written = bob
+        .with_client(move |client| async move {
+            let (_, _, written) = client.insert("tasks", cells)?;
+            Ok(written)
+        })
+        .await;
+    assert!(
+        written.is_ok(),
+        "an offline write seals under the held key: {written:?}"
+    );
+
+    bob.reconnect().await.unwrap();
+    assert_eq!(titles(&alice, 2).await, ["from alice", "from bob, offline"]);
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// A device that starts offline writes a space under the key it holds, as
+/// one that went offline does: the client tells its runtime the link is
+/// down once it has failed, not only after it was first live. Bob read
+/// Alice's task (his private store keeps its key and his directory the
+/// row), then opens again with the server unreachable; this run never
+/// evaluated the space's mark. The write is tried once, with no wait for
+/// a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_started_offline_writes_under_the_key_it_holds() {
+    use bindings::Project;
+    use jazz_app_support::jazz::link::LinkPhase;
+
+    let app = App::start().await;
+    let alice = app.device().await;
+    assert_eq!(ready(&alice).await, "active");
+    let dir = tempfile::tempdir().unwrap();
+    let store = shared_private_store(MemoryStore::new());
+    let key = DeviceKey::generate().unwrap();
+    let bob_at = |server: &str| {
+        Config::new(app.app_id)
+            .server(server)
+            .user(Auth::Device(key.clone()))
+            .storage(jazz_app_support::Storage::Dir(dir.path().into()))
+            .encryption(store.clone())
+    };
+    let bob = Jazz::open(client_files(), bob_at(&app.relay.endpoint))
+        .await
+        .unwrap();
+    assert_eq!(ready(&bob).await, "active");
+    let project = make_project(&alice, "notes").await;
+    alice
+        .add_member::<Project>(
+            ObjectId::from_uuid(project.parse().unwrap()),
+            bob.account().unwrap(),
+        )
+        .await
+        .unwrap();
+    deliver(&alice).await;
+    add_task(&alice, &project, "from alice").await.unwrap();
+    assert_eq!(titles(&bob, 1).await, ["from alice"]);
+    bob.shutdown().await.unwrap();
+
+    // Nothing listens on the discard port: every attempt fails.
+    let bob = Jazz::open(client_files(), bob_at("http://127.0.0.1:9"))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let phase = bob
+                .with_client(|client| async move {
+                    Ok(client.upstream_status().map(|status| status.phase))
+                })
+                .await
+                .unwrap();
+            if phase == Some(LinkPhase::Backoff) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link fails and backs off");
+    let cells = HashMap::from([
+        ("projectId".to_owned(), uuid(&project)),
+        ("title".to_owned(), text("from bob, offline")),
+    ]);
+    let written = bob
+        .with_client(move |client| async move {
+            let (_, _, written) = client.insert("tasks", cells)?;
+            Ok(written)
+        })
+        .await;
+    assert!(
+        written.is_ok(),
+        "an offline write seals under the held key: {written:?}"
+    );
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
+    app.stop().await;
+}
+
+/// A disconnected device creates a space and writes to it (E2EE protocol
+/// §3.2, §5.4): offline, its first write to a space with no root prepares
+/// the root and stages it with that write, so the root and the first row
+/// reach the server in one commit once the device reconnects, and another
+/// member reads the row. A runtime that took the device for online read the
+/// space's chain from the server first, which it couldn't reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_device_creates_a_space_and_writes_to_it() {
+    let app = App::start().await;
+    let alice = app.device().await;
+    let bob = app.device().await;
+    assert_eq!(ready(&alice).await, "active");
+    assert_eq!(ready(&bob).await, "active");
+    let (alice_account, bob_account) = (alice.account().unwrap().0, bob.account().unwrap().0);
+
+    bob.disconnect().await.unwrap();
+    // The project and its members, Bob first: written locally, unencrypted.
+    let project = bob
+        .with_client(move |client| async move {
+            let tx = client.begin_transaction()?;
+            let (id, _, _) = tx.insert(
+                "projects",
+                HashMap::from([
+                    ("name".to_owned(), text("made offline")),
+                    (
+                        "ownerId".to_owned(),
+                        Value::Uuid(ObjectId::from_uuid(bob_account)),
+                    ),
+                ]),
+            )?;
+            let at = client.table_identity("projects").await?;
+            for account in [bob_account, alice_account] {
+                tx.insert(
+                    "__e2ee_members",
+                    HashMap::from([
+                        ("scopeId".to_owned(), Value::Uuid(at)),
+                        ("identifier".to_owned(), Value::Uuid(id)),
+                        (
+                            "accountId".to_owned(),
+                            Value::Uuid(ObjectId::from_uuid(account)),
+                        ),
+                    ]),
+                )?;
+            }
+            tx.commit()?;
+            Ok(id.uuid().to_string())
+        })
+        .await
+        .unwrap();
+    // The space's first encrypted write: the root is created and staged with it.
+    let written = {
+        let cells = HashMap::from([
+            ("projectId".to_owned(), uuid(&project)),
+            ("title".to_owned(), text("from bob, offline")),
+        ]);
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            bob.with_client(move |client| async move {
+                let (_, _, written) = jazz_app_support::with_key_wait(&client, || {
+                    client.insert("tasks", cells.clone())
+                })
+                .await?;
+                Ok(written)
+            }),
+        )
+        .await
+        .expect("an offline device creates the space without the server")
+        .expect("the write seals under the new space's key")
+        .expect("an encrypted write commits")
+    };
+
+    bob.reconnect().await.unwrap();
+    bob.with_client(move |client| async move {
+        client
+            .wait_for_transaction(written, jazz_app_support::DurabilityTier::GlobalServer)
+            .await?;
+        Ok(())
+    })
+    .await
+    .expect("the server accepts the root with the write");
+    deliver(&bob).await;
+    assert_eq!(titles(&alice, 1).await, ["from bob, offline"]);
+
+    alice.shutdown().await.unwrap();
+    bob.shutdown().await.unwrap();
     app.stop().await;
 }

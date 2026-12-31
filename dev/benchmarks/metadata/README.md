@@ -14,7 +14,7 @@ transactions. `throughput(seconds, work)` returns work/seconds, or null for inva
 inputs. It is reciprocal-median workload rate, not a separately measured mean
 throughput or concurrent/sustained capacity test.
 
-Registry revision 1 documents the harness at `metadataRevision.reviewedCommit`.
+Registry revision 1 documents the harness at commit `ed181376b8837833593743f9c0bc5c534c89bc88`.
 Historical timer boundaries may differ. The dashboard labels these as reviewed
 definitions, links that commit as documentation authority, and separately links
 the measured source. Counts are stable for the documented named workloads;

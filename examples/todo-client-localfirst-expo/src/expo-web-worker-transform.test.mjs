@@ -5,11 +5,15 @@
 // rewrite and sees nothing: a `typeof` guard made every Expo web app fail with
 // METRO_WORKER_API_ERROR. This runs Expo's own transform, from this app's Expo
 // SDK, over the module jazz-tools ships and checks what reaches the bundle.
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
+import * as ts from "typescript/sync";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+
+const api = new ts.API();
+after(() => api.close());
 
 const require = createRequire(import.meta.url);
 const expoDir = dirname(require.resolve("expo/package.json"));
@@ -28,12 +32,11 @@ function shippedMetroAssets() {
   const jazzTools = dirname(require.resolve("jazz-tools/package.json"));
   const built = join(jazzTools, "dist/runtime/browser-worker-assets.metro.js");
   if (existsSync(built)) return readFileSync(built, "utf8");
-  const ts = require("typescript");
   const source = readFileSync(
     join(jazzTools, "src/runtime/browser-worker-assets.metro.ts"),
     "utf8",
   );
-  return ts.transpileModule(source, {
+  return api.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
 }

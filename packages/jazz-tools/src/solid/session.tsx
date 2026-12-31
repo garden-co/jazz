@@ -105,7 +105,7 @@ export type JazzProviderProps = NoAutoAttachDevTools & {
       }
   );
 
-export function ActiveClient(props: { client: JazzClient; children: JSX.Element }) {
+function ActiveClient(props: { client: JazzClient; children: JSX.Element }) {
   const client = props.client;
   const state = createSolidJazzClientStore(() => client);
   const adapted: SolidJazzClient = attachSubscriptionStore(

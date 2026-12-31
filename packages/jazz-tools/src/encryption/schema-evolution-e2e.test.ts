@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AccountStore } from "../accounts/persistence.js";
+import { listenOnLoopback } from "../backend/fixtures/ports.js";
 import { acceptDeviceAccounts, createJazz, createJazzClient, sqlite } from "../backend/index.js";
 import { createAppMigration, generateApp } from "../dev/project.js";
 import { testApp } from "../testing/index.js";
@@ -72,7 +73,7 @@ async function serve(version: Files, dir: string, port = 0) {
     }),
   );
   await jazz.attach(server);
-  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+  await listenOnLoopback(server, port);
   const stop = async () => {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

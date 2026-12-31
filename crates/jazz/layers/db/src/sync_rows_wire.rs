@@ -12,14 +12,14 @@ use std::fmt;
 const ROWS_TAG: u32 = 8;
 const LEGACY_MERGE_ROWS_TAG: u32 = 23;
 const ENCRYPTION_STAGE_TAG: u32 = 24;
-/// Variants after `EncryptionStage` sit one past their derived position
-/// (the legacy `MergeRows` holds 23 on the wire only), so each is written
-/// and read at its own tag here.
-const CHUNKS_STORED_TAG: u32 = 25;
-const HELD_CHUNKS_TAG: u32 = 26;
-const HELD_TAG: u32 = 27;
-/// The highest tag this build reads.
-const LAST_TAG: u32 = HELD_TAG;
+const CURRENT_HIDDEN_TAG: u32 = 25;
+const HELD_UPLOADS_TAG: u32 = 28;
+const SETTLE_UPLOAD_TAG: u32 = 29;
+/// Appended after the highest tag main reads, each written and read at its
+/// own tag here.
+const CHUNKS_STORED_TAG: u32 = 30;
+const HELD_CHUNKS_TAG: u32 = 31;
+const HELD_TAG: u32 = 32;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -58,6 +58,36 @@ impl Serialize for ForPeer<'_> {
                 ENCRYPTION_STAGE_TAG,
                 "EncryptionStage",
                 stages,
+            );
+        }
+        if !serializer.is_human_readable()
+            && let SyncMessage::CurrentHidden(hidden) = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                CURRENT_HIDDEN_TAG,
+                "CurrentHidden",
+                hidden,
+            );
+        }
+        if !serializer.is_human_readable()
+            && let SyncMessage::HeldUploads(held) = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                HELD_UPLOADS_TAG,
+                "HeldUploads",
+                held,
+            );
+        }
+        if !serializer.is_human_readable()
+            && let SyncMessage::SettleUpload(settled) = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                SETTLE_UPLOAD_TAG,
+                "SettleUpload",
+                settled,
             );
         }
         if !serializer.is_human_readable()
@@ -173,6 +203,9 @@ impl<'de> Visitor<'de> for MessageVisitor {
             ROWS_TAG => body.tuple_variant(usize::MAX, RowsVisitor),
             LEGACY_MERGE_ROWS_TAG => body.tuple_variant(4, LegacyMergeRowsVisitor),
             ENCRYPTION_STAGE_TAG => body.newtype_variant().map(SyncMessage::EncryptionStage),
+            CURRENT_HIDDEN_TAG => body.newtype_variant().map(SyncMessage::CurrentHidden),
+            HELD_UPLOADS_TAG => body.newtype_variant().map(SyncMessage::HeldUploads),
+            SETTLE_UPLOAD_TAG => body.newtype_variant().map(SyncMessage::SettleUpload),
             CHUNKS_STORED_TAG => body
                 .newtype_variant()
                 .map(|through| SyncMessage::ChunksStored { through }),
@@ -182,10 +215,6 @@ impl<'de> Visitor<'de> for MessageVisitor {
             HELD_TAG => body
                 .newtype_variant::<(u64, Vec<u8>)>()
                 .map(|(id, held)| SyncMessage::Held { id, held }),
-            // Derived positions past `EncryptionStage` are not wire tags.
-            tag if tag > LAST_TAG => Err(serde::de::Error::custom(format!(
-                "unknown sync message tag {tag}"
-            ))),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),
         }
     }

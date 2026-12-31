@@ -26,7 +26,7 @@ function assertWasmSchemaNames(schema: WasmSchema): void {
   }
 }
 
-export function isWasmSchema(value: unknown): value is WasmSchema {
+function isWasmSchema(value: unknown): value is WasmSchema {
   return (
     isRecord(value) &&
     !("_schema" in value) &&

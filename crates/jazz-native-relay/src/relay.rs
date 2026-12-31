@@ -31,6 +31,8 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use crate::NATIVE_RELAY_ABI_V1;
 use jazz::binding_host::{self, Binding, EventChunk, HostError, Link};
 use jazz::db::{
     Db, DbConfig, DbIdentity, FileOptions, LargeValueUpdate, Migrations, RemoteLinkHint,
@@ -52,7 +54,6 @@ use jazz::tools::transaction::TransactionId;
 use jazz::tools::websocket_prelude_auth::AuthConfig;
 use jazz::tx::DurabilityTier;
 use jazz::wire::{TransportError, WireTransport};
-use jazz_native_transport::NativeWebSocketConnector;
 use thiserror::Error;
 
 use crate::node_lease::ForegroundNodeLease;
@@ -60,8 +61,7 @@ use crate::{
     FOREGROUND_WAKE_ENCRYPTION_STATE, FOREGROUND_WAKE_IMMEDIATE, ForegroundDbCommandRequest,
     ForegroundDbCommandResponse, ForegroundMutationKind, ForegroundPermissionAdvice,
     ForegroundPermissionAdviceAction, ForegroundSubscriptionEvent, ForegroundTransactionKind,
-    ForegroundWakeState, NATIVE_RELAY_ABI_V1, NativeRelayAbiRange,
-    ensure_native_relay_abi_compatible,
+    ForegroundWakeState, NativeRelayAbiRange, ensure_native_relay_abi_compatible,
 };
 
 /// Frames one host-carried queue holds before a producer sees backpressure.
@@ -104,7 +104,7 @@ pub struct RelayScope {
 }
 
 impl RelayScope {
-    pub fn validate(&self) -> Result<(), RelayError> {
+    pub(super) fn validate(&self) -> Result<(), RelayError> {
         for (field, value) in [
             ("app namespace", self.app_namespace.as_str()),
             ("storage namespace", self.storage_namespace.as_str()),
@@ -148,16 +148,16 @@ pub struct RelayOpenConfig {
     /// Inclusive ABI range implemented by the calling platform wrapper. This
     /// is mandatory: opening a scope must reject an OTA/native mismatch before
     /// allocating an owner thread or touching SQLite.
-    pub supported_abi: NativeRelayAbiRange,
-    pub scope: RelayScope,
+    pub(super) supported_abi: NativeRelayAbiRange,
+    pub(super) scope: RelayScope,
     /// Exact owned path chosen by the platform wrapper. The native relay never
     /// interpolates auth tokens or untrusted strings into a filesystem path.
-    pub sqlite_path: PathBuf,
-    pub schema: JazzSchema,
+    pub(super) sqlite_path: PathBuf,
+    pub(super) schema: JazzSchema,
     /// The app's earlier schema versions and the lenses between them, as it
     /// ships them: the store keeps each column where the authority does.
-    pub migrations: Migrations,
-    pub identity: DbIdentity,
+    pub(super) migrations: Migrations,
+    pub(super) identity: DbIdentity,
     pub(crate) declarations: Option<Declarations>,
 }
 
@@ -274,7 +274,7 @@ impl NativeRelayWire {
     }
 
     /// Queued (inbound, outbound) frames.
-    pub fn queue_depths(&self) -> (usize, usize) {
+    fn queue_depths(&self) -> (usize, usize) {
         (
             Self::lock(&self.inbound).frames.len(),
             Self::lock(&self.outbound).frames.len(),
@@ -317,7 +317,7 @@ impl NativeRelayWire {
     }
 
     /// Why the relay refused this connection, once it has.
-    pub fn refusal(&self) -> Option<String> {
+    fn refusal(&self) -> Option<String> {
         self.refusal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -398,10 +398,6 @@ impl Drop for OwnerAlive {
 impl NativeRelay {
     /// Open the scope's SQLite store on a new owner thread.
     pub fn spawn(config: RelayOpenConfig) -> Result<Self, RelayError> {
-        Self::spawn_with(config)
-    }
-
-    fn spawn_with(config: RelayOpenConfig) -> Result<Self, RelayError> {
         // Before the thread exists and before SQLite is touched.
         config.validate()?;
         let sqlite_path = config.sqlite_path.clone();
@@ -446,16 +442,6 @@ impl NativeRelay {
                 declarations,
             }),
         })
-    }
-
-    pub fn abi_version(&self) -> u16 {
-        NATIVE_RELAY_ABI_V1
-    }
-
-    /// Verify that a host wrapper understands this embedded native relay
-    /// before opening a scope.
-    pub fn ensure_abi_compatible(wrapper_range: NativeRelayAbiRange) -> Result<u16, RelayError> {
-        ensure_native_relay_abi_compatible(wrapper_range)
     }
 
     fn is_alive(&self) -> bool {
@@ -634,7 +620,7 @@ impl NativeRelay {
     /// Refused unless the current upstream is one the host carries: the
     /// socket worker reports its own, and between connections there is
     /// nothing to report on.
-    pub fn set_upstream_features(
+    pub(super) fn set_upstream_features(
         &self,
         features: jazz::wire::WireFeatures,
     ) -> Result<(), RelayError> {
@@ -646,6 +632,13 @@ impl NativeRelay {
             }
             _ => Err(RelayError::NoHostCarriedUpstream),
         })
+    }
+
+    /// How many sealed commits the relay's own store holds back.
+    #[cfg(test)]
+    pub(crate) fn held_uploads(&self) -> usize {
+        self.run(|worker| Ok(worker.persistent.db.held_uploads().len()))
+            .unwrap()
     }
 
     /// The encryption stage each attached foreground holds.
@@ -822,10 +815,6 @@ pub struct NativeRelayClient {
 }
 
 impl NativeRelayClient {
-    pub fn id(&self) -> u64 {
-        self.id
-    }
-
     pub(crate) fn enqueue_foreground_ready(
         &self,
         ready: ForegroundReady,
@@ -992,7 +981,8 @@ struct TrackedWrite {
     claimed: Rc<Cell<bool>>,
 }
 
-/// A rejected write no wait has claimed (yet).
+/// A rejected write; a wait may have claimed it (it is then reported as
+/// handled).
 struct MutationErrorReport {
     claimed: Option<Rc<Cell<bool>>>,
     event: serde_json::Value,
@@ -1051,6 +1041,7 @@ impl Foreground {
                     error,
                     write.serializable,
                     false,
+                    &[],
                 ),
             });
             self.notify = true;
@@ -1235,9 +1226,9 @@ pub(crate) struct RelayWorker {
     redrive: bool,
     /// When time-bound waits were last evaluated.
     timed: Instant,
-    /// The keyless hooks an encrypted relay's databases open with unless a
-    /// device UI peer brings the runtime's.
-    keyless: Option<Rc<dyn jazz::e2ee::E2eeHooks>>,
+    /// An encrypted relay's: its store opens with the relay's hooks, a UI
+    /// peer with keyless ones unless a device brings the runtime's.
+    declarations: Option<Declarations>,
 }
 
 /// The owner services immediate ticks and the earliest delayed tick per binding.
@@ -1320,36 +1311,50 @@ fn relay_db_config(schema: JazzSchema, identity: DbIdentity, migrations: &Migrat
         .with_migrations(migrations.schemas.clone(), migrations.lenses.clone())
 }
 
+/// The config of a relay's own store.
+fn store_config(
+    schema: JazzSchema,
+    identity: DbIdentity,
+    migrations: &Migrations,
+    declarations: Option<&Declarations>,
+) -> DbConfig {
+    let config = relay_db_config(schema, identity, migrations);
+    match declarations {
+        Some(declarations) => config.with_e2ee(crate::encryption::relay(declarations.clone())),
+        None => config,
+    }
+}
+
 impl RelayWorker {
-    /// The config of one of this relay's databases, with the keyless hooks
-    /// of an encrypted relay.
-    fn db_config(&self, schema: JazzSchema, identity: DbIdentity) -> DbConfig {
-        let config = relay_db_config(schema, identity, &self.migrations);
-        if let Some(hooks) = &self.keyless {
-            return config.with_e2ee(Rc::clone(hooks));
+    /// The config of a UI peer's database.
+    fn peer_config(&self, identity: DbIdentity) -> DbConfig {
+        let config = relay_db_config(self.schema.clone(), identity, &self.migrations);
+        match self.declarations.clone() {
+            Some(declarations) => config.with_e2ee(crate::encryption::keyless(declarations)),
+            None => config,
         }
-        config
     }
 
     fn open(config: RelayOpenConfig) -> Result<Self, RelayError> {
-        let keyless = config.declarations.clone().map(crate::encryption::keyless);
         ensure_sqlite_store(&config.sqlite_path)?;
         if let Some(parent) = config.sqlite_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| RelayError::Storage(error.to_string()))?;
         }
-        let mut db_config =
-            relay_db_config(config.schema.clone(), config.identity, &config.migrations);
-        if let Some(hooks) = &keyless {
-            db_config = db_config.with_e2ee(Rc::clone(hooks));
-        }
+        let db_config = store_config(
+            config.schema.clone(),
+            config.identity,
+            &config.migrations,
+            config.declarations.as_ref(),
+        );
         let db = block_on(binding_host::open_file(
             db_config,
             &config.sqlite_path,
             FileOptions::default(),
         ))
         .map_err(|error| RelayError::Host(error.into()))?;
-        let persistent = block_on(Binding::new(db, config.identity, false));
+        let persistent = block_on(Binding::new(db, config.identity, false))
+            .map_err(|error| RelayError::Host(error.into()))?;
         let (persistent_dirty, persistent_deadline) = hook(&persistent);
         Ok(Self {
             schema: config.schema,
@@ -1371,7 +1376,7 @@ impl RelayWorker {
             rebuilt: false,
             redrive: false,
             timed: Instant::now(),
-            keyless,
+            declarations: config.declarations,
         })
     }
 
@@ -1502,7 +1507,7 @@ impl RelayWorker {
     ) -> Result<(), RelayError> {
         // A device brings the runtime's hooks; any other peer of an
         // encrypted relay is keyless like the relay.
-        let mut db_config = self.db_config(self.schema.clone(), identity);
+        let mut db_config = self.peer_config(identity);
         if let Some(runtime) = &runtime {
             db_config = db_config.with_e2ee(runtime.built.client().hooks());
             db_config.add_creator_as_member = runtime.add_creator_as_member;
@@ -1515,7 +1520,8 @@ impl RelayWorker {
             db.seed_seq_floor(high_water);
         }
         block_on(db.set_identity_claims(identity.author, claims.clone()));
-        let binding = block_on(Binding::new(db, identity, false));
+        let binding = block_on(Binding::new(db, identity, false))
+            .map_err(|error| RelayError::Host(error.into()))?;
         block_on(binding.set_non_durable_client());
         let (dirty, deadline) = hook(&binding);
         let encryption = runtime.map(|built| {
@@ -1529,16 +1535,25 @@ impl RelayWorker {
                 Rc::new(move || wake_store.request_wake()),
             )
         });
+        // Reads that wait for the server acquire the keys they lack.
+        binding.set_waiting_reader(encryption.as_ref().map(|runtime| runtime.waiting_reader()));
         let mutation_errors = Rc::new(RefCell::new(Vec::new()));
         let reports = Rc::clone(&mutation_errors);
-        *binding.hooks.rejected.borrow_mut() =
-            Some(Box::new(move |tx_id, error, serializable, claimed| {
-                reports.borrow_mut().push(MutationErrorReport {
-                    claimed,
-                    event: mutation_error_event(&tx_id.to_string(), error, serializable, true),
-                });
-                true
-            }));
+        *binding.hooks.rejection.borrow_mut() = Some(Box::new(move |report| {
+            let mut event = mutation_error_event(
+                &report.tx_id.to_string(),
+                report.error,
+                report.serializable,
+                true,
+                report.rows,
+            );
+            event["handled"] = serde_json::Value::Bool(report.handled);
+            reports.borrow_mut().push(MutationErrorReport {
+                claimed: report.claim.clone(),
+                event,
+            });
+            true
+        }));
         block_on(
             self.persistent
                 .db
@@ -1790,7 +1805,12 @@ impl RelayWorker {
         block_on(self.persistent.close()).map_err(|error| error.to_string())?;
         delete_store_files(&self.sqlite_path).map_err(|error| error.to_string())?;
         let db = block_on(binding_host::open_file(
-            self.db_config(self.schema.clone(), self.identity),
+            store_config(
+                self.schema.clone(),
+                self.identity,
+                &self.migrations,
+                self.declarations.as_ref(),
+            ),
             &self.sqlite_path,
             FileOptions::default(),
         ))
@@ -1798,13 +1818,15 @@ impl RelayWorker {
         db.seed_seq_floor(high_water);
         // Statuses compare by revision: the new store continues the old's.
         db.seed_pending_revision(revision);
+        block_on(db.become_replica()).map_err(|error| error.to_string())?;
         if let Some(hint) = self.remote_link_hint {
             block_on(db.set_remote_link_hint(hint));
         }
         let author = self.identity.author;
         let claims = self.claims.clone().unwrap_or_default();
         block_on(db.set_identity_claims(author, claims.clone()));
-        self.persistent = block_on(Binding::new(db, self.identity, false));
+        self.persistent =
+            block_on(Binding::new(db, self.identity, false)).map_err(|error| error.to_string())?;
         (self.persistent_dirty, self.persistent_deadline) = hook(&self.persistent);
         for client in self.clients.values_mut() {
             client.authority = self.persistent.clone();
@@ -2067,11 +2089,18 @@ fn mutation_error_event(
     error: &jazz::db::Error,
     serializable: bool,
     upstream: bool,
+    rows: &[jazz::db::RejectedRow],
 ) -> serde_json::Value {
     let (code, reason) = binding_host::mutation_error_parts(error, upstream);
-    serde_json::json!({
+    let rows: Vec<_> = rows
+        .iter()
+        .map(|row| serde_json::json!({ "table": row.table, "id": row.row.0.to_string() }))
+        .collect();
+    let mut event = serde_json::json!({
         "code": code,
         "reason": reason,
+        "rows": rows,
+        "handled": false,
         "transaction": {
             "transactionId": tx,
             "kind": binding_host::transaction_kind(serializable),
@@ -2083,7 +2112,11 @@ fn mutation_error_event(
                 "reason": reason,
             },
         },
-    })
+    });
+    if let Some(detail) = binding_host::mutation_error_detail(error) {
+        event["detail"] = serde_json::Value::String(detail);
+    }
+    event
 }
 
 fn json(options: &str) -> Result<serde_json::Value, HostError> {
@@ -2230,8 +2263,8 @@ fn foreground_command(
             )?;
             client.pending_or_ready(
                 Box::pin(async move {
-                    let (rows, unreadable) = read.await?;
-                    Ok(rows_response(rows, &unreadable))
+                    let (rows, unreadable, answered) = read.await?;
+                    Ok(rows_response(rows, &unreadable, answered))
                 }),
                 None,
             )?
@@ -2494,8 +2527,13 @@ fn foreground_command(
             let reports = std::mem::take(&mut *client.mutation_errors.borrow_mut());
             let events = reports
                 .into_iter()
-                .filter(|report| report.claimed.as_ref().is_none_or(|claimed| !claimed.get()))
-                .map(|report| report.event)
+                .map(|report| {
+                    let mut event = report.event;
+                    if report.claimed.as_ref().is_some_and(|claimed| claimed.get()) {
+                        event["handled"] = serde_json::Value::Bool(true);
+                    }
+                    event
+                })
                 .collect::<Vec<_>>();
             Response::MutationErrors {
                 events_json: serde_json::Value::Array(events).to_string(),
@@ -2895,7 +2933,7 @@ impl NativeRelayRegistry {
         {
             return Err(RelayError::StorageAlreadyOwned);
         }
-        let relay = NativeRelay::spawn_with(config.clone())?;
+        let relay = NativeRelay::spawn(config.clone())?;
         relays.insert(config.scope, relay.clone());
         Ok(relay)
     }
@@ -2951,9 +2989,10 @@ impl Default for NetworkPath {
 }
 
 pub const NETWORK_INTERFACE_WIFI: u32 = 1 << 0;
-pub const NETWORK_INTERFACE_CELLULAR: u32 = 1 << 1;
-pub const NETWORK_INTERFACE_WIRED: u32 = 1 << 2;
-pub const NETWORK_INTERFACE_OTHER: u32 = 1 << 3;
+#[cfg(test)]
+pub(super) const NETWORK_INTERFACE_CELLULAR: u32 = 1 << 1;
+const NETWORK_INTERFACE_WIRED: u32 = 1 << 2;
+const NETWORK_INTERFACE_OTHER: u32 = 1 << 3;
 
 /// Interfaces the device only stops routing through when they go away: Wi-Fi,
 /// wired, and other (a VPN's tunnel, whose sockets die with it). The path
@@ -3101,24 +3140,6 @@ impl std::fmt::Debug for NativeRelaySocketConfig {
 }
 
 impl NativeRelaySocketWorker {
-    /// Start the production native WebSocket worker.
-    pub fn start(relay: NativeRelay, config: NativeRelaySocketConfig) -> Result<Self, RelayError> {
-        Self::start_with_connector(relay, config, Arc::new(NativeWebSocketConnector))
-    }
-
-    /// Composition seam for deterministic tests. Production uses
-    /// [`NativeWebSocketConnector`]; the connector owns TLS, WebSocket
-    /// framing and Core's authenticated handshake.
-    pub fn start_with_connector(
-        relay: NativeRelay,
-        config: NativeRelaySocketConfig,
-        connector: Arc<dyn NativeTransportConnector>,
-    ) -> Result<Self, RelayError> {
-        let worker = Self::prepare_with_connector(relay, config, connector)?;
-        worker.activate();
-        Ok(worker)
-    }
-
     pub(crate) fn activate(&self) {
         if let Some(start) = self
             .activation
@@ -3641,13 +3662,21 @@ pub enum RelayError {
     NoHostCarriedUpstream,
 }
 
-/// A one-shot read's answer: `ReportedRows` when it left rows out because
-/// the encryption runtime could not open them, else `Rows`.
+/// A one-shot read's answer: `PastRows` for a read as of a past time,
+/// `ReportedRows` when it left rows out because the encryption runtime
+/// could not open them, else `Rows`.
 pub(crate) fn rows_response(
     rows: Vec<u8>,
     unreadable: &[jazz::db::UnreadableRow],
+    answered: Option<u64>,
 ) -> ForegroundDbCommandResponse {
-    if unreadable.is_empty() {
+    if let Some(answered_at) = answered {
+        ForegroundDbCommandResponse::PastRows {
+            answered_at,
+            rows,
+            unreadable_json: binding_host::unreadable_json(unreadable),
+        }
+    } else if unreadable.is_empty() {
         ForegroundDbCommandResponse::Rows { rows }
     } else {
         ForegroundDbCommandResponse::ReportedRows {

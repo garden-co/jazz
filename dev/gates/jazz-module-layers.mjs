@@ -33,7 +33,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-export const SRC = path.join(repoRoot, "crates/jazz/src");
+const SRC = path.join(repoRoot, "crates/jazz/src");
 const ALLOW = path.join(repoRoot, "dev/gates/jazz-module-layers.allow");
 
 // Modules that lib.rs re-exports from other crates (`pub use groove;`,
@@ -59,7 +59,7 @@ function externalReexports(src) {
 // Layers, lowest first. `deps` lists the layers a layer may reference besides
 // itself. Layers that are not each other's dependency compile in parallel once
 // split. `peer` drives `NodeState` directly, so it sits above `node`.
-export const LAYERS = {
+const LAYERS = {
   types: { deps: [] },
   model: { deps: ["types"] },
   protocol: { deps: ["types", "model"] },
@@ -74,7 +74,7 @@ export const LAYERS = {
 
 // File-path prefixes (relative to crates/jazz/src) and their layer. The
 // longest matching prefix wins; anything unmatched is facade.
-export const LAYER_OF_PATH = [
+const LAYER_OF_PATH = [
   // types, model, protocol and engine: extracted to
   // crates/jazz/layers/{types,model,protocol,engine}; node and peer: extracted
   // together to crates/jazz/layers/node (node tests drive PeerState); db:
@@ -113,7 +113,7 @@ function modulePathOf(rel) {
 
 // Blank out comments, string/char literals, keeping offsets and newlines so
 // reported line numbers stay right.
-export function scrub(src) {
+function scrub(src) {
   const out = src.split("");
   const blank = (from, to) => {
     for (let k = from; k < to; k++) if (out[k] !== "\n") out[k] = " ";

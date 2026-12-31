@@ -15,8 +15,7 @@ default = []
 runtime = []
 # Test helpers shared with the crates above this one.
 testing = ["runtime", "jazz-types/testing"]
-# Encrypted text merges (E2EE §5.7), until they ship: lets the stored
-# `bytes` column of an encrypted text column carry a text strategy.
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
 e2ee-text-merge = []
 
 [dependencies]

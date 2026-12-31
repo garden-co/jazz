@@ -19,14 +19,20 @@
     `jazz.attach(server)` yet: Next's own upgrade handler closes the `/jazz` sockets. Leave sockets to
     the HTTP stream there.
 
-    In a server component or server action there is no `Request`. `forReqUser` only hands the
-    request to your `authenticate`, so build one from the incoming headers:
+    In a server component or server action there is no `Request`. `sessionFor` only hands the
+    request to your `authenticate`, so build one from the incoming headers (`jazzClient` is your
+    backend's client of the Jazz, see [Read and write from your backend](#read-and-write-from-your-backend)):
 
     ```ts
     import { headers } from "next/headers";
-    import { jazz } from "@/jazz.server";
+    import { redirect } from "next/navigation";
+    import { jazz, jazzClient } from "@/jazz.server";
 
-    const db = await jazz.forReqUser(new Request("http://localhost", { headers: await headers() }));
+    const session = await jazz.sessionFor(
+      new Request("http://localhost", { headers: await headers() }),
+    );
+    if (!session) redirect("/sign-in");
+    const db = await (await jazzClient()).forUser(session);
     ```
 
     Self-hosted on `sqlite()`, import `jazz.server.ts` only from the Next app itself. A custom server
@@ -67,26 +73,16 @@
     ```
 
     Mount Jazz before `express.json()` or any other body parser: Jazz reads sign-in bodies itself, and
-    a parser that has already read one makes sign-in fail with a 500. `forReqUser` takes a Fetch
+    a parser that has already read one makes sign-in fail with a 500. `sessionFor` takes a Fetch
     `Request`; from Express, build one with the cookies your `authenticate` reads:
 
     ```ts
     const request = new Request(new URL(req.originalUrl, `http://${req.headers.host}`), {
       headers: new Headers(req.headers as Record<string, string>),
     });
-    const db = await jazz.forReqUser(request);
-    ```
-
-    Express 5 turns an error thrown in a route into a 500 HTML page. Map signed-out requests to a
-    401 with an error handler after your routes:
-
-    ```ts
-    import { isRequestAuthenticationError } from "jazz-tools/backend";
-
-    api.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
-      if (isRequestAuthenticationError(err)) return res.sendStatus(401);
-      next(err);
-    });
+    const session = await jazz.sessionFor(request);
+    if (!session) return res.sendStatus(401);
+    const db = await (await jazzClient()).forUser(session);
     ```
 
     On Fastify, mount Jazz in an `onRequest` hook, not a route: a route rejects sign-in's empty JSON
@@ -96,14 +92,16 @@
   </Tab>
   <Tab value="Bun">
     ```ts title="server.ts"
-    import { jazz } from "./jazz.server";
+    import { jazz, jazzClient } from "./jazz.server";
     import { app } from "./jazz.generated";
 
     Bun.serve({
       port: 3000,
       routes: {
         "/api/todos": async (request) => {
-          const db = await jazz.forReqUser(request);
+          const session = await jazz.sessionFor(request);
+          if (!session) return new Response(null, { status: 401 });
+          const db = await (await jazzClient()).forUser(session);
           return Response.json(await db.all(app.todos));
         },
       },
@@ -127,7 +125,7 @@
     import { Effect, ManagedRuntime } from "effect";
     import { HttpRouter, HttpServerResponse } from "effect/http";
     import { Jazz, JazzBackend } from "jazz-tools/effect/backend";
-    import { jazz } from "./jazz.server";
+    import { jazz, jazzClient } from "./jazz.server";
     import { app } from "./jazz.generated";
 
     const listTodos = HttpRouter.add(
@@ -139,8 +137,8 @@
       }).pipe(JazzBackend.forCurrentReqUser()), // as the signed-in user
     );
 
-    await jazz.ready(); // open the store before Effect handlers use it
-    const runtime = ManagedRuntime.make(JazzBackend.layerJazz(jazz));
+    // Opens the store, so a store that can't open fails here, not in a handler.
+    const runtime = ManagedRuntime.make(JazzBackend.layerJazz(jazz, await jazzClient()));
     const services = await runtime.context();
     const { handler } = HttpRouter.toWebHandler(listTodos);
 
@@ -154,7 +152,8 @@
     await jazz.attach(server); // WebSocket upgrades on /jazz (needs `ws`)
     ```
 
-    `JazzBackend.layerJazz` hands your `createJazz` instance to Effect handlers, and `/jazz` is
+    `JazzBackend.layerJazz` hands your `createJazz` instance and your backend's client of it to
+    Effect handlers, and `/jazz` is
     served by Jazz itself next to your routes. See [Effect](/docs/recipes/effect) for the `Jazz`
     service.
 

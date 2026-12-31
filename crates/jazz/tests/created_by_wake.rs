@@ -58,7 +58,7 @@ fn insert(db: &Db, n: usize, who: &AuthorSubject) {
         body(&format!("n{n}")),
         InsertOptions {
             row_id: Some(row(n)),
-            identity: WriteIdentity::Session(*who),
+            identity: WriteIdentity::session(*who, Default::default()),
             ..Default::default()
         },
     ))
@@ -134,7 +134,7 @@ fn a_write_wakes_only_its_creators_live_queries_under(form: &str) {
         row(2),
         body("edited"),
         UpdateOptions {
-            identity: WriteIdentity::Session(alice1),
+            identity: WriteIdentity::session(alice1, Default::default()),
             ..Default::default()
         },
     ))
@@ -146,7 +146,7 @@ fn a_write_wakes_only_its_creators_live_queries_under(form: &str) {
         "notes",
         row(1),
         DeleteOptions {
-            identity: WriteIdentity::Session(alice2),
+            identity: WriteIdentity::session(alice2, Default::default()),
             ..Default::default()
         },
     ))

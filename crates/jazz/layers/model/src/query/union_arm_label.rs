@@ -6,14 +6,14 @@
 // arm's own canonical relation bytes, the same bytes shape identity uses.
 
 /// Name of the union-arm label derivation, the first bytes of its preimage.
-pub const UNION_ARM_LABEL_ENCODING: &str = "jazz.union-arm-label.v2";
+const UNION_ARM_LABEL_ENCODING: &str = "jazz.union-arm-label.v2";
 
 /// Prefix of every derived union-arm label.
-pub const DERIVED_UNION_ARM_LABEL_PREFIX: &str = "derived:v2:";
+const DERIVED_UNION_ARM_LABEL_PREFIX: &str = "derived:v2:";
 
 /// The bytes a derived label hashes: the encoding name, a NUL, then the
 /// arm's canonical relation bytes (`jazz-relation-v1`).
-pub fn union_arm_label_preimage(arm: &RelationExpr) -> Result<Vec<u8>, QueryError> {
+fn union_arm_label_preimage(arm: &RelationExpr) -> Result<Vec<u8>, QueryError> {
     let mut preimage = Vec::from(UNION_ARM_LABEL_ENCODING.as_bytes());
     preimage.push(0);
     preimage.extend(canonical_relation_query_key(&RelationQuery { rel: arm.clone() })?);
@@ -23,7 +23,7 @@ pub fn union_arm_label_preimage(arm: &RelationExpr) -> Result<Vec<u8>, QueryErro
 /// The label of an unnamed union arm: `derived:v2:` and the lowercase hex
 /// SHA-256 of [`union_arm_label_preimage`]. Unions inside the arm must
 /// already carry their labels (see [`fill_union_arm_labels`]).
-pub fn derive_union_arm_label(arm: &RelationExpr) -> Result<String, QueryError> {
+fn derive_union_arm_label(arm: &RelationExpr) -> Result<String, QueryError> {
     let digest = jazz_types::sha256::hash(&union_arm_label_preimage(arm)?);
     Ok(format!("{DERIVED_UNION_ARM_LABEL_PREFIX}{}", digest.to_hex()))
 }
@@ -62,28 +62,6 @@ pub fn fill_union_arm_labels(expr: &mut RelationExpr) -> Result<(), QueryError> 
             }
             Ok(())
         }
-    }
-}
-
-/// Whether some union in `expr` has an unnamed (empty-labelled) arm.
-pub fn has_unnamed_union_arm(expr: &RelationExpr) -> bool {
-    match expr {
-        RelationExpr::TableScan { .. } => false,
-        RelationExpr::Filter { input, .. }
-        | RelationExpr::Project { input, .. }
-        | RelationExpr::Distinct { input, .. }
-        | RelationExpr::OrderBy { input, .. }
-        | RelationExpr::Offset { input, .. }
-        | RelationExpr::Limit { input, .. } => has_unnamed_union_arm(input),
-        RelationExpr::Join { left, right, .. } => {
-            has_unnamed_union_arm(left) || has_unnamed_union_arm(right)
-        }
-        RelationExpr::Gather { seed, step, .. } => {
-            has_unnamed_union_arm(seed) || has_unnamed_union_arm(step)
-        }
-        RelationExpr::Union { inputs } => inputs
-            .iter()
-            .any(|arm| arm.label.is_empty() || has_unnamed_union_arm(&arm.input)),
     }
 }
 
@@ -236,11 +214,13 @@ mod union_arm_label_tests {
         assert!(refused.contains("name the arms"), "{refused}");
         let mut same_name = union(vec![("x", scan()), ("x", limited())]);
         assert!(fill_union_arm_labels(&mut same_name).is_err());
-        assert!(!has_unnamed_union_arm(&union(vec![("x", scan())])));
-        assert!(has_unnamed_union_arm(&RelationExpr::Limit {
-            input: Box::new(union(vec![("x", union(vec![("", scan())]))])),
+        let nested = |label: &str| RelationExpr::Limit {
+            input: Box::new(union(vec![("x", union(vec![(label, scan())]))])),
             limit: 1,
-        }));
+        };
+        let mut relation = nested("");
+        fill_union_arm_labels(&mut relation).unwrap();
+        assert_eq!(relation, nested(&derive_union_arm_label(&scan()).unwrap()));
     }
 
     /// A client's query bytes with an unnamed arm (the native query Postcard

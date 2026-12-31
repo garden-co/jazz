@@ -68,6 +68,12 @@ const TRANSACTIONS: &str = "_jazz_transactions";
 const INSERT_TRIGGER: &str = "__seq_v1_ins";
 const UPDATE_TRIGGER: &str = "__seq_v1_upd";
 
+/// Whether `trigger` is one of this encoding's (by its name's suffix).
+#[cfg(all(feature = "read-pool", not(target_arch = "wasm32")))]
+pub(crate) fn is_seq_trigger(trigger: &str) -> bool {
+    trigger.ends_with(INSERT_TRIGGER) || trigger.ends_with(UPDATE_TRIGGER)
+}
+
 /// A table whose seqs the row covers, and its seq column.
 struct Target {
     table: String,
@@ -98,7 +104,7 @@ fn targets<'a>(tables: impl IntoIterator<Item = &'a String>) -> Vec<Target> {
 /// Pinned byte for byte by a fixture: changing them is a new encoding,
 /// under new names. A trigger is only trusted when its stored SQL is this
 /// text ([`existing`]).
-pub(crate) fn trigger_sql(table: &str, column: &str) -> [(String, String); 2] {
+fn trigger_sql(table: &str, column: &str) -> [(String, String); 2] {
     let accepted = format!(
         "NEW.{column} >= 0 AND NEW.{column} < {}",
         band_start(PENDING)
@@ -152,9 +158,13 @@ pub(crate) async fn recover<'a, Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
     tables: impl IntoIterator<Item = &'a String>,
     cover: Cover,
+    triggers: Option<&[crate::schema_objects::Trigger]>,
 ) -> Result<Recovered, Error> {
     let row = read(conn).await?;
-    let existing = existing(conn).await?;
+    let existing = match triggers {
+        Some(triggers) => existing(triggers),
+        None => existing(&crate::schema_objects::triggers(conn).await?),
+    };
     let mut seq = row.unwrap_or(0);
     let mut scanned = Vec::new();
     let mut ddl = String::new();
@@ -211,7 +221,9 @@ pub(crate) async fn recover<'a, Driver: SqlConnection + Send>(
 /// The row's seq, if the store has one. Anything but a non-negative
 /// accepted INTEGER is a store this build cannot trust to resume from, and
 /// fails the open rather than reuse a seq.
-async fn read<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> Result<Option<u64>, Error> {
+pub(crate) async fn read<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+) -> Result<Option<u64>, Error> {
     let value: Option<crate::storage::Value> = {
         use crate::storage::OptionalExtension;
         conn.query_row("SELECT v FROM _jazz_meta WHERE k = ?1", [SEQ_META], |r| {
@@ -238,33 +250,26 @@ async fn read<Driver: SqlConnection + Send>(conn: &Storage<Driver>) -> Result<Op
     }
 }
 
-/// Every trigger whose name ends in one of this encoding's suffixes: its
-/// name, its table and its stored SQL.
-async fn existing(
-    conn: &Storage<impl SqlConnection + Send>,
-) -> Result<BTreeMap<String, (String, String)>, Error> {
-    let triggers: Vec<(String, String, Option<String>)> = (async {
-        let mut statement = conn.prepare(
-            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger' \
-             AND (name GLOB ('*' || ?1) OR name GLOB ('*' || ?2))",
-            false,
-        )?;
-        {
-            statement
-                .query_map([INSERT_TRIGGER, UPDATE_TRIGGER], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                })
-                .await?
-                .collect::<_>()
-                .await
-        }
-    })
-    .await
-    .map_err(storage)?;
-    Ok(triggers
-        .into_iter()
-        .map(|(name, on, sql)| (name, (on, sql.unwrap_or_default())))
-        .collect())
+/// The triggers among `triggers` (the store's, as
+/// [`crate::schema_objects::triggers`] reads them) whose name ends in one
+/// of this encoding's suffixes, case-sensitively: their table and stored
+/// SQL, by name.
+fn existing(triggers: &[crate::schema_objects::Trigger]) -> BTreeMap<String, (String, String)> {
+    triggers
+        .iter()
+        .filter(|trigger| {
+            trigger.name.ends_with(INSERT_TRIGGER) || trigger.name.ends_with(UPDATE_TRIGGER)
+        })
+        .map(|trigger| {
+            (
+                trigger.name.clone(),
+                (
+                    trigger.table.clone(),
+                    trigger.sql.clone().unwrap_or_default(),
+                ),
+            )
+        })
+        .collect()
 }
 
 /// The refusal for a trigger under one of this encoding's names that is

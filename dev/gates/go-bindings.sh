@@ -87,6 +87,10 @@ done
 (cd packages/jazz-go && CGO_ENABLED=1 go test -race -count=1 ./...)
 (cd examples/stage-plan/apps/go-cli && CGO_ENABLED=1 go test -race -v -count=1 ./...)
 (cd examples/docs/todo-client-go && CGO_ENABLED=1 go test -race -v -count=1 ./...)
+# A read of the past through the Go bindings, against the show jazz-ffi's
+# as_of test edits on a live server (its fixture skips the test otherwise).
+JAZZ_AS_OF_TEST_RUNNER="${root}/dev/gates/as-of/go.sh" \
+  cargo test -p jazz-ffi --test as_of -- --exact reads_a_show_before_its_edit
 
 # The same suite with StagePlan's main backend in TypeScript (createJazz,
 # go-cli/ts-main) as the server, and Go backend clients of it: needs the

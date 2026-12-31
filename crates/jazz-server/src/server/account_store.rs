@@ -129,6 +129,15 @@ impl StoredAccountRegistry {
             .map_err(unavailable)?
     }
 
+    /// The stage, and under `refuse` whether unpublished accounts remain.
+    pub(crate) fn device_account_stage(
+        &mut self,
+    ) -> Result<crate::portable::device_account_keys::StageSummary, RegistryError> {
+        self.storage
+            .read(|reader| reader.device_account_stage())
+            .map_err(unavailable)?
+    }
+
     pub(crate) fn classical_keys(
         &mut self,
     ) -> Result<crate::portable::device_account_keys::ClassicalKeys, RegistryError> {

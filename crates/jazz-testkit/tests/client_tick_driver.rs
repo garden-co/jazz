@@ -181,3 +181,60 @@ async fn a_failed_creator_index_step_leaves_the_client_running() {
         })
         .await
 }
+
+/// A socket that closed under the client (the server ended it) is a lost
+/// link, not a broken store. A tick that sends on it before the client
+/// observed its end drops the link and goes on: local reads keep working,
+/// and the write syncs over the next link.
+///
+/// ```text
+/// alice ──insert──► local ──tick: send ✗ pump closed, end not yet seen──► link lost
+///   ├── local read ◄── ok
+///   └── the pump's end is seen ──► new link ──► the write reaches the server
+/// ```
+#[tokio::test]
+async fn a_send_on_a_closed_socket_loses_the_link_not_the_driver() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            use jazz::tools::test_support::AllowAll;
+            let schema = SchemaBuilder::new()
+                .table(TableSchema::builder("todos").column("title", ColumnType::Text))
+                .allow_all()
+                .build();
+            let server = JazzServer::start_with_schema(schema.clone())
+                .await
+                .expect("start test server");
+            let control = jazz_testkit::TransportControl::default();
+            let alice = jazz_testkit::TestingClient::builder()
+                .with_server(&server)
+                .with_schema(schema)
+                .with_user_id("alice-closed-socket")
+                .with_transport_control(control.clone())
+                .connect()
+                .await;
+            let tx = write(&alice, "before");
+            reach_server(&alice, tx).await.expect("the link works");
+
+            control.close_pumps();
+            let tx = write(&alice, "on a closed socket");
+            // The driver ticks meanwhile, sending on the closed socket.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            write(&alice, "still writable");
+            let rows = alice
+                .query(
+                    jazz::query::Query::from("todos"),
+                    jazz::tools::ReadTier::LocalOnly,
+                )
+                .await
+                .expect("local reads go on without the link");
+            assert_eq!(rows.len(), 3);
+
+            control.report_closed();
+            reach_server(&alice, tx)
+                .await
+                .expect("the write syncs over the next link");
+            alice.shutdown().await.unwrap();
+            server.shutdown().await;
+        })
+        .await
+}

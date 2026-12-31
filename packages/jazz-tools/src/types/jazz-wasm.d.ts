@@ -218,6 +218,8 @@ declare module "jazz-wasm" {
     flush(): Promise<void>;
 
     registerSchema(schema: Uint8Array, migrations?: Uint8Array): WasmDb;
+    /** Admit another build of the app that differs only in indexes into this open store. */
+    admitSiblingBuild(schema: Uint8Array, migrations?: Uint8Array | null): void;
     captureSnapshot(): Uint8Array | PendingNativeRead;
     beginTransaction(
       openTransactionId: string,

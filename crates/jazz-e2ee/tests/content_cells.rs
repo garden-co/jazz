@@ -160,6 +160,47 @@ fn sealed_cells_open_with_the_held_key_of_their_version() {
     assert_eq!(token_again, token);
 }
 
+/// Contract: keys that only open cells open them and nothing else: no write
+/// is sealed under them, and no version or root counts as known for them.
+#[test]
+fn keys_of_a_root_that_does_not_count_yet_only_open_cells() {
+    let world = world(1);
+    let records = root_from(&world, ROW, root_random(1, 2, 3));
+    let space = creation(&world, &records, "tx-1");
+    let mut writer = HeldKeys::new();
+    writer.hold(space.clone()).unwrap();
+    let domain = shared(&world);
+    let address = self::space(ROW);
+    let target = row(&domain, &address, ROW_1);
+    let (stored, _) = seal_title(&world, &write_key(&writer, &address), &target, "hello");
+    let registry = &world.shared.registry;
+    let open = |held: &HeldKeys, stored: &[u8]| {
+        open_cell(registry, held, &target, &title(), stored).unwrap()
+    };
+    let mut damaged = stored.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+
+    let mut held = HeldKeys::new();
+    assert!(held.open_with(space.clone()));
+    assert!(!held.open_with(space.clone()), "it is known already");
+    assert_eq!(value(open(&held, &stored)), b"hello");
+    // Whether a cell is invalid is for the space's own key to say.
+    let invalid = Opened::Unreadable(DataError::InvalidCiphertext);
+    assert_ne!(open(&held, &damaged), invalid);
+    assert!(!held.holds(&address, &records.root.epoch_id));
+    assert_eq!(held.root_of(&address), None);
+    assert!(held.roots_of(&address).is_empty());
+    assert!(matches!(
+        held.write_key(&address, false),
+        WriteChoice::NeedsKey
+    ));
+
+    // Once its root counts, its keys are held like any other.
+    held.hold(space).unwrap();
+    assert_eq!(open(&held, &damaged), invalid);
+    assert!(held.holds(&address, &records.root.epoch_id));
+}
+
 #[test]
 fn a_cell_record_frames_its_epoch_and_binds_the_cell_context() {
     // The context of §4.1 built by hand from the formula: ctx{application:

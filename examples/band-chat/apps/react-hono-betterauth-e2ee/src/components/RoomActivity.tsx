@@ -8,7 +8,7 @@ import type { NewestMessage } from "../lib/room-summaries";
  * decrypted, one index entry (messages are indexed on room and creation time).
  */
 // #region bandchat-newest-message
-export const newestMessageQuery = (roomId: string) =>
+const newestMessageQuery = (roomId: string) =>
   app.messages
     .where({ roomId })
     .select("id", "senderId", "$createdAt")

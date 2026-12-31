@@ -485,6 +485,138 @@
       }
     },
     {
+      "name": "readHistory true",
+      "permissions": {
+        "format": 1,
+        "tables": {
+          "shares": {
+            "read": "true",
+            "update": "true"
+          },
+          "todos": {
+            "read": "owner = session.user",
+            "readHistory": "true"
+          }
+        }
+      }
+    },
+    {
+      "name": "readHistory false",
+      "permissions": {
+        "format": 1,
+        "tables": {
+          "shares": {
+            "read": "true",
+            "update": "true"
+          },
+          "todos": {
+            "read": "owner = session.user",
+            "readHistory": "false"
+          }
+        }
+      }
+    },
+    {
+      "name": "readHistory now",
+      "permissions": {
+        "format": 1,
+        "tables": {
+          "shares": {
+            "read": "true",
+            "update": "true"
+          },
+          "todos": {
+            "read": "owner = session.user",
+            "readHistory": "owner = session.user"
+          }
+        }
+      }
+    },
+    {
+      "name": "readHistory hasCurrentAccess()",
+      "permissions": {
+        "format": 1,
+        "tables": {
+          "shares": {
+            "read": "true",
+            "update": "true"
+          },
+          "todos": {
+            "read": "owner = session.user",
+            "readHistory": "hasCurrentAccess()"
+          }
+        }
+      }
+    },
+    {
+      "name": "readHistory both helpers",
+      "permissions": {
+        "format": 1,
+        "tables": {
+          "shares": {
+            "read": "true",
+            "update": "true"
+          },
+          "todos": {
+            "read": "owner = session.user",
+            "readHistory": {
+              "allOf": [
+                "hasCurrentAccess()",
+                "hasHistoricalAccess()"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "readHistory now and past",
+      "permissions": {
+        "format": 1,
+        "tables": {
+          "shares": {
+            "read": "true",
+            "update": "true"
+          },
+          "todos": {
+            "read": "owner = session.user",
+            "readHistory": {
+              "allOf": [
+                "owner = session.user",
+                "past(owner = session.user)"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "readHistory anyOf a helper and now and past",
+      "permissions": {
+        "format": 1,
+        "tables": {
+          "shares": {
+            "read": "true",
+            "update": "true"
+          },
+          "todos": {
+            "read": "owner = session.user",
+            "readHistory": {
+              "anyOf": [
+                "hasCurrentAccess()",
+                {
+                  "allOf": [
+                    "owner = session.user",
+                    "past(owner = session.user)"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "every policy variant",
       "permissions": {
         "tables": {

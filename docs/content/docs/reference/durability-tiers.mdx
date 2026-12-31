@@ -62,7 +62,8 @@ have a server, and `"local-first"` when they don't.
 Remote reads and your own writes:
 
 - A one-shot remote read (`db.all`, `db.one`) is answered after your earlier writes have been uploaded,
-  so it sees them.
+  so it sees them. The exception is an encrypted write that
+  [waits for another member's key](/docs/e2ee/sharing-and-keys#writes-that-wait-for-a-key).
 - A remote subscription shows pending writes only once the server confirms them.
 - Neither holds across a reconnect yet: writes still being re-sent after a reconnect may be missing
   from a remote read ([#3863](https://github.com/garden-co/jazz/issues/3863)).

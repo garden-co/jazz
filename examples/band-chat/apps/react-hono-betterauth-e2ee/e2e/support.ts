@@ -26,14 +26,14 @@ import { serverMarkerCount } from "./server-snapshot";
 
 /** How long a step that waits on Jazz's background passes may take. */
 export const T = 45_000;
-export const PASSWORD = "correct horse battery";
+const PASSWORD = "correct horse battery";
 
 /** A name unique to this run, so runs against one server never meet. */
 export function unique(label: string): string {
   return `${label}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 }
 
-export function emailOf(name: string): string {
+function emailOf(name: string): string {
   return `${name.toLowerCase()}@band-chat.test`;
 }
 
@@ -43,7 +43,7 @@ export function emailOf(name: string): string {
  * Jazz runs (the local-first client syncs from a SharedWorker). Each browser
  * reaches the app through its own recording proxy.
  */
-export class Wire {
+class Wire {
   readonly chunks: Buffer[] = [];
   private readonly tunnels = new Set<Duplex>();
   private outgoingPaused = false;
@@ -394,7 +394,7 @@ export function deviceRows(dialog: Locator): Locator {
   return dialog.locator("li[data-device-id]");
 }
 
-export function thisBrowserRow(dialog: Locator): Locator {
+function thisBrowserRow(dialog: Locator): Locator {
   return deviceRows(dialog).filter({ hasText: "This browser" });
 }
 
@@ -424,7 +424,7 @@ export async function deviceIdOf(page: Page): Promise<string> {
 }
 
 /** `active` approves `waiting` by typing the code the waiting browser shows. */
-export async function approve(active: Page, waiting: Page): Promise<void> {
+async function approve(active: Page, waiting: Page): Promise<void> {
   await expect(waitingBanner(waiting).first()).toBeVisible({ timeout: T });
   const dialog = await openDevices(active);
   const row = deviceRows(dialog).filter({ hasText: "Waiting for approval" }).first();

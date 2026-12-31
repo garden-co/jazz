@@ -100,7 +100,7 @@ impl AuthFailureReason {
     /// The refusal a server named. A planned re-authentication is not a
     /// refusal ([`LinkFailure::from_wire_error`] takes it first); read as one,
     /// it is `Invalid`: the client asks for a new credential.
-    pub fn from_wire(reason: WireErrorReason) -> Self {
+    fn from_wire(reason: WireErrorReason) -> Self {
         match reason {
             WireErrorReason::Expired => Self::Expired,
             WireErrorReason::Missing => Self::Missing,
@@ -201,7 +201,7 @@ impl LinkFailure {
 /// How the app's backend starts the message of a planned re-authentication:
 /// an `auth_failed` error with `after_resume` retry that asks the client to
 /// connect again before its session's expiry.
-pub const REAUTHENTICATE_MESSAGE_PREFIX: &str = "reauthenticate:";
+const REAUTHENTICATE_MESSAGE_PREFIX: &str = "reauthenticate:";
 
 impl LinkFailure {
     /// Classify the [`WireError`] a server ended a connection with. Every host
@@ -349,7 +349,7 @@ pub struct LinkStatus {
     /// The last failure's message, while the link is not live.
     pub reason: Option<String>,
     /// Network failures since the link was last admitted.
-    pub consecutive_failures: u32,
+    consecutive_failures: u32,
     /// The server has been unreachable for the reporting window. This is a
     /// report, not a verdict: pending waits for the server stay pending
     /// across an outage and its reconnects (#3923); only a terminal phase
@@ -423,11 +423,12 @@ impl UpstreamLink {
         link
     }
 
-    pub fn phase(&self) -> &LinkPhase {
+    #[cfg(test)]
+    fn phase(&self) -> &LinkPhase {
         &self.phase
     }
 
-    pub fn status(&self) -> LinkStatus {
+    fn status(&self) -> LinkStatus {
         if self.reauthenticating {
             // A planned swap is no news: the link was live, and stays so
             // unless the new attempt fails.
@@ -449,11 +450,6 @@ impl UpstreamLink {
     /// The hint the database's read gate consumes.
     pub fn remote_link_hint(&self) -> RemoteLinkHint {
         self.phase.remote_link_hint()
-    }
-
-    /// The credential epoch the next attempt connects with.
-    pub fn credential_epoch(&self) -> u64 {
-        self.credential_epoch
     }
 
     /// Observer events since the last drain, oldest first.

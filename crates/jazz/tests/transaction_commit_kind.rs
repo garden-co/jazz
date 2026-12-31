@@ -87,7 +87,10 @@ fn a_wrong_commit_api_cannot_bypass_a_serializable_read_conflict() {
         row(1),
         cells("bob changed it"),
         UpdateOptions {
-            identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([2; 16])),
+            identity: WriteIdentity::session(
+                AuthorSubject::for_test_bytes([2; 16]),
+                Default::default(),
+            ),
             ..Default::default()
         },
     ))

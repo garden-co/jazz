@@ -27,6 +27,7 @@ use crate::storage::SqlConnection;
 
 /// What the authority's accepted history says about one accepted write of a
 /// row. Derived on demand; nothing of it is stored.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteConflict {
     /// The seq the write landed at.
@@ -60,8 +61,15 @@ pub(crate) enum Built {
 }
 
 impl Built {
+    /// What a branch view's first copy into its head was built on, when it
+    /// landed over an edit its writer never saw (a version of the head, or one
+    /// of the base): no version of the head. Seqs start at 1, so no
+    /// version has this one.
+    pub(crate) const COPY: Built = Built::Seq(0);
+
     /// As `_base` keeps it: an accepted seq as is, a landed commit's seq
-    /// negated (seqs start at 1, so the two never meet).
+    /// negated (seqs start at 1, so the two never meet), and
+    /// [`Self::COPY`] as 0.
     fn stored(self) -> i64 {
         match self {
             Built::Seq(seq) => seq as i64,
@@ -95,7 +103,7 @@ impl CellRef {
     /// The ref in the merge-input refs encoding, version 1
     /// (E2EE_CRYPTO_FORMAT, "Merge-input refs"): kind, then the branch key
     /// with its four-byte length, then the seq, big-endian.
-    pub fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Vec<u8> {
         let (kind, key, seq) = match self {
             CellRef::Sent(key, seq) => (1u8, key, *seq),
             CellRef::Effective(key, seq) => (2u8, key, *seq),
@@ -138,18 +146,26 @@ struct Version {
 struct Knowledge {
     floor: u64,
     also: BTreeSet<u64>,
+    /// Its writer's chain starts with a copy that landed over an edit the
+    /// writer never saw ([`Built::COPY`]): merged there, so the row holds more
+    /// than the writer's own links sent, whatever landed since.
+    copy: bool,
 }
 
 impl Knowledge {
     /// What a write built on `built` saw: an accepted version and every
     /// version before it, or an unsettled commit's version and what that
     /// was built on, down the chain.
+    #[cfg(any(test, feature = "testing"))]
     fn of(built: Built, versions: &[Version]) -> Self {
         let mut also = BTreeSet::new();
         let mut at = built;
         loop {
             match at {
-                Built::Seq(floor) => return Self { floor, also },
+                Built::Seq(floor) => {
+                    let copy = at == Built::COPY && !also.is_empty();
+                    return Self { floor, also, copy };
+                }
                 Built::On(on) => {
                     also.insert(on);
                     // A chain only runs back: a base newer than its write
@@ -158,7 +174,13 @@ impl Knowledge {
                         Some(next @ Built::Seq(seq) | next @ Built::On(seq)) if seq < on => {
                             at = next;
                         }
-                        _ => return Self { floor: 0, also },
+                        _ => {
+                            return Self {
+                                floor: 0,
+                                also,
+                                copy: false,
+                            };
+                        }
                     }
                 }
             }
@@ -175,6 +197,7 @@ const DELETION: &str = "_state";
 
 /// Whether two writes' authored-column bitmasks overlap; `None` authors
 /// every column, `_state` included.
+#[cfg(any(test, feature = "testing"))]
 fn authored_overlap(left: Option<&[u8]>, right: Option<&[u8]>) -> bool {
     match (left, right) {
         (Some(left), Some(right)) => left.iter().zip(right).any(|(l, r)| l & r != 0),
@@ -195,7 +218,17 @@ fn predecessor_rejected() -> Error {
     Error::with_reason(
         ErrorCode::WriteRejected,
         Reason::PredecessorRejected,
-        "the write was built on a write the authority rejected",
+        "the write was built on a write the authority rejected or does not know",
+    )
+}
+
+/// Another session's commit this relay lost or never got, named by an edit
+/// made on top of it: refused as built on a write nobody can decide.
+fn lost_predecessor() -> Error {
+    Error::with_reason(
+        ErrorCode::WriteRejected,
+        Reason::PredecessorRejected,
+        "the edit was made on top of another edit that this device cannot resolve",
     )
 }
 
@@ -346,13 +379,72 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(Some(mask))
     }
 
+    /// The session's commit `base` names, with its writer's node: `sender`'s
+    /// own, or another session's. `None` for a version or a commit of this
+    /// relay's own.
+    pub(super) fn session_commit(
+        &self,
+        sender: ([u8; 16], u64),
+        base: &WireBase,
+    ) -> Option<([u8; 16], u64)> {
+        match base.on {
+            BuiltOn::Own { back } => Some((sender.0, sender.1.checked_sub(back)?)),
+            BuiltOn::Commit { node, tx } if node != *self.identity.node.as_bytes() => {
+                Some((node, tx))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `ops` build on a session's commit this relay never received,
+    /// or lost with its store. Only the upstream can tell what became of it,
+    /// so it decides the write (see [`Self::left_to_upstream`]).
+    pub(super) async fn builds_on_unknown(
+        &self,
+        sender: ([u8; 16], u64),
+        ops: &[WireOp],
+    ) -> Result<bool, Error> {
+        for base in ops.iter().flat_map(|op| &op.bases) {
+            if let Some((node, tx)) = self.session_commit(sender, base)
+                && !self.received_commit(node, tx).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `base`, of a write to `table` this relay uploads without
+    /// applying it, names a commit it does not know, for the upstream to
+    /// resolve. Never in a latest-only table: the upstream takes any base
+    /// there (SPEC 4 §4.9), so another session's older commit that arrives
+    /// later would replace the write, and nobody would hear of it. So only
+    /// while this relay knows the versions the upstream deployed. Two gaps
+    /// stay, both only when a table is switched to latest-only at that
+    /// moment: while the upload is on its way, and while it waits for a link
+    /// that went down before it was sent.
+    async fn left_to_upstream(
+        &self,
+        sender: ([u8; 16], u64),
+        table: &str,
+        base: &WireBase,
+    ) -> Result<bool, Error> {
+        let decides = self.knows_deployed() && !self.latest_only(table);
+        Ok(match self.session_commit(sender, base) {
+            Some((node, tx)) if decides => !self.received_commit(node, tx).await?,
+            _ => false,
+        })
+    }
+
     /// A session's bases, renamed for this relay's upstream (SPEC 4 §4.6),
     /// which knows the session's commits by their ids, as this relay
     /// uploads them: an accepted upstream seq and a base on one of the
     /// session's own commits stay; one of this relay's unsettled versions
     /// it shipped the session is named by the id of the commit that wrote
     /// it (this relay's own, or another session's it carries). A base on a
-    /// commit this relay rejected, or never received, rejects the write. An
+    /// commit this relay rejected rejects the write; one on a commit it does
+    /// not know stays, if it left the write unapplied (`applied` false, see
+    /// [`Self::left_to_upstream`]), and rejects it otherwise. An
     /// unsettled version of this relay's node that is not one of its
     /// commits (one from before a reset) cannot be named upstream: the
     /// write counts as built on the newest version of the row this relay
@@ -363,11 +455,17 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         sender: ([u8; 16], u64),
         ops: &[PreparedWrite],
         bases: Vec<(usize, WireBase)>,
+        applied: bool,
     ) -> Result<Vec<(usize, WireBase)>, Error> {
         let me = *self.identity.node.as_bytes();
         let pending = self.client().expect("a relay is a client").pending.clone();
         let mut out = Vec::with_capacity(bases.len());
         for (op, base) in bases {
+            let (table, _) = self.based_row(ops, op)?;
+            if !applied && self.left_to_upstream(sender, table, &base).await? {
+                out.push((op, base));
+                continue;
+            }
             // A version this relay shipped the session: one of the
             // commits it carries, by the writer's id, is its own here.
             let on = match base.on {
@@ -380,11 +478,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     match local {
                         Some(tx) => BuiltOn::Commit { node: me, tx },
                         None => match self.settled(node, tx).await? {
-                            Some(Some(at)) if at.accepted() => BuiltOn::Seq(at.seq),
+                            // The session was shipped the commit's own
+                            // version, before the upstream decided it: it
+                            // never saw what was accepted before it, which
+                            // the seq it landed at would claim.
+                            Some(Some(at)) if at.accepted() => {
+                                let on = BuiltOn::Commit { node, tx };
+                                out.push((op, WireBase { on, ..base }));
+                                continue;
+                            }
                             // Another session's refusal: why it was refused
                             // is not this session's to learn.
                             Some(None) => return Err(predecessor_rejected()),
-                            _ => return Err(unknown_base("another node's commit")),
+                            _ => return Err(lost_predecessor()),
                         },
                     }
                 }
@@ -408,7 +514,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                                 tx: id.time.0,
                             }
                         }
-                        (false, Some(Some(at))) if at.accepted() => BuiltOn::Seq(at.seq),
+                        (false, Some(Some(at))) if at.accepted() => {
+                            let (node, tx) = self.settled_writer(tx, at).await?;
+                            BuiltOn::Commit { node, tx }
+                        }
                         (false, Some(Some(_))) => BuiltOn::Commit { node: me, tx },
                         // This relay's commit may carry another
                         // session's write: name no cause.
@@ -439,6 +548,31 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             out.push((op, WireBase { on, ..base }));
         }
         Ok(out)
+    }
+
+    /// The id this relay's commit `tx` went up under, once it settled at
+    /// `at`: the session's whose commit it carried, or its own.
+    async fn settled_writer(&self, tx: u64, at: Pos) -> Result<([u8; 16], u64), Error> {
+        let me = self.identity.node.as_bytes().to_vec();
+        let carried = self
+            .conn
+            .cached_row(
+                "SELECT n.node, t.tx FROM _jazz_transactions AS t JOIN _jazz_nodes AS n ON n.n = t.n \
+                 WHERE t.t = ?1 AND n.node <> ?2",
+                crate::storage::params![at.t(), me],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .await
+            .optional()
+            .map_err(storage)?;
+        Ok(match carried {
+            Some((node, tx)) => (
+                (node.try_into())
+                    .map_err(|_| crate::format::unsupported("bad node in _jazz_nodes"))?,
+                tx as u64,
+            ),
+            None => (*self.identity.node.as_bytes(), tx),
+        })
     }
 
     /// Refuse bases SPEC 8.2 does not allow: each travels on the commit's
@@ -561,12 +695,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// in its own history, for the echo inference alone (see `Echoable`):
     /// its sessions also build on its unsettled versions, named as its
     /// commits, and on another session's commit it has since settled
-    /// upstream, which it resolves as `relay_bases` does.
+    /// upstream, which it resolves as `relay_bases` does. One it leaves to
+    /// the upstream landed nowhere here.
     pub(super) async fn relay_landed(
         &self,
         sender: ([u8; 16], u64),
         ops: &[PreparedWrite],
         bases: &[(usize, WireBase)],
+        applied: bool,
     ) -> Result<HashMap<RowKey, Pos>, Error> {
         let me = *self.identity.node.as_bytes();
         // A session commit this relay carries, by its writer's id: its
@@ -584,6 +720,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut landed = HashMap::new();
         for (op, base) in bases {
             let (table, row) = self.based_row(ops, *op)?;
+            if !applied && self.left_to_upstream(sender, table, base).await? {
+                continue;
+            }
             let at = match base.on {
                 BuiltOn::Seq(seq) => Pos::at(seq),
                 BuiltOn::Commit { node, tx } if node == me => self.own_pos(tx),
@@ -605,7 +744,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 BuiltOn::Commit { node, tx } => match self.settled(node, tx).await? {
                     Some(Some(at)) if at.accepted() => at,
                     Some(None) => return Err(predecessor_rejected()),
-                    _ => return Err(unknown_base("another node's commit")),
+                    _ => return Err(lost_predecessor()),
                 },
             };
             landed.insert((table.to_owned(), row, base.key.clone()), at);
@@ -613,13 +752,50 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(landed)
     }
 
+    /// The head rows an upload copies from their view's base over an edit its
+    /// writer never saw: the head has a version by then, or a live base has one
+    /// the writer's chain of edits never saw ([`Built::COPY`]). Read before the
+    /// upload is applied, for tables that merge text alone: no other write
+    /// reads its base.
+    pub(super) async fn copies_over_edits(&self) -> Result<Vec<RowKey>, Error> {
+        let copies: Vec<_> = (self.inherited_merge_bases.borrow().iter())
+            .map(|(head, base)| (head.clone(), base.clone()))
+            .collect();
+        let mut over = Vec::new();
+        for ((table, row, head), (from, built, frozen)) in copies {
+            let merges_text = (self.physical().tables.get(&table))
+                .is_some_and(|table| table.stored().any(|c| c.merge.text_format().is_some()));
+            if !merges_text {
+                continue;
+            }
+            let over_edit = if self.newest_accepted(&table, row, &head).await?.is_some() {
+                true
+            } else if frozen {
+                false
+            } else {
+                // The base as it is now, by the chain of the version the
+                // writer copied: a newer version, or one their own edit of
+                // the base was merged with.
+                let (knew, window) = self
+                    .chain_window((&table, row, &from), built, u64::MAX >> 1)
+                    .await?;
+                knew.copy || window.iter().any(|v| !knew.saw(v.seq))
+            };
+            if over_edit {
+                over.push((table, row, head));
+            }
+        }
+        Ok(over)
+    }
+
     /// Keep, in each row version an accepted upload wrote at `seq`, what it
-    /// was built on and the columns it authored.
+    /// was built on (a row of `copies` on [`Built::COPY`]) and the columns it
+    /// authored.
     pub(super) async fn record_bases(
         &self,
         ops: &[PreparedWrite],
         by_row: &RowOps,
-        built: &HashMap<RowKey, Built>,
+        (built, copies): (&HashMap<RowKey, Built>, &[RowKey]),
         seq: u64,
         rows: &[RowKey],
     ) -> Result<(), Error> {
@@ -633,7 +809,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     quote(table),
                 ),
                 crate::storage::params![
-                    built.get(row_key).map(|built| built.stored()),
+                    (built.get(row_key).copied())
+                        .or_else(|| copies.contains(row_key).then_some(Built::COPY))
+                        .map(Built::stored),
                     self.authored(ops, indexes, table).await?,
                     row.0.as_bytes().to_vec(),
                     key,
@@ -668,7 +846,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The accepted versions of a row, in seq order: its whole history,
     /// for conflict analysis in tests. A merge decision never reads this
     /// ([`Self::merge_base`]).
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))]
+    #[cfg(any(test, feature = "testing"))]
     async fn accepted_versions(
         &self,
         table: &str,
@@ -706,8 +884,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// Whether each accepted write of a row maybe conflicts, and its
     /// conflict analysis (SPEC 4 §4.6, "Maybe conflicting"), in seq order:
     /// derived on demand and never stored.
-    #[cfg_attr(not(feature = "testing"), allow(dead_code))] // Derived on demand; tests read it.
-    pub(super) async fn row_write_conflicts(
+    #[cfg(any(test, feature = "testing"))]
+    async fn row_write_conflicts(
         &self,
         table: &str,
         row: RowUuid,
@@ -798,6 +976,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .collect::<Vec<_>>()
             .await
             .map_err(storage)?;
+        #[cfg(any(test, feature = "testing"))]
         self.decision_reads
             .set(self.decision_reads.get() + versions.len() as u64);
         Ok(versions)
@@ -833,7 +1012,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(at.map(|at| at as u64))
     }
 
-    /// What a write built on `built` saw ([`Knowledge::of`]), and the
+    /// What a write built on `built` saw (following the write’s base chain), and the
     /// row's versions it needs to tell: from the lowest version its chain
     /// names up to `before`. Read downwards in ranges as the chain walks
     /// back, so it never reads a version below the chain's floor.
@@ -847,6 +1026,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let mut lo = before;
         let mut also = BTreeSet::new();
         let mut at = built;
+        let mut copy = false;
         let floor = loop {
             let (Built::Seq(seq) | Built::On(seq)) = at;
             if seq < lo {
@@ -861,13 +1041,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     also.insert(on);
                     // As in [`Knowledge::of`], a chain only runs back.
                     match window.iter().find(|v| v.seq == on).and_then(|v| v.built) {
+                        // Known to have missed an edit: what is below it
+                        // need not be read to tell.
+                        Some(Built::COPY) => {
+                            copy = true;
+                            break 0;
+                        }
                         Some(next @ (Built::Seq(seq) | Built::On(seq))) if seq < on => at = next,
                         _ => break 0,
                     }
                 }
             }
         };
-        Ok((Knowledge { floor, also }, window))
+        Ok((Knowledge { floor, also, copy }, window))
     }
 
     /// The lowest version a write built on `built` names through its
@@ -889,7 +1075,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// The value stored column `column` of a row had in the version a write
     /// landing after `before` was built on, when merging the write needs it
     /// (SPEC 4 §4.6): a version before `before` the writer never saw
-    /// authored the column. `None` takes the fast path: nothing to merge
+    /// authored the column, or the writer's chain starts with a copy that
+    /// was itself merged ([`Built::COPY`]). `None` takes the fast path: nothing to merge
     /// with, so the write's value stands as sent. Only `_base` and `_touched`
     /// are read to decide; the value is read only when a merge is needed.
     ///
@@ -912,9 +1099,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     ) -> Result<Option<CellRef>, Error> {
         let (knew, window) = self.chain_window((table, row, key), built, before).await?;
         let code = self.column_code(table, column).await?;
-        let missed = window
-            .iter()
-            .any(|v| !knew.saw(v.seq) && authors(v.cols.as_deref(), code));
+        let missed = knew.copy
+            || window
+                .iter()
+                .any(|v| !knew.saw(v.seq) && authors(v.cols.as_deref(), code));
         let base = if missed {
             self.built_ref((table, row, key), built, column, &window)
                 .await?
@@ -968,10 +1156,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let knew = Knowledge::of(built, &history);
         let code = self.column_code(table, column).await?;
         let missed = |from: u64| {
-            history
-                .iter()
-                .take_while(|v| v.seq < before)
-                .any(|v| v.seq >= from && !knew.saw(v.seq) && authors(v.cols.as_deref(), code))
+            knew.copy
+                || history
+                    .iter()
+                    .take_while(|v| v.seq < before)
+                    .any(|v| v.seq >= from && !knew.saw(v.seq) && authors(v.cols.as_deref(), code))
         };
         let reads = self.decision_reads.get();
         let whole = if missed(0) {
@@ -1019,6 +1208,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                         Some(v) => Some(v.seq),
                         None => {
                             let at = self.version_at_or_before(table, row, key, floor).await?;
+                            #[cfg(any(test, feature = "testing"))]
                             self.decision_reads
                                 .set(self.decision_reads.get() + u64::from(at.is_some()));
                             at
@@ -1136,7 +1326,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// conflict rather than merged or written over the version it missed.
     ///
     /// What the writer saw of each branch key it wrote is its base there
-    /// ([`Knowledge::of`]); with no base there it held no image of the row
+    /// (following the write’s base chain); with no base there it held no image of the row
     /// and saw none of its versions. A branch-view write whose writer held
     /// no head version showed the base's row: over a live base it saw what
     /// its base on the base's key names (none without one), and a frozen
@@ -1367,7 +1557,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// `None` unbranched) maybe conflicts, and its conflict analysis, in seq
     /// order (SPEC 4 §4.6, INV-HIST-21). Derived from this store's accepted
     /// history on demand; meaningful on the authority.
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub async fn write_conflicts(
         &self,
         table: &str,

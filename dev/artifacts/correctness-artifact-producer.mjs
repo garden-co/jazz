@@ -73,7 +73,7 @@ export function correctnessArtifactProducerManifest(root) {
   return join(correctnessArtifactStore(root), "producer-manifest.json");
 }
 
-export function checkoutRevision(root) {
+function checkoutRevision(root) {
   try {
     const revision = checkedOutCommit(root);
     if (!shaPattern.test(revision)) throw new Error("not a full commit SHA");
@@ -187,7 +187,7 @@ export function verifyCorrectnessArtifactProducer(rootInput) {
 }
 
 /** Verify the immutable producer receipt and selected bytes, without re-admitting source. */
-export function verifyCorrectnessArtifactSnapshot(rootInput) {
+function verifyCorrectnessArtifactSnapshot(rootInput) {
   const root = resolve(rootInput);
   const manifestPath = correctnessArtifactProducerManifest(root);
   const manifest = parseManifest(manifestPath);
@@ -206,7 +206,7 @@ export function verifyCorrectnessArtifactSnapshot(rootInput) {
   const napiManifest = parseManifest(join(snapshot.napiGeneration, ".jazz-artifact-manifest.json"));
   if (napiManifest.features !== artifactFeatures("napi"))
     throw new Error(
-      "correctness artifacts: NAPI feature recipe differs from selected JAZZ_RN_TEST_BRIDGE / JAZZ_E2EE_TEXT_MERGE mode",
+      "correctness artifacts: NAPI feature recipe differs from selected JAZZ_RN_TEST_BRIDGE mode",
     );
   verifyGeneratedNativeExpectations(root, manifest);
   return { ...manifest, snapshot };

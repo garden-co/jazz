@@ -112,6 +112,7 @@ impl Body {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: allow_all_policies(),
+                sharding: None,
                 branch_by: vec!["branch_id".into()],
                 history: Default::default(),
             },
@@ -688,7 +689,10 @@ impl Net {
                 ("value".to_owned(), some(framed(&seal(merged.as_deref())))),
             ]),
             InsertOptions {
-                identity: WriteIdentity::Session(AuthorSubject::for_test_bytes([0x50; 16])),
+                identity: WriteIdentity::session(
+                    AuthorSubject::for_test_bytes([0x50; 16]),
+                    Default::default(),
+                ),
                 ..Default::default()
             },
         ))
@@ -1081,6 +1085,24 @@ fn concurrent_first_copies_through_a_live_view_mark_over_the_base_branch() {
         );
         assert_eq!(decided[0].branch, branch_key(&draft()));
     }
+}
+
+/// Bob saves the draft's first text twice before he hears of alice's: his
+/// second save is built on his copy, which merged over hers, so it merges
+/// too, over the text his copy sent.
+#[test]
+fn a_save_over_a_merged_first_copy_marks_over_what_the_copy_sent() {
+    let decided = equivalent(2, "alpha omega", |net| {
+        net.write(0, live_draft(), Some("alpha alice omega"), None);
+        net.write(1, live_draft(), Some("alpha omega bob"), None);
+        net.write(1, live_draft(), Some("alpha omega bob again"), None);
+        net.sync(&[0]);
+        net.sync(&[1]);
+    });
+    let [copy, again] = &decided[..] else {
+        panic!("{decided:#?}");
+    };
+    assert_eq!(again.base, copy.sent, "{decided:#?}");
 }
 
 /// A first copy through a live view after the base moved: the copy merges

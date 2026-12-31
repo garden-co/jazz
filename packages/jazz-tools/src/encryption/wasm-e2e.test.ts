@@ -60,7 +60,14 @@ async function serve(
         server.close(resolve);
       }),
   );
-  return { jazz, serverUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/jazz` };
+  // The keyless backend's own database: a client of its Jazz, closed before it.
+  const backend = await jazz.createClient({ ...served });
+  cleanups.push(() => backend.close({ timeoutMs: 0 }));
+  return {
+    jazz,
+    db: backend.db,
+    serverUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/jazz`,
+  };
 }
 
 function memoryStore(): AccountStore {
@@ -221,11 +228,11 @@ describe("encryption on the browser-style client, end to end", () => {
     const members = thin.encryption.members;
     const filter = members.where(space, bob.account);
     const removing = members.remove(space, bob.account);
-    expect(await host.jazz.db.all(app.__e2ee_members.where(row))).toHaveLength(1);
+    expect(await host.db.all(app.__e2ee_members.where(row))).toHaveLength(1);
     release();
     expect(await filter).toEqual(row);
     expect(await removing).toBe(1);
-    expect(await host.jazz.db.all(app.__e2ee_members.where(row))).toEqual([]);
+    expect(await host.db.all(app.__e2ee_members.where(row))).toEqual([]);
   }, 90_000);
 
   it("a second device of an app-sign-in account is approved with the challenge notice and the code, then reads", async () => {
@@ -326,13 +333,13 @@ describe("encryption on the browser-style client, end to end", () => {
 
     // The space rotated, to a version sealed to the account epoch the removal made.
     const table = (name: string) => (app as unknown as Record<string, never>)[name];
-    const removals = (await host.jazz.db.all(table("__e2ee_public_account_successors"))) as {
+    const removals = (await host.db.all(table("__e2ee_public_account_successors"))) as {
       epochId: string;
       removedDeviceId: string | null;
     }[];
     const removal = removals.find((row) => row.removedDeviceId === lostId);
     expect(removal).toBeDefined();
-    const successors = (await host.jazz.db.all(table("__e2ee_space_successors"))) as {
+    const successors = (await host.db.all(table("__e2ee_space_successors"))) as {
       identifier: string;
       authorEpochId: string;
     }[];

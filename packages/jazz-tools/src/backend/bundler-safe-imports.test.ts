@@ -11,7 +11,7 @@ import { describe, expect, it } from "vitest";
 // - Nothing finds a file through `import.meta.url` at runtime: bundlers
 //   bake the build machine's path into it, which a deployed function lacks.
 // Every backend module a deployed function loads; the optional peers' literal
-// imports live in node-peers.ts, which only Node's entries import.
+// imports live in node-peers.ts and in the Vercel store.
 const sources = [
   "vercel-store.ts",
   "create-jazz.ts",

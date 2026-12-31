@@ -9,6 +9,7 @@
 //! team; an account moves its own membership.
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use crate::common::duplex_transport;
@@ -22,8 +23,8 @@ use std::task::{Context, Poll, Waker};
 
 use jazz::db::{
     Acting, Db, DbConfig, DbIdentity, DeleteOptions, InsertOptions, ReadOpts, ReadTier,
-    RestoreOptions, SyncMessage, Transport, TransportError, UpdateOptions, WireKind, WireOp,
-    WireTarget, WireWrite, WriteIdentity, block_on,
+    RestoreOptions, SyncMessage, Transport, UpdateOptions, WireKind, WireOp, WireTarget, WireWrite,
+    WriteIdentity, block_on,
 };
 use jazz::db::{ExactWriteTarget, WriteTarget};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
@@ -405,21 +406,6 @@ fn bobs_note_intact(db: &Db, row: RowUuid) {
 
 type Q = Rc<RefCell<VecDeque<SyncMessage>>>;
 
-struct Pipe {
-    out: Q,
-    inbound: Q,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
-}
-
 /// (server side, client->server queue, server->client queue)
 fn pipe() -> (Box<dyn Transport>, Q, Q) {
     let up: Q = Default::default();
@@ -745,21 +731,21 @@ fn a_client_transaction_cannot_take_a_note_over_and_delete_it() {
 
 fn update_as_alice() -> UpdateOptions {
     UpdateOptions {
-        identity: WriteIdentity::Session(alice()),
+        identity: WriteIdentity::session(alice(), Default::default()),
         ..Default::default()
     }
 }
 
 fn delete_as_alice() -> DeleteOptions {
     DeleteOptions {
-        identity: WriteIdentity::Session(alice()),
+        identity: WriteIdentity::session(alice(), Default::default()),
         ..Default::default()
     }
 }
 
 fn restore_as_alice() -> RestoreOptions {
     RestoreOptions {
-        identity: WriteIdentity::Session(alice()),
+        identity: WriteIdentity::session(alice(), Default::default()),
         ..Default::default()
     }
 }
@@ -1011,7 +997,7 @@ fn delete_draft(
 /// own draft (over her base) bob's for her delete.
 #[test]
 fn another_staged_unit_s_copy_does_not_change_a_head_row_s_base() {
-    let alice = || WriteIdentity::Session(alice());
+    let alice = || WriteIdentity::session(alice(), Default::default());
     for other_first in [false, true] {
         let server = authority();
         let other = OpenTransactionId::new();
@@ -1181,7 +1167,7 @@ fn an_upload_decided_while_a_unit_is_staged_does_not_change_its_base() {
     assert!(draft_over(&client, third.clone()).is_some());
 
     // Alice stages an edit and a delete over her base.
-    let alice_session = || WriteIdentity::Session(alice());
+    let alice_session = || WriteIdentity::session(alice(), Default::default());
     let open = OpenTransactionId::new();
     block_on(server.begin_mergeable(open)).unwrap();
     let tx = server.tx_ref(open);

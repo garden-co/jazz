@@ -16,7 +16,6 @@
 //! endpoint URL with the same key, and the founding stated beside it.
 #![cfg(feature = "e2ee-client")]
 
-#[allow(dead_code)]
 #[path = "bindings/encrypted.rs"]
 mod bindings;
 

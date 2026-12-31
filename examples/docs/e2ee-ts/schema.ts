@@ -13,6 +13,17 @@ export const schema = s.defineSchema({
     { project: s.rel("projects", "projectId") },
     { space: "project" },
   ),
+  // #region e2ee-text-schema-ts
+  pages: s.table(
+    {
+      projectId: s.uuid(),
+      // Encrypted, and merges concurrent edits as Markdown.
+      body: s.string().merge("markdown").encrypted(),
+    },
+    { project: s.rel("projects", "projectId") },
+    { space: "project" },
+  ),
+  // #endregion e2ee-text-schema-ts
 });
 
 const { definePermissions, isMember, session } = schema;
@@ -27,5 +38,11 @@ export const permissions = definePermissions({
   tasks: {
     read: (task) => isMember("projects", task.projectId),
     insert: (task) => isMember("projects", task.projectId),
+  },
+  pages: {
+    read: (page) => isMember("projects", page.projectId),
+    insert: (page) => isMember("projects", page.projectId),
+    // Members who may update a page save the merges of its edits.
+    update: (page) => isMember("projects", page.projectId),
   },
 });

@@ -27,7 +27,7 @@ export const SESSION_RENEWAL_PRELUDE_FIELD = "jazz_renewal";
 export const SESSION_RENEWAL_HEADER = "X-Jazz-Renew";
 
 /** Server to client: "renew within `renewInMs`", naming the session. */
-export const WIRE_FRAME_RENEW_SOON = 0x40;
+const WIRE_FRAME_RENEW_SOON = 0x40;
 /** Client to server: a renewal ticket for this session. */
 export const WIRE_FRAME_RENEW = 0x41;
 

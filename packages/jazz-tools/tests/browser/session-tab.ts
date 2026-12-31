@@ -9,7 +9,7 @@ declare module "vitest/browser" {
     ) => Promise<void>;
     sessionTabRun: (
       id: string,
-      action: "insertLocally" | "signOut" | "reconnect",
+      action: "insertLocally" | "deleteLocally" | "signOut" | "reconnect",
       title?: string,
     ) => Promise<void>;
     sessionTabState: (id: string) => Promise<SessionTabState>;
@@ -24,7 +24,7 @@ declare module "vitest/browser" {
   }
 }
 
-export interface SessionTabState {
+interface SessionTabState {
   status: string;
   account?: string;
   subject?: string;
@@ -51,6 +51,8 @@ export async function openSessionTab(
     insert: (title: string) => commands.sessionTabInsert(id, title),
     /** Insert, waiting only for this browser's store (not the server). */
     insertLocally: (title: string) => commands.sessionTabRun(id, "insertLocally", title),
+    /** Delete the task with this title, waiting only for this browser's store. */
+    deleteLocally: (title: string) => commands.sessionTabRun(id, "deleteLocally", title),
     /** The app's sign-out button: `signOut()`, through Jazz only. */
     signOut: () => commands.sessionTabRun(id, "signOut"),
     /** `db.reconnect()` after a `db.disconnect()` in any tab. */

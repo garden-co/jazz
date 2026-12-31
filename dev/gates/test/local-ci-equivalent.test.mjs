@@ -18,7 +18,10 @@ import {
   commandEnvironment,
   exactCiEnvironment,
   planFor,
+  runCommand,
   runPlan,
+  SHADOW_TALLY,
+  shadowChecks,
 } from "../local-ci-equivalent.mjs";
 
 const root = path.resolve(import.meta.dirname, "../../..");
@@ -36,9 +39,15 @@ const sccacheExportStep = Object.freeze({
   env: {
     CACHE_BUCKET: "${{ vars.SCCACHE_BUCKET }}",
     CACHE_REGION: "${{ vars.SCCACHE_REGION }}",
+    CACHE_STORE: "${{ vars.SCCACHE_STORE }}",
+    CACHE_FUNCTION: "jazz-ci-r2-cache-${{ inputs.sccache-write && 'write' || 'read' }}",
   },
   run:
     [
+      'if [ "${CACHE_STORE}" = "r2" ]; then',
+      '  node dev/ci/r2-cache-credentials.mjs || echo "SHARED_COMPILE_CACHE=off" >> "${GITHUB_ENV}"',
+      "  exit 0",
+      "fi",
       'echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"',
       'echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"',
       'echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"',
@@ -133,17 +142,20 @@ function assertCiSuiteUsesOnlySharedCorrectnessPartitions(model) {
     [
       'test "${WORKSPACE_RESULT}" = success\n' +
         'test "${STORAGE_COMPAT_RESULT}" = success\n' +
-        'test "${DURABLE_OBJECT_LIMITS_RESULT}" = success\n' +
-        'test "${JAZZ_FFI_BINDINGS_RESULT}" = success\n' +
         'test "${CRATES_PACKAGE_RESULT}" = success\n' +
-        'test "${KOTLIN_RESULT}" = success\n' +
-        'test "${KOTLIN_ANDROID_RESULT}" = success\n' +
-        'test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success\n' +
-        '# The corpus jobs pass, or skip only on a detected "unchanged".\n' +
-        'for corpus in "${TEXT_MERGE_CORPUS_MACOS_RESULT}" "${TEXT_MERGE_CORPUS_WINDOWS_RESULT}"; do\n' +
-        '  if [ "${corpus}" = success ]; then continue; fi\n' +
-        '  if [ "${corpus}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${TEXT_MERGE_CHANGED}" = false ]; then continue; fi\n' +
-        '  echo "text merge corpus: ${corpus}" >&2\n' +
+        '# The rest pass, or skip only on a detected "unchanged".\n' +
+        "for job in \\\n" +
+        '  "durable-object-limits ${DURABLE_OBJECT_LIMITS_RESULT} ${DURABLE_OBJECT_LIMITS_CHANGED}" \\\n' +
+        '  "jazz-ffi-bindings ${JAZZ_FFI_BINDINGS_RESULT} ${BINDINGS_CHANGED}" \\\n' +
+        '  "kotlin ${KOTLIN_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "kotlin-android ${KOTLIN_ANDROID_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "kotlin-android-emulator ${KOTLIN_ANDROID_EMULATOR_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "text-merge-corpus-macos ${TEXT_MERGE_CORPUS_MACOS_RESULT} ${TEXT_MERGE_CHANGED}" \\\n' +
+        '  "text-merge-corpus-windows ${TEXT_MERGE_CORPUS_WINDOWS_RESULT} ${TEXT_MERGE_CHANGED}"; do\n' +
+        '  read -r name result changed <<<"${job}"\n' +
+        '  if [ "${result}" = success ]; then continue; fi\n' +
+        '  if [ "${result}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${changed}" = false ]; then continue; fi\n' +
+        '  echo "${name}: ${result}" >&2\n' +
         "  exit 1\n" +
         "done",
     ],
@@ -345,7 +357,7 @@ test("CI-equivalent partitions cannot silently substitute their Rust or TypeScri
 });
 
 test("Rust partition runs the NAPI and wasm encryption tests", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   const napi = rust.find(({ label }) => label === "jazz-napi encryption tests");
   assert.ok(napi);
   assert.equal(napi.executable, "bash");
@@ -364,7 +376,7 @@ test("Rust partition runs the NAPI and wasm encryption tests", () => {
 });
 
 test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   const vectors = rust.find(({ label }) => label === "jazz-e2ee SLH-DSA vectors on wasm32");
   assert.ok(vectors, "the partition must run the SLH-DSA vectors on wasm32");
   assert.equal(vectors.executable, "bash");
@@ -391,7 +403,7 @@ test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
 });
 
 test("Rust partition runs jazz-e2ee's X-Wing and composite signature vectors on wasm32", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   for (const [label, target] of [
     ["jazz-e2ee X-Wing vectors on wasm32", "xwing"],
     ["jazz-e2ee composite signature vectors on wasm32", "composite_signature"],
@@ -681,24 +693,37 @@ test("CI lint enforces SPEC issue links and propagates an unlinked question fail
   );
 });
 
-test("the nightly gate-on Clippy covers the lint and e2ee-text-merge gate features", () => {
-  const nightly = parse(
-    fs.readFileSync(path.join(root, ".github/workflows/nightly-tests.yml"), "utf8"),
+test("the workspace Rust tests check read workers against the store thread", () => {
+  const rust = planFor({ partition: "rust-workspace" }).find(
+    ({ label }) => label === "workspace Rust tests",
   );
-  const job = nightly.jobs["e2ee-text-merge-clippy"];
-  assert.ok(job, "nightly-tests.yml runs Clippy with the e2ee-text-merge gate on");
-  assert.ok(
-    nightly.jobs.report.needs.includes("e2ee-text-merge-clippy"),
-    "its failure is reported",
+  assert.ok(rust);
+  // Command-local, so the gate's refusal of inherited JAZZ_* controls holds.
+  assert.deepEqual(rust.env, {
+    JAZZ_READ_WORKERS: "auto",
+    JAZZ_READ_WORKERS_SHADOW: "1",
+    JAZZ_READ_WORKERS_SHADOW_TALLY: SHADOW_TALLY,
+  });
+  assert.equal(rust.shadowTally, SHADOW_TALLY);
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  assert.equal(shadowChecks(tally), 0, "no tally yet");
+  fs.writeFileSync(tally, "3\n12\n");
+  assert.equal(shadowChecks(tally), 15);
+  assert.deepEqual(exactCiEnvironment({ PATH: "/bin" }), { PATH: "/bin" });
+});
+
+test("a shadow-mode run that checked nothing fails the gate", async () => {
+  const tally = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "shadow-")), "tally");
+  const writes = (count) => ({
+    label: "shadow run",
+    executable: "sh",
+    args: ["-c", count === null ? "true" : `echo ${count} >> "$JAZZ_READ_WORKERS_SHADOW_TALLY"`],
+    env: { JAZZ_READ_WORKERS_SHADOW_TALLY: tally },
+    shadowTally: tally,
+  });
+  await runCommand(writes(4), { PATH: process.env.PATH });
+  await assert.rejects(
+    runCommand(writes(null), { PATH: process.env.PATH }),
+    /checked no pooled answers/,
   );
-  const run = job.steps.at(-1).run.trim().split(/\s+/);
-  assert.deepEqual(run.slice(0, 4), ["cargo", "clippy", "--workspace", "--all-targets"]);
-  assert.deepEqual(run.slice(-3), ["--", "-D", "warnings"]);
-  const features = new Set(run[run.indexOf("--features") + 1].split(","));
-  const gate = Object.values(ciPartitions)
-    .flat()
-    .find(({ label }) => label === "encrypted text merges with the e2ee-text-merge gate");
-  const gateFeatures = gate.args[gate.args.indexOf("--features") + 1].split(",");
-  for (const feature of [...RUST_CI_FEATURES.split(","), ...gateFeatures])
-    assert.ok(features.has(feature), `nightly gate-on Clippy omits ${feature}`);
 });

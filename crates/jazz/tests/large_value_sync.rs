@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use jazz::db::{
-    AccessProof, Acting, BuiltOn, CellDelta, Db, DbConfig, DbIdentity, InsertOptions, Outcome,
-    ReadOpts, ReadSpan, ReadTier, RemoteLinkHint, SubscriptionStream, SyncCell, SyncMessage,
-    Transport, TransportError, UpsertOptions, WireBase, WireChunk, WireDelta, WireError, WireKind,
-    WireOp, WirePull, WireTarget, WireWrite, block_on, encode_frames,
+    AccessProof, Acting, BuiltOn, CellDelta, Db, DbConfig, DbIdentity, FirstLoad, InsertOptions,
+    Outcome, ReadOpts, ReadSpan, ReadTier, RemoteLinkHint, SubscriptionStream, SyncCell,
+    SyncMessage, Transport, TransportError, UpsertOptions, WireBase, WireChunk, WireDelta,
+    WireError, WireKind, WireOp, WirePull, WireTarget, WireWrite, block_on, encode_frames,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::ReadViewSourceSpec;
@@ -22,8 +22,8 @@ use jazz::query::{OrderDirection, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::time::TxTime;
 use jazz::tools::{
-    CmpOp, ColumnMergeStrategy, ColumnType, Operation, PolicyExpr, PolicyValue, SchemaBuilder,
-    TableName, TableSchemaBuilder,
+    CmpOp, ColumnMergeStrategy, ColumnType, HistoryPolicy, Operation, PolicyExpr, PolicyValue,
+    SchemaBuilder, TableName, TableSchemaBuilder,
 };
 use jazz::tx::TxId;
 
@@ -32,6 +32,15 @@ use common::{allow_all_policies, compile_schema, exists, outer_eq, session_eq};
 const LARGE: usize = 300 * 1024;
 
 fn config(node: u8, author: AuthorSubject) -> DbConfig {
+    config_with_photo_history(node, author, HistoryPolicy::Omitted)
+}
+
+/// [`config`], with `photos` under the history rule `photo_history`.
+fn config_with_photo_history(
+    node: u8,
+    author: AuthorSubject,
+    photo_history: HistoryPolicy,
+) -> DbConfig {
     let docs = TableSchemaBuilder::new("docs")
         .column("body", ColumnType::Text)
         .column("blob", ColumnType::Bytea)
@@ -83,13 +92,17 @@ fn config(node: u8, author: AuthorSubject) -> DbConfig {
     let photos = TableSchemaBuilder::new("photos")
         .column("caption", ColumnType::Text)
         .column("image", ColumnType::Bytea)
-        .policies(allow_all_policies().with_select(exists(
-            "grants",
-            vec![
-                outer_eq("photo", "id"),
-                session_eq("reader", &["identity", "subject"]),
-            ],
-        )));
+        .policies(
+            allow_all_policies()
+                .with_select(exists(
+                    "grants",
+                    vec![
+                        outer_eq("photo", "id"),
+                        session_eq("reader", &["identity", "subject"]),
+                    ],
+                ))
+                .with_history(photo_history),
+        );
     // Its `body` merges concurrent text edits (SPEC 4 §4.3).
     let merged = TableSchemaBuilder::new("merged")
         .column("body", ColumnType::Text)
@@ -125,6 +138,16 @@ fn config(node: u8, author: AuthorSubject) -> DbConfig {
 
 fn open(node: u8, author: AuthorSubject) -> Db {
     block_on(Db::open(config(node, author))).unwrap()
+}
+
+/// [`open`], with `photos` under the history rule `photo_history`.
+fn open_with_photo_history(node: u8, author: AuthorSubject, photo_history: HistoryPolicy) -> Db {
+    block_on(Db::open(config_with_photo_history(
+        node,
+        author,
+        photo_history,
+    )))
+    .unwrap()
 }
 
 fn user(n: u8) -> AuthorSubject {
@@ -1865,7 +1888,7 @@ fn a_small_streamed_upload_reaches_the_server() {
 fn a_small_value_streamed_before_connecting_reaches_the_server() {
     let server = open(0, AuthorSubject::SYSTEM);
     let alice = open(1, user(1));
-    jazz::db::block_on(alice.become_replica());
+    jazz::db::block_on(alice.become_replica()).unwrap();
     block_on(alice.insert_streaming_value_with_id(
         "docs",
         row(1),
@@ -1909,7 +1932,7 @@ fn a_backends_streamed_upload_for_a_session_reaches_the_server() {
             row(1),
             cells,
             "blob",
-            jazz::db::WriteIdentity::Session(user(5)),
+            jazz::db::WriteIdentity::session(user(5), Default::default()),
             None,
             None,
             None,
@@ -2136,7 +2159,10 @@ fn a_snapshot_read_naming_a_held_commit_waits_for_it() {
         wait: None,
         view: Box::new(ReadViewSourceSpec::Snapshot { snapshot }),
         since: None,
-        span: ReadSpan::Once { at: None },
+        span: ReadSpan::Once {
+            at: None,
+            mode: None,
+        },
     });
     let reply = || {
         down.borrow().iter().find_map(|message| match message {
@@ -3739,7 +3765,10 @@ fn session_read(up: &Wire, id: u64, query: Query) {
         wait: None,
         view: Box::new(ReadViewSourceSpec::Current),
         since: None,
-        span: ReadSpan::Once { at: None },
+        span: ReadSpan::Once {
+            at: None,
+            mode: None,
+        },
     });
 }
 
@@ -5231,4 +5260,450 @@ fn a_relay_resumes_its_own_interrupted_push() {
         local_cell(&core, "docs", 1, "blob").unwrap(),
         Some(Value::Bytes(blob))
     );
+}
+
+// ---- history rules (readHistory, SPEC 7.6) and large values ----
+
+/// A photo with three versions, V0 and V1 before Bob's grant and V2 after
+/// it, on a server whose `photos` follow `rule`; Bob's replica connected
+/// by hand-driven wires. Returns the server, Bob's wires, each version's
+/// seq and each version's image root.
+struct ThreeVersions {
+    server: Db,
+    _bob: Db,
+    up: Wire,
+    down: Wire,
+    seqs: [u64; 3],
+    roots: [[u8; 32]; 3],
+}
+
+fn image_root(image: &[u8]) -> [u8; 32] {
+    jazz::large_values::prepare(jazz::large_values::LargeValueKind::Bytes, image)
+        .unwrap()
+        .value_ref
+        .root
+        .object_hash
+        .0
+}
+
+fn three_versions(rule: HistoryPolicy) -> ThreeVersions {
+    let server = open_with_photo_history(0, AuthorSubject::SYSTEM, rule);
+    let images = [bytes(70, LARGE), bytes(71, LARGE), bytes(72, LARGE)];
+    insert(
+        &server,
+        "photos",
+        1,
+        vec![
+            ("caption", Value::String("v0".into())),
+            ("image", Value::Bytes(images[0].clone())),
+        ],
+    );
+    let mut seqs = [last_seq(&server), 0, 0];
+    let write = |image: &[u8]| {
+        block_on(server.update(
+            "photos",
+            row(1),
+            BTreeMap::from([("image".to_owned(), Value::Bytes(image.to_vec()))]),
+            Default::default(),
+        ))
+        .unwrap();
+    };
+    write(&images[1]);
+    seqs[1] = last_seq(&server);
+    insert(
+        &server,
+        "grants",
+        2,
+        vec![
+            ("photo", Value::Uuid(row(1).0)),
+            ("reader", Value::String(user(1).principal_parts().1)),
+        ],
+    );
+    write(&images[2]);
+    seqs[2] = last_seq(&server);
+    let bob = open(1, user(1));
+    let (_, up, down) = connect_wires(&server, &bob, user(1));
+    pump(&server, &[&bob]);
+    ThreeVersions {
+        server,
+        _bob: bob,
+        up,
+        down,
+        seqs,
+        roots: images.map(|image| image_root(&image)),
+    }
+}
+
+impl ThreeVersions {
+    /// Whether the server answers Bob's pull of version `n`'s image.
+    fn pulls(&self, n: usize) -> bool {
+        self.down.borrow_mut().clear();
+        self.up.borrow_mut().push_back(SyncMessage::ChunkRequests {
+            pulls: vec![WirePull {
+                table: "photos".to_owned(),
+                id: *row(1).0.as_bytes(),
+                key: Vec::new(),
+                at: jazz::db::Pos::at(self.seqs[n]),
+                root: self.roots[n],
+                nodes: vec![self.roots[n]],
+                span: Some((0, LARGE as u64)),
+            }],
+        });
+        for _ in 0..4 {
+            block_on(self.server.tick()).unwrap();
+        }
+        self.down.borrow().iter().any(|message| {
+            matches!(message, SyncMessage::Chunks { nodes, .. }
+                if nodes.iter().any(|node| node.hash == self.roots[n]))
+        })
+    }
+
+    /// Which versions `history.photos` lists to Bob, by index.
+    fn listed(&self) -> Vec<usize> {
+        let query = Query::from("history.photos")
+            .filter(eq(col("id"), lit(Value::Uuid(row(1).0))))
+            .order_by("$acceptedAt", OrderDirection::Asc);
+        let prepared = self.server.prepare_query(&query).unwrap();
+        let rows = block_on(
+            self.server
+                .all_for_identity(&prepared, ReadOpts::default(), user(1)),
+        )
+        .unwrap();
+        rows.iter()
+            .map(|row| {
+                let image = row
+                    .cells()
+                    .find(|(name, _)| *name == "image")
+                    .and_then(|(_, value)| value.cloned());
+                let Some(Value::Bytes(image)) = image else {
+                    panic!("image {image:?}");
+                };
+                self.roots
+                    .iter()
+                    .position(|root| *root == image_root(&image))
+                    .expect("one of the versions")
+            })
+            .collect()
+    }
+}
+
+/// Under every history rule a photo's chunks agree with its history: Bob,
+/// granted while V1 was current, pulls a superseded version's image
+/// exactly when `history.photos` lists that version to him. The current
+/// version (V2) is read under `read` alone. The omitted rule is
+/// `allOf(hasCurrentAccess(), hasHistoricalAccess())`.
+///
+/// ```text
+/// V0 ── V1 ── grant(bob) ── V2
+/// ```
+#[test]
+fn chunk_pulls_of_old_versions_follow_the_history_rule() {
+    for (rule, readable) in [
+        (HistoryPolicy::Omitted, vec![1, 2]),
+        (HistoryPolicy::None, vec![2]),
+        (HistoryPolicy::All, vec![0, 1, 2]),
+        (HistoryPolicy::Rule(PolicyExpr::SelfRead), vec![0, 1, 2]),
+        (
+            HistoryPolicy::Rule(HistoryPolicy::current_and_historical_access()),
+            vec![1, 2],
+        ),
+    ] {
+        let photo = three_versions(rule.clone());
+        let pulled: Vec<usize> = (0..3).filter(|n| photo.pulls(*n)).collect();
+        assert_eq!(pulled, readable, "{rule:?}");
+        let mut listed = photo.listed();
+        if rule == HistoryPolicy::None {
+            // `false` lists no version, the current one included.
+            listed.push(2);
+        }
+        assert_eq!(listed, readable, "rows and chunks agree under {rule:?}");
+    }
+}
+
+/// Naming a base is not reading history (SPEC 7.6): under
+/// `readHistory: false` Bob's edit over V1, which Alice's V2 supersedes
+/// in flight, still merges without a retry, while a pull of V1 is
+/// refused.
+///
+/// ```text
+/// server: V1 ── grant(bob) ── V2 (alice) ── bob's commit ✓
+/// bob:          holds V1 ── delta over V1 ───────┘   (pull V1 ✗)
+/// ```
+#[test]
+fn under_no_history_a_delta_over_a_version_superseded_in_flight_merges() {
+    let server = open_with_photo_history(0, AuthorSubject::SYSTEM, HistoryPolicy::None);
+    let one = bytes(80, LARGE);
+    insert(
+        &server,
+        "photos",
+        1,
+        vec![
+            ("caption", Value::String("v1".into())),
+            ("image", Value::Bytes(one.clone())),
+        ],
+    );
+    let v1 = last_seq(&server);
+    insert(
+        &server,
+        "grants",
+        2,
+        vec![
+            ("photo", Value::Uuid(row(1).0)),
+            ("reader", Value::String(user(1).principal_parts().1)),
+        ],
+    );
+    let bob = open(1, user(1));
+    let (_, up, down) = connect_wires(&server, &bob, user(1));
+    let _stream = subscribe(&bob, Query::from("photos"));
+    pump(&server, &[&bob]);
+    let suffix = b"<bob>".to_vec();
+    block_on(bob.append_value("photos", row(1), "image", suffix.clone())).unwrap();
+    for _ in 0..4 {
+        block_on(bob.tick()).unwrap();
+    }
+    let staged = up.borrow().iter().any(|message| match message {
+        SyncMessage::Commit { ops, .. } => ops
+            .iter()
+            .any(|op| op.deltas.iter().any(|delta| delta.delta.seq == v1)),
+        _ => false,
+    });
+    assert!(staged, "bob's commit is a delta over V1");
+    block_on(server.update(
+        "photos",
+        row(1),
+        BTreeMap::from([("caption".to_owned(), Value::String("v2".into()))]),
+        Default::default(),
+    ))
+    .unwrap();
+    down.borrow_mut().clear();
+    for _ in 0..4 {
+        block_on(server.tick()).unwrap();
+    }
+    let refused = down.borrow().iter().any(|message| {
+        matches!(
+            message,
+            SyncMessage::Fate {
+                outcome: Outcome::Refused { .. },
+                ..
+            }
+        )
+    });
+    assert!(!refused, "bob's commit is not refused");
+    pump(&server, &[&bob]);
+    let mut edited = one.clone();
+    edited.extend_from_slice(&suffix);
+    assert_eq!(
+        local_cell(&server, "photos", 1, "image").unwrap(),
+        Some(Value::Bytes(edited))
+    );
+
+    // A pull of V1, superseded, is a read: refused under `false`.
+    let root = image_root(&one);
+    down.borrow_mut().clear();
+    up.borrow_mut().push_back(SyncMessage::ChunkRequests {
+        pulls: vec![WirePull {
+            table: "photos".to_owned(),
+            id: *row(1).0.as_bytes(),
+            key: Vec::new(),
+            at: jazz::db::Pos::at(v1),
+            root,
+            nodes: vec![root],
+            span: Some((0, LARGE as u64)),
+        }],
+    });
+    for _ in 0..4 {
+        block_on(server.tick()).unwrap();
+    }
+    let sent = down.borrow().iter().any(|message| {
+        matches!(message, SyncMessage::Chunks { nodes, .. }
+            if nodes.iter().any(|node| node.hash == root))
+    });
+    assert!(!sent, "V1's chunks are not served");
+}
+
+/// A session sends the server a read of `notes` as of a snapshot
+/// reference taken while "draft" was current. Under `readHistory: false`
+/// the server answers without the superseded version; without a rule it
+/// ships it, as before.
+#[test]
+fn a_wire_snapshot_read_follows_the_history_rule() {
+    for (rule, shipped_draft) in [(HistoryPolicy::None, false), (HistoryPolicy::Omitted, true)] {
+        assert_eq!(wire_snapshot_read_ships_draft(rule), shipped_draft);
+    }
+}
+
+/// Whether the server ships "draft", superseded, for a wire read as of a
+/// snapshot taken while it was current, under `rule`.
+fn wire_snapshot_read_ships_draft(rule: HistoryPolicy) -> bool {
+    let reader = user(1);
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("title", ColumnType::Text)
+                    .policies(
+                        jazz::tools::TablePolicies::new()
+                            .with_select(PolicyExpr::True)
+                            .with_insert(PolicyExpr::True)
+                            .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                            .with_history(rule),
+                    ),
+            )
+            .build(),
+    );
+    let server = block_on(jazz::db::Db::open(jazz::db::DbConfig::new(
+        schema.clone(),
+        jazz::db::DbIdentity {
+            node: NodeUuid::from_bytes([0x01; 16]),
+            author: AuthorSubject::SYSTEM,
+        },
+    )))
+    .unwrap();
+    let alice = block_on(jazz::db::Db::open(jazz::db::DbConfig::new(
+        schema,
+        jazz::db::DbIdentity {
+            node: NodeUuid::from_bytes([0x02; 16]),
+            author: reader,
+        },
+    )))
+    .unwrap();
+    block_on(server.insert(
+        "notes",
+        BTreeMap::from([("title".to_owned(), Value::String("draft".into()))]),
+        jazz::db::InsertOptions {
+            row_id: Some(row(1)),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    let snapshot = block_on(server.capture_snapshot()).unwrap();
+    block_on(server.update(
+        "notes",
+        row(1),
+        BTreeMap::from([("title".to_owned(), Value::String("final".into()))]),
+        Default::default(),
+    ))
+    .unwrap();
+    let (_log, up, down) = connect_wires(&server, &alice, reader);
+    pump(&server, &[&alice]);
+    down.borrow_mut().clear();
+    const READ: u64 = 9_998;
+    up.borrow_mut().push_back(SyncMessage::Read {
+        id: READ,
+        query: Box::new(Query::from("notes")),
+        binding: BTreeMap::new(),
+        include_deleted: false,
+        tier: ReadTier::Remote,
+        wait: None,
+        view: Box::new(ReadViewSourceSpec::Snapshot { snapshot }),
+        since: None,
+        span: ReadSpan::Once {
+            at: None,
+            mode: None,
+        },
+    });
+    for _ in 0..4 {
+        block_on(server.tick()).unwrap();
+    }
+    let shipped = format!("{:?}", down.borrow());
+    assert!(
+        shipped.contains("Settled"),
+        "the read is answered: {shipped}"
+    );
+    let bytes = |text: &str| {
+        text.bytes()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    shipped.contains("draft") || shipped.contains(&bytes("draft"))
+}
+
+/// Bob's two tabs share a worker, which has yet to fetch the text of a doc.
+/// One tab asks for all docs, and the doc is written while the text is on
+/// its way. The other asks for the same docs before, while, or after that,
+/// or once the first has stopped: it gets them too.
+///
+/// ```text
+/// first ───┐
+///          ├──► worker ──► core ◄── write
+/// second ──┘
+/// ```
+#[test]
+fn every_tab_of_a_worker_gets_a_result_that_waited_for_its_text() {
+    // Reads with `tier: "remote"`, and what apps in a browser do by default.
+    let waits = FirstLoad::WaitForRemote { timeout_ms: 2_000 };
+    for (tier, first_load) in [
+        (ReadTier::Remote, FirstLoad::Deliver),
+        (ReadTier::LocalFirst, waits),
+    ] {
+        for joins in ["with the first", "while it waits", "after", "once it left"] {
+            for written in [false, true] {
+                let case = format!("{tier:?}, joins {joins}, written meanwhile: {written}");
+                let core = open(0, AuthorSubject::SYSTEM);
+                let worker = open(5, user(5));
+                let [first, second] = [6, 7].map(|node| open(node, user(5)));
+                connect(&core, &worker, user(5));
+                for tab in [&first, &second] {
+                    block_on(tab.set_non_durable_client());
+                    connect(&worker, tab, user(5));
+                }
+                let body = Value::String(text(61, LARGE));
+                let cells = vec![("body", body.clone()), ("blob", Value::Bytes(vec![1]))];
+                insert(&core, "docs", 1, cells);
+                // The worker holds the doc, without its text.
+                let _held = subscribe(&worker, Query::from("docs").select(["blob"]));
+                pump(&core, &[&worker]);
+                assert_eq!(worker.large_value_nodes_for_test().unwrap().0, 0);
+
+                let view = |tab: &Db| {
+                    let all = tab.prepare_query(&Query::from("docs")).unwrap();
+                    let opts = ReadOpts {
+                        tier,
+                        first_load,
+                        ..ReadOpts::default()
+                    };
+                    block_on(tab.subscribe(&all, opts)).unwrap()
+                };
+                let tick = |dbs: &[&Db]| {
+                    for db in dbs {
+                        block_on(db.tick()).unwrap();
+                    }
+                };
+                let mut views = vec![view(&first)];
+                if joins == "with the first" {
+                    views.push(view(&second));
+                }
+                for _ in 0..2 {
+                    tick(&[&first, &second, &worker]);
+                }
+                if joins == "while it waits" {
+                    views.push(view(&second));
+                    tick(&[&first, &second, &worker]);
+                }
+                if written {
+                    let patch = BTreeMap::from([("blob".to_owned(), Value::Bytes(vec![2]))]);
+                    block_on(core.update("docs", row(1), patch, Default::default())).unwrap();
+                }
+                for _ in 0..6 {
+                    tick(&[&core, &worker, &first, &second]);
+                }
+                let shown = local_cell(&first, "docs", 1, "body").unwrap();
+                assert_eq!(shown.as_ref(), Some(&body), "{case}");
+
+                if joins == "once it left" {
+                    views.clear();
+                    pump_chain(&core, &worker, &first);
+                }
+                if ["after", "once it left"].contains(&joins) {
+                    views.push(view(&second));
+                }
+                for _ in 0..12 {
+                    tick(&[&core, &worker, &first, &second]);
+                }
+                let shown = local_cell(&second, "docs", 1, "body").unwrap();
+                assert_eq!(shown.as_ref(), Some(&body), "{case}");
+            }
+        }
+    }
 }

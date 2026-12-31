@@ -401,6 +401,15 @@ impl ReplayedSpaceChain {
     ) -> ProtocolResult<Option<Self>> {
         Ok(SpaceChain::replay(ledger, accounts)?.map(Self))
     }
+
+    /// [`SpaceChain::resume`].
+    pub fn resume(
+        prefix: &super::VerifiedPrefix,
+        ledger: &SpaceLedger,
+        accounts: &AccountDirectory<'_>,
+    ) -> ProtocolResult<Option<Self>> {
+        Ok(SpaceChain::resume(prefix, ledger, accounts)?.map(Self))
+    }
 }
 
 impl std::ops::Deref for ReplayedSpaceChain {
@@ -508,7 +517,10 @@ impl<'a> DeliveryChain<'a> {
             *cut = (*cut).max(position);
         }
         cuts.into_iter()
-            .filter_map(|(author, cut)| Some(accounts.replay(author).ok()?.ledger().before(cut)))
+            .filter_map(|(author, cut)| {
+                accounts.state_at(author, cut).ok()?;
+                Some(accounts.replay(author).ok()?.ledger().before(cut))
+            })
             .collect()
     }
 }

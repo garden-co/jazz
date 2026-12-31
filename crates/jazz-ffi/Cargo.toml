@@ -22,10 +22,8 @@ required-features = ["bindgen"]
 
 [features]
 bindgen = ["uniffi/cli"]
-# Encrypted text merges, until they ship (see jazz-core's `e2ee-text-merge`):
-# Swift, Kotlin and Go apps may declare text strategies on encrypted string
-# columns, and their links advertise `FEATURE_ENCRYPTED_TEXT_MERGE`.
-e2ee-text-merge = ["jazz-app-support/e2ee-text-merge"]
+# No-op: encrypted text merges are always on. Kept so builds that name it still compile.
+e2ee-text-merge = []
 
 [dependencies]
 jazz-app-support = { workspace = true, features = ["e2ee-client"] }

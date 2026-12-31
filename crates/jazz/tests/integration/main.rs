@@ -44,10 +44,16 @@ mod claims_registry_refresh;
 mod column_defaults;
 #[path = "../column_operators.rs"]
 mod column_operators;
+#[path = "../column_optionality.rs"]
+mod column_optionality;
 #[path = "../commit_atomicity_frames.rs"]
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
 mod composite_indexes;
+#[path = "../counters_across_versions.rs"]
+mod counters_across_versions;
+#[path = "../create_without_branch.rs"]
+mod create_without_branch;
 #[path = "../created_by_index.rs"]
 mod created_by_index;
 #[path = "../created_by_seek.rs"]
@@ -58,8 +64,12 @@ mod created_by_wake;
 mod deferred_durability_acks;
 #[path = "../deleted_rows.rs"]
 mod deleted_rows;
+#[path = "../denial_messages.rs"]
+mod denial_messages;
 #[path = "../deployment_preparation.rs"]
 mod deployment_preparation;
+#[path = "../draft_first_edits.rs"]
+mod draft_first_edits;
 #[path = "../dynamic_schema_views.rs"]
 mod dynamic_schema_views;
 #[path = "../e2ee_author_columns.rs"]
@@ -71,18 +81,14 @@ mod e2ee_client_hooks;
 mod e2ee_declarations;
 #[path = "../e2ee_system_tables.rs"]
 mod e2ee_system_tables;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_marks.rs"]
 mod e2ee_text_merge_marks;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_resolutions.rs"]
 mod e2ee_text_merge_resolutions;
 #[path = "../e2ee_text_merge_schema.rs"]
 mod e2ee_text_merge_schema;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_serializable.rs"]
 mod e2ee_text_merge_serializable;
-#[cfg(feature = "e2ee-text-merge")]
 #[path = "../e2ee_text_merge_wire.rs"]
 mod e2ee_text_merge_wire;
 #[path = "../encryption_stage.rs"]
@@ -101,6 +107,8 @@ mod fanout_correlation;
 mod fanout_differential;
 #[path = "../fanout_policy_pins.rs"]
 mod fanout_policy_pins;
+#[path = "../first_release_pins.rs"]
+mod first_release_pins;
 #[path = "../flat_joins.rs"]
 mod flat_joins;
 #[path = "../follow_memo.rs"]
@@ -115,6 +123,10 @@ mod frozen_reference_column;
 mod gather_policy_double_ref;
 #[path = "../held_rows.rs"]
 mod held_rows;
+#[path = "../history_permissions.rs"]
+mod history_permissions;
+#[path = "../history_policy_encoding.rs"]
+mod history_policy_encoding;
 #[path = "../history_reads.rs"]
 mod history_reads;
 #[path = "../history_truncation.rs"]
@@ -129,6 +141,8 @@ mod inherits_from_policies;
 mod inherits_from_refusals;
 #[path = "../kept_plans.rs"]
 mod kept_plans;
+#[path = "../large_value_answers.rs"]
+mod large_value_answers;
 #[path = "../large_value_append.rs"]
 mod large_value_append;
 #[path = "../large_value_chunk_store.rs"]
@@ -149,8 +163,28 @@ mod large_value_tx_update;
 mod large_values;
 #[path = "../late_enum_tags.rs"]
 mod late_enum_tags;
+#[path = "../latest_only_erasure.rs"]
+mod latest_only_erasure;
 #[path = "../latest_only_tables.rs"]
 mod latest_only_tables;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority.rs"]
+mod ledger_read_authority;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_client_removals.rs"]
+mod ledger_read_authority_client_removals;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_downgrades.rs"]
+mod ledger_read_authority_downgrades;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_relay.rs"]
+mod ledger_read_authority_relay;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_authority_removals.rs"]
+mod ledger_read_authority_removals;
+#[cfg(feature = "e2ee-client")]
+#[path = "../ledger_read_own_writes_under_hold.rs"]
+mod ledger_read_own_writes_under_hold;
 #[path = "../link_identities.rs"]
 mod link_identities;
 #[path = "../local_first_first_load_gate.rs"]
@@ -159,22 +193,36 @@ mod local_first_first_load_gate;
 mod local_first_server_wait;
 #[path = "../managed_storage.rs"]
 mod managed_storage;
+#[path = "../many_own_writes.rs"]
+mod many_own_writes;
 #[path = "../maybe_conflicting.rs"]
 mod maybe_conflicting;
+#[path = "../merge_after_reopen.rs"]
+mod merge_after_reopen;
 #[path = "../mirrored_lens_defaults.rs"]
 mod mirrored_lens_defaults;
+#[path = "../missing_claim_snapshot_read.rs"]
+mod missing_claim_snapshot_read;
 #[path = "../mutation_admission.rs"]
 mod mutation_admission;
+#[path = "../negated_exists_policies.rs"]
+mod negated_exists_policies;
 #[path = "../nested_exists_outer_row.rs"]
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
 mod nested_relation_reuse;
+#[path = "../one_time_reads_after_access_changes.rs"]
+mod one_time_reads_after_access_changes;
 #[path = "../open_long_lineage.rs"]
 mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]
 mod order_by_unselected_column;
+#[path = "../ordered_window_through_cut.rs"]
+mod ordered_window_through_cut;
 #[path = "../parameterized_subscription_routing.rs"]
 mod parameterized_subscription_routing;
+#[path = "../past_rules.rs"]
+mod past_rules;
 #[path = "../pending_commit_reopen.rs"]
 mod pending_commit_reopen;
 #[path = "../pending_rebase_scope.rs"]
@@ -195,6 +243,10 @@ mod pre_sync_writes;
 mod prepared_claim_routing;
 #[path = "../provenance.rs"]
 mod provenance;
+#[path = "../purged_deletions.rs"]
+mod purged_deletions;
+#[path = "../read_pool.rs"]
+mod read_pool;
 #[path = "../recheck_policies.rs"]
 mod recheck_policies;
 #[path = "../recheck_queries.rs"]
@@ -205,6 +257,8 @@ mod recheck_sync;
 mod reconnect_fanout;
 #[path = "../rejected_retry_store.rs"]
 mod rejected_retry_store;
+#[path = "../related_rows_missing_claim.rs"]
+mod related_rows_missing_claim;
 #[path = "../relation_literal_types.rs"]
 mod relation_literal_types;
 #[path = "../relation_policies.rs"]
@@ -233,18 +287,34 @@ mod relayed_read_refusal;
 mod remote_read_after_bulk_writes;
 #[path = "../reopened_admitted_versions.rs"]
 mod reopened_admitted_versions;
+#[path = "../repeated_reads_across_branches.rs"]
+mod repeated_reads_across_branches;
+#[path = "../repeated_window_reads.rs"]
+mod repeated_window_reads;
 #[path = "../replica_lost_tail.rs"]
 mod replica_lost_tail;
 #[path = "../required_relation_policies.rs"]
 mod required_relation_policies;
+#[path = "../resume_after_row_removal.rs"]
+mod resume_after_row_removal;
+#[path = "../resume_older_schema.rs"]
+mod resume_older_schema;
 #[path = "../row_erasure.rs"]
 mod row_erasure;
+#[path = "../row_removal_after_migration.rs"]
+mod row_removal_after_migration;
+#[path = "../same_id_then_restart.rs"]
+mod same_id_then_restart;
 #[path = "../same_version_bundles.rs"]
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
 mod schema_activation;
+#[path = "../schema_object_reads.rs"]
+mod schema_object_reads;
 #[path = "../schema_renames.rs"]
 mod schema_renames;
+#[path = "../serializable_gather.rs"]
+mod serializable_gather;
 #[path = "../serializable_relay.rs"]
 mod serializable_relay;
 #[path = "../serializable_sqlite.rs"]
@@ -257,16 +327,30 @@ mod serializable_sync;
 mod serializable_windows;
 #[path = "../server_store_reset.rs"]
 mod server_store_reset;
+#[path = "../session_claims_served.rs"]
+mod session_claims_served;
 #[path = "../session_policy_values.rs"]
 mod session_policy_values;
+#[path = "../session_read_claims.rs"]
+mod session_read_claims;
+#[path = "../session_reopened_reads.rs"]
+mod session_reopened_reads;
 #[path = "../session_write_checks.rs"]
 mod session_write_checks;
+#[path = "../session_write_claims.rs"]
+mod session_write_claims;
 #[path = "../shard_role.rs"]
 mod shard_role;
+#[path = "../sharding_version_ids.rs"]
+mod sharding_version_ids;
 #[path = "../shared_sqlite.rs"]
 mod shared_sqlite;
+#[path = "../sibling_builds.rs"]
+mod sibling_builds;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
+#[path = "../snapshot_resume_versions.rs"]
+mod snapshot_resume_versions;
 #[path = "../snapshots.rs"]
 mod snapshots;
 #[path = "../staged_transaction_cancellation.rs"]
@@ -285,6 +369,8 @@ mod streaming_upload_ownership;
 mod structured_result_tree;
 #[path = "../subscription_backlog.rs"]
 mod subscription_backlog;
+#[path = "../subscription_cost.rs"]
+mod subscription_cost;
 #[path = "../subscription_scope_sharing.rs"]
 mod subscription_scope_sharing;
 #[path = "../sync_access_loss.rs"]
@@ -315,6 +401,8 @@ mod sync_sessions;
 mod sync_support;
 #[path = "../sync_support_access.rs"]
 mod sync_support_access;
+#[path = "../sync_unread_delete.rs"]
+mod sync_unread_delete;
 #[path = "../sync_untrusted_clients.rs"]
 mod sync_untrusted_clients;
 #[path = "../sync_wire_corpus.rs"]
@@ -323,6 +411,8 @@ mod sync_wire_corpus;
 mod sync_write_only;
 #[path = "../system_only_policy_nodes.rs"]
 mod system_only_policy_nodes;
+#[path = "../system_policies.rs"]
+mod system_policies;
 #[path = "../system_table_joins.rs"]
 mod system_table_joins;
 #[path = "../system_table_row_id_joins.rs"]
@@ -335,6 +425,8 @@ mod text_affix_predicates;
 mod text_merge;
 #[path = "../text_merge_fn_pinning.rs"]
 mod text_merge_fn_pinning;
+#[path = "../text_merge_two_tabs.rs"]
+mod text_merge_two_tabs;
 #[path = "../text_splices.rs"]
 mod text_splices;
 #[path = "../thin_origin_entry_ages.rs"]
@@ -343,6 +435,8 @@ mod thin_origin_entry_ages;
 mod thin_origin_writes;
 #[path = "../thin_transactions.rs"]
 mod thin_transactions;
+#[path = "../time_travel.rs"]
+mod time_travel;
 #[path = "../transaction_commit_kind.rs"]
 mod transaction_commit_kind;
 #[path = "../transaction_handles.rs"]
@@ -369,3 +463,36 @@ mod transaction_read_prefix;
 
 #[path = "../listed_view_required_relations.rs"]
 mod listed_view_required_relations;
+
+#[path = "../waiting_large_values.rs"]
+mod waiting_large_values;
+
+#[path = "../relay_inserts_sent_twice.rs"]
+mod relay_inserts_sent_twice;
+
+#[path = "../relay_missing_edits.rs"]
+mod relay_missing_edits;
+
+#[path = "../relay_missing_rows.rs"]
+mod relay_missing_rows;
+
+#[path = "../relay_missing_rows_long_values.rs"]
+mod relay_missing_rows_long_values;
+
+#[path = "../relay_missing_rows_settle.rs"]
+mod relay_missing_rows_settle;
+
+#[path = "../relay_missing_rows_branches.rs"]
+mod relay_missing_rows_branches;
+
+#[path = "../relay_missing_rows_identity.rs"]
+mod relay_missing_rows_identity;
+
+#[path = "../relayed_writes_of_unheld_rows.rs"]
+mod relayed_writes_of_unheld_rows;
+
+#[path = "../text_kept_until_saved.rs"]
+mod text_kept_until_saved;
+
+#[path = "../relay_passes_edits_on.rs"]
+mod relay_passes_edits_on;

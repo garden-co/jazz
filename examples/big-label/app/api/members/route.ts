@@ -1,5 +1,5 @@
 import { app } from "../../../jazz.generated";
-import { jazz } from "../../../src/lib/jazz.server";
+import { jazz, jazzClient } from "../../../src/lib/jazz.server";
 import { addMember, findPersonByEmail } from "../../../src/lib/members";
 import { requestAccount } from "../../../src/lib/request-account";
 
@@ -20,8 +20,10 @@ export async function POST(request: Request) {
   if (typeof organizationId !== "string" || typeof email !== "string" || typeof role !== "string")
     return Response.json({ status: "invalid-request" }, { status: 400 });
 
-  const backend = await jazz();
-  const caller = await backend.forReqUser(request);
+  const session = await (await jazz()).sessionFor(request);
+  if (!session) return Response.json({ status: "unauthorized" }, { status: 401 });
+  const client = await jazzClient();
+  const caller = await client.forUser(session);
   // Answer only admins, read as the caller, so nobody else can probe which
   // emails have accounts or who belongs to the label. The membership write
   // below is still checked by permissions.ts on its own.
@@ -29,7 +31,7 @@ export async function POST(request: Request) {
     app.memberships.where({ organizationId, userId: account.accountId, role: "admin" }),
   );
   if (!isAdmin) return Response.json({ status: "forbidden" }, { status: 403 });
-  const person = await findPersonByEmail(backend.db, email);
+  const person = await findPersonByEmail(client.db, email);
   if (!person) return Response.json({ status: "not-found" }, { status: 404 });
   const status = await addMember(caller, { organizationId, person, role });
   return Response.json(status === "forbidden" ? { status } : { status, name: person.name }, {

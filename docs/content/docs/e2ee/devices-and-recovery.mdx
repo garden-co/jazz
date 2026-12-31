@@ -138,6 +138,14 @@ export const jazz = createJazz({
   keys and asks to join again as a new device (status `"reenrolled"`), which you approve as usual.
   A recovery key that never published can't approve a device either.
 
+Moving an existing account to a post-quantum key, under `"unpublished-only"` or `"refuse"`, needs
+`encryption.systemPolicies` 2: see
+[moving your app to 2](/docs/e2ee/sharing-and-keys#old-key-deliveries). On 1, an account keeps its
+classical key and its clients report `post-quantum-rotation-needs-system-policies`; accounts
+created under `"refuse"` start with a post-quantum key either way. Under `"refuse"`, members seal
+no new space keys to a classical account key and a frozen device stays in its account, so move
+the app to 2 before you raise the setting.
+
 `createJazz` sends the setting to its core when it starts, and the core keeps it. The option only
 ever raises the core's setting (`"accept"`, then `"unpublished-only"`, then `"refuse"`): a backend
 that starts with a less strict value, such as an old deployment or a preview, leaves the stricter one
@@ -159,6 +167,30 @@ setting's rules. `encryption.classicalKeys` is separate from `deviceAccounts.cla
 decides which device accounts may still sign in with their Ed25519 key alone
 ([Post-quantum sign-in](/docs/setup/auth/device-accounts#post-quantum-sign-in)); they share names and values but
 don't affect each other.
+
+The first encrypted account decides even when a client on an older release wrote it, as does the
+first encrypted row of an existing app whose encryption tables are still empty. That client is then
+refused, and once updated its device is frozen: it was enrolled before the setting and never
+published. If it is the account's only device, no other device moves the account to a new key, so it
+stays frozen. To keep older clients, set `"accept"` from the start (above), for
+`deviceAccounts.classicalKeys` too if they use device accounts. With `remote()`, `vercel()` or
+Durable Objects, deploy the backend before clients can reach the new core.
+
+To recover devices frozen this way, on `encryption.systemPolicies` 2:
+
+1. Lower the setting once, on purpose: `jazz.encryption.setClassicalKeys("unpublished-only")`, and
+   `jazz.deviceAccounts.setClassicalKeys("unpublished-only")` if they use device accounts.
+2. Let those users open the updated app. A device is no longer frozen for what comes after the
+   lowering: it publishes its keys, moves its account to a post-quantum key and can approve devices
+   again.
+3. Optionally raise it back to `"refuse"`, once `await jazz.encryption.keyCounts()` shows
+   `unpublished: 0` (and `jazz.deviceAccounts.keyCounts()` too, if you lowered it). The recovered
+   accounts keep working. Raising freezes again every active device that hasn't published by then,
+   including devices that clients on older releases enrolled while the setting was lowered; one
+   that is its account's only device stays frozen until you lower it again.
+
+On system policies 1, a device publishes but its account keeps its classical key, so move the app to
+2 before you raise the setting again.
 
 `await jazz.encryption.keyCounts()` answers
 `{ total, published, unpublished, unverified, classicalKeys }`: how many active devices have
@@ -192,6 +224,9 @@ These reports, from `onReport`, tell you about the upgrade:
 - `post-quantum-keys-refused`: the core refused this device's post-quantum keys, or the move of the
   account to a post-quantum key, with a `reason`. The device keeps its classical keys and tries again
   on its next run.
+- `post-quantum-rotation-needs-system-policies`: the account should move to a post-quantum key,
+  but the app is on system policies `version` (1), which doesn't allow it. Nothing is written,
+  and the account keeps its classical key until the app is on `required` (2) or later.
 - `post-quantum-key-mismatch`: the post-quantum key that counts for this device or one of the
   account's recovery keys (`subjectKind`, `subjectId`, `mechanism`) isn't the one it derives,
   because something holding this device's or recovery key's classical key wrote another one first.
@@ -215,6 +250,26 @@ device keeps the keys it already has and gets no new ones. On an account your ow
 removal also retires the recovery keys that device registered or used. If the device may have
 seen another recovery phrase, retire that one too and register a new one.
 
+Removing a device doesn't sign it out. It can still be sent new rows, and it can read those
+written with the old keys, so do all three steps:
+
+1. End its session at your auth provider, then call `jazz.revokeUser(userId)`. This disconnects all
+   of the user's devices. Those whose session your `authenticate` still accepts sign in again by
+   themselves. A write from one of them just before it has reconnected can report an error although
+   it was saved, so check before you save it again.
+2. Make sure `authenticate` rejects the ended session. If it only checks a token, the lost device
+   can reconnect until that token expires.
+3. Change the keys of the user's spaces: wait for `devices.remove(id)` to finish, then call
+   `db.encryption.keys.rotate(space)` for each one. Only someone who may update the space's row can
+   do this. For other spaces, ask a member who may. Until the key has changed and members' devices
+   have received the new one, writes can still use the old key: see
+   [Encryption limits](/docs/e2ee/limits#members-and-keys).
+
+The device can still read what it already has. Have your app clear what's on the screen when the
+session ends. For device accounts, ending the session doesn't help, because anyone with the
+account's secret can sign in again:
+[move to a new account](/docs/e2ee/devices-and-recovery#device-accounts) instead.
+
 A device can ask to be removed with `devices.requestRemoval()`. Another active device of the
 account completes the removal when it is next online. An account's only device can't leave. The
 call fails with `no-other-device`.
@@ -224,6 +279,13 @@ call fails with `no-other-device`.
 Signing out of a browser keeps the saved keys, so the next sign-in there can read at once. On a
 shared computer, open the client with `clearOnSignOut: true`. Sign-out then wipes the account's
 local data and its saved keys. When the user signs in again, the browser is a new device.
+
+If this browser holds the only key of a space, signing out this way deletes that key, and nobody
+can read or use the space's encrypted data again. Before signing out, wait for the space's first
+encrypted write with `wait({ tier: "global" })`. It resolves once the key has been sent to the
+space's members. It rejects with `KeyDeliveryPendingError` if one of them can't be sent it yet;
+don't sign out then. In a space with no other members it resolves too, but nobody else has the
+key. [Set up recovery](/docs/e2ee/devices-and-recovery#set-up-recovery) or a second device first.
 
 ## Reset an account
 

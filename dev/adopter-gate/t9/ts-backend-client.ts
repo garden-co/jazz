@@ -50,8 +50,8 @@ const tShow: any = await trusted.db
 check("trusted writes (system identity) a show for A", !!(tShow.value?.id ?? tShow.id));
 check("trusted reads all shows", (await trusted.db.all(app.shows, { tier: "remote" })).length >= 1);
 const { client: tc } = trusted.getSnapshot();
-const asA = await tc.forUser("user-a"),
-  asB = await tc.forUser("user-b");
+const asA = await tc.forUser({ userId: "user-a" }),
+  asB = await tc.forUser({ userId: "user-b" });
 const aShow: any = await asA
   .insert(app.shows, { name: "A private", venue: "v", date: "d", doors: "d", chiefAccount: aAcc })
   .wait({ tier: "global" });
@@ -104,7 +104,7 @@ check(
 );
 let threw = false;
 try {
-  await scoped.getSnapshot().client.forUser("user-a");
+  await scoped.getSnapshot().client.forUser({ userId: "user-a" });
 } catch {
   threw = true;
 }

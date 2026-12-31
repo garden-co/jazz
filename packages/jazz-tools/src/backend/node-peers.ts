@@ -21,18 +21,6 @@ export async function importNodePeer(peer: NodePeer): Promise<unknown> {
       } catch (error) {
         throw peerError(error);
       }
-    case "@vercel/functions/oidc":
-      try {
-        return await import(/* @vite-ignore */ "@vercel/functions/oidc");
-      } catch (error) {
-        throw peerError(error);
-      }
-    case "@vercel/sandbox":
-      try {
-        return await import(/* @vite-ignore */ "@vercel/sandbox");
-      } catch (error) {
-        throw peerError(error);
-      }
   }
 }
 

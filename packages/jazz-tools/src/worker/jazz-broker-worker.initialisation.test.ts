@@ -22,6 +22,7 @@ import {
   isAuthorityChangedError,
 } from "../runtime/authority-changed-error.js";
 import {
+  BROWSER_STORE_HELD_BY_ANOTHER_BUILD,
   BROWSER_STORE_HELD_BY_ANOTHER_SIGN_IN,
   deserializeBrowserRelayError,
   type BrowserRelayError,
@@ -164,6 +165,7 @@ const mocks = vi.hoisted(() => {
           updateAuth: vi.fn(async () => undefined),
           assertCredentialKeepsPrincipal: vi.fn(),
           waitForUpstreamServerConnection: vi.fn(async () => undefined),
+          admitSiblingBuild: vi.fn(),
         };
         runtimes.push(runtime);
         return runtime;
@@ -2512,6 +2514,70 @@ describe("broker worker context initialization", () => {
     }
   });
 
+  describe("tabs of builds that differ only in indexes", () => {
+    const tasks = (extra: Record<string, unknown> = {}) =>
+      ({
+        tasks: {
+          columns: [{ name: "owner", column_type: { type: "Text" }, nullable: false }],
+          ...extra,
+        },
+      }) as unknown as BrowserWorkerInitOptions["schema"];
+    // Both builds' fingerprints carry the same index-free schema key.
+    const fingerprint = JSON.stringify({ schemaHash: "index-free", dbName: "siblings" });
+    const build = (schema: BrowserWorkerInitOptions["schema"], migrations?: unknown) =>
+      ({
+        ...options("siblings"),
+        schema,
+        ...(migrations ? { migrations } : {}),
+      }) as BrowserWorkerInitOptions;
+
+    it("share the store once it admits the joining build's schema beside its own", async () => {
+      const older = await connect(build(tasks()), "older-tab", fingerprint);
+      expect(older.outcome.type).toBe("runtime-ready");
+      const runtime = mocks.runtimes[0]!;
+      expect(runtime.admitSiblingBuild).not.toHaveBeenCalled();
+
+      const lineage = { schemas: [], migrations: [] };
+      const newerSchema = tasks({ composite_indexes: [["owner"]] });
+      const newer = await connect(build(newerSchema, lineage), "newer-tab", fingerprint);
+      expect(newer.outcome.type).toBe("runtime-ready");
+      expect(runtime.admitSiblingBuild).toHaveBeenCalledExactlyOnceWith(newerSchema, lineage);
+      expect(mocks.runtimes).toHaveLength(1);
+
+      // Another tab of either build joins without admitting anything again.
+      const again = await connect(
+        build(tasks({ composite_indexes: [["owner"]] })),
+        "third",
+        fingerprint,
+      );
+      const same = await connect(build(tasks()), "fourth", fingerprint);
+      expect([again.outcome.type, same.outcome.type]).toEqual(["runtime-ready", "runtime-ready"]);
+      expect(runtime.admitSiblingBuild).toHaveBeenCalledOnce();
+    });
+
+    it("wait as another build when the store refuses the joining build", async () => {
+      const older = await connect(build(tasks()), "older-tab", fingerprint);
+      expect(older.outcome.type).toBe("runtime-ready");
+      mocks.runtimes[0]!.admitSiblingBuild!.mockImplementationOnce(() => {
+        throw new Error("another build shares this store only through an empty lens");
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      try {
+        const newer = await connect(
+          build(tasks({ composite_indexes: [["owner"]] })),
+          "newer-tab",
+          fingerprint,
+        );
+        expect(newer.outcome).toMatchObject({
+          type: "runtime-error",
+          error: { message: BROWSER_STORE_HELD_BY_ANOTHER_BUILD },
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+  });
+
   it("holds a tab's admission until it attaches, as a connect in flight, and lets go when it cancels", async () => {
     const initOptions = options("held-until-attached");
     const fingerprint = (authClass: string) =>
@@ -2987,6 +3053,78 @@ describe("broker worker context initialization", () => {
     expect(mocks.runtimes[0]?.acceptPeer).toHaveBeenCalledOnce();
   });
 
+  describe("a tab joining after its user's claims changed", () => {
+    const login = (dbName: string, token: string | null, role?: string) => ({
+      ...options(dbName),
+      serverUrl: "ws://server.test",
+      authJson: JSON.stringify({ jwt_token: token }),
+      sessionClaims: role ? { role } : {},
+    });
+    const init = (port: TestPort, role?: string) =>
+      followerResult(port, {
+        type: "init",
+        id: 1,
+        sessionClaims: role ? { role } : {},
+      });
+    async function joined(dbName: string) {
+      const subscriber = createAdmissionTransport();
+      const rebound = vi.spyOn(subscriber, "updateAuthenticatedClaims");
+      const first = await connect(login(dbName, "first", "reader"), "first-tab");
+      const runtime = mocks.runtimes[0]!;
+      runtime.acceptPeer.mockResolvedValueOnce(subscriber);
+      expect(await init(first.port, "reader")).not.toHaveProperty("error");
+      return { first, runtime, rebound };
+    }
+
+    it("brings them for every tab, with its login", async () => {
+      const { runtime, rebound } = await joined("joining-claims");
+      const next = await connect(login("joining-claims", "next", "writer"), "next-tab");
+      expect(await init(next.port, "writer")).not.toHaveProperty("error");
+      expect(runtime.updateAuth).toHaveBeenCalledExactlyOnceWith('{"jwt_token":"next"}');
+      expect(rebound).toHaveBeenCalledExactlyOnceWith({ role: "writer" });
+      expect(runtime.acceptPeer.mock.lastCall?.[0]).toEqual({ role: "writer" });
+    });
+
+    it("joins while the server can't be reached", async () => {
+      const { runtime } = await joined("joining-claims-offline");
+      runtime.waitForUpstreamServerConnection.mockImplementation(() => new Promise(() => {}));
+      const next = await connect(login("joining-claims-offline", "next", "writer"), "next-tab");
+      expect(await init(next.port, "writer")).not.toHaveProperty("error");
+    });
+
+    it("puts its login and claims in place together when another tab updated in between", async () => {
+      const { first, runtime, rebound } = await joined("joining-claims-race");
+      const next = await connect(login("joining-claims-race", "next", "writer"), "next-tab");
+      first.port.emitMessage({
+        type: "update-auth",
+        authJson: '{"jwt_token":"renewed"}',
+        sessionClaims: { role: "owner" },
+      });
+      expect(await init(next.port, "writer")).not.toHaveProperty("error");
+      expect(runtime.updateAuth.mock.calls).toEqual([
+        ['{"jwt_token":"next"}'],
+        ['{"jwt_token":"renewed"}'],
+        ['{"jwt_token":"next"}'],
+      ]);
+      expect(rebound.mock.calls).toEqual([[{ role: "owner" }], [{ role: "writer" }]]);
+      expect(runtime.acceptPeer.mock.lastCall?.[0]).toEqual({ role: "writer" });
+    });
+
+    it("changes nothing for the other tabs without a login of its own, or with another user's", async () => {
+      const { runtime, rebound } = await joined("joining-claims-refused");
+      const without = await connect(login("joining-claims-refused", null), "no-login-tab");
+      expect(await init(without.port)).toHaveProperty("error");
+      runtime.assertCredentialKeepsPrincipal.mockImplementationOnce(() => {
+        throw new Error("another principal");
+      });
+      const other = await connect(login("joining-claims-refused", "other", "admin"), "other-tab");
+      expect(other.outcome).toMatchObject({ type: "runtime-error" });
+      expect(runtime.updateAuth).not.toHaveBeenCalled();
+      expect(rebound).not.toHaveBeenCalled();
+      expect(runtime.acceptPeer).toHaveBeenCalledOnce();
+    });
+  });
+
   it("admits each tab as its own replica's author, so the runtime can refuse another user's", async () => {
     const initOptions = options("tab-author-admission");
     const first = await connect(initOptions, "first-tab");
@@ -3281,6 +3419,42 @@ describe("broker worker context initialization", () => {
     late.port.emitMessage({ type: "init", id: 1, sessionClaims: {} });
     expect(await offline).toMatchObject({ explicitlyDisconnected: true });
     await initialized;
+  });
+
+  it("lets a tab that was offline before it joined repeat that only until a tab has chosen", async () => {
+    const initOptions = { ...options("repeated-offline"), serverUrl: "ws://server.test" };
+    const alice = await connect(initOptions, "alice-tab");
+    await initializeFollower(alice.port, 1);
+    const runtime = mocks.runtimes[0]!;
+    const state = (port: typeof alice.port) =>
+      port.waitForEvent((event) => event.type === "transport-state");
+    const done = (port: typeof alice.port, id: number) =>
+      port.waitForEvent((event) => event.type === "result" && event.id === id);
+
+    // Nobody has chosen on this worker yet: the repeated call counts.
+    alice.port.emitMessage({ type: "disconnect", id: 2, repeat: true });
+    expect(await state(alice.port)).toMatchObject({ explicitlyDisconnected: true });
+    await done(alice.port, 2);
+    alice.port.emitMessage({ type: "reconnect", id: 3, authJson: TAB_AUTH, sessionClaims: {} });
+    expect(await state(alice.port)).toMatchObject({ explicitlyDisconnected: false });
+    await done(alice.port, 3);
+
+    // Bob joins, and hears that the store is online again before he can ask.
+    const bob = await connect(initOptions, "bob-tab");
+    const told = state(bob.port);
+    await initializeFollower(bob.port, 1);
+    expect(await told).toMatchObject({ explicitlyDisconnected: false });
+    runtime.disconnect.mockClear();
+    bob.port.emitMessage({ type: "disconnect", id: 2, repeat: true });
+    expect(await state(bob.port)).toMatchObject({ explicitlyDisconnected: false });
+    await done(bob.port, 2);
+    expect(runtime.disconnect).not.toHaveBeenCalled();
+
+    // What he asks for now counts.
+    bob.port.emitMessage({ type: "disconnect", id: 3 });
+    expect(await state(alice.port)).toMatchObject({ explicitlyDisconnected: true });
+    await done(bob.port, 3);
+    expect(runtime.disconnect).toHaveBeenCalledOnce();
   });
 
   // A runtime's link callbacks, and its link state as the worker reads it.

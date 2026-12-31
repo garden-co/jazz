@@ -21,6 +21,27 @@ pub enum ClientError {
     /// something this runtime cannot do; names what.
     #[error("{0}")]
     Unsupported(String),
+    /// The server showed a chain of a space that does not start with the
+    /// prefix this device verified (§3.3, "Forks"): reported as
+    /// `chain-fork`, and that space's read is refused. Only that space:
+    /// the device's account stays verified.
+    #[error(
+        "the server shows a key history of this space that does not start with the one this device verified"
+    )]
+    ChainFork,
+    /// A full replay of a space left out a version this device recorded,
+    /// accepted at or before the read's cut (§3.3, "Forks"): reported as
+    /// `stale-state`, and that space's read is refused. Only that space:
+    /// the device's account stays verified.
+    #[error("the server left out a version of this space's key history that this device verified")]
+    ChainWithheld,
+    /// A full replay of a space does not start with the prefix this device
+    /// verified, but the authority did not answer every read it stands on,
+    /// so the difference may come from a row they leave out (§3.3,
+    /// "Forks"): nothing of it is used and no fork is reported. Only that
+    /// space's read is refused; the next acquisition reads again.
+    #[error("this space's key history could not be confirmed against the one this device verified")]
+    ChainUnconfirmed,
     /// The application's encryption settings are malformed.
     #[error("invalid encryption settings: {0}")]
     Settings(String),
@@ -65,6 +86,11 @@ pub enum ClientError {
     /// its keys for spaces cannot be acquired or made without it.
     #[error("the account is not verified on this device: verify it first")]
     NoAccount,
+    /// This device had verified its account, and a read since was refused
+    /// with this error, so the account is checked again. As
+    /// [`Self::NoAccount`] until then.
+    #[error("the account is being checked again because a read failed: {0}")]
+    AccountDropped(#[source] Box<ClientError>),
     /// A rotation made before a write ran past the write's deadline before
     /// it was published: nothing was written, and the space still needs
     /// rotation. Unlike a space with no key to rotate, which is no failure.
@@ -137,8 +163,10 @@ impl ClientError {
             ClientError::ApprovalCodeMismatch => "approval-code-mismatch",
             ClientError::Store(_) => "store",
             ClientError::Closed => "closed",
-            ClientError::NoAccount => "no-account",
+            ClientError::NoAccount | ClientError::AccountDropped(_) => "no-account",
             ClientError::RotationTimedOut => "rotation-timed-out",
+            ClientError::ChainFork => "chain-fork",
+            ClientError::ChainWithheld | ClientError::ChainUnconfirmed => "stale-state",
             ClientError::Unsupported(_) => "unsupported",
             ClientError::Database(_) => "database",
             // The protocol's own code when it has one (`recovery-root-mismatch`,

@@ -41,7 +41,7 @@ impl SchemaHash {
     }
 
     pub fn to_hex(&self) -> String {
-        ::hex::encode(self.0)
+        hex::encode(self.0)
     }
 
     /// Convert to an ObjectId for storage in the catalogue.
@@ -55,6 +55,10 @@ impl SchemaHash {
     /// Compute hash for a complete schema (HashMap<TableName, TableSchema>).
     pub fn compute(schema: &Schema) -> Self {
         let mut hasher = jazz_types::sha256::Hasher::new();
+
+        hasher.update(&crate::schema::sharding_prefix(schema.iter().filter_map(
+            |(name, table)| Some((name.as_str(), table.sharding.as_ref()?)),
+        )));
 
         // Sort tables by name for deterministic ordering
         let mut table_names: Vec<_> = schema.keys().collect();
@@ -124,7 +128,12 @@ impl Serialize for SchemaHash {
 impl<'de> Deserialize<'de> for SchemaHash {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        let bytes = hex::decode(&s).map_err(serde::de::Error::custom)?;
+        let bytes = hex::decode(&s).map_err(|error| {
+            serde::de::Error::custom(match error {
+                hex::FromHexError::OddLength => "hex string must have even length",
+                _ => "invalid hex character",
+            })
+        })?;
         if bytes.len() != 32 {
             return Err(serde::de::Error::custom("SchemaHash must be 32 bytes"));
         }
@@ -135,7 +144,10 @@ impl<'de> Deserialize<'de> for SchemaHash {
 }
 
 /// Hash a RowDescriptor into a hasher, preserving declared column order.
-pub fn hash_row_descriptor(hasher: &mut jazz_types::sha256::Hasher, descriptor: &RowDescriptor) {
+pub(super) fn hash_row_descriptor(
+    hasher: &mut jazz_types::sha256::Hasher,
+    descriptor: &RowDescriptor,
+) {
     for col in &descriptor.columns {
         hash_column_descriptor(hasher, col);
     }
@@ -356,22 +368,5 @@ fn hash_column_type(hasher: &mut jazz_types::sha256::Hasher, col_type: &ColumnTy
             hasher.update(&[8]);
             hash_row_descriptor(hasher, desc);
         }
-    }
-}
-
-/// Simple hex encoding/decoding (avoiding external crate).
-pub mod hex {
-    pub fn encode(bytes: &[u8]) -> String {
-        bytes.iter().map(|b| format!("{:02x}", b)).collect()
-    }
-
-    pub fn decode(s: &str) -> Result<Vec<u8>, &'static str> {
-        if !s.len().is_multiple_of(2) {
-            return Err("hex string must have even length");
-        }
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "invalid hex character"))
-            .collect()
     }
 }

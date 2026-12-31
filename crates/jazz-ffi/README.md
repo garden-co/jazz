@@ -34,11 +34,17 @@ overrides. CI runs [`dev/gates/jazz-ffi.sh`](../../dev/gates/jazz-ffi.sh) in
 the `rust-workspace` partition. It links `libjazz_ffi.a` into
 [`tests/c/jazz_ffi_test.c`](tests/c/jazz_ffi_test.c) and runs it, writes both
 languages' sources to `target/jazz-ffi-bindings`, and uploads them as the
-`jazz-ffi-bindings` artifact. The `test-jazz-ffi-bindings` job runs
+`uniffi-bindings` artifact. The `test-jazz-ffi-bindings` job runs
 [`dev/gates/jazz-ffi-compile-bindings.sh`](../../dev/gates/jazz-ffi-compile-bindings.sh),
 which compiles the generated Kotlin (with JNA) and Swift sources together
 with small smoke programs ([`tests/kotlin`](tests/kotlin),
 [`tests/swift`](tests/swift)) and runs them against the library.
+
+To run a binding's historical-read tests against a real server, set
+`JAZZ_AS_OF_TEST_RUNNER` to an executable that runs the package's tests, then
+run `cargo test -p jazz-ffi --test as_of`. The Rust test launches the
+executable with `JAZZ_AS_OF_TEST_FIXTURE` set while its server is running.
+Point the package's test command at the FFI library from the same build.
 
 ## Config
 
@@ -115,6 +121,14 @@ rejected, lastError, synced}`). Anonymous users are not supported (as in TS).
 
 Without `auth`, it opens as a local client. `appId` is required for
 `"persistent"` storage.
+
+`appId` is your backend's app id: the `appId` given to `remote()`, or
+`jazz.appId` for a store that keeps its own (`sqlite()`, `vercel()`); a
+`memory()` store's id changes on every start, so native clients can't use
+it. A native client doesn't learn it from the endpoint as a browser does
+([#6692](https://github.com/garden-co/jazz/issues/6692)), so an id derived
+from the endpoint URL doesn't match a TypeScript backend: device accounts'
+key publish and links are refused.
 
 ## Sessions (TS's `JazzSession`)
 
@@ -234,8 +248,10 @@ another thread.
   `{"transaction", "message", "code", "reason", "denied", "serializable"}`,
   where `code` and `reason` are TS's `MutationErrorEvent`'s (`code`:
   `permission_denied`, `serialization_conflict`, `transaction_conflict`,
-  `client_clock_too_far_ahead` or `write_rejected`). Refusals from
-  before the first watch come first.
+  `client_clock_too_far_ahead`, `outcome_unknown` or `write_rejected`).
+  Refusals from before the first watch come first. With `outcome_unknown` the
+  server may have applied the write already: read the row before writing it
+  again.
 - `transfers()` / `"transfers"`: the uploads of large values under way,
   and the few that finished last, then the watched downloads, as
   `[{"direction": "upload", "transaction", "totalBytes", "doneBytes",
@@ -280,17 +296,31 @@ Values are plain JSON, typed by the schema:
 | array              | JSON array                                     |
 | optional           | `null`                                         |
 
-A float that isn't finite (NaN, ±infinity) reads as `null`; JSON can't
-write one. Text-merge
+A finite float reads back as the same float, so a row's value filters and
+pages exactly. One that isn't finite (NaN, ±infinity) reads as `null`; JSON
+can't write one. Text-merge
 columns (`merge: "text"`) take plain string writes.
 
 - **Query:** `{ "table", "where": [{ "column", "op", "value"? }], "orderBy":
   [{ "column", "direction" }], "limit", "offset", "cursor"? }`. The `where` entries are
   ANDed. Ops: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains` (string or
-  array column), `in`, `notIn`, `isNull` (`"value": false` means "is not
-  null"), `isNotNull`; `eq`/`ne` with `null` test for null. They mean what
-  TS's `where` means (`jazz::query::where_condition`). Columns also include
+  array column), `startsWith`, `endsWith` (string column; byte-wise and
+  case-sensitive; a server too old for them refuses the read), `in`,
+  `notIn`, `isNull` (`"value": false` means "is not null"), `isNotNull`;
+  `eq`/`ne` with `null` test for null. An entry may also be an OR group,
+  `{ "or": [[…], […]] }`: each alternative is a `where` list of its own, and
+  the group holds when any alternative does. They mean what TS's `where`
+  means (`jazz::query::where_condition`). Columns also include
   `id`, `$createdAt` and `$updatedAt`.
+- **Authors:** `$createdBy.account` and `$updatedBy.account` (and
+  `$deletedBy.account` with `includeDeleted`) are the author's account id,
+  a UUID string. They take `eq`, `ne`, `in`, `notIn` and null tests, and sort.
+  `$createdBy.identity` (and the others) is the exact login, an
+  `{"issuer", "subject"}` object. It takes `eq`, `ne` and null tests, and
+  doesn't sort. A row written before a device linked to the app's sign-in
+  has the same account as one written after, but a different identity.
+  Conditions on a whole author (`$createdBy`) aren't supported yet, and a
+  whole author doesn't sort.
 - **Include:** `"include": [{ "relation": "<name>", "required"?: bool,
   "query"?: { "where", "orderBy", "limit", "select", "include" } }]`, at the
   root or nested in an include's `query`, which has no `table` and no
@@ -508,6 +538,7 @@ Use `encryption_call(op, args_json)` for the runtime operations below. In C, pas
 | `remove`, `requestRemoval`, `completeRemovals`                                            | Remove a device or process removal requests.                                                                                                                                |
 | `recoveryCreate`, `recoveryRegister`, `recoveryRestore`, `recoveryRetire`, `recoveryList` | Manage recovery. Register and restore accept a 24-word `phrase` or a 64-character hexadecimal `secret`.                                                                     |
 | `keysDeliver`, `keysRotate`, `keysRecoverRotation`                                        | Deliver keys or rotate a space's key.                                                                                                                                       |
+| `waitingWrites`, `discardWaitingWrite`                                                    | List the writes this device keeps until a space's key is settled, or take back the one with the given `id`. Discarding returns `false` if it no longer waits.               |
 | `spaceRow`                                                                                | Resolve the address of a space. Pass its `table` and row `id`, then use the returned `scopeId` and `identifier` in the member row.                                          |
 | `prepareSpace`, `retryWithCurrentKey`                                                     | Prepare a space for a write or retry the write with the current key.                                                                                                        |
 | `retryWrite`                                                                              | Wait for the refused write’s space. Returns `"retry"`, `"last"` (one attempt with the current key), or `"stop"`.                                                            |

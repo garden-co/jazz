@@ -1,12 +1,11 @@
-//! Encrypted text columns through the Rust client, with the
-//! `e2ee-text-merge` gate on (E2EE protocol §5.7): two devices edit the same
-//! encrypted `"merge": "text"` cell at once, one of them offline, and both
+//! Encrypted text columns through the Rust client (E2EE protocol §5.7):
+//! two devices edit the same encrypted `"merge": "text"` cell at once, one of them offline, and both
 //! read the merge a plaintext app would show. The writer saves it (its
 //! metrics say so), and `edit_text` edits the merged value.
 //!
 //! The app's Jazz endpoint is the stand-in in `relay/`; the core is an
-//! in-process `JazzServer`, built with the same gate.
-#![cfg(all(feature = "e2ee-client", feature = "e2ee-text-merge"))]
+//! in-process `JazzServer`.
+#![cfg(feature = "e2ee-client")]
 
 #[path = "relay/encrypted_app.rs"]
 mod encrypted_app;
@@ -67,7 +66,7 @@ async fn device(app: &App, file: &[u8]) -> Jazz {
         .encryption(EncryptionConfig::store(|| Rc::new(MemoryStore::new())));
     let jazz = Jazz::open(AppFiles::new(file.to_vec(), None), config)
         .await
-        .expect("a gated build opens an app with an encrypted text column");
+        .expect("a build opens an app with an encrypted text column");
     assert_eq!(
         jazz.encryption()
             .ready(Duration::from_secs(30))
@@ -238,11 +237,6 @@ async fn concurrent_edits_of_an_encrypted_text_column_merge_as_plaintext() {
         .unwrap();
     let task = add_task(&alice, project, BASE).await;
     body_becomes(&bob, task, BASE).await;
-    // Bob writes the space once while online, as a device that has been
-    // editing has: a device checks a space's key before its first write to
-    // it, which it can't do offline.
-    add_task(&bob, project, "").await;
-
     bob.disconnect().await.unwrap();
     edit_body(&alice, task, BASE, ALICE, true).await;
     edit_body(&bob, task, BASE, BOB, false).await;

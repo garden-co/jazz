@@ -90,8 +90,9 @@ impl std::ops::Deref for ControlledSession<'_> {
 /// or once `timeout_ms` passed since it was made. A binding makes one per
 /// suspending call and cancels it when its coroutine or task is cancelled.
 /// A call it ends fails `Interrupted`, with `queued` when the call
-/// committed a write locally (which may still apply); a call made once it
-/// ended does nothing.
+/// committed a write locally (which may still apply) or staged one in a
+/// transaction (which applies if that commits); a call made once it ended
+/// does nothing.
 #[derive(uniffi::Object)]
 pub struct CallControl(jazz_app_support::CallControl);
 
@@ -320,6 +321,28 @@ impl JazzHandle {
             self.core()
                 .all(&query_json, &self.core().surface(read_opts(&tier))?),
         )
+    }
+
+    /// Reads the query on the server as of Unix milliseconds. Returns JSON with
+    /// `rows` and the answered time in `asOf`.
+    pub fn all_as_of(&self, query_json: String, as_of_ms: u64) -> Result<String> {
+        self.core().surface(self.core().read_as_of(
+            &query_json,
+            as_of_ms,
+            &Default::default(),
+            false,
+        ))
+    }
+
+    /// Reads the first matching row on the server as of Unix milliseconds.
+    /// Returns JSON with `row` (null when absent) and the answered time in `asOf`.
+    pub fn one_as_of(&self, query_json: String, as_of_ms: u64) -> Result<String> {
+        self.core().surface(self.core().read_as_of(
+            &query_json,
+            as_of_ms,
+            &Default::default(),
+            true,
+        ))
     }
 
     /// The first row the query matches.

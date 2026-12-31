@@ -326,21 +326,26 @@ async fn history_subscription_reacts_to_permission_dependencies() {
                 if visible {
                     // Current permission can reveal retained versions before
                     // the restoring mutation itself becomes accepted history.
+                    // Under the default history rule (SPEC 7.6) the version
+                    // written while the task was hidden stays hidden: it was
+                    // never readable while it was current.
                     let mut delta = delta;
-                    while delta.added.len() < 3 {
+                    while delta.added.len() < 2 {
                         let more = next(&mut stream).await;
                         assert!(more.removed.is_empty() && more.updated.is_empty());
                         delta.added.extend(more.added);
                     }
                     assert_eq!(
                         delta.added.len(),
-                        3,
-                        "current permission reveals every content version"
+                        2,
+                        "current permission reveals the versions readable at the time"
                     );
                     assert_eq!(delta.added[0].id, first);
-                    assert_eq!(
-                        delta.added[1].row.get("visible"),
-                        Some(&Value::Boolean(false))
+                    assert!(
+                        delta
+                            .added
+                            .iter()
+                            .all(|added| added.row.get("visible") == Some(&Value::Boolean(true)))
                     );
                     assert!(delta.removed.is_empty());
                 } else {
@@ -353,7 +358,7 @@ async fn history_subscription_reacts_to_permission_dependencies() {
                         .await
                         .unwrap()
                         .len(),
-                    if visible { 3 } else { 0 }
+                    if visible { 2 } else { 0 }
                 );
             }
             bob.shutdown().await.unwrap();

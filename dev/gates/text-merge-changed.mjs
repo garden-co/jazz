@@ -14,7 +14,7 @@ import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 /** The paths whose change can alter the merge's results or the corpus check. */
-export const TEXT_MERGE_PATHS = Object.freeze([
+const TEXT_MERGE_PATHS = Object.freeze([
   /^crates\/jazz-text\//,
   /^rust-toolchain\.toml$/,
   /^Cargo\.lock$/,
@@ -32,10 +32,10 @@ export function touchesTextMerge(files) {
   return files.some((file) => TEXT_MERGE_PATHS.some((path) => path.test(file)));
 }
 
-/** The changed files of HEAD against its merge base with origin/main. */
-function changedFiles() {
+/** The changed files of HEAD against `base`, by default its merge base with origin/main. */
+export function changedFiles(base) {
   const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
-  const base = git("merge-base", "HEAD", "origin/main");
+  base ??= git("merge-base", "HEAD", "origin/main");
   if (!base) throw new Error("no merge base with origin/main");
   return git("diff", "--name-only", base, "HEAD").split("\n").filter(Boolean);
 }

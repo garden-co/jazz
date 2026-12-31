@@ -6,6 +6,7 @@
 //! writes and reads must still find each stored column's type.
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
@@ -13,10 +14,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 
-use jazz::db::{
-    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, SyncMessage, Transport,
-    TransportError, block_on,
-};
+use jazz::db::{Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
 use jazz::query::Query;
@@ -106,22 +104,6 @@ fn replica(node: u8) -> Db {
     .unwrap();
     db.track_upstream_rejections();
     db
-}
-
-struct Pipe {
-    out: Rc<RefCell<VecDeque<SyncMessage>>>,
-    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
 }
 
 /// `client` connected to `server`, which serves it as SYSTEM.
@@ -397,4 +379,77 @@ fn a_replica_opened_without_the_apps_migrations_is_refused_by_name() {
         shipped.upstream_refusal(&mirrored).is_none(),
         "a replica with the app's migrations mirrors the catalogue"
     );
+}
+
+/// v2 with a single-column index, which is outside the version id.
+fn v2_indexed() -> JazzSchema {
+    let indexed = compile_schema(
+        &SchemaBuilder::new()
+            .table(parents(|t| {
+                t.nullable_column("rank", ColumnType::BigInt)
+                    .index_only(["title"])
+            }))
+            .table(
+                TableSchemaBuilder::new("children")
+                    .column("parentId", ColumnType::Uuid)
+                    .column("name", ColumnType::Text)
+                    .column("size", ColumnType::BigInt)
+                    .column("kind", kind())
+                    .nullable_column("done", ColumnType::Boolean)
+                    .policies(allow_all_policies()),
+            )
+            .build(),
+    );
+    assert_eq!(indexed.version_id(), v2().version_id());
+    indexed
+}
+
+/// `generate` records a single-column index as an entry of its own, joined
+/// by an empty step. Both ends are one version, so the step leads from the
+/// version to itself. A deployment skips it, and so must a replica: taken
+/// as a step it left no path from v1, and the replica named v2 as the app's
+/// first version, which the authority's catalogue then refused.
+///
+/// ```text
+/// v1 ──lens──► v2 ──empty──► v2 + index   (one version id)
+/// ```
+#[test]
+fn a_replica_skips_the_step_an_index_only_change_adds() {
+    let authority = block_on(Db::open_history_complete(
+        config(v2(), 0).with_migrations(vec![v1()], vec![v1_to_v2()]),
+    ))
+    .unwrap();
+    jazz::db::block_on(authority.set_authority()).unwrap();
+    insert_parent(&authority, 1, 1);
+
+    let version = v2().version_id();
+    let to_itself = MigrationLens::new(version, version, Vec::new()).unwrap();
+    // A replica new to the app, and one whose file admitted v1 before.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica.sqlite");
+    drop(block_on(Db::open_at(config(v1(), 8), &path, FileOptions::default())).unwrap());
+    let shipped = |node| {
+        config(v2_indexed(), node)
+            .with_migrations(vec![v1(), v2()], vec![v1_to_v2(), to_itself.clone()])
+    };
+    let fresh = block_on(Db::open(shipped(7))).unwrap();
+    let upgraded = block_on(Db::open_at(shipped(8), &path, FileOptions::default())).unwrap();
+
+    for (replica, n) in [(&fresh, 2), (&upgraded, 3)] {
+        replica.track_upstream_rejections();
+        let upstream = link(replica, &authority);
+        pump(&authority, &[replica]);
+        assert!(
+            replica.upstream_refusal(&upstream).is_none(),
+            "{:?}",
+            replica.upstream_refusal(&upstream)
+        );
+        insert_child(replica, n, "from a replica");
+        pump(&authority, &[replica]);
+        assert_eq!(
+            rows(&authority, "children", CHILD).len(),
+            usize::from(n) - 1,
+            "the authority takes the replica's write"
+        );
+    }
 }

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread::{JoinHandle, ThreadId};
 
 use futures_executor::block_on;
+use jazz_app_support::jazz::db::{AsOf, ReadOpts, shard::hlc_ms};
 use jazz_app_support::jazz::tools::{
     DurabilityTier, JazzClient, JazzTransaction, ReadTier, Schema, SubscriptionStreamItem,
     TableSchema, Value,
@@ -290,7 +291,9 @@ fn forgetting(count: usize) {
     }
 }
 
-/// The client a call runs with: the transaction's, or the app's.
+/// The client a call runs with: the transaction's, or the app's. `client`
+/// is the call's own, whose limit and cancel hold in a transaction too: the
+/// transaction's was made by `txBegin`, and has only that call's.
 fn client_for(client: JazzClient, tx: Option<u64>) -> jazz_app_support::Result<JazzClient> {
     let Some(tx) = tx else {
         return Ok(client);
@@ -300,12 +303,15 @@ fn client_for(client: JazzClient, tx: Option<u64>) -> jazz_app_support::Result<J
         let (transaction, _) = transactions.0.get(&tx).ok_or_else(|| {
             jazz_app_support::Error::Config(format!("transaction {tx} is not open"))
         })?;
-        Ok(transaction.client().clone())
+        Ok(transaction.client().clone().ending_waits_as(&client))
     })
 }
 
-/// Records that a write inside `tx` succeeded, so its commit commits.
+/// Records that a write succeeded, before anything the call still waits for:
+/// cut short from here on, the call is `queued`, also when the write is only
+/// staged in `tx`, whose commit then commits it.
 fn mark_wrote(tx: Option<u64>) {
+    jazz_app_support::note_committed();
     if let Some(tx) = tx {
         TRANSACTIONS.with(|transactions| {
             if let Some((_, wrote)) = transactions.borrow_mut().0.get_mut(&tx) {
@@ -655,15 +661,97 @@ impl Core {
             .map(|account| account.0.to_string()))
     }
 
+    fn read_query_json(query_json: &str) -> Result<Json> {
+        let query = convert::parse(query_json, "the query")?;
+        if query.get("asOf").is_some() {
+            return Err(refused(
+                "asOf is not a query option: use allAsOf or oneAsOf to read the past",
+            ));
+        }
+        Ok(query)
+    }
+
+    pub fn read_as_of(&self, query_json: &str, ms: u64, opts: &Opts, one: bool) -> Result<String> {
+        let jazz = self.open_jazz()?;
+        if opts.tx.is_some() {
+            return Err(refused(
+                "Reading as of a past time inside a transaction is not supported: a transaction reads its own snapshot",
+            ));
+        }
+        if !self.has_server || opts.read_tier == Some(ReadTier::LocalOnly) {
+            return Err(refused(
+                "query (historical_read_requires_server): a read as of a past time needs the server",
+            ));
+        }
+        let parsed = Self::read_query_json(query_json)?;
+        // These shapes have no lowering in the binding's query language.
+        let has = |key| parsed.get(key).is_some_and(|value| !value.is_null());
+        let unsupported_shape = if has("flatJoin") || has("flat_join") {
+            Some("a flat join")
+        } else if has("aggregate") {
+            Some("an aggregate")
+        } else {
+            None
+        };
+        if let Some(shape) = unsupported_shape {
+            let table = parsed
+                .get("table")
+                .and_then(Json::as_str)
+                .unwrap_or_default();
+            return Err(refused(format!(
+                "query (query): Reading `{table}` through {shape} as of a time on a client is not supported yet \
+                 (https://github.com/garden-co/jazz/issues/6702)"
+            )));
+        }
+
+        let lowered = if crate::relational::is_relational(&parsed) {
+            let parsed = if one {
+                crate::relational::with_limit(&parsed, 1)
+            } else {
+                parsed
+            };
+            crate::relational::lower(&self.schema, &self.relations, &parsed)?
+        } else {
+            let (_, mut query, shape) = convert::query(&self.schema, &self.relations, &parsed)?;
+            if one {
+                query.limit = Some(query.limit.map_or(1, |limit| limit.min(1)));
+            }
+            crate::relational::Lowered {
+                query,
+                shape,
+                reads_deleted: false,
+                history: false,
+            }
+        };
+        let mut read = ReadOpts::for_read_tier(ReadTier::Remote);
+        read.as_of = Some(AsOf::Time(ms));
+        read.read_view.include_deleted = lowered.reads_deleted;
+        let query = lowered.query.clone();
+        let (rows, at) = self.wait(jazz.with_client(move |client| async move {
+            Ok(client.query_as_of(query, read).await?)
+        }))?;
+        let rows = rows
+            .into_iter()
+            .map(|row| crate::relational::row(&lowered, row))
+            .collect::<Result<Vec<_>>>()?;
+        let as_of = ms.min(hlc_ms(at));
+        Ok(if one {
+            serde_json::json!({ "row": rows.into_iter().next(), "asOf": as_of })
+        } else {
+            serde_json::json!({ "rows": rows, "asOf": as_of })
+        }
+        .to_string())
+    }
+
     pub fn all(&self, query_json: &str, opts: &Opts) -> Result<String> {
         self.ensure_open()?;
-        let rows = self.rows(&convert::parse(query_json, "the query")?, opts)?;
+        let rows = self.rows(&Self::read_query_json(query_json)?, opts)?;
         Ok(Json::Array(rows).to_string())
     }
 
     pub fn one(&self, query_json: &str, opts: &Opts) -> Result<Option<String>> {
         self.ensure_open()?;
-        let parsed = convert::parse(query_json, "the query")?;
+        let parsed = Self::read_query_json(query_json)?;
         if crate::relational::is_relational(&parsed) {
             return Ok(self
                 .relational_rows(&parsed, opts, Some(1))?
@@ -672,11 +760,7 @@ impl Core {
                 .map(|row| row.to_string()));
         }
         // Validated as given (a bad `limit` is refused), then limited to 1.
-        let (_, mut query, shape) = convert::query(
-            &self.schema,
-            &self.relations,
-            &convert::parse(query_json, "the query")?,
-        )?;
+        let (_, mut query, shape) = convert::query(&self.schema, &self.relations, &parsed)?;
         query.limit = Some(query.limit.map_or(1, |limit| limit.min(1)));
         Ok(self
             .run_query(shape, query, opts)?
@@ -929,7 +1013,9 @@ impl Core {
                     jazz_app_support::jazz::tools::JazzError::Write(message)
                         if jazz_app_support::row_not_observed(&message) =>
                     {
-                        jazz_app_support::Error::Config(format!("no {name} row {id}"))
+                        // The reason follows (such as `key-pending`, for a
+                        // space whose key this device can't use yet).
+                        jazz_app_support::Error::Config(format!("no {name} row {id} ({message})"))
                     }
                     other => other.into(),
                 })?;
@@ -968,7 +1054,7 @@ impl Core {
             return Err(unsupported("subscribing inside a transaction"));
         }
         let tier = opts.read_tier.unwrap_or(ReadTier::LocalFirst);
-        let parsed = convert::parse(query_json, "the query")?;
+        let parsed = Self::read_query_json(query_json)?;
         let (query, table, reads_deleted, history) = if crate::relational::is_relational(&parsed) {
             // A history subscription's versions share their row's id: a
             // host applies them by `$key`.

@@ -30,6 +30,7 @@ const CACHE_CAPABLE = {
   "./.github/actions/setup-build": { guard: "input", input: "restore-caches" },
   "./.github/actions/install-rust-tool": { guard: "input", input: "restore-cache" },
   "./.github/actions/apple-sccache": { guard: "input", input: "restore-cache" },
+  "./.github/actions/rn-ios-maven-mirror": { guard: "input", input: "restore-cache" },
   // A disk an untrusted ref commits is one main later mounts: the commit, not
   // the mount, is what has to be gated.
   "useblacksmith/stickydisk": { guard: "commit" },
@@ -188,11 +189,14 @@ const TRUSTED_WRITE_REFS = [
 ];
 const trustedWriteRef = (conjunct) =>
   splitTop(conjunct, "||").every((alternative) => TRUSTED_WRITE_REFS.includes(alternative));
-/** A sticky disk commits only on a push to main or release. */
+const TRUSTED_WRITE_EVENTS = ["github.event_name == 'push'", "github.event_name == 'schedule'"];
+const trustedWriteEvent = (conjunct) =>
+  splitTop(conjunct, "||").every((alternative) => TRUSTED_WRITE_EVENTS.includes(alternative));
+/** A sticky disk commits only on a push to main or release, or main's nightly. */
 export const commitGated = (value) =>
   unwrap(value) === "'false'" ||
   String(value) === "false" ||
-  guardedValue(value, ["github.event_name == 'push'", trustedWriteRef]);
+  guardedValue(value, [trustedWriteEvent, trustedWriteRef]);
 
 function guardProblem(step, { flag, cond, commitInput }) {
   const n = name(step.uses);
@@ -225,7 +229,7 @@ function guardProblem(step, { flag, cond, commitInput }) {
           : `${n}: commit: ${w.commit} is not passed through from inputs.${commitInput}`;
       return commitGated(w.commit)
         ? undefined
-        : `${n}: commit: ${w.commit} commits outside a push to main or release`;
+        : `${n}: commit: ${w.commit} commits outside a push to main or release or a schedule`;
   }
   return `${n}: unknown guard`;
 }
@@ -254,11 +258,13 @@ test("the guard reader rejects planted bypasses", () => {
     "false",
     "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}",
     "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && 'true' || 'false' }}",
+    "${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}",
   ])
     assert.ok(commitGated(ok), ok);
   for (const bad of [
     "true",
     "${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}",
+    "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'true' || 'false' }}",
     "${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/changeset-release/')) && 'true' || 'false' }}",
     "${{ github.event_name == 'push' || github.ref == 'refs/heads/main' && 'true' || 'false' }}",
   ])

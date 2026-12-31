@@ -4,6 +4,7 @@
 //! access returns).
 
 use crate::common;
+use crate::common::net::cells;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use crate::common::duplex_transport;
@@ -78,13 +79,6 @@ fn open(node: u8, author: AuthorSubject) -> Db {
 
 fn id(kind: u8, n: u8) -> RowUuid {
     RowUuid::from_bytes([kind, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
-}
-
-fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
-        .collect()
 }
 
 fn local(db: &Db, table: &str) -> Vec<RowUuid> {
@@ -781,7 +775,7 @@ fn a_backend_updates_for_its_user_through_an_inherited_parent_after_reading_the_
         id(3, 1),
         cells(&[("body", Value::String("edited".into()))]),
         jazz::db::UpdateOptions {
-            identity: jazz::db::WriteIdentity::Session(alice()),
+            identity: jazz::db::WriteIdentity::session(alice(), Default::default()),
             ..Default::default()
         },
     );

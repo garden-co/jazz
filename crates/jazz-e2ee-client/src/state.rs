@@ -101,6 +101,12 @@ pub enum Report {
     /// rotation that moves its key to them (protocol §2.13): the account
     /// carries on with classical keys, and this runtime does not try again.
     PostQuantumKeysRefused { reason: String },
+    /// The core's stage asks this account to move its key to post-quantum
+    /// keys (protocol §2.13), but the app's system policies `version` does
+    /// not allow the `rotate-keys` rotation that moves it: the app must move
+    /// to system policies `required` or later. Nothing is written; the
+    /// account keeps its classical key until then.
+    PostQuantumRotationNeedsSystemPolicies { version: u32, required: u32 },
     /// The post-quantum key that counts for this device or one of this
     /// account's recovery roots (protocol §2.13) is not the one it
     /// derives: it publishes nothing more for that mechanism, and while
@@ -142,6 +148,17 @@ pub enum Report {
         key_epoch_id: String,
         author: String,
     },
+    /// The server showed a chain of `space` that does not start with the
+    /// prefix this device verified (protocol §3.3, "Forks"): at `depth` the
+    /// device verified `held_epoch_id`, and the server shows
+    /// `shown_epoch_id`. The read is refused; once per space, depth and
+    /// shown version.
+    ChainFork {
+        space: DbSpaceAddress,
+        depth: usize,
+        held_epoch_id: String,
+        shown_epoch_id: String,
+    },
     /// A member account whose current generation is above 0: its encryption
     /// was reset (protocol §2.11), once per space, account and generation.
     AccountReset {
@@ -170,6 +187,31 @@ pub enum Report {
         space: DbSpaceAddress,
         reason: String,
     },
+    /// A row whose `columns` this device wrote under the key of a creation
+    /// that did not become the space's (protocol §3.2), so that no other
+    /// device can read them. Told once per row and [`RepairState`] while the
+    /// client runs, and again after a restart if it still holds.
+    RowUnreadableToOthers {
+        table: String,
+        id: RowUuid,
+        columns: Vec<String>,
+        space: DbSpaceAddress,
+        repair: RepairState,
+    },
+    /// Compaction retained deliveries because a recipient's account history
+    /// could not be evaluated. Reported once per space and protocol reason.
+    CompactionSkipped {
+        space: DbSpaceAddress,
+        reason: &'static str,
+    },
+    /// The compaction this device runs after a delivery pass over a space
+    /// whose current version it rotated to failed or was refused, with its
+    /// reason. Keys and deliveries are unaffected; the next pass tries again
+    /// unless the authority refused.
+    CompactionFailed {
+        space: DbSpaceAddress,
+        reason: String,
+    },
     /// A member of `space` the runtime skipped when delivering the space's
     /// key, for `reason`: its sealing key can never be sealed to (protocol
     /// §2.12), or its account history needs a capability this client lacks
@@ -182,6 +224,21 @@ pub enum Report {
         account: String,
         reason: String,
     },
+    /// `account`, a member, made the key of `space`, and this device cannot
+    /// check it, because that account's history contradicts itself or is not
+    /// all there (protocol §3.2). What the device writes there goes on if it
+    /// used the key before. Else it waits until the history can be read,
+    /// another member's key arrives, or the account is no longer a member.
+    /// Told again if it happens again.
+    UncheckedSpaceKey {
+        space: DbSpaceAddress,
+        account: String,
+    },
+    /// What this device writes in `space` waits: the space has no key this
+    /// device can use yet, and this account may not make one (protocol
+    /// §5.4). It goes on once a member who may has made it and it arrives
+    /// here. Told again if it happens again.
+    WritesWaitForSpaceKey { space: DbSpaceAddress },
     /// A rotation the runtime tried before a write to `space`, which failed
     /// or was refused, with its reason. The write is sealed under the
     /// space's current version all the same (protocol §3.5), which a
@@ -242,6 +299,68 @@ pub enum Report {
     },
 }
 
+/// Where the repair of one table in one space stands.
+#[derive(Debug)]
+pub(crate) struct TableRepair {
+    /// The connection contexts (`Db::upstream_context`: identity,
+    /// permissions, claims) under which every row was tried and the
+    /// authority refused some, `None` if unknown.
+    pub contexts: BTreeSet<Option<[u8; 32]>>,
+    /// When its last attempt began, or ended with a refusal.
+    pub last: web_time::Instant,
+    /// The attempt that has not tried every row: it runs, or was cut short
+    /// (the connection dropped, an error, a step stopped for other work).
+    pub unfinished: Option<RepairAttempt>,
+}
+
+/// A repair transaction not yet answered: the rows it rewrites, each with
+/// the columns.
+#[derive(Debug)]
+pub(crate) struct SentRepair {
+    pub tx: u64,
+    pub space: SpaceAddress,
+    pub table: String,
+    pub rows: Vec<(RowUuid, BTreeSet<String>)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct RepairAttempt {
+    /// The connection context it began under.
+    pub context: Option<[u8; 32]>,
+    /// The rows refused by themselves so far: going on under the same
+    /// context leaves them out.
+    pub refused: BTreeSet<RowUuid>,
+    /// The halves of the batches refused so far: it goes on with those that
+    /// hold rows still to repair, so every refusal brings it further.
+    pub halves: Vec<Vec<RowUuid>>,
+}
+
+/// What the repair of a row only this device can read waits for (protocol
+/// §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairState {
+    /// The device holds no real key of the space yet: it rewrites the row
+    /// once it does.
+    WaitingForKey,
+    /// The authority refused the rewrite: the app's rules do not let this
+    /// account update the row. The device tries again after a restart, or
+    /// when its connection comes back under other permissions.
+    Refused,
+    /// Nothing: the row was told as one of the others while the client
+    /// runs, and is now encrypted under the space's key.
+    Repaired,
+}
+
+impl RepairState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitingForKey => "waiting-for-key",
+            Self::Refused => "refused",
+            Self::Repaired => "repaired",
+        }
+    }
+}
+
 /// A read left out a row because the version its cell names is not held:
 /// what the runtime needs to acquire it and then settle the report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,13 +370,54 @@ pub(crate) struct Missing {
     pub(crate) column: String,
     pub(crate) space: SpaceAddress,
     pub(crate) epoch_id: String,
+    /// Whether the authority accepted the version read. One that still waits
+    /// on this device, another tab's say, may be sealed again before it goes.
+    pub(crate) accepted: bool,
 }
 
 /// Cells to repair: by table and row, the row's space and its columns.
 pub(crate) type Repairable = BTreeMap<(String, RowUuid), (SpaceAddress, BTreeSet<String>)>;
 
-/// Where one repair read's notes of cells under a refused creation's key go.
-pub(crate) type Collector = std::rc::Rc<RefCell<Repairable>>;
+/// Collects the rows one repair read finds under a refused creation's key.
+/// The hooks note into it only while that read itself runs: any other read,
+/// even one that runs in between, may be of older data, whose rows a repair
+/// has since rewritten.
+#[derive(Default)]
+pub(crate) struct Collector(RefCell<Option<Repairable>>);
+
+impl Collector {
+    /// Runs `read`: its result, and what was noted while it ran.
+    pub(crate) async fn during<T>(&self, read: impl Future<Output = T>) -> (T, Repairable) {
+        let mut read = std::pin::pin!(read);
+        let mut found = Some(Repairable::new());
+        let result = std::future::poll_fn(|context| {
+            let outer = self.0.replace(found.take());
+            let polled = read.as_mut().poll(context);
+            found = self.0.replace(outer);
+            polled
+        })
+        .await;
+        (result, found.unwrap_or_default())
+    }
+
+    /// Notes that `column` of the row opened under a refused creation's key;
+    /// nothing outside a repair read.
+    pub(crate) fn note(&self, table: &str, row: RowUuid, space: &SpaceAddress, column: &str) {
+        let mut noted = self.0.borrow_mut();
+        let Some(found) = noted.as_mut() else {
+            return;
+        };
+        let key = (table.to_owned(), row);
+        if found.len() >= MAX_REPORTS && !found.contains_key(&key) {
+            return;
+        }
+        found
+            .entry(key)
+            .or_insert_with(|| (space.clone(), BTreeSet::new()))
+            .1
+            .insert(column.to_owned());
+    }
+}
 
 /// What identifies a report for deduplication (protocol §4.3).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -308,6 +468,13 @@ impl Published {
             self.events.remove(&oldest);
         }
         true
+    }
+
+    /// Has the event `key` told again when it happens again.
+    pub(crate) fn forget_event(&mut self, key: &str) {
+        if self.events.remove(key) {
+            self.event_order.retain(|told| told != key);
+        }
     }
 
     /// Takes `unreadable`, returning whether it is new.
@@ -564,6 +731,15 @@ pub(crate) struct KeyState {
     /// Whether the client is online: offline, equality queries compute no
     /// tokens (protocol §4.5).
     pub(crate) online: bool,
+    /// Whether the host has told the client the link's state
+    /// ([`crate::E2eeClient::set_online`]) at least once, or noted that it
+    /// reports it from here ([`crate::E2eeClient::note_link_reported`], a
+    /// host whose first live link is not told): only then does
+    /// going offline end a wait for the authority, so only then do the
+    /// delivery pass's reads wait for it (see `Shared::authority_reads`).
+    /// A host that never says keeps them answering from the replica once
+    /// the link is gone.
+    pub(crate) link_reported: bool,
     /// Spaces whose creation by this device was refused while the client
     /// runs (protocol §3.2).
     pub(crate) creation_refused: BTreeSet<SpaceAddress>,
@@ -590,16 +766,48 @@ pub(crate) struct KeyState {
     /// member account changed since. A space whose members never did skips
     /// the read before a write: no removed device can hold its versions.
     pub(crate) space_removals: BTreeMap<SpaceAddress, bool>,
-    /// Spaces whose repair the authority refused (this device may not update
-    /// the rows it wrote): the natural moments stop repairing them while the
-    /// client runs; an explicit call always attempts (protocol §3.2).
-    pub(crate) repair_refused: BTreeSet<SpaceAddress>,
+    /// Tables, by space, whose repair is not done: it was cut short, or the
+    /// authority refused rows (this device may not update them). The natural
+    /// moments go on with the first; they try the second again only under a
+    /// connection context it was not refused under, and go on with the
+    /// space's other tables. An explicit call always attempts (protocol
+    /// §3.2).
+    pub(crate) repairs: BTreeMap<(SpaceAddress, String), TableRepair>,
+    /// Rewrites on their way whose outcome nobody waits for any more (the
+    /// connection dropped, a step stopped for other work): the app is told
+    /// once the authority accepted them.
+    pub(crate) repairs_sent: Vec<SentRepair>,
+    /// The space a repair runs in, or was cut short in, since the background
+    /// pass last began a step.
+    pub(crate) repair_running: Option<SpaceAddress>,
+    /// The tables of `repairs` that the runtime handed to the background
+    /// pass, with the context it did so under: once each.
+    pub(crate) repair_queued: BTreeMap<(SpaceAddress, String), [u8; 32]>,
     /// Rotation attempts made during a host preparation (`Some` of its
     /// number), and grants that its next retry consumes when sealing (`None`).
     pub(crate) rotation_tried: BTreeSet<(Option<u64>, SpaceAddress)>,
     /// Spaces whose rotation by this device was refused while the client
     /// runs: no automatic rotation, and no evaluation of the mark.
     pub(crate) rotation_refused: BTreeSet<SpaceAddress>,
+    /// Spaces whose delivery compaction by this device was refused while
+    /// the client runs: the author's step after a pass stops compacting
+    /// them; an explicit call always attempts.
+    pub(crate) compaction_refused: BTreeSet<SpaceAddress>,
+    /// For each space, the chain through the current version whose
+    /// author's step completed while the client runs, as the step's last
+    /// transaction read it, after a pass or after a rotation's deliveries
+    /// were all sent: later passes skip the step until the space has a
+    /// later current version or another chain, and a queued step is done
+    /// once one completed at its rotation's version or a later one of the
+    /// same chain. An explicit `compact` always runs. Skipping only saves
+    /// reads: a racing or repeated step may still delete what the rule
+    /// allows at its own transaction's cut.
+    pub(crate) compacted_at: BTreeMap<SpaceAddress, ChainVersion>,
+    /// For each space, how many times a committed batch of this device's
+    /// rest made its author's step due again. A step records its
+    /// completion only if this did not change while it ran: deliveries
+    /// committed after its reads may let it delete more.
+    pub(crate) author_step_resets: BTreeMap<SpaceAddress, u64>,
     /// Set once the store is wiped: nothing more is sealed or opened.
     pub(crate) closed: bool,
 }
@@ -647,6 +855,50 @@ impl KeyState {
         }
     }
 
+    /// The author's step of `space` as a step starting now sees it: pass
+    /// it to [`KeyState::record_author_step`] once the step completes.
+    pub(crate) fn author_step_seen(&self, space: &SpaceAddress) -> u64 {
+        self.author_step_resets.get(space).copied().unwrap_or(0)
+    }
+
+    /// Whether a step of `space` completed at `version` or at a later
+    /// version of its chain.
+    pub(crate) fn author_step_covers(&self, space: &SpaceAddress, version: &ChainVersion) -> bool {
+        self.compacted_at
+            .get(space)
+            .is_some_and(|done| done.covers(version))
+    }
+
+    /// A batch of this device's rest of the rotation to `version` (`None`:
+    /// not known) committed deliveries: a step completed at that version or
+    /// a later one of its chain no longer counts, and a step running now
+    /// records nothing.
+    pub(crate) fn reset_author_step(
+        &mut self,
+        space: &SpaceAddress,
+        version: Option<&ChainVersion>,
+    ) {
+        if version.is_none_or(|version| self.author_step_covers(space, version)) {
+            self.compacted_at.remove(space);
+        }
+        *self.author_step_resets.entry(space.clone()).or_default() += 1;
+    }
+
+    /// Records a step of `space` that completed at `current`, the version
+    /// its last transaction read, if nothing reset the step since `seen`
+    /// ([`KeyState::author_step_seen`]) and no step completed at it or a
+    /// later version of its chain meanwhile.
+    pub(crate) fn record_author_step(
+        &mut self,
+        space: &SpaceAddress,
+        seen: u64,
+        current: ChainVersion,
+    ) {
+        if self.author_step_seen(space) == seen && !self.author_step_covers(space, &current) {
+            self.compacted_at.insert(space.clone(), current);
+        }
+    }
+
     /// Missing evidence about this space requires a read, including on a
     /// device that first encountered another member during this run.
     pub(crate) fn needs_evaluation(&self, address: &SpaceAddress) -> bool {
@@ -680,6 +932,9 @@ pub(crate) struct WatchedRows<K> {
     opening: Option<Vec<jazz::db::CurrentRow>>,
     /// The stream ended (rejected or closed).
     ended: bool,
+    /// What [`Self::take_in`] took off the stream and [`Self::changes`]
+    /// has not returned yet.
+    taken: (BTreeSet<K>, bool),
 }
 
 impl<K: Ord + Clone> WatchedRows<K> {
@@ -691,6 +946,7 @@ impl<K: Ord + Clone> WatchedRows<K> {
             keep_opening: false,
             opening: None,
             ended: false,
+            taken: (BTreeSet::new(), false),
         }
     }
 
@@ -736,9 +992,15 @@ impl<K: Ord + Clone> WatchedRows<K> {
         &mut self,
         owner: impl Fn(&jazz::db::CurrentRow) -> Option<K>,
     ) -> (BTreeSet<K>, bool) {
+        self.take_in(owner);
+        std::mem::take(&mut self.taken)
+    }
+
+    /// Takes in what the stream has now, for the next [`Self::changes`].
+    /// Whether that has something to return.
+    pub fn take_in(&mut self, owner: impl Fn(&jazz::db::CurrentRow) -> Option<K>) -> bool {
         use jazz::db::SubscriptionEvent;
-        let mut changed = BTreeSet::new();
-        let mut closed = false;
+        let (mut changed, mut closed) = std::mem::take(&mut self.taken);
         while let Some(event) = self.stream.try_next_event() {
             match event {
                 SubscriptionEvent::Delta {
@@ -799,7 +1061,9 @@ impl<K: Ord + Clone> WatchedRows<K> {
                 }
             }
         }
-        (changed, closed)
+        let any = closed || !changed.is_empty();
+        self.taken = (changed, closed);
+        any
     }
 }
 
@@ -858,8 +1122,9 @@ pub(crate) struct MemberWatch {
     /// device that gave up, a pass a sync ran that failed, a failed pass
     /// after a member removal this client wrote, and the passes over a
     /// space whose members this client changed that gave up. The runtime
-    /// takes them at each turn.
-    pub background_requests: BTreeSet<SpaceAddress>,
+    /// takes them at each turn. `true` for a space whose keys a failed read
+    /// left unacquired: its step acquires them first.
+    pub background_requests: BTreeMap<SpaceAddress, bool>,
     /// Spaces whose last pass outside the watch (a reconnect pass, a
     /// background step or a pass the app called), or watch-driven pass over
     /// a space whose members this client did not change, wrote its most
@@ -891,9 +1156,20 @@ pub(crate) struct MemberWatch {
     /// Tests: the background pass's step of this space waits forever.
     #[cfg(any(test, feature = "testing"))]
     pub hold_background_space: Option<SpaceAddress>,
+    /// Tests: a repair of this table finds rows not accepted yet.
+    #[cfg(any(test, feature = "testing"))]
+    pub repair_waits: Option<String>,
+    /// Tests: the next repair transaction fails on the store.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_repair: bool,
     /// Tests: how many of the next delivery passes fail before they read.
     #[cfg(any(test, feature = "testing"))]
     pub fail_passes: u32,
+    /// Tests: held-key documents are saved as clients before attestation
+    /// at save time stored them, without their verification
+    /// authenticator.
+    #[cfg(any(test, feature = "testing"))]
+    pub saves_unattested: bool,
     /// Tests: a delivery pass waits after its last read, before it settles
     /// the queue, while this is set.
     #[cfg(any(test, feature = "testing"))]
@@ -901,6 +1177,35 @@ pub(crate) struct MemberWatch {
     /// Tests: a pass is waiting there now.
     #[cfg(any(test, feature = "testing"))]
     pub pass_held: bool,
+    /// Tests: a targeted pass over added members waits once it served its
+    /// rows, before it settles them, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_targeted_passes: bool,
+    /// Tests: a targeted pass is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub targeted_held: bool,
+    /// Tests: a commit this client publishes waits for the authority's
+    /// acceptance until this is unset, as when the acceptance has not
+    /// arrived yet.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_confirmations: bool,
+    /// Tests: a commit is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub confirmation_held: bool,
+    /// Tests: a delivery pass's author's step waits after the pass decided
+    /// to run it, before its first transaction, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_pass_author_steps: bool,
+    /// Tests: a pass's author's step is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub author_step_held: bool,
+    /// Tests: the author's step a sync runs for a queued rotation waits
+    /// before its first transaction, while this is set.
+    #[cfg(any(test, feature = "testing"))]
+    pub hold_queued_author_steps: bool,
+    /// Tests: a queued rotation's author's step is waiting there now.
+    #[cfg(any(test, feature = "testing"))]
+    pub queued_author_step_held: bool,
     /// Tests: the held clock moves on by this right after the next failed
     /// pass over a space whose members this client changed, or failed
     /// attempt at the rest of a rotation, as when the rest of its turn
@@ -923,6 +1228,10 @@ pub(crate) struct MemberWatch {
     /// read, once, when it has this many outcomes.
     #[cfg(any(test, feature = "testing"))]
     pub fail_removal_read_after: Option<usize>,
+    /// Tests: how many deliveries each batch of the targeted passes over
+    /// added members wrote, in order.
+    #[cfg(any(test, feature = "testing"))]
+    pub targeted_batches: Vec<usize>,
     /// Tests: the bound of the member-change queue, in place of
     /// [`MAX_REPORTS`].
     #[cfg(any(test, feature = "testing"))]
@@ -942,6 +1251,19 @@ pub(crate) struct MemberWatch {
     /// Tests: how many of the next full acquisitions fail.
     #[cfg(any(test, feature = "testing"))]
     pub fail_acquisitions: u32,
+    /// Tests: a held-chain record fails before it is sealed, as a failed
+    /// signature would.
+    #[cfg(any(test, feature = "testing"))]
+    pub fail_record_seals: bool,
+    /// Tests: rewrites what the server shows of space roots and successors.
+    #[cfg(any(test, feature = "testing"))]
+    pub server_view: Option<std::rc::Rc<ServerView>>,
+    /// Tests: an account whose device keys no read shows.
+    #[cfg(any(test, feature = "testing"))]
+    pub keys_not_shown_of: Option<String>,
+    /// Tests: how chains were read.
+    #[cfg(any(test, feature = "testing"))]
+    pub chain_read_counts: ChainReadCounts,
     /// Tests: how many of the next batches of a rotation's rest fail, after
     /// their read.
     #[cfg(any(test, feature = "testing"))]
@@ -981,6 +1303,27 @@ impl WatchedMembers {
     }
 }
 
+/// Tests: rewrites the roots and successors a read returns.
+#[cfg(any(test, feature = "testing"))]
+pub type ServerView = dyn Fn(
+    &mut Vec<jazz_e2ee::protocol::Accepted<jazz_e2ee::protocol::records::space::SpaceRoot>>,
+    &mut Vec<jazz_e2ee::protocol::Accepted<jazz_e2ee::protocol::records::space::SpaceSuccessor>>,
+);
+
+/// Tests: how a runtime read space chains.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChainReadCounts {
+    /// Chains resumed from a verified prefix.
+    pub resumed: usize,
+    /// Chains replayed from every successor.
+    pub replayed: usize,
+    /// Successor rows read.
+    pub successor_rows: usize,
+    /// Held-chain records written.
+    pub records_written: usize,
+}
+
 /// The rest of a rotation this device made: the members it still delivers
 /// the new version to, each whether or not a delivery to it exists, since
 /// another member's delivery may not open (protocol §3.5).
@@ -999,11 +1342,49 @@ pub(crate) struct PendingRotation {
     pub failures: u32,
     /// No attempt before this, after a failure.
     pub retry_at: Option<web_time::Instant>,
+    /// The rotation's version: its author's step is done only once a step
+    /// completed at it or at a later version of the same chain. `None`
+    /// when not known: no completion counts.
+    pub version: Option<ChainVersion>,
     /// The claim of the finisher whose batch of this rest is in flight
     /// (see [`MemberWatch::rest_claims`]): no other finisher sends a batch
     /// of it meanwhile, since that batch's members are taken off the rest
     /// only once it has committed.
     pub sending: Option<u64>,
+}
+
+/// A version of a space by identity: the root of its chain and the epoch
+/// of every version from the root through it. Depth orders versions only
+/// within one chain: another root, or another branch of a fork, at the
+/// same depth is another version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChainVersion {
+    /// The root record's ID.
+    pub root: String,
+    /// The epochs, root first, through this version.
+    pub epochs: Vec<String>,
+}
+
+impl ChainVersion {
+    /// `chain`'s current version.
+    pub fn current(
+        chain: &jazz_e2ee::protocol::space::SpaceChain,
+    ) -> Result<Self, jazz_e2ee::protocol::ProtocolError> {
+        chain.current()?;
+        Ok(Self {
+            root: chain.root.row.id.clone(),
+            epochs: chain
+                .versions
+                .iter()
+                .map(|version| version.epoch_id.clone())
+                .collect(),
+        })
+    }
+
+    /// Whether this is `version` or a later version of its chain.
+    pub fn covers(&self, version: &ChainVersion) -> bool {
+        self.root == version.root && self.epochs.starts_with(&version.epochs)
+    }
 }
 
 /// A space whose members this client changed, waiting for a pass over it
@@ -1024,6 +1405,11 @@ pub(crate) struct PendingPass {
     /// How many members the last pass that served part of the space found
     /// lacking when it began: the next must find fewer to go on at once.
     pub lacking: Option<usize>,
+    /// The app waits for the key delivery to members this client added,
+    /// whose rows reached the authority: a pass that began before then and
+    /// ran too early (before the space's root was accepted) is tried again
+    /// at once, not after its retry wait, and not counted as a failure.
+    pub hurried: bool,
 }
 
 impl MemberWatch {
@@ -1054,12 +1440,285 @@ pub(crate) struct Creations {
     /// Roots staged in this run whose transaction may not have committed
     /// yet: a root absent from the store is not yet known to be lost.
     pub(crate) staged: BTreeSet<String>,
-    /// Refusals collected by the host before the unpublished key was settled.
+    /// Refusals of transactions that carried a root whose key is not settled
+    /// yet: no write is sealed under that key.
     pub(crate) refused: BTreeMap<String, jazz::db::Error>,
     /// Staged roots the database dropped (their write or transaction
     /// failed): the next write abandons them before anything seals under
     /// their keys.
     pub(crate) dropped: BTreeSet<String>,
+    /// Roots committed alone whose first write is not sealed yet: a wait
+    /// for that write also waits for the space's members.
+    pub(crate) alone: BTreeSet<String>,
+}
+
+/// What decides whether a commit goes up yet (protocol §5.4).
+#[derive(Default)]
+pub(crate) struct Uploads {
+    /// In a test build, until the runtime's loop runs: a test may never run
+    /// one, and nothing would settle a key its commits wait for, so only those under a key
+    /// known to have lost wait. A commit of a real client waits for the
+    /// loop to start.
+    pub(crate) loopless: bool,
+    /// Writes as a client did before commits waited for their key: the
+    /// first carries the root, and none is held.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) older: bool,
+    /// How many of the next times a commit is sealed again fail.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fail_reseals: u32,
+    /// Roots another tab may have made, and since when the authority shows
+    /// none of them (see `E2eeClient::stop_waiting_for`).
+    pub(crate) absent_since: BTreeMap<String, web_time::Instant>,
+    /// Spaces and their newest versions this device holds, as the authority
+    /// last showed that another current member holds them too, or that no
+    /// other can be sent them yet. Forgotten with every change of who may.
+    pub(crate) shared: BTreeMap<SpaceAddress, BTreeSet<String>>,
+    /// The members of a space as the authority last showed them.
+    pub(crate) members_seen: BTreeMap<SpaceAddress, BTreeSet<String>>,
+    /// How often one of [`Self::shared`] was forgotten: a check that began
+    /// before that shows nothing.
+    pub(crate) unshared: u64,
+    /// Whether a commit names a key this runtime does not hold and has not
+    /// looked for in the private store since: another tab of this device may
+    /// have made it.
+    pub(crate) unsought: bool,
+    /// Those it did look for, by epoch or root.
+    pub(crate) sought: BTreeSet<String>,
+    /// Spaces a commit waits for, that the runtime has not looked at since.
+    pub(crate) requests: BTreeSet<SpaceAddress>,
+    /// What commits wait for, by space and root: each asks once.
+    pub(crate) waiting: BTreeSet<(SpaceAddress, String, WaitsFor)>,
+    /// Spaces the authority last showed without this account's member row, and
+    /// the rows whose commits waited for the space's key when that read began.
+    /// It says nothing about a later commit: the account may be back.
+    pub(crate) lost: BTreeMap<SpaceAddress, BTreeSet<[u8; 16]>>,
+    /// Roots of this device whose fate the authority does not tell, since the
+    /// account is no member of their space: it shows roots to members only.
+    pub(crate) untold: BTreeSet<String>,
+    /// The rows of commits that wait for the key of a space.
+    pub(crate) asking: BTreeMap<SpaceAddress, BTreeSet<[u8; 16]>>,
+    /// How often the connection came or went: what the authority showed over
+    /// an earlier one may have changed since.
+    pub(crate) link: u64,
+    /// Roots of this device that may go up over this connection: it looked
+    /// for others over it, since it made them or right before.
+    pub(crate) looked: BTreeSet<String>,
+    /// Roots of this device that wait for that look, by space.
+    pub(crate) unlooked: BTreeMap<SpaceAddress, BTreeSet<String>>,
+    /// Those of them whose commit may have reached the authority before.
+    pub(crate) may_have_gone: BTreeSet<String>,
+    /// Those of them whose commit also has rows sealed under them.
+    pub(crate) with_rows: BTreeSet<String>,
+    /// Roots of this device that lost while their commit waited, and go up
+    /// with it.
+    pub(crate) lost_roots: BTreeMap<SpaceAddress, BTreeSet<String>>,
+    /// Member rows a read of their space left out, by ID: their commit was
+    /// held back, so the authority had not seen them.
+    pub(crate) members: BTreeMap<RowUuid, SpaceAddress>,
+    /// Spaces of such rows that were accepted since: the member lacks the key.
+    pub(crate) members_went: BTreeSet<SpaceAddress>,
+    /// The members whose roots of a space could not be checked at the last
+    /// read of it, while it has no other.
+    pub(crate) unchecked: BTreeMap<SpaceAddress, BTreeSet<String>>,
+    /// Spaces whose root, which this device took for the space's before, the
+    /// last pass could not check, and its maker if a member.
+    pub(crate) unchecked_in_use: BTreeMap<SpaceAddress, BTreeSet<String>>,
+    /// Spaces whose rotation was tried and failed: the next commit is sealed
+    /// again under the current version, as a write is (protocol §3.5).
+    pub(crate) rotation_failed: BTreeSet<SpaceAddress>,
+}
+
+/// What a root lacks before commits sealed under it may go up.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum WaitsFor {
+    /// A look for another member's root, before it goes up itself.
+    Look,
+    /// Its fate.
+    Fate,
+    /// Another member that was sent its key.
+    Member,
+    /// It lost: a key of the space that others hold.
+    Key,
+    /// It lost, and the space's key may be one a removed member or device
+    /// holds: a rotation.
+    Rotation,
+}
+
+/// The newest version of the space that this device knows of.
+pub(crate) fn newest_epoch(space: &jazz_e2ee::protocol::content::HeldSpace) -> Option<&str> {
+    space.epoch_at(space.successors().len())
+}
+
+/// The event that commits wait for a key of `space`.
+pub(crate) fn writes_wait_event(space: &SpaceAddress) -> String {
+    format!("writes-wait:{}/{}", space.scope_id, space.identifier)
+}
+
+impl Uploads {
+    /// Who may hold the key of `space`, or of every space, changed: whether
+    /// another member does is asked again.
+    pub(crate) fn forget_shared(&mut self, space: Option<&SpaceAddress>) {
+        self.unshared += 1;
+        match space {
+            Some(space) => {
+                self.shared.remove(space);
+            }
+            None => self.shared.clear(),
+        }
+        // What waits for the answer asks again.
+        let waiting = self.waiting.iter().filter(|(waits, _, what)| {
+            *what == WaitsFor::Member && space.is_none_or(|space| space == waits)
+        });
+        let asks: BTreeSet<_> = waiting.map(|(space, ..)| space.clone()).collect();
+        for space in &asks {
+            self.request(space);
+        }
+    }
+
+    /// A commit under root `root` of `space` waits for `what`: the runtime
+    /// looks at the space, once for each.
+    pub(crate) fn wait(&mut self, space: &SpaceAddress, root: &str, what: WaitsFor) {
+        let waits = (space.clone(), root.to_owned(), what);
+        if self.waiting.insert(waits) {
+            self.request(space);
+        }
+    }
+
+    /// Whether commits wait to hear that another member holds the key of
+    /// `space`.
+    pub(crate) fn awaits_member(&self, space: &SpaceAddress) -> bool {
+        (self.waiting.iter()).any(|(waits, _, what)| waits == space && *what == WaitsFor::Member)
+    }
+
+    /// Whether the authority showed `space` without this account's member row
+    /// after the commit that writes `rows` began to wait. If it did before,
+    /// the space is read again; `None` if it last showed the row, or was not
+    /// asked.
+    pub(crate) fn refused_in(
+        &mut self,
+        space: &SpaceAddress,
+        root: &str,
+        rows: BTreeSet<[u8; 16]>,
+    ) -> Option<bool> {
+        let lost = self.lost.get_mut(space);
+        if let Some(lost) = lost
+            && (self.loopless || rows.is_subset(lost))
+        {
+            // A later commit to the same rows asks for itself.
+            lost.retain(|row| !rows.contains(row));
+            return Some(true);
+        }
+        self.asking.entry(space.clone()).or_default().extend(rows);
+        if !self.lost.contains_key(space) {
+            return None;
+        }
+        self.wait(space, root, WaitsFor::Key);
+        Some(false)
+    }
+
+    /// A read of `space` that began when the commits of `asked` waited showed
+    /// whether this account is a `member`.
+    pub(crate) fn showed_member(
+        &mut self,
+        space: &SpaceAddress,
+        member: bool,
+        asked: BTreeSet<[u8; 16]>,
+    ) {
+        if member {
+            self.lost.remove(space);
+            self.asking.remove(space);
+            return;
+        }
+        if let Some(asking) = self.asking.get_mut(space) {
+            asking.retain(|row| !asked.contains(row));
+        }
+        self.lost.insert(space.clone(), asked);
+        // Commits stored since ask again.
+        (self.waiting).retain(|(waits, _, what)| waits != space || *what != WaitsFor::Key);
+    }
+
+    /// The connection came or went. While it was gone, others may have made
+    /// a root: one that was looked for before is looked for again.
+    pub(crate) fn link_changed(&mut self) {
+        self.link += 1;
+        self.looked.clear();
+        self.waiting.retain(|(.., what)| *what != WaitsFor::Look);
+    }
+
+    /// Whether commits wait for a key of `space` that others hold.
+    pub(crate) fn awaits_key(&self, space: &SpaceAddress) -> bool {
+        self.waiting
+            .iter()
+            .any(|(waits, _, what)| waits == space && *what == WaitsFor::Key)
+    }
+
+    /// The spaces commits wait for a key of that others hold. Their members
+    /// are watched: this account may be removed meanwhile.
+    pub(crate) fn awaiting_key(&self) -> impl Iterator<Item = &SpaceAddress> {
+        (self.waiting.iter())
+            .filter(|(.., what)| *what == WaitsFor::Key)
+            .map(|(space, ..)| space)
+    }
+
+    /// Whether commits wait for a rotation of `space`.
+    pub(crate) fn awaits_rotation(&self, space: &SpaceAddress) -> bool {
+        self.waiting
+            .iter()
+            .any(|(waits, _, what)| waits == space && *what == WaitsFor::Rotation)
+    }
+
+    /// Whether what commits wait for in `space` is under way: an answer of
+    /// the authority, or this device's own delivery, not another member.
+    pub(crate) fn settling(&self, space: &SpaceAddress) -> bool {
+        !self.unchecked.contains_key(space) && !self.awaits_key(space)
+    }
+
+    /// A commit names `key`, by epoch or root, which this runtime does not
+    /// hold: it looks in the private store, once.
+    pub(crate) fn seek(&mut self, key: &str) {
+        self.unsought |= self.sought.insert(key.to_owned());
+    }
+
+    /// `root` of `space` may be at the authority: a read of the space leaves
+    /// it out no longer. Whether one did.
+    pub(crate) fn went(&mut self, space: &SpaceAddress, root: &str) -> bool {
+        let Some(roots) = self.unlooked.get_mut(space) else {
+            return false;
+        };
+        let went = roots.remove(root);
+        if roots.is_empty() {
+            self.unlooked.remove(space);
+        }
+        // Asked about again, it waits for a new look.
+        self.waiting
+            .remove(&(space.clone(), root.to_owned(), WaitsFor::Look));
+        went
+    }
+
+    /// Whether a root of this device for `space` waits for a look.
+    pub(crate) fn root_waits(&self, space: &SpaceAddress) -> bool {
+        self.unlooked.contains_key(space)
+    }
+
+    /// Has the runtime look at `space` in its next turn.
+    pub(crate) fn request(&mut self, space: &SpaceAddress) {
+        self.requests.insert(space.clone());
+    }
+}
+
+/// The check of an account whose verified state a read dropped
+/// (`E2eeClient::forget_account_on`). It ends with a check that succeeds,
+/// whoever ran it: until then the runtime goes on checking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum AccountCheck {
+    /// None is owed.
+    #[default]
+    None,
+    /// Dropped, and the runtime has not planned a check yet.
+    Owed,
+    /// The runtime checks at a time it has planned.
+    Planned,
 }
 
 /// Everything the runtime and its hooks share.
@@ -1087,6 +1746,11 @@ pub(crate) struct Shared {
     pub(crate) taken: RefCell<VecDeque<Report>>,
     pub(crate) published: RefCell<Published>,
     pub(crate) creations: RefCell<Creations>,
+    pub(crate) uploads: RefCell<Uploads>,
+    /// Whether the account is to be verified again after a read dropped it.
+    pub(crate) account_check: std::cell::Cell<AccountCheck>,
+    /// Why a read dropped the account, until it is verified again.
+    pub(crate) account_dropped: RefCell<Option<ClientError>>,
     /// Versions reads needed and did not hold, since the runtime last
     /// looked.
     pub(crate) missing: RefCell<VecDeque<Missing>>,
@@ -1098,6 +1762,15 @@ pub(crate) struct Shared {
     /// ([`crate::waiting`]): the session's background pass yields to them
     /// as it does to the reads the runtime settles.
     pub(crate) waiting_reads: std::cell::Cell<usize>,
+    /// Writes a read waited for as long as it may
+    /// ([`crate::waiting`]): no later read waits for them.
+    pub(crate) outwaited: RefCell<BTreeSet<jazz::tx::TxId>>,
+    /// The serializable transactions whose ledger reads only the authority
+    /// answers (a delivery pass's batches): what such a read answers is a
+    /// claim about the authority's state, which the replica cannot make
+    /// once the link is gone. Going offline ends their wait instead (see
+    /// [`crate::E2eeClient::while_online`]).
+    pub(crate) authority_reads: RefCell<BTreeSet<jazz::tools::OpenTransactionId>>,
     /// Spaces whose settle failed, until one succeeds: a space that keeps
     /// failing is not read again at every settle.
     pub(crate) settle_backoff: RefCell<BTreeMap<SpaceAddress, SettleBackoff>>,
@@ -1113,9 +1786,23 @@ pub(crate) struct Shared {
     /// (`NeedsKey`) until the queue is served. A deleted row the local store
     /// does not show after [`MEMBER_CHANGE_WAIT`] is dropped.
     pub(crate) member_removals: RefCell<VecDeque<(RowUuid, web_time::Instant)>>,
+    /// Member rows this client's writes added, by row, until the key
+    /// delivery to each added account settles, and the outcomes the app has
+    /// not taken yet (see [`AddedMembers`]).
+    pub(crate) added_members: RefCell<AddedMembers>,
+    /// The system tables version of the app's schema, as
+    /// `E2eeClient::prepare` last read it from the database: `None` before
+    /// then, or when the schema has none. Only the test fixture's later
+    /// table reads it.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) system_tables: std::cell::Cell<Option<usize>>,
     /// The runtime clock when a test holds it still (`None`: the
     /// real one), so a wait is stepped, not slept.
     pub(crate) held_clock: std::cell::Cell<Option<web_time::Instant>>,
+    /// How far a test moved the running clock ahead
+    /// ([`crate::E2eeClient::pass_settle_time`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) passed: std::cell::Cell<std::time::Duration>,
     /// The runtime clock while the host drives the runtime.
     pub(crate) drive_clock: DriveClock,
     /// The app's `encryption.classicalKeys` stage as the core last sent
@@ -1130,9 +1817,8 @@ pub(crate) struct Shared {
     /// The core's stage version (`Db::encryption_stage_version`) when
     /// `classical_keys` was last taken; `None` before it was.
     pub(crate) classical_keys_version: std::cell::Cell<Option<u64>>,
-    /// The collectors of the repair reads in flight, each registered for the
-    /// duration of its read (protocol §3.2).
-    pub(crate) collectors: RefCell<BTreeMap<uuid::Uuid, Collector>>,
+    /// What the repair read being polled now notes (protocol §3.2).
+    pub(crate) repairable: Collector,
     /// The number the next host write preparation takes.
     pub(crate) next_write: std::cell::Cell<u64>,
     /// The watch of the watched spaces' member accounts.
@@ -1145,9 +1831,42 @@ pub(crate) struct Shared {
     /// merge budget, the mismatch check, and received annotations not yet
     /// kept in the private store.
     pub(crate) merges: RefCell<crate::merges::MergeState>,
+    /// The steps waiting on the authority that end once this client is
+    /// told it is offline (`E2eeClient::while_online`), each by its id:
+    /// woken then, so a wait that began online does not outlast the link.
+    /// A step takes its entry out when it ends.
+    pub(crate) offline_waiters: RefCell<Vec<(u64, std::task::Waker)>>,
+    /// The id the next of those steps takes.
+    pub(crate) next_offline_waiter: std::cell::Cell<u64>,
 }
 
 impl Shared {
+    /// Whether commits wait here for a settled key of their space.
+    pub(crate) fn commits_wait(&self) -> bool {
+        !self.uploads.borrow().loopless
+    }
+
+    pub(crate) fn members_seen(&self, space: &SpaceAddress, members: &BTreeSet<String>) {
+        let mut uploads = self.uploads.borrow_mut();
+        uploads.members_seen.insert(space.clone(), members.clone());
+    }
+
+    /// Whether no other current member is known to hold the newest key of
+    /// `space`: rows sealed under it could be this account's alone (protocol
+    /// §5.4). Nor is one while a member this client added is not accepted.
+    pub(crate) fn unshared(
+        &self,
+        space: &jazz_e2ee::protocol::content::HeldSpace,
+        uploads: &Uploads,
+    ) -> bool {
+        use jazz_e2ee::protocol::content::KeyMark;
+        let address = space.address();
+        let known = |epoch| (uploads.shared.get(address)).is_some_and(|all| all.contains(epoch));
+        space.held().any(|(_, mark)| *mark == KeyMark::Published)
+            && (!newest_epoch(space).is_some_and(known)
+                || (self.member_changes.borrow().iter()).any(|(_, added, _)| added == address))
+    }
+
     pub(crate) fn new(
         registry: Registry,
         selected: MechanismConfig,
@@ -1167,6 +1886,7 @@ impl Shared {
             device: Some(device).into(),
             keys: KeyState {
                 online: true,
+                link_reported: false,
                 ..KeyState::default()
             }
             .into(),
@@ -1177,19 +1897,36 @@ impl Shared {
             taken: Default::default(),
             published: Default::default(),
             creations: Default::default(),
+            uploads: RefCell::new(Uploads {
+                loopless: cfg!(any(test, feature = "testing")),
+                #[cfg(any(test, feature = "testing"))]
+                older: false,
+                ..Default::default()
+            }),
+            account_check: Default::default(),
+            account_dropped: Default::default(),
             missing: Default::default(),
             settling: Default::default(),
             waiting_reads: Default::default(),
+            outwaited: Default::default(),
+            authority_reads: Default::default(),
             settle_backoff: Default::default(),
+            offline_waiters: Default::default(),
+            next_offline_waiter: Default::default(),
             member_changes: Default::default(),
             member_removals: Default::default(),
+            added_members: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            system_tables: Default::default(),
             held_clock: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            passed: Default::default(),
             drive_clock: Default::default(),
             classical_keys: Default::default(),
             earlier_classical_keys: Default::default(),
             classical_keys_version: Default::default(),
             merges: Default::default(),
-            collectors: Default::default(),
+            repairable: Default::default(),
             next_write: Default::default(),
             member_watch: Default::default(),
             written: Default::default(),
@@ -1252,16 +1989,38 @@ impl Shared {
                 affected.extend(spaces.iter().cloned());
             }
         }
+        let mut members_changed = Vec::new();
+        let account = std::cell::RefCell::new(BTreeMap::new());
         let mut chain_changed = BTreeSet::new();
         let mut lost_watch = false;
         for (table, sub) in &mut watch.space_streams {
-            let (spaces, closed) = sub.changes(row_space);
+            let (spaces, closed) = sub.changes(|row| {
+                if let Some(jazz::records::Value::Uuid(id)) = row.cell("accountId") {
+                    account.borrow_mut().insert(row.row_uuid(), id.to_string());
+                }
+                row_space(row)
+            });
             lost_watch |= closed;
             if matches!(
                 *table,
                 crate::account::rows::SPACE_ROOTS | crate::account::rows::SPACE_SUCCESSORS
             ) {
                 chain_changed.extend(spaces.iter().cloned());
+            }
+            if *table == crate::account::rows::SPACE_MEMBERS {
+                // An opened stream also tells of those the authority showed.
+                let uploads = self.uploads.borrow();
+                for space in &spaces {
+                    let seen = uploads.members_seen.get(space);
+                    let account = account.borrow();
+                    let now = (sub.rows.iter().filter(|(_, (of, _))| of == space))
+                        .map(|(row, _)| account.get(row).cloned())
+                        .collect::<Option<BTreeSet<_>>>();
+                    if now.is_none() || now.as_ref() != seen {
+                        members_changed.push(space.clone());
+                    }
+                }
+                drop(uploads);
             }
             affected.extend(spaces);
         }
@@ -1278,6 +2037,9 @@ impl Shared {
             keys.rotation_evaluated.remove(&space);
             keys.space_removals.insert(space.clone(), true);
             watch.changed.insert(space);
+        }
+        for space in members_changed {
+            self.uploads.borrow_mut().forget_shared(Some(&space));
         }
     }
 }
@@ -1337,6 +2099,11 @@ impl Shared {
     /// Drops the device's secrets and approval nonce (each zeroed on drop)
     /// and every held key: the store was wiped (§6.4).
     pub(crate) fn forget_secrets(&self) {
+        // Nothing delivers once the client is closed: whoever waits for a
+        // member's key delivery is told so, not left waiting.
+        self.added_members
+            .borrow_mut()
+            .settle_all(MemberDelivery::Pending(CLOSED_BEFORE_DELIVERY.to_owned()));
         let mut keys = self.keys.borrow_mut();
         keys.closed = true;
         keys.held = Default::default();
@@ -1369,35 +2136,14 @@ impl Shared {
         }
     }
 
-    /// Notes that `column` of the row opened under a refused creation's key
-    /// in every repair read now open (none open: nothing is noted). A
-    /// repair takes from its own collector only what concerns the table,
-    /// space and rows it reads, so another read's notes change nothing.
-    pub(crate) fn note_repairable(
-        &self,
-        table: &str,
-        row: RowUuid,
-        space: &SpaceAddress,
-        column: &str,
-    ) {
-        for collector in self.collectors.borrow().values() {
-            let mut found = collector.borrow_mut();
-            if found.len() >= MAX_REPORTS && !found.contains_key(&(table.to_owned(), row)) {
-                continue;
-            }
-            found
-                .entry((table.to_owned(), row))
-                .or_insert_with(|| (space.clone(), BTreeSet::new()))
-                .1
-                .insert(column.to_owned());
-        }
-    }
-
     pub(crate) fn now(&self) -> web_time::Instant {
-        self.held_clock
-            .get()
-            .or(self.drive_clock.get())
-            .unwrap_or_else(web_time::Instant::now)
+        if let Some(held) = self.held_clock.get() {
+            return held;
+        }
+        let now = (self.drive_clock.get()).unwrap_or_else(web_time::Instant::now);
+        #[cfg(any(test, feature = "testing"))]
+        let now = now + self.passed.get();
+        now
     }
 
     /// The random part of a live read's resolution delay: 0–2 s, in
@@ -1508,6 +2254,75 @@ impl Shared {
         }
     }
 
+    /// Tells the app that commits wait for a key of `space` that others hold
+    /// or must make, once until they go on: with the next reports.
+    pub(crate) fn tell_writes_wait(&self, space: &SpaceAddress) {
+        let event = writes_wait_event(space);
+        if self.published.borrow_mut().insert_event(event) {
+            self.report(Report::WritesWaitForSpaceKey {
+                space: db_address(space),
+            });
+        }
+    }
+
+    /// Tells the app that only this device can read a row, once per `repair`.
+    pub(crate) fn row_unreadable_to_others(
+        &self,
+        space: &SpaceAddress,
+        table: &str,
+        id: RowUuid,
+        columns: BTreeSet<String>,
+        repair: RepairState,
+    ) {
+        let key = unreadable_to_others_key(table, id, repair);
+        self.event(
+            key,
+            Report::RowUnreadableToOthers {
+                table: table.to_owned(),
+                id,
+                columns: columns.into_iter().collect(),
+                space: db_address(space),
+                repair,
+            },
+        );
+    }
+
+    /// Tells the app that `rows` are repaired, also those it was not told of
+    /// before: it may keep what an earlier run told it.
+    pub(crate) fn rows_repaired(
+        &self,
+        space: &SpaceAddress,
+        table: &str,
+        rows: Vec<(RowUuid, BTreeSet<String>)>,
+    ) {
+        {
+            let mut published = self.published.borrow_mut();
+            let mut forgotten = BTreeSet::new();
+            for (id, _) in &rows {
+                for repair in [RepairState::WaitingForKey, RepairState::Refused] {
+                    let key = unreadable_to_others_key(table, *id, repair);
+                    if published.events.remove(&key) {
+                        forgotten.insert(key);
+                    }
+                }
+            }
+            if !forgotten.is_empty() {
+                published.event_order.retain(|key| !forgotten.contains(key));
+            }
+        }
+        let report = |(id, columns): (RowUuid, BTreeSet<String>)| Report::RowUnreadableToOthers {
+            table: table.to_owned(),
+            id,
+            columns: columns.into_iter().collect(),
+            space: db_address(space),
+            repair: RepairState::Repaired,
+        };
+        let told: Vec<_> = rows.into_iter().map(report).collect();
+        if !told.is_empty() {
+            self.flush(told);
+        }
+    }
+
     pub(crate) fn conflicting_account_key(
         &self,
         key: &jazz_e2ee::protocol::account::NonDerivedSealingKey,
@@ -1536,6 +2351,15 @@ impl Shared {
             listener(report);
         }
     }
+}
+
+/// What makes a report of a row only this device can read the same event.
+fn unreadable_to_others_key(table: &str, id: RowUuid, repair: RepairState) -> String {
+    format!(
+        "row-unreadable-to-others:{}:{table}:{}",
+        repair.as_str(),
+        id.0
+    )
 }
 
 /// The core's form of a space address.
@@ -1762,6 +2586,7 @@ mod missing_queue_tests {
                 identifier: space.to_owned(),
             },
             epoch_id: "e".to_owned(),
+            accepted: true,
         }
     }
 
@@ -1849,5 +2674,708 @@ mod missing_queue_tests {
                 epoch_id: dropped.epoch_id,
             })
         );
+    }
+}
+
+/// Why a member's key delivery is left to later when the client closes
+/// before it settled.
+pub(crate) const CLOSED_BEFORE_DELIVERY: &str =
+    "closed: the client closed before the key delivery to the member settled";
+
+/// How the key delivery to an account a member row of this client's writes
+/// added settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberDelivery {
+    /// The authority accepted a delivery of every version this device
+    /// holds that the account lacked, or it already had them.
+    Delivered,
+    /// The space has no root, so no key: there is nothing to deliver yet.
+    /// The write that creates its root does not wait for deliveries.
+    NothingToDeliverYet,
+    /// Not delivered now, with why, `"<code>: <message>"`: the runtime's
+    /// passes, or another holder's, deliver later where they can (no
+    /// sealing key yet, offline, a failed pass), or nothing can (an
+    /// account history this client cannot read).
+    Pending(String),
+}
+
+/// A member row this client's writes added: the account it added, in its
+/// space.
+#[derive(Debug, Clone)]
+pub(crate) struct AddedMember {
+    pub space: SpaceAddress,
+    pub account: String,
+}
+
+/// A write that staged a space's root: the space, and the root's row ID
+/// in the space roots table.
+#[derive(Debug, Clone)]
+pub(crate) struct RootWrite {
+    pub space: SpaceAddress,
+    pub root_id: String,
+    /// The root went up alone, ahead of the write.
+    pub alone: bool,
+    /// The write's transaction, by its portable ID, once committed.
+    pub tx: Option<String>,
+}
+
+/// Where an [`AddedMember`] row is.
+#[derive(Debug, Clone)]
+enum RowState {
+    /// Staged by a write, nobody waits for it: the space's usual pass
+    /// serves it.
+    Queued,
+    /// The app waits for it: it gets a targeted pass of its own.
+    Waited,
+    /// Its last wait settled with this outcome, or (`None`) it was left to
+    /// the space's usual passes: its pass ran, or the waits for it ended
+    /// first. A wait for it again waits for a new targeted pass, unless it
+    /// was delivered.
+    Settled(Option<MemberDelivery>),
+}
+
+#[derive(Debug)]
+struct AddedRow {
+    member: AddedMember,
+    state: RowState,
+    /// How many times its waits settled: a wait is answered by the next
+    /// one after it began.
+    settles: u64,
+    /// The waits for it now.
+    waiters: usize,
+    /// The outcome its waits last settled with.
+    last: Option<MemberDelivery>,
+    /// Its place in `queued_order`, while queued.
+    queued_at: Option<u64>,
+    /// Its place in `settled_order`, while settled and kept there.
+    settled_at: Option<u64>,
+    /// Pushed out of `settled_order` while waited for: dropped when the
+    /// last wait for it ends.
+    evict: bool,
+}
+
+/// The rows of a space the app waits for.
+#[derive(Debug, Default)]
+struct WaitedSpace {
+    rows: BTreeSet<RowUuid>,
+    /// Its targeted pass is due at the next sync: rows were waited for
+    /// since the last one, or that one settled none (it ran too early, or
+    /// failed) and its retry came due.
+    due: bool,
+}
+
+/// The member rows this client's writes added (protocol §3.4). A row is
+/// queued until the space's pass ran; the app's wait for it makes it
+/// waited until its targeted pass settles it. Every waiter reads the
+/// outcome, which is kept for the last [`MAX_REPORTS`] settled rows. A row
+/// waited for is dropped only once its last wait ends.
+#[derive(Debug, Default)]
+pub(crate) struct AddedMembers {
+    rows: BTreeMap<RowUuid, AddedRow>,
+    /// The rows of writes that staged a space's root, each with the root
+    /// and the sequence number it was marked at: a wait for the write
+    /// that stored the root waits for the space's members.
+    roots: BTreeMap<RowUuid, (RootWrite, u64)>,
+    /// The marked rows, oldest first, by sequence number.
+    roots_order: BTreeMap<u64, RowUuid>,
+    queued: BTreeMap<SpaceAddress, BTreeSet<RowUuid>>,
+    /// The queued rows, oldest first, by the sequence number they were
+    /// queued at.
+    queued_order: BTreeMap<u64, RowUuid>,
+    waited: BTreeMap<SpaceAddress, WaitedSpace>,
+    /// The settled rows kept, oldest first, by the sequence number they
+    /// settled at.
+    settled_order: BTreeMap<u64, RowUuid>,
+    next_seq: u64,
+    wakers: Vec<std::task::Waker>,
+    /// Order entries visited to take rows out of `queued_order` and
+    /// `settled_order`, for tests bounding the cost of removal.
+    #[cfg(test)]
+    removal_visits: usize,
+}
+
+impl AddedMembers {
+    /// A member row a write staged. Past `bound` queued rows the oldest is
+    /// left to the space's passes, as one whose pass ran is.
+    pub(crate) fn add(&mut self, row: RowUuid, member: AddedMember, bound: usize) {
+        if let Some(kept) = self.rows.get(&row)
+            && matches!(kept.state, RowState::Waited)
+        {
+            return;
+        }
+        self.unindex(row);
+        self.unorder_settled(row);
+        let (settles, waiters, last) = self.rows.get(&row).map_or((0, 0, None), |kept| {
+            (kept.settles, kept.waiters, kept.last.clone())
+        });
+        self.queued
+            .entry(member.space.clone())
+            .or_default()
+            .insert(row);
+        let seq = self.next_seq();
+        self.queued_order.insert(seq, row);
+        self.rows.insert(
+            row,
+            AddedRow {
+                member,
+                state: RowState::Queued,
+                settles,
+                waiters,
+                last,
+                queued_at: Some(seq),
+                settled_at: None,
+                evict: false,
+            },
+        );
+        while self.queued_order.len() > bound {
+            let Some((_, oldest)) = self.queued_order.first_key_value() else {
+                break;
+            };
+            self.leave_to_passes(*oldest);
+        }
+    }
+
+    /// Counts `visited` order entries toward the removal visits tests read.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn visited(&mut self, visited: usize) {
+        #[cfg(test)]
+        {
+            self.removal_visits += visited;
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// Keeps `row`, settled now, as the newest settled row.
+    fn order_settled(&mut self, row: RowUuid) {
+        let seq = self.next_seq();
+        if let Some(kept) = self.rows.get_mut(&row) {
+            kept.settled_at = Some(seq);
+            kept.evict = false;
+            self.settled_order.insert(seq, row);
+        }
+    }
+
+    /// Takes `row` out of the settled order: it is queued or waited for
+    /// again.
+    fn unorder_settled(&mut self, row: RowUuid) {
+        let Some(kept) = self.rows.get_mut(&row) else {
+            return;
+        };
+        kept.evict = false;
+        if let Some(seq) = kept.settled_at.take() {
+            self.settled_order.remove(&seq);
+            self.visited(1);
+        }
+    }
+
+    /// A write of `row` staged the root `root`. The last
+    /// [`MAX_REPORTS`] marks are kept.
+    pub(crate) fn root_written(&mut self, row: RowUuid, root: RootWrite) {
+        self.root_forgotten(row);
+        let seq = self.next_seq();
+        self.roots.insert(row, (root, seq));
+        self.roots_order.insert(seq, row);
+        while self.roots_order.len() > MAX_REPORTS {
+            if let Some((_, oldest)) = self.roots_order.pop_first() {
+                self.roots.remove(&oldest);
+            }
+        }
+    }
+
+    /// The root a write of `row` staged, if one did.
+    /// This client's transaction `tx` wrote `row`: the first since its mark
+    /// is the marked write.
+    pub(crate) fn root_write_committed(&mut self, row: RowUuid, tx: impl FnOnce() -> String) {
+        if let Some((root, _)) = self.roots.get_mut(&row)
+            && root.alone
+            && root.tx.is_none()
+        {
+            root.tx = Some(tx());
+        }
+    }
+
+    pub(crate) fn root_of(&self, row: RowUuid) -> Option<RootWrite> {
+        self.roots.get(&row).map(|(root, _)| root.clone())
+    }
+
+    /// Forgets the mark of `row`.
+    pub(crate) fn root_forgotten(&mut self, row: RowUuid) {
+        if let Some((_, seq)) = self.roots.remove(&row) {
+            self.roots_order.remove(&seq);
+        }
+    }
+
+    /// Forgets the marks of the roots `root_ids`, which the database
+    /// dropped: their writes stored no root.
+    pub(crate) fn roots_dropped(&mut self, root_ids: &BTreeSet<String>) {
+        let rows: Vec<RowUuid> = self
+            .roots
+            .iter()
+            .filter(|(_, (root, _))| root_ids.contains(&root.root_id))
+            .map(|(row, _)| *row)
+            .collect();
+        for row in rows {
+            self.root_forgotten(row);
+        }
+    }
+
+    /// A member row of `space` found in the store, unless this client has
+    /// it already: queued, as one its own write added.
+    pub(crate) fn add_found(&mut self, row: RowUuid, member: AddedMember, bound: usize) {
+        if !self.rows.contains_key(&row) {
+            self.add(row, member, bound);
+        }
+    }
+
+    /// Takes `row` out of the queued and waited indexes.
+    fn unindex(&mut self, row: RowUuid) {
+        let Some(kept) = self.rows.get_mut(&row) else {
+            return;
+        };
+        if let Some(seq) = kept.queued_at.take() {
+            self.queued_order.remove(&seq);
+            self.visited(1);
+        }
+        let Some(kept) = self.rows.get(&row) else {
+            return;
+        };
+        let space = &kept.member.space;
+        match kept.state {
+            RowState::Queued => {
+                if let Some(rows) = self.queued.get_mut(space) {
+                    rows.remove(&row);
+                    if rows.is_empty() {
+                        self.queued.remove(space);
+                    }
+                }
+            }
+            RowState::Waited => {
+                if let Some(waited) = self.waited.get_mut(space) {
+                    waited.rows.remove(&row);
+                    if waited.rows.is_empty() {
+                        self.waited.remove(space);
+                    }
+                }
+            }
+            RowState::Settled(_) => {}
+        }
+    }
+
+    /// Leaves `row` to the space's usual passes, unanswered: a later wait
+    /// for it waits for a targeted pass.
+    fn leave_to_passes(&mut self, row: RowUuid) {
+        self.unindex(row);
+        if let Some(kept) = self.rows.get_mut(&row) {
+            kept.state = RowState::Settled(None);
+            self.order_settled(row);
+        }
+        self.trim();
+    }
+
+    /// The rows of `space` queued now, for [`AddedMembers::pass_ran`].
+    pub(crate) fn queued_rows(&self, space: &SpaceAddress) -> BTreeSet<RowUuid> {
+        self.queued.get(space).cloned().unwrap_or_default()
+    }
+
+    /// The space's pass ran and served the rows `rows` that were queued
+    /// before it read: they leave the queue.
+    pub(crate) fn pass_ran(&mut self, rows: &BTreeSet<RowUuid>) {
+        for row in rows {
+            if self
+                .rows
+                .get(row)
+                .is_some_and(|kept| matches!(kept.state, RowState::Queued))
+            {
+                self.leave_to_passes(*row);
+            }
+        }
+    }
+
+    /// The rows of `space` the app waits for, with their accounts.
+    pub(crate) fn targets(&self, space: &SpaceAddress) -> BTreeMap<RowUuid, String> {
+        self.waited
+            .get(space)
+            .map(|waited| {
+                waited
+                    .rows
+                    .iter()
+                    .filter_map(|row| Some((*row, self.rows.get(row)?.member.account.clone())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The spaces whose targeted pass is due.
+    pub(crate) fn due_spaces(&self) -> BTreeSet<SpaceAddress> {
+        self.waited
+            .iter()
+            .filter(|(_, waited)| waited.due)
+            .map(|(space, _)| space.clone())
+            .collect()
+    }
+
+    /// Order entries visited to take rows out of the queued and settled
+    /// orders so far.
+    #[cfg(test)]
+    pub(crate) fn removal_visits(&self) -> usize {
+        self.removal_visits
+    }
+
+    /// How many rows the app waits for.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn waited_count(&self) -> usize {
+        self.waited.values().map(|waited| waited.rows.len()).sum()
+    }
+
+    /// Whether the app waits for rows of `space`.
+    pub(crate) fn has_targets(&self, space: &SpaceAddress) -> bool {
+        self.waited.contains_key(space)
+    }
+
+    /// Whether the app waits for rows of `space` other than `rows`.
+    pub(crate) fn has_targets_beyond(
+        &self,
+        space: &SpaceAddress,
+        rows: &BTreeMap<RowUuid, String>,
+    ) -> bool {
+        self.waited
+            .get(space)
+            .is_some_and(|waited| waited.rows.iter().any(|row| !rows.contains_key(row)))
+    }
+
+    /// The targeted pass over `space` ran: the next waits for its retry,
+    /// or for rows waited for anew.
+    pub(crate) fn tried(&mut self, space: &SpaceAddress) {
+        if let Some(waited) = self.waited.get_mut(space) {
+            waited.due = false;
+        }
+    }
+
+    /// The app waits for `rows`: each not delivered yet is waited for, its
+    /// targeted pass due. The spaces they are in.
+    pub(crate) fn await_rows(&mut self, rows: &[RowUuid]) -> BTreeSet<SpaceAddress> {
+        let mut spaces = BTreeSet::new();
+        for row in rows {
+            let Some(kept) = self.rows.get(row) else {
+                continue;
+            };
+            if matches!(
+                kept.state,
+                RowState::Settled(Some(MemberDelivery::Delivered))
+            ) {
+                continue;
+            }
+            let space = kept.member.space.clone();
+            if !matches!(kept.state, RowState::Waited) {
+                self.unindex(*row);
+                self.unorder_settled(*row);
+                self.rows.get_mut(row).expect("found above").state = RowState::Waited;
+            }
+            let waited = self.waited.entry(space.clone()).or_default();
+            waited.rows.insert(*row);
+            waited.due = true;
+            spaces.insert(space);
+        }
+        spaces
+    }
+
+    /// Settles `row` with `outcome`, unless it settled already.
+    fn settle(&mut self, row: RowUuid, outcome: MemberDelivery) {
+        let Some(kept) = self.rows.get(&row) else {
+            return;
+        };
+        if matches!(kept.state, RowState::Settled(_)) {
+            return;
+        }
+        self.unindex(row);
+        let kept = self.rows.get_mut(&row).expect("found above");
+        kept.state = RowState::Settled(Some(outcome.clone()));
+        kept.last = Some(outcome);
+        kept.settles += 1;
+        self.order_settled(row);
+        self.trim();
+        for waker in self.wakers.drain(..) {
+            waker.wake();
+        }
+    }
+
+    /// Settles the waited rows among `rows`, each with `outcome(account)`:
+    /// rows waited for after a pass began wait for one of their own.
+    pub(crate) fn settle_rows(
+        &mut self,
+        rows: &BTreeMap<RowUuid, String>,
+        outcome: impl Fn(&str) -> MemberDelivery,
+    ) {
+        for (row, account) in rows {
+            if self
+                .rows
+                .get(row)
+                .is_some_and(|kept| matches!(kept.state, RowState::Waited))
+            {
+                self.settle(*row, outcome(account));
+            }
+        }
+    }
+
+    /// Settles every waited row of `space` with `outcome`.
+    pub(crate) fn settle_space(&mut self, space: &SpaceAddress, outcome: MemberDelivery) {
+        let rows = self.targets(space);
+        self.settle_rows(&rows, |_| outcome.clone());
+    }
+
+    /// Settles `rows` waited for or queued with `outcome` (the client is
+    /// offline: no pass can run now).
+    pub(crate) fn settle_now(&mut self, rows: &[RowUuid], outcome: MemberDelivery) {
+        for row in rows {
+            let settle = self.rows.get(row).is_some_and(|kept| match &kept.state {
+                RowState::Queued | RowState::Waited | RowState::Settled(None) => true,
+                RowState::Settled(Some(done)) => *done != MemberDelivery::Delivered,
+            });
+            if settle {
+                if let Some(kept) = self.rows.get_mut(row)
+                    && matches!(kept.state, RowState::Settled(_))
+                {
+                    // Settled before: waits again, to be settled now.
+                    kept.state = RowState::Waited;
+                    let space = kept.member.space.clone();
+                    self.waited.entry(space).or_default().rows.insert(*row);
+                    self.unorder_settled(*row);
+                }
+                self.settle(*row, outcome.clone());
+            }
+        }
+    }
+
+    /// Settles `row` with `outcome` if it is queued or waited for.
+    pub(crate) fn settle_row(&mut self, row: RowUuid, outcome: MemberDelivery) {
+        self.settle(row, outcome);
+    }
+
+    /// Settles every row queued or waited for.
+    pub(crate) fn settle_all(&mut self, outcome: MemberDelivery) {
+        let rows: Vec<RowUuid> = self
+            .rows
+            .iter()
+            .filter(|(_, kept)| !matches!(kept.state, RowState::Settled(_)))
+            .map(|(row, _)| *row)
+            .collect();
+        for row in rows {
+            self.settle(row, outcome.clone());
+        }
+    }
+
+    /// Drops the oldest settled rows past [`MAX_REPORTS`]. One still waited
+    /// for is dropped when its last wait ends.
+    fn trim(&mut self) {
+        while self.settled_order.len() > MAX_REPORTS {
+            let Some((_, oldest)) = self.settled_order.pop_first() else {
+                break;
+            };
+            let Some(kept) = self.rows.get_mut(&oldest) else {
+                continue;
+            };
+            kept.settled_at = None;
+            if kept.waiters == 0 {
+                self.rows.remove(&oldest);
+            } else {
+                kept.evict = true;
+            }
+        }
+    }
+
+    /// A wait for `row` begins: the settle count it waits past, `None`
+    /// when it is not waited for (it is answered now).
+    pub(crate) fn begin_wait(&mut self, row: RowUuid) -> Option<u64> {
+        let kept = self.rows.get_mut(&row)?;
+        if !matches!(kept.state, RowState::Waited) {
+            return None;
+        }
+        kept.waiters += 1;
+        Some(kept.settles)
+    }
+
+    /// A wait for `row` ended, answered or not. The last to end unanswered
+    /// leaves the row to the space's passes: nobody waits for it now.
+    pub(crate) fn end_wait(&mut self, row: RowUuid) {
+        let Some(kept) = self.rows.get_mut(&row) else {
+            return;
+        };
+        kept.waiters = kept.waiters.saturating_sub(1);
+        if kept.waiters > 0 {
+            return;
+        }
+        let waited = matches!(kept.state, RowState::Waited);
+        let evicted = kept.evict && matches!(kept.state, RowState::Settled(_));
+        if waited {
+            self.leave_to_passes(row);
+        } else if evicted {
+            self.rows.remove(&row);
+        }
+    }
+
+    /// The answer to a wait for `row` that began at `started` (see
+    /// [`AddedMembers::begin_wait`]): `None` while it waits, else the
+    /// outcome, `Some(None)` for a row this client has none for.
+    pub(crate) fn answer(
+        &self,
+        row: RowUuid,
+        started: Option<u64>,
+    ) -> Option<Option<MemberDelivery>> {
+        let Some(kept) = self.rows.get(&row) else {
+            return Some(None);
+        };
+        match started {
+            Some(started) if kept.settles <= started => None,
+            Some(_) => Some(kept.last.clone()),
+            None => match &kept.state {
+                RowState::Settled(outcome) => Some(outcome.clone()),
+                RowState::Queued | RowState::Waited => Some(kept.last.clone()),
+            },
+        }
+    }
+
+    pub(crate) fn wait(&mut self, waker: &std::task::Waker) {
+        if !self.wakers.iter().any(|kept| kept.will_wake(waker)) {
+            self.wakers.push(waker.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod added_members_tests {
+    use super::*;
+
+    fn row(i: usize) -> RowUuid {
+        RowUuid(uuid::Uuid::from_u128(i as u128 + 1))
+    }
+
+    fn space() -> SpaceAddress {
+        SpaceAddress {
+            scope_id: "projects".into(),
+            identifier: "plans".into(),
+        }
+    }
+
+    fn member() -> AddedMember {
+        AddedMember {
+            space: space(),
+            account: "bob".into(),
+        }
+    }
+
+    #[test]
+    fn rows_of_a_wait_past_the_limit_are_dropped_when_their_waits_end() {
+        let mut added = AddedMembers::default();
+        let rows: Vec<RowUuid> = (0..MAX_REPORTS + 500).map(row).collect();
+        for row in &rows {
+            added.add(*row, member(), usize::MAX);
+        }
+        added.await_rows(&rows);
+        let started: Vec<Option<u64>> = rows.iter().map(|row| added.begin_wait(*row)).collect();
+        added.settle_space(&space(), MemberDelivery::Delivered);
+
+        // Every waiter still reads its outcome.
+        for (row, started) in rows.iter().zip(&started) {
+            assert!(started.is_some());
+            assert_eq!(
+                added.answer(*row, *started),
+                Some(Some(MemberDelivery::Delivered))
+            );
+        }
+        assert_eq!(added.rows.len(), rows.len());
+
+        for row in &rows {
+            added.end_wait(*row);
+        }
+        assert_eq!(added.rows.len(), MAX_REPORTS);
+        assert_eq!(added.settled_order.len(), MAX_REPORTS);
+        assert!(!added.rows.contains_key(&rows[0]));
+        assert!(added.rows.contains_key(&rows[rows.len() - 1]));
+    }
+
+    #[test]
+    fn a_pass_over_a_full_queue_leaves_every_row_to_the_passes() {
+        let mut added = AddedMembers::default();
+        let rows: Vec<RowUuid> = (0..MAX_REPORTS).map(row).collect();
+        for row in &rows {
+            added.add(*row, member(), usize::MAX);
+        }
+        let queued = added.queued_rows(&space());
+        assert_eq!(queued.len(), MAX_REPORTS);
+        let before = added.removal_visits();
+        added.pass_ran(&queued);
+        // Each row leaves the queue at the cost of one entry, not a scan.
+        assert!(added.removal_visits() - before <= MAX_REPORTS);
+
+        assert!(added.queued_rows(&space()).is_empty());
+        assert!(added.queued_order.is_empty());
+        assert_eq!(added.settled_order.len(), MAX_REPORTS);
+        for row in &rows {
+            assert!(matches!(added.rows[row].state, RowState::Settled(None)));
+        }
+    }
+
+    #[test]
+    fn a_row_queued_again_is_the_newest_in_the_queue() {
+        let mut added = AddedMembers::default();
+        for i in 0..3 {
+            added.add(row(i), member(), 3);
+        }
+        added.pass_ran(&BTreeSet::from([row(0)]));
+        added.add(row(0), member(), 3);
+        added.add(row(3), member(), 3);
+
+        // Past the bound, the oldest queued row (1) leaves the queue, not the
+        // one queued again.
+        assert_eq!(
+            added.queued_rows(&space()),
+            BTreeSet::from([row(0), row(2), row(3)])
+        );
+        assert_eq!(added.queued_order.len(), 3);
+        assert!(matches!(added.rows[&row(1)].state, RowState::Settled(None)));
+        assert_eq!(added.settled_order.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod collector_tests {
+    use super::*;
+
+    /// Contract: a repair read collects what is noted while it runs itself,
+    /// across its waits, and nothing another read notes in between, before
+    /// or after.
+    #[test]
+    fn a_repair_read_collects_only_its_own_notes() {
+        let collector = Collector::default();
+        let space = SpaceAddress {
+            scope_id: uuid::Uuid::nil().to_string(),
+            identifier: uuid::Uuid::nil().to_string(),
+        };
+        let row = |n: u128| RowUuid(uuid::Uuid::from_u128(n));
+        let note = |n| collector.note("notes", row(n), &space, "body");
+        note(1);
+        let mut read = std::pin::pin!(collector.during(async {
+            note(2);
+            let mut waited = false;
+            std::future::poll_fn(|_| match std::mem::replace(&mut waited, true) {
+                true => std::task::Poll::Ready(()),
+                false => std::task::Poll::Pending,
+            })
+            .await;
+            note(3);
+        }));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        note(4);
+        let std::task::Poll::Ready(((), noted)) = read.as_mut().poll(&mut context) else {
+            panic!("the read waits once");
+        };
+        note(5);
+        let rows: Vec<RowUuid> = noted.into_keys().map(|(_, row)| row).collect();
+        assert_eq!(rows, [row(2), row(3)]);
     }
 }

@@ -6,6 +6,7 @@
 //! row and the tree it names still commit together.
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
@@ -20,7 +21,7 @@ use bytes::Bytes;
 use jazz::chunk_store::{ChunkStore, FileChunkStore, NodeKey, StoreFuture};
 use jazz::db::{
     Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, ReadOpts, ReadTier,
-    SyncMessage, Transport, TransportError, block_on,
+    SyncMessage, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{Query, col, eq, lit};
@@ -384,23 +385,6 @@ fn a_failed_put_keeps_the_bytes_and_is_retried() {
     drop(db);
     let db = open(&path, Some(Arc::new(remote.clone()))).unwrap();
     assert_eq!(body(&db, 1), value);
-}
-
-/// A duplex between a replica and its server.
-struct Pipe {
-    out: Rc<RefCell<VecDeque<SyncMessage>>>,
-    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
 }
 
 /// A server whose leaves are only in an asynchronous chunk store serves a
@@ -2148,7 +2132,10 @@ fn a_session_read_is_decoded_only_where_its_leaves_may_have_to_be_fetched() {
             wait: None,
             view: Box::new(ReadViewSourceSpec::Current),
             since: None,
-            span: ReadSpan::Once { at: None },
+            span: ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
         });
         let before = jazz::cell_ranges_for_test();
         let mut settled = false;
@@ -2205,7 +2192,10 @@ fn a_session_read_of_a_value_with_a_lost_leaf_is_answered_with_its_row() {
             wait: None,
             view: Box::new(ReadViewSourceSpec::Current),
             since: None,
-            span: ReadSpan::Once { at: None },
+            span: ReadSpan::Once {
+                at: None,
+                mode: None,
+            },
         });
         for _ in 0..8 {
             block_on(server.tick()).unwrap();

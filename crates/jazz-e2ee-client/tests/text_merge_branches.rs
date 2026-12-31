@@ -21,9 +21,6 @@
 //! row's branch. The test holds each runtime's clock still and runs the
 //! resolve pass ([`E2eeClient::resolve_merges`]) where a runtime would.
 
-// Behind the `e2ee-text-merge` gate (this crate's feature).
-#![cfg(feature = "e2ee-text-merge")]
-
 mod common;
 
 use std::cell::RefCell;
@@ -81,6 +78,7 @@ fn schema() -> JazzSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies,
+            sharding: None,
             branch_by: branch_by.into_iter().map(Into::into).collect(),
             history: Default::default(),
         }
@@ -725,6 +723,43 @@ fn a_frozen_cut_reads_one_value_across_resolutions() {
             net.read(i, View::Main, row).as_deref(),
             Some("later"),
             "device {i}"
+        );
+    }
+}
+
+/// Contract (`INV-E2EE-MERGE-3`, frozen base): an editor who changes the
+/// title in the draft over a capture, offline, still reads the body's
+/// effective value, which the unsettled first copy carries from main's
+/// version at the cut: main's newest, or one main has moved past.
+///
+/// ```text
+///   device 0, 1 (main) ── concurrent bodies ──► mark      capture
+///   main ── (moves on: a later title) ─►
+///   device 0 (draft over the capture) ── title, not synced: reads the merge
+/// ```
+#[test]
+fn an_unsettled_first_copy_over_a_cut_reads_main_s_effective_value() {
+    for moves_on in [false, true] {
+        let net = Net::new();
+        let row = net.insert("a b c");
+        net.concurrent((0, 1), View::Main, row, "a B c", "a b C");
+        net.capture();
+        if moves_on {
+            net.write(0, View::Main, row, "title", "later");
+            net.sync_all();
+        }
+        net.write(0, View::Frozen, row, "title", "draft title");
+        let read = || net.read(0, View::Frozen, row);
+        assert_eq!(
+            read().as_deref(),
+            Some("a B C"),
+            "offline, main moves on {moves_on}"
+        );
+        net.sync_all();
+        assert_eq!(
+            read().as_deref(),
+            Some("a B C"),
+            "settled, main moves on {moves_on}"
         );
     }
 }

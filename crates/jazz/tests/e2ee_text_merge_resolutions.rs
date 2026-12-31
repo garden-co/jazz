@@ -67,7 +67,7 @@ fn account(who: u8) -> Value {
 }
 
 fn session(who: u8) -> WriteIdentity {
-    WriteIdentity::Session(author(who))
+    WriteIdentity::session(author(who), Default::default())
 }
 
 // ---- the app ----
@@ -125,6 +125,7 @@ fn schema(using: PolicyExpr, with_check: Option<PolicyExpr>) -> JazzSchema {
             .with_insert(PolicyExpr::True)
             .with_update(Some(using), with_check.unwrap_or_else(writers))
             .with_delete(PolicyExpr::True),
+        sharding: None,
         branch_by: Vec::new(),
         history: Default::default(),
     };
@@ -859,7 +860,7 @@ fn only_core_writes_marks_and_copies_and_no_one_changes_a_row() {
                 id,
                 BTreeMap::from([("at".to_owned(), Value::I64(1))]),
                 UpdateOptions {
-                    identity,
+                    identity: identity.clone(),
                     ..Default::default()
                 },
             ))
@@ -1145,7 +1146,7 @@ fn a_resolution_is_placed_and_held_with_its_target_row() {
         *row().0.as_bytes(),
         "placed by the target row"
     );
-    assert_ne!(placed, HeldRow::of(std::slice::from_ref(&op)));
+    assert_ne!(placed[0].row, own);
     // Any other row is placed by its own key.
     let doc = WireOp::from(WireWrite::Delete {
         table: placed[0].table.clone(),
@@ -1153,9 +1154,13 @@ fn a_resolution_is_placed_and_held_with_its_target_row() {
         target: WireTarget::Root,
         at: None,
     });
+    let doc_placement = block_on(net.core.shard().placement(&[doc])).unwrap();
     assert_eq!(
-        block_on(net.core.shard().placement(std::slice::from_ref(&doc))).unwrap(),
-        HeldRow::of(std::slice::from_ref(&doc))
+        doc_placement,
+        [HeldRow {
+            table: placed[0].table.clone(),
+            row: *row().0.as_bytes(),
+        }]
     );
     let holder = CommitRef {
         node: [1; 16],
@@ -1166,7 +1171,7 @@ fn a_resolution_is_placed_and_held_with_its_target_row() {
         tx: 1,
     };
     assert!(matches!(
-        block_on(net.core.shard().hold(holder, &HeldRow::of(&[doc]), b"doc")).unwrap(),
+        block_on(net.core.shard().hold(holder, &doc_placement, b"doc")).unwrap(),
         Held::At(_)
     ));
     assert_eq!(

@@ -25,6 +25,7 @@
 //! and a frozen view is not moved by base edits after its cut.
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use crate::common::duplex_transport;
@@ -84,6 +85,7 @@ fn schema() -> JazzSchema {
         indexed_columns: None,
         composite_indexes: Vec::new(),
         policies: allow_all_policies(),
+        sharding: None,
         branch_by: if branched {
             vec!["branch_id".into()]
         } else {
@@ -873,22 +875,6 @@ fn a_blind_serializable_write_of_an_unreadable_row_is_denied_not_conflicting() {
 }
 
 // ---- a base naming another node's commit ----
-
-struct Pipe {
-    out: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>>,
-    inbound: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<jazz::db::SyncMessage>>>,
-}
-
-impl jazz::db::Transport for Pipe {
-    fn send(&mut self, message: jazz::db::SyncMessage) -> Result<(), jazz::db::TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<jazz::db::SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
-}
 
 /// Connect `client` to `server` as `who`; the queue of what it sends up.
 fn connect_tapped(

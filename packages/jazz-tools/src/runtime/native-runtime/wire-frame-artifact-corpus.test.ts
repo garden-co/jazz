@@ -53,6 +53,20 @@ describe("wire frame artifact corpus", () => {
     });
   });
 
+  it("round-trips Rust sync batches and preserves message boundaries", () => {
+    const manifest = syncWireCorpus();
+    for (const fixture of manifest.frames) {
+      const batch = hexToBytes(fixture.batch_hex);
+      const frames = decodeWebSocketFrameBatch(batch);
+      expect(encodeWebSocketFrameBatch(frames), fixture.name).toEqual(batch);
+    }
+    const pair = manifest.frames.find((frame) => frame.name === "two messages in one batch")!;
+    const expected = ["Read", "Unsubscribe"].map((variant) =>
+      hexToBytes(manifest.messages.find((message) => message.variant === variant)!.frame_hex),
+    );
+    expect(decodeWebSocketFrameBatch(hexToBytes(pair.batch_hex))).toEqual(expected);
+  });
+
   it.skipIf(!hasJazzNapiBuild() || !hasJazzWasmBuild())(
     "executes every pinned sync message and frame and rejects malformed input through NAPI and WASM",
     async () => {

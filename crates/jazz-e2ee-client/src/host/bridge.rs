@@ -170,6 +170,8 @@ pub struct JsStore {
     /// these accept an answer.
     outstanding: RefCell<HashSet<u64>>,
     replies: RefCell<HashMap<u64, Result<Answer, StoreError>>>,
+    /// An answer came in since [`JsStore::take_answered`] was last asked.
+    answered: Cell<bool>,
     /// Overrides [`ANSWER_TIMEOUT`] (tests).
     timeout: Cell<Option<Duration>>,
     /// Called when a request is queued, so the host polls the queue soon.
@@ -349,7 +351,13 @@ impl JsStore {
             attached: attached.into_iter().map(Some).collect(),
         });
         self.replies.borrow_mut().insert(id, answer);
+        self.answered.set(true);
         true
+    }
+
+    /// Whether the host answered a request since the last call.
+    pub(super) fn take_answered(&self) -> bool {
+        self.answered.take()
     }
 
     #[cfg(test)]

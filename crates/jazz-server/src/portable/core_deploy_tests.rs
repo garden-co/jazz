@@ -393,7 +393,7 @@ fn an_account_root_of_the_wrong_kind_is_refused() {
                     cells,
                     InsertOptions {
                         row_id: Some(row),
-                        identity: WriteIdentity::Session(session),
+                        identity: WriteIdentity::session(session, Default::default()),
                         ..Default::default()
                     },
                 ));
@@ -1247,4 +1247,106 @@ fn a_core_for_no_app_decides_nothing() {
     )
     .unwrap();
     assert_eq!(stored_stage(&host), None);
+}
+
+/// Notes routed by `column` to their project; `earlier`: the deployment
+/// before it, routed by `project`, with a migration from it.
+fn routed_notes(column: &str, earlier: bool) -> LoadedApp {
+    let tables = |column: &str| {
+        json!({
+            "projects": { "columns": { "name": "string" }, "sharding": { "kind": "root" } },
+            "notes": {
+                "columns": { "title": "string", "project": "uuid", "billedTo": "uuid" },
+                "relations": {
+                    "in": { "rel": "projects", "column": "project" },
+                    "billed": { "rel": "projects", "column": "billedTo" }
+                },
+                "sharding": { "kind": "routed", "column": column, "root": "projects" }
+            }
+        })
+    };
+    let mut app = json!({
+        "$schema": "https://jazz.tools/schemas/jazz.app.v1.json",
+        "tables": tables(column),
+    });
+    if earlier {
+        app["history"] = json!({ "v1": { "tables": tables("project") } });
+        app["migrations"] = json!([{ "from": "v1", "migrate": {} }]);
+    }
+    let open = json!({ "read": "true", "insert": "true", "update": "true", "delete": "true" });
+    let permissions = permissions(json!({ "projects": open, "notes": open }));
+    artifact::load(app.to_string().as_bytes(), permissions.as_bytes())
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// A deployment that changes only a routing column takes a migration, adds
+/// no schema version, and is recorded with its own rule beside the one
+/// before it. Alice's client opens on either deployment, also on a core
+/// reopened on the store.
+///
+/// ```text
+/// deploy 1: notes by project    ─┐ one version, two definitions,
+/// deploy 2: notes by billedTo   ─┘ each with its rule and its bundle
+/// ```
+#[test]
+fn a_routing_only_deployment_is_recorded_without_a_new_version() {
+    fn check<C: SqlConnection + Send, H: CoreHost<C>>(name: &str, backing: H) {
+        let first = routed_notes("project", false);
+        let second = routed_notes("billedTo", true);
+        let mut host = Host::new(backing);
+        host.deploy(&first.deployment_body(false)).unwrap();
+
+        // Edited in place, with no migration from what is deployed.
+        let (status, refusal) = host
+            .deploy(&routed_notes("billedTo", false).deployment_body(false))
+            .unwrap_err();
+        assert_eq!(status, 422, "{name}: {refusal}");
+        assert_eq!(
+            refusal["code"], "disconnected_migration_graph",
+            "{name}: {refusal}"
+        );
+
+        let deployed = host.deploy(&second.deployment_body(false)).unwrap();
+        assert_eq!(deployed["changed"], true, "{name}");
+        assert_eq!(deployed["bundle"], second.bundle().to_hex(), "{name}");
+
+        for reopened in [false, true] {
+            if reopened {
+                host.core = None;
+                let genesis = JazzSchema::new(first.current_schema()).unwrap();
+                let store = host.host.store().unwrap();
+                let core =
+                    ServerCore::open(genesis, store, true, Some(APP_NAME.to_owned())).unwrap();
+                host.core = Some(core);
+            }
+            let core = host.core.as_mut().unwrap();
+            let rows = block_on(core.db().catalogue()).unwrap();
+            let versions = rows.schemas.iter().filter_map(|schema| schema.version);
+            assert_eq!(versions.count(), 1, "{name}: one version");
+            let mut routed_by = rows
+                .schemas
+                .iter()
+                .map(|schema| {
+                    let json = serde_json::to_value(&schema.schema).unwrap();
+                    json["tables"]["notes"]["sharding"]["column"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{name}: {json}"))
+                        .to_owned()
+                })
+                .collect::<Vec<_>>();
+            routed_by.sort();
+            assert_eq!(routed_by, ["billedTo", "project"], "{name}: both rules");
+
+            let alice = AuthorSubject::authenticated("https://idp.example", "alice").unwrap();
+            for app in [&first, &second] {
+                let trust = crate::runtime::CommitUnitTrust::Session;
+                let opened = core.open_session(alice, BTreeMap::new(), Some(app.bundle()), trust);
+                assert!(opened.is_ok(), "{name}: the bundle is served");
+            }
+            let again = host.deploy(&second.deployment_body(false)).unwrap();
+            assert_eq!(again["changed"], false, "{name}");
+        }
+    }
+    check("native file", FileHost::new());
+    check("durable object emulation", ObjectHost::new());
 }

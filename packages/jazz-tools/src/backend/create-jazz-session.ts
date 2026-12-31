@@ -3,6 +3,11 @@ import { accountAppId } from "../accounts/local-first.js";
 import { publishBeforeSignIn } from "../runtime/local-first-sign-in.js";
 import { refuseInvalidSessionConfig } from "../session/config-options.js";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import {
+  isUnsupportedStorageCodecsError,
+  UnsupportedStorageCodecsError,
+} from "../runtime/unsupported-storage-codecs-error.js";
 import { clientScope } from "../runtime/client-scope.js";
 import { admitBackendSecret } from "./admission.js";
 import { describeFailedUpgrade } from "./upgrade-status.js";
@@ -43,6 +48,8 @@ import { resolveClientInternalSessionSync } from "../runtime/client-session.js";
 import type { AppContext, PublicSession, Session } from "../runtime/context.js";
 import type { Db } from "../runtime/db.js";
 import { NoJazzAccountError } from "./no-account-error.js";
+import type { JazzUser } from "./create-jazz.js";
+import { sessionOfRequest, type JazzClientHost } from "./jazz-client-host.js";
 import {
   getTrustedReservedSession,
   setTrustedReservedSession,
@@ -61,6 +68,7 @@ import {
 } from "../web/registered-jazz-client.js";
 import {
   JazzContext,
+  pendingBackendUploads,
   type BackendContextConfig,
   type BackendNodeClock,
   type BackendSchemaInput,
@@ -115,6 +123,9 @@ export type JazzClientConfig = Omit<
 
 /** @internal `createJazz`'s own session config: it may admit itself with the core's backend secret. */
 type OpenJazzSessionConfig = Omit<JazzClientConfig, "initial" | "permissions"> & {
+  /** Set only by jazz.createClient(). */
+  host?: JazzClientHost;
+  experimental_partition?: string;
   /** The engine's policies, compiled from the app's jazz.permissions.json. */
   permissions: NonNullable<BackendContextConfig["permissions"]>;
   /** `"local-first"`: the session core's name for a device account. */
@@ -126,46 +137,70 @@ type OpenJazzSessionConfig = Omit<JazzClientConfig, "initial" | "permissions"> &
   permissionsBundle?: string;
 };
 
+/**
+ * Pass the original session from jazz.sessionFor(request) to preserve the
+ * verified login and claims, including a device login. A trusted backend
+ * can also supply an external user ID with its own claims (default {}).
+ */
+export type UserContext = PublicSession | JazzUser;
+
 export interface JazzClient extends SharedJazzClient {
   flush(): void;
   /**
-   * The database as `userId`, on a trusted backend client (one the main
-   * backend trusts with `trustWorkload(..., as: "backend")`): what the main
-   * backend's `jazz.forReqUser(request)` gives for a request of theirs.
-   * `userId` is the id the main backend's `authenticate` names the user by.
-   * Writes carry the user's identity and are checked against their
-   * permissions.
-   *
-   * `claims` are the session claims those permissions see, and only these:
-   * the main backend's `authenticate` is not asked (there is no request of
-   * the user's), so a policy that reads claims sees what you pass, `{}` when
-   * you pass none. A trusted machine already has backend authority, so this
-   * grants it nothing it lacks.
+   * The database as a user, judged by your permissions: writes carry the
+   * user's identity and are checked against their permissions. On a client
+   * of a Jazz in this process (`jazz.createClient()`) and on a trusted
+   * backend client (one the main backend trusts with `trustWorkload(..., as:
+   * "backend")`).
    *
    * The user's reads are evaluated by this client, against the permissions
    * it was opened with, so they must be the ones the main backend publishes.
-   * When opened with a jazz.permissions.json, it checks that: on a main
-   * backend that names its bundle, a client whose app and permissions make
-   * another bundle throws (`code: "bundle_mismatch"`, naming both bundle
-   * ids) rather than read with stale or laxer policies. A main backend from
+   * When opened with a jazz.permissions.json, it checks that: a client whose
+   * app and permissions make another bundle than the one the main backend
+   * publishes throws (`code: "bundle_mismatch"`, naming both bundle ids)
+   * rather than read with stale or laxer policies. A main backend from
    * before this check names none, and a client opened with compiled engine
    * policies has no bundle to compare; neither is checked.
    *
    * Throws a {@link NoJazzAccountError} (`code: "no_account"`) for a user
-   * who has no account yet: the main backend's `jazz.createAccountFor`
-   * creates one, and an `Error` with `status: 403` for a user whose identity
-   * was revoked. Any other client throws: a scoped machine already acts as
-   * its own user, and the main backend itself uses `jazz.forReqUser`.
+   * who has no account yet (the main backend's `jazz.createAccountFor`
+   * creates one), and an `Error` with `status: 403` for a user whose
+   * identity was revoked. Any other client throws: a scoped machine already
+   * acts as its own user.
    */
-  forUser(userId: string, options?: { claims?: Record<string, unknown> }): Promise<Db>;
+  forUser(user: UserContext): Promise<Db>;
+  /**
+   * Keep backend authority and stamp writes with the given identity.
+   * Accepts the same inputs as forUser. Check authorization yourself.
+   */
+  withAttribution(user: UserContext): Promise<Db>;
 }
 
-const notTrusted = (where: string) => () =>
-  Promise.reject(
-    new Error(
-      `forUser() is only on a trusted backend client (trustWorkload as "backend"); ${where}`,
-    ),
+/** Claims as `authenticate` returns them: a plain object, not an array or class instance. */
+function isPlainClaims(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function copyUserClaims(claims: JazzUser["claims"], method: string): Record<string, unknown> {
+  if (claims === undefined) return {};
+  if (!isPlainClaims(claims))
+    throw new TypeError(`${method}: claims must be a plain object (what authenticate returns)`);
+  try {
+    return structuredClone(claims);
+  } catch {
+    throw new TypeError(
+      `${method}: claims must hold plain data (what authenticate returns), not functions or symbols`,
+    );
+  }
+}
+
+function notTrusted(method: string): Error {
+  return new Error(
+    `${method}() is only on a trusted backend client. Use jazz.createClient() or trustWorkload as "backend".`,
   );
+}
 
 function uuidBytes(uuid: string): Uint8Array {
   return Uint8Array.from(Buffer.from(uuid.replaceAll("-", ""), "hex"));
@@ -180,6 +215,27 @@ function backendNodeId(config: OpenJazzSessionConfig): string {
     ),
     0,
   );
+}
+
+/** Runs `open`; if the account's store can't be opened, the error says which one it is. */
+function openingStore<T>(path: string | undefined, open: () => T): T {
+  try {
+    return open();
+  } catch (error) {
+    const { code, message } = error as { code?: unknown; message?: string };
+    if (path === undefined || (code !== "storage" && !isUnsupportedStorageCodecsError(error)))
+      throw error;
+    const named =
+      `Jazz can't open this account's store at ${path}: ${message}. ` +
+      "If it is damaged, close the app and move that folder elsewhere: what the server has comes back at the next start. " +
+      "Keep the moved folder, as only it holds writes the server never received.";
+    if (isUnsupportedStorageCodecsError(error))
+      throw new UnsupportedStorageCodecsError(error.missing ?? [], error.unknown ?? [], named, {
+        cause: error,
+        format: error.format,
+      });
+    throw Object.assign(new Error(named, { cause: error }), { code });
+  }
 }
 
 /** Each selected user opens an ordinary native client, never a backend facade. */
@@ -200,7 +256,9 @@ class NodeUserRuntimeSource extends RuntimeSource {
   private adapter: NativeRuntimeAdapter | undefined;
 
   constructor(
-    private readonly host: OpenJazzSessionConfig & { webSocket?: WebSocketConstructor },
+    private readonly host: OpenJazzSessionConfig & {
+      webSocket?: WebSocketConstructor;
+    },
     private readonly account: AccountHandle,
     /** The encryption runtime built for this account, for an app that declares encryption. */
     private readonly encryption?: {
@@ -213,6 +271,29 @@ class NodeUserRuntimeSource extends RuntimeSource {
 
   override encryptionHandle(): Encryption | undefined {
     return this.adapter?.encryptionHandle();
+  }
+
+  /** Where this account's store is on disk; `undefined` for one in memory. */
+  private storePath(): string | undefined {
+    if (this.host.driver.type !== "persistent") return undefined;
+    const scope = createHash("sha256")
+      .update(
+        JSON.stringify([
+          accountRegistry(this.account),
+          this.host.env ?? "dev",
+          this.account.id,
+          this.account.identity.issuer,
+          this.account.identity.subject,
+        ]),
+      )
+      .digest("hex");
+    return `${this.host.driver.dataPath}.accounts/${scope}`;
+  }
+
+  /** Whether an earlier run left this account a store, which may hold writes it couldn't upload. */
+  hasStore(): boolean {
+    const path = this.storePath();
+    return path !== undefined && existsSync(path);
   }
   override createClient({
     config,
@@ -229,59 +310,73 @@ class NodeUserRuntimeSource extends RuntimeSource {
     }
     const runtimeSchema = mergePermissionsIntoWasmSchema(schema, this.host.permissions);
     const trustedReservedSession = getTrustedReservedSession(config);
-    const session = resolveClientInternalSessionSync({ ...config, trustedReservedSession });
+    const session = resolveClientInternalSessionSync({
+      ...config,
+      trustedReservedSession,
+    });
     if (!session) throw new Error("Node user runtime requires an admitted account");
-    const scope = createHash("sha256")
-      .update(
-        JSON.stringify([
-          accountRegistry(this.account),
-          this.host.env ?? "dev",
-          this.account.id,
-          this.account.identity.issuer,
-          this.account.identity.subject,
-        ]),
-      )
-      .digest("hex");
-    const runtime = new NativeRuntimeAdapter(
-      backendNative().Db,
-      runtimeSchema,
-      this.host.driver.type === "persistent"
-        ? deterministicBytes(
-            `${clientScope(this.host)}:${this.host.env ?? "dev"}:${this.host.driver.dataPath}.accounts/${scope}:node`,
-          )
-        : uuidBytes(randomUUID()),
-      authorBytesForSession(session),
-      1,
-      false,
-      {
-        ...(this.host.driver.type === "persistent"
-          ? { persistentPath: `${this.host.driver.dataPath}.accounts/${scope}` }
-          : {}),
-        selfSignedClientProof: selfSignedClientProofFromConfig(config, session),
-        readAuthorizationHost: "client-local",
-        webSocket: this.host.webSocket,
-        slowQueryLog: { appId: this.host.appId, thresholdMs: this.host.slowQueryThresholdMs },
-        migrations,
-        plainEntries: declaredEntries(resolveSchemaSource(this.host.app)),
-        ...(this.encryption
-          ? {
-              encryption: {
-                ...this.encryption,
-                createHandle: (native, stateChanges) =>
-                  new Encryption(native, {
-                    stateChanges,
-                    accountSecret: deviceAccountSecretReader(this.account),
-                  }),
-              },
-            }
-          : {}),
-      },
+    const storePath = this.storePath();
+    const runtime = openingStore(
+      storePath,
+      () =>
+        new NativeRuntimeAdapter(
+          backendNative().Db,
+          runtimeSchema,
+          storePath !== undefined
+            ? deterministicBytes(
+                `${clientScope(this.host)}:${this.host.env ?? "dev"}:${storePath}:node`,
+              )
+            : uuidBytes(randomUUID()),
+          authorBytesForSession(session),
+          1,
+          false,
+          {
+            ...(storePath !== undefined ? { persistentPath: storePath } : {}),
+            selfSignedClientProof: selfSignedClientProofFromConfig(config, session),
+            readAuthorizationHost: "client-local",
+            webSocket: this.host.webSocket,
+            slowQueryLog: {
+              appId: this.host.appId,
+              thresholdMs: this.host.slowQueryThresholdMs,
+            },
+            migrations,
+            plainEntries: declaredEntries(resolveSchemaSource(this.host.app)),
+            ...(this.encryption
+              ? {
+                  encryption: {
+                    ...this.encryption,
+                    createHandle: (native, stateChanges) =>
+                      new Encryption(native, {
+                        stateChanges,
+                        accountSecret: deviceAccountSecretReader(this.account),
+                      }),
+                  },
+                }
+              : {}),
+          },
+        ),
     );
     this.adapter = runtime;
-    const context: AppContext = { ...config, appId: clientScope(config), schema: runtimeSchema };
+    const context: AppContext = {
+      ...config,
+      appId: clientScope(config),
+      schema: runtimeSchema,
+    };
     setTrustedReservedSession(context, trustedReservedSession);
-    return RuntimeClient.connectWithRuntime(runtime, context, { onAuthFailure });
+    return RuntimeClient.connectWithRuntime(runtime, context, {
+      onAuthFailure,
+    });
   }
+}
+
+/** A client whose app and permissions make another bundle than its main backend publishes. */
+function bundleMismatch(caller: string, own: string, published: string): Error {
+  return Object.assign(
+    new Error(
+      `${caller}: this client's permissions (bundle ${own}) are not the ones the main backend publishes (bundle ${published}). Open it with the app's current jazz.app.json bindings and jazz.permissions.json.`,
+    ),
+    { code: "bundle_mismatch" },
+  );
 }
 
 /** How long a Node client of an encrypting app waits on its first run for its backend to name the app id. */
@@ -321,7 +416,30 @@ export interface BackendClientSession extends Omit<JazzSession<JazzClient>, "clo
    * and it says so on the console instead.
    */
   close(options?: BackendClientCloseOptions): Promise<void>;
+  /** The open client's {@link JazzClient.forUser}. */
+  forUser: JazzClient["forUser"];
+  /** The open client's {@link JazzClient.withAttribution}. */
+  withAttribution: JazzClient["withAttribution"];
 }
+
+/** Local storage and diagnostics for jazz.createClient(). Explicit bindings
+ * can be supplied together to check them against the published bundle. */
+export type HostedClientConfig = {
+  /** Select a partition by UUID on a compatible remote store. Routing only.
+   * Privileged queries must still filter by partition. Use separate persistent
+   * data paths for different partitions. */
+  experimental_partition?: string;
+} & Partial<Pick<JazzClientConfig, "driver" | "slowQueryThresholdMs" | "subscriptionBacklogRows">> &
+  (Pick<JazzClientConfig, "app" | "permissions"> | { app?: never; permissions?: never });
+
+const HOSTED_OPTIONS = {
+  experimental_partition: true,
+  driver: true,
+  slowQueryThresholdMs: true,
+  subscriptionBacklogRows: true,
+  app: true,
+  permissions: true,
+} as const satisfies Record<keyof HostedClientConfig, true>;
 
 function refuseClientCredentials(config: object): void {
   for (const key of ["backendSecret", "jwtToken", "cookieSession", "adminSecret"]) {
@@ -361,41 +479,153 @@ export async function createJazzClient(input: JazzClientConfig): Promise<Backend
     if (Object.hasOwn(input, "webSocket")) throw new Error("Use credential instead of webSocket");
   }
   refuseInvalidSessionConfig(input, BACKEND_SESSION_OPTIONS);
+  if (typeof input.serverUrl !== "string" || !input.serverUrl)
+    throw new Error("createJazzClient: pass the main backend's serverUrl");
+  if (!input.driver) throw new Error("createJazzClient: pass a driver");
   if (input.initial !== undefined && input.initial !== "device")
     throw new Error('createJazzClient: initial is "device" or left out');
   // The session core's name for a device account.
   const initial = input.initial === "device" ? ("local-first" as const) : undefined;
+  const { permissions, bundle } = await clientPermissions(input);
   let core!: SessionCore<JazzClient>;
-  // A jazz.permissions.json is checked against the app's bindings by the Rust loader.
-  // Through a static jazz-napi import, so bundlers and file tracers ship it.
-  provideCodegenNapi(backendNative().codegen);
-  // From a jazz.permissions.json, also the bundle id it makes with the app,
-  // which `forUser` checks against the bundle the main backend publishes.
-  const loaded = isPermissionsFile(input.permissions)
-    ? await loadBackendAppFor(input.app, input.permissions)
-    : undefined;
-  const permissions =
-    loaded?.permissions ?? (await enginePermissions(input.app, input.permissions));
   const session = await createStartedJazzSession(
-    { ...input, permissions, initial, permissionsBundle: loaded?.bundle },
+    { ...input, permissions, initial, permissionsBundle: bundle },
     async (config) => {
       core = await openJazzSession(config);
       return core;
     },
   );
-  const keeps = input.driver.type !== "memory";
-  const close = async (options?: BackendClientCloseOptions) => {
-    await closeAfterUploads(core, keeps, options);
-    await session.close();
+  return backendClientSession(session, () => core, input.driver.type !== "memory");
+}
+
+/** @internal Open through the core already owned by this Jazz. */
+export async function openHostedClient(
+  host: JazzClientHost,
+  input: HostedClientConfig,
+  app: BackendSchemaInput,
+  publishedPermissions: NonNullable<BackendContextConfig["permissions"]>,
+  onClose: () => void,
+): Promise<BackendClientSession> {
+  refuseInvalidSessionConfig(input, HOSTED_OPTIONS, "jazz.createClient");
+  if ((input.app === undefined) !== (input.permissions === undefined))
+    throw new Error("jazz.createClient: supply app and permissions together");
+  const partition = input.experimental_partition;
+  if (
+    partition !== undefined &&
+    (typeof partition !== "string" ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(partition))
+  )
+    throw new Error("experimental_partition must be a UUID");
+  const driver = input.driver ?? { type: "memory" };
+  const published = host.bundle();
+  const { permissions, bundle } =
+    input.app === undefined
+      ? { permissions: publishedPermissions, bundle: published }
+      : await clientPermissions(input);
+  if (bundle !== undefined && published !== undefined && bundle !== published)
+    throw bundleMismatch("jazz.createClient", bundle, published);
+  let core!: SessionCore<JazzClient>;
+  const session = await host.opening(() =>
+    createStartedJazzSession(
+      {
+        ...input,
+        app: input.app ?? app,
+        driver,
+        appId: host.appId,
+        env: host.environment,
+        serverUrl: host.serverUrl,
+        permissions,
+        permissionsBundle: bundle,
+        initial: { backendSecret: host.backendSecret },
+        host,
+      },
+      async (config) => {
+        core = await openJazzSession(config);
+        return core;
+      },
+    ),
+  );
+  const client = session.getSnapshot().client;
+  const unlink = client ? host.link(client) : () => undefined;
+  return backendClientSession(
+    session,
+    () => core,
+    driver.type !== "memory",
+    () => {
+      unlink();
+      onClose();
+    },
+  );
+}
+
+/**
+ * The engine's policies a client opens with, and, from a
+ * jazz.permissions.json, the bundle id it makes with the app: what
+ * `forUser` checks against the bundle the main backend publishes.
+ */
+async function clientPermissions(input: {
+  app: BackendSchemaInput;
+  permissions: JazzClientConfig["permissions"];
+}): Promise<{
+  permissions: NonNullable<BackendContextConfig["permissions"]>;
+  bundle: string | undefined;
+}> {
+  // A jazz.permissions.json is checked against the app's bindings by the Rust loader.
+  // Through a static jazz-napi import, so bundlers and file tracers ship it.
+  provideCodegenNapi(backendNative().codegen);
+  const loaded = isPermissionsFile(input.permissions)
+    ? await loadBackendAppFor(input.app, input.permissions)
+    : undefined;
+  return {
+    permissions: loaded?.permissions ?? (await enginePermissions(input.app, input.permissions)),
+    bundle: loaded?.bundle,
+  };
+}
+
+/** `session` as `createJazzClient` returns it: its `close()` uploads the writes it holds first. */
+function backendClientSession(
+  session: JazzSession<JazzClient>,
+  core: () => SessionCore<JazzClient>,
+  keeps: boolean,
+  closed: () => void = () => undefined,
+): BackendClientSession {
+  let closing: Promise<void> | undefined;
+  const close = (options?: BackendClientCloseOptions) => {
+    if (closing) return closing;
+    const timeoutMs = options?.timeoutMs ?? CLOSE_WAITS_FOR_UPLOADS_MS;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      return Promise.reject(new Error("close(): timeoutMs is a number of milliseconds, 0 or more"));
+    }
+    // An explicit close and the host's shutdown share one drain and deadline.
+    closing = closeAfterUploads(core(), keeps, timeoutMs)
+      .finally(() => session.close())
+      .finally(closed);
+    return closing;
+  };
+  const client = (): JazzClient => {
+    const open = session.getSnapshot().client;
+    if (!open) throw runtimeClosedError("Backend client is closed");
+    return open;
   };
   // The session's own members (and its `db` getter), with this close.
   return Object.freeze(
-    Object.create(session, { close: { value: close, enumerable: true } }),
+    Object.create(session, {
+      close: { value: close, enumerable: true },
+      forUser: {
+        value: (async (user) => client().forUser(user)) satisfies JazzClient["forUser"],
+        enumerable: true,
+      },
+      withAttribution: {
+        value: (async (user) =>
+          client().withAttribution(user)) satisfies JazzClient["withAttribution"],
+        enumerable: true,
+      },
+    }),
   ) as BackendClientSession;
 }
 
 /** How long a backend client's `close()` waits for its writes to reach the server. */
-export const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
+const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
 
 /**
  * A backend client's `close()`: its writes live only in this process (or
@@ -409,12 +639,8 @@ export const CLOSE_WAITS_FOR_UPLOADS_MS = 10_000;
 async function closeAfterUploads(
   session: SessionCore<JazzClient>,
   keeps: boolean,
-  options: BackendClientCloseOptions = {},
+  timeoutMs: number,
 ): Promise<void> {
-  const timeoutMs = options.timeoutMs ?? CLOSE_WAITS_FOR_UPLOADS_MS;
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
-    throw new Error("close(): timeoutMs is a number of milliseconds, 0 or more");
-  }
   const db = session.getSnapshot().client?.db;
   let left: { pending: number; why: unknown } | undefined;
   if (db && timeoutMs > 0) {
@@ -446,7 +672,10 @@ async function closeAfterUploads(
       left = { pending: pendingUploads(db), why: outcome.error };
     }
   } else if (db) {
-    left = { pending: pendingUploads(db), why: "close() was asked not to wait" };
+    left = {
+      pending: pendingUploads(db),
+      why: "close() was asked not to wait",
+    };
   }
   const notUploaded = left && left.pending > 0 ? left : undefined;
   const lost =
@@ -492,7 +721,7 @@ function reasonOf(why: unknown): string {
 
 function pendingUploads(db: Db | undefined): number {
   try {
-    return db?.getSyncStatus().pendingUploads ?? 0;
+    return db ? pendingBackendUploads(db) : 0;
   } catch {
     // A db already shutting down has nothing left to upload.
     return 0;
@@ -521,9 +750,14 @@ export async function openJazzSession(
     input.credential === undefined
       ? undefined
       : credentialedTransport(input.serverUrl, input.credential, globalThis, describeFailedUpgrade);
+  const partition = input.experimental_partition;
+  const socket =
+    partition === undefined ? transport?.WebSocket : input.host?.partitionSocket?.(partition);
+  if (partition !== undefined && !socket)
+    throw new Error("experimental_partition requires remote()");
   const config: OpenJazzSessionConfig & { webSocket?: WebSocketConstructor } = {
     ...input,
-    webSocket: transport?.WebSocket,
+    webSocket: socket,
   };
   refuseClientCredentials(config);
   if (!config.app) throw new Error("Node createJazzClient requires app");
@@ -600,10 +834,14 @@ export async function openJazzSession(
   let initial = config.initial;
   let signInAsUser = false;
   // The bundle the main backend pins this trusted client's socket to.
+  let servedAppId: string | undefined;
   let servedBundle: string | undefined;
+  let warned = false;
+  /** Keys the app restored accounts from: it keeps those itself. */
+  const appKeys = new Set<string>();
   if (transport) {
     try {
-      ({ bundle: servedBundle } = await admitBackendSecret(
+      ({ appId: servedAppId, bundle: servedBundle } = await admitBackendSecret(
         `${registry.slice(0, -"/accounts".length)}/backend/admit`,
         BACKEND_CLIENT_STAND_IN_SECRET,
         { fetch: transport.fetch },
@@ -622,6 +860,20 @@ export async function openJazzSession(
     openClient: async (account) => {
       const backend = getBackendAuth(account, registry);
       if (!backend) {
+        // Its data stays on disk; its key only in this process.
+        const key = deviceAccountSecretOf(account);
+        if (
+          !warned &&
+          !config.store &&
+          config.driver.type === "persistent" &&
+          key &&
+          !appKeys.has(key)
+        ) {
+          warned = true;
+          console.warn(
+            `Jazz created a device account, but createJazzClient has no account store to keep it in. When this process ends, the account is lost unless you keep its key: the next start gets a new one, and can't open what this one keeps in ${config.driver.dataPath}, writes the server hasn't received included. Pass \`store\`, an \`AccountStore\` that keeps the account, or keep the key yourself (\`exportDeviceKey()\`) and restore it at the next start (\`restoreDeviceAccount(key)\`). Whoever has the key is that account: keep it private.`,
+          );
+        }
         const encryption = await buildNodeEncryption({
           app: config.app,
           // The app id its account was founded under (or its backend named),
@@ -643,7 +895,12 @@ export async function openJazzSession(
             // Which live queries read encrypted columns, so that they wait
             // until this client can open them.
             ...(encryption && config.encryption
-              ? { encryption: { app: config.app, store: config.encryption.store } }
+              ? {
+                  encryption: {
+                    app: config.app,
+                    store: config.encryption.store,
+                  },
+                }
               : {}),
           },
           source,
@@ -652,6 +909,8 @@ export async function openJazzSession(
         try {
           // An encrypted app starts verifying its account at open, not at its first query.
           if (encryption) db.openClientFor(resolveSchemaSource(config.app));
+          // Writes an earlier run couldn't upload do so from here on, and waits cover them.
+          else if (source.hasStore()) db.openStoredWrites(resolveSchemaSource(config.app));
           client = await createJazzClientFromDb(db);
         } catch (error) {
           await db.shutdown();
@@ -661,7 +920,12 @@ export async function openJazzSession(
           flush() {
             source.flush();
           },
-          forUser: notTrusted("this client acts as its own user"),
+          forUser: async () => {
+            throw notTrusted("forUser");
+          },
+          withAttribution: async () => {
+            throw notTrusted("withAttribution");
+          },
         });
       }
       let memoryClock: BackendNodeClock | undefined;
@@ -684,7 +948,10 @@ export async function openJazzSession(
       // The class remains internal; only a validated opaque account can reach it.
       // Its SYSTEM provenance names the backend's node.
       const context = new JazzContext(
-        { ...config, backendSecret: backend.backendSecret } as BackendContextConfig,
+        {
+          ...config,
+          backendSecret: backend.backendSecret,
+        } as BackendContextConfig,
         uuidBytes(backend.nodeId),
         memoryClock,
       );
@@ -709,6 +976,75 @@ export async function openJazzSession(
         getBackendAuth(account, registry);
       };
       const userSessionUrl = `${registry.slice(0, -"/accounts".length)}/backend/user-session`;
+      // A user's reads are evaluated here, against this client's
+      // permissions: refuse when they aren't the ones the main backend
+      // publishes (jazz#5808). Unchecked when either side names no bundle:
+      // an older main backend, or compiled engine policies instead of a
+      // jazz.permissions.json.
+      const checkScope = (method: string) => {
+        assertActive();
+        if (!config.host && !transport) throw notTrusted(method);
+        const published = config.host ? config.host.bundle() : servedBundle;
+        if (
+          published !== undefined &&
+          config.permissionsBundle !== undefined &&
+          published !== config.permissionsBundle
+        ) {
+          throw bundleMismatch(method, config.permissionsBundle, published);
+        }
+      };
+      const resolveSession = async (
+        method: "forUser" | "withAttribution",
+        target: UserContext,
+      ): Promise<Session> => {
+        checkScope(method);
+        if (!target || typeof target !== "object" || "identity" in target)
+          return sessionOfRequest(target, method, config.host?.appId ?? servedAppId);
+        if (
+          !Object.hasOwn(target, "userId") ||
+          Object.keys(target).some((key) => key !== "userId" && key !== "claims")
+        )
+          throw new TypeError(`${method}: expected { userId, claims? }`);
+        const id = target.userId;
+        if (typeof id !== "string" || !id)
+          throw new Error(
+            `${method}: pass the user's id, as the main backend's authenticate names it`,
+          );
+        const copied = copyUserClaims(target.claims, method);
+        if (config.host) {
+          const session = await config.host.userSession({ userId: id, claims: copied }, method);
+          checkScope(method);
+          return session;
+        }
+        if (!transport) throw notTrusted(method);
+        const response = await transport.fetch(userSessionUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ userId: id }),
+        });
+        if (response.status === 404) {
+          const body = (await response.json().catch(() => null)) as {
+            code?: unknown;
+          } | null;
+          if (body?.code === "no_account") throw new NoJazzAccountError(id, method);
+        }
+        if (!response.ok) {
+          const reason =
+            response.status === 403 ? ` (identity_not_authorized: ${id} was revoked)` : "";
+          throw Object.assign(
+            new Error(`${method}: the main backend answered ${response.status}${reason}`),
+            { status: response.status },
+          );
+        }
+        const { account, issuer } = (await response.json().catch(() => ({}))) as {
+          account?: unknown;
+          issuer?: unknown;
+        };
+        if (typeof account !== "string" || typeof issuer !== "string")
+          throw new Error(`${method}: the main backend's answer names no account`);
+        checkScope(method);
+        return { account_id: account, issuer, user_id: id, claims: copied, authMode: "external" };
+      };
       const backendClient = attachSubscriptionStore(
         {
           db,
@@ -716,69 +1052,12 @@ export async function openJazzSession(
             assertActive();
             context.flush();
           },
-          // Only a trusted machine: the main backend's own client acts for a
-          // user through `jazz.forReqUser`.
-          forUser: !transport
-            ? notTrusted("on the main backend, use jazz.forReqUser(request)")
-            : async (userId: string, options?: { claims?: Record<string, unknown> }) => {
-                assertActive();
-                // A user's reads are evaluated here, against this client's
-                // permissions: refuse when they aren't the ones the main
-                // backend published (jazz#5808). Unchecked when either side
-                // names no bundle: an older main backend, or compiled
-                // engine policies instead of a jazz.permissions.json.
-                if (
-                  servedBundle !== undefined &&
-                  config.permissionsBundle !== undefined &&
-                  servedBundle !== config.permissionsBundle
-                ) {
-                  throw Object.assign(
-                    new Error(
-                      `forUser: this client's permissions (bundle ${config.permissionsBundle}) are not the ones the main backend publishes (bundle ${servedBundle}). Open it with the app's current jazz.app.json bindings and jazz.permissions.json.`,
-                    ),
-                    { code: "bundle_mismatch" },
-                  );
-                }
-                if (typeof userId !== "string" || userId === "")
-                  throw new Error(
-                    "forUser: pass the user's id, as the main backend's authenticate names it",
-                  );
-                const response = await transport.fetch(userSessionUrl, {
-                  method: "POST",
-                  headers: { "content-type": "application/json" },
-                  body: JSON.stringify({ userId }),
-                });
-                if (response.status === 404) {
-                  const body = (await response.json().catch(() => null)) as {
-                    code?: unknown;
-                  } | null;
-                  if (body?.code === "no_account") throw new NoJazzAccountError(userId, "forUser");
-                }
-                if (!response.ok) {
-                  const reason =
-                    response.status === 403
-                      ? ` (identity_not_authorized: ${userId} was revoked)`
-                      : "";
-                  throw Object.assign(
-                    new Error(`forUser: the main backend answered ${response.status}${reason}`),
-                    { status: response.status },
-                  );
-                }
-                const { account, issuer } = (await response.json().catch(() => ({}))) as {
-                  account?: unknown;
-                  issuer?: unknown;
-                };
-                if (typeof account !== "string" || typeof issuer !== "string")
-                  throw new Error("forUser: the main backend's answer names no account");
-                assertActive();
-                return context.forSession({
-                  account_id: account,
-                  issuer,
-                  user_id: userId,
-                  claims: { ...options?.claims },
-                  authMode: "external",
-                });
-              },
+          async forUser(user: UserContext) {
+            return context.forSession(await resolveSession("forUser", user));
+          },
+          async withAttribution(user: UserContext) {
+            return context.withAttributionForSession(await resolveSession("withAttribution", user));
+          },
           get session(): PublicSession | null {
             return client.session;
           },
@@ -793,12 +1072,6 @@ export async function openJazzSession(
       serverDemand.set(backendClient, {
         needsServer: () => context.needsServer(),
         onServerDemand: (listener) => context.onServerDemand(listener),
-      });
-      sessionScopes.set(backendClient, (session, attribution) => {
-        assertActive();
-        return attribution
-          ? context.withAttributionForSession(session)
-          : context.forSession(session);
       });
       return backendClient;
     },
@@ -820,7 +1093,10 @@ export async function openJazzSession(
   const guarded: SessionCore<JazzClient> = Object.freeze({
     ...owned,
     createLocalFirst: refuseGuest("createDeviceAccount", owned.createLocalFirst),
-    restoreLocalFirst: refuseGuest("restoreDeviceAccount", owned.restoreLocalFirst),
+    restoreLocalFirst: refuseGuest("restoreDeviceAccount", (key: string) => {
+      appKeys.add(key);
+      return owned.restoreLocalFirst(key);
+    }),
   });
   if (signInAsUser) {
     try {
@@ -837,8 +1113,6 @@ export async function openJazzSession(
   }
   return guarded;
 }
-
-const sessionScopes = new WeakMap<object, (session: Session, attribution: boolean) => Db>();
 
 const serverDemand = new WeakMap<
   object,
@@ -865,24 +1139,4 @@ export function onBackendServerDemand(client: JazzClient, listener: () => void):
   const demand = serverDemand.get(client);
   if (!demand) throw new Error("onBackendServerDemand: not a backend client");
   return demand.onServerDemand(listener);
-}
-
-/**
- * A `Db` acting as `session`, on a backend client: for an embedder that has
- * already decided who the user is (createJazz). Not part of the public API.
- */
-export function backendDbForSession(client: JazzClient, session: Session): Db {
-  const scope = sessionScopes.get(client);
-  if (!scope) throw new Error("Session scopes require a backend account");
-  return scope(session, false);
-}
-
-/**
- * A `Db` with backend authority whose writes are stamped as `session`'s user,
- * on a backend client (createJazz). Not part of the public API.
- */
-export function backendDbAttributedTo(client: JazzClient, session: Session): Db {
-  const scope = sessionScopes.get(client);
-  if (!scope) throw new Error("Session scopes require a backend account");
-  return scope(session, true);
 }

@@ -42,13 +42,14 @@ import {
 } from "./client-session.js";
 import type { WasmSchema } from "../drivers/types.js";
 import { httpUrlToWs } from "./url.js";
+import { isBrowserPhysicalDatabaseBusyError } from "./browser-physical-database-epoch.js";
 import { authorBytesForSession } from "./author-id.js";
 import {
   createBrowserAuthSessionKey,
   createBrowserStorageOwner,
   createBrowserWorkerFingerprint,
 } from "./browser-worker-config.js";
-import { getRuntimeSchemaCacheKey } from "../drivers/schema-wire.js";
+import { getRuntimeSchemaCacheKey, getWorkerAdmissionSchemaKey } from "../drivers/schema-wire.js";
 import { randomNodeUuidBytes } from "./runtime-entropy.js";
 import { buildEncryption, compiledBindings } from "../encryption/build.js";
 import { browserPrivateStore } from "../encryption/browser-store.js";
@@ -133,7 +134,7 @@ export { selfSignedClientProofFromConfig };
  * learned from its backend, so a browser shares keys with the app's Node
  * and native clients), else its client scope.
  */
-export function encryptionDomain(config: DbConfig): string {
+function encryptionDomain(config: DbConfig): string {
   return config.localFirstFounding ?? clientScope(config);
 }
 
@@ -399,12 +400,18 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
     // adopting client's own are in place. A failure before then is kept by
     // the connection and reported by its `ready()`.
     let target: WorkerConnectionCallbacks | null = null;
+    // Another deployment's worker still held the store when this one asked,
+    // and nothing asks again on this connection.
+    let foundStoreBusy = false;
     const relay: WorkerConnectionCallbacks = {
       onAuthFailure: (reason, message) => target?.onAuthFailure(reason, message),
       onAuthRestored: () => target?.onAuthRestored(),
       onExplicitOfflineChange: (offline) => target?.onExplicitOfflineChange?.(offline),
       onRemoteLinkChange: (state, link) => target?.onRemoteLinkChange?.(state, link),
-      onFailure: (error) => target?.onFailure(error),
+      onFailure: (error) => {
+        foundStoreBusy ||= isBrowserPhysicalDatabaseBusyError(error);
+        target?.onFailure(error);
+      },
       onStorageReset: (resetId) => target?.onStorageReset?.(resetId),
       onStorageInvalidated: () => target?.onStorageInvalidated?.(),
       onNewerBuild: () => target?.onNewerBuild?.(),
@@ -433,6 +440,8 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
         const client = context.client.getRuntime();
         if (
           !(client instanceof NativeRuntimeAdapter) ||
+          // The page has got its lease since: the store is free now.
+          foundStoreBusy ||
           getRuntimeSchemaCacheKey(context.schema) !== schemaKey ||
           !sameWorkerRequest(
             this.browserWorkerRequest(context.config, context.schema, client.migrations),
@@ -505,7 +514,7 @@ export class DefaultRuntimeSource extends RuntimeSource<DbConfig> {
       fingerprint: createBrowserWorkerFingerprint(
         { ...config, runtimeSources: browserWorkerRuntimeSources(config) },
         dbName,
-        getRuntimeSchemaCacheKey(schema),
+        getWorkerAdmissionSchemaKey(schema),
       ),
     };
   }

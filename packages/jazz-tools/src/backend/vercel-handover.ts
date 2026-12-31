@@ -55,8 +55,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { HANDOVER_AGENT, HANDOVER_PORT } from "./vercel-handover-agent.js";
 
-export { HANDOVER_PORT };
-
 /** The base Sandbox's tag naming the Sandbox that serves the core. */
 export const LIVE_TAG = "jazz-live";
 /** The base Sandbox's tag counting its handovers (the live generation). */
@@ -155,7 +153,7 @@ const AGENT_FILE = "/tmp/jazz-handover-agent.js";
 //   installed (or when installing it fails) `RETIRED_VERSION`: newer than
 //   any release and without an addon, so no start runs any core there,
 //   even with `/data/trust` deleted (which earlier versions suggest).
-export const HANDOVER_FORMAT = 1;
+const HANDOVER_FORMAT = 1;
 
 /** What a fenced source's trust file says instead of a workload. */
 export const fencedTrust = (successor: string) =>

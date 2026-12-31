@@ -8,6 +8,7 @@
 //! longer read, on the first read, on live changes, and on reconnect.
 
 use crate::common;
+use crate::common::net::cells;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
@@ -155,13 +156,6 @@ fn id(kind: u8, n: u8) -> RowUuid {
 
 fn uuid(row: RowUuid) -> Value {
     Value::Uuid(row.0)
-}
-
-fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
-        .collect()
 }
 
 fn seed(server: &Db, table: &str, row: RowUuid, values: BTreeMap<String, Value>) {

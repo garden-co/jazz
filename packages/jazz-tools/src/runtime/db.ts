@@ -27,6 +27,7 @@ import type { ColumnDescriptor, WasmSchema, WasmRow, StorageDriver } from "../dr
 import type { RuntimeSourcesConfig, Session } from "./context.js";
 import {
   SerializableWriteHandle,
+  setAfterGlobalWait,
   EmptyTransactionWriteResult,
   SerializableWriteResult,
   WriteResult,
@@ -34,6 +35,7 @@ import {
   beginClientTransactionAfter,
   type TransactionAdmission,
   type MutationErrorEvent,
+  type MutationErrorListenerOptions,
   WriteHandle,
   createOpenTransactionId,
   setWriteWaitReadiness,
@@ -78,29 +80,33 @@ import type { AuthFailureReason } from "./auth-state.js";
 import { translateQuery } from "./query-adapter.js";
 import { resolveQueryOutputTable } from "./query-output-table.js";
 import { applyColumnTransforms, createRowTransformer, transformRow } from "./row-transformer.js";
+import { noticeSilence } from "./streaming-source.js";
 import {
   getOwnerPreparation,
+  limitTurns,
   ownerPreparation,
   runAfterPreparation,
+  SILENT_STREAM_TURN_MS,
+  takePreparationTurn,
+  type PreparationTurn,
   WritePreparation,
 } from "./write-preparation.js";
-import { nativeCoreErrorCode, unreadableTargetError } from "./native-runtime/native-error-code.js";
+import {
+  isRowNotHeld,
+  nativeCoreErrorCode,
+  unreadableTargetError,
+} from "./native-runtime/native-error-code.js";
 import { writeRow } from "./write-row.js";
 import {
   ComputedReadState,
   MissingComputedDependency,
   computedColumnValues,
   computedColumns,
-  type ColumnTransform,
   type ColumnTransformMap,
   type ColumnTransformRegistry,
 } from "./column-transforms.js";
 
-export type {
-  ColumnTransform,
-  ColumnTransformMap,
-  ColumnTransformRegistry,
-} from "./column-transforms.js";
+export type { ColumnTransformMap, ColumnTransformRegistry } from "./column-transforms.js";
 import { toValue, toWriteRecord } from "./value-converter.js";
 import {
   RowChangeKind,
@@ -135,11 +141,9 @@ import {
   setDbInternalSession,
   setTrustedReservedSession,
 } from "./db-internal-session.js";
-import { notifyLocalWrite } from "./local-write-observer.js";
 import { analyzeRelations } from "../codegen/relation-analyzer.js";
 import {
   normalizeBuiltQuery,
-  type BuiltRelation,
   type NormalizedBuiltQuery,
   type NormalizedIncludeSpec,
 } from "./query-builder-shape.js";
@@ -159,21 +163,28 @@ import {
 } from "./local-first-upgrade.js";
 import { EncryptedGuard } from "../thin/encrypted-guard.js";
 import { EncryptionNeedsLocalFirstError } from "./encryption-needs-local-first.js";
+import { startOnceReleased } from "./store-held-by-another-tab-error.js";
 import { DbReplacedError, type DbReplacedReason } from "./db-replaced-error.js";
 import { RuntimeClosedError } from "./runtime-closed-error.js";
 import {
   encryptionForDb,
   memberInsert,
+  MEMBERS_READ,
   notDeclaredEncryption,
+  keyDeliveriesOf,
+  waitForKeyDeliveries,
+  encryptedTable,
   type AddMemberArgs,
   type Encryption,
   type MemberAddress,
   type MemberRow,
 } from "../encryption/index.js";
+import { pendingSpace } from "../encryption/key-retry.js";
 import { pendingEncryption } from "../encryption/pending-handle.js";
 import { resolveSchemaSource } from "../schema-source.js";
 import type { BrowserEncryptionConfig } from "../encryption/browser-host.js";
 import { unreadableRows, withUnreadable } from "../encryption/unreadable.js";
+import { answeredAt, asOfMs, positionMs, withAnsweredAt } from "./as-of.js";
 
 /** `getDeviceAccountProof` hands out a session's sync proof only with this long left. */
 const SESSION_PROOF_MIN_REMAINING_SECONDS = 30;
@@ -361,10 +372,56 @@ export type QueryOptions = ReadTierOptions & {
   backlogRows?: number;
 };
 
+/**
+ * Options of a read of the database as it was at a past time (see
+ * {@link Db.allAsOf}). It reads from the server, so it takes no tier.
+ */
+export type AsOfQueryOptions = Pick<QueryOptions, "branch" | "base">;
+
+/** What a read of the past returns: its rows, and the time they were read as of. */
+export interface AsOfRows<T> {
+  /**
+   * The rows as they were. On an end-to-end encrypted app, a version this
+   * device can't decrypt is left out, never returned undecrypted:
+   * `unreadableRows(rows)` names the rows left out and why, as for any read.
+   */
+  rows: T[];
+  /**
+   * The time the rows were read as of: the requested time, or the time of the
+   * server's latest settled commit when the request was later than that.
+   */
+  asOf: Date;
+}
+
+/** What {@link Db.oneAsOf} returns. */
+export interface AsOfRow<T> {
+  row: T | null;
+  /** As {@link AsOfRows.asOf}. */
+  asOf: Date;
+}
+
 type InternalDbQueryOptions = Omit<QueryOptions, "tier"> & {
   tier?: InternalQueryExecutionOptions["tier"];
   visibility?: InternalQueryExecutionOptions["visibility"];
+  asOfMs?: number;
 };
+
+/** The rows of a read as of `requestedMs`, with the time they were answered at. */
+function asOfResult<T>(rows: T[], requestedMs: number): AsOfRows<T> {
+  const position = answeredAt(rows);
+  if (position === undefined) {
+    throw new Error(
+      "The server did not answer this read as of a past time: it may be too old to support asOf.",
+    );
+  }
+  const result: AsOfRows<T> = {
+    rows,
+    asOf: new Date(Math.min(requestedMs, positionMs(position))),
+  };
+  // The exact position, for debugging; not part of the result's shape.
+  Object.defineProperty(result, "position", { value: position });
+  return result;
+}
 /**
  * Callbacks for a public live query subscription.
  *
@@ -441,6 +498,10 @@ function lowerPublicDbQueryOptions(options?: QueryOptions): InternalDbQueryOptio
   if (backlogRows !== undefined) {
     assertBacklogRows(backlogRows, "backlogRows");
     lowered.backlogRows = backlogRows;
+  }
+  // Not an option: a read of the past returns its time too, so it has its own methods.
+  if ((candidate as { asOf?: unknown }).asOf !== undefined) {
+    throw new Error("asOf is not a query option: read the past with db.allAsOf or db.oneAsOf.");
   }
   if (isInspectorLocalQueryOptions(options)) lowered.tier = "local-only";
   return lowered;
@@ -529,10 +590,13 @@ const FORWARDED_TO_SUCCESSOR = [
   "upgradeToLocalFirst",
   "deleteClientStorage",
   "storePendingUploads",
+  "uploadStoredWrites",
   "logout",
   "all",
   "allInternal",
   "one",
+  "allAsOf",
+  "oneAsOf",
   "subscribe",
   "subscribeDelta",
 ] as const;
@@ -595,11 +659,17 @@ export interface DeleteOptions extends TimestampOverrideOptions {
   base?: BranchBase;
 }
 
+/**
+ * The branch column `name`, from the first table that branches by it. Tables
+ * that share a branch column give it one type, though a deploy accepts a
+ * string in one and an enum in another. Any other table may have a column of
+ * that name with another type, also one of the tables Jazz adds to apps with
+ * encryption.
+ */
 function branchColumn(schema: WasmSchema, name: string): ColumnDescriptor {
-  const matches = Object.values(schema)
-    .flatMap((table) => table.columns)
-    .filter((column) => column.name === name);
-  const column = matches[0];
+  const column = Object.values(schema)
+    .find((table) => table.branchBy?.includes(name))
+    ?.columns.find((candidate) => candidate.name === name);
   if (!column) throw new Error(`Unknown branch column "${name}".`);
   return column;
 }
@@ -1452,7 +1522,9 @@ async function finishRead<T>(
   read: (physical: NormalizedBuiltQuery) => Promise<WasmRow[]>,
 ): Promise<T[]> {
   const unreadable = unreadableRows(rows);
-  if (!prepared.computedState) return withUnreadable(rows.map(prepared.transform), unreadable);
+  const answered = answeredAt(rows);
+  if (!prepared.computedState)
+    return withAnsweredAt(withUnreadable(rows.map(prepared.transform), unreadable), answered);
   for (;;) {
     const results: T[] = [];
     let missing: MissingComputedDependency | undefined;
@@ -1465,7 +1537,7 @@ async function finishRead<T>(
         missing = error;
       }
     }
-    if (!missing) return withUnreadable(results, unreadable);
+    if (!missing) return withAnsweredAt(withUnreadable(results, unreadable), answered);
     if (!prepared.computedState || prepared.computedState.version === prepared.version)
       throw missing;
     prepared = prepareTransformRead(query, built, outputTable, prepared.computedState);
@@ -1480,6 +1552,10 @@ type DbTransactionHandleBinding = {
   preparation: WritePreparation;
   committing?: boolean;
   begun: boolean;
+  /** Whether a write was asked for, staged or not yet. */
+  writes?: boolean;
+  /** Its place among the writes that wait, taken when a commit has to wait. */
+  turn?: PreparationTurn;
 };
 
 const dbTxHandleBindings = new WeakMap<Transaction, DbTransactionHandleBinding>();
@@ -1819,7 +1895,9 @@ export async function runInTransaction<TResult, TKind extends TransactionKind>(
     }
     throw error;
   });
-  return createTransactionWriteResult(transaction, resolvedValue, txId, resultClient());
+  return transaction.withMemberDeliveries(
+    createTransactionWriteResult(transaction, resolvedValue, txId, resultClient()),
+  );
 }
 
 /**
@@ -1844,6 +1922,39 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
 
   private openingPrerequisite?: TransactionAdmission;
   private encryptionSchema: WasmSchema | null = null;
+  /** The member rows `encryption.members.add` wrote in this transaction. */
+  private readonly addedMembers: MemberRow[] = [];
+  /** @internal The runtime call that answers for the added members' key deliveries, if this database has one. */
+  memberDeliveries?: () => ReturnType<typeof keyDeliveriesOf>;
+
+  /** @internal Make a wait at the global tier on `handle` also wait for the added members' key deliveries. */
+  withMemberDeliveries<T extends WriteHandle<unknown, unknown>>(handle: T): T {
+    const rows = this.addedMembers;
+    const written = this.writtenRows;
+    if (rows.length === 0 && written.length === 0) return handle;
+    const delivered = this.memberDeliveries?.();
+    if (!delivered) return handle;
+    return setAfterGlobalWait(handle, async (timeoutMs) =>
+      waitForKeyDeliveries(
+        delivered,
+        rows,
+        timeoutMs,
+        written,
+        written.length === 0 ? undefined : await handle.txId,
+      ),
+    );
+  }
+
+  /**
+   * The rows this transaction wrote to tables with encrypted columns: one
+   * whose write created its space's key makes the wait at the global tier
+   * also wait for the deliveries to the space's members.
+   */
+  private readonly writtenRows: string[] = [];
+
+  private noteWritten(table: TableProxy<any, any, any, any, any>, id: string | undefined): void {
+    if (id !== undefined && encryptedTable(table._schema, table._table)) this.writtenRows.push(id);
+  }
   private memberAddRefusal?: Error;
 
   readonly encryption = {
@@ -1871,9 +1982,14 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
           },
           args,
         );
-        const existing = await this.one(table.where(row));
+        // Read as `Members.add` does, whatever the default tier.
+        const existing = await this.one(table.where(row), MEMBERS_READ);
         if (existing) return existing;
-        return this.insert<MemberRow, MemberAddress>(table, row);
+        const added = await this.insert<MemberRow, MemberAddress>(table, row);
+        // The transaction's wait at the global tier also covers this
+        // member's key delivery.
+        this.addedMembers.push(added);
+        return added;
       },
     },
   };
@@ -1898,6 +2014,27 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     if (this.requireBinding("table operation").committing)
       throw new Error("Transaction commit has already been requested.");
     return this.requireBinding("table operation");
+  }
+
+  /**
+   * Stage a write once the writes made before it are stored. After the commit
+   * was requested, that is in the commit's own place among them.
+   */
+  private stageInOrder<T>(client: JazzClient, stage: () => T | Promise<T>): T | Promise<T> {
+    const binding = this.requireBinding("write");
+    binding.writes = true;
+    return binding.preparation.run(() =>
+      binding.turn
+        ? binding.turn.started.then(() => client.retryAfterKey(stage) as T | Promise<T>)
+        : runAfterPreparation(client, stage),
+    );
+  }
+
+  /** What is written after the commit was requested is stored after this transaction. */
+  private takeTurn(binding: DbTransactionHandleBinding): void {
+    // A read still in flight may take any time: nobody else waits for it.
+    if (!binding.preparation.pending || this.pendingReads.size > 0) return;
+    binding.turn ??= takePreparationTurn(binding.ownerClient);
   }
 
   private bindQuery<T>(query: QueryBuilder<T>): DbTransactionHandleBinding {
@@ -1978,11 +2115,13 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { ownerClient, openTransactionId, preparation } = binding;
     if (binding.committing) throw new Error("Transaction commit has already been requested.");
     if (preparation.pending || preparation.failed) binding.committing = true;
+    this.takeTurn(binding);
     let txId: Promise<TxId>;
     if (this.memberAddRefusal) {
       void this.rollback().catch(() => {});
       txId = Promise.reject(this.memberAddRefusal);
     } else {
+      // One that throws here is rolled back by its caller, which ends the turn.
       txId =
         preparation.pending || preparation.failed || this.pendingReads.size > 0
           ? Promise.all([preparation.drain(), ...this.pendingReads]).then(
@@ -1993,12 +2132,17 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     this.committing = true;
     const finishCommit = () => {
       this.committing = false;
+      binding.turn?.end();
     };
     txId.then(finishCommit, finishCommit);
     if (this.kind === "serializable") {
-      return new SerializableWriteHandle(txId, ownerClient) as TransactionCommitHandle<TKind>;
+      return this.withMemberDeliveries(
+        new SerializableWriteHandle(txId, ownerClient),
+      ) as TransactionCommitHandle<TKind>;
     }
-    return new WriteHandle(txId, ownerClient) as TransactionCommitHandle<TKind>;
+    return this.withMemberDeliveries(
+      new WriteHandle(txId, ownerClient),
+    ) as TransactionCommitHandle<TKind>;
   }
 
   /**
@@ -2008,10 +2152,29 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    */
   async commitUnlessEmpty(): Promise<TransactionCommitHandle<TKind> | "empty"> {
     if (this.kind !== "mergeable") return this.commit();
-    const { ownerClient, openTransactionId, preparation } = this.requireBinding("commit");
+    const binding = this.requireBinding("commit");
+    const { ownerClient, openTransactionId, preparation } = binding;
+    // Still waiting to begin, and nothing in it needs that.
+    if (
+      !binding.begun &&
+      !binding.writes &&
+      !preparation.failed &&
+      !this.memberAddRefusal &&
+      this.pendingReads.size === 0
+    ) {
+      await this.rollback();
+      return "empty";
+    }
+    this.takeTurn(binding);
     // Staged, or this runtime can't tell: commit at once, as `commit` does
-    // (reads still in flight settle through the commit's `txId`).
-    if (ownerClient.hasStagedTransactionWrites(openTransactionId) !== false) return this.commit();
+    // (reads still in flight settle through the commit's `txId`). One that
+    // still waits to begin can't be told either, unless it asked for no write.
+    if (
+      (binding.begun || binding.writes) &&
+      ownerClient.hasStagedTransactionWrites(openTransactionId) !== false
+    ) {
+      return this.commit();
+    }
     // Nothing staged yet, but a write still being prepared may stage. Reads
     // stage nothing, so only preparations are waited for, and the
     // transaction takes no more operations meanwhile.
@@ -2043,7 +2206,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
    * When using {@link Db.transaction}, throw an error inside the callback to roll back.
    */
   rollback(): Promise<boolean> {
-    const { ownerClient, openTransactionId, preparation, begun } = this.requireBinding("rollback");
+    const binding = this.requireBinding("rollback");
+    const { ownerClient, openTransactionId, preparation, begun } = binding;
+    binding.turn?.end();
     if (!begun) {
       preparation.cancelled = true;
       return Promise.resolve(true);
@@ -2111,6 +2276,8 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
     const stage = async () => {
+      // The stream may itself wait for something written after the commit.
+      const turn = dbTxHandleBindings.get(this)?.turn;
       const record = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(operation, record, table._schema, table._table);
       const branch =
@@ -2128,7 +2295,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
         table._table,
         values,
         column,
-        source,
+        turn ? noticeSilence(source, SILENT_STREAM_TURN_MS, () => turn.end()) : source,
         openTransactionId,
         normalized,
         session,
@@ -2137,11 +2304,10 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       );
     };
     return Promise.resolve(
-      preparation.run(() =>
-        runAfterPreparation(client, () => (preparation.cancelled ? undefined : stage())),
-      ),
+      this.stageInOrder(client, () => (preparation.cancelled ? undefined : stage())),
     ).then((staged) => {
       if (!staged) throw new Error("Transaction was rolled back before the stream was staged");
+      this.noteWritten(table, staged.id);
       return staged;
     });
   }
@@ -2172,14 +2338,13 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
     // Not staged yet (waiting for preparation, or for its space's key): the
     // later staging reads `id`, so it commits the row returned here.
     if (!row && !id) id = reserveRowId();
+    this.noteWritten(table, id ?? (row as { id?: string } | undefined)?.id);
     try {
       return (
         value ??
@@ -2223,11 +2388,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
     return value!;
   }
 
@@ -2274,6 +2437,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     this.bindTable(table);
     const client = this.resolveClient(table._schema);
     const { openTransactionId, session, attribution } = this.requireBinding("upsert");
+    this.noteWritten(table, id);
     this.prepareMutation(table, data as Record<string, unknown>, "Upsert", (values) => {
       client.upsertInternal(
         table._table,
@@ -2326,6 +2490,7 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     options = withoutEditedFrom(options);
     const client = this.resolveClient(table._schema);
     const { openTransactionId, session, attribution } = this.requireBinding("update");
+    this.noteWritten(table, id);
     const normalizedOptions = normalizeViewOptions(table._schema, table._table, options);
     this.prepareMutation(table, replacements, "Update", (updates) => {
       if (descriptors.length > 0) {
@@ -2368,20 +2533,18 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
       stage({});
       return;
     }
-    preparation.run(() =>
-      runAfterPreparation(ownerClient, () => {
-        if (preparation.cancelled) return;
-        let record: Record<string, unknown>;
-        try {
-          record = transformInputColumns(table, data);
-        } catch (error) {
-          preparation.failure = error;
-          throw error;
-        }
-        if (preparation.failed) throw preparation.failure;
-        stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
-      }),
-    );
+    this.stageInOrder(ownerClient, () => {
+      if (preparation.cancelled) return;
+      let record: Record<string, unknown>;
+      try {
+        record = transformInputColumns(table, data);
+      } catch (error) {
+        preparation.failure = error;
+        throw error;
+      }
+      if (preparation.failed) throw preparation.failure;
+      stage(toWriteRecordForOperation(operation, record, table._schema, table._table));
+    });
   }
 
   /**
@@ -2409,11 +2572,9 @@ export class Transaction<TKind extends TransactionKind = TransactionKind> {
     };
     if (preparation.cancelled) stage();
     else
-      preparation.run(() =>
-        runAfterPreparation(client, () => {
-          if (!preparation.cancelled) stage();
-        }),
-      );
+      this.stageInOrder(client, () => {
+        if (!preparation.cancelled) stage();
+      });
   }
 
   /**
@@ -2589,7 +2750,8 @@ export class Db {
   >();
   private readonly activeQuerySubscriptionTraceListeners =
     new Set<ActiveQuerySubscriptionTraceListener>();
-  private readonly mutationErrorListeners = new Set<(event: MutationErrorEvent) => void>();
+  /** Each listener, and whether it asked for handled rejections too. */
+  private readonly mutationErrorListeners = new Map<(event: MutationErrorEvent) => void, boolean>();
   private readonly pendingMutationErrorEvents: MutationErrorEvent[] = [];
   private nextActiveQuerySubscriptionTraceId = 1;
   #authenticatedInspectorPhysicalDbName: string | null = null;
@@ -2600,6 +2762,17 @@ export class Db {
    */
   openClientFor(schema: WasmSchema): void {
     this.getClient(schema);
+  }
+
+  /** @internal Opens a store that may hold unsent writes, without failing if it can't. */
+  openStoredWrites(schema: WasmSchema): void {
+    this.clientSchema ??= schema;
+    this.connection.openStoredWrites(schema);
+  }
+
+  /** @internal Whether {@link openStoredWrites} couldn't open the store so far. */
+  storeUnopened(): boolean {
+    return this.connection.storeUnopened();
   }
 
   /**
@@ -3096,9 +3269,23 @@ export class Db {
     this.assertOpen();
   }
 
-  private wrapWriteWait<THandle extends WriteHandle<unknown, unknown>>(handle: THandle): THandle {
-    notifyLocalWrite(this);
-    return this.readied(handle);
+  /**
+   * {@link ensureReady} for a live query opened before a graceful shutdown.
+   * Reads and writes fail while that shutdown drains; the query waits for its
+   * outcome instead: a failed drain leaves the Db open, and the query starts.
+   */
+  private async ensureReadyToSubscribe(
+    requirement: ConnectionRequirement,
+    signal: AbortSignal,
+  ): Promise<void> {
+    for (;;) {
+      try {
+        return await this.ensureReady(requirement, signal);
+      } catch (error) {
+        if (!(error instanceof DbClosedError) || error.phase !== "draining") throw error;
+        await this.gracefulDrain?.done.catch(() => undefined);
+      }
+    }
   }
 
   /** `result`, a write's handle, waits for this Db to be ready (see `setWriteWaitReadiness`). */
@@ -3172,6 +3359,33 @@ export class Db {
         return retry(error);
       }
       return result instanceof Promise ? result.catch(retry) : result;
+    });
+  }
+
+  /**
+   * A wait at the global tier on `handle`, a write to `table`, also waits for
+   * the key deliveries to its space's members if the write created the
+   * space's key (its first encrypted write). Any other write has nothing to
+   * wait for there: the runtime answers at once.
+   */
+  private coverRootWrite<H extends WriteHandle<any, any>>(
+    table: TableProxy<any, any, any, any, any>,
+    handle: H,
+    row: (handle: H) => string | undefined,
+  ): H {
+    if (!encryptedTable(table._schema, table._table)) return handle;
+    const deliveries = () => {
+      try {
+        return keyDeliveriesOf(this.encryption);
+      } catch {
+        return undefined;
+      }
+    };
+    return setAfterGlobalWait(handle, async (timeoutMs) => {
+      const id = row(handle);
+      const delivered = id === undefined ? undefined : deliveries();
+      if (!delivered) return;
+      await waitForKeyDeliveries(delivered, [], timeoutMs, [id!], await handle.txId);
     });
   }
 
@@ -3284,9 +3498,16 @@ export class Db {
     const started = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<never>((_, reject) => {
-      if (deadline) timer = setTimeout(() => reject(failed("timeout")), LOCAL_FIRST_WAIT_MS);
+      if (deadline) timer = setTimeout(() => reject(failed("timeout", held)), LOCAL_FIRST_WAIT_MS);
     });
-    const upgraded = upgradeDbToLocalFirst(this, loader).catch((cause: unknown) => {
+    // While a tab of another deployment holds the store, the wait goes on.
+    let held: unknown;
+    let over = false;
+    const upgraded = startOnceReleased(
+      () => upgradeDbToLocalFirst(this, loader),
+      () => over,
+      (error) => (held = error),
+    ).catch((cause: unknown) => {
       throw this.replaced ?? failed("load-failed", cause);
     });
     for (const outcome of [ended, timedOut, upgraded]) outcome.catch(() => undefined);
@@ -3316,6 +3537,7 @@ export class Db {
           .finally(() => clearTimeout(cap));
       })
       .finally(() => {
+        over = true;
         clearTimeout(timer);
         this.localFirstWaitEnders.delete(end);
         stopOnShutdown();
@@ -3495,12 +3717,19 @@ export class Db {
     // A write this Db took before the upgrade, rejected while it uploads:
     // the app's listeners are on the successor now.
     if (this.successor) return this.successor.handleMutationError(event, logged);
+    // A rejection a wait reported is its caller's: only listeners that asked
+    // for handled ones see it, and nothing keeps or logs it.
+    if (event.handled) {
+      for (const [listener, includeHandled] of this.mutationErrorListeners)
+        if (includeHandled) listener(event);
+      return;
+    }
     if (this.mutationErrorListeners.size === 0) {
       if (!logged) console.error("Unhandled Jazz mutation error", event);
       this.pendingMutationErrorEvents.push(event);
       return;
     }
-    for (const listener of this.mutationErrorListeners) {
+    for (const listener of this.mutationErrorListeners.keys()) {
       listener(event);
     }
   }
@@ -3565,7 +3794,8 @@ export class Db {
   /**
    * A short-lived JWT proving possession of the current device account: what
    * a device account sends its own backend's routes as
-   * `Authorization: Bearer` (`jazz.forReqUser(request)` there). Returns
+   * `Authorization: Bearer` (`jazz.sessionFor(request, { deviceAccounts: true })`
+   * there). Returns
    * `null` if the current session is not a device account.
    *
    * A Db opened by a session (`createJazzClient`, a provider) doesn't hold the
@@ -3577,8 +3807,7 @@ export class Db {
    *
    * Once the account has published its post-quantum key, the proof is a
    * post-quantum (ML-DSA-65 + Ed25519) token, checked against that key. Only
-   * `createJazz` from this version on checks it (`forReqUser`,
-   * `accountFor`, `withAttribution`): update every backend that checks these
+   * `createJazz` from this version on checks it (`sessionFor`): update every backend that checks these
    * proofs before your clients. There is no Ed25519 fallback on purpose: under
    * `deviceAccounts.classicalKeys` `"unpublished-only"` or `"refuse"` the core
    * refuses a published account's Ed25519 proof anyway.
@@ -3677,12 +3906,20 @@ export class Db {
    * Attach a fallback listener for write rejections that are not handled by an
    * active {@link WriteHandle.wait} call.
    *
+   * With `{ includeHandled: true }` it also receives the rejections a wait
+   * handled, marked `handled: true`: for tracing every rejection. Those are
+   * never buffered for a later listener or logged as unhandled.
+   *
    * @returns an unsubscribe callback
    */
-  onMutationError(listener: (event: MutationErrorEvent) => void): () => void {
+  onMutationError(
+    listener: (event: MutationErrorEvent) => void,
+    options?: MutationErrorListenerOptions,
+  ): () => void {
     if (this.replaced) throw this.replaced;
+    const includeHandled = options?.includeHandled === true;
     return this.registerMovable((db) => {
-      db.mutationErrorListeners.add(listener);
+      db.mutationErrorListeners.set(listener, includeHandled);
       while (db.pendingMutationErrorEvents.length > 0) {
         listener(db.pendingMutationErrorEvents.shift()!);
       }
@@ -3977,6 +4214,11 @@ export class Db {
    *
    * Local reads and writes can continue while disconnected. Call
    * {@link reconnect} to resume sync using the same Db instance.
+   *
+   * In the browser, this also takes the app's other tabs offline that share
+   * this Db's persistent store. As long as their shared worker keeps running,
+   * the last successful `disconnect()` or `reconnect()` in any of them counts
+   * for all.
    */
   async disconnect(): Promise<void> {
     if (this.stopping) {
@@ -3989,7 +4231,8 @@ export class Db {
 
   /**
    * Reconnect this Db to its configured Jazz sync server after
-   * {@link disconnect}.
+   * {@link disconnect}, and with it the browser tabs that share its
+   * persistent store, whichever of them disconnected.
    */
   async reconnect(): Promise<void> {
     // Sync recovery is safe before teardown starts; it must remain available
@@ -4088,22 +4331,26 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
-      inserted instanceof Promise
-        ? this.heldBack(
-            new WriteResult(
-              // Waiting for the local-first client: a thin one can't
-              // preview, and the row's id was reserved.
-              value ??
-                (isThinDb(this)
-                  ? immediateWriteRow(table, id!, values)
-                  : output(client.previewInsertInternal(table._table, values, id))),
-              inserted.then((result) => result.txId),
-              client,
-            ),
-            inserted,
-          )
-        : inserted.mapValue(output),
+    return this.coverRootWrite(
+      table,
+      this.readied(
+        inserted instanceof Promise
+          ? this.heldBack(
+              new WriteResult(
+                // Waiting for the local-first client: a thin one can't
+                // preview, and the row's id was reserved.
+                value ??
+                  (isThinDb(this)
+                    ? immediateWriteRow(table, id!, values)
+                    : output(client.previewInsertInternal(table._table, values, id))),
+                inserted.then((result) => result.txId),
+                client,
+              ),
+              inserted,
+            )
+          : inserted.mapValue(output),
+      ),
+      (written) => (written.value as { id?: string } | undefined)?.id ?? id,
     );
   }
 
@@ -4124,9 +4371,8 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const id = options?.id;
-    return this.runWrite(table._schema, async (client) => {
+    const streamed = await this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(
         "Insert",
@@ -4154,6 +4400,7 @@ export class Db {
         context?.attribution,
       );
     });
+    return this.coverRootWrite(table, streamed, (written) => written.value?.id);
   }
 
   async updateStreaming<T, Init, StreamingInit, StreamingUpdate>(
@@ -4166,9 +4413,8 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
-    return this.runWrite(table._schema, async (client) => {
+    const streamed = await this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(
         "Update",
@@ -4187,6 +4433,7 @@ export class Db {
         context?.attribution,
       );
     });
+    return this.coverRootWrite(table, streamed, (written) => written.value?.id);
   }
 
   async upsertStreaming<T, Init, StreamingInit, StreamingUpdate>(
@@ -4199,9 +4446,8 @@ export class Db {
     this.getClient(table._schema);
     const { column, source, values: ordinaryData } = splitStreamingMutation(table, data);
     rejectComputedWrites(table, ordinaryData);
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
-    return this.runWrite(table._schema, async (client) => {
+    const streamed = await this.runWrite(table._schema, async (client) => {
       const transformedData = transformInputColumns(table, ordinaryData);
       const values = toWriteRecordForOperation(
         "Upsert",
@@ -4220,6 +4466,7 @@ export class Db {
         context?.attribution,
       );
     });
+    return this.coverRootWrite(table, streamed, (written) => written.value?.id);
   }
 
   /**
@@ -4261,20 +4508,24 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
-      restored instanceof Promise
-        ? this.heldBack(
-            new WriteResult(
-              value ??
-                (isThinDb(this)
-                  ? immediateWriteRow(table, id, values)
-                  : output(client.previewInsertInternal(table._table, values, id))),
-              restored.then((result) => result.txId),
-              client,
-            ),
-            restored,
-          )
-        : restored.mapValue(output),
+    return this.coverRootWrite(
+      table,
+      this.readied(
+        restored instanceof Promise
+          ? this.heldBack(
+              new WriteResult(
+                value ??
+                  (isThinDb(this)
+                    ? immediateWriteRow(table, id, values)
+                    : output(client.previewInsertInternal(table._table, values, id))),
+                restored.then((result) => result.txId),
+                client,
+              ),
+              restored,
+            )
+          : restored.mapValue(output),
+      ),
+      () => id,
     );
   }
 
@@ -4337,35 +4588,45 @@ export class Db {
         // An update stages against the row's current cells. When this
         // replica has not loaded the row yet (a fresh process, another
         // instance), read it through the caller's session and stage again;
-        // later writes wait behind this one, so their order holds.
-        if (nativeCoreErrorCode(error) !== "not_observed") throw error;
+        // later writes wait behind this one, so their order holds. A missing
+        // space key is `not_observed` too, but no read brings it: it is
+        // thrown on, so `runWrite` waits for the key as for any other write.
+        if (nativeCoreErrorCode(error) !== "not_observed" || pendingSpace(error)) throw error;
         // The read's row count is not the answer: this replica may filter
         // out a row it now holds, lacking the rows that grant the session
         // access, and only the authority decides whether the session may
-        // write it. Stage again whatever came back.
-        return loadRow(client, table, id, context?.readSession, normalized?.branch).then(() => {
-          try {
-            return submit(record);
-          } catch (retryError) {
-            // Still not held: the server sent no row, so it does not exist
-            // or the session may not read it, and the two are refused alike,
-            // with the denial's code, as the authority answers.
-            if (nativeCoreErrorCode(retryError) !== "not_observed") throw retryError;
-            throw unreadableTargetError("Update", table._table);
-          }
-        });
+        // write it. Stage again whatever came back, waiting here for a key
+        // the loaded row turns out to need.
+        return loadRow(client, table, id, context?.readSession, normalized?.branch).then(() =>
+          client.retryAfterKey(() => {
+            try {
+              return submit(record);
+            } catch (retryError) {
+              // Still not held: the server sent no row, so it does not exist
+              // or the session may not read it, and the two are refused alike,
+              // with the denial's code, as the authority answers. Any other
+              // failure says nothing about the row and is thrown as it is.
+              if (!isRowNotHeld(retryError)) throw retryError;
+              throw unreadableTargetError("Update", table._table);
+            }
+          }),
+        );
       }
     }
-    return this.wrapWriteWait(
-      result instanceof Promise
-        ? this.heldBack(
-            new WriteHandle(
-              result.then((handle) => handle.txId),
-              client,
-            ),
-            result,
-          )
-        : result,
+    return this.coverRootWrite(
+      table,
+      this.readied(
+        result instanceof Promise
+          ? this.heldBack(
+              new WriteHandle(
+                result.then((handle) => handle.txId),
+                client,
+              ),
+              result,
+            )
+          : result,
+      ),
+      () => id,
     );
   }
 
@@ -4442,7 +4703,7 @@ export class Db {
         ),
       ),
     );
-    return this.wrapWriteWait(
+    return this.readied(
       result instanceof Promise
         ? this.heldBack(
             new WriteHandle(
@@ -4506,7 +4767,6 @@ export class Db {
     prerequisite?: TransactionAdmission,
   ): Transaction<TKind> {
     this.assertOpen();
-    notifyLocalWrite(this);
     const context = this.getAccessContext();
     const ownerClient = this.getCurrentClient();
     if (kind === "serializable" && !ownerClient) {
@@ -4514,7 +4774,7 @@ export class Db {
         "Cannot begin a serializable transaction before the JazzClient has been created. Run a query or mutation first.",
       );
     }
-    return Transaction.createWithAdmission(
+    const transaction = Transaction.createWithAdmission(
       kind,
       (schema) => this.getClient(schema),
       context,
@@ -4522,6 +4782,16 @@ export class Db {
       prerequisite,
       this.clientSchema,
     );
+    // Members a transaction adds: its wait at the global tier also covers
+    // their key deliveries, through this database's encryption runtime.
+    transaction.memberDeliveries = () => {
+      try {
+        return keyDeliveriesOf(this.encryption);
+      } catch {
+        return undefined;
+      }
+    };
+    return transaction;
   }
 
   /**
@@ -4666,6 +4936,39 @@ export class Db {
   }
 
   /**
+   * @internal Before a sign-out wipes this Db's store: open it if nothing
+   * did yet, and give the writes it holds, every tab's and earlier visits',
+   * up to `timeoutMs` to upload. Never rejects. Resolves how many the server
+   * still hasn't confirmed, or `undefined` if the store couldn't be read.
+   */
+  async uploadStoredWrites(timeoutMs: number): Promise<number | undefined> {
+    const deadline = Date.now() + timeoutMs;
+    const expired = Symbol("expired");
+    let left: number | undefined;
+    try {
+      const inWorker = this.connection.openStoreToUpload();
+      for (;;) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const inStore = await Promise.race([
+          inWorker ? this.connection.storePendingUploads() : 0,
+          new Promise<typeof expired>((resolve) => {
+            timer = setTimeout(() => resolve(expired), Math.max(0, deadline - Date.now()));
+          }),
+        ]).finally(() => clearTimeout(timer));
+        if (inStore === expired) return left;
+        const { link, pendingUploads } = this.getSyncStatus();
+        // A write of this tab may not have reached the store yet.
+        if (inStore !== undefined) left = Math.max(inStore, pendingUploads);
+        const stopped = link.state === "local-only" || (link.state === "offline" && !link.retrying);
+        if (left === 0 || (left !== undefined && stopped) || Date.now() >= deadline) return left;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    } catch {
+      return left;
+    }
+  }
+
+  /**
    * @internal Whether this Db still reads and writes: it isn't shutting down
    * or replaced, and its storage wasn't reset under it. A session whose
    * sign-out or sign-in failed keeps a usable Db rather than ending in error.
@@ -4697,16 +5000,67 @@ export class Db {
    * @returns Array of typed objects matching the query
    */
   async all<T>(query: QueryBuilder<T>, options?: QueryOptions): Promise<T[]> {
-    return this.#readOnce(query, options, Date.now() + LOCAL_FIRST_WAIT_MS);
+    return this.#readOnce(
+      query,
+      lowerPublicDbQueryOptions(options),
+      Date.now() + LOCAL_FIRST_WAIT_MS,
+    );
+  }
+
+  /**
+   * Read the rows a query matched at a past time, once, from the server, with
+   * the time they were read as of. The time reads every commit accepted up to
+   * the end of its millisecond; one after the server's latest settled commit
+   * reads as of that commit. A row shows only if you could read it then and
+   * can read it now: its present version if it is unchanged since, the
+   * table's `readHistory` rule if a later write replaced it.
+   *
+   * A client returns only the rows the server's answer lists. It refuses,
+   * with an error naming https://github.com/garden-co/jazz/issues/6702, a
+   * read that includes or nests related rows, filters through another table,
+   * aggregates or flat-joins, or is made for another user
+   * (`client.forUser()`), and one its server is too old to answer. A Db
+   * with no server (`serverUrl`) refuses every read of the past.
+   *
+   * @param asOf A `Date`, or Unix milliseconds.
+   */
+  async allAsOf<T>(
+    query: QueryBuilder<T>,
+    asOf: Date | number,
+    options?: AsOfQueryOptions,
+  ): Promise<AsOfRows<T>> {
+    const requestedMs = asOfMs(asOf);
+    // Only a server answers a read of the past: without one the read
+    // would wait for it forever, as a remote read does while offline.
+    if (!this.config.serverUrl) {
+      throw new Error("A read as of a past time needs a server: this Db has no serverUrl.");
+    }
+    const lowered: InternalDbQueryOptions = {
+      ...lowerPublicDbQueryOptions(options),
+      tier: "remote",
+      asOfMs: requestedMs,
+    };
+    const rows = await this.#readOnce(query, lowered, Date.now() + LOCAL_FIRST_WAIT_MS);
+    return asOfResult(rows, requestedMs);
+  }
+
+  /** {@link Db.allAsOf} for the first matching row, or null. */
+  async oneAsOf<T>(
+    query: QueryBuilder<T>,
+    asOf: Date | number,
+    options?: AsOfQueryOptions,
+  ): Promise<AsOfRow<T>> {
+    const { rows, asOf: answered } = await this.allAsOf(limitQueryToOne(query), asOf, options);
+    return { row: rows[0] ?? null, asOf: answered };
   }
 
   async #readOnce<T>(
     query: QueryBuilder<T>,
-    options: QueryOptions | undefined,
+    options: InternalDbQueryOptions | undefined,
     deadline: number,
   ): Promise<T[]> {
     try {
-      return await this.allInternal(query, lowerPublicDbQueryOptions(options), deadline);
+      return await this.allInternal(query, options, deadline);
     } catch (error) {
       // On the successor, which may not have synced yet.
       const answer = () =>
@@ -5132,7 +5486,7 @@ export class Db {
         // Native initial snapshots may arrive synchronously. Defer the next
         // generation to avoid recursive installation as new inputs are found.
         queueMicrotask(() => {
-          if (!this.stopping) startNativeSubscription(replacement);
+          if (this.phase === "open") startNativeSubscription(replacement);
         });
       }
     };
@@ -5231,7 +5585,7 @@ export class Db {
     };
     const ready = initialReadiness
       ?.then(() => {
-        if (unsubscribed || terminalized || activeSubscription === null || this.stopping) {
+        if (unsubscribed || terminalized || activeSubscription === null || this.phase !== "open") {
           return;
         }
         deliveryReady = true;
@@ -5241,7 +5595,7 @@ export class Db {
         }
       })
       .catch((error: unknown) => {
-        if (unsubscribed || terminalized || activeSubscription === null || this.stopping) {
+        if (unsubscribed || terminalized || activeSubscription === null || this.phase !== "open") {
           return;
         }
         // Admission failed after native registration. Terminalize the same
@@ -5266,13 +5620,13 @@ export class Db {
     // Wait for catalogue identities and held keys before opening a live query.
     const encryptionReady = this.#encryptionReadiness(wasmQuery);
     const connectionReady = this.connection.shouldDeferSubscriptionStart(requirement)
-      ? this.ensureReady(requirement, readyAbort.signal)
+      ? this.ensureReadyToSubscribe(requirement, readyAbort.signal)
       : undefined;
     if (connectionReady || encryptionReady) {
       void Promise.all([connectionReady, encryptionReady])
         .then(() => startNativeSubscription(initialSubscription))
         .catch((error: unknown) => {
-          if (unsubscribed || readyAbort.signal.aborted || this.stopping) return;
+          if (unsubscribed || readyAbort.signal.aborted || this.phase !== "open") return;
           terminalizeSubscription(initialSubscription, error);
         });
     } else {
@@ -5315,6 +5669,7 @@ export class Db {
     // `next` from now on.
     const ownClient = this.getCurrentClient();
     const heldBack = ownClient ? getOwnerPreparation(ownClient)?.pending : undefined;
+    if (ownClient) limitTurns(ownClient);
     if (heldBack && this.clientSchema)
       void ownerPreparation(next.getClient(this.clientSchema)).run(() => heldBack);
     // Writes held behind a refused callback transaction: those made on
@@ -6076,7 +6431,7 @@ async function openDbWithRuntimeSource<RuntimeConfig extends DbConfig>(
 }
 
 /** Keep server-only admission credentials out of every client runtime factory. */
-export function assertNoClientBackendSecret(config: object): void {
+function assertNoClientBackendSecret(config: object): void {
   if (Object.hasOwn(config, "backendSecret")) {
     throw new Error(
       "DbConfig does not accept backendSecret. Run Jazz in your backend with createJazz() from jazz-tools/backend instead.",

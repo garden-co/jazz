@@ -5,6 +5,7 @@
 //! declaration order.
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
@@ -13,8 +14,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use jazz::db::{
-    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, SubscriptionEvent, SyncMessage,
-    Transport, TransportError, block_on,
+    Db, DbConfig, DbIdentity, FileOptions, InsertOptions, ReadOpts, SubscriptionEvent, block_on,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -101,22 +101,6 @@ fn authority_at(schema: JazzSchema, path: &Path) -> Db {
     let db = open_at(schema, 0, path);
     jazz::db::block_on(db.set_authority()).unwrap();
     db
-}
-
-struct Pipe {
-    out: Rc<RefCell<VecDeque<SyncMessage>>>,
-    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
 }
 
 /// `client` connected to `server`, which serves it as SYSTEM.
@@ -1054,7 +1038,7 @@ fn a_client_tags_its_variants_before_it_ever_syncs() {
     let dir = tempfile::tempdir().unwrap();
     let client_path = dir.path().join("client.sqlite");
     let client = open_at(v1(), 1, &client_path);
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     insert(&client, 1, "done");
     insert(&client, 2, "todo");
     insert(&client, 3, "doing");
@@ -1596,7 +1580,7 @@ fn a_peer_on_another_variant_order_is_refused_until_deployed() {
         1,
         &dir.path().join("client.sqlite"),
     );
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     let _link = link(&client, &server);
     let q = client.prepare_query(&Query::from("tasks")).unwrap();
     let _sub = block_on(client.subscribe(&q, ReadOpts::default())).unwrap();

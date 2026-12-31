@@ -9,7 +9,7 @@ mod common;
 #[path = "../../jazz-e2ee/tests/common/mechanisms.rs"]
 mod mechanisms;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -966,6 +966,821 @@ fn an_explicit_delivery_answers_each_failed_space_with_its_reason() {
     });
 }
 
+/// Contract: an explicit delivery pass that started online and waits for
+/// the authority's read ends as soon as the runtime is told the link went
+/// away: the app's call answers the space's offline failure at once, as a
+/// pass that started offline does, instead of waiting for the next
+/// connection, which the core keeps the read for. Meanwhile the runtime's
+/// stage names the pass, not an earlier step of its loop.
+///
+/// ```text
+/// alice holds "plans" ──keysDeliver──► pass reads the authority ┐ server silent
+///   stage: "running the delivery pass the app asked for"         │
+/// runtime: offline ──────────────────► { failed: 1, reason: "…offline" } ┘
+/// ```
+#[test]
+fn an_explicit_delivery_waiting_for_the_authority_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(
+            runtime.state()["stage"],
+            "running the delivery pass the app asked for"
+        );
+
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Contract: after a reconnect the runtime checks the account again; when
+/// the server goes silent before it answers and the client goes offline,
+/// an explicit delivery called meanwhile still settles at once with offline
+/// failures, instead of waiting behind the check for the next connection.
+///
+/// ```text
+/// online, idle ── offline ── online: account check (server silent)
+/// app: keysDeliver ── offline ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn an_explicit_delivery_after_a_reconnect_whose_account_check_waits_ends_offline() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(runtime.state()["stage"], "verifying the account");
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Contract: an account check that went offline is retried after its
+/// back-off only once the connection is back: still offline when it comes
+/// due, it is not started (its read would wait for the connection inside
+/// the loop), and a delivery the app asks for meanwhile settles at once
+/// with offline failures.
+///
+/// ```text
+/// flap: account check (server silent) ── offline ──► retry due in 250 ms
+/// 600 ms later, still offline: app: keysDeliver ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn an_account_check_due_while_offline_waits_for_the_connection() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        assert_eq!(runtime.state()["stage"], "verifying the account");
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for _ in 0..200 {
+            runtime.drive();
+            assert!(
+                call.as_mut().poll(&mut context).is_pending(),
+                "the pass needs the authority's read"
+            );
+            block_on(db.tick()).unwrap();
+        }
+
+        // The retry waits on the runtime clock, held from here.
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        runtime.set_online(false);
+        runtime.drive();
+        let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let _first = answer.unwrap();
+        // Still offline: the check's retry (RETRY_FIRST, 250 ms) comes due.
+        client.advance_settle_clock(std::time::Duration::from_millis(600));
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let mut answered = None;
+        for _ in 0..200 {
+            runtime.drive();
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                answered = Some(answer);
+                break;
+            }
+            block_on(db.tick()).unwrap();
+        }
+        let Some(answer) = answered else {
+            panic!("a deliver() made offline waits: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Contract: a link that comes back and drops again before the runtime
+/// loop runs leaves its account check for the next connection: the app's
+/// delivery, called meanwhile, settles at once with offline failures.
+///
+/// ```text
+/// online, idle ── offline ── online ── offline (before the loop runs)
+/// app: keysDeliver ──► { failed: 1, reason: "…offline" }
+/// ```
+#[test]
+fn a_quick_flap_leaves_the_account_check_for_the_connection() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let client = Rc::new(alice.client);
+        let db = Rc::new(alice.db);
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let mut idle = 0;
+        drive(&server, &[&db], async {
+            while idle <= 50 {
+                runtime.drive();
+                let state = runtime.state();
+                if state["status"] == "active" && state["stage"] == "idle" {
+                    idle += 1;
+                }
+                futures::pending!();
+            }
+        });
+
+        // The server stops answering: only Alice's store runs from here.
+        // A link flap: offline, then online again; the loop re-verifies the
+        // account, whose read now waits for a server that is silent.
+        runtime.set_online(false);
+        runtime.drive();
+        runtime.set_online(true);
+        runtime.set_online(false);
+        for _ in 0..50 {
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        // The call starts when first polled.
+        let mut answered = None;
+        for _ in 0..50 {
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                answered = Some(answer);
+                break;
+            }
+            runtime.drive();
+            block_on(db.tick()).unwrap();
+        }
+        let Some(answer) = answered else {
+            panic!("the pass still waits offline: {}", runtime.state());
+        };
+        let answer = answer.unwrap();
+        runtime.stop();
+
+        assert_eq!(answer["delivered"], 0, "{answer}");
+        assert_eq!(answer["failed"], 1, "{answer}");
+        let failures = answer["failures"].as_array().unwrap();
+        assert_eq!(failures[0]["space"]["id"], address.identifier.as_str());
+        let reason = failures[0]["reason"].as_str().unwrap();
+        assert!(reason.contains("this client is offline"), "{reason}");
+    });
+}
+
+/// Polls `step` while only `device`'s store runs (the server answers
+/// nothing), checks it waits for the authority, then tells the client it
+/// is offline and returns what the step settles with on its next poll.
+fn offline_while_waiting<T>(device: &Device, step: impl std::future::Future<Output = T>) -> T {
+    let mut step = std::pin::pin!(step);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..200 {
+        assert!(
+            step.as_mut().poll(&mut context).is_pending(),
+            "the step needs the authority"
+        );
+        block_on(device.db.tick()).unwrap();
+    }
+    device.client.set_online(false);
+    let std::task::Poll::Ready(outcome) = step.as_mut().poll(&mut context) else {
+        panic!("the step still waits offline");
+    };
+    outcome
+}
+
+/// The error of a step that went offline, with its reason.
+fn assert_offline<T: std::fmt::Debug>(outcome: Result<T, ClientError>) -> String {
+    match outcome {
+        Err(ClientError::Database(error)) if error.code == jazz::db::ErrorCode::NotObserved => {
+            error.to_string()
+        }
+        other => panic!("expected an offline failure, got {other:?}"),
+    }
+}
+
+/// Contract: acquiring a space's key waits for the authority's read of
+/// its deliveries; going offline ends that wait with an offline failure,
+/// and the step leaves no waker behind.
+///
+/// ```text
+/// bob ──acquire──► (server silent) ── offline ──► NotObserved
+/// ```
+#[test]
+fn acquiring_a_key_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+
+        let outcome = offline_while_waiting(&bob, bob.client.acquire(&bob.db, &address));
+        let reason = assert_offline(outcome);
+        assert!(reason.contains("this client is offline"), "{reason}");
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+
+        // Back online, the same acquisition succeeds.
+        bob.client.set_online(true);
+        assert_eq!(bob.acquire(&server, &address).unwrap(), SpaceKeyState::Held);
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a step that finishes online takes its waker out of the
+/// client's offline waiters, so they do not grow with every step.
+#[test]
+fn finished_steps_leave_no_offline_waiters() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        for _ in 0..3 {
+            deliver(&server, &alice, &[&bob], space);
+        }
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a delivery committed but not seen accepted when the client
+/// goes offline fails with its own reason (same code as an offline
+/// failure), reaches the authority with the next connection, and the next
+/// pass delivers to no member twice.
+///
+/// ```text
+/// alice ──deliver: commit──► (acceptance held) ── offline ──► "committed, but …"
+/// online: the delivery lands ──► next pass delivers 0; bob holds the key
+/// ```
+#[test]
+fn a_delivery_committed_offline_is_told_apart_and_never_made_twice() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let before = count(&server, "__e2ee_space_deliveries");
+
+        alice.client.hold_confirmations_for_test(true);
+        let pass = deliver_for(&alice.client, &alice.db, &address);
+        let mut pass = std::pin::pin!(pass);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            if alice.client.confirmation_held_for_test() {
+                break;
+            }
+            assert!(pass.as_mut().poll(&mut context).is_pending());
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            alice.client.confirmation_held_for_test(),
+            "the pass committed"
+        );
+        alice.client.set_online(false);
+        let std::task::Poll::Ready(outcome) = pass.as_mut().poll(&mut context) else {
+            panic!("the pass still waits offline");
+        };
+        let reason = assert_offline(outcome);
+        assert!(
+            reason.contains("committed, but the authority's acceptance needs the link"),
+            "{reason}"
+        );
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        // The link comes back: the commit lands, once.
+        alice.client.hold_confirmations_for_test(false);
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), before + 1);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 0);
+        assert_eq!(count(&server, "__e2ee_space_deliveries"), before + 1);
+        pump(&server, &bob.db);
+        assert_eq!(
+            bob.acquire(&server, &space_address(&bob, space)).unwrap(),
+            SpaceKeyState::Held
+        );
+    });
+}
+
+/// Contract: a rotation waits for the authority's reads and acceptance;
+/// going offline ends the wait with an offline failure.
+#[test]
+fn a_rotation_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+
+        let outcome = offline_while_waiting(&alice, alice.client.rotate(&alice.db, &address));
+        assert_offline(outcome);
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: a rotation's rest, the members past its first batch, waits
+/// for the authority batch by batch; going offline ends that wait with an
+/// offline failure, both in a recovery rotation (which delivers its rest
+/// before returning) and in the background rest of an ordinary one.
+///
+/// ```text
+/// alice ──recovery: successor + first batch──► authority; she holds it
+/// (server silent) rest batch ── offline ──► NotObserved, rest not written
+/// online: ordinary rotation, rest kept ──► (server silent) rest ── offline ──► NotObserved
+/// ```
+#[test]
+fn a_rotations_rest_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, _bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        for seed in [0xc0, 0xd0] {
+            let member = device(&server, account(seed), MemoryStore::new(), seed);
+            member.activate(&server);
+            server_member(&server, &alice, space, &member.id());
+        }
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        // One member in each rotation's first batch: the other two are its
+        // rest.
+        alice.client.limit_rotation_first_batch_for_test(1);
+        let deliveries = || count(&server, "__e2ee_space_deliveries");
+        let before = deliveries();
+
+        // The server answers until alice holds the recovery's version: only
+        // the rest is left.
+        let versions = marks(&alice, space).len();
+        let recovery = alice.client.recover_rotation(&alice.db, &address);
+        let mut recovery = std::pin::pin!(recovery);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            assert!(recovery.as_mut().poll(&mut context).is_pending());
+            if marks(&alice, space).len() > versions {
+                break;
+            }
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            marks(&alice, space).len() > versions,
+            "alice holds the new version"
+        );
+        assert_eq!(deliveries(), before + 1);
+        assert_offline(offline_while_waiting(&alice, recovery));
+        pump(&server, &alice.db);
+        assert_eq!(deliveries(), before + 1, "the rest is not written");
+
+        // An ordinary rotation leaves its rest to the background.
+        alice.client.set_online(true);
+        assert_eq!(alice.rotate(&server, &address).unwrap(), 1);
+        let before = deliveries();
+        assert_offline(offline_while_waiting(
+            &alice,
+            alice.client.finish_rotation_for_test(&alice.db, &address),
+        ));
+        pump(&server, &alice.db);
+        assert_eq!(deliveries(), before, "the rest is not written");
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+    });
+}
+
+/// Contract: settling a creation whose root this device's store no longer
+/// has asks the authority; going offline ends that wait, the creation
+/// stays undecided (its key `unpublished`, never refused offline), and a
+/// later reconcile online settles it.
+///
+/// ```text
+/// alice ──note + root──► accepted   (her database is lost; restart)
+/// alice ──reconcile: root not in her store (server silent) ── offline ──► still unpublished
+/// online ──reconcile──► published
+/// ```
+#[test]
+fn settling_a_creation_at_the_authority_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drop(alice);
+
+        let alice = device(&server, account(0xa1), store, 2);
+        alice.activate(&server);
+        assert!(matches!(
+            marks(&alice, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        offline_while_waiting(&alice, alice.client.reconcile(&alice.db)).unwrap();
+        assert!(matches!(
+            marks(&alice, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        alice.client.set_online(true);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(marks(&alice, space), [KeyMark::Published]);
+    });
+}
+
+/// Contract: a write-version check that failed offline leaves the space
+/// marked (fail closed) and unevaluated, so the next online write checks
+/// it again: a read that shows no rotation is needed clears the mark, and
+/// no rotation is made.
+///
+/// ```text
+/// bob ──check before a write (server silent) ── offline ──► marked, undecided
+/// online: write ──read: no removal──► mark cleared, no successor
+/// ```
+#[test]
+fn a_check_that_failed_offline_is_read_again_instead_of_rotating() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+        drive(&server, &[&bob.db], bob.client.acquire(&bob.db, &address)).unwrap();
+        offline_while_waiting(&bob, bob.client.prepare_host_write(&bob.db, &address, None))
+            .unwrap();
+        assert!(bob.client.needs_rotation(&address).unwrap(), "fail closed");
+
+        bob.client.set_online(true);
+        assert!(
+            drive(
+                &server,
+                &[&bob.db],
+                bob.client.prepare_host_write(&bob.db, &address, None)
+            )
+            .unwrap()
+        );
+        pump(&server, &bob.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+        assert!(!bob.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: a rotation that committed, but whose new version this device
+/// did not hold before going offline, keeps the space marked (fail closed);
+/// the next online write reads the space again and, finding the rotation
+/// made, clears the mark instead of rotating a second time.
+///
+/// ```text
+/// alice removes bob ──write: rotate, commit (acceptance held) ── offline ──► marked
+/// online: the successor lands ──write──► read: rotated already ──► no second successor
+/// ```
+#[test]
+fn a_rotation_committed_offline_is_not_made_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        let carol = device(&server, account(0xc0), MemoryStore::new(), 7);
+        carol.activate(&server);
+        add_member(&server, &alice, space, &carol.id());
+        assert_eq!(deliver(&server, &alice, &[&bob, &carol], space), 2);
+        // A watched space: a pass's evaluation of its mark is kept.
+        let address = space_address(&alice, space);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        watch.use_space(&address);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        let member = all(&server, Query::from(MEMBERS))
+            .unwrap()
+            .into_iter()
+            .find(|row| {
+                row.cell("accountId")
+                    == Some(Value::Uuid(uuid::Uuid::parse_str(&bob.id()).unwrap()))
+            })
+            .unwrap()
+            .row_uuid();
+        block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        assert!(alice.client.needs_rotation(&address).unwrap());
+
+        // The write rotates; the rotation commits and its acceptance is
+        // held, then the client goes offline.
+        alice.client.hold_confirmations_for_test(true);
+        let write = alice.client.prepare_host_write(&alice.db, &address, None);
+        let mut write = std::pin::pin!(write);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..2_000 {
+            if alice.client.confirmation_held_for_test() {
+                break;
+            }
+            assert!(write.as_mut().poll(&mut context).is_pending());
+            block_on(alice.db.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+        }
+        assert!(
+            alice.client.confirmation_held_for_test(),
+            "the rotation committed"
+        );
+        alice.client.set_online(false);
+        let std::task::Poll::Ready(outcome) = write.as_mut().poll(&mut context) else {
+            panic!("the write still waits offline");
+        };
+        outcome.unwrap();
+        assert!(
+            alice.client.needs_rotation(&address).unwrap(),
+            "fail closed"
+        );
+
+        // The link comes back: the successor lands, once.
+        alice.client.hold_confirmations_for_test(false);
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert!(
+            drive(
+                &server,
+                &[&alice.db],
+                alice.client.prepare_host_write(&alice.db, &address, None)
+            )
+            .unwrap()
+        );
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert!(!alice.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: a repair batch waits for the authority; going offline ends
+/// the repair (the next natural moment repairs), and a later repair online
+/// rewrites the row.
+#[test]
+fn a_repair_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        offline_creators(&server, &alice, &bob, space);
+        drive(&server, &[&bob.db], bob.client.reconcile(&bob.db)).unwrap();
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(deliver(&server, &bob, &[&alice], space), 1);
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.acquire(&alice.db, &address),
+        )
+        .unwrap();
+        // The space's write version is evaluated first, so the wait below is
+        // the repair batch's.
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.prepare_host_write(&alice.db, &address, None),
+        )
+        .unwrap();
+
+        let outcome = offline_while_waiting(&alice, alice.client.repair_space(&alice.db, &address));
+        assert_eq!(outcome.unwrap(), 0);
+        assert_eq!(alice.client.offline_waiters_for_test(), 0);
+
+        alice.client.set_online(true);
+        pump(&server, &alice.db);
+        let repaired = drive(
+            &server,
+            &[&alice.db],
+            alice.client.repair_space(&alice.db, &address),
+        )
+        .unwrap();
+        // The abandoned batch wrote nothing; this one rewrites the row.
+        assert_eq!(repaired, 1);
+    });
+}
+
+/// Contract: checking a space's write version before a write waits for
+/// the authority; going offline ends the check, which is reported failed
+/// offline, and the write goes ahead under the current version.
+#[test]
+fn checking_a_write_version_ends_when_the_link_goes_away() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = two_members(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        pump(&server, &bob.db);
+        let address = space_address(&bob, space);
+        drive(&server, &[&bob.db], bob.client.acquire(&bob.db, &address)).unwrap();
+
+        let reports = observe_reports(&bob.client);
+        let outcome =
+            offline_while_waiting(&bob, bob.client.prepare_host_write(&bob.db, &address, None));
+        // The write goes ahead under the current version (protocol §3.5),
+        // and the check is reported failed, offline.
+        assert!(outcome.unwrap());
+        let failed: Vec<String> = reports
+            .borrow()
+            .iter()
+            .filter_map(|report| match report {
+                Report::RotationCheckFailed { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("this client is offline"), "{failed:?}");
+        assert_eq!(bob.client.offline_waiters_for_test(), 0);
+    });
+}
+
 /// Alice rotates for eight other members. Selection reads everyone's
 /// public history in one batch, and acquiring the new key reads hers.
 #[test]
@@ -1001,8 +1816,11 @@ fn rotation_batches_its_initial_account_history_queries() {
         .map(|query| query.runs)
         .sum();
     // Selection and acquisition read roots. The authority also checks
-    // the account-root read set when it commits the rotation.
-    assert_eq!(root_queries, 3);
+    // the account-root read set when it commits the rotation. Acquisition
+    // resumes from where Alice last read her own roots: the table gained
+    // the members' roots since, so the authority reads her result as of
+    // then once more, instead of shipping her roots again.
+    assert_eq!(root_queries, 4);
     assert_eq!(alice.client.take_public_account_reads(), 9 + 1);
 }
 
@@ -1723,9 +2541,213 @@ fn an_unknown_outcome_is_reconciled_after_a_restart() {
     });
 }
 
+/// Contract: a member whose key the authority accepted, and who is removed
+/// before anyone else has it, keeps it over a restart while removed: the
+/// authority shows a space's root to its members only, so its absence then
+/// says nothing. Added back, she writes under it, everyone reads it, and she
+/// goes on after another restart.
+///
+/// ```text
+/// carol ──note + root──► accepted; alice removes carol; carol restarts
+/// carol ──reconcile──► no root shown, and no member row ──► undecided
+/// alice adds carol ──► published ──► carol writes, alice reads
+/// ```
+#[test]
+fn a_removed_creators_key_is_not_taken_for_refused() {
+    within(|| {
+        for again in [false, true] {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+            alice.activate(&server);
+            alice.follow_notes(&server);
+            let store = MemoryStore::new();
+            let opened = |node| {
+                let carol = device(&server, account(0xc0), store.clone(), node);
+                carol.activate(&server);
+                carol.follow_notes(&server);
+                carol
+            };
+            let carol = opened(3);
+            let space = new_project(&server, &alice, "plans");
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            write_note(&server, &carol, space, "first").unwrap();
+            pump(&server, &carol.db);
+            assert_eq!((count(&server, SPACES), count(&server, "notes")), (1, 1));
+
+            let member = member_row(&server, &carol.id());
+            block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+            pump(&server, &alice.db);
+            drop(carol);
+            let mut carol = opened(4);
+            drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+            assert!(matches!(
+                marks(&carol, space)[..],
+                [KeyMark::Unpublished { .. }]
+            ));
+
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            if again {
+                drop(carol);
+                carol = opened(5);
+            }
+            write_note(&server, &carol, space, "second").unwrap();
+            pump(&server, &carol.db);
+            assert_eq!(marks(&carol, space), [KeyMark::Published]);
+            deliver(&server, &carol, &[&alice], space);
+            pump(&server, &alice.db);
+            assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 2);
+            assert_eq!(count(&server, SPACES), 1);
+        }
+    });
+}
+
+/// Contract: a key whose root the authority never accepted counts as refused
+/// once the authority shows its maker as a member without it, also if she was
+/// removed meanwhile. She never writes under it again.
+///
+/// ```text
+/// carol ──note + root, offline (lost)──► restart; alice removes carol
+/// carol ──reconcile──► not shown as a member ──► undecided
+/// alice adds carol ──► a member, and no root ──► refused; a new root
+/// ```
+#[test]
+fn a_removed_creators_lost_key_is_refused_once_she_is_back() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        alice.follow_notes(&server);
+        let store = MemoryStore::new();
+        let carol = device(&server, account(0xc0), store.clone(), 3);
+        carol.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &carol.db);
+        carol.client.set_online(false);
+        block_on(host_write(&carol.client, &carol.db, async || {
+            let cells = note(space, "lost");
+            carol.db.insert("notes", cells, Default::default()).await
+        }))
+        .unwrap();
+        let member = member_row(&server, &carol.id());
+        block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+        pump(&server, &alice.db);
+        drop(carol);
+
+        let carol = device(&server, account(0xc0), store, 4);
+        carol.activate(&server);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        assert!(matches!(
+            marks(&carol, space)[..],
+            [KeyMark::Unpublished { .. }]
+        ));
+        add_member(&server, &alice, space, &carol.id());
+        pump(&server, &carol.db);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        assert_eq!(marks(&carol, space), [KeyMark::Refused]);
+
+        write_note(&server, &carol, space, "second").unwrap();
+        pump(&server, &carol.db);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (1, 1));
+        deliver(&server, &carol, &[&alice], space);
+        pump(&server, &alice.db);
+        assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 1);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        let mut now = marks(&carol, space);
+        now.sort_by_key(|mark| format!("{mark:?}"));
+        assert_eq!(now, [KeyMark::Published, KeyMark::Refused]);
+    });
+}
+
+/// Contract: a write takes as many round trips however many keys the device
+/// made in other spaces it cannot settle yet, right after it opened, with a
+/// known key and later. Those keys stay undecided until their space is used.
+///
+/// ```text
+/// carol ──n first notes, her keys──► accepted; alice removes her from each
+/// carol reopens ──note elsewhere──► as many trips for n = 0, 1, 20
+/// ```
+#[test]
+fn a_write_does_not_wait_for_undecided_keys_of_other_spaces() {
+    let trips = |undecided: usize| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        alice.activate(&server);
+        let store = MemoryStore::new();
+        let carol = device(&server, account(0xc0), store.clone(), 3);
+        carol.activate(&server);
+        let new_space = |carol: &Device| {
+            let space = new_project(&server, &alice, "plans");
+            add_member(&server, &alice, space, &carol.id());
+            pump(&server, &carol.db);
+            space
+        };
+        let known = new_space(&carol);
+        write_note(&server, &carol, known, "known").unwrap();
+        pump(&server, &carol.db);
+        drive(&server, &[&carol.db], carol.client.reconcile(&carol.db)).unwrap();
+        let fresh = [new_space(&carol), new_space(&carol)];
+        let left: Vec<uuid::Uuid> = (0..undecided)
+            .map(|_| {
+                let space = new_space(&carol);
+                write_note(&server, &carol, space, "first").unwrap();
+                pump(&server, &carol.db);
+                let hers = Value::Uuid(uuid::Uuid::parse_str(&carol.id()).unwrap());
+                let member = Query::from(MEMBERS)
+                    .filter(eq(col("identifier"), lit(Value::Uuid(space))))
+                    .filter(eq(col("accountId"), lit(hers)));
+                let member = all(&server, member).unwrap()[0].row_uuid();
+                block_on(alice.db.delete(MEMBERS, member, Default::default())).unwrap();
+                pump(&server, &alice.db);
+                space
+            })
+            .collect();
+        drop(carol);
+
+        let carol = device(&server, account(0xc0), store, 4);
+        carol.activate(&server);
+        let trips = [fresh[0], known, fresh[1]].map(|space| {
+            let mut write = Box::pin(host_write(&carol.client, &carol.db, async || {
+                let cells = note(space, "new");
+                carol.db.insert("notes", cells, Default::default()).await
+            }));
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            for trips in 0..2_000 {
+                if let std::task::Poll::Ready(written) = write.as_mut().poll(&mut context) {
+                    written.unwrap();
+                    return trips;
+                }
+                block_on(carol.db.tick()).unwrap();
+                block_on(server.tick()).unwrap();
+            }
+            panic!("the write did not finish");
+        });
+        for space in left {
+            assert!(matches!(
+                marks(&carol, space)[..],
+                [KeyMark::Unpublished { .. }]
+            ));
+        }
+        trips
+    };
+    within(move || {
+        let none = trips(0);
+        assert!(none[0] > 0);
+        assert_eq!(trips(1), none);
+        assert_eq!(trips(20), none);
+    });
+}
+
 /// The test app with `projects` that only their owner updates: a member
 /// who is not the owner may not create the space (R15).
 fn owned_schema() -> jazz::schema::JazzSchema {
+    owned_schema_with(allow_all())
+}
+
+/// [`owned_schema`] with `notes` as the policies of the notes.
+fn owned_schema_with(notes: jazz::tools::TablePolicies) -> jazz::schema::JazzSchema {
     use jazz::tools::deployment::artifact::system_tables::{
         derive_e2ee_policies, with_e2ee_fragment,
     };
@@ -1755,7 +2777,7 @@ fn owned_schema() -> jazz::schema::JazzSchema {
                 .column("attachment", ColumnType::Bytea)
                 .column("rank", ColumnType::Bytea)
                 .nullable_column("plainNote", ColumnType::Text)
-                .policies(allow_all()),
+                .policies(notes),
         )
         .table(
             TableSchemaBuilder::new("vaults")
@@ -2317,6 +3339,7 @@ fn a_refused_creation_is_found_after_a_restart() {
         alice.activate(&server);
         let store = MemoryStore::new();
         let bob = owned_device(&server, account(0xb0), store.clone(), 2);
+        bob.client.write_like_an_older_client_for_test();
         bob.activate(&server);
         let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
         let space = block_on(alice.db.insert(
@@ -2366,6 +3389,7 @@ fn a_refused_creation_is_found_after_a_restart() {
         // After a restart no `reconcile` is called: the first write does it,
         // finds the old key refused, and makes one more attempt.
         let bob = owned_device(&server, account(0xb0), store, 3);
+        bob.client.write_like_an_older_client_for_test();
         bob.activate(&server);
         bob.follow_notes(&server);
         write_note(&server, &bob, space, "again").unwrap();
@@ -2635,6 +3659,8 @@ fn a_host_write_that_fails_after_staging_its_root_gets_a_fresh_root() {
     within(|| {
         let server = secure_authority_with(&EncryptionSettings::default(), None);
         let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+        // The root is staged with the write.
+        alice.client.write_like_an_older_client_for_test();
         alice.activate(&server);
         let space = new_project(&server, &alice, "plans");
         let mut bad = note(space, SECRET);
@@ -3462,6 +4488,403 @@ fn an_offline_write_after_an_observed_removal_uses_the_current_key() {
         pump(&server, &alice.db);
         assert_eq!(count(&server, "__e2ee_space_successors"), 1);
         assert_ne!(note_epoch(&server, &online), root);
+    });
+}
+
+/// Contract: a write granted the key it holds without an acquisition, as
+/// when the rotation its space needs fails first, notices that another
+/// runtime wiped the store before the grant: it fails closed, drops the
+/// device's secrets, seals nothing and recreates nothing.
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// another runtime of alice's device: wipe
+/// alice writes; the rotation is cut off ──► Closed, no note sealed
+/// ```
+#[test]
+fn a_write_granted_the_held_key_notices_a_wipe() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        alice.client.expire_next_rotation_for_test();
+        let written = write_note(&server, &alice, space, "after the wipe");
+        assert!(matches!(written, Err(ClientError::Closed)), "{written:?}");
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
+        assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+        assert!(matches!(alice.client.device(), Err(ClientError::Closed)));
+        assert!(store.scopes().is_empty(), "recreated");
+    });
+}
+
+/// Contract: a write whose check of the space finds the version current,
+/// with no rotation pending, is granted the key the device holds without
+/// an acquisition, and notices that another runtime wiped the store
+/// before the grant: it fails closed, drops the device's secrets, seals
+/// nothing and recreates nothing. The space is watched, so the check
+/// confirms the version it cached instead of reading the chain again.
+///
+/// ```text
+/// alice watches her space (version cached); bob is added as a member
+/// another runtime of alice's device: wipe
+/// alice writes; the check finds the version current ──► Closed, no note
+/// ```
+#[test]
+fn a_write_whose_check_finds_the_version_current_notices_a_wipe() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        let address = space_address(&alice, space);
+        let mut watch = block_on(alice.client.watch_spaces(&alice.db)).unwrap();
+        watch.use_space(&address);
+        alice.sync_spaces(&server, &mut watch).unwrap();
+        // A member change: the next write checks the space again.
+        add_member(&server, &alice, space, &bob.id());
+        assert!(!alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+        let checks = Rc::new(RefCell::new(0));
+        alice.client.on_report({
+            let checks = checks.clone();
+            move |report| {
+                if matches!(report, Report::RotationCheckFailed { .. }) {
+                    *checks.borrow_mut() += 1;
+                }
+            }
+        });
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+        let written = write_note(&server, &alice, space, "after the wipe");
+        assert!(matches!(written, Err(ClientError::Closed)), "{written:?}");
+        assert_eq!(*checks.borrow(), 0, "the check ran and passed");
+        pump(&server, &alice.db);
+        assert_eq!(count(&server, "notes"), notes, "nothing sealed");
+        assert!(matches!(alice.client.device(), Err(ClientError::Closed)));
+        assert!(store.scopes().is_empty(), "recreated");
+    });
+}
+
+/// How a host write falls back to the current key when its preparation
+/// does not grant a retry.
+#[derive(Debug, Clone, Copy)]
+enum Fallback {
+    /// The preparation is still running at the write's deadline.
+    Deadline,
+    /// The host asks for the current key itself (`retryWithCurrentKey`).
+    HostEntry,
+}
+
+/// Alice observes bob's removal (rotation pending), another runtime of her
+/// device wipes the store, and her host write falls back to the current
+/// key by `fallback`: the write fails closed, her secrets are dropped,
+/// nothing is sealed and nothing is recreated.
+fn a_write_falling_back_to_the_current_key_notices_a_wipe(fallback: Fallback) {
+    within(move || {
+        use jazz_e2ee_client::host::bridge::JsStore;
+        use jazz_e2ee_client::host::runtime::{Built, Encryption, WriteRetry};
+
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let alice = device(&server, account(0xa1), store.clone(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let other = open_account(
+            Rc::new(store.clone()),
+            alice.who,
+            EncryptionSettings::default(),
+            None,
+        );
+        block_on(other.wipe()).unwrap();
+
+        let Device {
+            client, db, _link, ..
+        } = alice;
+        let (client, db) = (Rc::new(client), Rc::new(db));
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        let deadline = web_time::Instant::now() + std::time::Duration::from_millis(50);
+        let parked = RefCell::new(Vec::new());
+        let answer = match fallback {
+            Fallback::Deadline => block_on(runtime.retry_write_with(
+                &address,
+                deadline,
+                false,
+                |preparation| parked.borrow_mut().push(preparation),
+            ))
+            .map(|retry| serde_json::json!(retry == WriteRetry::Last)),
+            Fallback::HostEntry => block_on(runtime.call(
+                "retryWithCurrentKey".to_owned(),
+                serde_json::json!({
+                    "scopeId": address.scope_id,
+                    "identifier": address.identifier,
+                    "failure": "write timed out",
+                }),
+            )),
+        };
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|error| error.starts_with("closed")),
+            "{fallback:?}: {answer:?}"
+        );
+        let written =
+            block_on(db.insert("notes", note(space, "after the wipe"), Default::default()));
+        assert!(written.is_err(), "{fallback:?}: sealed after the wipe");
+        pump(&server, &db);
+        assert_eq!(
+            count(&server, "notes"),
+            notes,
+            "{fallback:?}: nothing sealed"
+        );
+        assert!(
+            matches!(client.device(), Err(ClientError::Closed)),
+            "{fallback:?}"
+        );
+        assert!(store.scopes().is_empty(), "{fallback:?}: recreated");
+        runtime.stop();
+        drop(parked);
+    });
+}
+
+/// Contract: every path that grants a host's write retry the current key
+/// without an acquisition reads the device document first. Here the
+/// preparation is still running at the write's deadline.
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// another runtime of alice's device: wipe
+/// alice's write: preparation undecided at the deadline ──► closed, no note
+/// ```
+#[test]
+fn a_write_past_its_deadline_notices_a_wipe_before_the_current_key() {
+    a_write_falling_back_to_the_current_key_notices_a_wipe(Fallback::Deadline);
+}
+
+/// Contract: as above, when the host asks for the current key itself.
+///
+/// ```text
+/// alice's host: retryWithCurrentKey ──► closed, no note
+/// ```
+#[test]
+fn a_host_asking_for_the_current_key_notices_a_wipe() {
+    a_write_falling_back_to_the_current_key_notices_a_wipe(Fallback::HostEntry);
+}
+
+/// A memory store whose loads never answer while `hang` is set.
+#[derive(Clone, Default)]
+struct HangingLoadStore {
+    inner: MemoryStore,
+    hang: Rc<std::cell::Cell<bool>>,
+}
+
+impl PrivateStore for HangingLoadStore {
+    fn load<'a>(
+        &'a self,
+        scope: &'a str,
+        doc: &'a str,
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<Option<jazz_e2ee_client::Stored>, jazz_e2ee_client::StoreError>,
+    > {
+        if self.hang.get() {
+            return Box::pin(futures::future::pending());
+        }
+        self.inner.load(scope, doc)
+    }
+
+    fn open_scope<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.open_scope(scope)
+    }
+
+    fn save<'a>(
+        &'a self,
+        scope: &'a str,
+        incarnation: u64,
+        doc: &'a str,
+        bytes: &'a [u8],
+        expected: Option<u64>,
+    ) -> futures::future::LocalBoxFuture<'a, Result<u64, jazz_e2ee_client::StoreError>> {
+        self.inner.save(scope, incarnation, doc, bytes, expected)
+    }
+
+    fn list<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<String>, jazz_e2ee_client::StoreError>>
+    {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+    ) -> futures::future::LocalBoxFuture<'a, Result<(), jazz_e2ee_client::StoreError>> {
+        self.inner.delete(scope)
+    }
+
+    fn protect<'a>(
+        &'a self,
+        secret: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<'a, Result<Vec<u8>, jazz_e2ee_client::StoreError>> {
+        self.inner.protect(secret)
+    }
+
+    fn unprotect<'a>(
+        &'a self,
+        blob: &'a [u8],
+    ) -> futures::future::LocalBoxFuture<
+        'a,
+        Result<jazz_e2ee::Zeroizing<Vec<u8>>, jazz_e2ee_client::StoreError>,
+    > {
+        self.inner.unprotect(blob)
+    }
+}
+
+/// Contract: a host write that falls back to the current key at its
+/// deadline is granted it when its read of the device document does not
+/// answer within that read's own bound, as without the read: the write is
+/// tried once more and sealed under the current key. (A store that answers
+/// that it was wiped fails the write closed: see
+/// `a_write_past_its_deadline_notices_a_wipe_before_the_current_key`.)
+///
+/// ```text
+/// alice observes bob's removal (rotation pending)
+/// alice's write: preparation undecided at the deadline
+///   ──► the device document read hangs ──► after its bound, last retry
+///   ──► the note is sealed under the current key
+/// ```
+#[test]
+fn a_write_past_its_deadline_whose_device_read_hangs_uses_the_current_key() {
+    within(|| {
+        use jazz_e2ee_client::host::bridge::JsStore;
+        use jazz_e2ee_client::host::runtime::{Built, Encryption, WriteRetry};
+
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = HangingLoadStore::default();
+        let alice = device_on(&server, account(0xa1), Rc::new(store.clone()), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        alice.follow_notes(&server);
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(server.delete(MEMBERS, member_row(&server, &bob.id()), Default::default()))
+            .unwrap();
+        pump(&server, &alice.db);
+        deliver(&server, &alice, &[], space);
+        let address = space_address(&alice, space);
+        assert!(alice.client.needs_rotation(&address).unwrap());
+        let notes = count(&server, "notes");
+
+        let Device {
+            client, db, _link, ..
+        } = alice;
+        let (client, db) = (Rc::new(client), Rc::new(db));
+        let runtime = Encryption::new(
+            Built {
+                spaces: serde_json::json!({}),
+                client: client.clone(),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            db.clone(),
+        );
+        store.hang.set(true);
+        let started = web_time::Instant::now();
+        let deadline = started + std::time::Duration::from_millis(50);
+        let parked = RefCell::new(Vec::new());
+        let answer = block_on(
+            runtime.retry_write_with(&address, deadline, false, |preparation| {
+                parked.borrow_mut().push(preparation)
+            }),
+        );
+        assert_eq!(answer, Ok(WriteRetry::Last));
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(2),
+            "the read had its bound"
+        );
+        store.hang.set(false);
+        let written = block_on(db.insert("notes", note(space, "unchecked"), Default::default()));
+        assert!(written.is_ok(), "the last retry is refused: {written:?}");
+        pump(&server, &db);
+        assert_eq!(
+            count(&server, "notes"),
+            notes + 1,
+            "sealed under the current key"
+        );
+        assert_eq!(
+            count(&server, "__e2ee_space_successors"),
+            0,
+            "no rotation before it"
+        );
+        assert!(client.device().is_ok(), "the runtime stays open");
+        runtime.stop();
+        drop(parked);
     });
 }
 
@@ -7699,7 +9122,8 @@ fn device_on(
 /// Contract: a restart after a removal does not lose its rotation. Alice
 /// removes Bob and her runtime restarts before any pass: the queued
 /// removal and any mark lived only in memory. Her first write's check of
-/// the space fails (her store fails once), which marks the space for
+/// the space fails (the server hides the space's root from that read),
+/// which marks the space for
 /// rotation all the same, and the write rotates first (protocol §3.5).
 ///
 /// ```text
@@ -7736,6 +9160,84 @@ fn after_a_restart_a_failed_check_still_rotates_before_the_write() {
         let alice = device_on(&server, account(0xa1), store.store(), 3);
         alice.activate(&server);
         let checks = Rc::new(RefCell::new(0));
+        // The check's read is shown the root twice, which fails it, until
+        // the check has failed. (A failing store no longer fails it: the
+        // check saves nothing when the held keys are unchanged.)
+        let hidden = Rc::new(std::cell::Cell::new(true));
+        alice.client.set_server_view_for_test(Some(Rc::new({
+            let hidden = hidden.clone();
+            move |roots: &mut Vec<_>, _: &mut Vec<_>| {
+                if hidden.get() {
+                    roots.extend(roots.clone());
+                }
+            }
+        })));
+        alice.client.on_report({
+            let checks = checks.clone();
+            move |report| {
+                if matches!(report, Report::RotationCheckFailed { .. }) {
+                    *checks.borrow_mut() += 1;
+                    hidden.set(false);
+                }
+            }
+        });
+        let note = write_note(&server, &alice, space, "after").unwrap();
+        pump(&server, &alice.db);
+        assert_eq!(*checks.borrow(), 1, "the check failed once");
+        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        assert_ne!(note_epoch(&server, &note), root, "no rotation came first");
+    });
+}
+
+/// Contract: as `after_a_restart_a_failed_check_still_rotates_before_the_write`,
+/// when the check fails because her store does: a failed store call marks
+/// the space for rotation all the same, and the write rotates first
+/// (protocol §3.5). After her restart another runtime of her device
+/// rotates to K1, so her check has a key to store; her store fails that
+/// save, until the check has failed.
+///
+/// ```text
+/// alice removes bob    (restart)    other runtime ──rotate──► K1
+/// alice ──write──► check ✗ (storing K1 fails; marked) ──► rotate ──► note under K2
+/// ```
+#[test]
+fn after_a_restart_a_check_failed_by_the_store_still_rotates_before_the_write() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = FaultyStore::default();
+        let alice = device_on(&server, account(0xa1), store.store(), 1);
+        alice.activate(&server);
+        let bob = device(&server, account(0xb0), MemoryStore::new(), 2);
+        bob.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        add_member(&server, &alice, space, &bob.id());
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        let root = all(&server, Query::from(SPACES)).unwrap()[0]
+            .cell("epochId")
+            .unwrap();
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        drop(alice);
+
+        let alice = device_on(&server, account(0xa1), store.store(), 3);
+        alice.activate(&server);
+        let other = device_on(&server, account(0xa1), store.store(), 4);
+        other.activate(&server);
+        other
+            .rotate(&server, &space_address(&other, space))
+            .unwrap();
+        let first = all(&server, Query::from("__e2ee_space_successors")).unwrap()[0]
+            .cell("epochId")
+            .unwrap();
+        let checks = Rc::new(RefCell::new(0));
         alice.client.on_report({
             let checks = checks.clone();
             let failing = store.failing.clone();
@@ -7750,8 +9252,9 @@ fn after_a_restart_a_failed_check_still_rotates_before_the_write() {
         let note = write_note(&server, &alice, space, "after").unwrap();
         pump(&server, &alice.db);
         assert_eq!(*checks.borrow(), 1, "the check failed once");
-        assert_eq!(count(&server, "__e2ee_space_successors"), 1);
-        assert_ne!(note_epoch(&server, &note), root, "no rotation came first");
+        assert_eq!(count(&server, "__e2ee_space_successors"), 2);
+        let epoch = note_epoch(&server, &note);
+        assert!(epoch != root && epoch != first, "no rotation came first");
     });
 }
 
@@ -7806,6 +9309,76 @@ fn a_rotation_cut_off_by_its_deadline_is_a_timed_out_failure() {
         );
         assert_eq!(count(&server, "__e2ee_space_successors"), 0);
         assert!(alice.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: a rotation that cannot run because a read's failure dropped the
+/// verified account is reported with that failure, not as if the device had
+/// never verified its account. Its code stays `no-account`.
+///
+/// ```text
+/// alice removes bob; a read is refused as stale ──► her account is dropped
+/// alice ──write──► rotation-failed: checked again because …older than…
+/// ```
+#[test]
+fn a_rotation_without_its_dropped_account_names_the_read_that_failed() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = shared_space(&server);
+        assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+        block_on(
+            alice
+                .db
+                .delete(MEMBERS, member_row(&server, &bob.id()), Default::default()),
+        )
+        .unwrap();
+        pump(&server, &alice.db);
+        let seen = reports_of(&alice);
+        let address = space_address(&alice, space);
+        alice.client.contradict_account_for_test();
+        let _ = drive(
+            &server,
+            &[&alice.db],
+            alice.client.prepare_host_write(&alice.db, &address, None),
+        );
+        let stale = ProtocolError::StaleState.to_string();
+        let reasons: Vec<_> = seen
+            .borrow()
+            .iter()
+            .filter_map(|report| match report {
+                Report::RotationFailed { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !reasons.is_empty() && reasons.iter().all(|reason| reason.contains(&stale)),
+            "{reasons:?}"
+        );
+        let refused = drive(
+            &server,
+            &[&alice.db],
+            alice.client.rotate(&alice.db, &address),
+        )
+        .unwrap_err()
+        .describe();
+        assert!(
+            refused.starts_with("no-account: ") && refused.contains(&stale),
+            "{refused}"
+        );
+        // Verified again, she rotates.
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.ensure_account(&alice.db),
+        )
+        .unwrap();
+        drive(
+            &server,
+            &[&alice.db],
+            alice.client.rotate(&alice.db, &address),
+        )
+        .unwrap();
+        assert!(!alice.client.needs_rotation(&address).unwrap());
     });
 }
 
@@ -8366,5 +9939,3421 @@ fn a_skipped_versions_record_survives_saves_and_a_restart() {
             [1, 4]
         );
         assert_eq!(third[0].1, skipped, "K1's record was sealed again");
+    });
+}
+
+/// [`within`] for a test whose setup takes longer than a minute.
+fn within_for(limit: std::time::Duration, test: impl FnOnce() + Send + 'static) {
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(limit) {
+        Ok(()) => thread.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => thread.join().unwrap(),
+        Err(_) => panic!("the test did not finish in {limit:?}"),
+    }
+}
+
+/// Alice's runtime, started and driven until its startup work is done
+/// (account active, stage idle). The caller drives or stops it.
+fn started_runtime(
+    server: &Db,
+    client: &Rc<E2eeClient>,
+    db: &Rc<Db>,
+) -> Rc<jazz_e2ee_client::host::runtime::Encryption> {
+    let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+        jazz_e2ee_client::host::runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(client),
+            reports: Rc::default(),
+        },
+        Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+        Rc::clone(db),
+    );
+    // The host tells the runtime it is connected, as a linked host does.
+    runtime.set_online(true);
+    let mut idle = 0;
+    drive(server, &[db], async {
+        while idle <= 50 {
+            runtime.drive();
+            let state = runtime.state();
+            assert!(state["error"].is_null(), "{state}");
+            if state["status"] == "active" && state["stage"] == "idle" {
+                idle += 1;
+            }
+            futures::pending!();
+        }
+    });
+    runtime
+}
+
+/// Alice, active, with her runtime idle; `others` active accounts made
+/// from the seeds, not members of anything.
+fn alice_runtime_and(
+    server: &Db,
+    store: MemoryStore,
+    seeds: impl IntoIterator<Item = u8>,
+) -> (
+    Rc<E2eeClient>,
+    Rc<Db>,
+    Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    Vec<Device>,
+) {
+    let alice = device(server, account(0xa1), store, 0xa1);
+    alice.activate(server);
+    let others = seeds
+        .into_iter()
+        .map(|seed| {
+            let other = device(server, account(seed), MemoryStore::new(), seed);
+            other.activate(server);
+            other
+        })
+        .collect();
+    let Device {
+        client, db, _link, ..
+    } = alice;
+    std::mem::forget(_link);
+    let (client, db) = (Rc::new(client), Rc::new(db));
+    let runtime = started_runtime(server, &client, &db);
+    (client, db, runtime, others)
+}
+
+/// A space alice created and wrote a note to, accepted.
+fn alices_space(server: &Db, client: &E2eeClient, db: &Db, alice: &str) -> uuid::Uuid {
+    let space = project(db, "plans");
+    stage_members(db, space, [alice]);
+    pump(server, db);
+    drive(
+        server,
+        &[db],
+        host_write(client, db, async || {
+            db.insert("notes", note(space, SECRET), Default::default())
+                .await
+        }),
+    )
+    .unwrap();
+    pump(server, db);
+    space
+}
+
+/// Inserts a member row of `space` for each account, in one transaction,
+/// committed locally only. Their row IDs.
+fn stage_members<'a>(
+    db: &Db,
+    space: uuid::Uuid,
+    accounts: impl IntoIterator<Item = &'a str>,
+) -> Vec<uuid::Uuid> {
+    let scope = block_on(db.table_identity("projects")).unwrap().unwrap().0;
+    let id = jazz::tools::OpenTransactionId::new();
+    block_on(db.begin_serializable(id)).unwrap();
+    let mut rows = Vec::new();
+    for account in accounts {
+        let cells = BTreeMap::from([
+            ("scopeId".to_owned(), Value::Uuid(scope)),
+            ("identifier".to_owned(), Value::Uuid(space)),
+            (
+                "accountId".to_owned(),
+                Value::Uuid(uuid::Uuid::parse_str(account).unwrap()),
+            ),
+        ]);
+        let row = block_on(db.tx_ref(id).insert(MEMBERS, cells, Default::default())).unwrap();
+        rows.push(row.row_uuid().0);
+    }
+    block_on(db.commit_serializable_handle(id)).unwrap();
+    rows
+}
+
+/// What the host's `membersDelivered` answers for `rows`, the runtime
+/// driven until it does: the wait at the global tier after the rows
+/// reached the server.
+fn members_delivered(
+    server: &Db,
+    db: &Db,
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+) -> serde_json::Value {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    let call = runtime.call(
+        "membersDelivered".to_owned(),
+        serde_json::json!({ "rows": rows }),
+    );
+    drive(server, &[db], async {
+        let mut call = call;
+        loop {
+            runtime.drive();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                break answer;
+            }
+            futures::pending!();
+        }
+    })
+    .unwrap()
+}
+
+/// The deliveries to `account` on the server.
+fn deliveries_to_account(server: &Db, account: &str) -> usize {
+    all(server, Query::from("__e2ee_space_deliveries"))
+        .unwrap()
+        .iter()
+        .filter(|row| {
+            matches!(row.cell("recipientAccountId"), Some(Value::Uuid(id)) if id.to_string() == account)
+        })
+        .count()
+}
+
+fn statuses(answer: &serde_json::Value) -> Vec<&str> {
+    answer["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|member| member["status"].as_str().unwrap())
+        .collect()
+}
+
+/// The portable ID of alice's commit `tx`, as a write handle's `txId`
+/// names it (her device's node is `0xa1` repeated).
+fn alices_tx(tx: u64) -> String {
+    jazz::model::transaction::TransactionId::from_committed_tx(jazz::tx::TxId::new(
+        jazz::time::TxTime(tx),
+        jazz::ids::NodeUuid::from_bytes([0xa1; 16]),
+    ))
+    .to_string()
+}
+
+/// `membersDelivered` for `rows`, written in alice's commit `tx`.
+fn members_delivered_in(
+    server: &Db,
+    db: &Db,
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    tx: u64,
+) -> serde_json::Value {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    let call = runtime.call(
+        "membersDelivered".to_owned(),
+        serde_json::json!({ "rows": rows, "tx": alices_tx(tx) }),
+    );
+    drive(server, &[db], async {
+        let mut call = call;
+        loop {
+            runtime.drive();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                break answer;
+            }
+            futures::pending!();
+        }
+    })
+    .unwrap()
+}
+
+/// Bob reads `space`'s key.
+fn bob_holds_the_key(server: &Db, bob: &Device, space: uuid::Uuid) {
+    bob.follow_notes(server);
+    let address = space_address(bob, space);
+    assert_eq!(bob.acquire(server, &address).unwrap(), SpaceKeyState::Held);
+}
+
+/// Contract: the wait for a member alice adds to an existing space,
+/// outside its creation, at the global tier (`members.add(..).wait({ tier:
+/// "global" })`) covers the key delivery to the account: once the server
+/// acknowledged the row, the host's `membersDelivered` answers `delivered`
+/// only after the authority accepted bob's delivery, so alice's client can
+/// close right after and bob still reads.
+///
+/// ```text
+/// alice: add bob ──acked──► membersDelivered: delivered ──► close
+/// bob:   acquire ──► Held
+/// ```
+#[test]
+fn a_member_added_after_creation_gets_the_key_when_the_adder_closes_after_the_global_wait() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        // The tab closes at once.
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+/// Contract: the wait for the member rows of a space's creation covers
+/// their key delivery: the pass that ran before the authority accepted the
+/// root does not make the app wait for its retry once the rows reached the
+/// server.
+///
+/// ```text
+/// alice: project + members alice, bob + first note (root) ──acked──►
+///        membersDelivered: delivered, delivered ──► close
+/// bob:   acquire ──► Held
+/// ```
+#[test]
+fn a_member_added_with_the_space_gets_the_key_when_the_creator_closes_after_the_global_wait() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        // A runtime turn before the root exists: the pass is premature.
+        drive(&server, &[&db], async {
+            for _ in 0..20 {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
+        drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&answer), ["delivered", "delivered"], "{answer}");
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+/// Contract: a wait that begins while the pass after the member change
+/// is already running is answered: that pass served the space and took
+/// its change off the queue, but the rows now waited for get their
+/// targeted pass at the next sync.
+///
+/// ```text
+/// alice: member bob ──acked──► pass reads (held)
+///        membersDelivered ──► pass ends served ──► next sync: delivered
+/// ```
+#[test]
+fn a_wait_that_begins_during_the_member_change_pass_is_answered() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        // The runtime's pass after the change reads the members and is held.
+        client.hold_passes_after_read_for_test(true);
+        drive(&server, &[&db], async {
+            while !client.pass_held_for_test() {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
+        // The app's wait begins now; then the pass ends.
+        let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+        let mut call = runtime.call(
+            "membersDelivered".to_owned(),
+            serde_json::json!({ "rows": rows }),
+        );
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        client.hold_passes_after_read_for_test(false);
+
+        let answer = drive(&server, &[&db], async {
+            loop {
+                runtime.drive();
+                if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+                    break answer;
+                }
+                futures::pending!();
+            }
+        })
+        .unwrap();
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait for a member added to a space no write has created a
+/// root for answers at once that there is nothing to deliver yet: the
+/// space has no key, and the wait does not sit out the premature passes'
+/// retries.
+///
+/// ```text
+/// alice: project + members alice, bob (no root) ──acked──►
+///        membersDelivered: nothing to deliver yet (both)
+/// ```
+#[test]
+fn a_wait_for_a_member_added_to_a_space_without_a_root_answers_at_once() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(
+            statuses(&answer),
+            ["nothing-to-deliver-yet", "nothing-to-deliver-yet"],
+            "{answer}"
+        );
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+    });
+}
+
+/// Contract: members added to a space before its first encrypted write get
+/// the key when the app closes right after that write's wait at the global
+/// tier: the write staged the space's root, so its wait waits for the key
+/// delivery to the space's members.
+///
+/// ```text
+/// alice: project + members alice, bob (no root) ──acked──►
+///        membersDelivered: nothing to deliver yet
+///        first note (root) ──acked──► membersDelivered(note): delivered ──► close
+/// bob:   acquire ──► Held
+/// ```
+fn members_added_before_the_first_write_get_the_key(rewritten: bool) {
+    within(move || {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(
+            statuses(&answer),
+            ["nothing-to-deliver-yet", "nothing-to-deliver-yet"],
+            "{answer}"
+        );
+
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        if rewritten {
+            // The row is written again before the first write's wait runs.
+            drive(
+                &server,
+                &[&db],
+                db.update(
+                    "notes",
+                    written.row_uuid(),
+                    note(space, "edited"),
+                    Default::default(),
+                ),
+            )
+            .unwrap();
+            pump(&server, &db);
+        }
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        // The tab closes at once.
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+#[test]
+fn members_added_before_the_first_write_get_the_key_when_the_writer_closes_after_it() {
+    members_added_before_the_first_write_get_the_key(false);
+}
+
+/// Contract: the first write's wait still waits for the deliveries when
+/// the row is written again (create, then patch) before that wait runs.
+#[test]
+fn members_added_before_the_first_write_get_the_key_though_the_row_was_written_again() {
+    members_added_before_the_first_write_get_the_key(true);
+}
+
+/// `membersDelivered` for `rows`, written in alice's commit `tx`, with the
+/// server silent: only the call is polled, neither store ticks nor the
+/// runtime's loop runs. `None` if it is not answered within 2,000 polls.
+fn members_delivered_with_the_server_silent(
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    tx: u64,
+) -> Option<serde_json::Value> {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    let mut call = runtime.call(
+        "membersDelivered".to_owned(),
+        serde_json::json!({ "rows": rows, "tx": alices_tx(tx) }),
+    );
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    for _ in 0..2_000 {
+        if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+            return Some(answer.unwrap());
+        }
+    }
+    None
+}
+
+/// Contract: the wait for a key-creating write reads whether its
+/// transaction stored the root from the local store: with the server
+/// silent, it still answers, delivered for that write (its member's
+/// delivery was made) and nothing to wait for with another transaction.
+#[test]
+fn a_root_writes_wait_answers_from_the_local_store_with_the_server_silent() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let alice = account_id(account(0xa1));
+        let space = project(&db, "plans");
+        stage_members(&db, space, [alice.as_str(), others[0].id().as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        let row = written.row_uuid().0;
+        let tx = written.mergeable_tx_id();
+
+        // The server is silent: the first wait, naming another transaction,
+        // reads the root's history for the first time from the local store.
+        let answer = members_delivered_with_the_server_silent(&runtime, &[row], tx + 1_000)
+            .expect("answered without the server");
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+
+        // The server answers: the member's delivery is made.
+        let answer = members_delivered_in(&server, &db, &runtime, &[row], tx);
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+
+        // Silent again: the write's wait answers from what this client holds.
+        let answer = members_delivered_with_the_server_silent(&runtime, &[row], tx)
+            .expect("answered without the server");
+        assert_eq!(statuses(&answer), ["delivered"], "{answer}");
+        runtime.stop();
+    });
+}
+
+/// Contract: a write to a space whose root exists stages none: a wait for
+/// it has no deliveries to wait for, as before.
+#[test]
+fn a_wait_for_a_write_that_stages_no_root_has_nothing_to_wait_for() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+        assert!(!client.member_deliveries_waited_for_test());
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait for the write that staged a space's root, whose member
+/// has no sealing key, is answered pending with that member's row.
+#[test]
+fn a_wait_for_a_root_write_names_each_member_left_to_later() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let alice = account_id(account(0xa1));
+        let nobody = uuid::Uuid::new_v4().to_string();
+        let space = project(&db, "plans");
+        let rows = stage_members(&db, space, [alice.as_str(), nobody.as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered_in(
+            &server,
+            &db,
+            &runtime,
+            &[written.row_uuid().0],
+            written.mergeable_tx_id(),
+        );
+        assert_eq!(statuses(&answer), ["pending"], "{answer}");
+        let left = &answer["members"][0]["pending"];
+        assert_eq!(left.as_array().unwrap().len(), 1, "{answer}");
+        assert_eq!(left[0]["row"]["id"], rows[1].to_string(), "{answer}");
+        assert_eq!(left[0]["row"]["accountId"], nobody, "{answer}");
+        assert!(
+            left[0]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("no-sealing-key"),
+            "{answer}"
+        );
+        runtime.stop();
+    });
+}
+
+/// Contract: a transaction that staged a space's root and rolled back
+/// stored no root: the mark of its write is dropped with the root.
+#[test]
+fn a_root_write_rolled_back_leaves_no_mark() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        // A root of the transaction's own, as of a space it creates.
+        client.write_like_an_older_client_for_test();
+        let space = project(&db, "plans");
+        pump(&server, &db);
+        let open = jazz::tools::OpenTransactionId::new();
+        drive(&server, &[&db], db.begin_mergeable(open)).unwrap();
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.tx_ref(open)
+                    .insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        let row = written.row_uuid();
+        assert!(client.root_write_marked_for_test(row));
+
+        db.abandon_transaction_handle(open).unwrap();
+        assert!(!client.root_write_marked_for_test(row));
+        runtime.stop();
+    });
+}
+
+/// How a later write rewrites the row whose write stored its space's root.
+#[derive(Clone, Copy)]
+enum LaterWrite {
+    Update,
+    Upsert,
+    Transaction,
+}
+
+/// Contract: only the write that stored a space's root waits for the
+/// deliveries to its members. A later write of that row, in a transaction
+/// of its own (an update, an upsert, or a transaction that updates it),
+/// creates no key: a wait for it has nothing to wait for, as for any write
+/// that creates no key, though a member's delivery is still pending.
+fn a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(later: LaterWrite) {
+    within(move || {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let alice = account_id(account(0xa1));
+        let nobody = uuid::Uuid::new_v4().to_string();
+        let space = project(&db, "plans");
+        stage_members(&db, space, [alice.as_str(), nobody.as_str()]);
+        pump(&server, &db);
+        let written = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || {
+                db.insert("notes", note(space, SECRET), Default::default())
+                    .await
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+        let row = written.row_uuid();
+
+        let later_tx = drive(
+            &server,
+            &[&db],
+            host_write(&client, &db, async || match later {
+                LaterWrite::Update => db
+                    .update("notes", row, note(space, "edited"), Default::default())
+                    .await
+                    .map(|written| written.mergeable_tx_id()),
+                LaterWrite::Upsert => db
+                    .upsert("notes", row, note(space, "edited"), Default::default())
+                    .await
+                    .map(|written| written.mergeable_tx_id()),
+                LaterWrite::Transaction => {
+                    let open = jazz::tools::OpenTransactionId::new();
+                    db.begin_mergeable(open).await?;
+                    db.tx_ref(open)
+                        .update("notes", row, note(space, "edited"), Default::default())
+                        .await?;
+                    db.commit_mergeable_handle(open)
+                        .await
+                        .map(|receipt| receipt.0)
+                }
+            }),
+        )
+        .unwrap();
+        pump(&server, &db);
+
+        let answer = members_delivered_in(&server, &db, &runtime, &[row.0], later_tx);
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+        assert!(!client.member_deliveries_waited_for_test());
+        // The first write's wait still waits for the member left to later.
+        let answer =
+            members_delivered_in(&server, &db, &runtime, &[row.0], written.mergeable_tx_id());
+        assert_eq!(statuses(&answer), ["pending"], "{answer}");
+        runtime.stop();
+    });
+}
+
+#[test]
+fn an_update_of_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Update);
+}
+
+#[test]
+fn an_upsert_of_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Upsert);
+}
+
+#[test]
+fn a_later_transaction_writing_a_root_writes_row_has_nothing_to_wait_for() {
+    a_later_write_of_a_root_writes_row_has_nothing_to_wait_for(LaterWrite::Transaction);
+}
+
+/// Contract: a wait for added members covers every account the write
+/// added, in batches of at most [`DELIVERY_BATCH`] deliveries, whatever
+/// else the space lacks: 1 and 100 added accounts take one batch, 101 take
+/// two, and each account has its delivery when the wait answers.
+fn added_members_are_delivered_in_batches(added: u8, batches: &[usize]) {
+    // Up to 101 accounts are founded first, each its own account history.
+    within_for(std::time::Duration::from_secs(600), {
+        let batches = batches.to_vec();
+        move || {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (client, db, runtime, others) =
+                alice_runtime_and(&server, MemoryStore::new(), 1..=added);
+            let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+            client.take_targeted_batches_for_test();
+            let ids: Vec<String> = others.iter().map(Device::id).collect();
+            let rows = stage_members(&db, space, ids.iter().map(String::as_str));
+            pump(&server, &db);
+
+            let answer = members_delivered(&server, &db, &runtime, &rows);
+            assert!(
+                statuses(&answer)
+                    .iter()
+                    .all(|status| *status == "delivered"),
+                "{answer}"
+            );
+            assert_eq!(statuses(&answer).len(), usize::from(added));
+            let written: Vec<usize> = client
+                .take_targeted_batches_for_test()
+                .into_iter()
+                .filter(|written| *written > 0)
+                .collect();
+            assert_eq!(written, batches);
+            runtime.stop();
+            for other in &ids {
+                assert_eq!(deliveries_to_account(&server, other), 1, "{other}");
+            }
+        }
+    });
+}
+
+#[test]
+fn one_added_member_is_delivered_in_one_batch() {
+    added_members_are_delivered_in_batches(1, &[1]);
+}
+
+#[test]
+fn a_hundred_added_members_are_delivered_in_one_batch() {
+    added_members_are_delivered_in_batches(100, &[DELIVERY_BATCH]);
+}
+
+#[test]
+fn a_hundred_and_one_added_members_are_delivered_in_two_batches() {
+    added_members_are_delivered_in_batches(101, &[DELIVERY_BATCH, 1]);
+}
+
+/// Contract: the wait settles, never hangs, when the delivery cannot be
+/// made now: offline, the added member is answered `pending` with the
+/// offline reason, and the delivery stays queued for the next pass.
+///
+/// ```text
+/// alice: add bob ──acked──► offline ──► membersDelivered: pending (offline)
+/// ```
+#[test]
+fn a_wait_for_an_added_member_settles_offline_with_the_reason() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        runtime.set_online(false);
+
+        let answer = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&answer), ["pending"], "{answer}");
+        let reason = answer["members"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("offline"), "{reason}");
+        runtime.stop();
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 0);
+    });
+}
+
+/// Contract: a wait for a row this client never wrote (or whose outcome
+/// was taken already) answers `none` at once: there is nothing to wait for.
+#[test]
+fn a_wait_for_rows_this_client_did_not_add_answers_none() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (_client, db, runtime, _) = alice_runtime_and(&server, MemoryStore::new(), []);
+        let answer = members_delivered(&server, &db, &runtime, &[uuid::Uuid::new_v4()]);
+        assert_eq!(statuses(&answer), ["none"], "{answer}");
+        runtime.stop();
+    });
+}
+
+/// Without a wait: a member left without a delivery (the
+/// adder closed before waiting) gets it once the adder's device starts a
+/// new session, from its startup pass over every held space.
+///
+/// ```text
+/// alice: add bob ──acked──► close (no wait) ··· reopen ──startup pass──► delivery to bob
+/// ```
+#[test]
+fn a_member_left_without_a_delivery_gets_it_when_the_adder_starts_again() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let store = MemoryStore::new();
+        let (client, db, runtime, others) = alice_runtime_and(&server, store.clone(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+        runtime.stop();
+        drop(runtime);
+        drop(client);
+        assert_eq!(
+            deliveries_to_account(&server, &others[0].id()),
+            0,
+            "not yet"
+        );
+
+        let alice = device(&server, account(0xa1), store, 0xa2);
+        let reopened = Rc::new(alice.db);
+        start_runtime(&server, alice.client, &reopened);
+        pump(&server, &reopened);
+
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        bob_holds_the_key(&server, &others[0], space);
+    });
+}
+
+/// The host's `membersDelivered` call for `rows`, with `args` added.
+fn members_delivered_call(
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    rows: &[uuid::Uuid],
+    mut args: serde_json::Value,
+) -> futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>> {
+    let rows: Vec<_> = rows.iter().map(uuid::Uuid::to_string).collect();
+    args["rows"] = serde_json::json!(rows);
+    runtime.call("membersDelivered".to_owned(), args)
+}
+
+/// Whether `call` is answered when polled once, the waits it begins begun.
+fn poll_once(
+    call: &mut futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>>,
+) -> bool {
+    let waker = futures::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    call.as_mut().poll(&mut context).is_ready()
+}
+
+/// Drives the runtime until every call is answered: their answers.
+fn answers(
+    server: &Db,
+    db: &Db,
+    runtime: &Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    calls: Vec<futures::future::LocalBoxFuture<'static, Result<serde_json::Value, String>>>,
+) -> Vec<serde_json::Value> {
+    let mut calls: Vec<_> = calls.into_iter().map(|call| (call, None)).collect();
+    drive(server, &[db], async {
+        loop {
+            runtime.drive();
+            let waker = futures::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            for (call, answer) in &mut calls {
+                if answer.is_none()
+                    && let std::task::Poll::Ready(done) = call.as_mut().poll(&mut context)
+                {
+                    *answer = Some(done.unwrap());
+                }
+            }
+            if calls.iter().all(|(_, answer)| answer.is_some()) {
+                break;
+            }
+            futures::pending!();
+        }
+    });
+    calls
+        .into_iter()
+        .map(|(_, answer)| answer.unwrap())
+        .collect()
+}
+
+/// Contract: a wait for a member of a space that begins while another
+/// wait's targeted pass over that space is running is answered by a pass
+/// of its own: that pass settles only the rows it began with.
+///
+/// ```text
+/// alice: members bob, carol ──acked──►
+///        wait bob ──► targeted pass (bob) held ──► wait carol
+///        ──► bob: delivered ──► targeted pass (carol) ──► carol: delivered
+/// ```
+#[test]
+fn a_wait_begun_during_another_waits_targeted_pass_gets_its_own() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) =
+            alice_runtime_and(&server, MemoryStore::new(), [0xb0, 0xc0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let bob = stage_members(&db, space, [others[0].id().as_str()]);
+        let carol = stage_members(&db, space, [others[1].id().as_str()]);
+        pump(&server, &db);
+
+        client.hold_targeted_passes_for_test(true);
+        let mut first = members_delivered_call(&runtime, &bob, serde_json::json!({}));
+        assert!(!poll_once(&mut first));
+        drive(&server, &[&db], async {
+            while !client.targeted_pass_held_for_test() {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
+        let mut second = members_delivered_call(&runtime, &carol, serde_json::json!({}));
+        assert!(!poll_once(&mut second));
+        client.hold_targeted_passes_for_test(false);
+
+        let answered = answers(&server, &db, &runtime, vec![first, second]);
+        assert_eq!(statuses(&answered[0]), ["delivered"], "{}", answered[0]);
+        assert_eq!(statuses(&answered[1]), ["delivered"], "{}", answered[1]);
+        assert_eq!(deliveries_to_account(&server, &others[1].id()), 1);
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait again for a row whose last wait was answered pending
+/// waits for its delivery: the outcome is not used up, and a pending row
+/// gets a targeted pass again.
+///
+/// ```text
+/// alice: member bob ──acked──► offline: wait ──► pending (offline)
+///        online: wait again ──► delivered
+/// ```
+#[test]
+fn a_wait_again_after_a_pending_answer_waits_for_the_delivery() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        runtime.set_online(false);
+        let first = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&first), ["pending"], "{first}");
+        runtime.set_online(true);
+        let second = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&second), ["delivered"], "{second}");
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        // A third wait reads the same outcome.
+        let third = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&third), ["delivered"], "{third}");
+        runtime.stop();
+    });
+}
+
+/// Contract: two waits for the same rows both read their outcome.
+#[test]
+fn two_waits_for_the_same_rows_both_read_the_outcome() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let mut first = members_delivered_call(&runtime, &rows, serde_json::json!({}));
+        let mut second = members_delivered_call(&runtime, &rows, serde_json::json!({}));
+        assert!(!poll_once(&mut first));
+        assert!(!poll_once(&mut second));
+        let answered = answers(&server, &db, &runtime, vec![first, second]);
+        assert_eq!(statuses(&answered[0]), ["delivered"], "{}", answered[0]);
+        assert_eq!(statuses(&answered[1]), ["delivered"], "{}", answered[1]);
+        assert_eq!(deliveries_to_account(&server, &others[0].id()), 1);
+        runtime.stop();
+    });
+}
+
+/// Contract: a wait past its time limit is answered timed out and stops
+/// waiting for its rows; a later wait for them waits for their delivery.
+#[test]
+fn a_wait_that_timed_out_leaves_its_rows_and_a_later_wait_is_answered() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (client, db, runtime, others) = alice_runtime_and(&server, MemoryStore::new(), [0xb0]);
+        let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        let rows = stage_members(&db, space, [others[0].id().as_str()]);
+        pump(&server, &db);
+
+        let timed = members_delivered_call(&runtime, &rows, serde_json::json!({ "timeoutMs": 0 }));
+        let answered = answers(&server, &db, &runtime, vec![timed]);
+        assert_eq!(answered[0], serde_json::json!({ "timedOut": true }));
+        assert!(!client.member_deliveries_waited_for_test());
+
+        let later = members_delivered(&server, &db, &runtime, &rows);
+        assert_eq!(statuses(&later), ["delivered"], "{later}");
+        runtime.stop();
+    });
+}
+
+/// Which part of Alice's client hears of the cut first, in
+/// [`deliver_after_a_cut`].
+#[derive(Clone, Copy, Debug)]
+enum CutOrder {
+    /// The runtime is told offline (the store still linked, the server
+    /// silent), then the app calls `keysDeliver`.
+    RuntimeFirst,
+    /// The store drops its link while the runtime still counts as online,
+    /// then the app calls `keysDeliver`.
+    StoreFirst,
+    /// The app calls `keysDeliver` online and its pass waits for the silent
+    /// server; then the store drops its link, the runtime still online.
+    StoreFirstDuringTheCall,
+}
+
+/// How Alice's host told her runtime about the link before the cut, in
+/// [`deliver_after_a_cut`].
+#[derive(Clone, Copy, Debug)]
+enum HostStart {
+    /// Told online (`set_online(true)`), as the browser and Node hosts do.
+    ToldOnline,
+    /// Told nothing, the first live link only noted (`note_link_live`): a
+    /// Rust-client host, whose runtime takes the connection for up and is
+    /// told only when it goes down.
+    FirstLiveNoted,
+}
+
+/// Alice's owner-only space "plans", every delivery done, with her runtime
+/// online and idle, its host started as `start`; then the link is lost,
+/// heard of in `order`, and the app calls `keysDeliver`. Its answer, once
+/// the runtime and the store both know if it did not answer before.
+fn deliver_after_a_cut(start: HostStart, order: CutOrder) -> serde_json::Value {
+    let server = secure_authority_with(&EncryptionSettings::default(), None);
+    let mut alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+    alice.activate(&server);
+    let space = new_project(&server, &alice, "plans");
+    write_note(&server, &alice, space, SECRET).unwrap();
+    pump(&server, &alice.db);
+    let link = alice._link.take().unwrap();
+    let client = Rc::new(alice.client);
+    let db = Rc::new(alice.db);
+    let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+        jazz_e2ee_client::host::runtime::Built {
+            spaces: serde_json::json!({}),
+            client: Rc::clone(&client),
+            reports: Rc::default(),
+        },
+        Rc::new(jazz_e2ee_client::host::bridge::JsStore::default()),
+        Rc::clone(&db),
+    );
+    match start {
+        HostStart::ToldOnline => runtime.set_online(true),
+        HostStart::FirstLiveNoted => runtime.note_link_live(),
+    }
+    let mut idle = 0;
+    drive(&server, &[&db], async {
+        while idle <= 50 {
+            runtime.drive();
+            let state = runtime.state();
+            if state["status"] == "active" && state["stage"] == "idle" {
+                idle += 1;
+            }
+            futures::pending!();
+        }
+    });
+
+    // From here the server never runs again.
+    let waker = futures::task::noop_waker();
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut store_linked = true;
+    let mut runtime_online = true;
+    let mut call = match order {
+        CutOrder::RuntimeFirst => {
+            runtime.set_online(false);
+            runtime_online = false;
+            runtime.call("keysDeliver".to_owned(), serde_json::Value::Null)
+        }
+        CutOrder::StoreFirst => {
+            assert!(db.detach_connection(&link));
+            store_linked = false;
+            runtime.call("keysDeliver".to_owned(), serde_json::Value::Null)
+        }
+        CutOrder::StoreFirstDuringTheCall => {
+            let mut call = runtime.call("keysDeliver".to_owned(), serde_json::Value::Null);
+            for _ in 0..200 {
+                runtime.drive();
+                assert!(
+                    call.as_mut().poll(&mut context).is_pending(),
+                    "the pass needs the authority's read"
+                );
+                block_on(db.tick()).unwrap();
+            }
+            assert!(db.detach_connection(&link));
+            store_linked = false;
+            call
+        }
+    };
+    for _ in 0..200 {
+        runtime.drive();
+        if let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) {
+            runtime.stop();
+            return answer.unwrap();
+        }
+        block_on(db.tick()).unwrap();
+    }
+    // Still waiting: the other side hears of the cut too, as it does soon
+    // after in an app.
+    if runtime_online {
+        runtime.set_online(false);
+    }
+    if store_linked {
+        assert!(db.detach_connection(&link));
+    }
+    runtime.drive();
+    let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context) else {
+        panic!("the call still waits once both know: {}", runtime.state());
+    };
+    runtime.stop();
+    answer.unwrap()
+}
+
+/// Contract: an explicit delivery made offline over a space whose
+/// deliveries are all done answers the same whichever part of the client
+/// hears of the cut first: the store dropping its link (before the call,
+/// or while the call's pass waits for the server), or the runtime being
+/// told it is offline. In an app the two arrive by separate paths (in the
+/// browser, the worker relays its link), so either may come first. The
+/// answer is the offline failure: what the space lacks is the authority's
+/// to say, and the replica the store keeps offline may not show a member
+/// added on another device.
+///
+/// ```text
+/// alice: "plans", nothing lacking ── link lost ──► keysDeliver
+///   runtime told offline first              ──► { failed: 1, reason: "…offline" }
+///   store's link dropped first              ──► the same
+///   store's link dropped during the call    ──► the same
+/// ```
+#[test]
+fn an_offline_delivery_answers_the_same_whichever_side_hears_of_the_cut_first() {
+    within(|| {
+        for order in [
+            CutOrder::RuntimeFirst,
+            CutOrder::StoreFirst,
+            CutOrder::StoreFirstDuringTheCall,
+        ] {
+            let answer = deliver_after_a_cut(HostStart::ToldOnline, order);
+            assert_eq!(answer["delivered"], 0, "{order:?}: {answer}");
+            assert_eq!(answer["failed"], 1, "{order:?}: {answer}");
+            let reason = answer["failures"][0]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("this client is offline"),
+                "{order:?}: {reason}"
+            );
+        }
+    });
+}
+
+/// Contract: a host that never tells its runtime the link is up (a
+/// Rust-client host: the runtime takes the connection for up, the first
+/// live link is only noted) gets the same offline answer on the session's
+/// first drop, whichever side hears of it first: once noted, the delivery
+/// pass's reads wait for the server, and the host's offline notice ends
+/// them.
+///
+/// ```text
+/// alice: never told online, first live link noted ── link lost ──► keysDeliver
+///   runtime told offline first              ──► { failed: 1, reason: "…offline" }
+///   store's link dropped first              ──► the same
+///   store's link dropped during the call    ──► the same
+/// ```
+#[test]
+fn an_offline_delivery_on_the_first_drop_after_a_noted_live_link_fails_offline() {
+    within(|| {
+        for order in [
+            CutOrder::RuntimeFirst,
+            CutOrder::StoreFirst,
+            CutOrder::StoreFirstDuringTheCall,
+        ] {
+            let answer = deliver_after_a_cut(HostStart::FirstLiveNoted, order);
+            assert_eq!(answer["delivered"], 0, "{order:?}: {answer}");
+            assert_eq!(answer["failed"], 1, "{order:?}: {answer}");
+            let reason = answer["failures"][0]["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("this client is offline"),
+                "{order:?}: {reason}"
+            );
+        }
+    });
+}
+
+/// Bob's runtime on a host that, like the real ones, ticks and drives only
+/// when frames arrive or the runtime asks.
+struct QuietHost {
+    runtime: Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    device: Rc<E2eeClient>,
+    db: Rc<Db>,
+    wire: Rc<RefCell<Vec<u8>>>,
+    /// How much of `wire` its last tick had seen.
+    seen: std::cell::Cell<usize>,
+    asked: Rc<std::cell::Cell<bool>>,
+    _link: Option<jazz::db::Upstream>,
+    _live: Vec<jazz::db::SubscriptionStream>,
+}
+
+impl QuietHost {
+    fn new((device, wire): Wired) -> Self {
+        let store = Rc::new(jazz_e2ee_client::host::bridge::JsStore::default());
+        let asked = Rc::new(std::cell::Cell::new(true));
+        let ask = Rc::clone(&asked);
+        store.set_wake(Box::new(move || ask.set(true)));
+        let (client, db) = (Rc::new(device.client), Rc::new(device.db));
+        let runtime = jazz_e2ee_client::host::runtime::Encryption::new(
+            jazz_e2ee_client::host::runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            store,
+            Rc::clone(&db),
+        );
+        runtime.set_online(true);
+        let seen = std::cell::Cell::new(wire.borrow().len());
+        Self {
+            runtime,
+            device: client,
+            db,
+            wire,
+            seen,
+            asked,
+            _link: device._link,
+            _live: device.live.into_inner(),
+        }
+    }
+
+    /// One round of the server and this host; `false` when neither had
+    /// anything to do.
+    fn step(&self, server: &Db) -> bool {
+        block_on(server.tick()).unwrap();
+        let arrived = self.wire.borrow().len() > self.seen.get();
+        if !self.asked.replace(false) && !arrived {
+            return false;
+        }
+        block_on(self.db.tick()).unwrap();
+        self.seen.set(self.wire.borrow().len());
+        self.runtime.drive();
+        true
+    }
+
+    /// Steps until nothing is left to do.
+    fn settle(&self, server: &Db) {
+        let mut steps = 0;
+        while self.step(server) {
+            steps += 1;
+            assert!(steps < 5_000, "it never rests: {}", self.runtime.state());
+        }
+        assert_eq!(self.runtime.state()["stage"], "idle");
+    }
+
+    /// The connection drops, and another one takes its place.
+    fn reconnect(&mut self, server: &Db, who: AuthorSubject) {
+        self.runtime.set_online(false);
+        drop(self._link.take());
+        self.runtime.drive();
+        let (link, wire) = link_as(&self.db, server, who);
+        (self._link, self.wire) = (Some(link), wire);
+        self.seen.set(0);
+        self.asked.set(true);
+        self.runtime.set_online(true);
+    }
+
+    /// Settles, over the waits of every retry due in the next minute.
+    fn pass_time(&self, server: &Db) {
+        for _ in 0..6 {
+            self.settle(server);
+            let wait = std::time::Duration::from_secs(10);
+            self.device.advance_settle_clock(wait);
+            self.asked.set(true);
+        }
+        self.settle(server);
+    }
+
+    /// Ends the runtime, which must rest: driven again with nothing new, it
+    /// asks for no other turn.
+    fn stop_at_rest(&self) {
+        for _ in 0..20 {
+            self.runtime.drive();
+            assert!(!self.asked.get(), "an idle runtime asks for another turn");
+        }
+        self.runtime.stop();
+    }
+
+    /// Steps until the runtime waits inside its sync of the watched spaces,
+    /// then `more` steps.
+    fn run_into_a_sync(&self, server: &Db, more: usize) {
+        for _ in 0..100 {
+            if self.runtime.state()["stage"] == "syncing the watched spaces" {
+                for _ in 0..more {
+                    self.step(server);
+                }
+                return;
+            }
+            self.step(server);
+        }
+        panic!("no sync began: {}", self.runtime.state());
+    }
+}
+
+/// A device and the frames it receives.
+type Wired = (Device, Rc<RefCell<Vec<u8>>>);
+
+/// Alice and Bob, active, and a space of Alice's with a note.
+fn alice_with_a_space(server: &Db) -> (Device, Wired, uuid::Uuid) {
+    let alice = device(server, account(0xa1), MemoryStore::new(), 1);
+    alice.activate(server);
+    let (bob, wire) = device_with_wire(server, account(0xb0), MemoryStore::new(), 2);
+    bob.activate(server);
+    let space = new_project(server, &alice, "plans");
+    write_note(server, &alice, space, SECRET).unwrap();
+    pump(server, &alice.db);
+    drive(server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+    (alice, (bob, wire), space)
+}
+
+/// Contract: a delivery that reaches Bob, a member waiting for the key,
+/// while his runtime reads the space at an earlier position is acquired right
+/// after, wherever in that sync it arrives, with nothing else waking his host.
+///
+/// ```text
+/// alice adds bob again ► bob's sync reads space at cut 1 ─┐
+/// alice delivers ───────────► arrives, past cut 1         │
+/// bob: no key at cut 1 ◄──────────────────────────────────┘ ──► another turn: held
+/// ```
+#[test]
+fn a_delivery_arriving_during_a_sync_is_acquired_without_another_wake() {
+    for more in 0..6 {
+        within(move || {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (alice, bob, space) = alice_with_a_space(&server);
+            let bob_id = bob.0.id();
+            let host = QuietHost::new(bob);
+            host.runtime
+                .use_space(true, "projects".to_owned(), space.to_string());
+            host.settle(&server);
+            let address = address(&alice.db, space);
+            let held = || {
+                host.device
+                    .with_held(|held| !held.roots_of(&address).is_empty())
+            };
+
+            add_member(&server, &alice, space, &bob_id);
+            host.settle(&server);
+            // Again: starts a sync that ends with nothing new to watch, whose
+            // answer would wake the host.
+            add_member(&server, &alice, space, &bob_id);
+            host.run_into_a_sync(&server, more);
+            assert!(!held());
+            assert_eq!(deliver(&server, &alice, &[], space), 1);
+
+            host.settle(&server);
+            assert!(held(), "delivered {more} steps into the sync");
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: a row Bob's live query leaves out for want of a key while his
+/// runtime is in a sync is settled right after: he learns that he has no
+/// key to it, and his runtime then rests, although the key never comes.
+///
+/// ```text
+/// alice adds bob again ► bob's sync of "plans" waits ────────┐
+/// alice writes to "other" ──► bob's query leaves the row out │
+/// bob: ◄─────────────────────────────────────────────────────┘ ──► key-unavailable
+/// ```
+#[test]
+fn a_row_left_out_during_a_sync_is_settled_without_another_wake() {
+    for more in 0..6 {
+        within(move || {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let (alice, bob, space) = alice_with_a_space(&server);
+            bob.0.follow_notes(&server);
+            let bob_id = bob.0.id();
+            let reports = reports_of(&bob.0);
+            let host = QuietHost::new(bob);
+            host.runtime
+                .use_space(true, "projects".to_owned(), space.to_string());
+            host.settle(&server);
+            let other = new_project(&server, &alice, "other");
+
+            add_member(&server, &alice, space, &bob_id);
+            host.settle(&server);
+            // Again: starts a sync that ends with nothing new to watch, whose
+            // answer would wake the host.
+            add_member(&server, &alice, space, &bob_id);
+            host.run_into_a_sync(&server, more);
+            write_note(&server, &alice, other, SECRET).unwrap();
+            pump(&server, &alice.db);
+
+            host.settle(&server);
+            let other = other.to_string();
+            assert!(
+                reports.borrow().iter().any(|report| matches!(report,
+                    Report::Unreadable(unreadable)
+                        if unreadable.code == UnreadableCode::KeyUnavailable
+                            && unreadable.space.as_ref().is_some_and(|at| at.identifier == other))),
+                "written {more} steps into the sync: {:?}",
+                reports.borrow()
+            );
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: the key of a space that reaches Bob while the first turns of a
+/// newly opened client run opens its rows, whenever it arrives, with nothing
+/// else waking his host.
+///
+/// ```text
+/// bob (member, no key) opens ──► first turns: account, watches, reads
+/// alice delivers ──► arrives during them ──► bob's query shows the note
+/// ```
+#[test]
+fn a_key_arriving_while_a_client_opens_shows_its_rows() {
+    for steps in 0..10 {
+        within(move || {
+            let server = secure_authority_with(&EncryptionSettings::default(), None);
+            let store = MemoryStore::new();
+            let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+            alice.activate(&server);
+            device(&server, account(0xb0), store.clone(), 2).activate(&server);
+            let space = new_project(&server, &alice, "plans");
+            write_note(&server, &alice, space, SECRET).unwrap();
+            pump(&server, &alice.db);
+            drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+            let reopened = device_with_wire(&server, account(0xb0), store, 3);
+            reopened.0.follow_notes(&server);
+            add_member(&server, &alice, space, &reopened.0.id());
+
+            let host = QuietHost::new(reopened);
+            for _ in 0..steps {
+                host.step(&server);
+            }
+            assert_eq!(deliver(&server, &alice, &[], space), 1);
+            host.settle(&server);
+            let shown = all(&host.db, Query::from("notes")).unwrap();
+            assert_eq!(shown.len(), 1, "delivered {steps} steps after the opening");
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: changes that arrive in every turn give the runtime one turn
+/// each, not a loop of its own: each host step ends, the app's own call is
+/// still answered meanwhile, and the runtime rests once they stop.
+///
+/// ```text
+/// alice adds a member per step ──► bob's runtime: one more turn each
+/// app: keysDeliver ──► answered while they keep coming
+/// ```
+#[test]
+fn changes_that_keep_arriving_do_not_hold_back_other_work() {
+    within(|| {
+        let server = secure_authority_with(&EncryptionSettings::default(), None);
+        let (alice, bob, space) = alice_with_a_space(&server);
+        let bob_id = bob.0.id();
+        let host = QuietHost::new(bob);
+        host.settle(&server);
+        add_member(&server, &alice, space, &bob_id);
+        assert_eq!(deliver(&server, &alice, &[], space), 1);
+
+        let mut call = host
+            .runtime
+            .call("keysDeliver".to_owned(), serde_json::Value::Null);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut answered = None;
+        for step in 0..60_u8 {
+            add_member(&server, &alice, space, &account_id(account(step)));
+            host.step(&server);
+            if answered.is_none()
+                && let std::task::Poll::Ready(answer) = call.as_mut().poll(&mut context)
+            {
+                answered = Some((step, answer.unwrap()));
+            }
+        }
+        assert!(
+            answered.is_some(),
+            "the app's call waits behind the changes"
+        );
+        host.settle(&server);
+        host.stop_at_rest();
+    });
+}
+
+/// Alice owns a project that only she may update, and bob is a member of
+/// it. Nothing encrypted has been written, so the space has no root, and
+/// the authority refuses one bob makes.
+fn member_of_a_space_without_a_root() -> (Db, Device, Device, uuid::Uuid) {
+    let server = block_on(Db::open(jazz::db::DbConfig::new(
+        owned_schema(),
+        identity(0),
+    )))
+    .unwrap();
+    block_on(server.set_authority()).unwrap();
+    let alice = owned_device(&server, account(0xa1), MemoryStore::new(), 1);
+    alice.activate(&server);
+    let bob = owned_device(&server, account(0xb0), MemoryStore::new(), 2);
+    bob.client.write_like_an_older_client_for_test();
+    bob.activate(&server);
+    let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+    let space = block_on(alice.db.insert(
+        "projects",
+        BTreeMap::from([
+            ("name".to_owned(), text("plans")),
+            ("ownerId".to_owned(), owner),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid()
+    .0;
+    pump(&server, &alice.db);
+    add_member(&server, &alice, space, &alice.id());
+    add_member(&server, &alice, space, &bob.id());
+    alice.follow_notes(&server);
+    bob.follow_notes(&server);
+    pump(&server, &bob.db);
+    (server, alice, bob, space)
+}
+
+/// Contract: once the authority has refused bob's root, his next write is
+/// not sealed under that root's key: it fails `space-pending`, and the
+/// server holds no row that only his device can open.
+///
+/// ```text
+/// bob (not owner) ──note 1 + root──► server ✗ refused
+/// bob ──note 2──✗ space-pending (nothing sent)
+/// ```
+#[test]
+fn a_write_after_a_refused_creation_is_not_sealed_under_its_key() {
+    within(|| {
+        let (server, _alice, bob, space) = member_of_a_space_without_a_root();
+        write_note(&server, &bob, space, "first").unwrap();
+        pump(&server, &bob.db);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 0));
+
+        let second = write_note(&server, &bob, space, "second");
+        pump(&server, &bob.db);
+        assert_eq!(
+            (count(&server, SPACES), count(&server, "notes")),
+            (0, 0),
+            "the server took a note under a key with no root"
+        );
+        match second {
+            Err(ClientError::Database(error)) => {
+                assert_eq!(error.reason, Some(jazz::db::Reason::SpacePending));
+            }
+            other => panic!("expected space-pending, got {other:?}"),
+        }
+    });
+}
+
+/// The rows a client was told no other device can read, and their repair.
+type Told = Vec<(jazz::ids::RowUuid, jazz_e2ee_client::RepairState)>;
+
+fn told_unreadable(reports: &Rc<RefCell<Vec<Report>>>) -> Told {
+    let mut told: Told = reports
+        .borrow()
+        .iter()
+        .filter_map(|report| match report {
+            Report::RowUnreadableToOthers {
+                table,
+                id,
+                columns,
+                repair,
+                ..
+            } => {
+                assert_eq!(table, "notes");
+                assert!(columns.contains(&"body".to_owned()), "{columns:?}");
+                Some((*id, *repair))
+            }
+            _ => None,
+        })
+        .collect();
+    told.sort_by_key(|(id, repair)| (*id, repair.as_str()));
+    told
+}
+
+/// Bob's device on its own files, with a host.
+struct BobFiles {
+    dir: tempfile::TempDir,
+    store: MemoryStore,
+    schema: jazz::schema::JazzSchema,
+}
+
+impl BobFiles {
+    fn open(&self, server: &Db) -> Wired {
+        let settings = EncryptionSettings::default();
+        let who = account(0xb0);
+        let client = open_account(Rc::new(self.store.clone()), who, settings, None);
+        client.write_like_an_older_client_for_test();
+        let path = self.dir.path().join("bob");
+        let (db, link, wire) =
+            recorded_session_with(&client, server, who, self.schema.clone(), 2, Some(&path));
+        let device = Device {
+            who,
+            client,
+            db,
+            _link: Some(link),
+            live: Default::default(),
+        };
+        (device, wire)
+    }
+
+    /// Bob's client, its runtime and what it is told, driven until it rests.
+    fn host(
+        &self,
+        server: &Db,
+        watched: Option<uuid::Uuid>,
+    ) -> (QuietHost, Rc<RefCell<Vec<Report>>>) {
+        let bob = self.open(server);
+        let reports = reports_of(&bob.0);
+        // The background pass retries after a wait: only a test ends it.
+        bob.0.client.advance_settle_clock(std::time::Duration::ZERO);
+        let host = QuietHost::new(bob);
+        if let Some(space) = watched {
+            host.runtime
+                .use_space(true, "projects".to_owned(), space.to_string());
+        }
+        host.settle(server);
+        (host, reports)
+    }
+}
+
+/// Alice's project, which only she may update, with bob as a member and no
+/// encrypted row yet. Notes have the given policies.
+fn bob_in_a_space_without_a_root(
+    notes: jazz::tools::TablePolicies,
+) -> (Db, Device, BobFiles, uuid::Uuid) {
+    let schema = owned_schema_with(notes);
+    let config = jazz::db::DbConfig::new(schema.clone(), identity(0));
+    let server = block_on(Db::open(config)).unwrap();
+    block_on(server.set_authority()).unwrap();
+    let settings = EncryptionSettings::default();
+    let who = account(0xa1);
+    let client = open_account(Rc::new(MemoryStore::new()), who, settings, None);
+    let (db, link, _) = recorded_session_with(&client, &server, who, schema.clone(), 1, None);
+    let alice = Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    };
+    alice.activate(&server);
+    let files = BobFiles {
+        dir: tempfile::tempdir().unwrap(),
+        store: MemoryStore::new(),
+        schema,
+    };
+    let (bob, _) = files.open(&server);
+    bob.activate(&server);
+    let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+    let space = block_on(alice.db.insert(
+        "projects",
+        BTreeMap::from([
+            ("name".to_owned(), text("plans")),
+            ("ownerId".to_owned(), owner),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid()
+    .0;
+    pump(&server, &alice.db);
+    add_member(&server, &alice, space, &alice.id());
+    add_member(&server, &alice, space, &bob.id());
+    alice.follow_notes(&server);
+    bob.follow_notes(&server);
+    pump(&server, &bob.db);
+    (server, alice, files, space)
+}
+
+/// [`bob_in_a_space_without_a_root`], where bob wrote two notes before the
+/// authority refused his root: it holds the second, which only his device
+/// can read.
+fn a_note_only_bob_can_read(
+    notes: jazz::tools::TablePolicies,
+) -> (Db, Device, BobFiles, uuid::Uuid, jazz::ids::RowUuid) {
+    let (server, alice, files, space) = bob_in_a_space_without_a_root(notes);
+    let (bob, _) = files.open(&server);
+    bob.activate(&server);
+    write_note(&server, &bob, space, "first").unwrap();
+    let stuck = write_note(&server, &bob, space, "second")
+        .unwrap()
+        .row_uuid();
+    pump(&server, &bob.db);
+    assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 1));
+    (server, alice, files, space, stuck)
+}
+
+/// Alice's first encrypted write, and her delivery of the space's key.
+fn write_and_deliver(server: &Db, alice: &Device, space: uuid::Uuid) {
+    write_note(server, alice, space, "owner").unwrap();
+    pump(server, &alice.db);
+    drive(server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+    assert_eq!(deliver(server, alice, &[], space), 1);
+}
+
+/// Contract: a client whose rows only it can read tells its app each of
+/// them once: first that they wait for the space's real key, then that the
+/// authority refused their repair, and again after a restart, whether or
+/// not the app watches the space.
+///
+/// ```text
+/// bob: note 1 + root ✗ refused, note 2 ✓ ──► told: waiting-for-key
+/// alice ──root, delivery──► bob's repair ✗ refused ──► told: refused
+/// bob restarts ──► told: refused
+/// ```
+#[test]
+fn a_row_no_other_device_can_read_is_told_to_its_writer() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    use jazz_e2ee_client::RepairState::{Refused, WaitingForKey};
+    for watched in [true, false] {
+        within(move || {
+            let read_and_insert = TablePolicies::new()
+                .with_select(PolicyExpr::True)
+                .with_insert(PolicyExpr::True);
+            let (server, alice, files, space, stuck) = a_note_only_bob_can_read(read_and_insert);
+            let watch = watched.then_some(space);
+            let (host, reports) = files.host(&server, watch);
+            assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+
+            write_and_deliver(&server, &alice, space);
+            host.settle(&server);
+            assert_eq!(
+                told_unreadable(&reports),
+                [(stuck, Refused), (stuck, WaitingForKey)],
+                "watched: {watched}"
+            );
+            assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 1);
+            host.stop_at_rest();
+            drop(host);
+
+            let (host, reports) = files.host(&server, watch);
+            assert_eq!(told_unreadable(&reports), [(stuck, Refused)]);
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Contract: where the app lets a row's creator update it, the repair
+/// rewrites the row once the real key arrives: everyone reads it, and the
+/// client tells that it is repaired, and no refusal.
+#[test]
+fn a_row_its_creator_may_update_is_repaired_and_not_told_as_refused() {
+    use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, TablePolicies};
+    use jazz_e2ee_client::RepairState::{Repaired, WaitingForKey};
+    within(|| {
+        let creator = PolicyExpr::Cmp {
+            column: "$createdBy.account".to_owned(),
+            op: CmpOp::Eq,
+            value: PolicyValue::SessionRef(vec!["user".to_owned()]),
+        };
+        let notes = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(creator.clone()), creator);
+        let (server, alice, files, space, stuck) = a_note_only_bob_can_read(notes);
+        let (host, reports) = files.host(&server, Some(space));
+        write_and_deliver(&server, &alice, space);
+        host.settle(&server);
+        assert_eq!(
+            told_unreadable(&reports),
+            [(stuck, Repaired), (stuck, WaitingForKey)]
+        );
+        pump(&server, &alice.db);
+        assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 2);
+        host.stop_at_rest();
+        drop(host);
+
+        let (host, reports) = files.host(&server, Some(space));
+        assert_eq!(told_unreadable(&reports), []);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: an app that stays open is told without another write, a
+/// restart or a change in the space: the refusal of bob's root alone makes
+/// his runtime tell the note it leaves.
+#[test]
+fn a_refusal_alone_tells_the_rows_it_leaves_unreadable() {
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let (server, _alice, files, space) = bob_in_a_space_without_a_root(allow_all());
+        let (host, reports) = files.host(&server, None);
+        host.runtime.set_online(false);
+        let mut rows = Vec::new();
+        for body in ["first", "second"] {
+            let written = block_on(host_write(&host.device, &host.db, async || {
+                host.db
+                    .insert("notes", note(space, body), Default::default())
+                    .await
+            }));
+            rows.push(written.unwrap().row_uuid());
+        }
+        host.runtime.set_online(true);
+        host.settle(&server);
+        // The background pass takes the space up after a short wait.
+        host.device
+            .advance_settle_clock(std::time::Duration::from_millis(2_100));
+        host.runtime.drive();
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(rows[1], WaitingForKey)]);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: an app that stays online throughout is told too, with no
+/// reconnect to start a pass: the refusal itself queues the space.
+#[test]
+fn a_refusal_tells_an_app_that_never_went_offline() {
+    use jazz_e2ee_client::RepairState::WaitingForKey;
+    within(|| {
+        let (server, _alice, files, space) = bob_in_a_space_without_a_root(allow_all());
+        let (host, reports) = files.host(&server, None);
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        // Driven like the host's own calls: the first write reads the space
+        // before it prepares a root.
+        let mut write = |body: &'static str, turns: usize| {
+            let mut write = std::pin::pin!(host_write(&host.device, &host.db, async || {
+                host.db
+                    .insert("notes", note(space, body), Default::default())
+                    .await
+            }));
+            for _ in 0..turns {
+                if let std::task::Poll::Ready(written) = write.as_mut().poll(&mut context) {
+                    return written.unwrap().row_uuid();
+                }
+                block_on(server.tick()).unwrap();
+                block_on(host.db.tick()).unwrap();
+                host.runtime.drive();
+            }
+            panic!("the write never ended: {}", host.runtime.state());
+        };
+        write("first", 500);
+        // Before the refusal of the first arrives: sealed under the same key.
+        let stuck = write("second", 1);
+        host.settle(&server);
+        assert_eq!((count(&server, SPACES), count(&server, "notes")), (0, 1));
+        host.device
+            .advance_settle_clock(std::time::Duration::from_millis(2_100));
+        host.runtime.drive();
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), [(stuck, WaitingForKey)]);
+        // One turn may follow the pass; then it rests.
+        host.runtime.drive();
+        host.settle(&server);
+        host.stop_at_rest();
+    });
+}
+
+/// The test app with a second encrypted table of a project, `tasks`, with
+/// the given policies: only a project's owner may update it, and nobody may
+/// update a note.
+fn two_table_schema(tasks: jazz::tools::TablePolicies) -> jazz::schema::JazzSchema {
+    use jazz::tools::deployment::artifact::system_tables::{
+        derive_e2ee_policies, with_e2ee_fragment,
+    };
+    use jazz::tools::{
+        CmpOp, ColumnType, PolicyExpr, PolicyValue, SchemaBuilder, TablePolicies,
+        TableSchemaBuilder,
+    };
+    let owner = PolicyExpr::Cmp {
+        column: "ownerId".to_owned(),
+        op: CmpOp::Eq,
+        value: PolicyValue::SessionRef(vec!["user".to_owned()]),
+    };
+    let read_and_insert = TablePolicies::new()
+        .with_select(PolicyExpr::True)
+        .with_insert(PolicyExpr::True);
+    let builder = SchemaBuilder::new()
+        .table(
+            TableSchemaBuilder::new("projects")
+                .column("name", ColumnType::Text)
+                .column("ownerId", ColumnType::Uuid)
+                .policies(allow_all().with_update(Some(owner), PolicyExpr::True)),
+        )
+        .table(
+            TableSchemaBuilder::new("notes")
+                .fk_column("projectId", "projects")
+                .column("body", ColumnType::Bytea)
+                .policies(read_and_insert),
+        )
+        .table(
+            TableSchemaBuilder::new("tasks")
+                .fk_column("projectId", "projects")
+                .column("body", ColumnType::Bytea)
+                .policies(tasks),
+        );
+    let mut schema = with_e2ee_fragment(&builder.build());
+    let tables = two_table_declarations().tables;
+    for (table, policies) in
+        derive_e2ee_policies(&schema, &tables, &EncryptionSettings::default()).unwrap()
+    {
+        schema.get_mut(&table).unwrap().policies = policies;
+    }
+    jazz::schema::JazzSchema::new(&schema).unwrap()
+}
+
+fn two_table_declarations() -> jazz::e2ee::E2eeDeclarations {
+    let mut declared = declarations();
+    let mut entry = declared.tables["notes"].clone();
+    entry.columns.retain(|column, _| column == "body");
+    entry.equality.clear();
+    declared.tables = BTreeMap::from([
+        ("notes".to_owned(), entry.clone()),
+        ("tasks".to_owned(), entry),
+    ]);
+    declared
+}
+
+fn two_table_device(
+    server: &Db,
+    schema: &jazz::schema::JazzSchema,
+    who: AuthorSubject,
+    node: u8,
+) -> Device {
+    two_table_device_with_wire(server, schema, who, node).0
+}
+
+fn two_table_device_with_wire(
+    server: &Db,
+    schema: &jazz::schema::JazzSchema,
+    who: AuthorSubject,
+    node: u8,
+) -> Wired {
+    let client = block_on(E2eeClient::open(jazz_e2ee_client::ClientConfig {
+        store: Rc::new(MemoryStore::new()),
+        declarations: two_table_declarations(),
+        account_id: account_id(who),
+        registry: jazz_e2ee::registry::Registry::builtin(),
+        random: Box::new(jazz_e2ee::OsRandom),
+        device_account: None,
+    }))
+    .unwrap();
+    client.write_like_an_older_client_for_test();
+    let (db, link, wire) = recorded_session_with(&client, server, who, schema.clone(), node, None);
+    let device = Device {
+        who,
+        client,
+        db,
+        _link: Some(link),
+        live: Default::default(),
+    };
+    device.activate(server);
+    (device, wire)
+}
+
+/// Contract: a repair the authority refuses in one table does not keep it
+/// from the space's other tables, and is not tried again at the natural
+/// moments: the first `deliver_keys` repairs the task and returns the
+/// refusal of the note, the next writes nothing and is refused nothing. The
+/// app is told `refused` for the rows of every refused table, and
+/// `repaired` for the others.
+///
+/// ```text
+/// bob: note + root ✗ refused, note ✓, task ✓ (only bob reads them)
+/// alice ──root, delivery──► bob's repair: notes ✗ refused, tasks ✓
+/// ```
+#[test]
+fn a_repair_refused_in_one_table_still_repairs_the_others() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    let read_and_insert = TablePolicies::new()
+        .with_select(PolicyExpr::True)
+        .with_insert(PolicyExpr::True);
+    for (tasks, repaired, notes_wait) in [
+        (allow_all(), true, false),
+        (read_and_insert, false, false),
+        (allow_all(), true, true),
+    ] {
+        within(move || {
+            let schema = two_table_schema(tasks);
+            let config = jazz::db::DbConfig::new(schema.clone(), identity(0));
+            let server = block_on(Db::open(config)).unwrap();
+            block_on(server.set_authority()).unwrap();
+            let alice = two_table_device(&server, &schema, account(0xa1), 1);
+            let bob = two_table_device(&server, &schema, account(0xb0), 2);
+            let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+            let space = block_on(alice.db.insert(
+                "projects",
+                BTreeMap::from([
+                    ("name".to_owned(), text("plans")),
+                    ("ownerId".to_owned(), owner),
+                ]),
+                Default::default(),
+            ))
+            .unwrap()
+            .row_uuid()
+            .0;
+            pump(&server, &alice.db);
+            add_member(&server, &alice, space, &alice.id());
+            add_member(&server, &alice, space, &bob.id());
+            let row = |body: &str| {
+                BTreeMap::from([
+                    ("projectId".to_owned(), Value::Uuid(space)),
+                    ("body".to_owned(), text(body)),
+                ])
+            };
+            let write = |device: &Device, table: &str, body: &str| {
+                drive(
+                    &server,
+                    &[&device.db],
+                    host_write(&device.client, &device.db, async || {
+                        device.db.insert(table, row(body), Default::default()).await
+                    }),
+                )
+                .unwrap();
+            };
+            let follow = |device: &Device, table: &str| {
+                let prepared = device.db.prepare_query(&Query::from(table)).unwrap();
+                let stream = block_on(device.db.subscribe(&prepared, Default::default())).unwrap();
+                device.live.borrow_mut().push(stream);
+                pump(&server, &device.db);
+            };
+            for table in ["notes", "tasks"] {
+                follow(&alice, table);
+                follow(&bob, table);
+            }
+            // Sealed before the refusal of the root arrives.
+            bob.client.set_online(false);
+            for (table, body) in [("notes", "first"), ("notes", "note"), ("tasks", "task")] {
+                block_on(host_write(&bob.client, &bob.db, async || {
+                    bob.db.insert(table, row(body), Default::default()).await
+                }))
+                .unwrap();
+            }
+            bob.client.set_online(true);
+            pump(&server, &bob.db);
+            assert_eq!((count(&server, "notes"), count(&server, "tasks")), (1, 1));
+
+            write(&alice, "notes", "owner");
+            pump(&server, &alice.db);
+            drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+            assert_eq!(deliver(&server, &alice, &[&bob], space), 1);
+            pump(&server, &bob.db);
+            bob.acquire(&server, &space_address(&bob, space)).unwrap();
+
+            let pass = || drive(&server, &[&bob.db], bob.client.deliver_keys(&bob.db)).unwrap();
+            let reports = observe_reports(&bob.client);
+            if notes_wait {
+                // The note is not accepted yet: the task is repaired.
+                bob.client.hold_repair_of_for_test(Some("notes"));
+                let waiting = pass();
+                assert!(matches!(&waiting[..], [(_, Ok(_))]), "{waiting:?}");
+                pump(&server, &bob.db);
+                pump(&server, &alice.db);
+                let prepared = alice.db.prepare_query(&Query::from("tasks")).unwrap();
+                let read = drive(
+                    &server,
+                    &[&alice.db],
+                    host_read(&alice.client, &alice.db, async || {
+                        alice.db.all(&prepared, local()).await
+                    }),
+                );
+                assert_eq!(read.unwrap().len(), 1);
+                let told_refused = reports.borrow().iter().any(|report| {
+                    let refused = jazz_e2ee_client::RepairState::Refused;
+                    matches!(report, Report::RowUnreadableToOthers { repair, .. } if *repair == refused)
+                });
+                assert!(!told_refused, "{:?}", reports.borrow());
+                bob.client.hold_repair_of_for_test(None);
+            }
+            let first = pass();
+            assert!(
+                matches!(
+                    &first[..],
+                    [(_, Err(ClientError::Database(error)))]
+                        if error.reason == Some(jazz::db::Reason::AuthorizationDenied)
+                ),
+                "{first:?}"
+            );
+            pump(&server, &bob.db);
+            pump(&server, &alice.db);
+            let read = |table: &str| {
+                drive(
+                    &server,
+                    &[&alice.db],
+                    host_read(&alice.client, &alice.db, async || {
+                        let prepared = alice.db.prepare_query(&Query::from(table))?;
+                        alice.db.all(&prepared, local()).await
+                    }),
+                )
+                .unwrap()
+                .len()
+            };
+            let tasks = usize::from(repaired);
+            assert_eq!((read("notes"), read("tasks")), (1, tasks), "alice reads");
+            let mut told: Vec<(String, &str)> = reports
+                .borrow()
+                .iter()
+                .filter_map(|report| match report {
+                    Report::RowUnreadableToOthers { table, repair, .. } => {
+                        Some((table.clone(), repair.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            told.sort();
+            let task = if repaired { "repaired" } else { "refused" };
+            let expected = [("notes", "refused"), ("tasks", task)];
+            assert_eq!(
+                told,
+                expected.map(|(table, repair)| (table.to_owned(), repair))
+            );
+
+            let through = server.accepted_through();
+            let second = pass();
+            assert!(matches!(&second[..], [(_, Ok(0))]), "{second:?}");
+            pump(&server, &bob.db);
+            assert_eq!(
+                server.accepted_through(),
+                through,
+                "nothing is written again"
+            );
+        });
+    }
+}
+
+/// Contract: a long search for the refused rows of one table does not hold
+/// the others up: the smallest is repaired first, and one that comes later
+/// gets its turn after 64 halves of the first. So it does in a repair the
+/// app asks for, which goes on until every row was tried.
+///
+/// ```text
+/// bob: notes, none of which he may update; tasks, which he may
+/// alice ──root, delivery──► bob's repair: notes ✗ ✗ ✗ …, tasks ✓, notes ✗ …
+/// ```
+#[test]
+fn a_table_with_many_refused_rows_does_not_hold_the_others_up() {
+    for (notes, tasks, most, asked) in [
+        (150, 1, 3, false),
+        (100, 101, 64 + 4, false),
+        (100, 101, 64 + 4, true),
+    ] {
+        within_for(std::time::Duration::from_secs(240), move || {
+            let schema = two_table_schema(allow_all());
+            let config = jazz::db::DbConfig::new(schema.clone(), identity(0));
+            let server = block_on(Db::open(config)).unwrap();
+            block_on(server.set_authority()).unwrap();
+            let alice = two_table_device(&server, &schema, account(0xa1), 1);
+            let bob = two_table_device_with_wire(&server, &schema, account(0xb0), 2);
+            let owner = Value::Uuid(uuid::Uuid::parse_str(&alice.id()).unwrap());
+            let space = block_on(alice.db.insert(
+                "projects",
+                BTreeMap::from([
+                    ("name".to_owned(), text("plans")),
+                    ("ownerId".to_owned(), owner),
+                ]),
+                Default::default(),
+            ))
+            .unwrap()
+            .row_uuid()
+            .0;
+            pump(&server, &alice.db);
+            add_member(&server, &alice, space, &alice.id());
+            add_member(&server, &alice, space, &bob.0.id());
+            for table in ["notes", "tasks"] {
+                for device in [&alice, &bob.0] {
+                    let prepared = device.db.prepare_query(&Query::from(table)).unwrap();
+                    let stream =
+                        block_on(device.db.subscribe(&prepared, Default::default())).unwrap();
+                    device.live.borrow_mut().push(stream);
+                    pump(&server, &device.db);
+                }
+            }
+            bob.0.client.advance_settle_clock(std::time::Duration::ZERO);
+            let reports = observe_reports(&bob.0.client);
+            let host = QuietHost::new(bob);
+            host.settle(&server);
+            host.runtime.set_online(false);
+            let row = |body: &str| {
+                BTreeMap::from([
+                    ("projectId".to_owned(), Value::Uuid(space)),
+                    ("body".to_owned(), text(body)),
+                ])
+            };
+            let insert = |table: &str| {
+                block_on(host_write(&host.device, &host.db, async || {
+                    host.db.insert(table, row("bob"), Default::default()).await
+                }))
+                .map(|_| ())
+                .unwrap();
+            };
+            // The first is refused with the root.
+            (0..=notes).for_each(|_| insert("notes"));
+            (0..tasks).for_each(|_| insert("tasks"));
+            host.runtime.set_online(true);
+            host.settle(&server);
+            host.pass_time(&server);
+            drive(
+                &server,
+                &[&alice.db],
+                host_write(&alice.client, &alice.db, async || {
+                    alice
+                        .db
+                        .insert("notes", row("alice"), Default::default())
+                        .await
+                }),
+            )
+            .map(|_| ())
+            .unwrap();
+            pump(&server, &alice.db);
+            drive(&server, &[&alice.db], alice.client.reconcile(&alice.db)).unwrap();
+            assert_eq!(deliver(&server, &alice, &[], space), 1);
+
+            let told = |of: &str, state: &str| {
+                let reports = reports.borrow();
+                let told = reports.iter().filter(|report| {
+                    matches!(report, Report::RowUnreadableToOthers { table, repair, .. }
+                        if table == of && repair.as_str() == state)
+                });
+                told.count()
+            };
+            host.device.take_work_for_test();
+            let begun = std::cell::Cell::new(0);
+            let count = || {
+                let work = host.device.take_work_for_test();
+                let more = work.iter().filter(|(kind, _)| *kind == "repair").count();
+                begun.set(begun.get() + more);
+            };
+            if asked {
+                let at = space_address(&alice, space);
+                drive(&server, &[&host.db], host.device.acquire(&host.db, &at)).unwrap();
+                count();
+                assert_eq!(begun.get(), 0);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                let mut repair = std::pin::pin!(host.device.repair_space(&host.db, &at));
+                while told("tasks", "repaired") < tasks {
+                    assert!(repair.as_mut().poll(&mut cx).is_pending());
+                    pump(&server, &host.db);
+                    count();
+                }
+            }
+            while told("tasks", "repaired") < tasks {
+                assert!(host.step(&server), "it rests after {}", begun.get());
+                count();
+            }
+            assert!(
+                begun.get() <= most,
+                "{} transactions before the tasks were repaired",
+                begun.get()
+            );
+            host.pass_time(&server);
+            host.pass_time(&server);
+            assert_eq!(told("notes", "refused"), notes);
+            host.stop_at_rest();
+        });
+    }
+}
+
+/// Alice's space and bob's app, which wrote ten notes only he can read
+/// (alice has the space's key ready to deliver): he may update an open one,
+/// not a locked one. The notes, each with whether it is locked.
+fn notes_open_and_locked(watched: bool, locked: &[usize]) -> OpenAndLocked {
+    many_notes(watched, 10, locked)
+}
+
+type OpenAndLocked = (
+    Db,
+    Device,
+    uuid::Uuid,
+    QuietHost,
+    Rc<RefCell<Vec<Report>>>,
+    Vec<(jazz::ids::RowUuid, bool)>,
+);
+
+/// [`notes_open_and_locked`] with `count` notes.
+fn many_notes(watched: bool, count: usize, locked: &[usize]) -> OpenAndLocked {
+    use jazz::tools::{CmpOp, PolicyExpr, PolicyValue, TablePolicies};
+    let open = PolicyExpr::Cmp {
+        column: "plainNote".to_owned(),
+        op: CmpOp::Eq,
+        value: PolicyValue::Literal(jazz::tools::Value::Text("open".to_owned())),
+    };
+    let policies = TablePolicies::new()
+        .with_select(PolicyExpr::True)
+        .with_insert(PolicyExpr::True)
+        .with_delete(PolicyExpr::True)
+        .with_update(Some(open), PolicyExpr::True);
+    let (server, alice, files, space) = bob_in_a_space_without_a_root(policies);
+    let (host, reports) = files.host(&server, watched.then_some(space));
+    host.runtime.set_online(false);
+    let insert = |plain: &str| {
+        let mut cells = note(space, "secret");
+        cells.insert(
+            "plainNote".to_owned(),
+            Value::Nullable(Some(Box::new(text(plain)))),
+        );
+        let written = block_on(host_write(&host.device, &host.db, async || {
+            host.db
+                .insert("notes", cells.clone(), Default::default())
+                .await
+        }));
+        written.unwrap().row_uuid()
+    };
+    // Refused with the root.
+    insert("open");
+    let rows = (0..count)
+        .map(|at| {
+            let locked = locked.contains(&at);
+            (insert(if locked { "locked" } else { "open" }), locked)
+        })
+        .collect();
+    host.runtime.set_online(true);
+    host.settle(&server);
+    host.pass_time(&server);
+    (server, alice, space, host, reports, rows)
+}
+
+/// What bob's app is told of [`notes_open_and_locked`], once repaired.
+fn told_open_and_locked(rows: &[(jazz::ids::RowUuid, bool)]) -> Told {
+    use jazz_e2ee_client::RepairState::{Refused, Repaired, WaitingForKey};
+    let mut told: Told = Vec::new();
+    for &(row, locked) in rows {
+        told.push((row, WaitingForKey));
+        told.push((row, if locked { Refused } else { Repaired }));
+    }
+    told.sort_by_key(|(id, repair)| (*id, repair.as_str()));
+    told
+}
+
+/// Contract: rows of one table that the device may not update do not keep
+/// the repair from the others, though they are tried together: the app is
+/// told `refused` for the first and `repaired` for the second.
+///
+/// ```text
+/// bob: notes "open" and "locked" ✓ (only bob reads them; he may update
+///      an open one)
+/// alice ──root, delivery──► bob's repair: open ✓ repaired, locked ✗ refused
+/// ```
+#[test]
+fn a_row_whose_repair_is_refused_does_not_keep_it_from_the_others() {
+    within(|| {
+        // Two locked ones, so that both halves hold one.
+        let (server, alice, space, host, reports, rows) = notes_open_and_locked(true, &[2, 7]);
+        write_and_deliver(&server, &alice, space);
+        host.settle(&server);
+        assert_eq!(told_unreadable(&reports), told_open_and_locked(&rows));
+        pump(&server, &alice.db);
+        assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 1 + 8);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: the app is told `repaired` only for a row the authority
+/// accepted: not for one whose rewrite is on its way when the connection
+/// drops, at whichever step that is. It is told so once the connection is
+/// back, and of the refused one if the rewrite is answered so then.
+#[test]
+fn a_row_is_told_repaired_only_once_others_can_read_it() {
+    use jazz_e2ee_client::RepairState::Repaired;
+    let mut early = 0;
+    for (locked, steps) in (0..12).flat_map(|at| [(&[][..], at), (&[6][..], at)]) {
+        let (told, repaired) = std::sync::mpsc::channel();
+        within(move || {
+            let (server, alice, space, mut host, reports, rows) =
+                notes_open_and_locked(true, locked);
+            host.device.take_work_for_test();
+            write_and_deliver(&server, &alice, space);
+            let begun = || {
+                let work = host.device.take_work_for_test();
+                work.iter().any(|(kind, _)| *kind == "repair")
+            };
+            while !begun() {
+                assert!(host.step(&server));
+            }
+            // Its frames leave and arrive, turn by turn, until the drop.
+            for _ in 0..steps {
+                block_on(host.db.tick()).unwrap();
+                host.runtime.drive();
+                block_on(server.tick()).unwrap();
+            }
+            block_on(host.db.tick()).unwrap();
+            host.runtime.set_online(false);
+            for _ in 0..5 {
+                host.runtime.drive();
+            }
+            let told_repaired = told_unreadable(&reports)
+                .iter()
+                .filter(|(_, repair)| *repair == Repaired)
+                .count();
+            pump(&server, &alice.db);
+            let read = read_notes(&server, &alice, space).unwrap().len() - 1;
+            assert!(
+                read >= told_repaired,
+                "{read} of {told_repaired}, drop after {steps} steps"
+            );
+            told.send(told_repaired > 0).unwrap();
+            host.reconnect(&server, account(0xb0));
+            host.pass_time(&server);
+            let expected = told_open_and_locked(&rows);
+            assert_eq!(
+                told_unreadable(&reports),
+                expected,
+                "drop after {steps} steps"
+            );
+        });
+        let before = !repaired.recv().unwrap();
+        early += usize::from(before && locked.is_empty());
+    }
+    assert!(
+        (1..12).contains(&early),
+        "drops before and after the answer"
+    );
+}
+
+/// Contract: a repair waits for the answer to what one stopped before it, for
+/// other work, had sent before it says that nothing is left: here the
+/// refusal, which it returns.
+///
+/// ```text
+/// bob's repair ──note──►│ stopped
+/// again: Pending … ──► ✗ refused (the row is not repaired)
+/// ```
+#[test]
+fn a_repair_waits_for_the_answer_to_one_that_was_stopped() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    within(|| {
+        let read_and_insert = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_insert(PolicyExpr::True);
+        let (server, alice, files, space, _) = a_note_only_bob_can_read(read_and_insert);
+        write_and_deliver(&server, &alice, space);
+        let (bob, _) = files.open(&server);
+        bob.activate(&server);
+        bob.follow_notes(&server);
+        let at = space_address(&bob, space);
+        bob.acquire(&server, &at).unwrap();
+        bob.client.hold_repair_of_for_test(Some("notes"));
+        drive(&server, &[&bob.db], bob.client.deliver_keys(&bob.db)).unwrap();
+        pump(&server, &bob.db);
+        bob.client.hold_repair_of_for_test(None);
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        {
+            let mut repair = std::pin::pin!(bob.client.repair_space(&bob.db, &at));
+            for _ in 0..200 {
+                assert!(repair.as_mut().poll(&mut cx).is_pending());
+                if bob.db.pending_upload_count() > 0 {
+                    break;
+                }
+                pump(&server, &bob.db);
+            }
+            assert_eq!(bob.db.pending_upload_count(), 1);
+        }
+        let mut again = std::pin::pin!(bob.client.repair_space(&bob.db, &at));
+        for _ in 0..20 {
+            assert!(again.as_mut().poll(&mut cx).is_pending());
+        }
+        let refused = drive(&server, &[&bob.db], again);
+        assert!(
+            matches!(&refused, Err(ClientError::Database(error))
+                if error.reason == Some(jazz::db::Reason::AuthorizationDenied)),
+            "{refused:?}"
+        );
+    });
+}
+
+/// Contract: what the app writes to a row while a repair of it is on its way
+/// is kept whichever way the repair is answered: the row being tried with a
+/// locked one is no reason to refuse the app's own edit or deletion.
+///
+/// ```text
+/// bob's repair: open notes + a locked one ──► ✗
+/// bob edits one open note, deletes another ──► ✓ both, at any moment
+/// ```
+#[test]
+fn an_apps_write_over_a_repair_on_its_way_is_never_lost() {
+    for dropped in [false, true] {
+        for moment in 0..24 {
+            within(move || {
+                let (server, alice, space, mut host, _reports, rows) =
+                    notes_open_and_locked(true, &[6]);
+                write_and_deliver(&server, &alice, space);
+                host.device.take_work_for_test();
+                let begun = || {
+                    let work = host.device.take_work_for_test();
+                    work.iter().any(|(kind, _)| *kind == "repair")
+                };
+                while !begun() {
+                    assert!(host.step(&server));
+                }
+                // Turn by turn, through the first refusals and halves.
+                for _ in 0..moment {
+                    block_on(host.db.tick()).unwrap();
+                    host.runtime.drive();
+                    block_on(server.tick()).unwrap();
+                }
+                let edit = BTreeMap::from([("body".to_owned(), text("edited"))]);
+                let (edited, deleted) = (rows[0].0, rows[5].0);
+                block_on(host.db.update("notes", edited, edit, Default::default())).unwrap();
+                block_on(host.db.delete("notes", deleted, Default::default())).unwrap();
+                if dropped {
+                    host.reconnect(&server, account(0xb0));
+                }
+                host.pass_time(&server);
+                let case = format!("dropped: {dropped}, moment {moment}");
+                for db in [&host.db, &server] {
+                    let left = all(db, Query::from("notes")).unwrap();
+                    assert!(!left.iter().any(|row| row.row_uuid() == deleted), "{case}");
+                }
+                for (whose, client, db) in [
+                    ("alice", &alice.client, &alice.db),
+                    ("bob", &host.device, &host.db),
+                ] {
+                    pump(&server, db);
+                    let query = db.prepare_query(&Query::from("notes")).unwrap();
+                    let read = drive(
+                        &server,
+                        &[db],
+                        host_read(client, db, async || db.all(&query, local()).await),
+                    )
+                    .unwrap();
+                    let row = read.iter().find(|row| row.row_uuid() == edited);
+                    assert_eq!(
+                        row.and_then(|row| row.cell("body")),
+                        Some(text("edited")),
+                        "{whose}, {case}"
+                    );
+                }
+                host.stop_at_rest();
+            });
+        }
+    }
+}
+
+/// Contract: an app that starts with the rows repaired only now, and was not
+/// told of them since, is told that they are repaired.
+#[test]
+fn a_repair_after_a_restart_is_told() {
+    use jazz::tools::{PolicyExpr, TablePolicies};
+    use jazz_e2ee_client::RepairState::Repaired;
+    within(|| {
+        let policies = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_insert(PolicyExpr::True)
+            .with_update(Some(PolicyExpr::True), PolicyExpr::True);
+        let (server, alice, files, space, stuck) = a_note_only_bob_can_read(policies);
+        write_and_deliver(&server, &alice, space);
+        let (host, reports) = files.host(&server, Some(space));
+        host.pass_time(&server);
+        assert_eq!(told_unreadable(&reports), [(stuck, Repaired)]);
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: a repair that takes longer than a background step may is no
+/// failed delivery: the keys were delivered before it. It goes on.
+#[test]
+fn a_slow_repair_is_no_failed_delivery() {
+    within(|| {
+        let (server, alice, space, host, reports, rows) = notes_open_and_locked(false, &[6]);
+        host.device.hold_repair_of_for_test(Some("notes"));
+        write_and_deliver(&server, &alice, space);
+        host.pass_time(&server);
+        host.device.hold_repair_of_for_test(None);
+        host.device.take_work_for_test();
+        let (mut begun, mut slow) = (0, 0);
+        let mut rests = 0;
+        while rests < 20 {
+            if !host.step(&server) {
+                rests += 1;
+                let wait = std::time::Duration::from_secs(10);
+                host.device.advance_settle_clock(wait);
+                host.asked.set(true);
+            }
+            let work = host.device.take_work_for_test();
+            if work.iter().any(|(kind, _)| *kind == "repair") {
+                begun += 1;
+                if host.runtime.state()["stage"] == "background pass" {
+                    slow += 1;
+                    let wait = std::time::Duration::from_secs(16);
+                    host.device.advance_settle_clock(wait);
+                    host.asked.set(true);
+                }
+            }
+            assert!(begun < 200, "it never ends");
+        }
+        host.pass_time(&server);
+        assert!(slow > 0, "{begun} repairs, none in the background pass");
+        assert_eq!(told_unreadable(&reports), told_open_and_locked(&rows));
+        let failed: Vec<_> = reports
+            .borrow()
+            .iter()
+            .filter(|report| format!("{report:?}").contains("15 s bound"))
+            .cloned()
+            .collect();
+        assert!(failed.is_empty(), "{failed:?}");
+    });
+}
+
+/// Contract: with more refused rows than one attempt can tell apart, the
+/// repair goes on in later ones until every row was tried, the refused ones
+/// first or not: the app is told `refused` for them alone.
+#[test]
+fn a_repair_goes_on_until_every_row_was_tried() {
+    within(|| {
+        let open = [90, 91, 120, 150, 155];
+        let locked: Vec<usize> = (0..160).filter(|at| !open.contains(at)).collect();
+        let (server, alice, space, host, reports, rows) = many_notes(true, 160, &locked);
+        write_and_deliver(&server, &alice, space);
+        host.pass_time(&server);
+        host.pass_time(&server);
+        assert_eq!(told_unreadable(&reports), told_open_and_locked(&rows));
+        pump(&server, &alice.db);
+        assert_eq!(
+            read_notes(&server, &alice, space).unwrap().len(),
+            1 + open.len()
+        );
+        host.stop_at_rest();
+    });
+}
+
+/// Contract: a repair cut short again and again, each time after a few
+/// transactions, still gets to its end: each goes on where the last was.
+#[test]
+fn a_repair_cut_short_every_time_still_ends() {
+    within(|| {
+        let locked: Vec<usize> = (0..40).filter(|at| at % 8 == 0).collect();
+        let (server, alice, space, mut host, reports, rows) = many_notes(false, 40, &locked);
+        write_and_deliver(&server, &alice, space);
+        let mut drops = 0;
+        loop {
+            host.device.take_work_for_test();
+            let mut begun = 0;
+            while begun < 3 && host.step(&server) {
+                let work = host.device.take_work_for_test();
+                begun += work.iter().filter(|(kind, _)| *kind == "repair").count();
+            }
+            if begun < 3 {
+                break;
+            }
+            drops += 1;
+            assert!(drops < 60, "it never ends");
+            host.reconnect(&server, account(0xb0));
+        }
+        assert!(drops > 10, "{drops}");
+        host.pass_time(&server);
+        assert_eq!(told_unreadable(&reports), told_open_and_locked(&rows));
+        pump(&server, &alice.db);
+        assert_eq!(read_notes(&server, &alice, space).unwrap().len(), 1 + 35);
+    });
+}
+
+/// What cuts a repair short in the tests below.
+#[derive(Clone, Copy, PartialEq)]
+enum Cut {
+    /// The connection drops and comes back under the same permissions.
+    Dropped,
+    /// The transaction fails on the store.
+    Failed,
+    /// The background step is stopped for the app's work.
+    Stopped,
+}
+
+/// Bob's repair of ten notes, one of them locked, cut short as its `at`th
+/// transaction begins: it goes on by itself, every note he may update is
+/// repaired, the other is told `refused`, and then nothing is tried again.
+/// `false` if the repair took fewer transactions.
+///
+/// ```text
+/// bob's repair: batch ✗, half ✗, … ── cut at transaction n
+/// later, permissions unchanged ──► the rest: open ✓, locked ✗
+/// ```
+fn a_cut_repair_goes_on(cut: Cut, watched: bool, at: usize) -> bool {
+    let (told, reached) = std::sync::mpsc::channel();
+    within(move || {
+        let (server, alice, space, mut host, reports, rows) = notes_open_and_locked(watched, &[6]);
+        host.device.take_work_for_test();
+        write_and_deliver(&server, &alice, space);
+        let mut begun = 0;
+        // The failure is in the transaction that begins next.
+        let before = usize::from(cut == Cut::Failed);
+        while begun + before < at && host.step(&server) {
+            let work = host.device.take_work_for_test();
+            begun += work.iter().filter(|(kind, _)| *kind == "repair").count();
+        }
+        let reached = begun + before >= at;
+        told.send(reached).unwrap();
+        if reached {
+            match cut {
+                Cut::Dropped => host.reconnect(&server, account(0xb0)),
+                Cut::Failed => host.device.fail_next_repair_for_test(),
+                Cut::Stopped => {
+                    let other = uuid::Uuid::now_v7().to_string();
+                    host.runtime.use_space(true, "projects".to_owned(), other);
+                    host.runtime.drive();
+                }
+            }
+        }
+        host.pass_time(&server);
+        let expected = told_open_and_locked(&rows);
+        assert_eq!(told_unreadable(&reports), expected, "cut at {at}");
+        pump(&server, &alice.db);
+        let read = read_notes(&server, &alice, space).unwrap().len();
+        assert_eq!(read, 1 + 9, "cut at {at}");
+
+        host.device.take_work_for_test();
+        host.reconnect(&server, account(0xb0));
+        host.pass_time(&server);
+        let work = host.device.take_work_for_test();
+        assert!(work.iter().all(|(kind, _)| *kind != "repair"), "{work:?}");
+        host.stop_at_rest();
+    });
+    reached.recv().unwrap()
+}
+
+/// Contract: a dropped connection cuts a repair short at any transaction,
+/// and it goes on after the reconnect ([`a_cut_repair_goes_on`]).
+#[test]
+fn a_repair_cut_short_by_a_drop_goes_on_in_an_open_space() {
+    let cuts = (1..).take_while(|at| a_cut_repair_goes_on(Cut::Dropped, true, *at));
+    assert!(cuts.count() > 5);
+}
+
+/// The same for a space the app does not have open.
+#[test]
+fn a_repair_cut_short_by_a_drop_goes_on_in_a_closed_space() {
+    let cuts = (1..).take_while(|at| a_cut_repair_goes_on(Cut::Dropped, false, *at));
+    assert!(cuts.count() > 5);
+}
+
+/// Contract: so does one that an error or other work cuts short, early or
+/// after some refusals.
+#[test]
+fn a_repair_cut_short_by_an_error_or_other_work_goes_on() {
+    for (cut, watched) in [
+        (Cut::Failed, true),
+        (Cut::Failed, false),
+        (Cut::Stopped, false),
+    ] {
+        for at in [1, 3, 6] {
+            assert!(a_cut_repair_goes_on(cut, watched, at));
+        }
+    }
+}
+
+/// Bob's device, whose runtime follows a server that shows `alice`'s account
+/// at an earlier state than the device has verified (§6.3a), with a space
+/// of hers ("second") whose key was sent to Bob and that he never opened.
+struct Behind {
+    server: Db,
+    who: AuthorSubject,
+    store: MemoryStore,
+    client: Rc<E2eeClient>,
+    db: Rc<Db>,
+    link: jazz::db::Upstream,
+    runtime: Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    second: uuid::Uuid,
+    alice: String,
+    told: Rc<RefCell<Vec<Report>>>,
+    /// How often a native runtime asked its host to be driven.
+    wakes: Rc<Cell<usize>>,
+    asleep: Option<Rc<Asleep>>,
+    _dir: tempfile::TempDir,
+}
+
+/// What a host that runs the app only when asked knows of it.
+struct Asleep {
+    asked: Cell<bool>,
+    deadline: Cell<Option<std::time::Instant>>,
+    /// What the server sent, and how much of it the app was run for.
+    wire: Rc<RefCell<Vec<u8>>>,
+    seen: Cell<usize>,
+}
+
+impl Behind {
+    fn new() -> Self {
+        Self::with(false)
+    }
+
+    /// With `own`, the server is behind on Bob's own account too.
+    fn with(own: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("server.sqlite");
+        let old = dir.path().join("old.sqlite");
+        let settings = EncryptionSettings::default();
+        let store = MemoryStore::new();
+        let (alice, bob, first, second) = {
+            let server = secure_authority_with(&settings, Some(&live));
+            let alice = device(&server, account(0xa1), MemoryStore::new(), 1);
+            alice.activate(&server);
+            let bob = device(&server, account(0xb0), store.clone(), 2);
+            bob.activate(&server);
+            let [first, second] = ["first", "second"].map(|name| {
+                let space = new_project(&server, &alice, name);
+                add_member(&server, &alice, space, &bob.id());
+                write_note(&server, &alice, space, SECRET).unwrap();
+                pump(&server, &alice.db);
+                let sent = drive(&server, &[&alice.db], alice.client.deliver_keys(&alice.db));
+                sent.unwrap();
+                space
+            });
+            (alice.id(), bob, first, second)
+        };
+        copy_database(&live, &old);
+        {
+            let server = secure_authority_with(&settings, Some(&live));
+            let (db, _link) = session(&bob.client, &server, bob.who, &settings, 3, None);
+            for _ in 0..5 {
+                project(&db, "a later write");
+            }
+            pump(&server, &db);
+            let at = space_address(&bob, first);
+            drive(&server, &[&db], bob.client.acquire(&db, &at)).unwrap();
+            if own {
+                drive(&server, &[&db], bob.client.ensure_account(&db)).unwrap();
+            }
+        }
+        let who = bob.who;
+        let server = secure_authority_with(&settings, Some(&old));
+        let told = Rc::default();
+        let (client, db, link, runtime) = Self::start(&server, who, bob.client, 4, &told);
+        Self {
+            server,
+            who,
+            store,
+            client,
+            db,
+            link,
+            runtime,
+            second,
+            alice,
+            told,
+            wakes: Rc::default(),
+            asleep: None,
+            _dir: dir,
+        }
+    }
+
+    fn start(
+        server: &Db,
+        who: AuthorSubject,
+        client: E2eeClient,
+        node: u8,
+        told: &Rc<RefCell<Vec<Report>>>,
+    ) -> (
+        Rc<E2eeClient>,
+        Rc<Db>,
+        jazz::db::Upstream,
+        Rc<jazz_e2ee_client::host::runtime::Encryption>,
+    ) {
+        use jazz_e2ee_client::host::{bridge::JsStore, runtime};
+        let settings = EncryptionSettings::default();
+        let (db, link) = session(&client, server, who, &settings, node, None);
+        client.advance_settle_clock(std::time::Duration::ZERO);
+        let sink = Rc::clone(told);
+        client.on_report(move |report| sink.borrow_mut().push(report.clone()));
+        let (client, db) = (Rc::new(client), Rc::new(db));
+        let runtime = runtime::Encryption::new(
+            runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&client),
+                reports: Rc::default(),
+            },
+            Rc::new(JsStore::default()),
+            Rc::clone(&db),
+        );
+        (client, db, link, runtime)
+    }
+
+    /// Closes the app and opens it again, on the same private store.
+    fn restart(mut self, node: u8) -> Self {
+        drop((self.runtime, self.link, self.db, self.client));
+        let settings = EncryptionSettings::default();
+        let client = open_account(Rc::new(self.store.clone()), self.who, settings, None);
+        self.told.borrow_mut().clear();
+        (self.client, self.db, self.link, self.runtime) =
+            Self::start(&self.server, self.who, client, node, &self.told);
+        self
+    }
+
+    /// As [`Self::restart`], with the runtime of a native host.
+    fn restart_native(mut self, node: u8) -> Self {
+        use jazz_e2ee_client::host::runtime;
+        drop((self.runtime, self.link, self.db, self.client));
+        let settings = EncryptionSettings::default();
+        let built = block_on(runtime::build_native(
+            declarations_with(settings.clone()),
+            account_id(self.who),
+            Rc::new(self.store.clone()),
+            None,
+        ))
+        .unwrap();
+        let (db, link) = session(
+            built.client(),
+            &self.server,
+            self.who,
+            &settings,
+            node,
+            None,
+        );
+        built
+            .client()
+            .advance_settle_clock(std::time::Duration::ZERO);
+        (self.db, self.link) = (Rc::new(db), link);
+        let wakes = Rc::clone(&self.wakes);
+        let wake = Rc::new(move || wakes.set(wakes.get() + 1));
+        self.runtime = runtime::Encryption::new_native(built, None, Rc::clone(&self.db), wake);
+        self.client = Rc::clone(&self.runtime.client);
+        self
+    }
+
+    /// As [`Self::restart`], in real time, with a host that runs the app only
+    /// when asked ([`Self::asked`]).
+    fn restart_asleep(mut self, node: u8) -> Self {
+        use jazz_e2ee_client::host::bridge::{JsStore, StoreWake};
+        use jazz_e2ee_client::host::runtime;
+        use std::time::{Duration, Instant};
+        drop((self.runtime, self.link, self.db, self.client));
+        self.told.borrow_mut().clear();
+        let settings = EncryptionSettings::default();
+        let client = open_account(
+            Rc::new(self.store.clone()),
+            self.who,
+            settings.clone(),
+            None,
+        );
+        let (db, link, wire) =
+            recorded_session(&client, &self.server, self.who, &settings, node, None);
+        let sink = Rc::clone(&self.told);
+        client.on_report(move |report| sink.borrow_mut().push(report.clone()));
+        (self.client, self.db, self.link) = (Rc::new(client), Rc::new(db), link);
+        let asleep = Rc::new(Asleep {
+            asked: Cell::new(true),
+            deadline: Cell::new(None),
+            wire,
+            seen: Cell::new(0),
+        });
+        let store = Rc::new(JsStore::default());
+        let host = Rc::clone(&asleep);
+        store.set_wake(Box::new(move || host.asked.set(true)));
+        let host = Rc::clone(&asleep);
+        store.set_store_wake(Some(Box::new(move |wake| match wake {
+            StoreWake::Deadline(after) => host
+                .deadline
+                .set(after.map(|after| Instant::now() + after + Duration::from_millis(1))),
+            _ => host.asked.set(true),
+        })));
+        self.runtime = runtime::Encryption::new(
+            runtime::Built {
+                spaces: serde_json::json!({}),
+                client: Rc::clone(&self.client),
+                reports: Rc::default(),
+            },
+            store,
+            Rc::clone(&self.db),
+        );
+        self.runtime.set_online(true);
+        self.asleep = Some(asleep);
+        self
+    }
+
+    /// Whether the app asked to run, or its deadline passed.
+    fn asked(&self, now: std::time::Instant) -> bool {
+        let host = self.asleep.as_ref().unwrap();
+        if host.deadline.get().is_some_and(|at| now >= at) {
+            host.deadline.set(None);
+            host.asked.set(true);
+        }
+        host.asked.replace(false)
+    }
+
+    /// The server took a turn: the app runs if something arrived.
+    fn arrived(&self) {
+        let host = self.asleep.as_ref().unwrap();
+        let sent = host.wire.borrow().len();
+        if host.seen.replace(sent) != sent {
+            host.asked.set(true);
+        }
+    }
+
+    /// The `ready-failed` reports since the last call.
+    fn ready_failures(&self) -> usize {
+        let reports = self.runtime.take_reports();
+        let failed = |report: &&String| report.contains("ready-failed");
+        reports.iter().filter(failed).count()
+    }
+
+    /// Turns of the runtime with the clock still, more than it has work for.
+    fn turns(&self) {
+        for _ in 0..40 {
+            self.runtime.drive();
+            pump(&self.server, &self.db);
+        }
+    }
+
+    /// As [`Self::turns`], after a wait of a minute.
+    fn later(&self) {
+        self.client
+            .advance_settle_clock(std::time::Duration::from_secs(60));
+        self.turns();
+    }
+
+    /// The server catches up with what the device has verified.
+    fn catch_up(&self) {
+        for _ in 0..40 {
+            project(&self.server, "later");
+        }
+    }
+
+    /// Whether the device holds a verified state of its own account.
+    fn account_verified(&self) -> bool {
+        self.client.with_account(|_| ()).is_some()
+    }
+
+    fn holds_second(&self) -> bool {
+        let at = address(&self.db, self.second);
+        self.client.with_held(|held| !held.roots_of(&at).is_empty())
+    }
+
+    /// What the device has verified of `alice`'s account, and how many
+    /// spaces it holds keys of.
+    fn verified(&self) -> (String, usize) {
+        let floor = block_on(self.client.floor(&self.alice));
+        let held = self.client.with_held(|held| held.spaces().len());
+        (format!("{floor:?}"), held)
+    }
+
+    fn told(&self, reason: &str) -> bool {
+        self.told.borrow().iter().any(|report| {
+            matches!(report, Report::DeliveryFailed { reason: told, .. } if told.starts_with(reason))
+        })
+    }
+}
+
+/// Bob's device reads Alice's account from a server that is behind what the
+/// device has verified, and drops its own verified account with that read.
+/// Once the server has caught up, the device checks its account again by
+/// itself and acquires the key it could not acquire before.
+///
+/// ```text
+/// server (behind) ──alice's account──► bob    stale-state, told to the app
+/// server (caught up) ──────────────► bob      account checked, key acquired
+/// ```
+#[test]
+fn a_device_goes_on_receiving_space_keys_after_its_account_is_checked_again() {
+    within(|| {
+        let bob = Behind::new();
+        bob.turns();
+        assert!(!bob.holds_second());
+        assert!(bob.told("stale-state"), "{:?}", bob.told.borrow());
+
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert!(bob.holds_second());
+        assert!(bob.account_verified());
+    });
+}
+
+/// The server goes on showing the earlier state, also to the app opened
+/// again: in fifty checks before and fifty after, the device refuses that
+/// state, takes no key from it, and keeps what it has verified. It recovers
+/// once the server has caught up.
+#[test]
+fn an_account_state_older_than_the_verified_one_is_never_accepted() {
+    within_for(std::time::Duration::from_secs(300), || {
+        let mut bob = Behind::new();
+        let verified = bob.verified();
+        for restarted in [false, true] {
+            if restarted {
+                bob = bob.restart(5);
+            }
+            for _ in 0..50 {
+                bob.client.take_public_account_reads();
+                bob.later();
+                assert!(bob.client.take_public_account_reads() > 0);
+                assert!(!bob.holds_second());
+                assert_eq!(bob.verified(), verified);
+            }
+            assert!(bob.told("stale-state"), "{:?}", bob.told.borrow());
+        }
+
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert!(bob.holds_second());
+    });
+}
+
+/// As above, for a server that has caught up and shows Alice's account with
+/// a second, different keys row of the device it was created on: nothing
+/// that account made counts, so the space has no root for the device,
+/// however often it asks.
+#[test]
+fn an_account_state_contradicting_the_verified_one_is_never_accepted() {
+    within_for(std::time::Duration::from_secs(300), || {
+        let mut bob = Behind::new();
+        bob.catch_up();
+        contradict_history(&bob.server, &bob.alice);
+        let verified = bob.verified();
+        for restarted in [false, true] {
+            if restarted {
+                bob = bob.restart(5);
+            }
+            let second = address(&bob.db, bob.second);
+            let second = jazz::e2ee::SpaceAddress {
+                scope_id: second.scope_id.to_string(),
+                identifier: second.identifier.clone(),
+            };
+            for _ in 0..50 {
+                bob.later();
+                let acquired = bob.client.acquire(&bob.db, &second);
+                assert_eq!(
+                    drive(&bob.server, &[&bob.db], acquired).unwrap(),
+                    SpaceKeyState::NoRoot
+                );
+                assert!(!bob.holds_second());
+                assert_eq!(bob.verified(), verified);
+            }
+        }
+    });
+}
+
+/// While the state stays wrong, each check waits for its pause, and the
+/// pauses grow: with the clock still the device does not check again, and in
+/// a hundred seconds it checks a few times for each of the two spaces.
+#[test]
+fn checks_of_an_account_keep_their_pause_while_the_server_is_behind() {
+    within(|| {
+        let bob = Behind::new();
+        bob.turns();
+        bob.client.take_public_account_reads();
+        bob.turns();
+        assert_eq!(bob.client.take_public_account_reads(), 0);
+
+        let mut checks = 0;
+        for _ in 0..100 {
+            bob.client
+                .advance_settle_clock(std::time::Duration::from_secs(1));
+            bob.turns();
+            checks += usize::from(bob.client.take_public_account_reads() > 0);
+        }
+        assert!((3..=20).contains(&checks), "{checks} checks");
+        assert!(!bob.holds_second());
+    });
+}
+
+/// As above, with a server that is behind on Bob's own account too: his
+/// device's check of it is refused as well, and is tried again until the
+/// server has caught up, also by an app opened again meanwhile.
+#[test]
+fn a_device_checks_its_own_account_until_the_server_has_caught_up() {
+    within(|| {
+        for restarted in [false, true] {
+            let mut bob = Behind::with(true);
+            let floor = |bob: &Behind| block_on(bob.client.floor(&account_id(bob.who)));
+            let verified = format!("{:?}", floor(&bob));
+            if restarted {
+                bob = bob.restart(5);
+            }
+            for _ in 0..20 {
+                bob.later();
+                let error = bob.runtime.state()["error"].to_string();
+                assert!(error.contains("stale-state"), "{error}");
+                assert!(!bob.account_verified());
+                assert_eq!(format!("{:?}", floor(&bob)), verified);
+            }
+
+            bob.catch_up();
+            bob.later();
+            bob.later();
+            assert!(bob.account_verified());
+            assert!(bob.holds_second());
+            assert!(bob.runtime.state()["error"].is_null());
+        }
+    });
+}
+
+/// The pauses between those checks grow: with the clock still the device
+/// does not check again, and in a hundred seconds it checks a few times.
+#[test]
+fn checks_of_the_own_account_keep_their_pause_while_the_server_is_behind() {
+    within(|| {
+        let bob = Behind::with(true);
+        bob.turns();
+        assert!(!bob.account_verified());
+        bob.client.take_public_account_reads();
+        bob.turns();
+        assert_eq!(bob.client.take_public_account_reads(), 0);
+
+        let mut checks = 0;
+        for _ in 0..100 {
+            bob.client
+                .advance_settle_clock(std::time::Duration::from_secs(1));
+            bob.turns();
+            checks += usize::from(bob.client.take_public_account_reads() > 0);
+        }
+        assert!((3..=10).contains(&checks), "{checks} checks");
+    });
+}
+
+/// A device whose verified account a read dropped checks it after a pause,
+/// not at once: with the clock still the account stays dropped.
+#[test]
+fn a_dropped_account_is_checked_again_after_a_pause() {
+    within(|| {
+        let bob = Behind::new();
+        bob.turns();
+        assert!(bob.told("stale-state"), "{:?}", bob.told.borrow());
+        assert!(!bob.account_verified());
+        bob.turns();
+        assert!(!bob.account_verified());
+
+        // Alice's account is no longer in the way of a check that succeeds.
+        bob.catch_up();
+        bob.turns();
+        assert!(!bob.account_verified());
+        bob.later();
+        assert!(bob.account_verified());
+    });
+}
+
+/// The server shows Bob's own account with a second, different keys row of
+/// the device it was created on. Such a row is never deleted, so his device
+/// goes on refusing that account however often it looks, and keeps what it
+/// has verified.
+#[test]
+fn an_own_account_that_contradicts_itself_is_never_accepted() {
+    within(|| {
+        let bob = Behind::new();
+        bob.turns();
+        assert!(bob.told("stale-state"), "{:?}", bob.told.borrow());
+        let floor = || format!("{:?}", block_on(bob.client.floor(&account_id(bob.who))));
+        let verified = floor();
+        contradict_history(&bob.server, &account_id(bob.who));
+        bob.catch_up();
+        for _ in 0..50 {
+            bob.client.take_public_account_reads();
+            bob.later();
+            assert!(bob.client.take_public_account_reads() > 0);
+            assert!(!bob.account_verified());
+            assert!(!bob.holds_second());
+            assert!(!bob.runtime.state()["error"].is_null());
+            assert_eq!(floor(), verified);
+        }
+    });
+}
+
+/// On a native host too: the device that was ready goes on checking, so a
+/// waiting `ready` is not over and answers the refusal at its deadline.
+#[test]
+fn a_native_device_goes_on_checking_an_account_that_was_refused() {
+    within(|| {
+        let bob = Behind::new().restart_native(5);
+        bob.turns();
+        assert_eq!(bob.runtime.native_ready_at_deadline(), Ok("active"));
+
+        contradict_history(&bob.server, &account_id(bob.who));
+        bob.catch_up();
+        for _ in 0..5 {
+            bob.client.take_public_account_reads();
+            bob.later();
+            assert!(bob.client.take_public_account_reads() > 0);
+            assert!(!bob.account_verified());
+            assert_eq!(bob.runtime.foreground_ready_outcome(0, false), None);
+            assert!(bob.runtime.native_ready_at_deadline().is_err());
+        }
+        assert_eq!(bob.ready_failures(), 1);
+    });
+}
+
+/// A native app opened again while the server is behind on the device's own
+/// account checks it again by itself, tells the app why once, and is ready
+/// once the server has caught up.
+#[test]
+fn a_native_app_opened_again_while_its_account_is_behind_becomes_ready() {
+    within(|| {
+        let bob = Behind::with(true).restart_native(5);
+        for _ in 0..5 {
+            bob.client.take_public_account_reads();
+            bob.later();
+            assert!(bob.client.take_public_account_reads() > 0);
+            assert!(!bob.account_verified());
+            assert_eq!(bob.runtime.foreground_ready_outcome(0, false), None);
+            let ready = bob.runtime.native_ready_at_deadline();
+            assert!(ready.unwrap_err().starts_with("stale-state"));
+        }
+        assert_eq!(bob.ready_failures(), 1);
+
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert_eq!(bob.runtime.native_ready_at_deadline(), Ok("active"));
+        assert!(bob.holds_second());
+        assert_eq!(bob.ready_failures(), 0);
+    });
+}
+
+/// The server answers slowly, and the host runs the app only when it asks,
+/// when its deadline passes or when something arrives. A turn that waits for
+/// the server may outlast the pause before the next check, and the device
+/// still goes on checking, in real time.
+#[test]
+fn an_account_is_checked_again_after_a_turn_that_outlasts_its_pause() {
+    use std::time::{Duration, Instant};
+    within_for(Duration::from_secs(120), || {
+        for delay in [100, 200] {
+            let delay = Duration::from_millis(delay);
+            let bob = Behind::new().restart_asleep(5);
+            let mut turn = Instant::now();
+            let mut run = |bob: &Behind, until: &dyn Fn(&Behind) -> bool| {
+                let end = Instant::now() + Duration::from_secs(25);
+                while !until(bob) {
+                    assert!(Instant::now() < end, "{:?}", bob.runtime.state());
+                    let now = Instant::now();
+                    if now >= turn {
+                        turn = now + delay;
+                        block_on(bob.server.tick()).unwrap();
+                        bob.arrived();
+                    }
+                    if bob.asked(now) {
+                        block_on(bob.db.tick()).unwrap();
+                        bob.runtime.drive();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            run(&bob, &|bob| bob.told("stale-state"));
+            // It refuses the older state a few more times.
+            let refused = Instant::now();
+            run(&bob, &|_| refused.elapsed() > Duration::from_secs(4));
+            assert!(!bob.holds_second());
+
+            bob.catch_up();
+            run(&bob, &|bob| bob.holds_second());
+            assert!(bob.account_verified());
+        }
+    });
+}
+
+/// On a native host, a device whose own account was dropped with a read of
+/// Alice's checks it again by itself and is ready again.
+#[test]
+fn a_native_device_goes_on_receiving_space_keys_after_its_account_is_checked_again() {
+    within(|| {
+        let bob = Behind::new().restart_native(5);
+        bob.turns();
+        assert!(!bob.holds_second());
+        assert!(!bob.account_verified());
+        bob.later();
+
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert!(bob.holds_second());
+        assert_eq!(bob.runtime.native_ready_at_deadline(), Ok("active"));
+    });
+}
+
+/// A call of the app reads the account and is refused while the runtime has
+/// nothing to do: the runtime asks its host to be driven, and checks the
+/// account again after a pause.
+#[test]
+fn a_call_that_drops_the_account_wakes_the_runtime_to_check_it() {
+    within(|| {
+        let bob = Behind::new().restart_native(5);
+        bob.catch_up();
+        bob.later();
+        bob.later();
+        assert!(bob.account_verified());
+
+        contradict_history(&bob.server, &account_id(bob.who));
+        let asked = bob.wakes.get();
+        let devices = bob.runtime.call("devices".into(), serde_json::json!({}));
+        assert!(drive(&bob.server, &[&bob.db], devices).is_err());
+        assert!(!bob.account_verified());
+        assert!(bob.wakes.get() > asked);
+
+        bob.turns();
+        bob.client.take_public_account_reads();
+        bob.turns();
+        assert_eq!(bob.client.take_public_account_reads(), 0);
+        bob.later();
+        assert!(bob.client.take_public_account_reads() > 0);
     });
 }

@@ -12,7 +12,7 @@ import {
   type WorkosClientConfig,
 } from "./credentials.js";
 
-export const DEFAULT_CLOUD_URL = "https://v2.dashboard.jazz.tools";
+const DEFAULT_CLOUD_URL = "https://v2.dashboard.jazz.tools";
 const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 /** Refresh this long before expiry so a request never starts with a dying token. */
 const REFRESH_MARGIN_SECONDS = 30;
@@ -84,7 +84,7 @@ export function resolveCloudUrl(flag: string | undefined, env: NodeJS.ProcessEnv
 }
 
 /** Reads `exp` without verifying: only used to schedule refreshes. */
-export function accessTokenExpiry(token: string): number {
+function accessTokenExpiry(token: string): number {
   const payload = token.split(".")[1];
   if (!payload) throw new Error("Malformed access token.");
   const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {

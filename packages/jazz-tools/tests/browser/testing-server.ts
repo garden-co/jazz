@@ -142,11 +142,12 @@ export function signUpAtJazzApp(
   app: JazzServerInfo,
   originUrl: string,
   userId: string,
+  claims?: Record<string, unknown>,
 ): Promise<void> {
   const signUp = jazzServerBrowserCommands().jazzAppSignUp;
   if (!signUp)
     throw new Error("This browser test config does not register the jazzAppSignUp command");
-  return signUp(app.serverUrl, originUrl, userId);
+  return signUp(app.serverUrl, originUrl, userId, claims);
 }
 
 /**
@@ -205,7 +206,7 @@ export type AccountManagerFactory<Account> = (config: {
  * {@link jazzAppUser} with the caller's own `createTestAccountManager`, so an
  * example's account handles come from (and stay in) its own copy of Jazz.
  */
-export async function signInWithJazzApp<Account>(
+async function signInWithJazzApp<Account>(
   createManager: AccountManagerFactory<Account>,
   app: JazzServerInfo,
   userId: string,

@@ -112,7 +112,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       `export const HANDOVER_DRIVER = ${JSON.stringify(source)};\n` +
       `export const HANDOVER_DRIVER_ID = ${JSON.stringify(id)};\n`,
   );
-  // tsc's map is of the source module's placeholder, not of this file.
+  // tsrs's map is of the source module's placeholder, not of this file.
   await rm(`${outFile}.map`, { force: true });
   console.log(`bundled the handover driver: ${id}, ${Math.round(source.length / 1024)} KiB`);
 }

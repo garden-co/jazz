@@ -80,6 +80,23 @@ pub fn compile_lens(
                     backwards_default: public_value_to_core(default.clone())?,
                 },
             ),
+            LensOp::RequireColumn {
+                table,
+                column,
+                default,
+                ..
+            } => (
+                table.as_str(),
+                CoreLensOp::RequireColumn {
+                    column: column.clone(),
+                    default: public_value_to_core(default.clone())?,
+                },
+            ),
+            LensOp::RelaxColumn { table, column, .. } => {
+                return Err(format!(
+                    "making the required column {table}.{column} optional is not supported"
+                ));
+            }
             LensOp::RenameColumn {
                 table,
                 old_name,

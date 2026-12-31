@@ -18,6 +18,7 @@ import { parse } from "yaml";
 import { verifyPackedNapi } from "./verify-packed-napi.mjs";
 import { stageNapiLoader } from "./stage-napi-loader.mjs";
 import { stageNativeFingerprints } from "./stage-native-fingerprints.mjs";
+import { syncNapiOptionalDeps } from "./sync-napi-optional-deps.mjs";
 
 const fingerprint = "a".repeat(64);
 const wasmFiles = ["jazz_wasm_bg.wasm", "jazz_wasm_bg.wasm.d.ts", "jazz_wasm.d.ts", "jazz_wasm.js"];
@@ -52,6 +53,33 @@ test("release workflow does not carry a local NAPI generation pointer into packa
   assert.ok(loaderUpload, "missing jazz-napi loader artifact upload");
   assert.doesNotMatch(loaderUpload, /crates\/jazz-napi\/native-binding\.pointer\.cjs/);
   assert.match(loaderUpload, /crates\/jazz-napi\/native-loader\.provenance\.json/);
+});
+
+test("jazz-napi depends on exactly its staged platform packages, at its own version", () => {
+  const root = mkdtempSync(join(tmpdir(), "jazz-napi-optional-deps-"));
+  try {
+    const napi = join(root, "crates/jazz-napi");
+    for (const platform of ["win32-x64-msvc", "darwin-x64"]) {
+      mkdirSync(join(napi, "npm", platform), { recursive: true });
+      writeFileSync(
+        join(napi, "npm", platform, "package.json"),
+        JSON.stringify({ name: `@garden-co/jazz-napi-${platform}`, version: "1.0.0" }),
+      );
+    }
+    writeFileSync(join(napi, "npm", "README.md"), "not a package");
+    writeFileSync(
+      join(napi, "package.json"),
+      JSON.stringify({ name: "jazz-napi", version: "2.0.0", optionalDependencies: { old: "1" } }),
+    );
+    syncNapiOptionalDeps(root);
+    const manifest = JSON.parse(readFileSync(join(napi, "package.json"), "utf8"));
+    assert.deepEqual(Object.entries(manifest.optionalDependencies), [
+      ["@garden-co/jazz-napi-darwin-x64", "2.0.0"],
+      ["@garden-co/jazz-napi-win32-x64-msvc", "2.0.0"],
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 const napiPlatformTargets = {
@@ -423,56 +451,6 @@ test("generated fingerprint expectations stay out of Git after fresh release ass
       }).trim(),
       handwritten,
     );
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("Svelte declaration emission and cleanup leave source-only contracts unchanged", () => {
-  const root = mkdtempSync(join(tmpdir(), "jazz-fingerprint-cleanup-"));
-  try {
-    const packageDir = join(root, "packages/jazz-tools");
-    const runtime = join(packageDir, "src/runtime");
-    const contract = join(packageDir, "src/types/native-artifact-fingerprints.d.ts");
-    mkdirSync(runtime, { recursive: true });
-    mkdirSync(join(packageDir, "src/types"));
-    mkdirSync(join(packageDir, "scripts"));
-    writeFileSync(
-      join(packageDir, "scripts/cleanup-generated-src-types.mjs"),
-      readFileSync(
-        join(repositoryRoot, "packages/jazz-tools/scripts/cleanup-generated-src-types.mjs"),
-      ),
-    );
-    const source = readFileSync(
-      join(repositoryRoot, "packages/jazz-tools/src/types/native-artifact-fingerprints.d.ts"),
-    );
-    writeFileSync(contract, source);
-    execFileSync("git", ["init", "--quiet"], { cwd: root });
-    execFileSync("git", ["add", "."], { cwd: root });
-    // Svelte emits declarations beside the imported runtime implementations,
-    // overwriting any handwritten contracts at those locations before cleanup.
-    for (const kind of ["napi", "wasm"]) {
-      const base = join(runtime, `native-artifact-fingerprint-${kind}`);
-      writeFileSync(
-        `${base}.ts`,
-        `export const EXPECTED_${kind.toUpperCase()}_ARTIFACT_FINGERPRINT = "${fingerprint}";\n`,
-      );
-      writeFileSync(
-        `${base}.d.ts`,
-        `export declare const EXPECTED_${kind.toUpperCase()}_ARTIFACT_FINGERPRINT: "${fingerprint}";\n`,
-      );
-      writeFileSync(`${base}.d.ts.map`, "{}\n");
-    }
-    execFileSync(process.execPath, [join(packageDir, "scripts/cleanup-generated-src-types.mjs")]);
-    assert.deepEqual(readFileSync(contract), source);
-    for (const kind of ["napi", "wasm"]) {
-      assert.equal(existsSync(join(runtime, `native-artifact-fingerprint-${kind}.d.ts`)), false);
-      assert.equal(
-        existsSync(join(runtime, `native-artifact-fingerprint-${kind}.d.ts.map`)),
-        false,
-      );
-    }
-    execFileSync("git", ["diff", "--exit-code"], { cwd: root });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

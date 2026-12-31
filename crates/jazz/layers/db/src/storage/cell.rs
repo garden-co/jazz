@@ -9,13 +9,13 @@ pub enum Cell<'a> {
 }
 
 impl<'a> Cell<'a> {
-    pub fn as_i64(self) -> Result<i64, CellError> {
+    pub(crate) fn as_i64(self) -> Result<i64, CellError> {
         match self {
             Self::Integer(value) => Ok(value),
             _ => Err(CellError("expected an INTEGER cell")),
         }
     }
-    pub fn as_blob(self) -> Result<&'a [u8], CellError> {
+    pub(crate) fn as_blob(self) -> Result<&'a [u8], CellError> {
         match self {
             Self::Blob(value) => Ok(value),
             _ => Err(CellError("expected a BLOB cell")),

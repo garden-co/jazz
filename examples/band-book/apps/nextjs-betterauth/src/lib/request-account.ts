@@ -13,7 +13,7 @@ export async function requireRequestAccount(request: Request): Promise<RequestAc
   const { auth } = await import("./auth");
   const session = await auth.api.getSession({ headers: request.headers });
   if (!session) return Response.json({ error: "sign in required" }, { status: 401 });
-  const account = await (await jazz()).accountFor(request);
+  const account = (await (await jazz()).sessionFor(request))?.user;
   if (!account) return Response.json({ error: "account required" }, { status: 401 });
   const name = session.user.name;
   return { account, displayName: name.trim() ? name : "Band member" };

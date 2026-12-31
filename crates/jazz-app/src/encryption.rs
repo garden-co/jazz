@@ -313,6 +313,14 @@ mod plan {
             ))
         }
 
+        fn link_changed(&self, online: bool) {
+            self.0.set_online(online);
+        }
+
+        fn link_first_live(&self) {
+            self.0.note_link_live();
+        }
+
         fn stop(&self) {
             self.0.stop();
             DEVICE.with(|device| device.borrow_mut().take());
@@ -551,7 +559,8 @@ mod plan {
 /// and browser bindings make (`ready`, `devices`, `challenge`, `answer`,
 /// `approvalCode`, `approve`, `remove`, `requestRemoval`, `completeRemovals`,
 /// `recoveryRegister`, `recoveryRestore`, `recoveryRetire`, `recoveryList`,
-/// `keysDeliver`, `keysRotate`, `deviceId`, `mergeResolutionMetrics`);
+/// `keysDeliver`, `keysRotate`, `deviceId`, `waitingWrites`,
+/// `discardWaitingWrite`, `mergeResolutionMetrics`);
 /// [`Encryption::ready`] also registers or uses the account secret's
 /// recovery.
 #[derive(Clone)]

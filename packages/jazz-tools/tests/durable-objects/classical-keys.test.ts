@@ -61,7 +61,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)(
 
     it("takes the setting createJazz sends, applies it, and keeps it", async () => {
       const ed25519 = (jazz: Jazz, appId: string) =>
-        jazz.accountFor(
+        jazz.sessionFor(
           new Request("http://app/api", {
             method: "POST",
             headers: {
@@ -94,7 +94,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)(
       await rm(persist, { recursive: true, force: true });
       persist = await mkdtemp(join(tmpdir(), "jazz-do-classical-keys-"));
       const ed25519 = (jazz: Jazz, appId: string) =>
-        jazz.accountFor(
+        jazz.sessionFor(
           new Request("http://app/api", {
             method: "POST",
             headers: {
@@ -112,7 +112,9 @@ describe.skipIf(!hostBuilt && !process.env.CI)(
       // Then the app's backend sets "accept" before anyone signed in: it
       // holds through the first founding.
       const accepting = await start({ classicalKeys: "accept" });
-      await expect(ed25519(accepting.jazz, accepting.appId)).resolves.toEqual(expect.any(String));
+      await expect(ed25519(accepting.jazz, accepting.appId)).resolves.toMatchObject({
+        user: expect.any(String),
+      });
       await expect(accepting.jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
         total: 1,
         classicalKeys: "accept",

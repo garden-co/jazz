@@ -134,6 +134,15 @@ pub struct EarlierStage {
     pub until: Position,
 }
 
+/// The stages a reader judges records under (§2.13): the current stage
+/// and the stricter ones it was lowered from, oldest first. A chain
+/// verified under one history is resumed only under the same one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageHistory {
+    pub current: ClassicalKeys,
+    pub earlier: Vec<EarlierStage>,
+}
+
 /// The stage a record accepted at `position` is judged under: the first of
 /// `earlier` (oldest first) still in force there, else `current`. Records
 /// accepted at or before a cut keep the rules they were written under,

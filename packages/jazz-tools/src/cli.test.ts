@@ -464,3 +464,112 @@ describe("cli schema compile", () => {
     expect(tables.todos!.columns.map((column) => column.name)).toEqual(["title", "ownerId"]);
   });
 });
+
+describe("migrations create on an unchanged encrypted app", () => {
+  it("moves it to the newest system policies and prints one line saying so", async () => {
+    const napi = (await import(/* @vite-ignore */ "jazz-napi")) as {
+      latestSystemPolicies(): number;
+      latestSystemTablesVersion(): number;
+    };
+    const policies = napi.latestSystemPolicies();
+    expect(policies).toBeGreaterThan(1);
+    const { root } = await createWorkspace();
+    await writeFile(join(root, "package.json"), '{"type":"module"}');
+    await writeFile(
+      join(root, "schema.ts"),
+      `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted() }, {}, { space: "id" }),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+    );
+    await createAppMigration({ cwd: root, name: "initial" });
+    // The app as the first release's `migrations create` left it.
+    await rm(join(root, "migrations", "system-policies.ts"));
+    await generateApp({ cwd: root, force: true });
+
+    const { result, logs } = await captureConsoleLogs(() =>
+      createMigration({ schemaDir: root, name: "move" }),
+    );
+    expect(result).toBeNull();
+    expect(logs).toContain(
+      `No schema changes since the latest snapshot in migrations/snapshots. It moved the app to Jazz's system tables version ${napi.latestSystemTablesVersion()} and system policies version ${policies}.`,
+    );
+    expect(logs).toContain("Run `jazz-tools generate` and commit the results.");
+  });
+
+  it("moves it at an edit that needs only a snapshot, and prints the line too", async () => {
+    const napi = (await import(/* @vite-ignore */ "jazz-napi")) as {
+      latestSystemPolicies(): number;
+      latestSystemTablesVersion(): number;
+    };
+    const policies = napi.latestSystemPolicies();
+    const { root } = await createWorkspace();
+    await writeFile(join(root, "package.json"), '{"type":"module"}');
+    const schema = (table: string) => `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: ${table},
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`;
+    const notes = `s.table({ title: s.string().encrypted(), rank: s.int().optional() }, {}, { space: "id" })`;
+    await writeFile(join(root, "schema.ts"), schema(notes));
+    await createAppMigration({ cwd: root, name: "initial" });
+    // The app as the first release's `migrations create` left it.
+    await rm(join(root, "migrations", "system-policies.ts"));
+    await generateApp({ cwd: root, force: true });
+
+    await writeFile(join(root, "schema.ts"), schema(`${notes}.indexOnly(["rank"])`));
+    const { logs } = await captureConsoleLogs(() =>
+      createMigration({ schemaDir: root, name: "index" }),
+    );
+    expect(logs.some((line) => line.includes("no migration is needed for this change"))).toBe(true);
+    expect(logs).toContain(
+      `It moved the app to Jazz's system tables version ${napi.latestSystemTablesVersion()} and system policies version ${policies}.`,
+    );
+  });
+});
+
+describe("generate on an app that lost migrations/system-policies.ts", () => {
+  it("refuses to move the app back, even with --force or --check, and writes nothing", async () => {
+    const { root } = await createWorkspace();
+    await writeFile(join(root, "package.json"), '{"type":"module"}');
+    await writeFile(
+      join(root, "schema.ts"),
+      `import { schema as s } from "jazz-tools";
+export const schema = s.defineSchema({
+  notes: s.table({ title: s.string().encrypted() }, {}, { space: "id" }),
+});
+const { definePermissions, isMember } = schema;
+export const permissions = definePermissions({
+  notes: { read: (note) => isMember("notes", note.id) },
+});`,
+    );
+    await createAppMigration({ cwd: root, name: "initial" });
+    await generateApp({ cwd: root });
+    const generated = await readFile(join(root, "jazz.app.json"), "utf8");
+    const version = JSON.parse(generated).encryption.systemPolicies as number;
+    expect(version).toBeGreaterThan(1);
+
+    await rm(join(root, "migrations", "system-policies.ts"));
+    for (const options of [{}, { force: true }, { check: true }]) {
+      await expect(generateApp({ cwd: root, ...options })).rejects.toMatchObject({
+        code: "JAZZ_SYSTEM_POLICIES_MOVED_BACK",
+        message: expect.stringContaining(
+          `jazz.app.json is on Jazz's system policies version ${version}, but migrations/system-policies.ts is missing, so this would move the app back to version 1.`,
+        ),
+      });
+    }
+    expect(await readFile(join(root, "jazz.app.json"), "utf8")).toBe(generated);
+
+    // `migrations create` writes the file again, and generate goes on.
+    await createAppMigration({ cwd: root, name: "restore" });
+    await generateApp({ cwd: root });
+    expect(await readFile(join(root, "jazz.app.json"), "utf8")).toBe(generated);
+  });
+});

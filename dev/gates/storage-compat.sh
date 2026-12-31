@@ -34,6 +34,9 @@ dev/t -p jazz-server --exact server::encryption_settings_corpus::pinned_loosened
 # A store from before the commit seq row (jazz#6367) is scanned until its
 # first write records the row; later opens read the row and scan nothing.
 dev/t --test integration --exact storage_corpus::pinned_server_corpus_gains_its_commit_seq_row_on_first_write
+# Its withheld markers predate positions: opening, reading and ticking it
+# leaves `_jazz_withheld` without `at`, and its marker still hides its row.
+dev/t --test integration --exact storage_corpus::reading_the_pinned_client_store_leaves_its_withheld_markers_unpositioned
 # Its enum column holds each store's own tags, read back as names.
 dev/t --test integration --exact storage_corpus::pinned_corpus_stores_enum_tags
 # Damage is reported as a storage error, never read as rows.

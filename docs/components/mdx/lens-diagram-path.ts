@@ -3,7 +3,7 @@
 // it consumes engine-measured Anchors (natural coords), no DOM, so it inherits
 // the engine's offset-based measurement + scale-to-fit for free.
 
-import { type Anchors, DEFAULT_CORNER_RADIUS, loopRoundedBox, PATH_INSET } from "./diagram";
+import { type Anchors, loopRoundedBox, PATH_INSET } from "./diagram";
 
 export type Version = 1 | 2 | 3;
 export type Direction = "forward" | "backward" | "na";
@@ -115,5 +115,3 @@ export function buildPath(args: {
   }
   return path;
 }
-
-export { DEFAULT_CORNER_RADIUS };

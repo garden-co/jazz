@@ -655,6 +655,12 @@ impl WireTransport for WebSocketTransport {
     fn features_known(&self) -> bool {
         true
     }
+
+    /// The pump dropped its end of the outbound queue: it stopped, whether
+    /// or not the terminal future has been observed yet.
+    fn is_closed(&self) -> bool {
+        self.outbound.sender.is_closed()
+    }
 }
 
 #[derive(serde::Serialize)]

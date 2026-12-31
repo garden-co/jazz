@@ -48,3 +48,14 @@ test("encrypted foreground commands and replies use the Rust ABI 7 bytes", () =>
   });
   expect(() => decodeNativeForegroundResponse(bytes(35, 2))).toThrow();
 });
+
+test("a read of the past decodes its answered position, rows and left-out rows", () => {
+  const bytes = (...values: number[]) => Uint8Array.of(...values);
+  // The Rust ABI test pins these bytes (`a_read_of_the_past_names_...`).
+  expect(decodeNativeForegroundResponse(bytes(40, 0xac, 0x02, 2, 9, 8, 2, 91, 93))).toEqual({
+    type: "rows",
+    rows: bytes(9, 8),
+    answeredAt: 300,
+  });
+  expect(() => decodeNativeForegroundResponse(bytes(40, 0xac))).toThrow();
+});

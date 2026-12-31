@@ -12,11 +12,9 @@ import {
   type DeploymentBody,
   type DeploymentResponse,
 } from "./catalogue-api.js";
-import { shortSchemaHash } from "./schema-utils.js";
 import { fetchMigrationGraph } from "./migration-graph.js";
 import { isPermissionsFile, loadBackendAppFor, type PermissionsFile } from "./codegen-napi.js";
 
-export { shortSchemaHash };
 export type { SchemaSourceInput };
 
 export interface CatalogueServerOptions {
@@ -56,7 +54,7 @@ export interface LoadedDeployment {
 
 /**
  * Publish a deployment the Rust loader built (`loadBackendApp`), without the
- * schema versions and migrations the server already stores. Isomorphic: a
+ * schema versions and most migrations the server already stores. Isomorphic: a
  * browser test publishes what a Node command loaded.
  */
 export async function publishLoadedDeployment(
@@ -74,8 +72,10 @@ export async function publishLoadedDeployment(
   const result = await publishDeployment(options.serverUrl, options, {
     ...deployment,
     schemas: deployment.schemas.filter(({ hash }) => !storedSchemas.has(hash)),
+    // One that makes a column required goes along even when the server has it:
+    // the server refuses a default other than the one clients read already.
     migrations: deployment.migrations.filter(
-      (edge) => !storedMigrations.has(`${edge.fromHash}:${edge.toHash}`),
+      (edge) => requiresColumn(edge) || !storedMigrations.has(`${edge.fromHash}:${edge.toHash}`),
     ),
     allowDroppingHistory: options.allowDroppingHistory === true,
   });
@@ -89,6 +89,13 @@ export async function publishLoadedDeployment(
     },
     warnings: [...loaded.warnings, ...permissionCoverageWarnings(deployment)],
   };
+}
+
+/** Whether a migration has an `m.require` step. */
+function requiresColumn({ forward }: DeploymentBody["migrations"][number]): boolean {
+  return (forward as { operations?: { type: string }[] }[]).some(({ operations }) =>
+    operations?.some(({ type }) => type === "require"),
+  );
 }
 
 /**
@@ -139,6 +146,3 @@ export async function deploy(options: DeployOptions): Promise<DeployResult> {
     await loadBackendAppFor(options.app, options.permissions),
   );
 }
-
-/** {@link deploy}, by the name `createJazz` and the test servers use. */
-export const deployApp = deploy;

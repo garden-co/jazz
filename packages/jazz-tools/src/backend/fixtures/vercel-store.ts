@@ -35,7 +35,7 @@ export function runCleanupsAfterEach() {
   });
 }
 
-export const SIGNING_KEY = "synthetic-vercel-oidc-signing-key-0123456789";
+const SIGNING_KEY = "synthetic-vercel-oidc-signing-key-0123456789";
 export const AUDIENCE = "https://vercel.com/garden-co";
 export const SUBJECT = "owner:garden-co:project:app:environment:production";
 

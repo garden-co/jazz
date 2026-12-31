@@ -82,7 +82,8 @@ pub fn prepare_catalogue_change(
             "deployment cannot omit a runtime schema: the store already holds schema {}, which the \
              app's migrations don't include. The app ships no migration from it, as with \
              `defineApp(schema, {{ migrations: \"none\" }})` or a migrations/index.ts that misses \
-             it. Snapshot that version and migrate from it: `npx jazz-tools migrations create` \
+             it. If its files were deleted from migrations/, restore them from version control. \
+             Otherwise snapshot that version and migrate from it: `npx jazz-tools migrations create` \
              (see https://jazz.tools/docs/schemas/migrations)",
             stored_hash(omitted)
         ));
@@ -176,9 +177,28 @@ pub fn prepare_catalogue_change(
         if admitted.contains(&id) {
             for (source, lens) in &incoming[&id] {
                 let Some(stored) = known.get(&(*source, id)) else {
+                    let target = stored_hash(&id);
+                    let migrations = known
+                        .keys()
+                        .filter(|(_, to)| *to == id)
+                        .map(|(from, _)| format!("{}-{target}", stored_hash(from)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let other = versions
+                        .iter()
+                        .find(|schema| schema.version_id() == *source)
+                        .map(|schema| SchemaHash::compute(schema.public_schema()).to_string())
+                        .map_or_else(|| stored_hash(source), |hash| hash[..12].to_owned());
                     return Err(format!(
-                        "schema {} is already published with different predecessors; publish a new convergent target",
-                        SchemaHash::compute(schema.public_schema())
+                        "schema {target} is already published with different predecessors: this \
+                         store has the migration {migrations}, and the app has {other}-{target}. \
+                         A store takes no second migration into a version it has, and a newer \
+                         version doesn't change that. If the file in migrations/ whose name ends \
+                         with {migrations} was deleted, restore it and every other file deleted from \
+                         migrations/ and its snapshots from version control. Only if \
+                         {other}-{target} was never deployed to another store, remove the one that \
+                         ends with {other}-{target}. If it was, keep it for that store, and deploy \
+                         to this one from a branch without it"
                     ));
                 };
                 if !stored.contains(lens) {

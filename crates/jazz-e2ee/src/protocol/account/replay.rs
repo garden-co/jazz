@@ -1164,6 +1164,16 @@ impl Run<'_, '_> {
         let Some(device_keys) = self.keys.get(&approval.device_id) else {
             return Ok(false);
         };
+        // Only keys accepted at or before the approval count for it, so a
+        // later read decides it as every read since its position has.
+        let published = self.view.keys.iter().any(|keys| {
+            keys.position <= candidate.position
+                && keys.row.device_id == approval.device_id
+                && keys.row.validate().is_ok()
+        });
+        if !published {
+            return Ok(false);
+        }
         let Ok(bytes) = approval.signed_bytes(&self.replay.application, device_keys) else {
             return Ok(false);
         };

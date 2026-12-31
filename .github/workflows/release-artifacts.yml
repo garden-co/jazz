@@ -30,14 +30,15 @@ name: Release artifacts
 # versions reach the tarballs and the Kotlin jar. So only a run on the Version
 # Packages head (changeset-release/release, dispatched by
 # changesets-release-pr.yml, since GITHUB_TOKEN pushes trigger nothing), or
-# on a commit with the same tree, carries what a release ships. Runs on main
-# and release keep the build caches warm and catch packaging breakage after
-# merge. Consumers find a run by commit (head_sha) or by tree
+# on a commit with the same tree, carries what a release ships. Runs on release
+# catch packaging breakage after merge; nightly-tests.yml calls this on main
+# once a day, which also keeps the build caches warm. A push to release starts
+# none itself: changesets-release-pr.yml dispatches this on the Version Packages
+# head, or on release when the push leads to no version pull request, so the same
+# code is built once. Consumers find a run by commit (head_sha) or by tree
 # (manifest.json `tree`, the way publish matches the release merge commit to
 # the Version Packages head).
 on:
-  push:
-    branches: [main, release]
   workflow_dispatch:
     inputs:
       ref:
@@ -57,12 +58,6 @@ on:
 
 permissions:
   contents: read
-
-concurrency:
-  # A newer main commit supersedes an older one's build; release builds and
-  # dispatched builds always finish.
-  group: release-artifacts-${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || format('{0}-{1}', inputs.ref || github.ref, github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 env:
   # Fail closed: only main, release and merge-group/** restore caches an
@@ -252,6 +247,41 @@ jobs:
           path: release-npm
       - name: Budget a jazz-tools/backend function (linux-x64)
         run: node dev/artifacts/verify-backend-function-size.mjs release-npm "${VERSION}"
+
+  # A minimal Cloudflare Worker running an app with jazzWorker, bundled from the
+  # uploaded release-npm tarballs by wrangler (a dry run, without a login), must
+  # stay under budget (40 MiB; Cloudflare refuses 64 MiB on every plan).
+  # Beside the manifest, like backend-function-size above.
+  worker-bundle-size:
+    name: Budget a Cloudflare Worker
+    needs: [resolve, packages]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          sparse-checkout: |
+            dev/artifacts
+            .nvmrc
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version-file: .nvmrc
+          # npm installs fresh; nothing restores a cache off a trusted ref.
+          package-manager-cache: ${{ env.JAZZ_TRUSTED_CACHE == 'true' }}
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        timeout-minutes: 8
+        with:
+          name: release-npm
+          path: release-npm
+      - name: Budget a Cloudflare Worker
+        run: node dev/artifacts/verify-worker-bundle-size.mjs release-npm "${VERSION}"
 
   # Collects the release-* artifacts, writes manifest.json and, for release
   # runs, attests every file's build provenance.

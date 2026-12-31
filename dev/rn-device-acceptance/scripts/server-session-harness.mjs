@@ -282,7 +282,7 @@ function isPort(value) {
 }
 
 /** Start the app's backend in front of Core and wait for its listening port. */
-export async function startDeviceBackend({
+async function startDeviceBackend({
   coreUrl,
   appId,
   adminSecret,

@@ -116,30 +116,6 @@ export function npmAnswer(out) {
     .join(" | ");
 }
 
-/**
- * After publishing: whether npm serves each version. Polls for up to
- * `minutes`; a version npm accepted but doesn't serve is most likely staged,
- * waiting for a maintainer's approval on npmjs.com.
- */
-async function servedOrWarn(specs, minutes) {
-  const deadline = Date.now() + minutes * 60_000;
-  let missing = [...specs];
-  while (missing.length > 0 && Date.now() < deadline) {
-    const still = [];
-    for (const spec of missing) {
-      const view = await run("npm", ["view", spec, "version", "--prefer-online"]);
-      if (view.status !== 0) still.push(spec);
-    }
-    missing = still;
-    if (missing.length > 0) await new Promise((r) => setTimeout(r, 20_000));
-  }
-  for (const spec of missing)
-    console.log(
-      `::warning::npm accepted ${spec} but doesn't serve it after ${minutes} min: most likely staged, waiting for approval on npmjs.com (its trusted publisher may lack direct publishing).`,
-    );
-  return missing;
-}
-
 async function publishOne(pkg, dryRun) {
   const started = Date.now();
   const spec = `${pkg.name}@${pkg.version}`;
@@ -209,7 +185,8 @@ async function main() {
       ...manifest.optionalDependencies,
       ...manifest.peerDependencies,
     });
-    return { name: manifest.name, version: manifest.version, tarball, deps };
+    const integrity = `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`;
+    return { name: manifest.name, version: manifest.version, tarball, deps, integrity };
   });
   const names = new Set(packages.map((p) => p.name));
   for (const name of REQUIRED) if (!names.has(name)) throw new Error(`no tarball for ${name}`);
@@ -236,11 +213,15 @@ async function main() {
   }
   const total = Math.round((Date.now() - started) / 1000);
   console.log(`npm: ${rows.length} packages in ${total}s${dryRun ? " (dry run)" : ""}`);
-  if (!dryRun) {
-    const published = rows.filter((r) => r.result !== "already on npm").map((r) => r.spec);
-    const unserved = new Set(await servedOrWarn(published, 5));
-    for (const r of rows) if (unserved.has(r.spec)) r.result += "; NOT SERVED after 5 min";
-  }
+  // Every package, also those already on npm, for the next job: it waits until
+  // npm serves exactly these files (await-npm.mjs).
+  if (process.env.GITHUB_OUTPUT)
+    appendFileSync(
+      process.env.GITHUB_OUTPUT,
+      `packages=${JSON.stringify(
+        packages.map(({ name, version: v, integrity }) => ({ spec: `${name}@${v}`, integrity })),
+      )}\n`,
+    );
   if (process.env.GITHUB_STEP_SUMMARY) {
     const lines = [
       `### npm${dryRun ? " (dry run)" : ""}: ${total}s`,

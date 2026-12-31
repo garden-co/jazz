@@ -21,7 +21,7 @@ use jazz::db::{
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::large_values::INLINE_VALUE_MAX_BYTES;
-use jazz::query::{Query, col, eq, lit};
+use jazz::query::{ArraySubquery, Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
@@ -548,6 +548,80 @@ fn a_subscription_over_a_moved_latest_only_table_resumes_fresh() {
     assert_eq!(refused(), 0, "the resume is not refused");
 }
 
+/// Bob's device watches a doc with its rows, and one of three changes while
+/// he is away. Coming back, he is sent the changed one of `notes`, but every
+/// row of `presence`: which of them his device holds would have to be read as
+/// of when he left, versions the table may have dropped, so the authority
+/// opens the read fresh.
+#[test]
+fn a_read_that_includes_latest_only_rows_is_answered_whole() {
+    let member = |name: &str| {
+        TableSchemaBuilder::new(name)
+            .column("cursor", ColumnType::Text)
+            .fk_column("doc", "docs")
+            .policies(allow_all_policies())
+    };
+    let docs = TableSchemaBuilder::new("docs").column("title", ColumnType::Text);
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(docs.policies(allow_all_policies()))
+            .table(member("presence").latest_only())
+            .table(member("notes"))
+            .build(),
+    );
+    let sent = |table: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let server = open_with(9, &dir.path().join("server.sqlite"), schema.clone());
+        block_on(server.set_authority()).unwrap();
+        let bob = open_with(2, &dir.path().join("bob.sqlite"), schema.clone());
+        let put = |table: &str, id: u8, cells: &[(&str, Value)]| {
+            let cells = cells.iter().map(|(k, v)| ((*k).to_owned(), v.clone()));
+            let options = InsertOptions {
+                row_id: Some(row(id)),
+                ..Default::default()
+            };
+            block_on(server.insert(table, cells.collect(), options)).unwrap();
+        };
+        put("docs", 1, &[("title", Value::String("plan".into()))]);
+        for id in 2..5 {
+            let cursor = Value::String("0".into());
+            put(
+                table,
+                id,
+                &[("cursor", cursor), ("doc", Value::Uuid(row(1).0))],
+            );
+        }
+        let docs =
+            Query::from("docs").array_subquery(ArraySubquery::new("rows", table, "doc", "id"));
+        let prepared = bob.prepare_query(&docs).unwrap();
+        let upstream = link(&bob, &server);
+        let _live = block_on(bob.subscribe(&prepared, ReadOpts::default())).unwrap();
+        pump(&server, &[&bob]);
+
+        assert!(bob.detach_connection(&upstream));
+        let moved = BTreeMap::from([("cursor".to_owned(), Value::String("1".into()))]);
+        block_on(server.update(table, row(3), moved, Default::default())).unwrap();
+        let (_upstream, down) = lossy_link(&bob, &server);
+        let mut sent = BTreeSet::new();
+        for _ in 0..6 {
+            block_on(bob.tick()).unwrap();
+            block_on(server.tick()).unwrap();
+            for message in down.borrow().iter() {
+                if let SyncMessage::Rows { images, .. } = message {
+                    let of_table = images.iter().filter(|image| image.table == table);
+                    sent.extend(of_table.map(|image| image.id));
+                }
+            }
+        }
+        sent
+    };
+    assert_eq!(sent("notes"), BTreeSet::from([[3; 16]]));
+    assert_eq!(
+        sent("presence"),
+        BTreeSet::from([[2; 16], [3; 16], [4; 16]])
+    );
+}
+
 /// Accepted commits node `node` uploaded that the authority at `path`
 /// still keeps a dedupe entry for.
 fn transactions_of(path: &Path, node: u8) -> i64 {
@@ -978,4 +1052,62 @@ fn latest_only_pruning_preserves_a_cross_shard_decision() {
         server.shard().resolution(part).unwrap(),
         Some(Resolution::Committed(held))
     );
+}
+
+/// A version whose admission failed leaves no trace in what the store
+/// refuses, even once another version is admitted in its place: `notes`
+/// keeps taking values over the inline limit though the failed version
+/// declared it latest-only.
+#[test]
+fn a_failed_admission_does_not_make_a_table_latest_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = authority_at(&dir.path().join("authority.sqlite"));
+    let big = "x".repeat(INLINE_VALUE_MAX_BYTES + 1);
+    let write = async |db: &Db, id: u8| {
+        let options = InsertOptions {
+            row_id: Some(row(id)),
+            ..Default::default()
+        };
+        db.insert("notes", cells("a", &big), options).await
+    };
+    let version = |latest_only: bool, extra: &str| {
+        let notes = TableSchemaBuilder::new("notes")
+            .column("doc", ColumnType::Text)
+            .column("cursor", ColumnType::Text)
+            .policies(allow_all_policies());
+        let notes = if latest_only {
+            notes.latest_only()
+        } else {
+            notes
+        };
+        let presence = TableSchemaBuilder::new("presence")
+            .column("doc", ColumnType::Text)
+            .column("cursor", ColumnType::Text)
+            .policies(allow_all_policies())
+            .latest_only();
+        let extra = TableSchemaBuilder::new(extra)
+            .column("doc", ColumnType::Text)
+            .policies(allow_all_policies());
+        let schema = SchemaBuilder::new()
+            .table(presence)
+            .table(notes)
+            .table(extra);
+        compile_schema(&schema.build())
+    };
+    let change = |schema: JazzSchema| jazz::catalogue::CatalogueChange {
+        admit: vec![(schema, Vec::new())],
+        ..Default::default()
+    };
+    block_on(write(&db, 1)).expect("a full-history table chunks it");
+    let failed =
+        block_on(
+            db.apply_catalogue_checked(change(version(true, "one")), &[], async |db| {
+                let refused = write(db, 2).await.expect_err("latest-only now");
+                assert!(refused.message.contains("latest-only table"), "{refused:?}");
+                Err(refused)
+            }),
+        );
+    failed.expect_err("the check fails the change");
+    block_on(db.apply_catalogue(change(version(false, "two")))).unwrap();
+    block_on(write(&db, 3)).expect("no version makes `notes` latest-only");
 }

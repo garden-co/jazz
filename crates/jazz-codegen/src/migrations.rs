@@ -22,11 +22,14 @@ use crate::{CodegenError, Lang};
 pub struct Created {
     /// The new `jazz.app.json` text (the input, unchanged, if nothing changed).
     pub app: String,
-    /// Whether a version and migration were added.
+    /// Whether a version and migration were added. Without one, `app` may
+    /// still differ: an encrypted app moved to newer system policies.
     pub changed: bool,
     /// JSON paths of the TODOs the author must resolve, in file order.
     pub todos: Vec<String>,
-    /// Why nothing was written, when it isn't simply that nothing changed.
+    /// Why nothing was written, when it isn't simply that nothing changed;
+    /// after a write, that it moved the app to newer system tables or
+    /// system policies.
     pub note: Option<String>,
 }
 
@@ -47,10 +50,30 @@ pub fn create(
         todos: Vec::new(),
         note: None,
     };
+    // Every `migrations create` moves an app with Jazz's system tables to the
+    // newest system policies, whatever else it writes: when it writes no
+    // version, by the file's `encryption.systemPolicies` alone.
+    let policies_only = |app: &App, note: Option<String>| -> Result<Created, CodegenError> {
+        let moved = move_policies_only(text, has_system_tables(app))?;
+        let (app, moved_note) = match moved {
+            Some((app, moved_note)) => (app, Some(moved_note)),
+            None => (text.to_string(), None),
+        };
+        let note = match (note, moved_note) {
+            (Some(note), Some(moved)) => Some(format!("{note}\n{moved}")),
+            (note, moved) => note.or(moved),
+        };
+        Ok(Created {
+            app,
+            changed: false,
+            todos: Vec::new(),
+            note,
+        })
+    };
     let Some(bindings) = bindings else {
         // No bindings: the app has no earlier version yet.
-        App::load(app_json).map_err(CodegenError::from_artifact)?;
-        return Ok(unchanged());
+        let app = App::load(app_json).map_err(CodegenError::from_artifact)?;
+        return policies_only(&app, None);
     };
     let recorded = bindings::read(lang, bindings)?;
     // The file as it is: when it already holds the bindings' version,
@@ -59,10 +82,40 @@ pub fn create(
     // retargets it until the version it was written for is named below.
     // Read the edited `tables` alone, then. Either way, no version the
     // bindings were generated from may change its encryption declarations.
+    // An encrypted app whose bindings are current moves to the newest
+    // system tables and system policies even with `tables` unchanged: newer
+    // tables need a version and a migration with no steps of the app's own,
+    // newer policies only the file's `encryption.systemPolicies`.
+    let mut moving_tables = false;
     let loaded = match App::load(app_json) {
         Ok(app) => {
             if bindings::check_recorded_version(&app.compiled, &recorded)? {
-                return Ok(unchanged());
+                if app.compiled.current != recorded.current {
+                    return policies_only(&app, None);
+                }
+                let (_, fragment) =
+                    artifact::migration_target_schema(app_json, &recorded.current_schema)
+                        .map_err(CodegenError::from_artifact)?;
+                let Some(tables) = fragment else {
+                    return Ok(unchanged());
+                };
+                let mut root = artifact::json::parse(app_json).map_err(CodegenError::new)?;
+                let Json::Object(top) = &mut root else {
+                    unreachable!("loaded above")
+                };
+                if tables as u64 > number(top, "systemTablesVersion").unwrap_or(1) {
+                    moving_tables = true;
+                } else {
+                    let Some(note) = move_to_newest(top, Some(tables))? else {
+                        return Ok(unchanged());
+                    };
+                    return Ok(Created {
+                        app: artifact::json::print(&root),
+                        changed: false,
+                        todos: Vec::new(),
+                        note: Some(note),
+                    });
+                }
             }
             Ok(app)
         }
@@ -90,17 +143,17 @@ pub fn create(
     let to = &to;
     // Single-column indexes change the hash, not the version or the rows
     // (#5494): there is nothing to migrate, as `bindings::staleness` says.
-    if bindings::differs_only_in_indexes(from, to) {
+    if !moving_tables && !bindings::needs_new_version(from, to) {
         // No migration will repair an invalid file. Once it loads, check the
         // declarations against the version whose rows it will keep.
         let app = loaded.map_err(CodegenError::from_artifact)?;
         bindings::check_index_transition(&recorded, to, app.compiled.current_entries())?;
-        return Ok(Created {
-            note: Some(
+        return policies_only(
+            &app,
+            Some(
                 "only single-column indexes changed: no migration needed; run `npx jazz-tools generate`".into(),
             ),
-            ..unchanged()
-        });
+        );
     }
     let version = SchemaHash::compute(from).to_string()[..12].to_string();
 
@@ -108,12 +161,7 @@ pub fn create(
     let Json::Object(top) = &mut root else {
         unreachable!("read above")
     };
-    if let Some(version) = fragment.filter(|version| *version > 1) {
-        *entry(top, "systemTablesVersion", || Json::Null, "tables") =
-            Json::Number(version.to_string());
-    } else {
-        top.retain(|(key, _)| key != "systemTablesVersion");
-    }
+    let moved = move_to_newest(top, fragment)?;
     let history = entry(top, "history", || Json::Object(Vec::new()), "tables");
     let Json::Object(versions) = history else {
         unreachable!("read above")
@@ -130,19 +178,23 @@ pub fn create(
     let history_version = artifact::declared_history_version(from, &recorded.encryption)
         .map_err(CodegenError::from_artifact)?;
     versions.push((version.clone(), history_version));
-    // Every migration written without `to` was written for the bindings'
-    // version, which is in `history` now: name it, so the edited `tables`
-    // don't become its target.
+    // Every migration written without `to`, or without `from` (to a version
+    // the app went back from), was written for the bindings' version, which is
+    // in `history` now: name it, so the edited `tables` don't take its place.
     if let Some((_, Json::Array(items))) = top.iter_mut().find(|(k, _)| k == "migrations") {
         for item in items {
-            if let Json::Object(fields) = item
-                && !fields.iter().any(|(k, _)| k == "to")
-            {
-                let at = fields
-                    .iter()
-                    .position(|(k, _)| k == "from")
-                    .map_or(fields.len(), |i| i + 1);
-                fields.insert(at, ("to".to_string(), Json::string(&version)));
+            let Json::Object(fields) = item else { continue };
+            let at =
+                |fields: &[(String, Json)], key: &str| fields.iter().position(|(k, _)| k == key);
+            match (at(fields, "from"), at(fields, "to")) {
+                (from, None) => {
+                    let at = from.map_or(fields.len(), |i| i + 1);
+                    fields.insert(at, ("to".to_string(), Json::string(&version)));
+                }
+                (None, Some(to)) => {
+                    fields.insert(to, ("from".to_string(), Json::string(&version)));
+                }
+                _ => {}
             }
         }
     }
@@ -186,8 +238,95 @@ pub fn create(
         app: out,
         changed: true,
         todos,
-        note: None,
+        note: moved,
     })
+}
+
+/// Whether `app`'s current version has Jazz's system tables: an encrypted
+/// app, whose system policies a `migrations create` moves.
+fn has_system_tables(app: &App) -> bool {
+    app.compiled
+        .current_schema()
+        .iter()
+        .any(|(name, _)| artifact::system_tables::is_system_table(name.as_str()))
+}
+
+/// `text` with an app that has Jazz's system tables moved to the newest
+/// system policies, keeping its system tables version (a newer one needs a
+/// version and a migration), and the note saying so; `None` when nothing
+/// moved.
+fn move_policies_only(
+    text: &str,
+    system_tables: bool,
+) -> Result<Option<(String, String)>, CodegenError> {
+    if !system_tables {
+        return Ok(None);
+    }
+    let mut root = artifact::json::parse(text.as_bytes()).map_err(CodegenError::new)?;
+    let Json::Object(top) = &mut root else {
+        return Err(CodegenError::new(format!(
+            "{}: must be a JSON object",
+            artifact::APP_FILE
+        )));
+    };
+    let tables = usize::try_from(number(top, "systemTablesVersion").unwrap_or(1))
+        .map_err(|_| CodegenError::new("systemTablesVersion is out of range"))?;
+    Ok(move_to_newest(top, Some(tables))?.map(|note| (artifact::json::print(&root), note)))
+}
+
+/// `top[key]` as a whole number, when it is one.
+fn number(top: &[(String, Json)], key: &str) -> Option<u64> {
+    match top.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
+        Some(Json::Number(number)) => number.parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Sets the app file's `systemTablesVersion` to `fragment` (left out at the
+/// first, or for an app without Jazz's system tables), and moves an
+/// encrypted app to the newest system policies. An encrypted app moves
+/// here, and only here: `generate` never moves it. Says so when it moved.
+fn move_to_newest(
+    top: &mut Vec<(String, Json)>,
+    fragment: Option<usize>,
+) -> Result<Option<String>, CodegenError> {
+    let tables_before = number(top, "systemTablesVersion").unwrap_or(1);
+    if let Some(version) = fragment.filter(|version| *version > 1) {
+        *entry(top, "systemTablesVersion", || Json::Null, "tables") =
+            Json::Number(version.to_string());
+    } else {
+        top.retain(|(key, _)| key != "systemTablesVersion");
+    }
+    let Some(tables) = fragment else {
+        return Ok(None);
+    };
+    let policies = artifact::system_tables::latest_system_policies();
+    let settings = entry(top, "encryption", || Json::Object(Vec::new()), "transforms");
+    let Json::Object(fields) = settings else {
+        return Err(CodegenError::new(format!(
+            "{}: `encryption` must be an object",
+            artifact::APP_FILE
+        )));
+    };
+    let policies_before = number(fields, "systemPolicies").unwrap_or(1);
+    fields.retain(|(key, _)| key != "systemPolicies");
+    if policies > 1 {
+        fields.push((
+            "systemPolicies".to_string(),
+            Json::Number(policies.to_string()),
+        ));
+    }
+    if fields.is_empty() {
+        top.retain(|(key, _)| key != "encryption");
+    }
+    Ok(
+        (tables as u64 > tables_before || u64::from(policies) > policies_before).then(|| {
+            format!(
+                "moved the app to Jazz's system tables version {tables} and system policies \
+                 version {policies}"
+            )
+        }),
+    )
 }
 
 /// `schema` without Jazz's system tables.
@@ -286,8 +425,9 @@ fn enum_change(from: &ColumnType, to: &ColumnType) -> Option<(Vec<String>, bool)
     }
 }
 
-/// Refuse what no migration step does: changing a kept column's type or
-/// optionality (an enum may gain variants at the end).
+/// Refuse what no migration step does: changing a kept column's type (an
+/// enum may gain variants at the end), making it optional, or making one that
+/// isn't plain required.
 fn refuse_shared_column_changes(
     table: &str,
     from: &TableSchema,
@@ -349,19 +489,17 @@ fn refuse_shared_column_changes(
                 to.as_str()
             )));
         }
-        if source.nullable != column.nullable {
+        if column.nullable && !source.nullable {
             return Err(CodegenError::unsupported(format!(
-                "Changing column `{name}` from {} to {} is not supported yet. {KEEP_VALUES_ADVICE}",
-                if source.nullable {
-                    "optional"
-                } else {
-                    "required"
-                },
-                if column.nullable {
-                    "optional"
-                } else {
-                    "required"
-                },
+                "Changing column `{name}` from required to optional is not supported yet. {KEEP_VALUES_ADVICE}"
+            )));
+        }
+        if source.nullable
+            && !column.nullable
+            && let Some(kind) = fixed_optionality(from, source).or(fixed_optionality(to, column))
+        {
+            return Err(CodegenError::unsupported(format!(
+                "Changing column `{name}` from optional to required is not supported: {kind}."
             )));
         }
         if source.column_type == column.column_type
@@ -402,6 +540,18 @@ fn refuse_shared_column_changes(
         )));
     }
     Ok(())
+}
+
+/// Why `column` can't be made required, if it can't: only a plain column's
+/// null can be read as a default.
+fn fixed_optionality(table: &TableSchema, column: &ColumnDescriptor) -> Option<&'static str> {
+    if table.branch_by.contains(&column.name) {
+        Some("a row's branch columns decide which branch it belongs to")
+    } else if column.merge_strategy.is_some() {
+        Some("its values merge, and a null does not merge as a default would")
+    } else {
+        None
+    }
 }
 
 fn same_shape(a: &ColumnDescriptor, b: &ColumnDescriptor) -> bool {
@@ -457,7 +607,8 @@ pub struct AddedVariants {
 }
 
 /// One column's step. `column` names it in the new schema (`Add`,
-/// `MaybeRenamed`) or the old one (`Drop`, `MaybeRenamedAway`).
+/// `MaybeRenamed`), in both (`Require`) or the old one (`Drop`,
+/// `MaybeRenamedAway`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[serde(tag = "step", rename_all = "camelCase")]
 pub enum ColumnStep {
@@ -481,6 +632,10 @@ pub enum ColumnStep {
     },
     /// A removed column an added one may have been renamed from.
     MaybeRenamedAway { column: String },
+    /// Make an optional column required; its nulls read as a default.
+    /// `needs_default`: the column declares none.
+    #[serde(rename_all = "camelCase")]
+    Require { column: String, needs_default: bool },
 }
 
 /// The steps for a table both versions have.
@@ -553,6 +708,16 @@ fn table_diff(
         });
     }
     steps.extend(maybe_renamed_away);
+    for column in &to.columns.columns {
+        let was_optional = (from.columns.columns.iter())
+            .any(|source| source.name == column.name && source.nullable);
+        if was_optional && !column.nullable {
+            steps.push(ColumnStep::Require {
+                column: column.name_str().to_string(),
+                needs_default: column.default.is_none(),
+            });
+        }
+    }
 
     // Kept columns gaining enum variants need no step: their rows pass
     // unchanged.
@@ -667,6 +832,31 @@ fn table_steps_json(
                     ]),
                 )
             }
+            ColumnStep::Require {
+                column: name,
+                needs_default,
+            } => {
+                let column = column(to, name);
+                let default = if *needs_default && let Some(table) = &column.references {
+                    todo(format!(
+                        "column `{name}` becomes required and needs the id of the `{}` row its nulls point to from now on, which must exist wherever the app runs; replace this with it.",
+                        table.as_str()
+                    ))
+                } else if *needs_default {
+                    todo(format!(
+                        "column `{name}` becomes required and needs the value its nulls read as from now on; replace this with it."
+                    ))
+                } else {
+                    default_of(&column)?
+                };
+                (
+                    name.clone(),
+                    Json::Object(vec![
+                        ("require".into(), type_spec(&column.column_type)?),
+                        ("default".into(), default),
+                    ]),
+                )
+            }
             ColumnStep::Drop {
                 column: name,
                 needs_backwards_default,
@@ -740,6 +930,9 @@ fn unchanged_rows_changes(from: &TableSchema, to: &TableSchema) -> Vec<&'static 
     if from.history != to.history {
         changes.push("history retention");
     }
+    if from.sharding != to.sharding {
+        changes.push("sharding");
+    }
     if from.branch_by != to.branch_by {
         changes.push("branchBy");
     }
@@ -766,8 +959,8 @@ fn unchanged_rows_changes(from: &TableSchema, to: &TableSchema) -> Vec<&'static 
 }
 
 /// What the migration from `from` to `to` does; see [`Diff`]. Refuses
-/// what no migration step does (a kept column's type or optionality
-/// changing, its reference moving to another table).
+/// what no migration step does (a kept column's type
+/// changing, or becoming optional, its reference moving to another table).
 pub fn diff_steps(from: &Schema, to: &Schema) -> Result<Diff, CodegenError> {
     let names = |schema: &Schema| -> Vec<String> {
         schema.keys().map(|t| t.as_str().to_string()).collect()
@@ -867,7 +1060,7 @@ pub fn check_encryption_migration(from_json: &[u8], to_json: &[u8]) -> Result<()
     if from.current_hash() == to.current_hash() {
         return encryption::check_redeclaration(old, &before, &after).map_err(refusal);
     }
-    if bindings::differs_only_in_indexes(old, new) {
+    if !bindings::needs_new_version(old, new) {
         return encryption::check_index_transition((old, &before), &after).map_err(refusal);
     }
 

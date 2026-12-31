@@ -116,6 +116,34 @@ export abstract class ConnectionManager {
 
   abstract start(): Promise<void>;
 
+  /** The schema {@link openStoredWrites} opened the store with. */
+  private storedSchema?: WasmSchema;
+
+  /**
+   * Open now a store that may hold writes an earlier run couldn't upload. If
+   * it can't be opened, this doesn't throw: the app keeps its session, so its
+   * user can still sign out. Each use of the Db and each wait for its writes
+   * tries again, and throws what is wrong.
+   */
+  openStoredWrites(schema: WasmSchema): void {
+    this.storedSchema = schema;
+    try {
+      this.getClient(schema);
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  /** Whether the store that may hold unsent writes couldn't be opened so far. */
+  storeUnopened(): boolean {
+    return this.storedSchema !== undefined && this.client === null;
+  }
+
+  /** Throws if the writes to wait for are in a store that can't be opened. */
+  private requireStoredWrites(): void {
+    if (this.storeUnopened()) this.getClient(this.storedSchema!);
+  }
+
   getClient(schema: WasmSchema): JazzClient {
     const { config, runtimeSource } = this.host;
     const runtimeSchema =
@@ -152,7 +180,9 @@ export abstract class ConnectionManager {
       onAuthRestored: () => this.host.clearAuthError(),
       foregroundNodeLease: this.foregroundNodeLease,
     });
-    client.onMutationError((event) => this.host.onMutationError(event));
+    // Every rejection, handled ones included: the Db decides which of its
+    // listeners asked for which.
+    client.onMutationError((event) => this.host.onMutationError(event), { includeHandled: true });
     setCredentialRenewal(client, (reason) => this.host.renewsCredential?.(reason) === true);
 
     this.client = client;
@@ -284,12 +314,17 @@ export abstract class ConnectionManager {
     signal.addEventListener("abort", cancel, { once: true });
   }
 
+  /** The client the sync status is about: this manager's own, or the one its source shares. */
+  private get statusClient(): JazzClient | null {
+    return this.client ?? this.host.runtimeSource?.sharedClient?.() ?? null;
+  }
+
   /** Whether this Db's writes reached the server; see {@link SyncStatus}. */
   syncStatus(): SyncStatus {
     const link = this.linkStatus();
     // Without a server, local commits are never uploaded, so none wait.
     if (link.state === "local-only") return syncStatus(link);
-    const runtime = this.client?.getRuntime();
+    const runtime = this.statusClient?.getRuntime();
     return syncStatus(
       link,
       runtime?.uploadStatus?.() ?? NO_UPLOADS,
@@ -303,7 +338,7 @@ export abstract class ConnectionManager {
    * report): never an empty answer for "unknown".
    */
   pendingUploadRows(table: string): readonly string[] | null {
-    return this.client?.getRuntime()?.pendingUploadRows?.(table) ?? null;
+    return this.statusClient?.getRuntime()?.pendingUploadRows?.(table) ?? null;
   }
 
   /** The upstream connection as the app sees it, including explicit disconnects. */
@@ -318,7 +353,7 @@ export abstract class ConnectionManager {
 
   /** The transport's own view, once a server is configured and not explicitly offline. */
   protected transportLinkStatus(): LinkStatus {
-    const link = this.client?.getRuntime().upstreamLinkStatus?.() ?? CONNECTING;
+    const link = this.statusClient?.getRuntime().upstreamLinkStatus?.() ?? CONNECTING;
     // A configured server whose transport has not been requested yet is
     // about to be connected by this manager, not absent.
     return link.state === "local-only" ? CONNECTING : link;
@@ -349,10 +384,11 @@ export abstract class ConnectionManager {
 
   /** Follow the current client's runtime while anyone listens. */
   private bindSyncStatus(): void {
-    if (this.syncStatusBinding || !this.client || this.syncStatusListeners.size === 0) return;
+    const client = this.statusClient;
+    if (this.syncStatusBinding || !client || this.syncStatusListeners.size === 0) return;
     const binding = new AbortController();
     this.syncStatusBinding = binding;
-    this.client.getRuntime().onSyncStatusChange?.(() => this.notifySyncStatus(), binding.signal);
+    client.getRuntime().onSyncStatusChange?.(() => this.notifySyncStatus(), binding.signal);
     // The client's arrival may already change the status (a recovered
     // pending write, a transport that is now being requested).
     this.notifySyncStatus();
@@ -370,6 +406,7 @@ export abstract class ConnectionManager {
    * good (#3923). `signal` ends the wait; the writes are unaffected.
    */
   async waitForSync(signal?: AbortSignal): Promise<void> {
+    this.requireStoredWrites();
     const runtime = this.getCurrentClient()?.getRuntime();
     if (!runtime || this.linkStatus().state === "local-only") return;
     if (!runtime.waitForPendingWrites) throw new Error("Runtime does not support waiting for sync");
@@ -422,6 +459,16 @@ export abstract class ConnectionManager {
   }
 
   abstract deleteClientStorage(): Promise<{ pendingUploads?: number } | void>;
+
+  /**
+   * Open the store without a schema if nothing used this Db yet, so that the
+   * writes it holds upload before a sign-out wipes it. The Db serves no app
+   * schema afterwards: only for one about to shut down. Returns whether the
+   * store is a worker's, which counts its writes ({@link storePendingUploads}).
+   */
+  openStoreToUpload(): boolean {
+    return false;
+  }
 
   /**
    * How many of the store's writes (every tab's, in the browser) the server
@@ -486,6 +533,7 @@ export abstract class ConnectionManager {
    * value finish first, until that signal aborts (see `Db.letStreamsFinish`).
    */
   async waitForPendingWrites(options: { inFlightStreams?: AbortSignal } = {}): Promise<void> {
+    this.requireStoredWrites();
     const runtime = this.getCurrentClient()?.getRuntime();
     if (!runtime) return;
     if (!runtime.waitForPendingWrites)

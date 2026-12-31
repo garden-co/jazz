@@ -7,7 +7,7 @@ export { app };
 export type { Todo };
 
 /** The compiled schema of ./apps/local-subscription/, for hand-built queries. */
-export const schema: WasmSchema = app.wasmSchema;
+const schema: WasmSchema = app.wasmSchema;
 
 export const todos = app.todos;
 

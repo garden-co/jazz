@@ -67,7 +67,6 @@ fn main() {
     run(&config, true);
 }
 
-#[allow(dead_code)]
 pub fn smoke() {
     run(&smoke_config(), false);
 }
@@ -736,7 +735,6 @@ fn run(config: &Config, emit: bool) {
 /// The same data and subscriptions on the authority's own `Db`, read
 /// under each user's identity: no sync, just the policy-filtered local
 /// surface.
-#[allow(dead_code)]
 pub fn db_surface_smoke() {
     let config = smoke_config();
     let mut model = Model::generate(&config);

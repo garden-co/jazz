@@ -90,6 +90,7 @@ fn schema_source(sealed: bool, branched: bool) -> Schema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: read_and_allow_all_writes(session_eq("team", &["claims", "team"])),
+            sharding: None,
             branch_by: if branched {
                 vec!["branch_id".into()]
             } else {
@@ -433,7 +434,7 @@ fn a_client_refuses_to_open_an_encrypted_text_app_on_a_link_without_the_feature(
     assert_ne!(
         all & FEATURE_ENCRYPTED_TEXT_MERGE,
         0,
-        "the gate advertises it"
+        "every build advertises it"
     );
     for (sealed, expect_open) in [(true, false), (false, true)] {
         let core = open_core(sealed);
@@ -1291,7 +1292,7 @@ fn insert_resolution(core: &Db, mut cells: BTreeMap<String, Value>) {
         MERGE_RESOLUTIONS,
         cells,
         InsertOptions {
-            identity: jazz::db::WriteIdentity::Session(resolver),
+            identity: core.session_as_bound(resolver),
             ..Default::default()
         },
     ))
@@ -1446,6 +1447,213 @@ fn a_writer_behind_a_relay_gets_its_mark_with_its_fate() {
             .unwrap(),
         Some(CellOrigin::Pending(MAIN.to_vec(), at))
     );
+}
+
+/// Two of Alice's tabs type in the sealed body offline, the second on top of
+/// the first. Their relay loses both; the first edit reaches the authority
+/// another way, and b writes over it. The new relay cannot know the first, and
+/// passes the second on as sent: the authority marks it over b's alone, and
+/// both relay and tab get that mark (jazz#6847).
+#[test]
+fn an_edit_on_one_the_relay_never_had_is_marked_all_the_same() {
+    let mut net = Net::new();
+    let b = net.join(0x52, "red");
+    let all = current_wire_features();
+    let alice = author(0x60);
+    let [first, second, lost, relay] = [0x61, 0x62, 0x63, 0x64].map(|node| {
+        let db = open_as(node, true, alice);
+        block_on(db.set_identity_claims(alice, claims("red")));
+        db
+    });
+    let link = |server: &Db, client: &Db| link_kept(server, client, alice, "red", (all, all)).2;
+    let pump = |dbs: &[&Db]| {
+        for _ in 0..12 {
+            for db in dbs.iter().chain(dbs.iter().rev()) {
+                block_on(db.tick()).unwrap();
+            }
+        }
+    };
+    let write = |tab: &Db, text: &str| {
+        let cells = BTreeMap::from([("body".to_owned(), Value::Bytes(seal(text)))]);
+        block_on(tab.update("docs", doc(), cells, UpdateOptions::default())).unwrap();
+    };
+    for tab in [&first, &second] {
+        block_on(tab.set_non_durable_client());
+    }
+    for db in [&first, &second, &lost, &relay] {
+        block_on(db.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    }
+    let _subs = [&first, &second].map(subscribe_doc);
+    let up = link(&net.core, &lost);
+    let links = [&first, &second].map(|tab| link(&lost, tab));
+    pump(&[&first, &second, &lost, &net.core]);
+    assert!(lost.detach_connection(&up));
+    block_on(lost.set_remote_link_hint(jazz::db::RemoteLinkHint::Failed));
+    write(&first, "from first");
+    pump(&[&first, &lost, &second]);
+    write(&second, "from first and second");
+    pump(&[&second, &lost]);
+    for (tab, link) in [&first, &second].into_iter().zip(&links) {
+        assert!(tab.detach_connection(link));
+    }
+
+    let direct = link(&net.core, &first);
+    pump(&[&first, &net.core]);
+    assert!(first.detach_connection(&direct));
+    let built_on = latest_seq(&net.core);
+    net.sync();
+    net.write_body(b, "from first and b");
+    net.sync();
+    assert!(net.marks().is_empty(), "b had seen the first");
+
+    relay.set_base_wait_for_test(std::time::Duration::ZERO);
+    let _up = link(&net.core, &relay);
+    let _link = link(&relay, &second);
+    second.track_upstream_rejections();
+    pump(&[&second, &relay, &net.core]);
+    assert!(second.take_upstream_rejections().is_empty());
+    assert_eq!(second.pending_upload_count(), 0);
+    let marks = net.marks();
+    assert_eq!(marks.len(), 1, "marked once");
+    assert!(marks[0] > built_on + 1);
+    for db in [&net.core, &relay, &second] {
+        let query = db.prepare_query(&Query::from("docs")).unwrap();
+        let rows = block_on(db.all(&query, ReadOpts::default())).unwrap();
+        let sent = Value::Bytes(seal("from first and second"));
+        assert_eq!(rows[0].cell("body"), Some(sent));
+    }
+    assert_eq!(
+        second
+            .received_origin_for_test("docs", doc(), MAIN, "body", marks[0])
+            .unwrap(),
+        Some(CellOrigin::Pending(MAIN.to_vec(), marks[0]))
+    );
+}
+
+/// Alice edits the sealed body and the plain title offline, and comes back
+/// through a relay that lacks the doc: the relay passes the edit on as she
+/// sent it, so the authority marks it over b's and she gets that mark, as
+/// through a relay that holds the doc (jazz#6847).
+#[test]
+fn an_offline_edit_through_a_relay_that_lacks_the_doc_is_marked_all_the_same() {
+    for relay_holds in [true, false] {
+        for offline_relay in [false, true] {
+            let case = format!("relay holds {relay_holds}, offline first {offline_relay}");
+            let mut net = Net::new();
+            let b = net.join(0x52, "red");
+            let all = current_wire_features();
+            let alice = author(0x60);
+            let tab = open(0x61, true);
+            block_on(tab.set_identity_claims(alice, claims("red")));
+            let (_, _, direct) = link_kept(&net.core, &tab, alice, "red", (all, all));
+            let _tab_sub = subscribe_doc(&tab);
+            let pump = |dbs: &[&Db]| {
+                for _ in 0..12 {
+                    for db in dbs.iter().chain(dbs.iter().rev()) {
+                        block_on(db.tick()).unwrap();
+                    }
+                }
+            };
+            pump(&[&tab, &net.core]);
+            assert!(tab.detach_connection(&direct));
+            let cells = BTreeMap::from([
+                ("body".to_owned(), Value::Bytes(seal("from tab"))),
+                ("title".to_owned(), Value::String("new".to_owned())),
+            ]);
+            block_on(tab.update("docs", doc(), cells, UpdateOptions::default())).unwrap();
+            net.write_body(b, "from b");
+            net.sync_only(&[b]);
+            let held = latest_seq(&net.core);
+
+            let relay = open_as(0x63, true, alice);
+            block_on(relay.set_identity_claims(alice, claims("red")));
+            let mut relay_sub = None;
+            if relay_holds {
+                let (_, _, up) = link_kept(&net.core, &relay, alice, "red", (all, all));
+                relay_sub = Some(subscribe_doc(&relay));
+                pump(&[&relay, &net.core]);
+                assert!(relay.detach_connection(&up));
+            }
+            if offline_relay {
+                block_on(relay.set_remote_link_hint(jazz::db::RemoteLinkHint::Failed));
+                link_with(&relay, &tab, alice, "red", (all, all));
+                pump(&[&tab, &relay]);
+                assert_eq!(relay.pending_upload_count(), 1, "{case}");
+                link_with(&net.core, &relay, alice, "red", (all, all));
+                block_on(relay.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+            } else {
+                link_with(&net.core, &relay, alice, "red", (all, all));
+                link_with(&relay, &tab, alice, "red", (all, all));
+            }
+            pump(&[&tab, &relay, &net.core]);
+
+            assert_eq!(relay.pending_upload_count(), 0, "{case}");
+            let marks = net.marks();
+            assert_eq!(marks.len(), 1, "{case}: marked once");
+            assert!(marks[0] > held, "{case}");
+            for db in [&net.core, &tab, &relay] {
+                let query = db.prepare_query(&Query::from("docs")).unwrap();
+                let rows = block_on(db.all(&query, ReadOpts::default())).unwrap();
+                let title = rows[0].cell("title");
+                assert_eq!(title, Some(Value::String("new".to_owned())), "{case}");
+                // Nobody without the keys merges: her value, marked.
+                let body = rows[0].cell("body");
+                assert_eq!(body, Some(Value::Bytes(seal("from tab"))), "{case}");
+            }
+            assert_eq!(
+                tab.received_origin_for_test("docs", doc(), MAIN, "body", marks[0])
+                    .unwrap(),
+                Some(CellOrigin::Pending(MAIN.to_vec(), marks[0])),
+                "{case}"
+            );
+            drop(relay_sub);
+        }
+    }
+}
+
+/// SPEC 4 §4.6: Alice types on top of what the user just wrote in Bob's tab,
+/// behind the same relay. Bob's edit is merged with Carol's before the relay
+/// hears of Alice's. Alice never saw Carol's words, so hers is marked too,
+/// rather than counted as having removed them.
+#[test]
+fn an_edit_on_another_tab_s_is_marked_for_what_neither_saw() {
+    let mut net = Net::new();
+    let carol = net.join(0x52, "red");
+    let all = current_wire_features();
+    let relay = open(0x60, true);
+    let [alice, bob] = [0x61, 0x62].map(|node| open(node, true));
+    for db in [&relay, &alice, &bob] {
+        block_on(db.set_identity_claims(author(0x60), claims("red")));
+    }
+    link_with(&net.core, &relay, author(0x60), "red", (all, all));
+    for tab in [&alice, &bob] {
+        link_with(&relay, tab, author(0x60), "red", (all, all));
+    }
+    let _subs = [&alice, &bob].map(subscribe_doc);
+    let pump = |dbs: &[&Db]| {
+        for _ in 0..12 {
+            for db in dbs {
+                block_on(db.tick()).unwrap();
+            }
+        }
+    };
+    let write = |tab: &Db, text: &str| {
+        let body = BTreeMap::from([("body".to_owned(), Value::Bytes(seal(text)))]);
+        block_on(tab.update("docs", doc(), body, UpdateOptions::default())).unwrap();
+    };
+    pump(&[&alice, &bob, &relay, &net.core]);
+    net.write_body(carol, "seed carol");
+    net.sync_only(&[carol]);
+    write(&bob, "bob seed");
+    pump(&[&bob, &relay, &alice]);
+    write(&alice, "bob seed alice");
+    pump(&[&relay, &net.core]);
+    let bobs = latest_seq(&net.core);
+    assert_eq!(net.marks(), [bobs]);
+    pump(&[&alice, &bob, &relay, &net.core]);
+    let alices = latest_seq(&net.core);
+    assert!(alices > bobs);
+    assert_eq!(net.marks(), [bobs, alices]);
 }
 
 /// SPEC 8 §8.1.1: a link that did not negotiate the feature carries none of
@@ -2095,7 +2303,7 @@ fn resolve_on_main(core: &Db, at: u64) {
         MERGE_RESOLUTIONS,
         cells,
         InsertOptions {
-            identity: jazz::db::WriteIdentity::Session(resolver),
+            identity: core.session_as_bound(resolver),
             ..Default::default()
         },
     ))
@@ -2329,25 +2537,25 @@ fn a_draft_reader_reads_main_s_marks_and_resolutions_through_the_head() {
     }
 }
 
-/// E2EE R19 through the head, over a frozen base (SPEC 11, §5.7 "Inherited
-/// cells"): a reader who reads the doc through the draft view over main as
-/// of a capture, and may no longer read it on main, reads main's mark at
-/// the cut and its later resolution; never a mark main gets after the cut,
-/// nor its resolution (ciphertext of what main says after the cut, which
-/// the reader may not read on main).
-///
-/// A replica must have synced past a cut to read at it, so the reader is
-/// in main's team until the capture: then the doc moves to another team.
-///
-/// ```text
-///   alice, bob (main) ── concurrent bodies ──► M1        capture
-///   alice ── the doc to team blue: the reader may not read it on main
-///   reader (draft over main as of the capture) ── main's image with M1
-///   alice, bob ── concurrent bodies after the cut ──► M2, resolved ── never to it
-///   M1 resolved ──────────────────────────────────────────────────── to it
-/// ```
-#[test]
-fn a_frozen_draft_reader_reads_main_s_merges_at_its_cut_only() {
+/// What [`frozen_draft_reader`] saw: what the frozen view itself shipped
+/// (after the reader's live read of main ended), and what the frozen view
+/// reads on the authority for that reader.
+#[derive(Debug)]
+struct FrozenReader {
+    /// Rows the frozen view returns for the reader.
+    rows: usize,
+    m1_mark: bool,
+    m2_merges: bool,
+    m1_resolution: bool,
+}
+
+/// The frozen draft reader scenario: the reader is in main's team until
+/// the capture (a replica must have synced past a cut to read at it), its
+/// live read of main ends, and then, unless `keeps_access`, the doc moves
+/// to another team. It then reads the doc through the draft view over
+/// main as of the capture, while main merges again (M2, resolved) and M1
+/// is resolved.
+fn frozen_draft_reader(keeps_access: bool) -> FrozenReader {
     use jazz::protocol::BranchViewBase;
     let core = branched_core();
     let on_main = ReadOpts::default().branch_view(branch_of(0x10), None);
@@ -2358,59 +2566,137 @@ fn a_frozen_draft_reader_reads_main_s_merges_at_its_cut_only() {
         jazz::query::provider_claim_key("team"),
         Value::String("red".to_owned()),
     );
-    let (frozen, received) = join_with_claims(&core, 0x53, claims, Some(on_main));
+    let (frozen, received) = join_with_claims(&core, 0x53, claims, None);
+    let query = frozen
+        .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+        .unwrap();
+    let live = block_on(frozen.subscribe(
+        &query,
+        ReadOpts {
+            tier: ReadTier::Remote,
+            ..on_main
+        },
+    ))
+    .unwrap();
     let peers = [&alice, &bob, &frozen];
     pump_branched(&core, &peers);
     let m1 = concurrent_on_main(&core, (&alice, &bob), &peers, ("from alice", "from bob"));
     let snapshot = block_on(core.capture_snapshot()).unwrap();
     pump_branched(&core, &peers);
-    update_doc(
-        &alice,
-        jazz::db::WriteTarget::BranchView {
-            head: branch_of(0x10),
-            base: None,
-        },
-        "team",
-        Value::String("blue".to_owned()),
-    );
+    drop(live);
     pump_branched(&core, &peers);
+    if !keeps_access {
+        update_doc(
+            &alice,
+            jazz::db::WriteTarget::BranchView {
+                head: branch_of(0x10),
+                base: None,
+            },
+            "team",
+            Value::String("blue".to_owned()),
+        );
+        pump_branched(&core, &peers);
+    }
     // The draft over main as of the capture.
-    let frozen_view = ReadOpts {
-        tier: ReadTier::Remote,
-        ..ReadOpts::default().branch_view(
-            branch_of(0x20),
-            Some(BranchViewBase::Snapshot {
-                branch: branch_of(0x10),
-                snapshot,
-            }),
-        )
-    };
-    let query = frozen
-        .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
-        .unwrap();
-    let _frozen_read = block_on(frozen.subscribe(&query, frozen_view)).unwrap();
+    let frozen_view = ReadOpts::default().branch_view(
+        branch_of(0x20),
+        Some(BranchViewBase::Snapshot {
+            branch: branch_of(0x10),
+            snapshot,
+        }),
+    );
+    let from = received.borrow().len();
+    let _frozen_read = block_on(frozen.subscribe(
+        &query,
+        ReadOpts {
+            tier: ReadTier::Remote,
+            ..frozen_view.clone()
+        },
+    ))
+    .unwrap();
     pump_branched(&core, &peers);
     let merges = stored_table(&core, MERGE_RESOLUTIONS);
-    let got = |id: [u8; 16]| shipped(&received, &merges).iter().any(|(i, _)| *i == id);
-    assert!(
-        main_merge_ids(&core, "mark", m1).into_iter().all(got),
-        "the reader holds M1, main's mark as of the cut"
-    );
+    let got = |ids: Vec<[u8; 16]>| {
+        let log: Log = Rc::new(RefCell::new(received.borrow()[from..].to_vec()));
+        let shipped = shipped(&log, &merges);
+        !ids.is_empty() && ids.iter().any(|id| shipped.iter().any(|(i, _)| i == id))
+    };
+    let m1_mark = got(main_merge_ids(&core, "mark", m1));
     // Main merges again after the cut, and M2 is resolved.
     let m2 = concurrent_on_main(&core, (&alice, &bob), &peers, ("again alice", "again bob"));
     resolve_on_main(&core, m2);
     pump_branched(&core, &peers);
-    for role in ["mark", "resolution"] {
-        for id in main_merge_ids(&core, role, m2) {
-            assert!(!got(id), "M2's {role} never reaches the frozen reader");
-        }
-    }
-    // M1's resolution lands later: the frozen reader reads it.
+    let m2_merges =
+        got(main_merge_ids(&core, "mark", m2)) || got(main_merge_ids(&core, "resolution", m2));
     resolve_on_main(&core, m1);
     pump_branched(&core, &peers);
     let r1 = main_merge_ids(&core, "resolution", m1);
     assert_eq!(r1.len(), 1);
-    assert!(got(r1[0]), "M1's resolution reaches the frozen reader");
+    let rows = block_on(
+        core.all_for_identity(
+            &core
+                .prepare_query(&Query::from("docs").filter(eq(col("id"), lit(doc().0))))
+                .unwrap(),
+            frozen_view,
+            author(0x53),
+        ),
+    )
+    .unwrap()
+    .len();
+    FrozenReader {
+        rows,
+        m1_mark,
+        m2_merges,
+        m1_resolution: got(r1),
+    }
+}
+
+/// E2EE R19 through the head, over a frozen base (SPEC 11, §5.7 "Inherited
+/// cells"): a reader who keeps access reads the doc through the draft view
+/// over main as of a capture, and the frozen view itself ships main's mark
+/// at the cut and, later, its resolution.
+///
+/// ```text
+///   alice, bob (main) ── concurrent bodies ──► M1        capture
+///   reader (draft over main as of the capture) ── the doc, with M1
+///   M1 resolved ────────────────────────────────────────────── to it
+/// ```
+#[test]
+fn a_frozen_draft_reader_reads_main_s_merge_at_its_cut() {
+    let seen = frozen_draft_reader(true);
+    assert_eq!(seen.rows, 1, "the frozen view reads the doc");
+    assert!(
+        seen.m1_mark,
+        "the frozen view ships M1, main's mark as of the cut"
+    );
+    assert!(
+        seen.m1_resolution,
+        "M1's later resolution reaches the frozen reader"
+    );
+}
+
+/// [`a_frozen_draft_reader_reads_main_s_merge_at_its_cut`] for a reader who
+/// may no longer read the doc on main: the doc's version at the cut is
+/// then history, and the default history rule needs current access (SPEC
+/// 7.6), so the frozen view reads no doc and ships none of its merges, M1's
+/// mark and later resolution included, nor M2's.
+///
+/// ```text
+///   alice, bob (main) ── concurrent bodies ──► M1        capture
+///   alice ── the doc to team blue: the reader may not read it on main
+///   reader (draft over main as of the capture) ── nothing
+///   alice, bob ── after the cut ──► M2, resolved; M1 resolved ── never to it
+/// ```
+#[test]
+fn a_frozen_draft_reader_who_lost_the_doc_reads_none_of_its_merges() {
+    let seen = frozen_draft_reader(false);
+    assert_eq!(seen.rows, 0, "the frozen view reads no doc");
+    assert!(!seen.m1_mark, "M1's mark never reaches the frozen reader");
+    assert!(!seen.m2_merges, "M2's merges never reach the frozen reader");
+    assert!(
+        !seen.m1_resolution,
+        "M1's resolution never reaches the frozen reader"
+    );
 }
 
 // ---- reading through the head: what is never admitted ----

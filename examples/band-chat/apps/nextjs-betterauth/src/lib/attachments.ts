@@ -1,8 +1,8 @@
 // These bound only what the pickers in this app accept. `s.bytes()` has no
 // corresponding schema or policy size constraint, so they are UX validation,
 // not an authorization or security boundary for direct database writes.
-export const ATTACHMENT_PICKER_MAX_BYTES = 10 * 1024 * 1024;
-export const AVATAR_MAX_EDGE = 256;
+const ATTACHMENT_PICKER_MAX_BYTES = 10 * 1024 * 1024;
+const AVATAR_MAX_EDGE = 256;
 
 const allowedAttachmentTypes = new Set([
   "image/png",

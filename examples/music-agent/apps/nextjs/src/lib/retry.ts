@@ -1,7 +1,7 @@
 import { isSerializationConflict } from "./write-errors";
 
 /** How many times a serializable transaction that lost a race is read again and retried. */
-export const CONFLICT_ATTEMPTS = 5;
+const CONFLICT_ATTEMPTS = 5;
 
 /**
  * Run a serializable transaction, retrying only when a concurrent write won the

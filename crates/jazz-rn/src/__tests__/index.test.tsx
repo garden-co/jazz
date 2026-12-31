@@ -16,12 +16,12 @@ it("encodes the transfer commands and decodes their answers with the native rela
   ).toEqual(Uint8Array.of(50, 1, "t".charCodeAt(0), ...id, 1, "c".charCodeAt(0)));
   expect(
     relay.decodeNativeForegroundResponse(
-      Uint8Array.of(40, 2, "[".charCodeAt(0), "]".charCodeAt(0)),
+      Uint8Array.of(41, 2, "[".charCodeAt(0), "]".charCodeAt(0)),
     ),
   ).toEqual({ type: "transfers", transfersJson: "[]" });
   expect(
     relay.decodeNativeForegroundResponse(
-      Uint8Array.of(41, 2, "{".charCodeAt(0), "}".charCodeAt(0)),
+      Uint8Array.of(42, 2, "{".charCodeAt(0), "}".charCodeAt(0)),
     ),
   ).toEqual({ type: "progress", progressJson: "{}" });
 });

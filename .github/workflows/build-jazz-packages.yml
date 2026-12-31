@@ -188,10 +188,10 @@ jobs:
           restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
           rust-targets: wasm32-unknown-unknown
           sccache: "true"
-          # Only main pushes write the cache: they are what warms it, and a
+          # Only main's nightly build writes the cache: it is what warms it, and a
           # release build's fresh-version objects are rarely reused. Elsewhere
           # the post-step commit (up to 2 min) would hold up every consumer.
-          sccache-commit: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          sccache-commit: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
           sccache-key: release-wasm-sccache-${{ github.event.pull_request.head.repo.id || github.repository_id }}-v2
 
       - uses: ./.github/actions/install-rust-tool
@@ -199,13 +199,16 @@ jobs:
           restore-cache: ${{ env.JAZZ_TRUSTED_CACHE }}
           tool: wasm-pack@0.13.1
 
-      # wasm-pack downloads wasm-bindgen and binaryen (wasm-opt) at build
-      # time, with no retry: keep them, so a flaky CDN can't fail a release.
+      # wasm-pack downloads wasm-bindgen at build time, with no retry, and
+      # dev/artifacts/wasm-opt.mjs downloads binaryen (wasm-opt): keep them, so
+      # a flaky CDN can't fail a release.
       - if: env.JAZZ_TRUSTED_CACHE == 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.cache/.wasm-pack
-          key: wasm-pack-0.13.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cache/.wasm-pack
+            ~/.cache/jazz
+          key: wasm-pack-0.13.1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dev/artifacts/wasm-opt.mjs') }}
           restore-keys: |
             wasm-pack-0.13.1-${{ runner.os }}-
 
@@ -249,10 +252,10 @@ jobs:
           restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
           rust-targets: wasm32-unknown-unknown
           sccache: "true"
-          # Only main pushes write the cache: they are what warms it, and a
+          # Only main's nightly build writes the cache: it is what warms it, and a
           # release build's fresh-version objects are rarely reused. Elsewhere
           # the post-step commit (up to 2 min) would hold up every consumer.
-          sccache-commit: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          sccache-commit: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
           sccache-key: release-wasm-plain-sccache-${{ github.event.pull_request.head.repo.id || github.repository_id }}-v2
 
       - uses: ./.github/actions/install-rust-tool
@@ -260,13 +263,16 @@ jobs:
           restore-cache: ${{ env.JAZZ_TRUSTED_CACHE }}
           tool: wasm-pack@0.13.1
 
-      # wasm-pack downloads wasm-bindgen and binaryen (wasm-opt) at build
-      # time, with no retry: keep them, so a flaky CDN can't fail a release.
+      # wasm-pack downloads wasm-bindgen at build time, with no retry, and
+      # dev/artifacts/wasm-opt.mjs downloads binaryen (wasm-opt): keep them, so
+      # a flaky CDN can't fail a release.
       - if: env.JAZZ_TRUSTED_CACHE == 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.cache/.wasm-pack
-          key: wasm-pack-0.13.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cache/.wasm-pack
+            ~/.cache/jazz
+          key: wasm-pack-0.13.1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dev/artifacts/wasm-opt.mjs') }}
           restore-keys: |
             wasm-pack-0.13.1-${{ runner.os }}-
 
@@ -311,10 +317,10 @@ jobs:
           restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
           rust-targets: wasm32-unknown-unknown
           sccache: "true"
-          # Only main pushes write the cache: they are what warms it, and a
+          # Only main's nightly build writes the cache: it is what warms it, and a
           # release build's fresh-version objects are rarely reused. Elsewhere
           # the post-step commit (up to 2 min) would hold up every consumer.
-          sccache-commit: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          sccache-commit: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
           sccache-key: release-wasm-do-sccache-${{ github.event.pull_request.head.repo.id || github.repository_id }}-v2
 
       - uses: ./.github/actions/install-rust-tool
@@ -322,13 +328,16 @@ jobs:
           restore-cache: ${{ env.JAZZ_TRUSTED_CACHE }}
           tool: wasm-pack@0.13.1
 
-      # wasm-pack downloads wasm-bindgen and binaryen (wasm-opt) at build
-      # time, with no retry: keep them, so a flaky CDN can't fail a release.
+      # wasm-pack downloads wasm-bindgen at build time, with no retry, and
+      # dev/artifacts/wasm-opt.mjs downloads binaryen (wasm-opt): keep them, so
+      # a flaky CDN can't fail a release.
       - if: env.JAZZ_TRUSTED_CACHE == 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.cache/.wasm-pack
-          key: wasm-pack-0.13.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cache/.wasm-pack
+            ~/.cache/jazz
+          key: wasm-pack-0.13.1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dev/artifacts/wasm-opt.mjs') }}
           restore-keys: |
             wasm-pack-0.13.1-${{ runner.os }}-
 
@@ -372,10 +381,10 @@ jobs:
           restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
           rust-targets: wasm32-unknown-unknown
           sccache: "true"
-          # Only main pushes write the cache: they are what warms it, and a
+          # Only main's nightly build writes the cache: it is what warms it, and a
           # release build's fresh-version objects are rarely reused. Elsewhere
           # the post-step commit (up to 2 min) would hold up every consumer.
-          sccache-commit: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          sccache-commit: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
           sccache-key: release-wasm-backend-sccache-${{ github.event.pull_request.head.repo.id || github.repository_id }}-v2
 
       - uses: ./.github/actions/install-rust-tool
@@ -427,10 +436,10 @@ jobs:
           restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
           rust-targets: wasm32-unknown-unknown
           sccache: "true"
-          # Only main pushes write the cache: they are what warms it, and a
+          # Only main's nightly build writes the cache: it is what warms it, and a
           # release build's fresh-version objects are rarely reused. Elsewhere
           # the post-step commit (up to 2 min) would hold up every consumer.
-          sccache-commit: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          sccache-commit: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
           sccache-key: release-wasm-do-suite-sccache-${{ github.event.pull_request.head.repo.id || github.repository_id }}-v2
 
       - uses: ./.github/actions/install-rust-tool
@@ -438,13 +447,16 @@ jobs:
           restore-cache: ${{ env.JAZZ_TRUSTED_CACHE }}
           tool: wasm-pack@0.13.1
 
-      # wasm-pack downloads wasm-bindgen and binaryen (wasm-opt) at build
-      # time, with no retry: keep them, so a flaky CDN can't fail a release.
+      # wasm-pack downloads wasm-bindgen at build time, with no retry, and
+      # dev/artifacts/wasm-opt.mjs downloads binaryen (wasm-opt): keep them, so
+      # a flaky CDN can't fail a release.
       - if: env.JAZZ_TRUSTED_CACHE == 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: ~/.cache/.wasm-pack
-          key: wasm-pack-0.13.1-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          path: |
+            ~/.cache/.wasm-pack
+            ~/.cache/jazz
+          key: wasm-pack-0.13.1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'dev/artifacts/wasm-opt.mjs') }}
           restore-keys: |
             wasm-pack-0.13.1-${{ runner.os }}-
 
@@ -486,8 +498,8 @@ jobs:
           rust-targets: ${{ matrix.target }}
           sccache: ${{ matrix.use_sccache && 'true' || 'false' }}
           # Off for every platform today; if a matrix entry turns it on, only
-          # main pushes write the cache.
-          sccache-commit: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          # main's nightly build writes the cache.
+          sccache-commit: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
           sccache-key: release-napi-sccache-${{ github.event.pull_request.head.repo.id || github.repository_id }}-${{ matrix.platform }}-v2
 
       # The second restore key: a Version Packages commit always changes
@@ -679,6 +691,7 @@ jobs:
           reader-role: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
           bucket: ${{ vars.SCCACHE_BUCKET }}
           region: ${{ vars.SCCACHE_REGION }}
+          store: ${{ vars.SCCACHE_STORE }}
 
       - name: Build the relay staticlib
         run: |
@@ -1007,9 +1020,8 @@ jobs:
 
       - name: Sync jazz-napi platform package versions and optional deps
         run: |
-          cd crates/jazz-napi
-          pnpm exec napi version --npm-dir npm
-          node -e 'const fs=require("fs");const rootPath="package.json";const pkg=JSON.parse(fs.readFileSync(rootPath,"utf8"));const deps=[];for(const entry of fs.readdirSync("npm",{withFileTypes:true})){if(!entry.isDirectory())continue;const child=JSON.parse(fs.readFileSync(`npm/${entry.name}/package.json`,"utf8"));deps.push([child.name,pkg.version]);}deps.sort((a,b)=>a[0].localeCompare(b[0]));pkg.optionalDependencies=Object.fromEntries(deps);fs.writeFileSync(rootPath,`${JSON.stringify(pkg,null,2)}\n`);'
+          (cd crates/jazz-napi && pnpm exec napi version --npm-dir npm)
+          node dev/artifacts/sync-napi-optional-deps.mjs
 
       - name: Stage and verify jazz-napi provenance manifests
         run: |
@@ -1207,6 +1219,9 @@ jobs:
     if: inputs.include_rn && needs.assemble-jazz-rn.result == 'success'
     # 16 vCPUs: the C++ build for every ABI is most of this job.
     runs-on: blacksmith-16vcpu-ubuntu-2404
+    # Installs its fixture without a lockfile: no id-token from the caller.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -1221,12 +1236,12 @@ jobs:
       # of this job's own (the device acceptance one is shared with PRs).
       - name: Point Gradle at its sticky disk
         run: echo "GRADLE_USER_HOME=${RUNNER_TEMP}/gradle-home" >> "${GITHUB_ENV}"
-      # Committed only by release-artifacts' pushes to main and release, never
-      # by a PR's run, which still mounts it.
+      # Committed only by main's nightly build, never by a PR's or a release
+      # run, which still mounts it.
       - uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
         with:
           key: rn-consumer-android-gradle-${{ github.repository_id }}-v2
-          commit: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && 'true' || 'false' }}
+          commit: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' && 'true' || 'false' }}
           path: ${{ runner.temp }}/gradle-home
 
       # Gradle would otherwise fetch these itself, once per run and without
@@ -1287,6 +1302,9 @@ jobs:
     needs: assemble-jazz-rn
     if: inputs.include_rn && needs.assemble-jazz-rn.result == 'success'
     runs-on: blacksmith-6vcpu-macos-15
+    # Installs its fixture without a lockfile: no id-token from the caller.
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -1297,17 +1315,14 @@ jobs:
           restore-caches: ${{ env.JAZZ_TRUSTED_CACHE }}
           rust-toolchain: ""
 
-      # pod install's downloads: React Native's prebuilt tarballs (which
-      # pod-install-retrying.sh copies in and out) and CocoaPods' own caches.
-      # Its version is pinned by the lockfile; an older entry is harmless,
-      # since the tarballs are named by version.
+      # CocoaPods' own caches. React Native's prebuilt tarballs come from
+      # the rn-ios-maven-mirror action below, cached per React Native version.
       - if: env.JAZZ_TRUSTED_CACHE == 'true'
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/Library/Caches/CocoaPods
             ~/.cocoapods/repos
-            ${{ runner.temp }}/rn-pod-artifacts
           key: rn-ios-pods-macos-15-v3-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: rn-ios-pods-macos-15-v3-
       - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
@@ -1342,8 +1357,15 @@ jobs:
         env:
           JAZZ_RN_REQUIRE_RUBY: "1"
 
+      - name: Fetch React Native's iOS tarballs
+        id: rn-maven-mirror
+        uses: ./.github/actions/rn-ios-maven-mirror
+        with:
+          project-dir: ${{ env.JAZZ_RN_CONSUMER_FIXTURE }}
+          restore-cache: ${{ env.JAZZ_TRUSTED_CACHE }}
+
       - name: Install the packed native pod
-        run: '"${GITHUB_WORKSPACE}/dev/scripts/pod-install-retrying.sh" "${RUNNER_TEMP}/rn-pod-artifacts"'
+        run: '"${GITHUB_WORKSPACE}/dev/scripts/pod-install-retrying.sh" "${{ steps.rn-maven-mirror.outputs.dir }}"'
         working-directory: ${{ env.JAZZ_RN_CONSUMER_FIXTURE }}/ios
 
       - name: Link the packed relay through an iOS simulator application
@@ -1504,9 +1526,8 @@ jobs:
       # As publish does (assemble already did it; idempotent).
       - name: Sync jazz-napi platform package versions and optional deps
         run: |
-          cd crates/jazz-napi
-          pnpm exec napi version --npm-dir npm
-          node -e 'const fs=require("fs");const rootPath="package.json";const pkg=JSON.parse(fs.readFileSync(rootPath,"utf8"));const deps=[];for(const entry of fs.readdirSync("npm",{withFileTypes:true})){if(!entry.isDirectory())continue;const child=JSON.parse(fs.readFileSync(`npm/${entry.name}/package.json`,"utf8"));deps.push([child.name,pkg.version]);}deps.sort((a,b)=>a[0].localeCompare(b[0]));pkg.optionalDependencies=Object.fromEntries(deps);fs.writeFileSync(rootPath,`${JSON.stringify(pkg,null,2)}\n`);'
+          (cd crates/jazz-napi && pnpm exec napi version --npm-dir npm)
+          node dev/artifacts/sync-napi-optional-deps.mjs
 
       - name: Stage inspector overlay assets into jazz-tools
         run: |
@@ -1562,17 +1583,11 @@ jobs:
           for tgz in "jazz-tools-${VERSION}.tgz" "create-jazz-${VERSION}.tgz" "jazz-napi-${VERSION}.tgz"; do
             tar -xOf "${tgz}" package/package.json | node -e 'let s="";process.stdin.on("data",(d)=>s+=d);process.stdin.on("end",()=>{const p=JSON.parse(s);for(const field of ["dependencies","optionalDependencies","peerDependencies"]){for(const [name,version] of Object.entries(p[field]||{})){if(typeof version==="string"&&version.startsWith("workspace:")){throw new Error(`${p.name}: ${field}.${name} uses workspace protocol (${version})`);}}}console.log(`Packed manifest OK for ${p.name}@${p.version}`);});'
           done
-          tar -tf "jazz-tools-${VERSION}.tgz" > tools.txt
-          grep -qx "package/dist/dev/inspector-overlay/embedded/embedded.html" tools.txt
-          grep -qx "package/dist/dev/inspector-overlay/embedded/backend.html" tools.txt
-          # Not `tar | grep -q`: under pipefail, grep's early exit makes tar
-          # fail with SIGPIPE once the file outgrows the pipe buffer.
-          tar -xOf "jazz-tools-${VERSION}.tgz" package/dist/backend/inspector-ui-files.js > inspector-ui-files.js
-          grep -Fq '"backend.html":' inspector-ui-files.js
+          node "${GITHUB_WORKSPACE}/dev/artifacts/verify-packed-inspector.mjs" "jazz-tools-${VERSION}.tgz"
           tar -tf "create-jazz-${VERSION}.tgz" > create.txt
           grep -qx "package/bin/create-jazz.js" create.txt
           grep -qx "package/dist/index.js" create.txt
-          rm -f wasm.txt tools.txt create.txt inspector-ui-files.js
+          rm -f wasm.txt create.txt
           # The RN receipt names tarballs by the absolute path they were packed
           # to; consumers resolve them next to rn-packages.json.
           node -e '

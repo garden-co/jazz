@@ -98,9 +98,6 @@ pub fn acquire_held(world: &World, account: &str, identifier: &str) -> HeldSpace
 /// otherwise; a stand-in for Jazz's native encoding.
 pub struct Values;
 
-/// A plaintext [`Values`] reports as needing a decoder it lacks.
-pub const UNSUPPORTED_PLAINTEXT: &[u8] = b"\x00needs-a-newer-decoder";
-
 pub const FLAKY_CELL: Mechanism<'static> = Mechanism::new("com.example.flaky-cell", 1);
 
 /// The built-in cell cipher under [`FLAKY_CELL`]. With `fails` set,

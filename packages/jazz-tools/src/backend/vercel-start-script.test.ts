@@ -70,6 +70,19 @@ describe("vercel() core options", () => {
   });
 });
 
+describe("vercel() store warm-up", () => {
+  it("leaves warming on by default and passes warm: false to the core", () => {
+    const trust = { issuer: "https://oidc.example", audience: "aud", subject: "sub" };
+    const options = (script: string) =>
+      JSON.parse(/"\$app_id" '(.*)'$/m.exec(script)![1]!) as Record<string, unknown>;
+    const script = (warm?: boolean) =>
+      startScript("2.0.0", "https://example.invalid/core.tgz", trust, undefined, "", "c", { warm });
+    expect(options(script()).warmStore).toBeUndefined();
+    expect(options(script(true)).warmStore).toBeUndefined();
+    expect(options(script(false)).warmStore).toBe(false);
+  });
+});
+
 // The downloader the start script runs, in this machine's Node: a 4xx is
 // permanent, a 5xx or a network error transient.
 describe("vercel() core download", () => {
@@ -205,6 +218,15 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
       if (done !== "wait") return done as number;
       if (read("tmp/jazz.pid") === String(child.pid) && read("servers.log")) return "running";
       if (Date.now() > deadline) throw new Error("start neither exited nor ran a server");
+    }
+  }
+
+  /** Waits until a script wrote `path`: how long that takes depends on the machine. */
+  async function written(path: string) {
+    const deadline = Date.now() + 10_000;
+    while (!read(path)) {
+      if (Date.now() > deadline) throw new Error(`nothing wrote ${path}`);
+      await new Promise((r) => setTimeout(r, 10));
     }
   }
 
@@ -403,12 +425,12 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
       "bash",
       [
         "-c",
-        `exec 9>"$R/tmp/jazz.lock"; flock 9; sleep 0.5; echo $$ > "$R/tmp/jazz.pid"; exec 9>&-; exec "$R/fakebin/node" -e launcher "$R/data/bin/jazz-napi-1.0.0.node" app '{}'`,
+        `exec 9>"$R/tmp/jazz.lock"; flock 9; echo held > "$R/tmp/late-start"; sleep 0.5; echo $$ > "$R/tmp/jazz.pid"; exec 9>&-; exec "$R/fakebin/node" -e launcher "$R/data/bin/jazz-napi-1.0.0.node" app '{}'`,
       ],
       { env: { ...process.env, R: root }, stdio: "ignore" },
     );
     children.push(lateStart);
-    await new Promise((r) => setTimeout(r, 100));
+    await written("tmp/late-start");
     writeFileSync(join(root, "data/handover-fence"), '{"attempt":"a","since":1}');
     // The cutover's stop waits for that start, then stops its core.
     const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
@@ -430,7 +452,7 @@ describe.skipIf(process.platform !== "linux")("vercel() start script", () => {
     );
     const late = spawn("bash", [script], { env: { ...process.env, R: root }, stdio: "ignore" });
     children.push(late);
-    await new Promise((r) => setTimeout(r, 200));
+    await written("tmp/jazz.pid");
     const stopped = spawnSync("bash", ["-c", stopCoreScript(root), "jazz-handover", "5"]);
     expect(stopped.status).toBe(0);
     await new Promise((r) => setTimeout(r, 300));

@@ -11,8 +11,15 @@ import (
 // derives from the serverUrl it is given when it passes no scope: the
 // UUIDv5, in the DNS namespace, of the endpoint's URL read as http(s)
 // (ws as http, wss as https), its origin and path without trailing
-// slashes. Give it to your Go client too
-// (Config.AppID), so it reaches the same app.
+// slashes.
+//
+// Don't use it as Config.AppID against a TypeScript backend: set the
+// backend's own app id (the appId given to remote(), or jazz.appId for a
+// store that keeps its own, as sqlite() and vercel() do; a memory()
+// store's id changes on every start, so Go can't use it). A browser
+// learns that id from the endpoint; a Go client doesn't yet
+// (https://github.com/garden-co/jazz/issues/6692), so with this id its
+// device accounts' post-quantum key publish and links are refused.
 func EndpointAppID(serverURL string) (string, error) {
 	scope, err := endpointScope(serverURL)
 	if err != nil {

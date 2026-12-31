@@ -69,7 +69,7 @@ check_layer() {
 
 # Cargo packages have local path dependencies. Listing them explicitly keeps this
 # check useful without declaring unrelated workspace changes stale.
-source_roots=(packages/jazz-tools/src packages/jazz-tools/scripts packages/jazz-tools/package.json packages/jazz-tools/svelte.config.js packages/jazz-tools/tsconfig.json packages/jazz-tools/tsconfig.react-native-tests.json packages/jazz-tools/tsconfig.solid.json packages/jazz-tools/tsconfig.svelte.json packages/jazz-tools/tsconfig.tests.json packages/jazz-tools/vite.config.solid.ts packages/jazz-tools/vitest.config.browser.ts packages/jazz-tools/vitest.config.react.ts packages/jazz-tools/vitest.config.solid.ts packages/jazz-tools/vitest.config.svelte.ts packages/jazz-tools/vitest.config.ts pnpm-lock.yaml package.json)
+source_roots=(packages/jazz-tools/src packages/jazz-tools/scripts packages/jazz-tools/package.json packages/jazz-tools/svelte.config.js packages/jazz-tools/tsconfig.json packages/jazz-tools/tsconfig.solid.json packages/jazz-tools/tsconfig.svelte.json packages/jazz-tools/tsconfig.tests.json packages/jazz-tools/vite.config.solid.ts packages/jazz-tools/vitest.config.browser.ts packages/jazz-tools/vitest.config.react.ts packages/jazz-tools/vitest.config.solid.ts packages/jazz-tools/vitest.config.svelte.ts packages/jazz-tools/vitest.config.ts pnpm-lock.yaml package.json)
 check_layer \
   "packages/jazz-tools/dist" \
   "pnpm --filter jazz-tools build" \

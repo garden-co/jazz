@@ -38,8 +38,9 @@ so `title` is a string.
 - `equality: true` lets you filter the column by exact value. The server can then tell which rows
   share a value, but not what the value is. Other encrypted columns can't be filtered.
 - `.encrypted()` covers the whole stored value, including an array or a JSON value.
-- Computed fields, transformed columns, relation columns and columns with a merge strategy can't
-  be encrypted. A space's `id` and the column its relation uses stay plain.
+- Computed fields, transformed columns, relation columns and counter or set columns can't be
+  encrypted. A space's `id` and the column its relation uses stay plain. Text columns that merge
+  concurrent edits can: see [Encrypted text](/docs/e2ee/text).
 - `isMember(table, id)` is true when the signed-in account is a member of that space. A space
   table's read rule must be `isMember` of its own `id`, as `projects` has above. You can combine
   it with other conditions in `allOf`. Deploy refuses the app otherwise.
@@ -104,7 +105,8 @@ Until a space's key reaches this device, writes to that space fail with `key-pen
 
 A read leaves out the rows this device can't decrypt and tells you which ones.
 `unreadableRows(result)` returns each with its `table`, `id`, `column` and a `code` such as
-`key-pending`, `key-unavailable` or `invalid-ciphertext`.
+`key-pending`, `key-unavailable`, `invalid-ciphertext` or, for an
+[encrypted text column](/docs/e2ee/text#what-users-see), `merge-pending`.
 
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-unreadable-rows-ts
@@ -128,12 +130,22 @@ Everywhere outside the browser, you pass a private store that keeps the device's
 
 ### Node
 
-Node has no default store. Pass a [private store](#write-a-private-store). Without one, opening
-the app fails with `EncryptionStoreRequiredError`.
+Node has no default stores. Pass a [private store](#write-a-private-store) for the device's keys
+and an account store for the signed-in account. Without a private store, opening the app fails with
+`EncryptionStoreRequiredError`. Without an account store, this client keeps the account only in
+memory: after a restart it's a new account, which can't read what the old one encrypted.
 
 <include cwd lang="ts">
   ../examples/docs/e2ee-ts/src/backend-client.ts#e2ee-node-setup-ts
 </include>
+
+This account store keeps the account in a file, encrypted by the private store:
+
+<include cwd lang="ts">
+  ../examples/docs/e2ee-ts/src/account-store.ts
+</include>
+
+If you lose the key that your private store encrypts with, this account is lost too.
 
 ### React Native and Expo
 
@@ -156,7 +168,10 @@ const status = await session.db.encryption.ready();
 
 ### Rust, Swift, Kotlin and Go
 
-Pass a private store in the client's encryption config, then call `ready`.
+Pass a private store in the client's encryption config, then call `ready`. The examples open the
+app with a device account's key. Jazz doesn't keep that key for you: save it in your platform's
+secure store and pass the same one at every start. In Go, `jazz.DeviceAccount` with a
+`jazz.SecretStore` does both for you.
 
 <Tabs items={["Rust", "Swift", "Kotlin", "Go"]}>
   <Tab value="Rust">
@@ -209,8 +224,8 @@ explains each one.
 
 ## On the backend
 
-Your backend holds no keys. `createJazz` starts for an encrypted app and reads its plain columns
-as usual. Rows come back without their encrypted columns. A write, filter or ordering that names
+Your backend holds no keys. `createJazz` starts for an encrypted app, and your backend's client of
+it (`jazz.createClient()`) reads its plain columns as usual. Rows come back without their encrypted columns. A write, filter or ordering that names
 an encrypted column is refused. Query through `keyless(app)` so the types match:
 
 <include cwd lang="ts">

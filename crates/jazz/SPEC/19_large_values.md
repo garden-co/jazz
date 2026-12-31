@@ -214,10 +214,12 @@ prepared into nodes before the write (streaming for `insert_streaming_value`
 and the binding upload APIs). Those nodes are held by an upload lease
 (`_jazz_lv_upload`) or, when pushed by a client, by a receipt
 (`_jazz_lv_receipt`) until the commit referencing them lands or the staging
-maximum age passes. A session that resumes interrupted pushes (§19.8) gets the
-longer resumable age instead, for as many bytes per that age as its author's
-quota allows (`resumable_max_age_ms`, `resumable_quota_bytes`; 24 h and 1 GiB
-by default); past the quota its pushes get the maximum age. A streamed value staged in an open transaction keeps its
+maximum age passes. A relay keeps every receipt while it has a commit left to
+upload: one it has not applied (SPEC 8 §8.2) holds its nodes by nothing else.
+A session that resumes interrupted pushes (§19.8) gets the longer resumable age
+instead, for as many bytes per that age as its author's quota allows
+(`resumable_max_age_ms`, `resumable_quota_bytes`; 24 h and 1 GiB by default);
+past the quota its pushes get the maximum age. A streamed value staged in an open transaction keeps its
 upload lease in the transaction until the transaction commits or is
 abandoned; a commit whose lease expired meanwhile is refused, since its nodes
 may be gone.
@@ -436,7 +438,13 @@ preceded
 by every node of its tree not under that version's trees, pushed under the
 writer's receipt (§19.4). Nodes the authority holds for others are pushed
 anyway: deduplication is silent. A node the client lacks (a value copied
-from a row it holds only partly) is fetched first, and the commit waits.
+from a row it holds only partly) is fetched first, and the commit waits. A
+session's commit never waits at its relay, which may lack the version the
+commit names or hold only part of its trees: the relay pushes the nodes the
+session pushed, and the authority rejects the commit if it lacks another.
+A client keeps the trees its waiting commits name until they settle, also
+when its rows hold them no more, so that it can send them again on a new
+link.
 
 The push is planned from the tree's branches alone and its leaves are read a
 batch at a time as the link takes them, so pushing a value holds at most a
@@ -456,12 +464,14 @@ count: a node held for anyone else reads as not held, so the answer reveals
 nothing the asker did not push (`INV-CONTENT-3`).
 
 **Relays.** A relay resolves its sessions' deltas against its own store and
-re-encodes against what its upstream link knows, per direction, as above. A
-worker is its tabs' authority for pulls. A relay acknowledges a session's
-push, and its `Held` answer, end to end: only once its own upstream stored
-those nodes (or, an upstream that does not acknowledge, was handed them), so
-a tab behind a worker sees its upload reach the server, not the worker. Each
-hop resumes its own pushes.
+re-encodes against what its upstream link knows, per direction, as above. When
+that leaves nodes the relay lacks and the version it names does not hold, it
+sends the op naming the version the session named. A worker is its tabs'
+authority for pulls. A relay acknowledges a session's push, and its `Held`
+answer, end to end: only once its own upstream stored those nodes (or, an
+upstream that does not acknowledge, was handed them), so a tab behind a worker
+sees its upload reach the server, not the worker. Each hop resumes its own
+pushes.
 
 **Lazy, range-shaped pulls.** Receiving a descriptor never pulls nodes by
 itself: a node is pulled when a read needs it. A partial read (§19.5) maps its
@@ -483,6 +493,19 @@ from it. Anything else is answered as for an absent node. A replica records,
 for each root it receives, the version it arrived in, and pulls through it. A
 relay answers from its own store when it holds the nodes and forwards upstream
 otherwise.
+
+An answer is one or more `Chunks` messages. Each but the last carries at least
+1 MiB of nodes and the last carries less, possibly none, so a requester knows
+where an answer ends. One answer may serve several requests. While an answer is
+under way the requester does not ask for what it brings: a read that runs again
+after the first message would otherwise have the rest sent twice. It asks for
+what starts beyond the answer meanwhile, and for what is still absent once the
+answer ended.
+
+A requester asks for no more than its upstream answers at once: 4 MiB per pull,
+8 MiB under way per value and 12 MiB per connection. An upstream keeps pulls
+beyond 16 MiB per request, and named nodes beyond a pull's 4 MiB, for a later
+tick, which may be long in coming. A new connection forgets what was under way.
 
 `INV-CONTENT-7`: epoch ids, cells and materializations never cross the wire;
 a value crosses as inline bytes, as a tree reference whose nodes are pulled
@@ -509,7 +532,11 @@ that the receiver holds, named by its seq.
   stays unreadable. A relay judges "current" by its own store, which may
   lag its upstream: a version superseded upstream but not yet at the relay
   is current there, and the upstream judges again when the relay forwards
-  the pull.
+  the pull. This is the omitted history rule; a table that declares
+  `readHistory` (ch. 7.6, `INV-RLS-27`) has its superseded versions' chunks
+  pulled under that rule instead, so a version's chunks are readable exactly
+  when `history.<table>` lists it. The current version is always read under
+  `read` alone.
 - **Concurrent writes over a version read later.** The same rule governs a
   writer's delta bases and access proofs. A writer granted access after the
   row's last write bases its edit on the version it holds; when another
@@ -519,7 +546,10 @@ that the receiver holds, named by its seq.
   The commit's content says nothing about when it was staged: the authority
   trusts only its own history of the base and the grants, so naming a
   version superseded before the grant is refused (`WriteRejected`) as
-  before.
+  before. Naming a base is not reading history: a base is accepted when the
+  table's history rule lets the writer read it, or under the span rule
+  above whatever the history rule says (ch. 7.6). So concurrent edits
+  merge the same way under `readHistory: false`.
 - **No existence oracle.** The server never tells a client it already holds a
   node the client cannot read: an unreadable pull is answered as absent, and
   uploads are never skipped on the server's word. Deduplication is silent.
@@ -609,6 +639,8 @@ learns from them which stored columns can hold a chunked cell.
 
 An epoch whose `refs` reaches 0 is deleted, releasing its root; a root at 0
 releases its tree; a node no edge, root, lease or receipt holds is reclaimed.
+On a client, a tree that a commit yet to settle names is kept until it does
+(§19.8).
 Reclamation is queued in the transaction that released the last reference and
 runs on tick, so a version's value is retained exactly as long as the version.
 An update retains every new cell's epoch before it releases any old one, so an

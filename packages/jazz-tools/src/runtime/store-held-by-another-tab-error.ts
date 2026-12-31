@@ -14,8 +14,19 @@ export const STORE_HELD_BY_ANOTHER_TAB_ERROR_CODE = "store_held_by_another_tab";
  *   order don't wait: the newer one takes the store and the older tabs
  *   reload, see `createJazzClient`'s `onNewerBuild`.)
  *
- * Either way this tab joins on its own once the other tab lets go. Until
- * then its sync status is `connecting`.
+ * - A deploy changed the address of Jazz's worker file (a new Jazz version,
+ *   or a build that names every deployment in it), and another tab still runs
+ *   the earlier one. With `localFirst: "now"`, `createJazzClient` rejects
+ *   with this error after a few seconds: call it again. A session from
+ *   `startJazzClient` or a provider shows it (`status: "error"`), and starts
+ *   on its own once the other tab lets go; with `recovery: "action"` it
+ *   waits for `retry()`, which repeats what the user asked for. With
+ *   `"background"`, the default, the session runs on the
+ *   thin client meanwhile, with this error in its snapshot's
+ *   `localFirstUnavailable.error`.
+ *
+ * In the first two cases this tab joins on its own once the other tab lets
+ * go. Until then its sync status is `connecting`.
  *
  * If the other tab does not let go for a while (it is frozen in the
  * background, or the user keeps the other build open), the
@@ -58,4 +69,66 @@ export function isStoreHeldByAnotherTabError(
 ): error is Error & { readonly code: typeof STORE_HELD_BY_ANOTHER_TAB_ERROR_CODE } {
   if (!error || typeof error !== "object") return false;
   return (error as { code?: unknown }).code === STORE_HELD_BY_ANOTHER_TAB_ERROR_CODE;
+}
+
+const releases = new WeakMap<object, () => Promise<boolean>>();
+
+/** @internal A worker of another build owns the store: `isFree` asks whether it still does. */
+export function storeHeldByAnotherWorkerError(
+  busy: string,
+  isFree: () => Promise<boolean>,
+): StoreHeldByAnotherTabError {
+  const error = new StoreHeldByAnotherTabError(
+    `Another tab runs another deployment of this app and holds this account's local store: close or reload that tab (${busy})`,
+  );
+  releases.set(error, isFree);
+  return error;
+}
+
+/** @internal Whether a worker of another build held the store when this start failed. */
+export function heldByAnotherWorker(error: unknown): error is StoreHeldByAnotherTabError {
+  return typeof error === "object" && error !== null && releases.has(error);
+}
+
+const RELEASE_CHECK_MS = 1_000;
+const MAX_RELEASE_WAIT_MS = 60_000;
+
+/**
+ * @internal Resolves `true` once the worker that held the store let go, or
+ * `false` once `stop()` says so. After `refusals` earlier starts that found
+ * the store held although it had looked free, it waits longer. It looks from time to time instead of queueing
+ * for the worker's lock: a page frozen while it queues would be granted the
+ * lock and keep every worker from the store.
+ */
+export async function otherWorkerReleased(
+  error: StoreHeldByAnotherTabError,
+  stop: () => boolean,
+  refusals = 0,
+): Promise<boolean> {
+  const isFree = releases.get(error);
+  const atLeast =
+    refusals > 1 ? Math.min(RELEASE_CHECK_MS * 2 ** refusals, MAX_RELEASE_WAIT_MS) : 0;
+  for (let waited = RELEASE_CHECK_MS; isFree && !stop(); waited += RELEASE_CHECK_MS) {
+    await new Promise((resolve) => setTimeout(resolve, RELEASE_CHECK_MS));
+    if (stop()) return false;
+    if (waited >= atLeast && (await isFree())) return true;
+  }
+  return false;
+}
+
+/** @internal Run `start` again each time a worker of another build that held the store let go. */
+export async function startOnceReleased<T>(
+  start: () => Promise<T>,
+  stop: () => boolean,
+  onHeld?: (error: StoreHeldByAnotherTabError) => void,
+): Promise<T> {
+  for (let refusals = 0; ; refusals++) {
+    try {
+      return await start();
+    } catch (error) {
+      if (!heldByAnotherWorker(error)) throw error;
+      onHeld?.(error);
+      if (!(await otherWorkerReleased(error, stop, refusals))) throw error;
+    }
+  }
 }

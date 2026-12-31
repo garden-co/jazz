@@ -145,7 +145,13 @@ fn new_table_collisions_are_rejected_without_adopting_foreign_objects() {
         .err()
         .expect("must reject collision");
         assert_eq!(error.code, ErrorCode::Schema);
-        assert!(error.message.contains(object));
+        assert!(
+            error
+                .message
+                .to_lowercase()
+                .contains(&object.to_lowercase()),
+            "{error}"
+        );
         assert_eq!(
             other
                 .query_row(&format!("SELECT value FROM \"{object}\""), [], |r| r
@@ -505,7 +511,13 @@ fn foreign_index_names_refuse_initial_and_later_schemas() {
         .err()
         .expect("must refuse a foreign index");
         assert_eq!(error.code, ErrorCode::Schema);
-        assert!(error.message.contains(&foreign));
+        assert!(
+            error
+                .message
+                .to_lowercase()
+                .contains(&foreign.to_lowercase()),
+            "{error}"
+        );
         assert_eq!(
             other
                 .query_row(

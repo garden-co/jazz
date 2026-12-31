@@ -1,10 +1,5 @@
-import { resolveTelemetryCollectorUrlFromEnv } from "./telemetry-env.js";
 export { resolveTelemetryCollectorUrlFromEnv } from "./telemetry-env.js";
 import type { TimeInput, Tracer } from "@opentelemetry/api";
-
-export const DEFAULT_TELEMETRY_COLLECTOR_URL = "http://localhost:4318";
-
-export type TelemetryOptions = boolean | string;
 
 type TelemetrySignal = "traces" | "logs";
 type TelemetryAttributeValue = string | number | boolean;
@@ -88,14 +83,6 @@ const SEVERITY_NUMBER = {
   WARN: 13,
   ERROR: 17,
 } as const;
-
-export function resolveTelemetryCollectorUrl(
-  telemetry: TelemetryOptions | undefined,
-): string | undefined {
-  if (telemetry === true) return DEFAULT_TELEMETRY_COLLECTOR_URL;
-  if (typeof telemetry !== "string") return undefined;
-  return telemetry.trim() || undefined;
-}
 
 export function normalizeOtlpEndpoint(collectorUrl: string, signal: TelemetrySignal): string {
   const trimmed = collectorUrl.trim().replace(/\/+$/, "");

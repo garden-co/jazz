@@ -1,4 +1,4 @@
-export const POSTER_SHOP_FIXTURE_VERSION = 2;
+const POSTER_SHOP_FIXTURE_VERSION = 2;
 /**
  * A framework-neutral, deterministic workload contract for the app and its
  * topology receipt. "checkpoint" is a durable admin marker, not a request to

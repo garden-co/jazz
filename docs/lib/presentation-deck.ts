@@ -18,7 +18,7 @@ const imageTagPattern = /<img\b[\s\S]*?\bsrc=(["'])([\s\S]*?)\1[\s\S]*?\/?>/g;
 const slideHashPrefix = "slide=";
 const letterCanvasArrowMessageType = "jazz-letter-canvas:arrow-key";
 
-export function createPresentationSlideHref(basePath: string, slideSlug: string) {
+function createPresentationSlideHref(basePath: string, slideSlug: string) {
   return `${basePath}#${slideHashPrefix}${encodeURIComponent(slideSlug)}`;
 }
 

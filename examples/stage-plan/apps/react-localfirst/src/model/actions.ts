@@ -38,7 +38,7 @@ function activityEntry(
 /** Local rows and unsynced writes, after waiting up to 5 s for the server while online. */
 const LOCAL_OR_SERVER = { tier: "local-first", firstLoadRemoteWaitMs: 5_000 } as const;
 
-export function newInviteCode() {
+function newInviteCode() {
   // Full UUID entropy: the link is a reusable bearer capability.
   return crypto.randomUUID();
 }
@@ -50,10 +50,10 @@ export type ShowInput = Pick<Show, "name" | "venue" | "date" | "doors">;
  * write of these rows, including a repair from another tab, lands on the same
  * row instead of adding a second one.
  */
-export function chiefMembershipId(showId: string, account: string) {
+function chiefMembershipId(showId: string, account: string) {
   return nameBasedId(`stage-plan/chief/${showId}/${account}`);
 }
-export function firstInviteId(showId: string) {
+function firstInviteId(showId: string) {
   return nameBasedId(`stage-plan/first-invite/${showId}`);
 }
 

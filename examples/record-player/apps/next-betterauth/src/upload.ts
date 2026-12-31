@@ -6,7 +6,7 @@ import type { JazzRecordPlayerStore } from "./record-player";
  * `insertStreaming` consumes it. Nothing is buffered here: each chunk is
  * forwarded as soon as Jazz asks for it.
  */
-export function countingStream(
+function countingStream(
   file: Blob,
   onBytes: (sentBytes: number) => void,
 ): ReadableStream<Uint8Array> {
@@ -23,7 +23,7 @@ export function countingStream(
 }
 
 /** Reads a local file's duration with the browser's own decoder. */
-export function probeDurationMs(file: Blob): Promise<number> {
+function probeDurationMs(file: Blob): Promise<number> {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
     const audio = new Audio();
@@ -38,7 +38,7 @@ export function probeDurationMs(file: Blob): Promise<number> {
   });
 }
 
-export function titleFromFileName(name: string): string {
+function titleFromFileName(name: string): string {
   const base = name
     .replace(/\.[^.]+$/, "")
     .replace(/[_-]+/g, " ")

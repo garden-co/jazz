@@ -114,7 +114,7 @@ export function markdownPath(path: string): string {
   return path.startsWith("/docs") ? `/llms.mdx${path}` : path;
 }
 
-export const MAX_QUERY_CHARS = 200;
+const MAX_QUERY_CHARS = 200;
 
 /**
  * The query as it is echoed back: one line, capped, inside an inline code span

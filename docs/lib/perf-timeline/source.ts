@@ -4,8 +4,8 @@ import type { Timeline } from "./model.ts";
 // (.github/workflows/perf-timeline-snapshot.yml) builds the timeline once a
 // day and after every release, and uploads it to the `perf-timeline-data`
 // release. See README.md.
-export const snapshotTag = "perf-timeline-data";
-export const defaultSnapshotUrl = `https://github.com/garden-co/jazz/releases/download/${snapshotTag}/timeline.json`;
+const snapshotTag = "perf-timeline-data";
+const defaultSnapshotUrl = `https://github.com/garden-co/jazz/releases/download/${snapshotTag}/timeline.json`;
 // A daily job that has missed two runs is worth telling readers about.
 const staleAfterMs = 48 * 60 * 60 * 1000;
 

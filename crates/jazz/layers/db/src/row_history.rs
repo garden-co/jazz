@@ -50,7 +50,7 @@ pub struct RowErasure {
 }
 
 /// A write built on a version a history truncation removed.
-pub(crate) fn base_truncated(table: &str, row: RowUuid, seq: u64) -> Error {
+fn base_truncated(table: &str, row: RowUuid, seq: u64) -> Error {
     Error::with_reason(
         ErrorCode::WriteRejected,
         Reason::BaseTruncated,
@@ -97,7 +97,81 @@ struct Removed {
     versions_deleted: u64,
 }
 
+/// Why a removal is refused for a table as one schema version declares it.
+enum Refusal {
+    /// It has `branchBy`: a branch view over a frozen base reads the base's
+    /// row as it was at the cut, from history (SPEC 11 §11.3).
+    Branches,
+    /// It has this encrypted text column, whose current cells may derive
+    /// from marks whose inputs are versions in history (E2EE core hooks,
+    /// H12): truncating them could leave a cell unopenable. An erasure
+    /// removes the marks too.
+    SealedText(String),
+}
+
+impl Refusal {
+    fn of(removal: Removal, declared: &Table) -> Option<Self> {
+        if !declared.branch_by.is_empty() {
+            return Some(Self::Branches);
+        }
+        if removal == Removal::Erase {
+            return None;
+        }
+        declared
+            .columns
+            .iter()
+            .find(|column| super::text_marks::sealed_text(column))
+            .map(|column| Self::SealedText(column.name.clone()))
+    }
+}
+
 impl<Driver: SqlConnection + Send> Db<Driver> {
+    /// The handle an app at the schema version with structural hash `hash`
+    /// names `table` through: one that uses that version's names, so a table
+    /// a migration created or renamed is found by the name the app gives it.
+    /// Where that version has no such table, this handle: a table it dropped
+    /// or renamed is still reached by the name it had in this handle's
+    /// schema.
+    ///
+    /// # Errors
+    ///
+    /// `Schema` for a version this store has not admitted.
+    pub async fn handle_naming(
+        &self,
+        hash: &jazz_model::model::public_schema::SchemaHash,
+        table: &str,
+    ) -> Result<Db<Driver>, Error> {
+        let _operation = self.write_operation().await;
+        let inner = self.inner.without_overlay();
+        // Several hashes can be one version (defaults and indexes are not
+        // part of it), so the version comes from the definition.
+        let version = match crate::catalogue::schema(&inner.conn, hash).await? {
+            Some(schema) => Some(
+                JazzSchema::new(&schema)
+                    .map_err(|error| schema_error(format!("schema {hash}: {error}")))?
+                    .version_id(),
+            ),
+            None => None,
+        };
+        let admitted = inner.admitted();
+        let Some((_, schema)) = admitted.iter().find(|(id, _)| Some(*id) == version) else {
+            return Err(schema_error(format!(
+                "this store has not admitted schema version {hash}: deploy it first"
+            )));
+        };
+        let view = if schema.tables().iter().any(|t| t.name == table) {
+            Some(Rc::new(inner.named(schema)))
+        } else {
+            self.view.clone()
+        };
+        Ok(Db {
+            inner: self.inner.clone(),
+            view,
+            defer_fetches: self.defer_fetches,
+            origin: None,
+        })
+    }
+
     /// Truncate the history of rows `ids` of table `table` (this handle's
     /// name for it), on every branch: each row gets a new version at this
     /// call's position, with the content it has now and no content of its
@@ -115,9 +189,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     ///
     /// - `Protocol` on a store that is not the authority;
     /// - `Schema` for an unknown table, a system table, or one that is not
-    ///   supported yet: one with encrypted text-merge columns, whose current
-    ///   cells may derive from merge inputs kept in history, or one with
-    ///   `branchBy`, whose branch views read frozen bases from history;
+    ///   supported yet: one that any admitted version sharing the stored
+    ///   table gives encrypted text-merge columns, whose current cells may
+    ///   derive from merge inputs kept in history, or `branchBy`, whose
+    ///   branch views read frozen bases from history;
     /// - `Backpressure` while a cross-shard commit holds one of the rows,
     ///   or one of them changed since sessions were last sent changes:
     ///   retry later.
@@ -152,9 +227,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// # Errors
     ///
     /// - `Protocol` on a store that is not the authority;
-    /// - `Schema` for an unknown table, a system table, or one with
-    ///   `branchBy` (not supported yet: its branch views read frozen bases
-    ///   from history);
+    /// - `Schema` for an unknown table, a system table, or one that any
+    ///   admitted version sharing the stored table gives `branchBy` (not
+    ///   supported yet: its branch views read frozen bases from history);
     /// - `Backpressure` while a cross-shard commit holds one of the rows,
     ///   or one of them changed since sessions were last sent changes:
     ///   retry later.
@@ -193,28 +268,30 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .table(table)
             .map_err(|_| Error::new(ErrorCode::Schema, format!("unknown table `{table}`")))?
             .clone();
-        // A branch view over a frozen base reads the base's row as it was
-        // at the cut, from history (SPEC 11 §11.3).
-        if !declared.branch_by.is_empty() {
-            return Err(unsupported(format!(
-                "{} table `{table}`, whose `branchBy` views read frozen bases from history",
-                removal.verb()
-            )));
-        }
-        // A current encrypted text cell may derive from marks whose inputs
-        // are versions in history (E2EE core hooks, H12): truncating them
-        // could leave it unopenable. An erasure removes the marks too.
-        if removal == Removal::Truncate
-            && let Some(column) = declared
-                .columns
-                .iter()
-                .find(|column| super::text_marks::sealed_text(column))
-        {
-            return Err(unsupported(format!(
-                "truncating the history of table `{table}`, whose encrypted text column `{}` \
-                 merges over versions kept in history",
-                column.name
-            )));
+        // Every version that stores its rows in this table counts, not only
+        // the one the caller names it by: they share its history.
+        let (refusal, whose) = match Refusal::of(removal, &declared) {
+            Some(refusal) => (Some(refusal), "whose"),
+            None => (
+                inner.shared_table_refusal(removal, &declared.stored),
+                "which another schema version shares and whose",
+            ),
+        };
+        match refusal {
+            Some(Refusal::Branches) => {
+                return Err(unsupported(format!(
+                    "{} table `{table}`, {whose} `branchBy` views read frozen bases from history",
+                    removal.verb()
+                )));
+            }
+            Some(Refusal::SealedText(column)) => {
+                return Err(unsupported(format!(
+                    "{} table `{table}`, {whose} encrypted text column `{column}` merges over \
+                     versions kept in history",
+                    removal.verb()
+                )));
+            }
+            None => {}
         }
         let stored = declared.stored.clone();
         let rows: Vec<[u8; 16]> = ids.iter().map(|id| *id.0.as_bytes()).collect();
@@ -290,6 +367,29 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// Why some admitted version, or the owner's schema, refuses `removal`
+    /// of rows of stored table `stored`.
+    fn shared_table_refusal(&self, removal: Removal, stored: &str) -> Option<Refusal> {
+        let refusal = |schema: &Schema| {
+            schema
+                .tables
+                .values()
+                .filter(|table| table.stored == stored)
+                .find_map(|table| Refusal::of(removal, table))
+        };
+        refusal(&self.owner()).or_else(|| {
+            let names = self.names();
+            self.admitted()
+                .iter()
+                .filter(|(version, _)| {
+                    names
+                        .get(version)
+                        .is_some_and(|names| names.tables.values().any(|(name, _)| name == stored))
+                })
+                .find_map(|(_, schema)| refusal(&self.named(schema)))
+        })
+    }
+
     /// The branch keys stored table `stored` holds row `row` on.
     async fn branch_keys(&self, stored: &str, row: RowUuid) -> Result<Vec<Vec<u8>>, Error> {
         let sql = format!("SELECT _branch FROM {} WHERE id = ?1", quote(stored));

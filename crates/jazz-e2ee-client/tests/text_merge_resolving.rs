@@ -19,9 +19,6 @@
 //! still and steps it ([`E2eeClient::advance_settle_clock`]), and runs the
 //! resolve pass ([`E2eeClient::resolve_merges`]) where a runtime would.
 
-// Behind the `e2ee-text-merge` gate (this crate's feature).
-#![cfg(feature = "e2ee-text-merge")]
-
 mod common;
 
 use std::cell::RefCell;
@@ -71,6 +68,7 @@ fn schema() -> JazzSchema {
         indexed_columns: None,
         composite_indexes: Vec::new(),
         policies,
+        sharding: None,
         branch_by: Vec::new(),
         history: Default::default(),
     };
@@ -152,6 +150,8 @@ struct Pipe {
     client: bool,
     /// Every message this end sent, when kept.
     sent: Option<Rc<RefCell<Vec<SyncMessage>>>>,
+    /// The device's author, on a device's end.
+    author: Option<AuthorSubject>,
 }
 
 thread_local! {
@@ -159,6 +159,9 @@ thread_local! {
     /// accepted: a resolver's upload of it arrives with a wrong inputs
     /// digest, which the authority refuses (`stale-inputs`).
     static HELD_BACK: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+    /// While set, the device of this author sends no `FetchMergeInputs`:
+    /// the inputs of its merges never arrive.
+    static NO_FETCHES_FROM: std::cell::Cell<Option<AuthorSubject>> = const { std::cell::Cell::new(None) };
 }
 
 /// Spoil the inputs digest of each resolution of the mark at `at` that
@@ -195,6 +198,12 @@ impl Transport for Pipe {
             && let Some(at) = HELD_BACK.get()
         {
             spoil_resolutions_of(&mut message, at);
+        }
+        if self.author.is_some()
+            && self.author == NO_FETCHES_FROM.get()
+            && matches!(message, SyncMessage::FetchMergeInputs { .. })
+        {
+            return Ok(());
         }
         if let Some(sent) = &self.sent {
             sent.borrow_mut().push(message.clone());
@@ -236,6 +245,7 @@ fn link_logged(
         inbound: down.clone(),
         client: true,
         sent,
+        author: Some(who),
     })));
     let claims = BTreeMap::from([(
         jazz::query::provider_claim_key("role"),
@@ -247,6 +257,7 @@ fn link_logged(
             inbound: up,
             client: false,
             sent: None,
+            author: None,
         }),
         who,
         Some(claims.clone()),
@@ -670,6 +681,39 @@ fn an_explicit_write_resolves() {
     for i in 0..3 {
         assert_eq!(net.read(i, row).as_deref(), Some("a B C"));
     }
+}
+
+/// Contract: a resolution is sealed only under a key a write of its row
+/// would be given at once. While the space needs rotation (a member was
+/// removed and may hold the current version), a write waits for a newer
+/// version or is granted the held one only after the device document is
+/// read (§6.4); the resolver does neither, so it does not resolve. Readers
+/// still derive the merge.
+///
+/// ```text
+/// alice-0, alice-1: concurrent edits ──► one mark
+/// alice-2 (editor, live): the space now needs rotation
+/// the delay passes; alice-2's resolve pass ──► no resolution, still derived
+/// ```
+#[test]
+fn a_space_that_needs_rotation_is_not_resolved() {
+    let net = Net::with(true, "editor");
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.settle(&[2]);
+    let address = common::address(&net.devices[2].db, net.space);
+    net.devices[2]
+        .client
+        .mark_rotation_pending_for_test(&address);
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER + Duration::from_millis(2));
+    net.settle(&[2]);
+    assert!(
+        net.rows("resolution").is_empty(),
+        "sealed under the held key"
+    );
+    assert_eq!(net.read(2, row).as_deref(), Some("a B C"));
+    assert_eq!(net.metrics(2).in_flight, 0, "{:?}", net.metrics(2));
 }
 
 // ---- permissions ----
@@ -1778,4 +1822,111 @@ fn a_mark_below_an_unopenable_resolution_is_fetched_too() {
         net.read(2, row).as_deref() == Some(small("A", "B", "C").as_str()),
         "both marks derived"
     );
+}
+
+// ---- editing a cell while its merge is pending ----
+
+/// Device `i` writes `text` to `row`'s body as an edit of `edited_from`
+/// (`editedFrom`).
+fn edit(net: &Net, i: usize, row: RowUuid, edited_from: &str, text: &str) -> Result<(), Error> {
+    block_on(net.devices[i].db.update_with_large_value_mutations(
+        "docs",
+        row,
+        BTreeMap::new(),
+        vec![jazz::db::LargeValueUpdate::TextEdit {
+            column: "body".to_owned(),
+            text: text.to_owned(),
+            edited_from: edited_from.to_owned(),
+        }],
+        Default::default(),
+    ))
+    .map(|_| ())
+}
+
+/// Contract (E2EE protocol §5.7, `editedFrom`): an edit of an encrypted
+/// text cell whose merge this device can't work out yet fails
+/// `merge-pending` (code `NotObserved` with that reason, which the Rust
+/// and FFI clients pass on rather than calling it "no such row"), writes
+/// nothing, and doesn't wait. No resolution exists: devices 0 and 1 edit
+/// concurrently while device 2 is offline, and nobody saves the merge.
+/// Once the inputs device 2 fetches arrive, it reads the merge, its edit
+/// of the merged value goes through, and every device reads both earlier
+/// edits and its own, and the merge is saved.
+///
+/// ```text
+/// device 0:  a b c ──► A b c ─┐
+/// device 1:  a b c ──► a B c ─┴─ mark, no resolution
+/// device 2:  (offline) ── back, no inputs ──✗ edit: merge-pending ── inputs ── A B c ── edit ──► A B C
+/// ```
+#[test]
+fn an_edit_of_a_pending_merge_fails_merge_pending_then_edits_the_merge() {
+    let net = Net::with(true, "editor");
+    let row = net.insert(0, &large("a", "b", "c"));
+    net.sync_all();
+    net.offline(2);
+    net.write(0, row, "body", &large("A", "b", "c"));
+    net.write(1, row, "body", &large("a", "B", "c"));
+    net.sync(&[0]);
+    net.sync(&[1]);
+    assert_eq!(net.rows("mark").len(), 1, "the writes merge");
+    assert!(net.rows("resolution").is_empty(), "nobody saved the merge");
+    // Device 2 comes back, and everything the server sends arrives, but
+    // its requests for the merge's inputs go nowhere.
+    NO_FETCHES_FROM.set(Some(author(2)));
+    net.online(2);
+    net.sync(&[2]);
+    let db = &net.devices[2].db;
+    let strict = block_on(db.all_strict(
+        &db.prepare_query(&Query::from("docs")).unwrap(),
+        ReadOpts::for_read_tier(ReadTier::LocalOnly),
+    ));
+    let error = strict.expect_err("a strict read of a pending merge");
+    assert_eq!(error.reason.map(|r| r.as_str()), Some("merge-pending"));
+    assert_eq!(net.read(2, row), None, "left out while pending");
+    let error = edit(&net, 2, row, &large("a", "b", "c"), &large("a", "b", "C"))
+        .expect_err("an edit of a pending merge");
+    assert_eq!(
+        error.reason.map(|r| r.as_str()),
+        Some("merge-pending"),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("NotObserved: merge-pending"),
+        "the clients tell it from a missing row by this: {error}"
+    );
+
+    // The inputs are let through. A fetch with no answer may be asked
+    // again once `REFETCH_AFTER` has passed, which forgetting it stands
+    // for; the next read that may ask the server asks.
+    NO_FETCHES_FROM.set(None);
+    net.devices[2].db.forget_merge_fetches_for_test();
+    assert_eq!(read_fetching(&net, row), None, "still pending");
+    net.sync_all();
+    let merged = large("A", "B", "c");
+    assert!(
+        net.read(2, row).as_deref() == Some(merged.as_str()),
+        "derived once the inputs arrived"
+    );
+    edit(&net, 2, row, &merged, &large("A", "B", "C")).expect("an edit of the merged value");
+    net.settle(&[0, 1, 2]);
+    net.sync_all();
+    let edited = large("A", "B", "C");
+    let lost: Vec<usize> = (0..3)
+        .filter(|&i| net.read(i, row).as_deref() != Some(edited.as_str()))
+        .collect();
+    assert!(lost.is_empty(), "devices {lost:?} lost edits");
+    assert!(
+        !net.rows("resolution").is_empty(),
+        "the merge was saved once it could be worked out"
+    );
+    for (i, device) in net.devices.iter().enumerate() {
+        let reports = device.client.take_reports();
+        assert!(
+            !reports.iter().any(|r| matches!(
+                r,
+                Report::MergeMismatch { .. } | Report::MergeFallback { .. }
+            )),
+            "device {i}: {reports:?}"
+        );
+    }
 }

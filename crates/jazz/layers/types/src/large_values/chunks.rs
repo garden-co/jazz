@@ -11,8 +11,6 @@ use std::pin::Pin;
 use bytes::Bytes;
 use thiserror::Error;
 
-use super::ContentHash;
-
 /// A node to retrieve, by the object hash the reader verifies.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ChunkRequest {
@@ -22,20 +20,6 @@ pub struct ChunkRequest {
 
 /// Executor-local future returned by a chunk capability.
 pub type ChunkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
-
-/// Why a local chunk store refused a request.
-#[derive(Clone, Debug, Error, PartialEq, Eq)]
-pub enum ChunkStorageError {
-    /// The node is not stored here.
-    #[error("chunk is unavailable")]
-    Unavailable,
-    /// The stored bytes do not match the requested object hash.
-    #[error("staged chunk failed integrity validation")]
-    Integrity,
-    /// The backend failed.
-    #[error("chunk storage failed: {0}")]
-    Backend(String),
-}
 
 /// Why a chunk could not be retrieved, locally or from a peer.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -57,25 +41,8 @@ pub enum ChunkError {
     Integrity,
 }
 
-impl From<ChunkStorageError> for ChunkError {
-    fn from(error: ChunkStorageError) -> Self {
-        match error {
-            ChunkStorageError::Unavailable => Self::Unavailable,
-            ChunkStorageError::Integrity => Self::Integrity,
-            error => Self::Backend(error.to_string()),
-        }
-    }
-}
-
 /// Exact retrieval of one node, wherever it lives.
 pub trait ChunkProvider {
     /// The encoded node `request` names.
     fn get(&self, request: ChunkRequest) -> ChunkFuture<'_, Result<Bytes, ChunkError>>;
-}
-
-/// Exact reads from the local chunk store only, used to validate an upload
-/// before its staging receipt is issued.
-pub trait ChunkReader {
-    /// The encoded node whose object hash is `hash`.
-    fn get(&self, hash: ContentHash) -> ChunkFuture<'_, Result<Bytes, ChunkStorageError>>;
 }

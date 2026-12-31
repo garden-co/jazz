@@ -66,14 +66,6 @@ fn residual_key(salt: &[u8; 32], residual: &Residual) -> [u8; 32] {
 }
 
 impl PreparedQuery {
-    /// For a query the encryption hooks rewrote: a space whose known chain
-    /// has epochs this device does not hold, so the result may miss rows
-    /// of it (protocol §4.5).
-    #[cfg(feature = "e2ee-client")]
-    pub fn e2ee_incomplete(&self) -> Option<&SpaceAddress> {
-        self.planned.as_ref()?.incomplete.as_ref()
-    }
-
     /// For a query the encryption hooks rewrote: the held epochs its
     /// tokens were computed for. A new held epoch needs a new preparation.
     #[cfg(feature = "e2ee-client")]

@@ -5,6 +5,8 @@
  */
 import { PostcardReader, PostcardWriter } from "../runtime/native-runtime/native-codec.js";
 
+/** Thin reads run on the server, which applies m.require before sending results. */
+export const FEATURE_NULL_DEFAULTS = 1 << 24;
 /** `FEATURE_THIN_RESULTS` in `crates/jazz/layers/protocol/src/wire.rs`. */
 export const FEATURE_THIN_RESULTS = 1 << 10;
 /** `FEATURE_THIN_VIEW_PARTIAL_UPDATES`: the server serves
@@ -103,7 +105,8 @@ export type ThinBody =
   | { type: "staged"; row: Uint8Array }
   | { type: "snapshot"; snapshot: Uint8Array }
   | { type: "written"; row: Uint8Array; seq: number }
-  | { type: "error"; code: string; message: string };
+  | { type: "error"; code: string; message: string }
+  | { type: "pastRows"; rows: Uint8Array; relation: boolean; answeredAt: number };
 
 export interface ThinResponse {
   id: number;
@@ -413,6 +416,14 @@ export function decodeThinResponse(frame: Uint8Array): ThinResponse {
       break;
     case 7:
       body = { type: "error", code: reader.string(), message: reader.string() };
+      break;
+    case 8:
+      body = {
+        type: "pastRows",
+        rows: reader.bytes(),
+        relation: reader.bool(),
+        answeredAt: reader.u64(),
+      };
       break;
     default:
       throw new Error(`unknown thin response body ${variant}`);

@@ -1,5 +1,5 @@
 import type { Db } from "jazz-tools";
-import type { Jazz } from "jazz-tools/backend";
+import type { BackendClientSession, Jazz } from "jazz-tools/backend";
 
 export type VerifiedRequest = {
   accountId: string;
@@ -11,17 +11,22 @@ export type VerifiedRequest = {
 /**
  * The caller behind an API request, from its Better Auth session cookie (see
  * `authenticate` in jazz.server.ts): their Jazz account, and a
- * backend-authority `Db` that stamps writes as them.
+ * backend-authority `Db` of `client` that stamps writes as them.
  *
- * Returns null only when nobody is signed in. Anything else, such as an
- * unreachable sync server, is rethrown.
+ * Returns null when nobody is signed in, or the caller has no Jazz account
+ * yet (they get one when the browser first signs in to Jazz). Anything else,
+ * such as an unreachable sync server, is rethrown.
  */
 export async function verifiedRequest(
   jazz: Jazz,
+  client: BackendClientSession,
   request: Request,
 ): Promise<VerifiedRequest | null> {
-  const accountId = await jazz.accountFor(request);
-  if (!accountId) return null;
-  const db = await jazz.withAttribution(request);
-  return { accountId, claims: db.getAuthState().session?.claims ?? {}, db };
+  const session = await jazz.sessionFor(request);
+  if (!session?.user) return null;
+  return {
+    accountId: session.user,
+    claims: session.claims,
+    db: await client.withAttribution(session),
+  };
 }

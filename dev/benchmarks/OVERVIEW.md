@@ -19,7 +19,7 @@ receipt and state where that receipt is retained.
 | harness                        | output and retention                                                                                                                           |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | deterministic benchmark checks | targeted local API compilation; CI compiles all maintained targets and runs scenario assertions                                                |
-| CodSpeed                       | performance comparison for the example benchmark crates on benchmark-labeled PRs and every default-branch merge                                |
+| CodSpeed                       | performance comparison for the example benchmark crates when a PR gets the `benchmark` label, and every default-branch merge                   |
 | realistic native/browser       | local-only scenario runners; their CI coverage moved to the example CodSpeed benches and the realistic CI harness was retired                  |
 | Criterion                      | native reports under `target/criterion`; benchmark-specific JSON receipts may survive separately, but Criterion output itself is machine-local |
 | WASM probes                    | harness-native output; retain deliberately when a result is used to justify a decision                                                         |

@@ -15,6 +15,7 @@
 
 use jazz::db::{Db, ErrorCode, Reason, WireWrite};
 use jazz::e2ee::{Provisional, TransactionFate};
+use jazz::query::{col, eq, lit};
 use jazz::tools::OpenTransactionId;
 use jazz_e2ee::protocol::ProtocolError;
 use jazz_e2ee::protocol::content::{CreationFate, HeldSpace};
@@ -23,9 +24,15 @@ use jazz_e2ee::protocol::space::AccountDirectory;
 use jazz_e2ee::protocol::space::build::{Author, space_root};
 
 use super::{by_id, has_live_key, has_unpublished};
+use crate::account::ReadTally;
 use crate::account::rows::{self, uuid_cell};
 use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
+
+/// How long a root another tab may have made stays absent at the authority
+/// before this one waits for it no longer: far longer than that tab takes to
+/// hand its commit to their worker, unless it stands still.
+const HANDED_OVER: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl E2eeClient {
     /// Prepares a root for `address` from this device's last verified
@@ -35,7 +42,7 @@ impl E2eeClient {
     pub(crate) async fn prepare_creation(&self, address: &SpaceAddress) -> Result<(), ClientError> {
         let records = {
             let account = self.account.borrow();
-            let account = account.as_ref().ok_or(ClientError::NoAccount)?;
+            let account = account.as_ref().ok_or_else(|| self.no_account())?;
             let ledgers = [account.public.clone()];
             let directory = AccountDirectory::new(
                 &ledgers,
@@ -80,6 +87,18 @@ impl E2eeClient {
         address: &SpaceAddress,
         root: Option<&str>,
     ) -> Result<bool, ClientError> {
+        self.settle_creations_by(db, address, root, true).await
+    }
+
+    /// As [`Self::settle_creations`]; without `ask`, one that only the
+    /// authority can tell stays undecided.
+    async fn settle_creations_by(
+        &self,
+        db: &Db,
+        address: &SpaceAddress,
+        root: Option<&str>,
+        ask: bool,
+    ) -> Result<bool, ClientError> {
         let roots: Vec<String> = self
             .shared
             .keys
@@ -92,7 +111,10 @@ impl E2eeClient {
             .collect();
         let mut undecided = false;
         for root_id in roots {
-            let fate = self.creation_fate(db, address, &root_id).await?;
+            let other = root.is_some_and(|root| root != root_id);
+            let fate = self
+                .creation_fate(db, address, &root_id, other, ask)
+                .await?;
             let settled = {
                 let keys = self.shared.keys.borrow();
                 keys.held.space(&root_id).cloned().map(|mut space| {
@@ -102,7 +124,8 @@ impl E2eeClient {
             };
             let Some(settled) = settled else { continue };
             if has_unpublished(&settled) {
-                undecided |= fate == CreationFate::Undecided;
+                undecided |= fate == CreationFate::Undecided
+                    && !(self.shared.keys.borrow().held).is_given_up(&settled);
                 continue;
             }
             {
@@ -114,19 +137,19 @@ impl E2eeClient {
             }
             self.keep(settled).await?;
             self.shared.creations.borrow_mut().refused.remove(&root_id);
+            (self.shared.uploads.borrow_mut())
+                .absent_since
+                .remove(&root_id);
         }
         Ok(undecided)
     }
 
-    /// Whether this device holds a key of `address` that is not `refused`.
+    /// Whether this device holds a key of `address` that is not `refused` or
+    /// given up for now.
     pub(crate) fn holds_live_key(&self, address: &SpaceAddress) -> bool {
-        self.shared
-            .keys
-            .borrow()
-            .held
-            .roots_of(address)
-            .iter()
-            .any(|space| has_live_key(space))
+        let held = &self.shared.keys.borrow().held;
+        (held.roots_of(address).into_iter())
+            .any(|space| has_live_key(space) && !held.is_given_up(space))
     }
 
     /// Stops the automatic paths for `address` when `error` is the
@@ -143,19 +166,23 @@ impl E2eeClient {
     }
 
     /// Settles the creations of this run that the authority has since
-    /// accepted or refused.
+    /// accepted or refused, as far as this device's store tells: a write
+    /// does not wait for answers about other spaces.
     pub(crate) async fn settle_pending(&self, db: &Db) -> Result<(), ClientError> {
         let addresses = self.unpublished_addresses();
         for address in addresses {
-            self.settle_creations(db, &address, None).await?;
+            self.settle_creations_by(db, &address, None, false).await?;
         }
         Ok(())
     }
 
     /// Whether the authority shows the root `root_id` of `address`: an
     /// online ledger read, never the local store alone. `Undecided` when
-    /// it cannot be read (offline, or rows this client cannot decode may
-    /// hide the answer).
+    /// it cannot be read (offline, not answered by the authority, or rows
+    /// this client cannot decode may hide the answer), and when it shows
+    /// neither the root nor this account as a member: it shows a space's roots
+    /// to its members only, so one it accepted looks absent until the account
+    /// is a member again.
     async fn root_at_authority(
         &self,
         db: &Db,
@@ -166,13 +193,33 @@ impl E2eeClient {
             return Ok(CreationFate::Undecided);
         }
         let query = by_id(rows::SPACE_ROOTS, root_id)?;
-        let skipped = std::cell::Cell::new(0);
+        let asked = self.shared.uploads.borrow().asking.get(address).cloned();
+        let skipped = ReadTally::default();
         let tx = OpenTransactionId::new();
-        db.begin_serializable(tx).await?;
+        // Going offline ends the read's wait for the authority: undecided,
+        // as when it starts offline.
         let read = self
-            .read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(db, tx, &skipped, query)
+            .while_online(async {
+                db.begin_serializable(tx).await?;
+                let _abandon = crate::account::AbandonOnDrop(db, tx);
+                let (roots, _) = self
+                    .read_rows::<jazz_e2ee::protocol::records::space::SpaceRoot>(
+                        db, tx, &skipped, query,
+                    )
+                    .await?;
+                let shown = !roots.is_empty() || {
+                    let account = lit(rows::account_id_cell(&self.shared.account_id)?);
+                    let member = super::space_query(rows::SPACE_MEMBERS, address)?
+                        .filter(eq(col("accountId"), account));
+                    let read = db.tx_ref(tx).ledger_read_query(&member).await?;
+                    if !read.authority {
+                        skipped.unanswered.set(true);
+                    }
+                    !read.rows.is_empty()
+                };
+                Ok::<_, ClientError>((roots, shown))
+            })
             .await;
-        let _ = db.abandon_transaction_handle(tx);
         match read {
             Ok((roots, _))
                 if roots.iter().any(|root| {
@@ -182,7 +229,24 @@ impl E2eeClient {
             {
                 Ok(CreationFate::Accepted)
             }
-            Ok(_) if skipped.get() > 0 => Ok(CreationFate::Undecided),
+            Ok((_, shown)) if !shown || skipped.rows.get() > 0 => {
+                // In a tab, another one may still hand over the commit that
+                // makes this account a member, with the space and its root.
+                let answered = skipped.rows.get() == 0 && !skipped.unanswered.get();
+                if !shown && answered && !db.is_non_durable_client() {
+                    // The key can never be settled; commits under it are
+                    // refused like any other of someone who is no member.
+                    let mut uploads = self.shared.uploads.borrow_mut();
+                    uploads.untold.insert(root_id.to_owned());
+                    uploads.showed_member(address, false, asked.unwrap_or_default());
+                    drop(uploads);
+                    db.recheck_held_uploads();
+                }
+                Ok(CreationFate::Undecided)
+            }
+            // Another tab's commit of it may wait in the worker, which then
+            // does not call its answer the authority's.
+            Ok(_) if skipped.unanswered.get() => Ok(CreationFate::Undecided),
             Ok(_) => Ok(CreationFate::NotAccepted),
             Err(ClientError::Database(error)) if error.code == ErrorCode::NotObserved => {
                 Ok(CreationFate::Undecided)
@@ -193,12 +257,15 @@ impl E2eeClient {
 
     /// What became of the transaction that carries the root `root_id`
     /// (protocol §5.4): from this device's own store while the store has
-    /// the row, otherwise from the authority.
+    /// the row, otherwise from the authority, if it may `ask` it. One it
+    /// does not show lost if it showed the space with an `other` root.
     async fn creation_fate(
         &self,
         db: &Db,
         address: &SpaceAddress,
         root_id: &str,
+        other: bool,
+        ask: bool,
     ) -> Result<CreationFate, ClientError> {
         let in_flight = {
             let creations = self.shared.creations.borrow();
@@ -217,6 +284,9 @@ impl E2eeClient {
             }
             Err(error) => return Err(error.into()),
         };
+        if !read.rows.is_empty() {
+            self.shared.keys.borrow_mut().held.expect_again(root_id);
+        }
         Ok(match read.rows.first() {
             Some((_, Provisional::Accepted(_))) => CreationFate::Accepted,
             Some((_, Provisional::Own(tx))) => match db.transaction_fate(*tx).await? {
@@ -240,12 +310,40 @@ impl E2eeClient {
                 if in_flight {
                     return Ok(CreationFate::Undecided);
                 }
+                if other {
+                    return Ok(CreationFate::NotAccepted);
+                }
+                if !ask {
+                    return Ok(CreationFate::Undecided);
+                }
                 // Not in the store, and not a root this run is staging:
                 // never committed, refused, or a store that lost the
                 // commit. Only the authority says which.
-                self.root_at_authority(db, address, root_id).await?
+                match self.root_at_authority(db, address, root_id).await? {
+                    // A tab may hold a key another tab made, whose commit has
+                    // not reached the worker they share. However long that
+                    // takes, it may still come: only an answer about that
+                    // commit settles the key.
+                    CreationFate::NotAccepted if db.is_non_durable_client() => {
+                        self.stop_waiting_for(root_id);
+                        CreationFate::Undecided
+                    }
+                    fate => fate,
+                }
             }
         })
+    }
+
+    /// The authority shows no root `root_id`, which another tab may have made:
+    /// one that stays absent is given up for now, so that writes here get
+    /// another key.
+    fn stop_waiting_for(&self, root_id: &str) {
+        let now = self.shared.now();
+        let mut uploads = self.shared.uploads.borrow_mut();
+        let since = uploads.absent_since.entry(root_id.to_owned());
+        if now >= *since.or_insert(now) + HANDED_OVER {
+            self.shared.keys.borrow_mut().held.give_up_for_now(root_id);
+        }
     }
 
     /// The refusal of the commit that inserted this root, whether its
@@ -282,29 +380,43 @@ impl E2eeClient {
     /// Settles the creations this device's store holds from an earlier run
     /// (protocol §5.4): each `unpublished` key by its root's fate; a root
     /// that was accepted is looked up online, to see whether it is the
-    /// space's root. Nothing is staged. It runs once per run before any
-    /// automatic path, and may be called again.
+    /// space's root. Nothing is staged. A write runs it for its own space
+    /// first (`reconcile_once`); it may be called again.
     pub async fn reconcile(&self, db: &Db) -> Result<(), ClientError> {
         self.ensure_open()?;
-        let addresses = self.unpublished_addresses();
-        let online = self.shared.keys.borrow().online;
-        for address in addresses {
-            if online {
-                // Reads the space too, to learn whether an accepted root
-                // is the space's root.
-                self.acquire_full(db, &address).await?;
-            } else {
-                self.settle_creations(db, &address, None).await?;
-            }
+        for address in self.unpublished_addresses() {
+            self.reconcile_space(db, &address).await?;
         }
-        self.reconciled.set(true);
         Ok(())
     }
 
-    pub(crate) async fn reconcile_once(&self, db: &Db) -> Result<(), ClientError> {
-        if self.reconciled.get() {
+    async fn reconcile_space(&self, db: &Db, address: &SpaceAddress) -> Result<(), ClientError> {
+        if self.shared.keys.borrow().online {
+            // Reads the space too, to learn whether an accepted root is the
+            // space's root.
+            self.acquire_full(db, address).await?;
+        } else {
+            self.settle_creations(db, address, None).await?;
+        }
+        self.reconciled.borrow_mut().insert(address.clone());
+        Ok(())
+    }
+
+    /// Reconciles the creations of `address` an earlier run left, once per
+    /// run: only those of the space written to, so the write waits for no
+    /// other's.
+    pub(crate) async fn reconcile_once(
+        &self,
+        db: &Db,
+        address: &SpaceAddress,
+    ) -> Result<(), ClientError> {
+        if self.reconciled.borrow().contains(address) {
             return Ok(());
         }
-        self.reconcile(db).await
+        if self.unpublished_addresses().contains(address) {
+            return self.reconcile_space(db, address).await;
+        }
+        self.reconciled.borrow_mut().insert(address.clone());
+        Ok(())
     }
 }

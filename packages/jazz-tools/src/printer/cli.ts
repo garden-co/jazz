@@ -23,7 +23,10 @@ export interface PrintTsOptions {
   /** Keep the permissions in their own permissions.ts. */
   separatePermissions?: boolean;
   /** The engine snapshot of a version (default: `snapshotFromVersion` from the migrations tooling). */
-  snapshot?: (tables: Record<string, TableJson>) => Snapshot | Promise<Snapshot>;
+  snapshot?: (
+    tables: Record<string, TableJson>,
+    systemTablesVersion: number,
+  ) => Snapshot | Promise<Snapshot>;
 }
 
 /** Write the TS sources; returns the files written, relative to `dir`. */
@@ -70,10 +73,10 @@ export async function printTs(options: PrintTsOptions): Promise<string[]> {
 }
 
 async function defaultSnapshot(): Promise<
-  (tables: Record<string, TableJson>) => Promise<Snapshot>
+  (tables: Record<string, TableJson>, systemTablesVersion: number) => Promise<Snapshot>
 > {
   const { snapshotFromVersion } = await import("../dev/migrations.js");
-  return (tables) => snapshotFromVersion(tables as never);
+  return (tables, systemTablesVersion) => snapshotFromVersion(tables as never, systemTablesVersion);
 }
 
 export async function runPrintTs(args: string[]): Promise<void> {

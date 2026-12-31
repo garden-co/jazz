@@ -71,13 +71,6 @@ export function mintSelfSignedToken(
   return `${signingInput}.${base64url(signature)}`;
 }
 
-/** The user id a seed signs as. */
-export function selfSignedUserId(secret: string): string {
-  useSmallBaseWindow();
-  const publicKey = ed25519.getPublicKey(signingKeyFromSeed(decodeSeed(secret)));
-  return formatUuid(uuidV5(KEY_NAMESPACE, publicKey));
-}
-
 function signingKeyFromSeed(seed: Uint8Array): Uint8Array {
   const input = new Uint8Array(SIGN_DOMAIN.length + seed.length);
   input.set(encoder.encode(SIGN_DOMAIN));

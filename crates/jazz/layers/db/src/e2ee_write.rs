@@ -221,9 +221,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(None);
         }
-        let author = match options.identity {
+        let author = match &options.identity {
             WriteIdentity::Database => self.stamp_author(),
-            WriteIdentity::Session(author) => author,
+            WriteIdentity::Session(author, _) => *author,
             WriteIdentity::Attribution(_) => return Ok(None),
         };
         let Some(account) = author.account_id() else {
@@ -248,7 +248,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             ]),
             InsertOptions {
                 row_id: Some(self.ids.borrow_mut().next_row_id()),
-                identity: options.identity,
+                identity: options.identity.clone(),
                 updated_at_ms: options.updated_at_ms,
                 ..Default::default()
             },
@@ -433,7 +433,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     cells,
                     InsertOptions {
                         row_id: Some(row),
-                        identity: identity.unwrap_or_default(),
+                        identity: identity.clone().unwrap_or_default(),
                         ..InsertOptions::default()
                     },
                 )

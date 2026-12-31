@@ -279,6 +279,14 @@ impl<C: jazz::storage::SqlConnection + Send> ServerCore<C> {
         self.settle(session, opened)
     }
 
+    /// Check both new and restored connections against the whole catalogue.
+    pub fn admit_schema_features(
+        &self,
+        features: jazz::wire::WireFeatures,
+    ) -> Result<(), SessionOpenError> {
+        self.owner.admit_schema_features(features)
+    }
+
     /// Refuses a sync link that negotiated `features` when the app's
     /// encryption settings refuse older clients. A session open when they
     /// start to, or restored after, ends at the next tick.
@@ -1357,6 +1365,43 @@ mod tests {
         assert!(opened.is_ok(), "{opened:?}");
     }
 
+    #[test]
+    fn portable_sessions_refuse_unnegotiated_snapshot_transactions() {
+        let mut core = core();
+        let pinned = bundle(&deploy(&mut core, deploy_request(&source())));
+        let session = core
+            .open_thin_session(
+                alice(),
+                BTreeMap::new(),
+                Some(pinned),
+                CommitUnitTrust::Session,
+            )
+            .unwrap();
+        send_thin(
+            &mut core,
+            session,
+            0,
+            jazz::thin::ThinOp::Schema {
+                schema: serde_json::to_vec(&source()).unwrap(),
+            },
+        );
+        assert_eq!(answers(&mut core, session), [(0, jazz::thin::ThinBody::Ok)]);
+        send_thin(
+            &mut core,
+            session,
+            1,
+            jazz::thin::ThinOp::CloseSnapshot {
+                at: 1,
+                transaction: Some("0190f3e4000070008000000000000077".to_owned()),
+            },
+        );
+        let got = answers(&mut core, session);
+        assert!(
+            matches!(got.as_slice(), [(1, jazz::thin::ThinBody::Error { .. })]),
+            "an unnegotiated user session opened an exact-snapshot transaction: {got:?}"
+        );
+    }
+
     /// Deploying a second bundle ends the sessions pinned to the first,
     /// told to reconnect later; an unpinned trusted backend stays.
     ///
@@ -1408,6 +1453,105 @@ mod tests {
             core.take_output(backend).iter().all(Result::is_ok),
             "the unpinned backend stays"
         );
+    }
+
+    /// Alice and a thin client running older Jazz must update. Bob, on the
+    /// same optional schema with current Jazz, can reconnect as usual.
+    ///
+    /// deploy V1 → connect Alice, Bob and thin → require priority → reconnect
+    #[test]
+    fn require_refuses_incompatible_links_on_deploy_and_reconnect() {
+        use jazz::tools::deployment::published::{
+            PublishLensOp, PublishMigrationRequest, PublishTableLens,
+        };
+        use jazz::wire::{FEATURE_NULL_DEFAULTS, WireErrorCode, WireRetry, current_wire_features};
+        let schema = |optional| {
+            let table = TableSchema::builder("tasks");
+            let table = if optional {
+                table.nullable_column("priority", ColumnType::Integer)
+            } else {
+                table.column("priority", ColumnType::Integer)
+            };
+            SchemaBuilder::new()
+                .table(table.policies(TablePolicies::new().with_select(PolicyExpr::True)))
+                .build()
+        };
+        let v1 = schema(true);
+        let mut core = ServerCore::open(
+            JazzSchema::new(&v1).unwrap(),
+            jazz::db::block_on(StoreFile::memory()).unwrap(),
+            false,
+            None,
+        )
+        .unwrap();
+        let first = bundle(&deploy(&mut core, deploy_request(&v1)));
+        let current = current_wire_features();
+        let old = current & !FEATURE_NULL_DEFAULTS;
+        core.admit_schema_features(old).unwrap();
+        let alice_link = core
+            .open_session(
+                alice(),
+                BTreeMap::new(),
+                Some(first),
+                CommitUnitTrust::Session,
+            )
+            .unwrap();
+        let bob = core
+            .open_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        let thin = core
+            .open_thin_session(
+                AuthorSubject::SYSTEM,
+                BTreeMap::new(),
+                None,
+                CommitUnitTrust::TrustedBackend,
+            )
+            .unwrap();
+        core.set_session_features(alice_link, old);
+        core.set_session_features(thin, old);
+        core.set_session_features(bob, current);
+        let first = deploy_request(&v1);
+        let mut next = deploy_request(&schema(false));
+        next.migrations.push(PublishMigrationRequest {
+            from_hash: first.target_schema_hash,
+            to_hash: next.target_schema_hash.clone(),
+            forward: vec![PublishTableLens {
+                table: "tasks".into(),
+                added: false,
+                removed: false,
+                renamed_from: None,
+                operations: vec![PublishLensOp::Require {
+                    column: "priority".into(),
+                    column_type: ColumnType::Integer,
+                    value: jazz::tools::public_schema::Value::Integer(0),
+                }],
+            }],
+        });
+        next.schemas.splice(0..0, first.schemas);
+        assert!(deploy(&mut core, next).changed);
+        let refusal = core
+            .admit_schema_features(old)
+            .unwrap_err()
+            .durable_object_refusal();
+        assert_eq!(refusal.code, WireErrorCode::UnsupportedFeature);
+        assert_eq!(refusal.retry, WireRetry::Never);
+        assert!(refusal.message.starts_with("update_required:"));
+        for session in [alice_link, thin] {
+            assert_eq!(
+                core.take_output(session).pop().unwrap().unwrap_err(),
+                refusal
+            );
+        }
+        assert_eq!(
+            core.take_output(bob).pop().unwrap().unwrap_err().retry,
+            WireRetry::Later
+        );
+        core.admit_schema_features(current).unwrap();
     }
 
     /// Deploying a new schema version ends every sync session, pinned or

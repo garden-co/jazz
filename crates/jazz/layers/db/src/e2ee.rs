@@ -52,6 +52,32 @@ pub use crate::options::SpaceAddress;
 /// A space epoch's ID: the 36 ASCII characters of its UUID.
 pub type EpochId = String;
 
+/// The names the app gives stored tables and columns: a rename keeps the
+/// stored one, and a table made again under an old name has another.
+pub struct AppNames<'a>(pub(crate) &'a crate::values::Schema);
+
+impl AppNames<'_> {
+    /// The app's name of the stored table `stored`, if it still has it.
+    pub fn table(&self, stored: &str) -> Option<&str> {
+        self.0.by_stored(stored).map(|table| table.name.as_str())
+    }
+
+    /// The app's name of the stored column `column` of the stored table
+    /// `table`.
+    pub fn column(&self, table: &str, column: &str) -> Option<&str> {
+        let table = self.0.by_stored(table)?;
+        Some(table.by_stored(column)?.name.as_str())
+    }
+
+    /// Whether `hooks` seal the stored column `column` of the stored table
+    /// `table`.
+    pub(crate) fn sealed(&self, hooks: &dyn E2eeHooks, table: &str, column: &str) -> bool {
+        self.table(table)
+            .zip(self.column(table, column))
+            .is_some_and(|(table, column)| hooks.seals(table, column))
+    }
+}
+
 /// The encryption hooks of one client database. They live on the
 /// database's thread and are called while it is busy: they must never
 /// call the database, and never block on anything but memory.
@@ -106,8 +132,62 @@ pub trait E2eeHooks {
         let _ = rows;
     }
 
-    /// Called before the host releases this client's refused transaction.
+    /// Called when the authority's refusal of this client's transaction is
+    /// applied, before another write is sealed, and again before the host
+    /// releases the refused transaction.
     fn transaction_refused(&self, _ops: &[crate::db::WireOp], _error: &Error) {}
+
+    /// This client committed transaction `tx`, which writes `rows`.
+    fn committed(&self, _tx: crate::tx::TxId, _rows: &[RowUuid]) {}
+
+    /// The authority accepted this client's insert of `row` into `table`,
+    /// one of Jazz's encryption tables. Told while the fate is applied: the
+    /// hooks only note it.
+    fn insert_accepted(&self, _table: &str, _row: RowUuid) {}
+
+    /// Whether [`Self::upload`] may answer anything but [`Upload::Send`]
+    /// now. `false` spares every commit the look at its cells.
+    fn may_hold_uploads(&self) -> bool {
+        false
+    }
+
+    /// Whether a commit of `ops`, whose stored names `names` gives the app's
+    /// names of, may go up now (protocol §5.4). Asked before its first send, and again after
+    /// [`crate::db::Db::recheck_held_uploads`]. A cell too large to be inline
+    /// is given by its first [`UPLOAD_CELL_PREFIX`] bytes. `may_have_gone`: it
+    /// may have reached the upstream before. The default: it may go.
+    fn upload(
+        &self,
+        _ops: &[crate::db::WireOp],
+        _names: &AppNames<'_>,
+        _may_have_gone: bool,
+    ) -> Upload {
+        Upload::Send
+    }
+
+    /// This replica's relay asks no longer about the commit of `ops`, or the
+    /// link it asked over is gone: another replica may have let it go up.
+    fn asked_no_longer(&self, _ops: &[crate::db::WireOp]) {}
+
+    /// Whether these are a relay's hooks, which hold no keys: a commit with
+    /// sealed cells waits here until a replica with the keys says what
+    /// becomes of it.
+    fn relays_uploads(&self) -> bool {
+        false
+    }
+
+    /// Whether `column` of `table`, by the app's names, holds cells or tokens
+    /// these hooks seal, or those a relay's replicas seal.
+    fn seals(&self, _table: &str, _column: &str) -> bool {
+        false
+    }
+
+    /// Seal the cells of `ops` that name a key no one else will use again
+    /// under the space's own key, tokens included, after
+    /// [`Upload::Reseal`]. `false`: not possible now, and `ops` is not used.
+    fn reseal(&self, _ops: &mut [crate::db::WireOp], _names: &AppNames<'_>) -> Result<bool, Error> {
+        Ok(false)
+    }
 
     /// Open the rows of one read in place: decrypt each encrypted cell,
     /// remove the equality token cells, and, outside strict reads, remove
@@ -176,6 +256,26 @@ pub trait E2eeHooks {
     /// Begin sealing a streamed large value into `target`. Called before
     /// any source byte is read.
     fn seal_stream(&self, target: &StreamTarget<'_>) -> Result<Box<dyn StreamSealer>, SealError>;
+}
+
+/// How much of a large sealed cell [`E2eeHooks::upload`] is given: enough
+/// for the record's header, which names the key.
+pub const UPLOAD_CELL_PREFIX: u64 = 512;
+
+/// What becomes of a commit about to go up ([`E2eeHooks::upload`]).
+#[derive(Clone, Debug)]
+pub enum Upload {
+    Send,
+    /// The key of this space is not settled: hold the commit.
+    Wait(SpaceAddress),
+    /// It is sealed under a key this device does not hold: hold the commit,
+    /// which nobody may ever be able to open.
+    WaitForUnknownKey,
+    /// It is sealed under a key that did not become this space's:
+    /// [`E2eeHooks::reseal`] first.
+    Reseal(SpaceAddress),
+    /// It can never go up: refuse it here.
+    Refuse(Error),
 }
 
 /// What kind of write [`E2eeHooks::seal_write`] seals.
@@ -301,8 +401,7 @@ pub struct ReadSite<'a> {
     pub lens_defaults: &'a BTreeMap<String, Value>,
     /// What the store holds toward the effective value of each encrypted
     /// text cell of the rows whose origin has a mark (protocol §5.7, core
-    /// hooks H12). A cell not in it reads as stored. Empty without the
-    /// `e2ee-text-merge` gate.
+    /// hooks H12). A cell not in it reads as stored.
     pub merges: &'a MergeCells,
 }
 

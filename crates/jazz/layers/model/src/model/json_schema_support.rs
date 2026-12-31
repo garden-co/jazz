@@ -28,8 +28,8 @@ use serde_json::Value;
 pub struct UnsupportedJsonSchema {
     /// JSON Pointer to the schema object using the feature; empty for the
     /// root.
-    pub location: String,
-    pub feature: UnsupportedFeature,
+    location: String,
+    feature: UnsupportedFeature,
 }
 
 /// What [`UnsupportedJsonSchema`] refuses.

@@ -14,11 +14,13 @@ const jazz = createJazz({
     return { userId, expiresAt: Math.floor(Date.now() / 1000) + 3600, claims: claims ? JSON.parse(claims) : {} };
   },
 });
+// The backend's own client of that Jazz (backend authority), for seeding.
+const client = await jazz.createClient();
 const h = new Hono();
 h.post("/account/:u", async (c) => { const acc: any = await jazz.createAccountFor(c.req.param("u")); return c.json({ id: acc.id ?? acc }); });
 h.post("/seed", async (c) => {
-  const o: any = await jazz.db.insert(app.orgs, { name: "Acme" }); const orgId = o.value?.id ?? o.id;
-  for (const [userId, role] of [["ann","admin"],["ed","editor"],["vic","viewer"]] as const) { await jazz.createAccountFor(userId); await jazz.db.insert(app.members, { orgId, userId, role }); }
+  const o: any = await client.db.insert(app.orgs, { name: "Acme" }); const orgId = o.value?.id ?? o.id;
+  for (const [userId, role] of [["ann","admin"],["ed","editor"],["vic","viewer"]] as const) { await jazz.createAccountFor(userId); await client.db.insert(app.members, { orgId, userId, role }); }
   for (const u of ["out","staffer","friend"]) await jazz.createAccountFor(u);
   return c.json({ orgId });
 });

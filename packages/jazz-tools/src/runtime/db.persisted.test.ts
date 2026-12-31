@@ -357,4 +357,65 @@ describe("Db mutation error handling", () => {
     runtimeListener?.(makeRejectedEvent("later-batch" as TxId));
     expect(listener).toHaveBeenCalledTimes(1);
   });
+  it("gives handled rejections only to listeners that ask for them, never buffered or logged", () => {
+    let runtimeListener: ((event: MutationErrorEvent) => void) | undefined;
+    const txId = "handled-batch" as TxId;
+    let client!: JazzClient;
+    const clientImpl = {
+      onMutationError: vi.fn((listener: (event: MutationErrorEvent) => void) => {
+        runtimeListener = listener;
+      }),
+      insert: vi.fn(
+        () =>
+          new WriteResult(
+            {
+              id: "todo-1",
+              values: [
+                { type: "Text", value: "Buy milk" },
+                { type: "Boolean", value: false },
+              ],
+            },
+            txId,
+            client,
+          ),
+      ),
+      waitForTransaction: vi.fn(async () => undefined),
+    };
+    client = clientImpl as unknown as JazzClient;
+    class MutationErrorDb extends Db {
+      constructor() {
+        super({ appId: "mutation-error-handled-db" }, new TestRuntimeSource(client));
+      }
+    }
+    const db = new MutationErrorDb();
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    db.insert(todoTable(), { title: "Buy milk", done: false });
+    expect(runtimeListener).toBeDefined();
+    const handled: MutationErrorEvent = {
+      ...makeRejectedEvent(txId),
+      detail: "INSERT policy denied the new row in `todos`",
+      rows: [{ table: "todos", id: "todo-1" }],
+      handled: true,
+    };
+
+    // Nobody listens yet: a handled rejection is neither kept nor logged.
+    runtimeListener?.(handled);
+    expect(consoleError).not.toHaveBeenCalled();
+
+    const fallback = vi.fn();
+    const tracing = vi.fn();
+    db.onMutationError(fallback);
+    db.onMutationError(tracing, { includeHandled: true });
+    expect(fallback).not.toHaveBeenCalled();
+    expect(tracing).not.toHaveBeenCalled();
+
+    runtimeListener?.(handled);
+    expect(fallback).not.toHaveBeenCalled();
+    expect(tracing).toHaveBeenCalledExactlyOnceWith(handled);
+
+    const unhandled = { ...makeRejectedEvent("unhandled-batch" as TxId), handled: false };
+    runtimeListener?.(unhandled);
+    expect(fallback).toHaveBeenCalledExactlyOnceWith(unhandled);
+    expect(tracing).toHaveBeenLastCalledWith(unhandled);
+  });
 });

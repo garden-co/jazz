@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { type Anchors, connectChain, gridPlacement, routeEdges } from "./geometry";
 
-// Build an Anchors rect directly (bypassing DOM/insetRect) so the routing
+// Build an Anchors rect directly (without measuring DOM elements) so the routing
 // maths is tested in isolation — this is abstract graph mechanics, so terse
 // node ids are appropriate.
 function rect(left: number, right: number, top: number, bottom: number): Anchors {

@@ -1134,6 +1134,8 @@ async fn a_store_callbacks_close_reports_the_writes_it_loses() {
 
 /// Alice's host receives a refusal when her device has no key for the project,
 /// whether she edits a task directly or stages the write in a transaction.
+/// Once the server has refused the project's key, both name the task that her
+/// device does not have.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn key_refusal_on_transaction_write_and_edit() {
     let app = start().await;
@@ -1154,13 +1156,16 @@ async fn key_refusal_on_transaction_write_and_edit() {
             )
         };
         // Before a root has been attempted, the original NotObserved edit
-        // error is reported as a missing row.
-        assert_eq!(
-            edit().unwrap_err(),
-            JazzError::Refused {
-                reason: format!("configuration: no tasks row {task}"),
-            }
-        );
+        // error is reported as a missing row, with its reason.
+        match edit().unwrap_err() {
+            JazzError::Refused { reason } => assert!(
+                reason.starts_with(&format!(
+                    "configuration: no tasks row {task} (NotObserved: key-pending: space "
+                )) && reason.ends_with(&format!("/{project} has no held key)")),
+                "{reason}"
+            ),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
 
         let space = alice
             .encryption_call(
@@ -1174,7 +1179,7 @@ async fn key_refusal_on_transaction_write_and_edit() {
         ));
         assert_eq!(
             alice
-                .encryption_call("prepareSpace".into(), space.clone())
+                .encryption_call("prepareSpace".into(), space)
                 .unwrap(),
             "false"
         );
@@ -1188,21 +1193,120 @@ async fn key_refusal_on_transaction_write_and_edit() {
             )
             .unwrap_err();
         tx.rollback().unwrap();
-        let address = parse(&space);
-        let expected = JazzError::Refused {
-            reason: format!(
-                "write rejected (write_rejected): space {}/{} has no valid root",
-                address["scopeId"].as_str().unwrap(),
-                project
-            ),
-        };
-        assert_eq!(staged, expected);
-        assert_eq!(edit().unwrap_err(), expected);
+        // The server refused the root. A write waits for the key from then
+        // on (E2EE protocol §5.4), so what is wrong with these is told: her
+        // device has no such task.
+        for refused in [staged, edit().unwrap_err()] {
+            match refused {
+                JazzError::Refused { reason } => assert!(
+                    reason.starts_with(&format!(
+                        "configuration: no tasks row {task} (NotObserved: UPDATE on table tasks needs the current row"
+                    )),
+                    "{reason}"
+                ),
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+        }
         alice.shutdown().unwrap();
     })
     .await
     .unwrap();
     app.stop().await;
+}
+
+/// Alice starts her app offline, and its private store has lost its keys: a
+/// task she writes in a transaction waits for one, and her host's limit ends
+/// the wait well before its own 10 s. Cut short before it staged anything,
+/// the write isn't `queued`, and a commit doesn't apply it.
+///
+/// ```text
+/// alice ──first run──► server          (her local store learns the tables)
+/// relay unreachable, private store empty
+/// alice ──txBegin──insert task (300 ms)──► waits for a key
+///                       └── "interrupted" ──► insert project ──► txCommit
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_ends_a_transactions_write_that_waits_for_a_key() {
+    let app = start().await;
+    let dir = std::env::temp_dir().join(format!("jazz-ffi-{}", jazz_app_support::ObjectId::new()));
+    let mut config = parse(&app.config());
+    config["storage"] = json!("persistent");
+    config["dataDir"] = json!(dir);
+    let config = config.to_string();
+    let first = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let alice =
+            JazzHandle::open_with_store(first, Arc::new(HostStore::default()), None).unwrap();
+        wait_until_ready(&alice, 30_000).unwrap();
+        alice.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
+    app.relay.set_unreachable(true);
+    let config = std::ffi::CString::new(config).unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        let store = Arc::new(HostStore::default());
+        let mut err = std::ptr::null_mut();
+        // SAFETY: valid strings, a live store and a writable error slot.
+        let alice = CHandle(unsafe {
+            jazz_ffi::c_abi::jazz_open_encrypted(
+                config.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                Some(c_store),
+                Arc::as_ptr(&store) as *mut std::ffi::c_void,
+                &mut err,
+            )
+        });
+        assert!(!alice.0.is_null());
+        // Her local store names the tables soon after it opens.
+        let opened = std::time::Instant::now();
+        let state = json!({ "op": "state" });
+        while c_call(alice, c"encryptionCall", state.clone()).unwrap()["readable"] != true {
+            assert!(opened.elapsed() < Duration::from_secs(15), "never readable");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let account = c_call(alice, c"account", json!({})).unwrap();
+        let tx = c_call(alice, c"txBegin", json!({})).unwrap()["tx"].clone();
+
+        let project = jazz_app_support::ObjectId::new().to_string();
+        let task = json!({ "projectId": project, "title": "private" });
+        let started = std::time::Instant::now();
+        let call =
+            c_call(alice, c"callBegin", json!({ "timeoutMs": 300 })).unwrap()["call"].clone();
+        let written = c_call(
+            alice,
+            c"insert",
+            json!({ "table": "tasks", "row": task, "tx": tx, "call": call }),
+        );
+        let took = started.elapsed();
+        let error = written.unwrap_err();
+        assert_eq!(error["kind"], "interrupted", "after {took:?}: {error}");
+        assert_eq!(error["reason"], "timeout", "{error}");
+        assert_eq!(error["queued"], false, "{error}");
+        assert!(took < Duration::from_secs(5), "took {took:?}");
+        c_call(alice, c"callEnd", json!({ "call": call })).unwrap();
+
+        let row = json!({ "id": project, "name": "plans", "ownerId": account });
+        c_call(
+            alice,
+            c"insert",
+            json!({ "table": "projects", "row": row, "tx": tx }),
+        )
+        .unwrap();
+        c_call(alice, c"txCommit", json!({ "tx": tx, "tier": "local" })).unwrap();
+        for (table, count) in [("projects", 1), ("tasks", 0)] {
+            let query = json!({ "query": { "table": table }, "tier": "local" });
+            let rows = c_call(alice, c"all", query).unwrap();
+            assert_eq!(rows.as_array().unwrap().len(), count, "{table}: {rows}");
+        }
+        // SAFETY: no call is running on it.
+        unsafe { jazz_ffi::c_abi::jazz_close(alice.0) };
+    })
+    .await;
+    app.stop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+    result.unwrap();
 }
 
 /// Alice adds Bob through the UniFFI handle, sees his membership row, and
@@ -1278,4 +1382,91 @@ async fn the_uniffi_handle_adds_lists_and_removes_space_members() {
     })
     .await
     .unwrap();
+}
+
+/// Contract: through the JSON handle, a disconnected device creates an
+/// encrypted space and writes to it (E2EE protocol §3.2, §5.4). Its first
+/// write prepares the space's root and stages it with that write; once the
+/// device reconnects, the root and the row reach the server together, and
+/// the other member reads the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disconnected_host_app_creates_a_space_and_writes_to_it() {
+    let app = start().await;
+    let (alice_config, bob_config) = (app.config(), app.config());
+
+    let result = tokio::task::spawn_blocking(move || {
+        let alice = JazzHandle::open_with_store(alice_config, Arc::new(HostStore::default()), None)
+            .unwrap();
+        let bob =
+            JazzHandle::open_with_store(bob_config, Arc::new(HostStore::default()), None).unwrap();
+        assert_eq!(wait_until_ready(&alice, 30_000).unwrap(), "active");
+        assert_eq!(wait_until_ready(&bob, 30_000).unwrap(), "active");
+        let (alice_account, bob_account) = (
+            alice.account().unwrap().unwrap(),
+            bob.account().unwrap().unwrap(),
+        );
+
+        bob.disconnect().unwrap();
+        let project = jazz_app_support::ObjectId::new().to_string();
+        let address = parse(
+            &bob.encryption_call(
+                "spaceRow".into(),
+                json!({ "table": "projects", "id": project }).to_string(),
+            )
+            .unwrap(),
+        );
+        let tx = bob.clone().begin().unwrap();
+        tx.insert(
+            "projects".into(),
+            json!({ "id": project, "name": "made offline", "ownerId": bob_account }).to_string(),
+        )
+        .unwrap();
+        for account in [&bob_account, &alice_account] {
+            tx.insert(
+                "__e2ee_members".into(),
+                json!({ "scopeId": address["scopeId"], "identifier": address["identifier"], "accountId": account })
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        tx.commit(Some("local".into())).unwrap();
+        // The space's first encrypted write: the root is made and staged with it.
+        bob.insert_at(
+            "tasks".into(),
+            json!({ "projectId": project, "title": "bob's, offline" }).to_string(),
+            "local".into(),
+        )
+        .expect("an offline device creates the space and writes to it");
+
+        bob.reconnect().unwrap();
+        bob.wait_for_sync("global".into())
+            .expect("the server accepts the root with the write");
+        bob.encryption_call("keysDeliver".into(), "{}".into())
+            .unwrap();
+        let tasks = json!({ "table": "tasks" }).to_string();
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let read = alice.all_at(tasks.clone(), "remote".into());
+            let rows = parse(read.as_deref().unwrap_or("[]"));
+            let titles: Vec<&str> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["title"].as_str())
+                .collect();
+            if titles == ["bob's, offline"] {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "alice never read bob's row: {rows}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        alice.shutdown().unwrap();
+        bob.shutdown().unwrap();
+    })
+    .await;
+    app.stop().await;
+    result.unwrap();
 }

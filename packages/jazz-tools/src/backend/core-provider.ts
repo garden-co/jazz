@@ -7,7 +7,7 @@ import {
 
 import type { JazzCoreSocketEvent } from "jazz-napi";
 
-export interface CoreReply {
+interface CoreReply {
   status: number;
   headers: string[][];
   body: Uint8Array;

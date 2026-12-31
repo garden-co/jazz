@@ -3,11 +3,10 @@ use std::time::Duration;
 
 use jazz::row_input;
 use jazz::tools::{
-    AppContext, AppId, ClientStorage, ColumnType, JazzClient, ObjectId, OrderedRowDelta, Row,
-    Schema, SchemaBuilder, TableSchema, Value,
+    ColumnType, JazzClient, ObjectId, OrderedRowDelta, Row, Schema, SchemaBuilder, TableSchema,
+    Value,
 };
 use jazz_server::JazzServer;
-use tempfile::TempDir;
 
 use crate::support::TestingClient;
 
@@ -296,29 +295,4 @@ pub(crate) fn last_row_bearing_todo_title(
                 })
             })
     })
-}
-
-pub(crate) async fn start_local_client(schema: Schema) -> (TempDir, JazzClient) {
-    let temp_dir = TempDir::new().expect("create local client temp dir");
-    let context = AppContext {
-        app_id: AppId::from_name("subscribe-all-local-overflow"),
-        client_id: None,
-        schema,
-        server_url: String::new(),
-        data_dir: temp_dir.path().to_path_buf(),
-        storage: ClientStorage::Memory,
-        account_id: None,
-        jwt_token: None,
-        backend_secret: None,
-        backend_session: None,
-        bundle: None,
-        admin_secret: None,
-        migrations: Default::default(),
-    };
-
-    let client = JazzClient::connect(context)
-        .await
-        .expect("connect local test client");
-
-    (temp_dir, client)
 }

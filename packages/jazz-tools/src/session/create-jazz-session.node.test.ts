@@ -87,7 +87,10 @@ describe("createJazzClient on Node without a store", () => {
     const row = await session.db.insert(app.todos, { title: "from the CLI", owner }).wait({
       tier: "global",
     });
-    const [written] = await jazz.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
+    // The backend's own database: a client of its Jazz, closed before it.
+    const backend = await jazz.createClient();
+    cleanups.push(() => backend.close({ timeoutMs: 0 }));
+    const [written] = await backend.db.all(app.todos.where({ id: row.id }).select("$createdBy"));
     expect(written?.$createdBy).toMatchObject({ account: owner });
 
     // Asking the backend again keeps the same user.

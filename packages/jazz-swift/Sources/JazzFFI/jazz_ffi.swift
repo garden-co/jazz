@@ -596,8 +596,9 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
  * or once `timeout_ms` passed since it was made. A binding makes one per
  * suspending call and cancels it when its coroutine or task is cancelled.
  * A call it ends fails `Interrupted`, with `queued` when the call
- * committed a write locally (which may still apply); a call made once it
- * ended does nothing.
+ * committed a write locally (which may still apply) or staged one in a
+ * transaction (which applies if that commits); a call made once it ended
+ * does nothing.
  */
 public protocol CallControlProtocol: AnyObject, Sendable {
     
@@ -612,8 +613,9 @@ public protocol CallControlProtocol: AnyObject, Sendable {
  * or once `timeout_ms` passed since it was made. A binding makes one per
  * suspending call and cancels it when its coroutine or task is cancelled.
  * A call it ends fails `Interrupted`, with `queued` when the call
- * committed a write locally (which may still apply); a call made once it
- * ended does nothing.
+ * committed a write locally (which may still apply) or staged one in a
+ * transaction (which applies if that commits); a call made once it ended
+ * does nothing.
  */
 open class CallControl: CallControlProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -755,6 +757,12 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
      * Every row the query matches, as a JSON array.
      */
     func all(queryJson: String) throws  -> String
+    
+    /**
+     * Reads the query on the server as of Unix milliseconds. Returns JSON with
+     * `rows` and the answered time in `asOf`.
+     */
+    func allAsOf(queryJson: String, asOfMs: UInt64) throws  -> String
     
     /**
      * [`Self::all`] read at `tier`: `"local"`, `"localFirst"` (the
@@ -914,6 +922,12 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
      * The first row the query matches.
      */
     func one(queryJson: String) throws  -> String?
+    
+    /**
+     * Reads the first matching row on the server as of Unix milliseconds.
+     * Returns JSON with `row` (null when absent) and the answered time in `asOf`.
+     */
+    func oneAsOf(queryJson: String, asOfMs: UInt64) throws  -> String
     
     /**
      * [`Self::one`] read at `tier`.
@@ -1207,6 +1221,21 @@ open func all(queryJson: String)throws  -> String  {
     uniffi_jazz_ffi_fn_method_jazzhandle_all(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(queryJson),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Reads the query on the server as of Unix milliseconds. Returns JSON with
+     * `rows` and the answered time in `asOf`.
+     */
+open func allAsOf(queryJson: String, asOfMs: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_all_as_of(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(queryJson),
+        FfiConverterUInt64.lower(asOfMs),uniffiCallStatus
     )
 })
 }
@@ -1576,6 +1605,21 @@ open func one(queryJson: String)throws  -> String?  {
     uniffi_jazz_ffi_fn_method_jazzhandle_one(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(queryJson),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Reads the first matching row on the server as of Unix milliseconds.
+     * Returns JSON with `row` (null when absent) and the answered time in `asOf`.
+     */
+open func oneAsOf(queryJson: String, asOfMs: UInt64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_one_as_of(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(queryJson),
+        FfiConverterUInt64.lower(asOfMs),uniffiCallStatus
     )
 })
 }
@@ -4409,7 +4453,9 @@ enum JazzError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      * short, by `interruption` (`"cancelled"` or `"timeout"`). `queued`
      * when it committed a write locally, which may still apply: its
      * refusal, if one comes, reaches mutation errors and the next
-     * waitForSync. Not queued, it did nothing the host must account for.
+     * waitForSync. Also `queued` when it staged a write in a transaction,
+     * which applies if that commits: roll it back. Not queued, it did
+     * nothing the host must account for.
      */
     case Interrupted(interruption: String, queued: Bool, reason: String
     )
@@ -4920,6 +4966,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_all() != 27871) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_all_as_of() != 16846) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_all_at() != 33191) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4990,6 +5039,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_one() != 37106) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_one_as_of() != 53710) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_one_at() != 24686) {

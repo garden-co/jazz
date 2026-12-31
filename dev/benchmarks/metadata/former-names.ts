@@ -16,7 +16,7 @@
  * Results recorded under a former name, such as reviewed release backfills,
  * remain valid history for that name.
  */
-export type FormerBenchmark =
+type FormerBenchmark =
   | { kind: "renamed"; successor: string; stitch: boolean }
   | { kind: "nightly" }
   | { kind: "dropped"; coveredBy?: string };

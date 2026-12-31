@@ -1,4 +1,8 @@
 import {
+  heldByAnotherWorker,
+  otherWorkerReleased,
+} from "../runtime/store-held-by-another-tab-error.js";
+import {
   attachSessionCoreConsumer,
   onJazzSessionClientUpgraded,
   type SessionCore,
@@ -50,7 +54,7 @@ export interface JazzUser {
 }
 
 /** @internal The user a session's account handle stands for. */
-export function userOfAccount(account: AccountHandle | undefined): JazzUser | null {
+function userOfAccount(account: AccountHandle | undefined): JazzUser | null {
   const identity = account?.identity;
   if (!account || !identity || identity.issuer === SYSTEM_ISSUER) return null;
   return Object.freeze({
@@ -328,6 +332,19 @@ export function ownJazzSession<Config, Client>(
     snapshot = Object.freeze(next);
     if (current) versions.set(snapshot, current);
     listeners.notify();
+    if (status === "error") void rejoin(snapshot);
+  }
+
+  /**
+   * A tab of another deployment held the store when this session started:
+   * start again once it lets go, unless something else happened meanwhile.
+   * Where a retry would repeat what the user asked for, that is theirs to do.
+   */
+  async function rejoin({ error: held, recovery }: JazzSessionSnapshot<Client>) {
+    if (!heldByAnotherWorker(held) || recovery === "action") return;
+    const changed = () => closed || snapshot.error !== held;
+    if ((await otherWorkerReleased(held, changed)) && !changed())
+      await session.retry().catch(() => {});
   }
 
   const requireCore = () => {
@@ -660,9 +677,7 @@ export function jazzSessionActions<Client>(
  * client>`) reads as, from its permission session (`client.session`). Null
  * for an anonymous or internal reader.
  */
-export function userOfPublicSession(
-  session: PublicSessionLike | null | undefined,
-): JazzUser | null {
+function userOfPublicSession(session: PublicSessionLike | null | undefined): JazzUser | null {
   if (!session?.user || session.authMode === "anonymous") return null;
   const issuer = session.identity?.issuer;
   if (!issuer || issuer === SYSTEM_ISSUER) return null;

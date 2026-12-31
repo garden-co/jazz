@@ -1084,7 +1084,8 @@ describe("SharedWorker bridge with IndexedDB", () => {
       expect(openFailure).toMatchObject({
         name: "Error",
         message: "Missing or invalid IndexedDB storage epoch manifest",
-        stack: expect.stringContaining("Missing or invalid IndexedDB storage epoch manifest"),
+        // The worker's own frames; WebKit's stacks leave out the message.
+        stack: expect.stringContaining("indexeddb-page-store"),
       });
       expect(openFailure.cause).toBeUndefined();
       await sleep(0);

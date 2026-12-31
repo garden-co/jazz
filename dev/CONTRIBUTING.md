@@ -96,7 +96,8 @@ in adapter setup.
 node dev/gates/local-ci-equivalent.mjs --ci-partition typescript
 # or one shard, as one test-ts matrix job runs it:
 node dev/gates/local-ci-equivalent.mjs --ci-partition typescript-browser-1
-pnpm --filter jazz-tools typecheck:react-native
+# Type-check the shared fixtures, including public API, React Native and Expo.
+pnpm --filter jazz-tools build:test
 ```
 
 The partition prepares and verifies sealed native artifacts before building
@@ -114,6 +115,17 @@ The `test` target owns the React Native/Expo compile-only contract, so
 `build:test` does not repeat it. The standalone typecheck remains available.
 Compare the complete partition as well as focused phases before claiming a
 performance improvement.
+
+### Before merging a toolchain upgrade
+
+An upgrade of TypeScript, Next.js, Expo or another build tool can break the
+examples' production builds while every merge-group check passes. Start the
+nightly tests on the upgrade's branch first; on a branch they run only those
+builds (about 13 minutes), installed fresh from npm:
+
+```sh
+gh workflow run nightly-tests.yml --ref <branch>
+```
 
 ### Focus one Rust test safely
 

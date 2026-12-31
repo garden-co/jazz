@@ -52,7 +52,7 @@ import { servePrivateStore } from "../encryption/private-store.js";
  * deliberately only a field of the React-Native client configuration: app
  * code must neither construct a scope nor use low-level foreground helpers.
  */
-export type ReactNativeRelayConfig = Readonly<{
+type ReactNativeRelayConfig = Readonly<{
   capability: Uint8Array;
 }>;
 

@@ -1,12 +1,15 @@
 import { execFile, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import ts from "typescript";
+import * as ts from "typescript/sync";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { afterAll, expect, it, vi } from "vitest";
+
+const api = new ts.API();
+afterAll(() => api.close());
 
 // A real Turbopack build (`next build`) of jazz-tools' `ws` loading
 // (node-peers.ts, verbatim) in an app that doesn't install `ws`. Turbopack
@@ -45,7 +48,7 @@ it("builds with Turbopack where ws isn't installed, and fails only at runtime", 
   mkdirSync(join(app, "lib"));
   for (const file of ["node-peers", "optional-peer"]) {
     const source = readFileSync(join(here, `${file}.ts`), "utf8");
-    const { outputText } = ts.transpileModule(source, {
+    const { outputText } = api.transpileModule(source, {
       compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
     });
     writeFileSync(join(app, "lib", `${file}.js`), outputText);

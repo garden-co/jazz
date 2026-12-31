@@ -8,8 +8,8 @@ use crate::query::{
 use crate::tools::deployment::{DeploymentCatalogue, prepare_deployment};
 use crate::tools::public_schema::Value;
 use crate::tools::public_schema::{
-    CmpOp, ColumnDescriptor, ColumnType, HistoryRetention, Operation, OperationPolicy, PolicyExpr,
-    PolicyValue, RowDescriptor, SchemaBuilder, TableName,
+    CmpOp, ColumnDescriptor, ColumnType, HistoryPolicy, HistoryRetention, Operation,
+    OperationPolicy, PolicyExpr, PolicyValue, RowDescriptor, SchemaBuilder, TableName,
 };
 use std::collections::BTreeSet;
 
@@ -48,6 +48,7 @@ fn always() -> TablePolicies {
         insert: OperationPolicy::with_check(PolicyExpr::True),
         update: OperationPolicy::using_and_check(PolicyExpr::True, PolicyExpr::True),
         delete: OperationPolicy::using(PolicyExpr::True),
+        ..TablePolicies::default()
     }
 }
 
@@ -243,6 +244,7 @@ fn shared_todos() -> ArtifactInput {
                         column: "owner".into(),
                     })),
                 ])),
+                ..TablePolicies::default()
             },
         ),
         (
@@ -341,6 +343,72 @@ fn the_writer_reproduces_each_fixture_byte_for_byte() {
     }
 }
 
+/// A migration that makes a column required is written into the app file as the
+/// DSL says it, and reads back to the same steps.
+#[test]
+fn a_column_made_required_round_trips_through_the_app_file() {
+    let v1 = schema(vec![(
+        "tasks",
+        table(vec![nullable("owner", ColumnType::Text)]),
+    )]);
+    let v2 = schema(vec![(
+        "tasks",
+        table(vec![ColumnDescriptor::new("owner", ColumnType::Text)]),
+    )]);
+    let (h1, h2) = (SchemaHash::compute(&v1), SchemaHash::compute(&v2));
+    let migration: PublishMigrationRequest = serde_json::from_value(serde_json::json!({
+        "fromHash": h1.to_string(),
+        "toHash": h2.to_string(),
+        "forward": [{
+            "table": "tasks",
+            "operations": [
+                {"type": "require", "column": "owner",
+                 "column_type": {"type": "Text"},
+                 "value": {"type": "Text", "value": "nobody"}}
+            ]
+        }]
+    }))
+    .unwrap();
+    let input = ArtifactInput {
+        current: h2.to_string(),
+        schemas: vec![v1, v2],
+        migrations: vec![migration],
+        permissions: Permissions::from([(TableName::from("tasks"), always())]),
+        codegen: Codegen::default(),
+    };
+    let written = write(input).unwrap();
+    let app: serde_json::Value = serde_json::from_str(&written.app).unwrap();
+    assert_eq!(
+        app["migrations"][0]["migrate"]["tasks"],
+        serde_json::json!({
+            "owner": { "require": "string", "default": "nobody" }
+        })
+    );
+    let loaded = load(written.app.as_bytes(), written.permissions.as_bytes()).unwrap();
+    assert_eq!(loaded.current_hash(), h2);
+
+    // A default a null could be itself, or none at all, is refused, as is
+    // another step in the same one, and one the store couldn't keep.
+    let long = format!("\"default\": \"{}\"", "x".repeat(70_000));
+    for (with, why) in [
+        (long.as_str(), "too long a default"),
+        (r#""default": "a\u0000b""#, "default with a NUL"),
+        ("\"default\": null", "null default"),
+        ("\"$comment\": \"\"", "missing default"),
+        (
+            "\"default\": \"nobody\", \"renameFrom\": \"assignee\"",
+            "rename",
+        ),
+    ] {
+        let broken = written.app.replace("\"default\": \"nobody\"", with);
+        assert_ne!(broken, written.app);
+        assert!(
+            load(broken.as_bytes(), written.permissions.as_bytes()).is_err(),
+            "{why} accepted"
+        );
+    }
+}
+
 #[test]
 fn written_files_read_back_to_the_engine_input() {
     for input in [todo_server(), shared_todos()] {
@@ -380,6 +448,57 @@ fn written_files_read_back_to_the_engine_input() {
             loaded.bundle(),
             crate::db::block_on(db.publish_bundle(&target)).unwrap()
         );
+    }
+}
+
+/// `items`, with `number` as the lower bound a JSON column's schema sets and
+/// in another's default.
+fn app_with_number(number: f64) -> ArtifactInput {
+    let mut preset = ColumnDescriptor::new("preset", ColumnType::Json { schema: None });
+    preset.default = Some(Value::Text(serde_json::json!({ "x": number }).to_string()));
+    let bounded = ColumnType::Json {
+        schema: Some(serde_json::json!({ "type": "number", "minimum": number })),
+    };
+    let items = schema(vec![(
+        "items",
+        table(vec![ColumnDescriptor::new("reading", bounded), preset]),
+    )]);
+    ArtifactInput {
+        current: SchemaHash::compute(&items).to_string(),
+        schemas: vec![items],
+        migrations: Vec::new(),
+        permissions: Permissions::from([(TableName::from("items"), always())]),
+        codegen: Codegen::default(),
+    }
+}
+
+/// Generated files hold a long number as an earlier, inexact parser printed
+/// it. They keep the hash they were published under, so their stores still
+/// open: this one is from such a release.
+#[test]
+fn a_number_printed_by_an_earlier_release_keeps_its_schema_hash() {
+    let loaded = loaded(app_with_number(7.97287714666143e-10));
+    assert_eq!(
+        loaded.current_hash().to_string(),
+        "8e13b4e46027d2bc29be3286af6dd167024f2fa85b3a600ff17d0f12d5c50ec2"
+    );
+}
+
+/// Numbers the inexact parser read differently at each reading, float32's
+/// bounds (zod's `float32()`) among them, can be written to the app file.
+#[test]
+fn an_app_file_expresses_every_long_number() {
+    for number in [
+        f64::from(f32::MAX),
+        f64::from(f32::MIN),
+        7.972877146661437e-10,
+        9.798104955800101e-10,
+    ] {
+        let input = app_with_number(number);
+        let hash = input.current.clone();
+        let written = write(input).unwrap_or_else(|error| panic!("{number:e}: {error}"));
+        let loaded = load(written.app.as_bytes(), written.permissions.as_bytes()).unwrap();
+        assert_eq!(loaded.current_hash().to_string(), hash, "{number:e}");
     }
 }
 
@@ -1374,6 +1493,11 @@ fn policy_variants(expr: &PolicyExpr, seen: &mut BTreeSet<&'static str>) {
             policy_variants(inner, seen);
             "Not"
         }
+        PolicyExpr::SelfRead => "SelfRead",
+        PolicyExpr::AtVersion(inner) => {
+            policy_variants(inner, seen);
+            "AtVersion"
+        }
         PolicyExpr::True => "True",
         PolicyExpr::False => "False",
     };
@@ -1395,6 +1519,7 @@ fn through_the_permissions_file(expr: &PolicyExpr) -> TablePolicies {
             using: Some(expr.clone()),
             with_check: Some(PolicyExpr::False),
         },
+        ..TablePolicies::default()
     };
     permissions.insert(TableName::from("todos"), policies.clone());
     let file = permissions_file::write(&permissions, &current, &relations).unwrap();
@@ -2191,6 +2316,30 @@ fn a_version_whose_rows_pass_unchanged_needs_no_written_migration() {
 }
 
 #[test]
+fn a_migration_from_the_current_version_leads_to_one_the_app_went_back_from() {
+    let file = r#"{ "format": 1,
+        "tables": { "todos": { "columns": { "title": "string" } } },
+        "history": { "later": { "tables": { "todos": { "columns": { "title": "string", "note": "string?" } } } } },
+        "migrations": [{ "to": "later", "migrate": { "todos": { "note": { "add": "string" } } } }] }"#;
+    let app = load_app(file.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(app.stranded().is_empty(), "{:?}", app.stranded());
+    assert_eq!(load_client(file.as_bytes()).unwrap().schemas.len(), 2);
+    let [migration] = app.migrations() else {
+        panic!("one migration");
+    };
+    assert_eq!(migration.from_hash, app.current_hash().to_string());
+    assert_ne!(migration.to_hash, migration.from_hash);
+
+    // Neither end named says nothing.
+    let neither = file.replace(r#""to": "later", "#, "");
+    let error = load_app(neither.as_bytes()).unwrap_err().to_string();
+    assert!(
+        error.contains("migrations[0]: a migration needs `from`, a version of `history`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn todo_is_only_a_placeholder_where_the_tools_write_one() {
     let file = |extra: &str| {
         format!(
@@ -2427,6 +2576,60 @@ fn keys(list: &[&str]) -> BTreeSet<String> {
         .filter(|k| !matches!(**k, "slices" | "tsOnly" | "format"))
         .map(|k| k.to_string())
         .collect()
+}
+
+/// Alice's routing declarations survive rewriting and reach the deployed schema.
+/// Exercise the JSON boundary directly because the artifact format is the contract.
+#[test]
+fn app_sharding_survives_rewrite() {
+    let written = write(todo_server()).unwrap();
+    let mut app: serde_json::Value = serde_json::from_str(&written.app).unwrap();
+    app["tables"]["todos"]["columns"]["project"] = serde_json::json!("uuid");
+    let without = load(
+        &serde_json::to_vec(&app).unwrap(),
+        written.permissions.as_bytes(),
+    )
+    .unwrap();
+    let sharding = serde_json::json!({
+        "projects": { "kind": "root" },
+        "todos": { "kind": "routed", "column": "project", "root": "projects" }
+    });
+    for name in ["projects", "todos"] {
+        app["tables"][name]["sharding"] = sharding[name].clone();
+    }
+    let rewritten = rewrite(
+        &serde_json::to_vec(&app).unwrap(),
+        written.permissions.as_bytes(),
+        Some("test"),
+    )
+    .unwrap();
+    let after: serde_json::Value = serde_json::from_str(&rewritten.app).unwrap();
+    assert!(after.get("sharding").is_none());
+    for name in ["projects", "todos"] {
+        assert_eq!(after["tables"][name]["sharding"], sharding[name]);
+    }
+    let loaded = load(rewritten.app.as_bytes(), rewritten.permissions.as_bytes()).unwrap();
+    assert_ne!(loaded.current_hash(), without.current_hash());
+    assert_ne!(loaded.bundle(), without.bundle());
+    assert_eq!(loaded.codegen().sharding.len(), 2);
+    let body = loaded.deployment_body(false);
+    assert_eq!(
+        body["schemas"][0]["schema"]["tables"]["todos"]["sharding"],
+        sharding["todos"]
+    );
+    let before = crate::schema::JazzSchema::new(without.current_schema()).unwrap();
+    let current = crate::schema::JazzSchema::new(loaded.current_schema()).unwrap();
+    // The public hash covers the rules, the version id does not.
+    assert_eq!(current.version_id(), before.version_id());
+    assert_eq!(
+        rewritten,
+        rewrite(
+            rewritten.app.as_bytes(),
+            rewritten.permissions.as_bytes(),
+            Some("test")
+        )
+        .unwrap()
+    );
 }
 
 #[test]
@@ -3070,6 +3273,38 @@ fn the_policy_corpus_matches_its_fixture() {
             },
         },
     }));
+    // `readHistory` (SPEC 7.6), in each form deploy accepts.
+    let both =
+        serde_json::json!({ "allOf": ["owner = session.user", "past(owner = session.user)"] });
+    for (name, history) in [
+        ("readHistory true", serde_json::json!("true")),
+        ("readHistory false", serde_json::json!("false")),
+        ("readHistory now", serde_json::json!("owner = session.user")),
+        (
+            "readHistory hasCurrentAccess()",
+            serde_json::json!("hasCurrentAccess()"),
+        ),
+        (
+            "readHistory both helpers",
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+        ),
+        ("readHistory now and past", both.clone()),
+        (
+            "readHistory anyOf a helper and now and past",
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", both.clone()] }),
+        ),
+    ] {
+        cases.push(serde_json::json!({
+            "name": name,
+            "permissions": {
+                "format": 1,
+                "tables": {
+                    "todos": { "read": "owner = session.user", "readHistory": history },
+                    "shares": { "read": "true", "update": "true" },
+                },
+            },
+        }));
+    }
     let variant = every_policy_variant();
     let mut exprs = vec![("every policy variant".to_string(), variant.clone())];
     if let PolicyExpr::And(items) | PolicyExpr::Or(items) = &variant {
@@ -3643,6 +3878,7 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
                 indexed_columns: None,
                 composite_indexes: Vec::new(),
                 policies: Default::default(),
+                sharding: None,
                 branch_by: Vec::new(),
                 history: Default::default(),
             },
@@ -3748,5 +3984,134 @@ fn introduced_text_columns_take_the_default_and_existing_ones_keep_theirs() {
             default,
         );
         assert_eq!(unchanged, current());
+    }
+}
+
+/// A table's history rule (`readHistory`, SPEC 7.6) round-trips through
+/// jazz.permissions.json in each of its forms, as strings in the policy
+/// grammar: `"true"`, `"false"`, and rules over `hasCurrentAccess()`,
+/// `hasHistoricalAccess()` and `past(…)`.
+#[test]
+fn history_rules_round_trip_through_the_permissions_file() {
+    let input = shared_todos();
+    let current = loaded(shared_todos()).current_schema().clone();
+    let relations = input.codegen.relations();
+    let owner = PolicyExpr::eq_session("owner", vec!["user".into()]);
+    let both =
+        serde_json::json!({ "allOf": ["owner = session.user", "past(owner = session.user)"] });
+    for (history, expected) in [
+        (HistoryPolicy::All, serde_json::json!("true")),
+        (HistoryPolicy::None, serde_json::json!("false")),
+        (
+            HistoryPolicy::Rule(PolicyExpr::SelfRead),
+            serde_json::json!("hasCurrentAccess()"),
+        ),
+        (
+            HistoryPolicy::Rule(HistoryPolicy::current_and_historical_access()),
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+        ),
+        (
+            HistoryPolicy::Rule(HistoryPolicy::now_past(
+                Some(owner.clone()),
+                Some(owner.clone()),
+            )),
+            both.clone(),
+        ),
+        (
+            HistoryPolicy::Rule(PolicyExpr::Or(vec![
+                PolicyExpr::SelfRead,
+                HistoryPolicy::now_past(Some(owner.clone()), Some(owner.clone())),
+            ])),
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", both.clone()] }),
+        ),
+    ] {
+        let policies = TablePolicies::new()
+            .with_select(PolicyExpr::True)
+            .with_history(history.clone());
+        let permissions =
+            crate::catalogue::Permissions::from([(TableName::from("todos"), policies.clone())]);
+        let file = permissions_file::write(&permissions, &current, &relations).unwrap();
+        let printed = json::print(&file);
+        let value: serde_json::Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(
+            value["tables"]["todos"]["readHistory"], expected,
+            "{printed}"
+        );
+        let reread = json::parse(printed.as_bytes()).unwrap();
+        let read = permissions_file::read(&reread, &current, &relations, &Default::default())
+            .unwrap_or_else(|e| panic!("{e:?}\n{printed}"));
+        assert_eq!(read[&TableName::from("todos")], policies, "{printed}");
+    }
+}
+
+/// `readHistory: true` while `read` isn't `true` loads with a warning:
+/// the table's history is public.
+#[test]
+fn a_public_history_over_a_private_table_warns() {
+    let written = write(shared_todos()).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&written.permissions).unwrap();
+    value["tables"]["todos"]["readHistory"] = serde_json::json!("true");
+    let app = load(written.app.as_bytes(), value.to_string().as_bytes()).unwrap();
+    assert!(
+        app.warnings()
+            .iter()
+            .any(|w| w.contains("tables.todos.readHistory") && w.contains("public")),
+        "{:?}",
+        app.warnings()
+    );
+    value["tables"]["todos"]["readHistory"] = serde_json::json!("hasCurrentAccess()");
+    let app = load(written.app.as_bytes(), value.to_string().as_bytes()).unwrap();
+    assert!(!app.warnings().iter().any(|w| w.contains("readHistory")));
+}
+
+/// A history helper outside readHistory, or a misspelt key, is refused
+/// where the file is read or the schema compiles.
+#[test]
+fn history_helpers_belong_to_read_history() {
+    let error =
+        edited_permissions(|v| v["tables"]["todos"]["readHistroy"] = serde_json::json!("true"));
+    assert!(error.contains("did you mean `readHistory`?"), "{error}");
+    let error = edited_permissions(|v| {
+        v["tables"]["todos"]["read"] = serde_json::json!("hasCurrentAccess()")
+    });
+    assert!(
+        error.contains("only allowed in a table's readHistory rule"),
+        "{error}"
+    );
+    let error = edited_permissions(|v| {
+        v["tables"]["todos"]["readHistory"] = serde_json::json!("hasCurrentAccess(true)")
+    });
+    assert!(error.contains("takes no arguments"), "{error}");
+}
+
+/// The loader refuses a history rule that can pass without a current check,
+/// as deploy does, so `jazz-tools generate` reports it first.
+#[test]
+fn a_history_rule_without_a_current_check_is_refused_on_load() {
+    let written = write(shared_todos()).unwrap();
+    for (rule, allowed) in [
+        (serde_json::json!("hasHistoricalAccess()"), false),
+        (serde_json::json!("past(owner = session.user)"), false),
+        (
+            serde_json::json!({ "anyOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+            false,
+        ),
+        (
+            serde_json::json!({ "allOf": ["hasCurrentAccess()", "hasHistoricalAccess()"] }),
+            true,
+        ),
+    ] {
+        let mut value: serde_json::Value = serde_json::from_str(&written.permissions).unwrap();
+        value["tables"]["todos"]["readHistory"] = rule.clone();
+        let result = load(written.app.as_bytes(), value.to_string().as_bytes());
+        match result {
+            Ok(_) => assert!(allowed, "{rule} loaded"),
+            Err(error) => {
+                let error = error.to_string();
+                assert!(!allowed, "{rule}: {error}");
+                assert!(error.contains("tables.todos.readHistory"), "{error}");
+                assert!(error.contains("must check current access"), "{error}");
+            }
+        }
     }
 }

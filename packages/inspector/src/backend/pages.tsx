@@ -225,7 +225,7 @@ export function BackendSessions() {
 }
 
 /** The data explorer's URL for a linked query's table and filters, when its filters fit there. */
-export function explorerHrefFor(query: InspectQuery, schema: WasmSchema): string | null {
+function explorerHrefFor(query: InspectQuery, schema: WasmSchema): string | null {
   const table = schema[query.table];
   if (!table) return null;
   const columns = new Map(table.columns.map((column) => [column.name, column]));

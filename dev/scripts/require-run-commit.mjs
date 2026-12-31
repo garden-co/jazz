@@ -13,6 +13,8 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { githubGet } from "./github-get.mjs";
+
 /** Why `run` (a GitHub workflow run) can't stand for `expectedSha`, or undefined. */
 export function runCommitMismatch(run, { expectedSha, workflows, repo }) {
   if (!run || typeof run !== "object") return "no such run";
@@ -49,16 +51,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     .map((w) => w.trim())
     .filter(Boolean);
   if (workflows.length === 0) throw new Error("WORKFLOWS must name the allowed producer workflows");
-  const response = await fetch(`https://api.github.com/repos/${REPO}/actions/runs/${RUN_ID}`, {
-    signal: AbortSignal.timeout(30_000),
-    headers: {
-      accept: "application/vnd.github+json",
-      authorization: `Bearer ${GH_TOKEN}`,
-      "x-github-api-version": "2022-11-28",
-    },
-  });
-  if (!response.ok) throw new Error(`GET run ${RUN_ID} failed: ${response.status}`);
-  const run = await response.json();
+  const run = await githubGet(`actions/runs/${RUN_ID}`, { repo: REPO, token: GH_TOKEN });
   const problem =
     runCommitMismatch(run, { expectedSha: EXPECTED_SHA, workflows, repo: REPO }) ??
     (MANIFEST

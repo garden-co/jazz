@@ -198,6 +198,40 @@ compatibility id leaves retention out, as it leaves out merge strategies: it
 does not change how a row is stored, so such versions share stored names and
 join by an empty lens. The public structural `SchemaHash` covers `history`
 only when a table is latest-only, likewise.
+
+A table's sharding rule is part of the public structural `SchemaHash` and not
+of the version id or the compatibility id. The rule says where rows are kept,
+not what a row holds, so versions that differ only in rules are one version, as
+with defaults and single-column indexes. A release that predates rules
+(v2.0.0-beta.11 and earlier) ignores the declaration, computes the same
+`SchemaVersionId`, and so reads such a schema and keeps its columns; an id that
+covered the rule would make it skip the version and store rows without the
+columns the version added. Its public hash still differs, and a server checks
+the hash of every definition it stores when it starts. So a server on such a
+release refuses a store in which a schema with a rule was ever deployed.
+
+When at least one table declares sharding, the public schema hash input begins
+with a `jazz-sharding-v1` prefix. Encode the tag as a string, then a count of
+declared tables. For each table in UTF-8 name order, encode its name and one
+byte. A root uses byte 0. A routed table uses byte 1 followed by its column name
+and root table name. Counts and string byte lengths are big-endian u64 values.
+Strings use UTF-8. The previous encoding follows unchanged.
+
+Without declarations the prefix and JSON field are absent, so unsharded schemas
+retain their exact hashes, and every schema its version id. Changing only a
+rule still takes a migration, since the public hash changes. The deployment
+records the new definition under its own hash and admits no new version. The
+sync catalogue holds one definition per version, the first admitted; a client
+takes the rule from the schema it opens with. Each definition stores its rule
+under `tables.<name>.sharding`, including in snapshots and deployment schemas.
+A migration records the routing change but does not move data between shards.
+
+Preview builds before v2.0.0-beta.12 counted the rules into the version id too.
+A store one of them wrote with a sharded schema is refused on open with an
+error that says so, and is left as it was.
+`crates/jazz/tests/sharding_version_ids.rs` pins the ids v2.0.0-beta.11
+computes for schemas with and without rules.
+
 The canonical bytes deliberately do **not** include read/write
 policies: policies are runtime/catalogue metadata attached to a storage schema
 version, so publishing permissions for the same tables can refresh authorization

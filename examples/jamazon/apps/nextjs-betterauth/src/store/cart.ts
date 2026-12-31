@@ -74,7 +74,7 @@ export function useCart(account: string) {
   };
 }
 
-export function clampQuantity(quantity: number): number {
+function clampQuantity(quantity: number): number {
   return Math.max(0, Math.min(MAX_LINE_QUANTITY, Math.floor(quantity)));
 }
 
@@ -84,7 +84,7 @@ function ensureCart(db: Db, account: string) {
   db.upsert(app.carts, ids.cart(account), { shopper: account });
 }
 
-export function setLineQuantity(db: Db, account: string, productId: string, quantity: number) {
+function setLineQuantity(db: Db, account: string, productId: string, quantity: number) {
   const cartId = ids.cart(account);
   ensureCart(db, account);
   db.upsert(app.cartLines, ids.cartLine(cartId, productId), {

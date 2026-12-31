@@ -71,8 +71,8 @@ export const BROWSER_RELAY_ERROR_MAX_CAUSE_DEPTH = 32;
 export const BROWSER_RELAY_ERROR_MAX_TOTAL_CHARS = 64 * 1024;
 export const BROWSER_RELAY_ERROR_MAX_CODE_CHARS = 128;
 /** Bounds on each codec list of a relayed storage-format refusal. */
-export const BROWSER_RELAY_ERROR_MAX_CODECS = 64;
-export const BROWSER_RELAY_ERROR_MAX_CODEC_CHARS = 128;
+const BROWSER_RELAY_ERROR_MAX_CODECS = 64;
+const BROWSER_RELAY_ERROR_MAX_CODEC_CHARS = 128;
 
 const BROWSER_RELAY_ERROR_MAX_NAME_CHARS = 256;
 const BROWSER_RELAY_ERROR_MAX_MESSAGE_CHARS = 8 * 1024;
@@ -626,7 +626,13 @@ export type BrowserFollowerPortRequest =
     }
   | { type: "update-auth"; authJson: string; sessionClaims: Record<string, unknown> }
   | { type: "wait-server"; id: number }
-  | { type: "disconnect"; id: number }
+  /**
+   * `repeat`: the tab was offline before it joined this worker. Another tab
+   * may have reconnected since, so it counts only while no tab has asked this
+   * worker to disconnect or reconnect; the worker answers with a
+   * `transport-state` either way.
+   */
+  | { type: "disconnect"; id: number; repeat?: true }
   | { type: "flush-local"; id: number }
   | { type: "flush-pending-writes"; id: number }
   | { type: "flush-local-observed" }
@@ -684,7 +690,7 @@ export type BrowserWorkerLifecycleTrace = {
  * Redacted flight-recorder entry for a browser chunk relay. Hashes and
  * locators are short fingerprints; no retrieval capability is exposed.
  */
-export type BrowserRelayTrace = {
+type BrowserRelayTrace = {
   hop: "tab-worker" | "worker-tab" | "worker-server";
   event: string;
   role: "upstream" | "subscriber";

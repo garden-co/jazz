@@ -22,7 +22,8 @@
  * left unsent; with "pending") and, only for a call made with a "call"
  * (see "callBegin"), "interrupted" (its control cut it short; with
  * "reason": "cancelled" | "timeout", and "queued": true when it committed
- * a write locally, which may still apply))
+ * a write locally, which may still apply, or staged one in a transaction,
+ * which applies if that commits))
  * (*err is set to NULL on success). Encryption failures also include "code".
  * Functions block until done. Calls on
  * one handle may come from any threads at once, except the ones that free
@@ -101,6 +102,10 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  * Calls method with args_json and returns its result as JSON:
  *   "all"     {"query": Q}                    -> [row, ...]
  *   "one"     {"query": Q}                    -> row | null
+ *   "allAsOf" {"query": Q, "asOf": ms}        -> {"rows": [row, ...], "asOf": ms}
+ *   "oneAsOf" {"query": Q, "asOf": ms}        -> {"row": row | null, "asOf": ms}
+ * The historical methods take Unix milliseconds and return the time the
+ * server answered at. They refuse local reads and transaction scopes.
  *   "insert"  {"table": T, "row": R}          -> the inserted row, with "id"
  *   "update"  {"table": T, "id": I, "patch": P} -> null
  *   "delete"  {"table": T, "id": I}           -> null
@@ -210,8 +215,10 @@ JazzHandle *jazz_open(const char *config_json, char **err);
  *              once the control ended does nothing. What a cut-short call
  *              committed may still apply ("queued": true): its refusal, if
  *              one comes, reaches "mutationErrors" and the next
- *              waitForSync. Roll back a transaction whose call was
- *              cancelled before txCommit: txRollback (and uploadAbort)
+ *              waitForSync. Roll back a transaction whose call was cut
+ *              short before txCommit: a write may be staged already
+ *              ("queued": true), and a txCommit would apply it. A read cut
+ *              short leaves nothing behind. txRollback (and uploadAbort)
  *              ignore controls, so a clean-up always runs.
  *   "cancel"  {"call"} -> null: ends the control's calls' waits now. May
  *              run beside any other call, and on a closed handle.
@@ -405,6 +412,17 @@ JazzSession *jazz_session_open(const char *config_json, JazzTokenCallback token_
  *   "createDeviceAccount" {} | "reopenDeviceAccount" {}
  *   | "restoreDeviceAccount" {"deviceKey"} | "linkDeviceAccount" {}
  *   | "signOut" {} (the session stays, signed out) | "retry" {} -> null
+ *                     With "storage": "memory", "linkDeviceAccount" first
+ *                     waits up to 10 s for the device account's writes to
+ *                     reach the server; it is refused if they haven't
+ *                     (nothing linked, the device account stays signed in).
+ *                     Writes made while the link runs and still unsent 10 s
+ *                     after it are lost with the device's client: the
+ *                     snapshot's "error" then says so (kind "unsynced").
+ *                     A sign-in that links its guest ("linkGuest") waits
+ *                     the same 10 s but links anyway, reporting unsent
+ *                     writes as "unsynced": its user keeps the guest's
+ *                     account.
  *   "exportDeviceKey" {} -> "jazz-auth-v1:..."
  *   "close" {} -> null (closes without freeing: see the top). May run
  *              beside any other call, and on a closed session; closing

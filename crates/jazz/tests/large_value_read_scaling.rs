@@ -403,7 +403,7 @@ fn local_large_value_edits_are_staged_without_a_local_read_check() {
         "contents",
         vec![4],
         jazz::db::UpdateOptions {
-            identity: jazz::db::WriteIdentity::Session(bob),
+            identity: jazz::db::WriteIdentity::session(bob, Default::default()),
             ..Default::default()
         },
     ))

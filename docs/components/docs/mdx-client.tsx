@@ -24,7 +24,7 @@ export function DocsLink({ href, children }: { href?: string; children?: ReactNo
 }
 
 /** Code for docs pages; its props come from `rehypeCodeMeta`. */
-export function Code({
+function Code({
   code,
   language,
   title,

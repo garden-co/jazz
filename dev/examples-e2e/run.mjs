@@ -4,13 +4,16 @@
  * would, outside the workspace and from the packed release packages, build it
  * for production, start it, and drive it with its Playwright suite.
  *
- *   node dev/examples-e2e/run.mjs <variant>... [--tarball-dir <dir>] [--keep] [--verbose] [--skip-e2e]
+ *   node dev/examples-e2e/run.mjs <variant>... [--tarball-dir <dir>] [--keep] [--verbose] [--skip-e2e] [--shard <i>/<n>]
  *   node dev/examples-e2e/run.mjs --all
+ *
+ * --shard <i>/<n> runs only that part of the browser tests, for a suite CI
+ * splits over n jobs. The rest of the variant's checks run in every part.
  *
  * Without --tarball-dir the harness packs jazz-tools, jazz-napi and jazz-wasm
  * from this checkout, so build them first (`pnpm build:examples-e2e`).
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
@@ -43,7 +46,15 @@ const SKIPPED_ENTRIES = new Set([
   "playwright-report",
   ".env",
   ".env.local",
+  // Bench hooks of dev/app-comparisons (see its README): not part of the app.
+  "comparison",
 ]);
+
+/**
+ * A variant's top-level entries the harness never takes along: big-label's
+ * apps/ holds dev/app-comparisons' ports of it to other stacks (see its README).
+ */
+const SKIPPED_TOP_LEVEL = new Set(["apps"]);
 
 export const ORIGIN = "http://localhost:3000";
 
@@ -91,10 +102,16 @@ export function resolveManifest(manifest, { tarballs, catalogs }) {
   return resolved;
 }
 
-/** The standalone project's pnpm-workspace.yaml: pin the packed packages everywhere. */
-export function renderPnpmWorkspace(tarballs) {
+/**
+ * The standalone project's pnpm-workspace.yaml: pin the packed packages
+ * everywhere, and leave out the platform packages jazz-napi names. Those are
+ * not on npm during a release run, and pnpm 12 fails an install over an
+ * optional dependency it can't find; patchInstalledJazzNapi supplies the binary.
+ */
+export function renderPnpmWorkspace(tarballs, platformPackages = []) {
   const lines = [
     ...Object.entries(tarballs).map(([pkg, tgz]) => [pkg, `file:${tgz}`]),
+    ...platformPackages.map((pkg) => [pkg, "-"]),
     ...Object.entries(UPSTREAM_PINS),
   ].map(([pkg, value]) => `  ${JSON.stringify(pkg)}: ${JSON.stringify(value)}`);
   return `overrides:\n${lines.join("\n")}\n`;
@@ -176,7 +193,15 @@ function findTarball(dir, pkg) {
   return path.join(dir, matches.at(-1));
 }
 
-async function packTarballs(destDir, verbose) {
+/** The per-platform binary packages a packed jazz-napi depends on. */
+function platformPackagesOf(napiTarball) {
+  const manifest = execFileSync("tar", ["-xOf", napiTarball, "package/package.json"], {
+    encoding: "utf8",
+  });
+  return Object.keys(JSON.parse(manifest).optionalDependencies ?? {});
+}
+
+export async function packTarballs(destDir, verbose) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const pkg of PACKAGES_TO_PACK) {
     const pkgDir = ["packages", "crates"]
@@ -200,7 +225,9 @@ function discoverTarballs(dir) {
 function copyVariant(sourceDir, appDir) {
   fs.cpSync(sourceDir, appDir, {
     recursive: true,
-    filter: (src) => !SKIPPED_ENTRIES.has(path.basename(src)),
+    filter: (src) =>
+      !SKIPPED_ENTRIES.has(path.basename(src)) &&
+      !(path.dirname(src) === sourceDir && SKIPPED_TOP_LEVEL.has(path.basename(src))),
   });
 }
 
@@ -215,7 +242,10 @@ function stageVariant(variant, appDir, tarballs) {
   }
   const resolved = resolveManifest(manifest, { tarballs, catalogs: workspace.catalogs });
   fs.writeFileSync(manifestPath, `${JSON.stringify(resolved, null, 2)}\n`);
-  fs.writeFileSync(path.join(appDir, "pnpm-workspace.yaml"), renderPnpmWorkspace(tarballs));
+  fs.writeFileSync(
+    path.join(appDir, "pnpm-workspace.yaml"),
+    renderPnpmWorkspace(tarballs, platformPackagesOf(tarballs["jazz-napi"])),
+  );
 }
 
 /**
@@ -272,8 +302,19 @@ function assertPackagedWorker(appDir) {
   if (fs.existsSync(appLocal)) throw new Error(`Variant build created ${appLocal}`);
 }
 
+/**
+ * Playwright's arguments for one part of a suite. It splits by file unless
+ * the suite is fully parallel; one worker keeps the tests one at a time.
+ */
+export function shardArgs(shard) {
+  if (shard === undefined) return [];
+  const [, index, count] = /^([1-9]\d*)\/([1-9]\d*)$/.exec(shard) ?? [];
+  if (!index || Number(index) > Number(count)) throw new Error(`Not a shard: ${shard}`);
+  return [`--shard=${shard}`, "--fully-parallel", "--workers=1"];
+}
+
 export async function runVariant(variant, opts) {
-  const { verbose = false, keep = false, skipE2E = false } = opts;
+  const { verbose = false, keep = false, skipE2E = false, shard } = opts;
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `examples-e2e-${variant.name}-`));
   const appDir = path.join(workDir, "app");
   const phases = [];
@@ -330,7 +371,7 @@ export async function runVariant(variant, opts) {
         timeoutMs: PHASE_TIMEOUT_MS.browsers,
       });
       await phase("e2e", () =>
-        runChild("pnpm", ["test:e2e"], {
+        runChild("pnpm", ["test:e2e", ...shardArgs(shard)], {
           cwd: appDir,
           env: {
             ...env,
@@ -361,7 +402,7 @@ export async function runVariant(variant, opts) {
 function usage(message) {
   if (message) console.error(message);
   console.error(
-    "Usage: node dev/examples-e2e/run.mjs (<variant>... | --all) [--tarball-dir <dir>] [--keep] [--verbose] [--skip-e2e]",
+    "Usage: node dev/examples-e2e/run.mjs (<variant>... | --all) [--tarball-dir <dir>] [--keep] [--verbose] [--skip-e2e] [--shard <i>/<n>]",
   );
   console.error(`Variants: ${VARIANTS.map((v) => v.name).join(", ")}`);
   process.exit(1);
@@ -375,6 +416,14 @@ async function main(argv) {
     tarballDir = args[tarballIndex + 1];
     if (!tarballDir) usage("--tarball-dir needs a directory");
     args.splice(tarballIndex, 2);
+  }
+  let shard;
+  const shardIndex = args.indexOf("--shard");
+  if (shardIndex !== -1) {
+    shard = args[shardIndex + 1];
+    if (!shard) usage("--shard needs a part, such as 1/2");
+    shardArgs(shard);
+    args.splice(shardIndex, 2);
   }
   const flags = new Set(args.filter((a) => a.startsWith("-")));
   const names = args.filter((a) => !a.startsWith("-"));
@@ -391,6 +440,7 @@ async function main(argv) {
       keep: flags.has("--keep"),
       verbose: flags.has("--verbose"),
       skipE2E: flags.has("--skip-e2e"),
+      shard,
     });
     results.push(result);
     const timing = result.phases.map((p) => `${p.name}=${(p.ms / 1000).toFixed(1)}s`).join(" ");

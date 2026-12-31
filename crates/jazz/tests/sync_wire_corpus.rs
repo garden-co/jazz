@@ -78,6 +78,95 @@ fn replace_holds_v1_bytes() {
     ));
 }
 
+/// Pin `CurrentHidden` (tag 25, only with `FEATURE_HIDDEN_CURRENT`): the
+/// current version of note `[1; 16]` on the main branch is at seq 300, and
+/// the reader may not read it.
+#[test]
+fn current_hidden_bytes() {
+    let message = SyncMessage::CurrentHidden(jazz::db::HiddenCurrent {
+        table: "notes".into(),
+        id: [1; 16],
+        key: Vec::new(),
+        at: 300,
+    });
+    let bytes = [b"\x19\x05notes".as_slice(), &[1; 16], b"\x00\xac\x02"].concat();
+    assert_eq!(
+        encode_frames(message.clone()).unwrap(),
+        std::slice::from_ref(&bytes)
+    );
+    let Ok(SyncMessage::CurrentHidden(decoded)) = jazz::db::decode_message(&bytes) else {
+        panic!("not a CurrentHidden");
+    };
+    assert_eq!((decoded.table.as_str(), decoded.at), ("notes", 300));
+}
+
+/// Pin `FEATURE_HIDDEN_CURRENT` as bit 22 of the features a `Hello`
+/// offers: a peer sends `CurrentHidden` (tag 25) only to one offering it,
+/// and bit 20 is the early-accept feature's, so a peer offering that one
+/// must not be taken for one that decodes tag 25.
+#[test]
+fn hidden_current_feature_bit() {
+    assert_eq!(jazz::wire::FEATURE_HIDDEN_CURRENT, 0x40_0000);
+    assert_ne!(
+        current_wire_features() & jazz::wire::FEATURE_HIDDEN_CURRENT,
+        0
+    );
+    let hello = encode_frame(&WireFrame::Hello(WireHello::current(
+        WirePeerRole::Client,
+        jazz::wire::FEATURE_HIDDEN_CURRENT,
+    )))
+    .unwrap();
+    // Tag 0, versions 6..=6, features 1 << 22 (varint 80 80 80 02), a client.
+    assert_eq!(hex(&hello), "000606808080020000");
+}
+
+/// The negotiated span is the last field of a Read. Keep the original
+/// once-historical corpus frame byte-for-byte for an older peer.
+#[test]
+fn pinned_read_v1_bytes() {
+    use jazz::db::{PinnedRead, decode_message};
+
+    let corpus = corpus();
+    let entry = corpus
+        .frames
+        .iter()
+        .find(|frame| frame.name == "Read/once-historical")
+        .unwrap();
+    let legacy = decode_websocket_frame_batch(&unhex(&entry.batch_hex))
+        .unwrap()
+        .remove(0);
+    let prefix = legacy
+        .strip_suffix(b"\x01\x01\x84\x80\xc0\xda\xcc\xfc\x0e")
+        .unwrap();
+    let older = current_wire_features() & !jazz::wire::FEATURE_HIDDEN_CURRENT;
+    for (mode, tag) in [(PinnedRead::Past, 0), (PinnedRead::Complete, 1)] {
+        let mut message = decode_message(&legacy).unwrap();
+        let SyncMessage::Read {
+            span: ReadSpan::Once { mode: slot, .. },
+            ..
+        } = &mut message
+        else {
+            panic!("expected a one-shot read");
+        };
+        assert_eq!(slot.replace(mode), None);
+        let bytes = [prefix, b"\x02\x84\x80\xc0\xda\xcc\xfc\x0e", &[tag]].concat();
+        assert_eq!(
+            encode_frames(message.clone()).unwrap(),
+            std::slice::from_ref(&bytes)
+        );
+        assert!(matches!(decode_message(&bytes).unwrap(),
+            SyncMessage::Read { span: ReadSpan::Once { at: Some(_), mode: Some(decoded) }, .. } if decoded == mode
+        ));
+        let fallback = encode_frames_for_peer(message, older);
+        match mode {
+            PinnedRead::Past => assert!(fallback.is_err()),
+            PinnedRead::Complete => assert_eq!(fallback.unwrap(), std::slice::from_ref(&legacy)),
+        }
+    }
+    let invalid = [prefix, b"\x02\x84\x80\xc0\xda\xcc\xfc\x0e\x02"].concat();
+    assert!(decode_message(&invalid).is_err());
+}
+
 /// Every `SyncMessage` variant, in declaration order. A message too
 /// large for one frame travels in parts below the message layer
 /// (binding_host's frame-split test covers it).
@@ -439,16 +528,16 @@ fn shape(message: &SyncMessage) -> Option<&'static str> {
         } => Some(SHAPES[14]),
         SyncMessage::Read {
             since,
-            span: ReadSpan::Once { at },
+            span: ReadSpan::Once { at, .. },
             ..
         } if since.is_some() && at.is_none() => Some(SHAPES[11]),
         SyncMessage::Read {
-            span: ReadSpan::Once { at },
+            span: ReadSpan::Once { at, .. },
             ..
         } if at.is_some() => Some(SHAPES[12]),
         SyncMessage::Read {
             since,
-            span: ReadSpan::Once { at },
+            span: ReadSpan::Once { at, .. },
             ..
         } if since.is_none() && at.is_none() => Some(SHAPES[0]),
         SyncMessage::Rows { images, .. } if images.iter().any(|image| image.floor.is_some()) => {
@@ -739,7 +828,7 @@ fn record() -> BTreeMap<String, (String, Vec<u8>)> {
     ));
     for identity in [
         WriteIdentity::Attribution(user(1)),
-        WriteIdentity::Session(user(1)),
+        backend.session_as_bound(user(1)),
     ] {
         block_on(backend.insert(
             "notes",
@@ -1268,6 +1357,77 @@ fn merge_message_tags_follow_replace_holds() {
     ));
 }
 
+/// Pin the messages between a relay that holds back sealed commits and its
+/// replicas: `HeldUploads` is postcard variant 28, `SettleUpload` 29 (SPEC 8
+/// §8.1.1), with every verdict (append-only).
+#[test]
+fn held_upload_messages_v1_bytes() {
+    use jazz::db::{AskedUpload, HeldUploads, SettledUpload, UploadVerdict, WireOp, WireWrite};
+    let id = |tx| jazz::tx::TxId::new(jazz::time::TxTime(tx), NodeUuid::from_bytes([0x51; 16]));
+    let ops = || {
+        vec![WireOp::from(WireWrite::Insert {
+            table: "notes".to_owned(),
+            row: [1; 16],
+            cells: BTreeMap::from([("body".to_owned(), Value::Bytes(vec![7, 8]))]),
+            target: jazz::db::WireTarget::Root,
+            at: None,
+        })]
+    };
+    // The commit (3, node 0x51…), and one insert of `body` = [7, 8] into row
+    // 0x01… of `notes`, with neither base, proof nor delta.
+    let named = |tx: &str| format!("{tx}10{}", "51".repeat(16));
+    let insert = format!(
+        "01{}{}{}{}",
+        "00056e6f746573",
+        "01".repeat(16),
+        "0104626f6479",
+        "070207080000000000"
+    );
+    let (three, four, five) = (named("03"), named("04"), named("05"));
+    let held = SyncMessage::HeldUploads(HeldUploads {
+        held: vec![AskedUpload {
+            id: id(3),
+            ops: ops(),
+            whole: true,
+            may_have_gone: true,
+        }],
+        gone: vec![id(4)],
+        refused: vec![(id(5), true)],
+    });
+    let settled = |verdict| SyncMessage::SettleUpload(SettledUpload { id: id(3), verdict });
+    for (name, message, bytes) in [
+        (
+            "held",
+            held,
+            format!("1c01{three}{insert}010101{four}01{five}01"),
+        ),
+        ("send", settled(UploadVerdict::Send), format!("1d{three}00")),
+        (
+            "whole",
+            settled(UploadVerdict::Whole),
+            format!("1d{three}01"),
+        ),
+        (
+            "resealed",
+            settled(UploadVerdict::Resealed(ops())),
+            format!("1d{three}02{insert}"),
+        ),
+        (
+            "refused",
+            settled(UploadVerdict::Refused(SyncWireError::Rejected {
+                reason: Some("write-discarded".to_owned()),
+                message: "no".to_owned(),
+            })),
+            format!("1d{three}0301010f77726974652d646973636172646564026e6f"),
+        ),
+    ] {
+        let frame = encode_frames(message).unwrap().remove(0);
+        assert_eq!(hex(&frame), bytes, "{name}");
+        let decoded = jazz::db::decode_message(&frame).unwrap();
+        assert_eq!(encode_frames(decoded).unwrap(), [frame], "{name}");
+    }
+}
+
 /// AccessLost (hidden): a draft's row over a base row alice reads, whose
 /// draft version she may not read, hides the row in her view of the draft.
 fn hidden_in_a_view(recorded: &Recorded) {
@@ -1405,14 +1565,8 @@ fn produce_sqlite_sync_wire_corpus_v1() {
     let subscribe = unhex(&messages[0].frame_hex);
     let unsubscribe = unhex(&messages[1].frame_hex);
     // Wire v5 hellos are refused; the frame comes from the v6 corpus.
-    let v6_corpus: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("layers/protocol/fixtures/wire_frame_artifact_corpus_v6.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let v6_corpus: serde_json::Value =
+        serde_json::from_str(jazz::wire::WIRE_FRAME_ARTIFACT_CORPUS).unwrap();
     let v5_hello = v6_corpus["rejections"]
         .as_array()
         .unwrap()

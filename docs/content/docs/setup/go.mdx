@@ -76,6 +76,14 @@ of a text column that would split one.
 
 ## Open the app as an end user
 
+Set `AppID` to your backend's app id: the `appId` you give `remote({ url, appId })`, or `jazz.appId`
+(after `await jazz.ready()`) for a store that keeps its own, as `sqlite()` and `vercel()` do
+(across restarts and deployments). A `memory()` store gets a new id on every start, so native
+clients can't use it. Unlike a browser, a native client doesn't learn the id from the
+endpoint yet ([#6692](https://github.com/garden-co/jazz/issues/6692)), so an id derived from the
+endpoint URL doesn't match a TypeScript backend: its device accounts' post-quantum key publish and
+links are refused.
+
 Sign in with a token from your auth provider. Jazz asks your function for a fresh one whenever it
 needs it:
 
@@ -91,16 +99,18 @@ db, err := jazzapp.Open(ctx, jazz.Config{
 	ServerURL: "https://my-app.com/jazz",
 	Storage:   jazz.StoragePersistent,
 	DataDir:   "./jazz-data", // one open DB per directory: a second Open is refused
-	Auth:      jazz.DeviceAccount(jazz.FileStore("./jazz-data/device-key")),
+	Auth:      jazz.DeviceAccount(jazz.FileStore("./jazz-device-key")),
 })
 ```
 
 An end user's persistent store goes in `DataDir/<account>/`, so each user of one directory has their own. An app without a user keeps its store in `DataDir` itself, and refuses one there that a signed-in user wrote (an earlier version kept users' stores there): open it as that user, or delete it.
 
 Keep a device key like a password: `jazz.FileStore` keeps it in a file only its owner can read;
-implement `jazz.SecretStore` to keep it in the OS keychain. Only a missing file starts a new
-account: an empty or unreadable one is an error, and is left as it is. Your own `Load` must return
-`""` only when there is no key yet, as `DeviceAccount` then saves a new one over it.
+implement `jazz.SecretStore` to keep it in the OS keychain. Keep the file
+outside `DataDir`, so that deleting the data doesn't delete the account. Only a missing file starts a
+new account: an empty or unreadable one is an error, and is left as it is. If you change the path of
+an app that is already in use, move the file too; otherwise Jazz starts a new account. Your own
+`Load` must return `""` only when there is no key yet, as `DeviceAccount` then saves a new one over it.
 
 `db.Session(ctx)` is who is signed in,
 `db.OnSession(ctx)` and `db.OnSyncStatus(ctx)` are channels of their changes, and `db.Refresh(ctx)`

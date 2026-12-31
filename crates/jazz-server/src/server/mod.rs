@@ -134,6 +134,8 @@ pub struct ServerState {
     #[cfg(any(test, feature = "test"))]
     pub(crate) deploy_hooks: deployment::DeployHooks,
     pub shutdown: ShutdownController,
+    /// How far this core's store warm-up has come, for `/health`.
+    pub(crate) warmup: Arc<crate::store_warmup::WarmupProgress>,
 }
 
 impl ServerState {

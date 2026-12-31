@@ -33,6 +33,7 @@ import {
   type Jazz,
   type ClassicalKeys,
 } from "./index.js";
+import { listenOnLoopback } from "./fixtures/ports.js";
 
 // Post-quantum sign-in for device accounts, end to end through createJazz
 // and its in-process core: an updated client publishes its composite key
@@ -168,11 +169,14 @@ describe("post-quantum sign-in", () => {
     const alice = await device(origin);
     const proof = alice.client.db.getDeviceAccountProof()!;
     expect(tokenMechanism(proof)).toBe(COMPOSITE_PROOF_MECHANISM);
-    await expect(jazz.accountFor(route(origin, proof), opt)).resolves.toBe(alice.account);
+    await expect(jazz.sessionFor(route(origin, proof), opt)).resolves.toMatchObject({
+      user: alice.account,
+    });
     const row = await alice.client.db
       .insert(app.todos, { title: "from alice", owner: alice.account })
       .wait({ tier: "global" });
-    const db = await jazz.forReqUser(route(origin, proof));
+    const backend = await jazz.createClient();
+    const db = await backend.forUser((await jazz.sessionFor(route(origin, proof), opt))!);
     expect((await db.all(app.todos)).map((todo) => todo.id)).toEqual([row.id]);
     await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
       published: 1,
@@ -220,7 +224,8 @@ describe("post-quantum sign-in", () => {
       .wait({ tier: "global" });
     const proof = alice.client.db.getDeviceAccountProof()!;
     expect(tokenMechanism(proof)).toBe(COMPOSITE_PROOF_MECHANISM);
-    const db = await jazz.forReqUser(route(origin, proof));
+    const backend = await jazz.createClient();
+    const db = await backend.forUser((await jazz.sessionFor(route(origin, proof), opt))!);
     expect((await db.all(app.todos)).map((todo) => todo.id)).toEqual([row.id]);
     await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({
       published: 1,
@@ -418,7 +423,7 @@ describe("post-quantum sign-in", () => {
         socket.on("close", () => sockets.delete(socket));
       });
       open.set(server, sockets);
-      await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+      await listenOnLoopback(server, port);
       return server;
     };
     const open = new Map<Server, Set<import("node:net").Socket>>();
@@ -496,8 +501,8 @@ describe("post-quantum sign-in", () => {
     expect(await publish(origin, appId, alice, other)).toBe(409);
     // The first key still signs in.
     await expect(
-      jazz.accountFor(route(origin, signCompositeToken(alice, { audience: appId })), opt),
-    ).resolves.toEqual(expect.any(String));
+      jazz.sessionFor(route(origin, signCompositeToken(alice, { audience: appId })), opt),
+    ).resolves.toMatchObject({ user: expect.any(String) });
     // A publish whose ML-DSA-65 half doesn't verify is refused outright.
     const forged = {
       ...other,
@@ -526,7 +531,7 @@ describe("post-quantum sign-in", () => {
       body: proof,
     });
     expect(await before.json()).toMatchObject({ founded: null });
-    await jazz.accountFor(route(origin, proof), opt);
+    await jazz.sessionFor(route(origin, proof), opt);
     const response = await fetch(`${origin}/jazz/apps/${appId}/accounts/founding`, {
       method: "POST",
       headers: { "content-type": "text/plain" },
@@ -544,11 +549,11 @@ describe("post-quantum sign-in", () => {
     const published = await device(origin);
     const key = published.session.exportDeviceKey();
     await expect(
-      jazz.accountFor(route(origin, signCompositeToken(key, { audience: jazz.appId })), opt),
-    ).resolves.toBe(published.account);
+      jazz.sessionFor(route(origin, signCompositeToken(key, { audience: jazz.appId })), opt),
+    ).resolves.toMatchObject({ user: published.account });
     for (const secret of [key, generateSecret()]) {
       const token = signToken(secret, { audience: jazz.appId });
-      await expect(jazz.accountFor(route(origin, token), opt)).rejects.toMatchObject({
+      await expect(jazz.sessionFor(route(origin, token), opt)).rejects.toMatchObject({
         code: "post_quantum_required",
       });
     }
@@ -573,9 +578,9 @@ describe("post-quantum sign-in", () => {
     const olderPublished = await device(olderOrigin);
     for (const secret of [olderPublished.session.exportDeviceKey(), generateSecret()]) {
       const token = signToken(secret, { audience: older.appId });
-      await expect(older.accountFor(route(olderOrigin, token), opt)).resolves.toEqual(
-        expect.any(String),
-      );
+      await expect(older.sessionFor(route(olderOrigin, token), opt)).resolves.toMatchObject({
+        user: expect.any(String),
+      });
     }
     await expect(older.deviceAccounts.keyCounts()).resolves.toMatchObject({
       total: 2,
@@ -613,11 +618,11 @@ describe("post-quantum sign-in", () => {
       classicalKeys: "accept",
     });
     await expect(
-      jazz.accountFor(
+      jazz.sessionFor(
         route("http://app", signToken(generateSecret(), { audience: jazz.appId })),
         opt,
       ),
-    ).resolves.toEqual(expect.any(String));
+    ).resolves.toMatchObject({ user: expect.any(String) });
   }, 60_000);
 
   it.each<[ClassicalKeys, { published: boolean; unpublished: boolean }]>([
@@ -645,8 +650,8 @@ describe("post-quantum sign-in", () => {
       const bob = generateSecret();
       expect(await publish(origin, before.appId, alice)).toBe(200);
       await expect(
-        before.accountFor(route(origin, signToken(bob, { audience: before.appId })), opt),
-      ).resolves.toEqual(expect.any(String));
+        before.sessionFor(route(origin, signToken(bob, { audience: before.appId })), opt),
+      ).resolves.toMatchObject({ user: expect.any(String) });
       await before.close();
 
       const jazz = await createJazz({
@@ -659,12 +664,12 @@ describe("post-quantum sign-in", () => {
       cleanups.push(() => jazz.close());
       const appId = jazz.appId;
       const ed25519 = (secret: string) =>
-        jazz.accountFor(route("http://app", signToken(secret, { audience: appId })), opt);
+        jazz.sessionFor(route("http://app", signToken(secret, { audience: appId })), opt);
       for (const [secret, ok] of [
         [alice, admitted.published],
         [bob, admitted.unpublished],
       ] as const) {
-        if (ok) await expect(ed25519(secret)).resolves.toEqual(expect.any(String));
+        if (ok) await expect(ed25519(secret)).resolves.toMatchObject({ user: expect.any(String) });
         else
           await expect(ed25519(secret)).rejects.toMatchObject({
             code: "post_quantum_required",
@@ -672,8 +677,8 @@ describe("post-quantum sign-in", () => {
       }
       // The published account's composite sign-in works under every value.
       await expect(
-        jazz.accountFor(route("http://app", signCompositeToken(alice, { audience: appId })), opt),
-      ).resolves.toEqual(expect.any(String));
+        jazz.sessionFor(route("http://app", signCompositeToken(alice, { audience: appId })), opt),
+      ).resolves.toMatchObject({ user: expect.any(String) });
       await expect(jazz.deviceAccounts.keyCounts()).resolves.toMatchObject({ classicalKeys });
     },
     60_000,
@@ -704,8 +709,8 @@ describe("post-quantum sign-in", () => {
     });
     // The first device-account sign-in founds an account and keeps "accept".
     await expect(
-      second.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
-    ).resolves.toEqual(expect.any(String));
+      second.sessionFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
+    ).resolves.toMatchObject({ user: expect.any(String) });
     await expect(first.deviceAccounts.keyCounts()).resolves.toMatchObject({
       total: 1,
       classicalKeys: "accept",
@@ -724,7 +729,7 @@ describe("post-quantum sign-in", () => {
     // the app's first account: the new app's stage is stored, "refuse".
     const secret = generateSecret();
     expect(await publishToCore(first, appId, secret)).toBe(200);
-    await first.accountFor(
+    await first.sessionFor(
       route("http://app", signCompositeToken(secret, { audience: appId })),
       opt,
     );
@@ -753,8 +758,8 @@ describe("post-quantum sign-in", () => {
     // Lowered on purpose, it holds.
     await expect(second.deviceAccounts.setClassicalKeys("accept")).resolves.toBe("accept");
     await expect(
-      second.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
-    ).resolves.toEqual(expect.any(String));
+      second.sessionFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
+    ).resolves.toMatchObject({ user: expect.any(String) });
   }, 60_000);
 
   it("sets deviceAccounts.classicalKeys on a remote core, which applies and keeps it; a backend only raises it unless it lowers it explicitly", async () => {
@@ -771,7 +776,7 @@ describe("post-quantum sign-in", () => {
     }).ready();
     cleanups.push(() => jazz.close());
     await expect(
-      jazz.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
+      jazz.sessionFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
     ).rejects.toMatchObject({ code: "post_quantum_required" });
 
     // Another backend of the core, with the option unset: it sends nothing
@@ -803,7 +808,7 @@ describe("post-quantum sign-in", () => {
       expect.stringContaining('the core keeps its stricter "refuse"'),
     );
     await expect(
-      jazz.accountFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
+      jazz.sessionFor(route("http://app", signToken(generateSecret(), { audience: appId })), opt),
     ).rejects.toMatchObject({ code: "post_quantum_required" });
 
     // Lowering it is explicit. The first, which set "refuse", warns when it

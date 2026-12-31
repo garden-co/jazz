@@ -46,6 +46,7 @@ fn schema() -> JazzSchema {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
         },
@@ -690,6 +691,7 @@ fn unsupported_tables_are_refused_and_any_number_of_rows_goes() {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            sharding: None,
             branch_by: vec!["branch_id".into()],
             history: Default::default(),
         },
@@ -857,7 +859,6 @@ fn a_serializable_transaction_across_a_truncation() {
 
 /// An encrypted text-merge column's current cells may derive from merge
 /// inputs kept in history (E2EE protocol §5.7): its table is refused.
-#[cfg(feature = "e2ee-text-merge")]
 #[test]
 fn a_table_with_an_encrypted_text_column_is_refused() {
     let dir = tempfile::tempdir().unwrap();
@@ -871,6 +872,7 @@ fn a_table_with_an_encrypted_text_column_is_refused() {
             indexed_columns: None,
             composite_indexes: Vec::new(),
             policies: allow_all_policies(),
+            sharding: None,
             branch_by: Vec::new(),
             history: Default::default(),
         },

@@ -142,7 +142,7 @@ fn clauses(
             query = if column == "$acceptedAt" {
                 query.order_by_accepted_at(direction)
             } else {
-                convert::column(table, name, column)?;
+                convert::order_column(table, name, column)?;
                 query.order_by(column, direction)
             };
         }
