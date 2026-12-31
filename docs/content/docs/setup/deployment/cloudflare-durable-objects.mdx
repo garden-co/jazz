@@ -108,9 +108,9 @@ does this, with Better Auth on Jazz (`examples/band-chat/apps/react-hono-bettera
 - **R2** has to be enabled on your Cloudflare account once (Dashboard → R2 Object Storage), which
   asks for a payment method even within R2's free tier. To store large values inline, select `{ blobs: "sqlite" }` and omit the R2 binding. The bytes stay in the Durable Object's SQLite, which grows with each of them. Once a core has put
   values in a bucket, keep that binding: it refuses another bucket, and refuses to start without one.
-- **Size:** a minimal Worker with Jazz 2.0.0-beta.12 is about 63 MiB, close to Workers' 64 MiB limit,
-  which is the same on every plan. Check your Worker's size with `wrangler deploy --dry-run --outdir dist`
-  before you upgrade or deploy: the limit counts the uncompressed files, without source maps.
+- **Size:** a minimal Worker with Jazz is about 27.5 MiB. Workers' limit is 64 MiB on every plan. Check
+  your Worker's size with `wrangler deploy --dry-run --outdir dist`: the limit counts the uncompressed
+  files, without source maps.
 
 ## Large values in S3 or Vercel Blob
 

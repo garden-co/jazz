@@ -121,6 +121,9 @@ It docks the Inspector in the page, loaded from `<serverUrl>/inspect/embedded.ht
 your backend must share an origin; another origin is refused as not supported yet. Importing
 `jazz-tools/inspector` is safe on a server: the overlay loads on first mount.
 
+In an app with [encrypted columns](/docs/e2ee/getting-started), the overlay can't show any rows yet, not
+even those of tables without encrypted columns. The Inspector page can show those tables.
+
 ## Explain
 
 Why can (or can't) a user read a row? On a linked query viewed as a user, **Explain why** lists every
