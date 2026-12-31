@@ -183,17 +183,29 @@ runs:
           sccache_dir="${RUNNER_TEMP}/sccache"
           sccache_socket="${sccache_dir}/server.sock"
           mkdir -p "${sccache_dir}"
+          if [[ "${ENABLE_S3}" == "true" && "${JAZZ_SHARED_CACHE:-}" == "off" ]]; then
+            ENABLE_S3=false
+          fi
           if [[ "${ENABLE_S3}" == "true" ]]; then
             # The local disk first, then the shared S3 tier the caller
             # authenticated; an S3 write error must not fail a compile.
             export SCCACHE_MULTILEVEL_CHAIN=disk,s3
             export SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0
             export SCCACHE_BASEDIRS="${GITHUB_WORKSPACE}"
-            echo "SCCACHE_MULTILEVEL_CHAIN=disk,s3" >> "${GITHUB_ENV}"
             echo "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0" >> "${GITHUB_ENV}"
             echo "SCCACHE_BASEDIRS=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
           fi
-          SCCACHE_DIR="${sccache_dir}" SCCACHE_SERVER_UDS="${sccache_socket}" sccache --start-server
+          if ! SCCACHE_DIR="${sccache_dir}" SCCACHE_SERVER_UDS="${sccache_socket}" sccache --start-server; then
+            # Only R2 sets an endpoint. It must never fail a job; S3 still does.
+            [[ "${ENABLE_S3}" == "true" && -n "${SCCACHE_ENDPOINT:-}" ]] || exit 1
+            echo "::warning::Compiling without the shared compile cache: sccache can't reach R2"
+            # "disk" alone, not unset: SCCACHE_BUCKET would select the remote store.
+            export SCCACHE_MULTILEVEL_CHAIN=disk
+            SCCACHE_DIR="${sccache_dir}" SCCACHE_SERVER_UDS="${sccache_socket}" sccache --start-server
+          fi
+          if [[ -n "${SCCACHE_MULTILEVEL_CHAIN:-}" ]]; then
+            echo "SCCACHE_MULTILEVEL_CHAIN=${SCCACHE_MULTILEVEL_CHAIN}" >> "${GITHUB_ENV}"
+          fi
           echo "RUSTC_WRAPPER=sccache" >> "${GITHUB_ENV}"
           echo "SCCACHE_DIR=${sccache_dir}" >> "${GITHUB_ENV}"
           echo "SCCACHE_SERVER_UDS=${sccache_socket}" >> "${GITHUB_ENV}"

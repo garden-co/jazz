@@ -48,6 +48,10 @@ inputs:
     description: "vars.SCCACHE_REGION"
     required: false
     default: ""
+  store:
+    description: "vars.SCCACHE_STORE: r2, or S3 for anything else"
+    required: false
+    default: ""
 
 outputs:
   s3:
@@ -149,16 +153,32 @@ runs:
         role-to-assume: ${{ steps.tier.outputs.then-role }}
         aws-region: ${{ inputs.region }}
 
+    - name: Get R2 credentials
+      if: inputs.store == 'r2' && (steps.aws.outcome == 'success' || steps.aws-reader.outcome == 'success')
+      shell: bash
+      env:
+        CACHE_REGION: ${{ inputs.region }}
+        CACHE_FUNCTION: jazz-ci-r2-cache-${{ steps.aws.outcome == 'success' && steps.tier.outputs.role == inputs.writer-role && 'write' || 'read' }}
+        CACHE_SUBFOLDER: apple-${{ inputs.min-os }}
+      run: node dev/ci/r2-cache-credentials.mjs || echo "JAZZ_SHARED_CACHE=off" >> "$GITHUB_ENV"
+
     - name: Export the S3 tier
       id: s3
       shell: bash
       env:
+        STORE: ${{ inputs.store }}
         AUTHENTICATED: ${{ steps.aws.outcome == 'success' || steps.aws-reader.outcome == 'success' }}
         CACHE_BUCKET: ${{ inputs.bucket }}
         CACHE_REGION: ${{ inputs.region }}
         MIN_OS: ${{ inputs.min-os }}
       run: |
-        if [[ "${AUTHENTICATED}" == true && -n "${CACHE_BUCKET}" ]]; then
+        if [[ "${STORE}" == r2 && "${AUTHENTICATED}" == true && "${JAZZ_SHARED_CACHE:-}" != off ]]; then
+          {
+            echo "SCCACHE_MULTILEVEL_CHAIN=disk,s3"
+            echo "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0"
+          } >> "$GITHUB_ENV"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+        elif [[ "${STORE}" != r2 && "${AUTHENTICATED}" == true && -n "${CACHE_BUCKET}" ]]; then
           {
             echo "SCCACHE_BUCKET=${CACHE_BUCKET}"
             echo "SCCACHE_REGION=${CACHE_REGION}"
@@ -194,4 +214,12 @@ runs:
         } >> "$GITHUB_ENV"
         # No stats here: the jobs print them after building. (Piping them into
         # head under pipefail made sccache panic on the closed pipe.)
-        SCCACHE_DIR="$dir" SCCACHE_SERVER_UDS="$dir/server.sock" SCCACHE_CACHE_SIZE=8G sccache --start-server
+        export SCCACHE_DIR="$dir" SCCACHE_SERVER_UDS="$dir/server.sock" SCCACHE_CACHE_SIZE=8G
+        if ! sccache --start-server; then
+          # Only R2 sets an endpoint. It must never fail a job; S3 still does.
+          [[ -n "${SCCACHE_ENDPOINT:-}" ]] || exit 1
+          echo "::warning::Compiling without the shared compile cache: sccache can't reach R2"
+          # "disk" alone, not unset: SCCACHE_BUCKET would select the remote store.
+          echo "SCCACHE_MULTILEVEL_CHAIN=disk" >> "$GITHUB_ENV"
+          SCCACHE_MULTILEVEL_CHAIN=disk sccache --start-server
+        fi
