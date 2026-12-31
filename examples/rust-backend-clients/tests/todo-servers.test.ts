@@ -2,30 +2,18 @@
 // clients of a TypeScript main backend: each runs against a stock
 // `createJazz` serving its own jazz.app.json and permissions, with a scoped
 // machine token, and its REST API's writes reach the main backend.
-import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { SCOPED_SUB, startMainBackend, type MainBackend } from "../main-backend.ts";
 import { cargoBin, examples } from "./cargo.ts";
+import { startServer } from "./server-process.ts";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!().catch(() => undefined);
 });
-
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const { port } = probe.address() as { port: number };
-      probe.close(() => resolve(port));
-    });
-  });
-}
 
 async function until<T>(
   what: string,
@@ -42,36 +30,19 @@ async function until<T>(
 }
 
 async function runServer(bin: string, backend: MainBackend): Promise<string> {
-  const port = await freePort();
   const dir = mkdtempSync(join(tmpdir(), "todo-server-"));
   writeFileSync(join(dir, "token"), backend.mint({ sub: SCOPED_SUB }));
-  let output = "";
-  const child: ChildProcess = spawn(bin, [], {
-    env: {
-      ...process.env,
-      JAZZ_SERVER_URL: backend.serverUrl,
-      JAZZ_APP_ID: backend.appId,
-      JAZZ_TOKEN_FILE: join(dir, "token"),
-      TODO_DATA_DIR: join(dir, "data"),
-      TODO_PORT: String(port),
-      RUST_LOG: process.env.RUST_LOG ?? "warn",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  child.stdout!.on("data", (chunk) => (output += chunk));
-  child.stderr!.on("data", (chunk) => (output += chunk));
-  const exited = new Promise((resolve) => child.once("exit", resolve));
-  cleanups.push(async () => {
-    child.kill("SIGTERM");
-    await exited;
-  });
-  const url = `http://127.0.0.1:${port}`;
-  await until(`the server on ${url}\n${output}`, async () => {
-    if (child.exitCode !== null) throw new Error(`exited ${child.exitCode}: ${output}`);
-    const response = await fetch(`${url}/health`);
-    return response.ok ? true : undefined;
-  });
-  return url;
+  const server = await startServer(bin, [], (port) => ({
+    ...process.env,
+    JAZZ_SERVER_URL: backend.serverUrl,
+    JAZZ_APP_ID: backend.appId,
+    JAZZ_TOKEN_FILE: join(dir, "token"),
+    TODO_DATA_DIR: join(dir, "data"),
+    TODO_PORT: String(port),
+    RUST_LOG: process.env.RUST_LOG ?? "warn",
+  }));
+  cleanups.push(server.stop);
+  return server.url;
 }
 
 describe.each([
