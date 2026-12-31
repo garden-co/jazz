@@ -1,0 +1,303 @@
+namespace jazz
+
+const TODOS: str = r#"{"table":"todos"}"#
+
+/// How long a change that must come may take, and how long to listen for one that must not.
+const SOON_MS: u64 = 20_000
+const LATE_NS: u64 = 3_000_000
+
+fn change<R: std.Json>(live: Live<R>) -> Delta<R> fails { Error } {
+    let .Some(delta) = live.next(SOON_MS)? else { fail Error { kind: .Unknown, message: "no change came" } }
+    delta
+}
+
+fn next_kind<R: std.Json>(live: Live<R>, timeout_ms: u64) -> Option<ErrorKind> {
+    match try { live.next(timeout_ms)? } { .Ok(_) => .None, .Err(e) => .Some(e.kind) }
+}
+
+fn set_rank(h: std.ffi.Ptr<u8>, id: str, rank: u64) needs { Native } fails { Error } {
+    let _ = call(h, "update", "{\"table\":\"todos\",\"id\":\"$id\",\"patch\":{\"rank\":$rank}}")?
+}
+
+/// Updates one row until told to stop; returns whether every update went in.
+fn write_until(h: std.ffi.Ptr<u8>, id: str, stop: std.sync.Atomic<bool>) -> bool needs { Native } {
+    let rank: u64 = 1
+    while !stop.load(.Acquire) {
+        if try { set_rank(h, id, rank)? } is .Err(_) { return false }
+        rank += 1
+    }
+    true
+}
+
+/// A row big enough that copying it keeps a callback busy.
+fn insert_big(h: std.ffi.Ptr<u8>) -> str needs { Native } fails { Error } {
+    let title = std.text.repeat("x", 200_000)
+    let row: Todo = decode(call(h, "insert", "{\"table\":\"todos\",\"row\":{\"title\":\"$title\",\"done\":false,\"rank\":0}}")?)?
+    row.id.clone()
+}
+
+test "a live query starts with the whole result, then gives each change" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let milk: Todo = decode(call(db.handle, "insert", MILK)?)?
+        let live: Live<Todo> = subscribe_json(db.handle, TODOS)?
+        defer live.close()
+
+        let first = change(live)?
+        assert first.reset
+        assert first.added.len() == 1
+        assert first.added[0].id == milk.id
+
+        let bread: Todo = decode(call(db.handle, "insert", r#"{"table":"todos","row":{"title":"bread","done":false,"rank":2}}"#)?)?
+        let second = change(live)?
+        assert !second.reset
+        assert second.added.len() == 1
+        assert second.added[0].id == bread.id
+
+        set_rank(db.handle, milk.id, 7)?
+        let third = change(live)?
+        assert third.updated.len() == 1
+        assert third.updated[0].rank == 7.0
+
+        let _ = call(db.handle, "delete", "{\"table\":\"todos\",\"id\":\"${milk.id}\"}")?
+        let fourth = change(live)?
+        assert fourth.removed.len() == 1
+        assert fourth.removed[0] == milk.id
+
+        assert live.next(0)? is .None
+    }
+}
+
+test "a thousand updates arrive complete and in order" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let milk: Todo = decode(call(db.handle, "insert", MILK)?)?
+        let live: Live<Todo> = subscribe_json(db.handle, TODOS)?
+        defer live.close()
+        assert change(live)?.reset
+        for i in 1..=1_000 { set_rank(db.handle, milk.id, i + 1)? }
+        let want: u64 = 2
+        while want <= 1_001 {
+            for row in change(live)?.updated {
+                assert row.rank == want.to_f64()
+                want += 1
+            }
+        }
+        assert live.next(50)? is .None
+    }
+}
+
+/// Subscribes 300 times to a row that is being written, and unsubscribes with changes on their way.
+/// Returns whether a callback came after its unsubscribe.
+fn unsubscribe_300(h: std.ffi.Ptr<u8>) -> bool needs { Native } fails { Error } {
+    let late = false
+    for round in 0..300 {
+        let live: Live<Todo> = subscribe_json(h, TODOS)?
+        for _ in 0..=(round % 3) { let _ = live.events.recv_timeout(SOON_MS * 1_000_000) }
+        let Live { subscription, ctx, events } = move live
+        native_unsubscribe(subscription)
+        let queued: Vec<Event> = []
+        let _ = events.drain(mut queued)
+        // Listen while a late callback would still find its listener.
+        if events.recv_timeout(LATE_NS).is_ok() { late = true }
+        unlisten(ctx)
+        std.sync.Channel.release(move events)
+    }
+    late
+}
+
+/// The same with `Live.close`; returns whether each close freed the callback's listener.
+fn close_300(h: std.ffi.Ptr<u8>) -> bool needs { Native } fails { Error } {
+    let freed = true
+    for round in 0..300 {
+        let live: Live<Todo> = subscribe_json(h, TODOS)?
+        let ctx = live.ctx
+        for _ in 0..(round % 3) { let _ = live.events.recv_timeout(SOON_MS * 1_000_000) }
+        live.close()
+        if std.hot.try_with_box(ctx, { _: Listener => true }) is .Some(_) { freed = false }
+    }
+    freed
+}
+
+test "no callback comes after an unsubscribe, 300 times during a burst" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let h = db.handle
+        let id = insert_big(h)?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let writer = fork { write_until(h, id, stop) }
+            let late = try { unsubscribe_300(h)? }
+            stop.store(true, .Release)
+            assert std.tasks.Task.join_ok(move writer)
+            assert !(late?)
+        }
+    }
+}
+
+test "closing a live query during a burst frees all it held, 300 times" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let h = db.handle
+        let id = insert_big(h)?
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let writer = fork { write_until(h, id, stop) }
+            let freed = try { close_300(h)? }
+            stop.store(true, .Release)
+            assert std.tasks.Task.join_ok(move writer)
+            assert freed?
+        }
+    }
+}
+
+@derive(std.Json)
+struct WrongTodo { id: str, title: f64 }
+
+test "a change that can't be read is an error, and the live query then ends" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let live: Live<WrongTodo> = subscribe_json(db.handle, TODOS)?
+        defer live.close()
+        assert change(live)?.added.len() == 0
+
+        let milk: Todo = decode(call(db.handle, "insert", MILK)?)?
+        let _ = call(db.handle, "delete", "{\"table\":\"todos\",\"id\":\"${milk.id}\"}")?
+        // Both changes are waiting before the first is read.
+        let from = std.perf.now_ns()
+        while live.events.len() < 2 { assert std.perf.now_ns() - from < SOON_MS * 1_000_000 }
+        match try { live.next(SOON_MS)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Decode; assert e.message.contains("`title`") }
+        }
+        // The delete could be read, but the change before it is missing.
+        assert next_kind(live, 200) is .Some(.Closed)
+        assert next_kind(live, 200) is .Some(.Closed)
+    }
+}
+
+/// A live query whose app has closed, with its first change taken.
+/// One that is unsubscribed before the close never hears of it.
+fn outlive_app(unsubscribe: bool) -> Live<Todo> needs { Native, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let db = open_local(fixture()?)?
+    defer { let _ = try { db.close(0)? } }
+    let live: Live<Todo> = subscribe_json(db.handle, TODOS)?
+    errdefer live.close()
+    let first = change(live)?
+    if !first.reset { fail Error { kind: .Unknown, message: "the first change isn't the whole result" } }
+    if unsubscribe { native_unsubscribe(live.subscription) }
+    live
+}
+
+test "a live query says that its app closed, and can still be closed" {
+    provide { std.sys.Host, Native } {
+        let live = outlive_app(false)?
+        defer live.close()
+        match try { live.next(SOON_MS)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Closed; assert e.detail.contains(r#""kind":"closed""#) }
+        }
+        assert next_kind(live, SOON_MS) is .Some(.Closed)
+    }
+}
+
+@timeout(ms: 20_000)
+test "waiting ends in time after the app closed, though nothing says so" {
+    provide { std.sys.Host, Native } {
+        let live = outlive_app(true)?
+        let from = std.perf.now_ns()
+        let got = try { live.next(100)? }
+        let took_ms = (std.perf.now_ns() - from) / 1_000_000
+        let Live { subscription: _, ctx, events } = move live
+        unlisten(ctx)
+        std.sync.Channel.release(move events)
+        assert got? is .None
+        assert took_ms >= 90 && took_ms < 5_000
+    }
+}
+
+test "a live query is refused when no more handles are left" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let taken: Vec<u64> = []
+        while std.hot.try_box_new_shared(0u64) is .Ok(b) { taken.push(b) }
+        match try { let live: Live<Todo> = subscribe_json(db.handle, TODOS)?; live } {
+            .Ok(live) => { live.close(); assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message == "too many live queries are open" }
+        }
+        for b in taken { assert std.hot.try_box_drop<u64>(b) }
+        let live: Live<Todo> = subscribe_json(db.handle, TODOS)?
+        defer live.close()
+        assert change(live)?.reset
+    }
+}
+
+test "a live query of an unknown table is refused" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        match try { let live: Live<Todo> = subscribe_json(db.handle, r#"{"table":"nope"}"#)?; live } {
+            .Ok(live) => { live.close(); assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.detail.contains("nope") }
+        }
+    }
+}
+
+test "a cancelled task's wait is interrupted, and the live query goes on" {
+    provide { std.sys.Host, Native, std.tasks.PoolTasks } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let live: Live<Todo> = subscribe_json(db.handle, TODOS)?
+        defer live.close()
+        assert change(live)?.reset
+        scope {
+            std.tasks.scope_token().cancel()
+            assert next_kind(live, SOON_MS) is .Some(.Interrupted)
+        }
+        let _ = call(db.handle, "insert", MILK)?
+        assert change(live)?.added.len() == 1
+    }
+}
+
+test "the longest wait takes a change that is there" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let live: Live<Todo> = subscribe_json(db.handle, TODOS)?
+        defer live.close()
+        assert live.next(std.u64.MAX)? is .Some(_)
+    }
+}
+
+test "a missing text from Jazz is an error, and a callback without its listener does nothing" {
+    on_event(0, .None, .None)
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let ctx = listen(events)?
+    on_event(ctx, .None, .None)
+    unlisten(ctx)
+    on_event(ctx, .None, .None)
+    assert events.len() == 1
+}
+
+test "a live query follows only the rows its query finds" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let done: Column<Todo, bool> = Column.new("done")
+        let live = db.subscribe(Query.new<Todo>("todos").filter(done.eq(false)))?
+        defer live.close()
+        assert change(live)?.reset
+        let _ = call(db.handle, "insert", r#"{"table":"todos","row":{"title":"old","done":true,"rank":1}}"#)?
+        let milk: Todo = decode(call(db.handle, "insert", MILK)?)?
+        let delta = change(live)?
+        assert delta.added.len() == 1
+        assert delta.added[0].id == milk.id
+    }
+}

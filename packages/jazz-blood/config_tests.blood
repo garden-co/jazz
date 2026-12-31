@@ -1,0 +1,11 @@
+namespace jazz
+
+test "a device key and a data folder reach Jazz" {
+    let json = config_json("{}", Config { app_id: "a", server_url: "s", auth: .DeviceKey { key: "k" }, data_dir: .Some("d") })?
+    assert json == r#"{"app":"{}","appId":"a","serverUrl":"s","auth":{"deviceKey":"k"},"dataDir":"d","storage":"persistent","contract":2}"#
+}
+
+test "without a data folder the app stays in memory, and a token stays out of the settings" {
+    let json = config_json("{}", Config { app_id: "a", server_url: "s", auth: .Bearer { token: "secret" } })?
+    assert json == r#"{"app":"{}","appId":"a","serverUrl":"s","auth":{"bearer":true},"storage":"memory","contract":2}"#
+}

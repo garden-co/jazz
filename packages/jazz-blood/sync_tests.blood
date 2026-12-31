@@ -1,0 +1,61 @@
+/// Waiting for the server.
+namespace jazz
+
+@tag("relay")
+test "waiting for the server succeeds once it has the write, and reports one it refuses" {
+    provide { std.sys.Host, Native } {
+        let db = open_relay(.DeviceKey { key: generate_device_key()? })?
+        defer db.close(0)?
+        let _ = call(db.handle, "insert", MILK)?
+        db.wait_for_sync(10_000)?
+        let _ = call(db.handle, "insert", r#"{"table":"notices","row":{"text":"not allowed"}}"#)?
+        match try { db.wait_for_sync(10_000)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Permission }
+        }
+        // It is reported once, and the app goes on.
+        db.wait_for_sync(10_000)?
+    }
+}
+
+test "waiting for a server that doesn't answer ends after its limit" {
+    provide { std.sys.Host, Native } {
+        let db = open(fixture()?, Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key: generate_device_key()? } })?
+        defer db.close(0)?
+        let _ = call(db.handle, "insert", MILK)?
+        let start = std.sys.Clock.now()
+        match try { db.wait_for_sync(300)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Interrupted }
+        }
+        assert ms_since(start) >= 300
+        // Without its limit it would wait for good.
+        assert ms_since(start) < 20_000
+    }
+}
+
+/// The number of a new limit on calls. Jazz numbers them in order.
+fn next_limit(db: Db) -> u64 needs { Native } fails { Error, std.Malformed, std.Overflow } {
+    let limit: SyncCall = decode(call(db.handle, "callBegin", "{}")?)?
+    std.num.parse_u64(limit.call)?
+}
+
+test "waiting for the server leaves no limit behind in Jazz, whether it succeeds or fails" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        for writes in [false, true] {
+            // Without a server, waiting fails once there is a write.
+            if writes { let _ = call(db.handle, "insert", MILK)? }
+            let before = next_limit(db)?
+            assert (try { db.wait_for_sync(5_000)? } is .Err(_)) == writes
+            // The wait's own limit is the one between.
+            assert next_limit(db)? == before + 2
+            let _ = call(db.handle, "cancel", std.json.encode(SyncCall { call: "$before" }))?
+            match try { call(db.handle, "cancel", std.json.encode(SyncCall { call: "${before + 1}" }))? } {
+                .Ok(_) => { assert false }
+                .Err(e) => { assert e.kind == .Refused; assert e.message.contains("ended") }
+            }
+        }
+    }
+}

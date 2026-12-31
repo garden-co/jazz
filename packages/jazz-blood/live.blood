@@ -1,0 +1,116 @@
+/// Live queries, and the callback Jazz sends their changes to.
+namespace jazz
+
+/// A change of a live query's result. The first has `reset` set. By default `added` holds what this device
+/// knows, and rows it lacks come from the server in later changes. With `.Remote` the first change holds
+/// the server's answer.
+@derive(std.Json)
+pub struct Delta<R> {
+    /// The result is `added` alone: start over from it.
+    pub reset: bool
+    pub added: Vec<R>
+    pub updated: Vec<R>
+    /// The ids of the rows that left the result.
+    pub removed: Vec<str>
+}
+
+/// A query's result, kept up to date. `Live.close` must end it, before or after its app is closed.
+/// Changes wait in memory until `Live.next` takes them.
+pub linear struct Live<R> {
+    priv subscription: std.ffi.Ptr<u8>
+    priv ctx: u64
+    priv events: std.sync.Channel<Event>
+}
+
+/// What one callback said: `kind` is "delta" or "error".
+priv struct Event { kind: str, json: str }
+
+/// What the callback finds through its `ctx`.
+priv linear struct Listener { sink: std.sync.Sink<Event> }
+
+/// Jazz calls this on a thread of its own; both texts are gone once it returns. A trap here ends the whole process.
+@c_fn("jazz_blood_on_event")
+priv fn on_event(ctx: u64, kind: Option<std.ffi.CStr>, json: Option<std.ffi.CStr>) {
+    let event = Event { kind: event_text(kind), json: event_text(json) }
+    let _ = std.hot.try_with_box(ctx, { l: Listener => l.sink.try_send(move event).is_ok() })
+}
+
+/// A missing or unreadable text becomes an empty one, which `Live.next` can't decode and so reports.
+priv fn event_text(text: Option<std.ffi.CStr>) -> str {
+    match text { .Some(s) => s.to_str() ?? "", .None => "" }
+}
+
+/// Puts a sink where the callback finds it. Blood holds a limited number of these at a time.
+priv fn listen(events: std.sync.Channel<Event>) -> u64 fails { Error } {
+    match std.hot.try_box_new_shared(Listener { sink: events.sink() }) {
+        .Ok(ctx) => ctx
+        .Err(refused) => {
+            let Listener { sink } = move refused
+            std.sync.Sink.release(move sink)
+            fail Error { kind: .Refused, message: "too many live queries are open" }
+        }
+    }
+}
+
+/// Only for a `ctx` no callback can be using: one that is in use stays allocated.
+priv fn unlisten(ctx: u64) {
+    if std.hot.try_box_into_inner<Listener>(ctx) is .Some(l) {
+        let Listener { sink } = move l
+        std.sync.Sink.release(move sink)
+    }
+}
+
+@derive(Copy)
+pub struct SubscribeOptions { pub tier: ReadTier = .LocalFirst }
+
+/// Follows a query's result until `Live.close`.
+pub fn Db.subscribe<R: std.Json>(db: Db, q: Query<R>, options: SubscribeOptions = SubscribeOptions {}) -> Live<R> needs { Native } fails { Error } {
+    let tier = read_tier(options.tier, db.has_server)?
+    subscribe_json(db.handle, read_args(q, .None, tier)?)?
+}
+
+/// Starts a live query from the query's JSON.
+priv fn subscribe_json<R>(handle: std.ffi.Ptr<u8>, query: str) -> Live<R> needs { Native } fails { Error } {
+    let events: std.sync.Channel<Event> = std.sync.Channel.unbounded()
+    errdefer std.sync.Channel.release(move events)
+    let ctx = listen(events)?
+    errdefer unlisten(ctx)
+    let subscription = native_subscribe(handle, query, ctx)?
+    Live { subscription, ctx, events: move events }
+}
+
+/// The next change, or `.None` when none comes within `timeout_ms`.
+/// Cancelling the task interrupts its wait with `Interrupted` and the live query goes on.
+/// Other failures end the live query: later calls fail with `Closed`.
+pub fn Live.next<R: std.Json>(live: Live<R>, timeout_ms: u64) -> Option<Delta<R>> fails { Error } {
+    let timeout_ns = std.num.min(timeout_ms, std.u64.MAX / 1_000_000) * 1_000_000
+    match live.events.recv_timeout(timeout_ns) {
+        .Ok(event) => {
+            errdefer end(live.events)
+            if event.kind == "error" { fail error_from_json(event.json) }
+            .Some(decode(event.json)?)
+        }
+        .Err(.Timeout) => .None
+        // A cancelled task gets this answer too, while the channel is still open.
+        .Err(.Closed) => {
+            if live.events.is_closed() { fail Error { kind: .Closed, message: "the live query has ended" } }
+            fail Error { kind: .Interrupted, message: "the task was cancelled" }
+        }
+    }
+}
+
+/// Lets no more events in, and drops those that wait.
+priv fn end(events: std.sync.Channel<Event>) {
+    std.sync.Channel.close(events)
+    let dropped: Vec<Event> = []
+    let _ = events.drain(mut dropped)
+}
+
+/// Ends the live query.
+pub fn Live.close<R>(move live: Live<R>) needs { Native } {
+    let Live { subscription, ctx, events } = move live
+    // Waits for a running callback, which needs what is freed next.
+    native_unsubscribe(subscription)
+    unlisten(ctx)
+    std.sync.Channel.release(move events)
+}

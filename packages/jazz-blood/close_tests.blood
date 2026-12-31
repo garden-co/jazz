@@ -1,0 +1,83 @@
+/// Closing, with writes unsent or a token question waiting.
+namespace jazz
+
+fn add_and_close(move db: Db, timeout_ms: u64) needs { Native } fails { Error } {
+    let added = try { call(db.handle, "insert", MILK)? }
+    db.close(timeout_ms)?
+    let _ = added?
+}
+
+@tag("relay") @timeout(ms: 120_000)
+test "200 closes while a token request waits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Native } {
+        let slowest: u64 = 0
+        for _ in 0..8 {
+            let apps: Vec<Db> = std.Vec.new_linear()
+            defer apps.drain_with { move db => let _ = try { db.close(0)? } }
+            // A close that didn't end the wait would take a minute.
+            for _ in 0..25 { apps.push_linear(open_impatient(60_000)?) }
+            for db in apps { cause_request(db)? }
+            for db in apps { assert db.token_request(5_000)? is .Some(.Expired) }
+            while !apps.is_empty_linear() {
+                let db = apps.pop_linear()?
+                let start = std.sys.Clock.now()
+                db.close(0)?
+                slowest = std.num.max(slowest, ms_since(start))
+            }
+        }
+        // A close can take 2 s, and more on a busy machine.
+        assert slowest < 20_000
+    }
+}
+
+test "without a data folder, closing reports the writes it loses" {
+    provide { std.sys.Host, Native } {
+        let app = fixture()?
+        let key = generate_device_key()?
+        let db = open(app, Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key: key.clone() } })?
+        match try { add_and_close(move db, 300)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Unsynced; assert e.detail.contains(r#""pending":1"#) }
+        }
+        // A close that doesn't wait doesn't report either.
+        let db = open(app, Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key } })?
+        add_and_close(move db, 0)?
+    }
+}
+
+test "with a data folder, writes that closing leaves unsent are there on the next open" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close()?
+        let app = fixture()?
+        let config = Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key: generate_device_key()? }, data_dir: .Some(dir.path()) }
+        let db = open(app, config)?
+        let start = std.sys.Clock.now()
+        add_and_close(move db, 500)?
+        assert ms_since(start) >= 500
+        let db = open(app, config)?
+        defer db.close(0)?
+        let rows: Vec<Todo> = decode(call(db.handle, "all", r#"{"query":{"table":"todos"}}"#)?)?
+        assert rows.len() == 1
+    }
+}
+
+test "while the app closes, a renewal gets the last token and any other question fails" {
+    let t = new_tokens("first", 5_000_000_000)?
+    t.state.with_mutex { mut s => s.opening = false; s.token = "last" }
+    stop_waiting(t)
+    for reason in [TokenReason.Renew, TokenReason.Connect] {
+        match ask_at(t.ctx, reason) { .Some(.Token { text }) => { assert text == "last" }, _ => { assert false } }
+    }
+    for reason in [TokenReason.Expired, TokenReason.Refresh] {
+        assert ask_at(t.ctx, reason) is .Some(.Failed { .. })
+    }
+    free_tokens(move t)
+}
+
+test "a question that comes after its app is gone fails" {
+    let t = new_tokens("held", 5_000_000_000)?
+    let ctx = t.ctx
+    free_tokens(move t)
+    assert ask_at(ctx, .Connect) is .None
+}

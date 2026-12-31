@@ -20,10 +20,11 @@ test("a change runs the nightly suites whose own code it touches", () => {
     ["crates/jazz/layers/db/src/db.rs", []],
     ["docs/content/docs/index.mdx", []],
     ["packages/jazz-go/client.go", ["go"]],
+    ["packages/jazz-blood/live.blood", ["blood"]],
     ["packages/jazz-kotlin/build.gradle.kts", ["kotlin"]],
     ["dev/scripts/test-kotlin-android-emulator.sh", ["kotlin"]],
     ["packages/jazz-swift/Sources/Jazz/Jazz.swift", ["bindings"]],
-    ["crates/jazz-ffi/src/lib.rs", ["kotlin", "go", "bindings"]],
+    ["crates/jazz-ffi/src/lib.rs", ["kotlin", "go", "blood", "bindings"]],
     ["packages/jazz-tools/src/react-native/index.ts", ["react-native"]],
     ["crates/jazz-native-relay/src/lib.rs", ["react-native"]],
     ["crates/jazz/layers/db/src/compile/select.rs", ["durable-object-limits"]],
@@ -123,7 +124,7 @@ test("the nightly runs what merge groups can skip, or everything on an untested 
   const skippable = full.filter((name) => !unchanged.includes(name));
   // These two are decided by text-merge-changed.mjs and are not nightly suites.
   const corpus = ["test-text-merge-corpus-macos", "test-text-merge-corpus-windows"];
-  assert.equal(skippable.length, 11);
+  assert.equal(skippable.length, 12);
   assert.deepEqual(
     runs("nightly"),
     skippable.filter((name) => !corpus.includes(name)),

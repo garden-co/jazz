@@ -1,0 +1,91 @@
+namespace jazz
+
+@derive(std.Json)
+struct Todo { id: str, title: str, done: bool, rank: f64 }
+
+const MILK: str = r#"{"table":"todos","row":{"title":"milk","done":false,"rank":1}}"#
+
+test "an app opens, stores a row, reads it back and closes" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let milk: Todo = decode(call(db.scope().handle, "insert", MILK)?)?
+        let all: Vec<Todo> = decode(call(db.scope().handle, "all", r#"{"query":{"table":"todos"}}"#)?)?
+        assert all.len() == 1
+        assert all[0].id == milk.id
+        assert all[0].title == "milk"
+    }
+}
+
+test "an unknown table is refused, with Jazz's own words and the whole error" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        match try { call(db.scope().handle, "insert", r#"{"table":"nope","row":{}}"#)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.kind == .Refused
+                assert e.message == "the app has no table nope"
+                assert e.detail.contains(r#""kind":"refused""#)
+            }
+        }
+        // The app goes on.
+        let _ = call(db.scope().handle, "insert", MILK)?
+    }
+}
+
+/// An address where no server answers.
+const NOWHERE: str = "http://127.0.0.1:1/jazz"
+
+test "a device account's app opens and closes without its server" {
+    provide { std.sys.Host, Native } {
+        let db = open(fixture()?, Config { app_id: APP_ID, server_url: NOWHERE, auth: .DeviceKey { key: generate_device_key()? } })?
+        defer db.close(0)?
+        let account: Option<str> = decode(call(db.scope().handle, "account", "{}")?)?
+        assert account is .Some(_)
+    }
+}
+
+test "a missing app id is refused" {
+    provide { std.sys.Host, Native } {
+        let app = fixture()?
+        let key = generate_device_key()?
+        match try { open(app, Config { app_id: "", server_url: NOWHERE, auth: .DeviceKey { key } })? } {
+            .Ok(db) => { db.close(0)?; assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.message == "the config needs an app_id" }
+        }
+    }
+}
+
+test "a missing or blank server URL is refused" {
+    provide { std.sys.Host, Native } {
+        let app = fixture()?
+        let key = generate_device_key()?
+        for url in ["", "   "] {
+            match try { open(app, Config { app_id: APP_ID, server_url: url.clone(), auth: .DeviceKey { key: key.clone() } })? } {
+                .Ok(db) => { db.close(0)?; assert false }
+                .Err(e) => { assert e.kind == .Refused; assert e.message == "the config needs a server_url" }
+            }
+        }
+    }
+}
+
+test "an app Jazz can't read is refused" {
+    provide { Native } {
+        match try { open_local("not an app")? } {
+            .Ok(db) => { db.close(0)?; assert false }
+            .Err(e) => { assert e.kind == .Refused }
+        }
+    }
+}
+
+test "text with a NUL character is refused before Jazz sees it" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        match try { call(db.scope().handle, "insert", "\0")? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.kind == .Refused; assert e.detail == "" }
+        }
+    }
+}

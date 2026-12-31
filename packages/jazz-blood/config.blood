@@ -1,0 +1,58 @@
+/// The settings an app opens with.
+namespace jazz
+
+/// How the app's user signs in.
+pub enum Auth {
+    /// A device account's key, from `generate_device_key`. Keep it as a password.
+    DeviceKey { key: str }
+    /// The app's own sign-in: its user's current token.
+    Bearer { token: str }
+}
+
+pub struct Config {
+    /// The app's id, a UUID: the same one on every start.
+    pub app_id: str
+    /// The address of the app's Jazz server, such as `https://example.com/jazz`.
+    pub server_url: str
+    pub auth: Auth
+    /// The folder to keep data in. Without one, data is in memory only and is gone when the app closes.
+    pub data_dir: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireAuth {
+    @std.Json(omit_empty) device_key: Option<str> = .None
+    @std.Json(omit_empty) bearer: Option<bool> = .None
+}
+
+/// What Jazz opens an app with.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireConfig {
+    app: str
+    app_id: str
+    @std.Json(omit_empty) server_url: Option<str> = .None
+    @std.Json(omit_empty) auth: Option<WireAuth> = .None
+    @std.Json(omit_empty) data_dir: Option<str> = .None
+    storage: str
+    contract: i64 = 2
+}
+
+/// `app` is the text of jazz.app.json. Jazz gives an app without an id a new one on every open, so one is required here.
+priv fn config_json(app: str, config: Config) -> str fails { Error } {
+    if config.app_id.len() == 0 { fail Error { kind: .Refused, message: "the config needs an app_id" } }
+    if config.server_url.trim().len() == 0 { fail Error { kind: .Refused, message: "the config needs a server_url" } }
+    let auth = match config.auth {
+        .DeviceKey { key } => WireAuth { device_key: .Some(key.clone()) }
+        .Bearer { .. } => WireAuth { bearer: .Some(true) }
+    }
+    std.json.encode(WireConfig {
+        app: app.clone()
+        app_id: config.app_id.clone()
+        server_url: .Some(config.server_url.clone())
+        auth: .Some(move auth)
+        data_dir: config.data_dir.clone()
+        storage: if config.data_dir is .Some(_) { "persistent" } else { "memory" }
+    })
+}

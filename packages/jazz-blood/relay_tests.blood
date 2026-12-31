@@ -1,0 +1,59 @@
+/// Signing in through the test relay that the gate runs; it lets in any user its made-up issuer names.
+namespace jazz
+
+/// The gate's setting `name`. Without it these tests fail: they never pass by not running.
+fn setting(name: str) -> str needs { std.sys.Env } fails { Error } {
+    let .Some(value) = std.sys.Env.var(name) else { fail Error { kind: .Refused, message: "this test needs $name" } }
+    value
+}
+
+fn relay(move auth: Auth, move data_dir: Option<str> = .None) -> Config needs { std.sys.Env } fails { Error } {
+    Config { app_id: setting("JAZZ_APP_ID")?, server_url: setting("JAZZ_URL")?, auth, data_dir }
+}
+
+fn open_relay(move auth: Auth, move data_dir: Option<str> = .None) -> Db needs { Native, std.sys.Env, std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    open(fixture()?, relay(move auth, move data_dir)?)?
+}
+
+/// Opens as `alice`, whose token requests lapse after `limit_ms`.
+fn open_impatient(limit_ms: u64) -> Db needs { Native, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError, std.Malformed } {
+    let token = jwt("alice", HOUR)
+    open_bearer(config_json(fixture()?, relay(.Bearer { token: token.clone() })?)?, token, limit_ms * 1_000_000)?
+}
+
+fn base64url(text: str) -> str {
+    let out: Vec<u8> = std.Vec.filled(std.enc.base64_encoded_len(text.len(), .UrlNoPad), 0u8)
+    let _ = std.enc.base64_encode_into(std.bytes.of_str(text), .UrlNoPad, mut out)
+    std.bytes.to_str(out) ?? ""
+}
+
+/// An unsigned token for `user` that ends in `seconds`; `n` tells one user's tokens apart.
+fn jwt(user: str, seconds: i64, n: i64 = 0) -> str needs { std.sys.Clock } {
+    let ends = std.sys.Clock.wall().ns / 1_000_000_000 + seconds
+    let head = base64url(r#"{"alg":"none","typ":"JWT"}"#)
+    let claims = base64url("{\"iss\":\"https://idp.test\",\"sub\":\"$user\",\"exp\":$ends,\"n\":$n}")
+    "$head.$claims.sig"
+}
+
+fn session(db: Db) -> str needs { Native } fails { Error } { call(db.handle, "session", "{}")? }
+
+/// Has Jazz ask for a token, and ends that question without one. Jazz asks again by itself in a second, with
+/// no call of ours running, so the app may close while that question waits.
+fn cause_request(db: Db) needs { Native, std.tasks.Tasks } fails { Error } {
+    let .Some(t) = db.tokens else { fail Error { kind: .Refused, message: "the app has no tokens" } }
+    let handle = db.handle
+    let asked: Option<TokenReason> = .None
+    scope {
+        let refresh = fork { try { call(handle, "refresh", "{}")? } }
+        if try { db.token_request(5_000)? } is .Ok(reason) { asked = reason }
+        set_leaving(t, true)
+        set_leaving(t, false)
+        let ended = std.tasks.Task.join_ok(move refresh)
+        if ended is .Ok(_) { asked = .None }
+    }
+    if asked is .Some(.Refresh) {} else { fail Error { kind: .Unknown, message: "Jazz didn't ask for a token" } }
+}
+
+fn ms_since(start: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - start) / 1_000_000 }
+
+fn sleep_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }

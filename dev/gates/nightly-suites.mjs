@@ -29,7 +29,7 @@ const SHARED = [
   /^dev\/gates\/(local-ci-equivalent|nightly-suites|text-merge-changed)\.mjs$/,
 ];
 
-/** The library under the Kotlin, Swift and Go clients, and their codegen. */
+/** The library under the Kotlin, Swift, Go and Blood clients, and their codegen. */
 const FFI = [
   /^crates\/jazz-(app|codegen|ffi|native-transport)\//,
   /^dev\/gates\/as-of\//,
@@ -53,6 +53,7 @@ export const NIGHTLY_SUITES = Object.freeze({
     /^examples\/docs\/todo-client-go\//,
     /^dev\/gates\/go-bindings\.sh$/,
   ],
+  blood: [...FFI, /^packages\/jazz-blood\//, /^dev\/gates\/blood-bindings\.sh$/],
   bindings: [
     ...FFI,
     /^Package\.swift$/,

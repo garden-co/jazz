@@ -1,0 +1,151 @@
+/// Reads through row types shaped like the generated ones.
+namespace jazz
+
+@derive(std.Json)
+struct Task { id: str, title: str, done: bool, rank: f64, note: Option<str> }
+
+@derive(std.Json)
+struct NewTask {
+    title: str
+    done: bool = false
+    rank: f64 = 0.0
+    @std.Json(omit_empty) note: Option<str> = .None
+}
+
+fn title() -> Column<Task, str> { Column.new("title") }
+fn done() -> Column<Task, bool> { Column.new("done") }
+fn rank() -> Column<Task, f64> { Column.new("rank") }
+fn note() -> Column<Task, str> { Column.new("note") }
+fn tasks() -> Query<Task> { Query.new("todos") }
+
+/// Four rows, inserted out of order.
+fn seed(db: Db) needs { Native } fails { Error } {
+    let _: Task = insert(db, "todos", NewTask { title: "bread", rank: 2.0 })?
+    let _: Task = insert(db, "todos", NewTask { title: "apples", done: true, rank: 3.0 })?
+    let _: Task = insert(db, "todos", NewTask { title: "dates", rank: 4.0, note: .Some("ripe") })?
+    let _: Task = insert(db, "todos", NewTask { title: "cheese", done: true, rank: 1.0 })?
+}
+
+/// The titles the query finds, in the order it gives them.
+fn titles(db: Db, q: Query<Task>) -> str needs { Native } fails { Error } {
+    let found: Vec<str> = []
+    for task in db.all(q)? { found.push(task.title.clone()) }
+    std.text.join(found, " ")
+}
+
+test "a query is the JSON Jazz reads" {
+    assert query_json(tasks())? == r#"{"table":"todos"}"#
+    let q = tasks().filter(done().eq(false)).filter(note().is_null()).order_by(rank().desc()).limit(2).offset(1)
+    assert query_json(q)? == r#"{"table":"todos","where":[{"column":"done","op":"eq","value":false},{"column":"note","op":"isNull"}],"orderBy":[{"column":"rank","direction":"desc"}],"limit":2,"offset":1}"#
+}
+
+test "each filter keeps the rows it names" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        seed(db)?
+        assert titles(db, tasks().filter(done().eq(true)).order_by(title().asc()))? == "apples cheese"
+        assert titles(db, tasks().filter(done().ne(true)).order_by(title().asc()))? == "bread dates"
+        assert titles(db, tasks().filter(rank().lt(2.0)).order_by(title().asc()))? == "cheese"
+        assert titles(db, tasks().filter(rank().lte(2.0)).order_by(title().asc()))? == "bread cheese"
+        assert titles(db, tasks().filter(rank().gt(3.0)).order_by(title().asc()))? == "dates"
+        assert titles(db, tasks().filter(rank().gte(3.0)).order_by(title().asc()))? == "apples dates"
+        assert titles(db, tasks().filter(title().contains("ea")).order_by(title().asc()))? == "bread"
+        assert titles(db, tasks().filter(note().is_not_null()))? == "dates"
+        assert titles(db, tasks().filter(note().is_null()).order_by(title().asc()))? == "apples bread cheese"
+        // Two filters must both hold.
+        assert titles(db, tasks().filter(done().eq(true)).filter(rank().gt(1.0)))? == "apples"
+    }
+}
+
+test "a filter's text is quoted, whatever it holds" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        let hostile = "a\"}],\"limit\":0,\"x\":\"\\"
+        let _: Task = insert(db, "todos", NewTask { title: hostile.clone() })?
+        assert titles(db, tasks().filter(title().eq(hostile.clone())))? == hostile
+    }
+}
+
+test "rows come in the order, limit and offset asked for" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        seed(db)?
+        assert titles(db, tasks().order_by(rank().asc()))? == "cheese bread apples dates"
+        assert titles(db, tasks().order_by(rank().desc()))? == "dates apples bread cheese"
+        assert titles(db, tasks().order_by(done().asc()).order_by(rank().desc()))? == "dates bread apples cheese"
+        assert titles(db, tasks().order_by(rank().asc()).limit(2))? == "cheese bread"
+        assert titles(db, tasks().order_by(rank().asc()).offset(3))? == "dates"
+        assert titles(db, tasks().order_by(rank().asc()).limit(2).offset(1))? == "bread apples"
+    }
+}
+
+test "one gives the first row, or none" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        assert db.one(tasks())? is .None
+        seed(db)?
+        let first = db.one(tasks().order_by(rank().desc()))?
+        let .Some(task) = first else { assert false; return }
+        assert task.title == "dates"
+    }
+}
+
+/// Whether the query was refused, with an error that names `column` and says what to use instead.
+fn refused_for<T>(got: Result<T, Error>, column: str) -> bool {
+    match got {
+        .Ok(_) => false
+        .Err(e) => e.kind == .Refused && e.message.contains("column $column ") && e.message.contains("is_null")
+    }
+}
+
+/// Whether each way to read refuses the query, in and out of a transaction.
+fn all_refuse(db: Db, q: Query<Task>, column: str) -> bool needs { Native } fails { Error } {
+    let (all_tx, one_tx) = db.transaction { tx =>
+        Result.Ok((refused_for(try { tx.all(q)? }, column), refused_for(try { tx.one(q)? }, column)))
+    }?
+    let followed = match try { db.subscribe(q)? } {
+        .Ok(live) => { live.close(); false }
+        .Err(e) => refused_for(Result<(), Error>.Err(e), column)
+    }
+    all_tx && one_tx && followed && refused_for(try { db.all(q)? }, column) && refused_for(try { db.one(q)? }, column)
+}
+
+test "comparing with a number that isn't finite is refused, never a search for null" {
+    provide { std.sys.Host, Native } {
+        let db = open_local(fixture()?)?
+        defer db.close(0)?
+        seed(db)?
+        let infinity: f64 = 1.0 / 0.0
+        let values: Vec<f64> = [infinity, -infinity, infinity - infinity]
+        for v in values {
+            for c in [rank().eq(v), rank().ne(v), rank().lt(v), rank().lte(v), rank().gt(v), rank().gte(v), rank().contains(v)] {
+                assert all_refuse(db, tasks().filter(c), "rank")?
+            }
+        }
+        // Conditions beside it change nothing, and the first one refused is named.
+        let q = tasks().filter(done().eq(true)).filter(rank().eq(infinity)).filter(title().eq("bread"))
+        assert all_refuse(db, q, "rank")?
+    }
+}
+
+test "comparing with a null, or a list that holds a number that isn't finite, is refused" {
+    let extra: Column<Task, Json> = Column.new("extra")
+    for text in ["null", " null "] {
+        assert refused_for(try { query_json(tasks().filter(extra.eq(Json.parse(text)?)))? }, "extra")
+    }
+    let maybe: Column<Task, Option<str>> = Column.new("note")
+    assert refused_for(try { query_json(tasks().filter(maybe.eq(.None)))? }, "note")
+    let scores: Column<Task, Vec<f64>> = Column.new("scores")
+    assert refused_for(try { query_json(tasks().filter(scores.eq([1.0, 1.0 / 0.0])))? }, "scores")
+    assert refused_for(try { query_json(tasks().filter(scores.eq([1.0, 2.0])))? }, "scores") == false
+}
+
+test "values that only look like null, or hold one of their own, can be compared with" {
+    let extra: Column<Task, Json> = Column.new("extra")
+    assert query_json(tasks().filter(title().eq("null")))? == r#"{"table":"todos","where":[{"column":"title","op":"eq","value":"null"}]}"#
+    assert query_json(tasks().filter(extra.eq(Json.parse(r#"{"a":[1,null]}"#)?)))? == r#"{"table":"todos","where":[{"column":"extra","op":"eq","value":{"a":[1,null]}}]}"#
+}

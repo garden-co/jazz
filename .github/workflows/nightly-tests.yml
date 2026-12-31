@@ -35,8 +35,8 @@ name: Nightly tests
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
-# - ci-suite: the Kotlin, Go, Swift, React Native and Durable Object suites of
-#   ci-suite.yml, which merge groups skip unless they change those suites' own
+# - ci-suite: the Kotlin, Go, Blood, Swift, React Native and Durable Object suites
+#   of ci-suite.yml, which merge groups skip unless they change those suites' own
 #   code (dev/gates/nightly-suites.mjs). All of ci-suite.yml if no green merge
 #   group ran the rest on this tree (dev/ci/main-push-coverage.sh).
 # - release-packages: release-artifacts.yml, every release package built from

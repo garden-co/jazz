@@ -1,0 +1,25 @@
+/// Using an app from the task that opened it is allowed, with other tasks beside it.
+namespace app
+
+pub fn main() -> u8 {
+    provide { jazz.Native, std.tasks.PoolTasks } {
+        try { run()? } catch { jazz.Error { .. } => return 1 }
+    }
+    0
+}
+
+fn run() needs { jazz.Native, std.tasks.Tasks } fails { jazz.Error } {
+    let db = jazz.open("{}", jazz.Config {
+        app_id: "0198c1f0-5a0e-7000-8000-000000000001"
+        server_url: "http://127.0.0.1:1/jazz"
+        auth: .DeviceKey { key: "jazz-auth-v1:none" }
+    })?
+    defer db.close(0)?
+    scope {
+        let t = fork { 1u64 }
+        touch(db)
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+}
+
+fn touch(_db: jazz.Db) {}

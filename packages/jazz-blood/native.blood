@@ -1,0 +1,100 @@
+/// The C interface of crates/jazz-ffi, and the only code that calls it.
+namespace jazz
+
+/// Jazz's C library. A program provides it once, in `main` or in a test.
+pub shareable extern service Native {
+    priv fn open(config: std.ffi.CStr, mut err: Option<std.ffi.CStr>) -> Option<std.ffi.Ptr<u8>> = "jazz_open"
+    priv fn open_user(config: std.ffi.CStr, cb: std.ffi.CFn<fn(u64, Option<std.ffi.CStr>, mut u64) -> i32>, ctx: u64, mut err: Option<std.ffi.CStr>) -> Option<std.ffi.Ptr<u8>> = "jazz_open_user"
+    priv fn call(h: std.ffi.Ptr<u8>, method: std.ffi.CStr, args: std.ffi.CStr, mut err: Option<std.ffi.CStr>) -> Option<std.ffi.CStr> = "jazz_call"
+    priv fn subscribe(h: std.ffi.Ptr<u8>, query: std.ffi.CStr, cb: std.ffi.CFn<fn(u64, Option<std.ffi.CStr>, Option<std.ffi.CStr>) -> ()>, ctx: u64, mut err: Option<std.ffi.CStr>) -> Option<std.ffi.Ptr<u8>> = "jazz_subscribe"
+    priv fn unsubscribe(s: std.ffi.Ptr<u8>) = "jazz_unsubscribe"
+    priv fn close(h: std.ffi.Ptr<u8>) = "jazz_close"
+    priv fn generate_device_key(mut err: Option<std.ffi.CStr>) -> Option<std.ffi.CStr> = "jazz_generate_device_key"
+    priv fn string_free(s: std.ffi.CStr) = "jazz_string_free"
+    priv fn strdup(s: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "strdup"
+    @c_symbol("jazz_blood_on_event")
+    priv fn on_event_addr() -> std.ffi.CFn<fn(u64, Option<std.ffi.CStr>, Option<std.ffi.CStr>) -> ()>
+    @c_symbol("jazz_blood_on_request")
+    priv fn on_request_addr() -> std.ffi.CFn<fn(u64, Option<std.ffi.CStr>, mut u64) -> i32>
+}
+
+/// Copies a string Jazz returned, then frees it. Nothing else frees one.
+priv fn take(s: std.ffi.CStr) -> str needs { Native } {
+    let copy = s.to_str() ?? "(not UTF-8)"
+    Native.string_free(s)
+    copy
+}
+
+priv fn take_error(err: Option<std.ffi.CStr>) -> Error needs { Native } {
+    match err {
+        .Some(s) => error_from_json(take(s))
+        .None => Error { kind: .Unknown, message: "Jazz failed and gave no reason" }
+    }
+}
+
+/// Text for Jazz to read during one call.
+priv fn c_text(text: str) -> std.ffi.CStr needs { std.mem.Arena } fails { Error } {
+    try { std.ffi.CStr.from_str(text)? } catch {
+        std.Malformed { .. } => fail Error { kind: .Refused, message: "text for Jazz can't contain a NUL character" }
+    }
+}
+
+/// A copy of `text` for Jazz to free, or 0 when it can't be made.
+priv fn c_owned(text: str) -> u64 needs { Native } {
+    provide { std.mem.Arena } {
+        let c = try { c_text(text)? } catch { Error { .. } => return 0 }
+        match Native.strdup(c) { .Some(p) => p.raw(), .None => 0 }
+    }
+}
+
+priv fn native_open(config: str) -> std.ffi.Ptr<u8> needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let err: Option<std.ffi.CStr> = .None
+        let h = Native.open(c_text(config)?, mut err)
+        let .Some(h) = h else { fail take_error(err) }
+        h
+    }
+}
+
+/// Opens an app that asks `on_request` for its user's tokens; `ctx` must stay valid until `native_close` returns.
+priv fn native_open_user(config: str, ctx: u64) -> std.ffi.Ptr<u8> needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let err: Option<std.ffi.CStr> = .None
+        let h = Native.open_user(c_text(config)?, Native.on_request_addr(), ctx, mut err)
+        let .Some(h) = h else { fail take_error(err) }
+        h
+    }
+}
+
+/// Calls one of Jazz's methods with JSON arguments and returns its JSON result.
+priv fn call(h: std.ffi.Ptr<u8>, method: str, args: str) -> str needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let err: Option<std.ffi.CStr> = .None
+        let out = Native.call(h, c_text(method)?, c_text(args)?, mut err)
+        let .Some(out) = out else { fail take_error(err) }
+        take(out)
+    }
+}
+
+/// Sends a query's changes to `on_event`; `ctx` must stay valid until `native_unsubscribe` returns.
+priv fn native_subscribe(h: std.ffi.Ptr<u8>, query: str, ctx: u64) -> std.ffi.Ptr<u8> needs { Native } fails { Error } {
+    provide { std.mem.Arena } {
+        let err: Option<std.ffi.CStr> = .None
+        let s = Native.subscribe(h, c_text(query)?, Native.on_event_addr(), ctx, mut err)
+        let .Some(s) = s else { fail take_error(err) }
+        s
+    }
+}
+
+/// Ends and frees a subscription, first waiting for its callback if that is running.
+priv fn native_unsubscribe(s: std.ffi.Ptr<u8>) needs { Native } { Native.unsubscribe(s) }
+
+/// Frees an app's handle, closing it first if it is open. No other call on it may be running, or follow.
+priv fn native_close(h: std.ffi.Ptr<u8>) needs { Native } { Native.close(h) }
+
+priv fn native_device_key() -> str needs { Native } fails { Error } {
+    let err: Option<std.ffi.CStr> = .None
+    let key = Native.generate_device_key(mut err)
+    let .Some(key) = key else { fail take_error(err) }
+    take(key)
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "jazz"
+    ffi: Ffi {
+        symbols: ["jazz_*", "strdup"]
+        linux: Link { libs: ["jazz_ffi", "dl", "m"], lib_dirs: ["lib"], ld_flags: ["-pthread"] }
+        // Untested. The system libraries are the ones the macOS release archive lists in LINK_FLAGS;
+        // Clang links the rest of that list (System, c and m) by itself.
+        macos: Link { libs: ["jazz_ffi", "iconv"], lib_dirs: ["lib"], frameworks: ["Security", "CoreFoundation"] }
+    }
+}

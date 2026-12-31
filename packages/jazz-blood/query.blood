@@ -1,0 +1,163 @@
+/// Queries: which rows of a table to read, and in what order.
+namespace jazz
+
+/// A column of rows of `R` whose values are `V`; the generated code has one for each column.
+pub struct Column<R, V> { priv name: str, priv r: Option<R> = .None, priv v: Option<V> = .None }
+
+/// A condition on rows of `R`. One that compares with null, or with a number that isn't finite, is refused when
+/// its query is run or followed; `Column.is_null` finds nulls.
+pub struct Cond<R> {
+    priv json: str
+    /// The column whose value can't be compared with.
+    priv refused: Option<str> = .None
+    priv r: Option<R> = .None
+}
+
+/// An order of rows of `R`.
+pub struct Order<R> { priv json: str, priv r: Option<R> = .None }
+
+/// Which rows of a table to read as `R`.
+pub struct Query<R> {
+    priv table: str
+    priv conditions: Vec<str> = []
+    /// The column of the first condition that must be refused.
+    priv refused: Option<str> = .None
+    priv orders: Vec<str> = []
+    priv limit: Option<u64> = .None
+    priv offset: Option<u64> = .None
+    priv r: Option<R> = .None
+}
+
+pub fn Column.new<R, V>(name: str) -> Column<R, V> { Column { name: name.clone() } }
+
+/// Holds where the column equals `v`.
+pub fn Column.eq<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "eq", v) }
+/// Holds where the column doesn't equal `v`.
+pub fn Column.ne<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "ne", v) }
+/// Holds where the column is less than `v`.
+pub fn Column.lt<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "lt", v) }
+/// Holds where the column is at most `v`.
+pub fn Column.lte<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "lte", v) }
+/// Holds where the column is greater than `v`.
+pub fn Column.gt<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "gt", v) }
+/// Holds where the column is at least `v`.
+pub fn Column.gte<R, V: std.Json>(c: Column<R, V>, v: V) -> Cond<R> { compare(c.name, "gte", v) }
+/// Holds where the column, a string or an array, contains `v`.
+pub fn Column.contains<R, V, E: std.Json>(c: Column<R, V>, v: E) -> Cond<R> { compare(c.name, "contains", v) }
+/// Holds where the column is null.
+pub fn Column.is_null<R, V>(c: Column<R, V>) -> Cond<R> { Cond { json: "{\"column\":${std.json.encode(c.name.clone())},\"op\":\"isNull\"}" } }
+/// Holds where the column isn't null.
+pub fn Column.is_not_null<R, V>(c: Column<R, V>) -> Cond<R> { Cond { json: "{\"column\":${std.json.encode(c.name.clone())},\"op\":\"isNotNull\"}" } }
+
+/// Orders by the column, smallest first.
+pub fn Column.asc<R, V>(c: Column<R, V>) -> Order<R> { direction(c.name, "asc") }
+/// Orders by the column, largest first.
+pub fn Column.desc<R, V>(c: Column<R, V>) -> Order<R> { direction(c.name, "desc") }
+
+priv fn compare<R, V: std.Json>(column: str, op: str, v: V) -> Cond<R> {
+    let value = std.json.encode(v)
+    // A number that isn't finite is written as null, and Jazz would look for null instead. Inside a list or
+    // another value it shows when the text can't be read back; a json value may hold nulls of its own.
+    let lost = value.trim() == "null" || (value.contains("null") && try { std.json.decode<V>(value)? } is .Err(_))
+    if lost { return Cond { json: "", refused: .Some(column.clone()) } }
+    Cond { json: "{\"column\":${std.json.encode(column.clone())},\"op\":\"$op\",\"value\":$value}" }
+}
+
+priv fn direction<R>(column: str, way: str) -> Order<R> {
+    Order { json: "{\"column\":${std.json.encode(column.clone())},\"direction\":\"$way\"}" }
+}
+
+/// Every row of `table`.
+pub fn Query.new<R>(table: str) -> Query<R> { Query { table: table.clone() } }
+
+/// Keeps the rows the condition holds for, as well as every earlier one.
+pub fn Query.filter<R>(move q: Query<R>, c: Cond<R>) -> Query<R> {
+    if q.refused is .None { q.refused = c.refused.clone() }
+    q.conditions.push(c.json.clone())
+    q
+}
+
+/// Sorts by the order, after every earlier one.
+pub fn Query.order_by<R>(move q: Query<R>, o: Order<R>) -> Query<R> {
+    q.orders.push(o.json.clone())
+    q
+}
+
+/// Keeps at most `n` rows.
+pub fn Query.limit<R>(move q: Query<R>, n: u64) -> Query<R> {
+    q.limit = .Some(n)
+    q
+}
+
+/// Skips the first `n` rows.
+pub fn Query.offset<R>(move q: Query<R>, n: u64) -> Query<R> {
+    q.offset = .Some(n)
+    q
+}
+
+/// The query as Jazz reads it.
+priv fn query_json<R>(q: Query<R>) -> str fails { Error } {
+    if q.refused is .Some(column) {
+        fail Error { kind: .Refused, message: "can't compare column $column with null or with a number that isn't finite; use is_null to find nulls" }
+    }
+    let json = "{\"table\":${std.json.encode(q.table.clone())}"
+    if q.conditions.len() > 0 { json.push(",\"where\":[${std.text.join(q.conditions, ",")}]") }
+    if q.orders.len() > 0 { json.push(",\"orderBy\":[${std.text.join(q.orders, ",")}]") }
+    if q.limit is .Some(n) { json.push(",\"limit\":$n") }
+    if q.offset is .Some(n) { json.push(",\"offset\":$n") }
+    json.push("}")
+    json
+}
+
+/// Where to read the result of a query.
+@derive(Copy, Eq)
+pub enum ReadTier {
+    /// Only what this device knows.
+    Local
+    /// The default. `all` and `one` return the same rows as `.Local` without asking the server.
+    /// A live query starts with this device's rows and follows the server.
+    LocalFirst
+    /// Wait for the server's answer. Use this or a live query for rows this device lacks.
+    Remote
+}
+
+@derive(Copy)
+pub struct ReadOptions {
+    pub tier: ReadTier = .LocalFirst
+    /// How long to wait for a remote read before failing with Interrupted.
+    pub timeout_ms: u64 = 10_000
+}
+
+/// The rows the query finds.
+pub fn Db.all<R: std.Json>(db: Db, q: Query<R>, options: ReadOptions = ReadOptions {}) -> Vec<R> needs { Native } fails { Error } {
+    decode(read(db, "all", q, options)?)?
+}
+
+/// The first row the query finds, if any.
+pub fn Db.one<R: std.Json>(db: Db, q: Query<R>, options: ReadOptions = ReadOptions {}) -> Option<R> needs { Native } fails { Error } {
+    decode(read(db, "one", q, options)?)?
+}
+
+priv fn read<R>(db: Db, method: str, q: Query<R>, options: ReadOptions) -> str needs { Native } fails { Error } {
+    let tier = read_tier(options.tier, db.has_server)?
+    if options.tier != .Remote {
+        return call(db.handle, method, read_args(q, .None, tier)?)?
+    }
+
+    let limit: SyncCall = decode(call(db.handle, "callBegin", std.json.encode(SyncLimit { timeoutMs: options.timeout_ms }))?)?
+    let done = try { call(db.handle, method, read_args(q, .None, tier, .Some(limit.call.clone()))?)? }
+    let ended = try { call(db.handle, "callEnd", std.json.encode(limit))? }
+    let rows = done?
+    let _ = ended?
+    rows
+}
+
+priv fn read_tier(tier: ReadTier, has_server: bool) -> str fails { Error } {
+    if tier == .Remote && !has_server { fail Error { kind: .Refused, message: "a remote read needs a server" } }
+    match tier { .Local => "local", .LocalFirst => "localFirst", .Remote => "remote" }
+}
+
+priv fn read_args<R>(q: Query<R>, tx: Option<str>, tier: str = "localFirst", control: Option<str> = .None) -> str fails { Error } {
+    let limit = match control { .Some(id) => ",\"call\":${std.json.encode(id.clone())}", .None => "" }
+    "{\"query\":${query_json(q)?},\"tier\":\"$tier\"${tx_field(tx)}$limit}"
+}
