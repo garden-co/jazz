@@ -11,6 +11,13 @@ import { resolve } from "node:path";
 import { workspaceDependencyInputs } from "../../artifacts/provenance.mjs";
 
 const root = resolve(import.meta.dirname, "../../..");
+// Turbo's dry run prints over half of execFileSync's default 1 MiB limit.
+const turboOutput = {
+  cwd: root,
+  encoding: "utf8",
+  stdio: ["ignore", "pipe", "inherit"],
+  maxBuffer: 64 * 1024 * 1024,
+};
 const taskDefinitions = [
   {
     task: "@jazz/rust#build:crates",
@@ -46,7 +53,7 @@ function jazzToolsDryGraph() {
   const output = execFileSync(
     "pnpm",
     ["exec", "turbo", "run", "build", "--filter=jazz-tools", "--dry=json"],
-    { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+    turboOutput,
   );
   const task = JSON.parse(output).tasks.find(
     (candidate) => candidate.taskId === "jazz-tools#build",
@@ -84,7 +91,7 @@ function dryGraph() {
       "--filter=jazz-napi",
       "--dry=json",
     ],
-    { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
+    turboOutput,
   );
   const graph = JSON.parse(output);
   const selected = new Map(

@@ -235,6 +235,8 @@ const assertSuiteS3ConfigurationBoundary = (source) => {
     assert.deepEqual(exportStep.env, {
       CACHE_BUCKET: "${{ vars.SCCACHE_BUCKET }}",
       CACHE_REGION: "${{ vars.SCCACHE_REGION }}",
+      CACHE_STORE: "${{ vars.SCCACHE_STORE }}",
+      CACHE_FUNCTION: "jazz-ci-r2-cache-${{ inputs.sccache-write && 'write' || 'read' }}",
     });
     for (const variable of s3Environment)
       assert.match(exportStep.run, new RegExp(`echo "${variable}=`));
