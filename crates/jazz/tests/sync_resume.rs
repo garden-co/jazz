@@ -4421,8 +4421,7 @@ fn documents_return_past_the_limit(branches: Branches, restart: bool, tab: bool)
     for view in views() {
         assert_eq!(listed(view), all[1..]);
     }
-    let shipped = *shipped.borrow();
-    shipped
+    *shipped.borrow()
 }
 
 /// Lists over branches are sent what changed in them, here one deletion.
