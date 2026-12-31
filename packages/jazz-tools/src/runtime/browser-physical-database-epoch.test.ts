@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   acquireBrowserPhysicalDatabaseEpoch,
   BrowserPhysicalDatabaseBusyError,
+  browserWorkerIdentity,
   canJoinBrowserPhysicalDatabase,
 } from "./browser-physical-database-epoch.js";
 
@@ -42,6 +43,45 @@ describe("browser physical database epoch", () => {
     const successor = await acquireBrowserPhysicalDatabaseEpoch("same-root", locks);
     expect(successor.id).not.toBe(first.id);
     await successor.release();
+  });
+
+  it("tells a page to wait while another tab uses the root that no worker holds", async () => {
+    const own = "jazz:browser-database-worker:build-1:generation-0";
+    const held = new Set<string>();
+    vi.stubGlobal("navigator", {
+      locks: { query: async () => ({ held: [...held].map((name) => ({ name })) }) },
+    });
+    const canJoin = (inUse: boolean) =>
+      canJoinBrowserPhysicalDatabase("shared-root", "build-1:generation-", async () => inUse);
+    try {
+      expect(await canJoin(true)).toBe(false);
+      expect(await canJoin(false)).toBe(true);
+      // Its own worker has it: those tabs are of this build.
+      held.add("jazz:browser-physical-database:shared-root").add(own);
+      expect(await canJoin(true)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("tells its own worker from another deployment's of the same name by its address", async () => {
+    const held = new Set<string>();
+    vi.stubGlobal("navigator", {
+      locks: { query: async () => ({ held: [...held].map((name) => ({ name })) }) },
+    });
+    const name = "jazz-runtime:generation-0";
+    vi.stubGlobal("name", name);
+    vi.stubGlobal("location", { href: "https://app.example/worker-1.js" });
+    const canJoin = (url: string) =>
+      canJoinBrowserPhysicalDatabase("shared-root", browserWorkerIdentity(name, url));
+    try {
+      const epoch = await acquireBrowserPhysicalDatabaseEpoch("shared-root", testLocks(held));
+      expect(await canJoin("https://app.example/worker-1.js")).toBe(true);
+      expect(await canJoin("https://app.example/worker-2.js")).toBe(false);
+      await epoch.release();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("tells a page whether its own worker holds the root", async () => {

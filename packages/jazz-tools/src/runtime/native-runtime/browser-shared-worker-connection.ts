@@ -1,4 +1,7 @@
-import { canJoinBrowserPhysicalDatabase } from "../browser-physical-database-epoch.js";
+import {
+  browserWorkerIdentity,
+  canJoinBrowserPhysicalDatabase,
+} from "../browser-physical-database-epoch.js";
 import { storeHeldByAnotherWorkerError } from "../store-held-by-another-tab-error.js";
 import {
   createBrowserWorkerAssetScope,
@@ -170,7 +173,7 @@ const RUNTIME_STARTUP_CLOCK_INTERVAL_MS = 1_000;
 type ForegroundNodeLeaseAttemptOutcome =
   | { type: "ready"; lease: SharedBrowserForegroundNodeLease }
   | { type: "worker-closing" }
-  | { type: "busy"; message: string };
+  | { type: "busy"; message: string; workerUrl?: string };
 
 /**
  * A cancelled admission must keep its port alive until the worker retires a
@@ -317,9 +320,14 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     let generation = readWorkerGeneration(workerName);
     let busyAttempt = 0;
     let lastBusyMessage: string | null = null;
+    let workerUrl: string | undefined;
     const heldError = (busy: string) =>
-      storeHeldByAnotherWorkerError(busy, () =>
-        canJoinBrowserPhysicalDatabase(options.dbName, `${workerName}:generation-`),
+      storeHeldByAnotherWorkerError(busy, (inUse) =>
+        canJoinBrowserPhysicalDatabase(
+          options.dbName,
+          browserWorkerIdentity(`${workerName}:generation-`, workerUrl),
+          inUse,
+        ),
       );
     for (
       let generationAttempt = 0;
@@ -354,6 +362,7 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
           break;
         }
         lastBusyMessage = outcome.message;
+        workerUrl = outcome.workerUrl;
         busyAttempt += 1;
         if (busyAttempt >= MAX_FOREGROUND_NODE_LEASE_BUSY_ATTEMPTS) {
           throw heldError(lastBusyMessage);
@@ -504,7 +513,7 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
           cleanup();
           port.close();
           publicResultSettled = true;
-          resolve({ type: "busy", message: message.message });
+          resolve({ type: "busy", message: message.message, workerUrl: message.workerUrl });
           return;
         }
         if (message?.type === "foreground-node-lease-error") {

@@ -491,8 +491,11 @@ export type BrowserForegroundNodeLeaseAcquireResponse =
       type: "foreground-node-lease-worker-closing";
       attemptId: string;
     }
-  /** A different realm still owns the physical root; retrying is safe. */
-  | { type: "foreground-node-lease-busy"; message: string }
+  /**
+   * A different realm still owns the physical root; retrying is safe.
+   * `workerUrl` is the address of the worker that answers.
+   */
+  | { type: "foreground-node-lease-busy"; message: string; workerUrl?: string }
   | {
       type: "foreground-node-lease-ready";
       workerRealmId?: string;

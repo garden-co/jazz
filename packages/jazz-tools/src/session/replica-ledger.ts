@@ -226,6 +226,11 @@ export function holdReplicaStore(
   }).hold({ account });
 }
 
+/** Whether any tab has `account`'s store open, or waits to. In doubt it does. */
+export function replicaStoreInUse(registry: string, account: string): Promise<boolean> {
+  return lockHeld(webLocks(), registry, account).catch(() => true);
+}
+
 /**
  * Hold `account`'s lock shared until the returned release is called. While
  * the page is in the back/forward cache it lets go (see `page-cache`):
