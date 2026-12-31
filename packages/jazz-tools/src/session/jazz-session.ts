@@ -1,4 +1,8 @@
 import {
+  heldByAnotherWorker,
+  otherWorkerReleased,
+} from "../runtime/store-held-by-another-tab-error.js";
+import {
   attachSessionCoreConsumer,
   onJazzSessionClientUpgraded,
   type SessionCore,
@@ -328,6 +332,19 @@ export function ownJazzSession<Config, Client>(
     snapshot = Object.freeze(next);
     if (current) versions.set(snapshot, current);
     listeners.notify();
+    if (status === "error") void rejoin(snapshot);
+  }
+
+  /**
+   * A tab of another deployment held the store when this session started:
+   * start again once it lets go, unless something else happened meanwhile.
+   * Where a retry would repeat what the user asked for, that is theirs to do.
+   */
+  async function rejoin({ error: held, recovery }: JazzSessionSnapshot<Client>) {
+    if (!heldByAnotherWorker(held) || recovery === "action") return;
+    const changed = () => closed || snapshot.error !== held;
+    if ((await otherWorkerReleased(held, changed)) && !changed())
+      await session.retry().catch(() => {});
   }
 
   const requireCore = () => {
