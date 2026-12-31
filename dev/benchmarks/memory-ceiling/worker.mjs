@@ -36,6 +36,10 @@ async function init({
   const { createJazzContext } = await import(
     new URL("dist/backend/create-jazz-context.js", root).href
   );
+  // `jazz-tools/backend` installs jazz-napi when its createJazz is called; a
+  // context created directly needs it installed first.
+  const { installNodeEngine } = await import(new URL("dist/backend/node-native.js", root).href);
+  installNodeEngine();
   // The adapter exports the app's jazz.permissions.json; a context takes
   // the policies Jazz's Rust loader compiles from it.
   const { testPermissions } = await import(new URL("dist/testing/test-app.js", root).href);

@@ -1,29 +1,37 @@
 name: Example memory ceiling
 
-# How much data each example app can hold, in its own units, before the sync
-# server or a client crosses a fixed memory budget. See
-# dev/benchmarks/memory-ceiling/README.md.
+# How much memory the sync server and a client need for an example app's data.
+# See dev/benchmarks/memory-ceiling/README.md.
 #
-# Not CodSpeed: a ceiling is a search that answers in app units (labels,
-# releases), not a timed function, and one run takes up to an hour of
-# growing data, restarting the server and bisecting. It runs nightly and on
-# demand, never per merge.
+# - Weekly: loads fixed sizes, and fails when the server or the client uses more
+#   than the limit the app's adapter sets for that size, when anything times out
+#   or when a size wasn't fully measured. A failure opens (or reopens) an issue.
+#   It measures published releases, so it finds a problem only after a release.
+# - By hand, with `mode: search`: grows the data until a memory budget is
+#   crossed, and answers in the app's own units (labels, releases). Takes over
+#   an hour.
 #
-# It measures shipped builds: the npm release (default: the `alpha` dist-tag)
-# installed as published, the `jazz-tools server` binary from that version's
-# GitHub release (an asset since alpha.60, no longer in the npm package) and
-# its jazz-napi runtime. Nothing is compiled here. A dispatch can name an
-# exact version. pkg.pr.new previews have no release binary, so they are not
-# supported yet.
+# It measures shipped builds: the npm release installed as published, the
+# `jazz-tools server` binary from that version's GitHub release (an asset since
+# alpha.60, no longer in the npm package) and its jazz-napi runtime. Nothing is
+# compiled here. The default version is GitHub's latest release, not an npm
+# dist-tag: npm can be ahead of a release that is still a draft, whose server
+# can't be downloaded. A dispatch can name another version. pkg.pr.new previews
+# have no release binary, so they are not supported yet.
 
 on:
   schedule:
-    - cron: "41 2 * * *"
+    - cron: "41 2 * * 1"
   workflow_dispatch:
     inputs:
+      mode:
+        description: "check: the fixed sizes and limits of the weekly run (about 20 minutes). search: grow until a budget below is crossed (over an hour)"
+        type: choice
+        options: [check, search]
+        default: check
       jazz-tools:
-        description: "npm version or dist-tag of jazz-tools (its GitHub release provides the server)"
-        default: alpha
+        description: "npm version or dist-tag of jazz-tools; its GitHub release must be public, for the server (blank: GitHub's latest release)"
+        default: ""
       jazz-napi:
         description: "npm version or dist-tag of jazz-napi (blank: same as jazz-tools)"
         default: ""
@@ -31,10 +39,10 @@ on:
         description: "Space-separated adapter paths"
         default: examples/big-label/benchmarks/memory-ceiling.ts
       server-budget:
-        description: "Server memory budget (default tenant pod limit)"
+        description: "search only: server memory budget (default tenant pod limit)"
         default: 1GiB
       client-budget:
-        description: "Client memory budget"
+        description: "search only: client memory budget"
         default: 512MiB
 
 permissions:
@@ -47,12 +55,15 @@ concurrency:
 jobs:
   ceiling:
     name: Memory ceiling
-    # 4 cores and 16 GB, like the machines the numbers in the README came
-    # from; the budgets, not the runner, bound what the processes may use.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # GitHub's standard Linux machine: 4 cores and 16 GB, like the machines the
+    # numbers in the README came from. The budgets, not the runner, bound what
+    # the processes may use.
+    runs-on: ubuntu-24.04
+    cache-mode: none
     timeout-minutes: 180
     env:
-      JAZZ_TOOLS_SPEC: ${{ inputs.jazz-tools || 'alpha' }}
+      MODE: ${{ inputs.mode || 'check' }}
+      JAZZ_TOOLS_SPEC: ${{ inputs.jazz-tools || '' }}
       JAZZ_NAPI_SPEC: ${{ inputs.jazz-napi || '' }}
       ADAPTERS: ${{ inputs.adapters || 'examples/big-label/benchmarks/memory-ceiling.ts' }}
       MEMCEIL_SERVER_BUDGET: ${{ inputs.server-budget || '1GiB' }}
@@ -71,31 +82,47 @@ jobs:
           case "$JAZZ_TOOLS_SPEC$JAZZ_NAPI_SPEC" in
             *http*) echo "::error::pkg.pr.new previews are not supported yet: they have no release server binary." && exit 1 ;;
           esac
-          napi="${JAZZ_NAPI_SPEC:-$JAZZ_TOOLS_SPEC}"
+          # Settle the version first, so a missing release fails before anything
+          # is installed. This token doesn't see drafts.
+          if [ -z "$JAZZ_TOOLS_SPEC" ]; then
+            tag=$(gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName) ||
+              { echo "::error::$GITHUB_REPOSITORY has no latest GitHub release to measure"; exit 1; }
+            version="${tag#v}"
+          else
+            version=$(npm view "jazz-tools@$JAZZ_TOOLS_SPEC" version) && [ -n "$version" ] ||
+              { echo "::error::npm has no jazz-tools@$JAZZ_TOOLS_SPEC"; exit 1; }
+          fi
           mkdir -p "$RUNNER_TEMP/jazz-release"
           cd "$RUNNER_TEMP/jazz-release"
-          echo '{"private":true}' > package.json
-          npm install --no-audit --no-fund "jazz-tools@$JAZZ_TOOLS_SPEC" "jazz-napi@$napi"
-          version=$(node -p 'require("jazz-tools/package.json").version')
-          gh release download "v$version" -R "$GITHUB_REPOSITORY" -p jazz-tools-linux-x64 -p SHA256SUMS
+          gh release download "v$version" -R "$GITHUB_REPOSITORY" -p jazz-tools-linux-x64 -p SHA256SUMS ||
+            { echo "::error::can't download jazz-tools $version's server: is its GitHub release v$version still a draft, or without jazz-tools-linux-x64 and SHA256SUMS?"; exit 1; }
           grep ' jazz-tools-linux-x64$' SHA256SUMS | sha256sum -c -
           chmod +x jazz-tools-linux-x64
-          echo "jazz-tools $version, jazz-napi $(node -p 'require("jazz-napi/package.json").version')"
-      - name: Find each app's ceiling
+          echo '{"private":true}' > package.json
+          npm install --no-audit --no-fund "jazz-tools@$version" "jazz-napi@${JAZZ_NAPI_SPEC:-$version}"
+          # jazz-napi's exports don't include its package.json.
+          napi=$(node -p 'JSON.parse(fs.readFileSync("node_modules/jazz-napi/package.json", "utf8")).version')
+          echo "jazz-tools $version, jazz-napi $napi" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure each app
         run: |
+          # The minutes bound a call that hangs: it times out, which fails.
+          case "$MODE" in
+            search) mode=(--max-minutes 75) ;;
+            *) mode=(--check --max-minutes 60) ;;
+          esac
           for adapter in $ADAPTERS; do
             node dev/benchmarks/memory-ceiling/run.mjs \
               --app "$adapter" \
               --packages "$RUNNER_TEMP/jazz-release/node_modules" \
               --server-bin "$RUNNER_TEMP/jazz-release/jazz-tools-linux-x64" \
-              --max-minutes 75 \
+              "${mode[@]}" \
               --out "$RUNNER_TEMP/memory-ceiling/$(basename "$(dirname "$(dirname "$adapter")")")"
           done
       - name: Summarize
         if: always()
         run: |
           for summary in "$RUNNER_TEMP"/memory-ceiling/*/summary.md; do
-            [ -f "$summary" ] && cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+            if [ -f "$summary" ]; then cat "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -107,3 +134,34 @@ jobs:
             ${{ runner.temp }}/memory-ceiling/**/*.log
             ${{ runner.temp }}/memory-ceiling/**/*.pb.gz
           retention-days: 30
+
+  report:
+    name: Report a failed weekly run
+    if: ${{ always() && github.event_name == 'schedule' && needs.ceiling.result != 'success' }}
+    needs: ceiling
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      # One issue, opened or reopened, as nightly-tests.yml does for its jobs.
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          RESULT: ${{ needs.ceiling.result }}
+        with:
+          script: |
+            const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const marker = "<!-- memory-ceiling:weekly -->";
+            const title = "Weekly memory test failing";
+            const body = `🤖 The weekly memory test of the latest public release ended \`${process.env.RESULT}\`. The run's summary says which version it measured and what failed.\n${marker}\n\n[Run](${url})`;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              ...context.repo,
+              state: "all",
+              per_page: 100,
+            });
+            const existing = issues.find((issue) => issue.body?.includes(marker));
+            if (existing) {
+              await github.rest.issues.update({ ...context.repo, issue_number: existing.number, title, body, state: "open" });
+            } else {
+              await github.rest.issues.create({ ...context.repo, title, body });
+            }
