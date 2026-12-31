@@ -26,7 +26,7 @@ use crate::values::{
 
 mod cursor;
 mod evidence;
-mod history;
+pub(crate) mod history;
 
 /// Inherits chains with no explicit bound unroll this deep.
 pub(crate) const DEFAULT_INHERITS_DEPTH: usize = 10;

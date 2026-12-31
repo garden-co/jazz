@@ -326,7 +326,7 @@ pub(super) enum HistoryBound<'p> {
 
 /// The filter that bounds a history read to supplied row ids: `id = v` or
 /// `id IN (...)`, at the top level or inside a conjunction.
-pub(super) fn bounding_id(predicate: &Predicate) -> Option<&Predicate> {
+pub(crate) fn bounding_id(predicate: &Predicate) -> Option<&Predicate> {
     let supplied = |value: &Operand| matches!(value, Operand::Literal(_) | Operand::Param(_));
     match predicate {
         Predicate::All(predicates) => predicates.iter().find_map(bounding_id),

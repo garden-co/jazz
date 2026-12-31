@@ -2715,6 +2715,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 current_batch: RefCell::default(),
                 check_plans: RefCell::new(CheckPlans::default()),
                 changed: RefCell::new(Vec::new()),
+                resent: RefCell::new(Vec::new()),
                 deferred: RefCell::new(None),
                 trusted_rows: RefCell::new(BTreeMap::new()),
                 inherited_heads: RefCell::new(HashMap::new()),
@@ -4688,7 +4689,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .borrow_mut()
                 .extend(changes.iter().cloned());
         }
-        inner.dispatch(changes).await;
+        let resent = std::mem::take(&mut *inner.resent.borrow_mut());
+        inner.dispatch(changes, &resent).await;
     }
 
     // ---- writes ---------------------------------------------------------
@@ -13408,6 +13410,10 @@ struct Store<
     check_plans: RefCell<CheckPlans>,
     /// Rows written since the last dispatch: (table, id, branch key).
     changed: RefCell<Vec<(String, RowUuid, Vec<u8>)>>,
+    /// Rows a history answer brought again since the last dispatch, as this
+    /// store held them. A live history may list more of them than before: the
+    /// answer names their transactions. No other read changes.
+    resent: RefCell<Vec<(String, RowUuid, Vec<u8>)>>,
     /// The write checks of the unit being applied, run at its end.
     deferred: RefCell<Option<Vec<DeferredCheck>>>,
     /// Rows a unit's trusted writes (no write check) left behind, by stored
