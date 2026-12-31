@@ -1633,6 +1633,12 @@ export type BindAppOptions<TTypes extends SchemaLike, TTransforms extends Transf
   /** `"sha256:<hex>"` of the `jazz.app.json` the bindings were generated from. */
   readonly source: string;
   readonly schema: CompiledAppSchema;
+  /**
+   * What `jazz-tools generate` computed from the schema's migrations for its
+   * current version (see `ClientMigrations.currentVersion`). Beside `schema`,
+   * not in it: only a client's in-memory store reads it.
+   */
+  readonly currentVersion?: unknown;
   readonly relations?: CompiledRelations;
 } & ComputedOption<TTypes> &
   TransformsOption<TTypes, TTransforms>;
@@ -1672,12 +1678,17 @@ export function bindApp<TTypes extends SchemaLike, TTransforms extends Transform
   if (!options || typeof options !== "object" || !options.schema) {
     throw new TypeError(`bindApp: expected the options jazz.generated.ts passes; ${REGENERATE}.`);
   }
-  const { source, schema } = options;
+  const { source, schema, currentVersion } = options;
   if (typeof source !== "string" || !/^sha256:[0-9a-f]{64}$/.test(source)) {
     throw new TypeError(`bindApp: \`source\` must be "sha256:<hex>"; ${REGENERATE}.`);
   }
   const wasmSchema = currentTables(schema, options.relations);
-  shipMigrations(wasmSchema, { schemas: schema.schemas, migrations: schema.migrations });
+  const { schemas, migrations } = schema;
+  shipMigrations(wasmSchema, {
+    schemas,
+    migrations,
+    ...(currentVersion === undefined ? {} : { currentVersion }),
+  });
   const bound: BoundApp = Object.freeze({ source, schema, relations: options.relations });
   Object.defineProperty(wasmSchema, BOUND, { value: bound, enumerable: false });
   const transforms = columnTransforms(

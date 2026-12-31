@@ -52,8 +52,37 @@ fn main() {
         .unwrap_or(5);
     let (schema, bundle) = client_bundle();
     if let Ok(path) = std::env::var("CLIENT_MIGRATIONS") {
-        let json = serde_json::json!({ "schema": schema, "migrations": bundle });
+        let mut shipped = serde_json::to_value(&bundle).unwrap();
+        let current = &bundle.schemas.last().unwrap().hash;
+        shipped["currentVersion"] =
+            jazz::tools::deployment::published::current_version(&bundle, current).unwrap();
+        let json = serde_json::json!({ "schema": schema, "migrations": bundle, "alone": shipped });
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+        // Each open as the WASM binding takes it.
+        std::fs::write(
+            format!("{path}.schema"),
+            serde_json::json!({ "tables": json["schema"] }).to_string(),
+        )
+        .unwrap();
+        for (name, migrations) in [
+            ("whole", Some(&json["migrations"])),
+            ("alone", Some(&json["alone"])),
+            ("none", None),
+        ] {
+            let config = jazz::binding_host::OpenConfig {
+                identity: jazz::binding_host::OpenIdentity {
+                    node: NodeUuid::from_bytes([1; 16]),
+                    author: AuthorSubject::for_test_bytes([7; 16]),
+                },
+                row_id_seed: None,
+                history_complete: false,
+                initial_sync_flush_every: None,
+                migrations: migrations.map(|json| json.to_string().into_bytes()),
+                system_node: None,
+            };
+            let bytes = postcard::to_allocvec(&config).unwrap();
+            std::fs::write(format!("{path}.{name}"), bytes).unwrap();
+        }
         println!("wrote {path}");
     }
     let (schemas, lenses) = common::long_lineage::lineage();
@@ -77,6 +106,69 @@ fn main() {
         times.sort();
         println!(
             "open, last {last:>2} migrations:               median {:>8.1} ms (min {:.1}, max {:.1})",
+            times[runs / 2].as_secs_f64() * 1e3,
+            times[0].as_secs_f64() * 1e3,
+            times[runs - 1].as_secs_f64() * 1e3,
+        );
+    }
+    // The current version alone, by what the app's tooling computed.
+    {
+        let (target, earlier) = schemas.split_last().unwrap();
+        let migrations = jazz::db::Migrations {
+            schemas: earlier.to_vec(),
+            lenses: lenses.clone(),
+        };
+        let started = Instant::now();
+        let current = block_on(jazz::db::current_version(target, &migrations)).unwrap();
+        println!(
+            "compute the current version: {:.1} ms, {} bytes of JSON",
+            started.elapsed().as_secs_f64() * 1e3,
+            serde_json::to_vec(&current).unwrap().len()
+        );
+        let mut times: Vec<Duration> = (0..runs)
+            .map(|_| {
+                let config = DbConfig::new(
+                    target.clone(),
+                    DbIdentity {
+                        node: NodeUuid::from_bytes([1; 16]),
+                        author: AuthorSubject::for_test_bytes([7; 16]),
+                    },
+                )
+                .with_migrations(earlier.to_vec(), lenses.to_vec())
+                .with_current_version(current.clone());
+                let started = Instant::now();
+                let db = block_on(Db::open(config)).expect("opens");
+                let took = started.elapsed();
+                drop(db);
+                took
+            })
+            .collect();
+        times.sort();
+        // What reaching an earlier version costs a store opened alone.
+        let mut fills: Vec<Duration> = (0..runs)
+            .map(|_| {
+                let config = DbConfig::new(
+                    target.clone(),
+                    DbIdentity {
+                        node: NodeUuid::from_bytes([1; 16]),
+                        author: AuthorSubject::for_test_bytes([7; 16]),
+                    },
+                )
+                .with_migrations(earlier.to_vec(), lenses.to_vec())
+                .with_current_version(current.clone());
+                let db = block_on(Db::open(config)).expect("opens");
+                let started = Instant::now();
+                block_on(db.register_schema_view(earlier[0].clone())).expect("views");
+                started.elapsed()
+            })
+            .collect();
+        fills.sort();
+        println!(
+            "then an earlier version's view: median {:.1} ms",
+            fills[runs / 2].as_secs_f64() * 1e3
+        );
+        println!(
+            "open, the current version alone: median {:.1} ms (min {:.1}, max {:.1})",
             times[runs / 2].as_secs_f64() * 1e3,
             times[0].as_secs_f64() * 1e3,
             times[runs - 1].as_secs_f64() * 1e3,

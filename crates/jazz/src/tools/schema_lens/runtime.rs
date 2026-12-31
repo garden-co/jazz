@@ -15,7 +15,20 @@ pub fn compile_lens(
         JazzSchema::new(source).map_err(|error| format!("convert lens source schema: {error}"))?;
     let target_runtime =
         JazzSchema::new(target).map_err(|error| format!("convert lens target schema: {error}"))?;
+    compile_lens_between(lens, source, target, &source_runtime, &target_runtime)
+}
 
+/// [`compile_lens`] for schemas the caller compiled already (`source_runtime`
+/// from `source`, `target_runtime` from `target`): a client lowering its
+/// app's whole history compiles each version once, not once more for every
+/// lens into or out of it.
+pub(crate) fn compile_lens_between(
+    lens: &Lens,
+    source: &Schema,
+    target: &Schema,
+    source_runtime: &JazzSchema,
+    target_runtime: &JazzSchema,
+) -> Result<MigrationLens, String> {
     let renamed_tables = lens
         .forward
         .ops

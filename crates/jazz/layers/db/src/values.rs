@@ -626,6 +626,19 @@ impl Column {
         }
     }
 
+    /// Whether a store keeps the column as `other`: its type, default,
+    /// variants and how its writes merge.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn stored_alike(&self, other: &Column) -> bool {
+        self.ty == other.ty
+            && self.default == other.default
+            && self.json == other.json
+            && self.variants == other.variants
+            && self.merge == other.merge
+            && self.merge_fn == other.merge_fn
+            && self.counting == other.counting
+    }
+
     /// Whether the column holds a whole number.
     pub(crate) fn is_integer(&self) -> bool {
         let mut ty = &self.ty;
@@ -1668,7 +1681,7 @@ impl Schema {
 
     /// Give each enum column its stored column's tags, and each column the
     /// store's null defaults.
-    fn attach_tags(&mut self, tags: &TagRegistry) {
+    pub(crate) fn attach_tags(&mut self, tags: &TagRegistry) {
         for table in self.tables.values_mut() {
             let null_reads = crate::null_defaults::NullReads {
                 defaults: tags.null_defaults().clone(),

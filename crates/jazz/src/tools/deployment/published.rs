@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::MigrationLens;
 use crate::schema::JazzSchema;
 use crate::tools::public_schema::{ColumnType, Schema, SchemaHash, TableName, Value};
-use crate::tools::schema_lens::{Lens, LensOp, LensTransform, runtime::compile_lens};
+use crate::tools::schema_lens::{Lens, LensOp, LensTransform, runtime::compile_lens_between};
 
 /// A schema hash as 64 hex characters.
 pub fn parse_schema_hash(hash_text: &str) -> Result<SchemaHash, String> {
@@ -217,8 +217,10 @@ pub fn client_migrations(json: &[u8]) -> Result<(Vec<JazzSchema>, Vec<MigrationL
 pub(super) fn lower_client_migrations(
     bundle: ClientMigrations,
 ) -> Result<(Vec<JazzSchema>, Vec<MigrationLens>), String> {
+    // Each version is compiled once: its lenses take it from here.
+    let mut schemas = Vec::with_capacity(bundle.schemas.len());
     let mut by_hash = std::collections::HashMap::new();
-    for entry in &bundle.schemas {
+    for (index, entry) in bundle.schemas.iter().enumerate() {
         let claimed = parse_schema_hash(&entry.hash)?;
         let actual = SchemaHash::compute(&entry.schema);
         if claimed != actual {
@@ -227,7 +229,9 @@ pub(super) fn lower_client_migrations(
                 entry.hash
             ));
         }
-        by_hash.insert(actual, &entry.schema);
+        schemas
+            .push(JazzSchema::new(&entry.schema).map_err(|error| format!("migrations: {error}"))?);
+        by_hash.insert(actual, (&entry.schema, index));
     }
     let mut lenses = Vec::new();
     for migration in bundle.migrations {
@@ -235,20 +239,22 @@ pub(super) fn lower_client_migrations(
             parse_schema_hash(&migration.from_hash)?,
             parse_schema_hash(&migration.to_hash)?,
         );
-        let (Some(source), Some(target)) = (by_hash.get(&from), by_hash.get(&to)) else {
+        let (Some(&(source, from)), Some(&(target, to))) = (by_hash.get(&from), by_hash.get(&to))
+        else {
             return Err(format!(
                 "migrations: {} -> {} names a schema the bundle lacks",
                 migration.from_hash, migration.to_hash
             ));
         };
         let lens = lower_migration(migration, source, target)?;
-        lenses.push(compile_lens(&lens, source, target)?);
+        lenses.push(compile_lens_between(
+            &lens,
+            source,
+            target,
+            &schemas[from],
+            &schemas[to],
+        )?);
     }
-    let schemas = bundle
-        .schemas
-        .iter()
-        .map(|entry| JazzSchema::new(&entry.schema).map_err(|error| format!("migrations: {error}")))
-        .collect::<Result<_, _>>()?;
     Ok((schemas, lenses))
 }
 
@@ -357,6 +363,88 @@ pub fn lowered_client_migrations(
     }
 }
 
+/// What the app's tooling computed for its current version
+/// ([`crate::db::CurrentVersion`]), beside the migrations it came from.
+#[derive(Serialize, Deserialize)]
+struct ShippedCurrentVersion {
+    /// [`migrations_digest`] of those migrations.
+    of: String,
+    #[serde(flatten)]
+    version: crate::db::CurrentVersion,
+}
+
+/// Names the versions and migrations of a bundle, by each schema's content
+/// hash and each migration's steps, in order.
+fn migrations_digest<'a>(
+    schemas: impl Iterator<Item = &'a str>,
+    migrations: &[PublishMigrationRequest],
+) -> String {
+    let mut hasher = jazz_types::sha256::Hasher::new();
+    for hash in schemas {
+        hasher.update(hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    let steps = serde_json::to_vec(migrations).expect("migrations serialize");
+    hasher.update(&steps);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// The `currentVersion` a bundle ships, if it was computed from this very
+/// bundle by a build that means the same by it. Otherwise the client opens
+/// along the migrations.
+fn shipped_current_version(json: &[u8]) -> Result<Option<crate::db::CurrentVersion>, String> {
+    #[derive(Deserialize)]
+    struct Hash<'a> {
+        #[serde(borrow)]
+        hash: std::borrow::Cow<'a, str>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Shipped<'a> {
+        #[serde(borrow)]
+        schemas: Vec<Hash<'a>>,
+        migrations: Vec<PublishMigrationRequest>,
+        #[serde(default)]
+        current_version: Option<serde_json::Value>,
+    }
+    let shipped: Shipped =
+        serde_json::from_slice(json).map_err(|error| format!("decode migrations: {error}"))?;
+    let digest = || {
+        migrations_digest(
+            shipped.schemas.iter().map(|s| &*s.hash),
+            &shipped.migrations,
+        )
+    };
+    Ok(shipped
+        .current_version
+        .and_then(|value| serde_json::from_value::<ShippedCurrentVersion>(value).ok())
+        .filter(|current| current.of == digest())
+        .map(|current| current.version))
+}
+
+/// The `currentVersion` to ship beside `bundle`, whose current version is
+/// `current` (a schema hash).
+pub fn current_version(
+    bundle: &ClientMigrations,
+    current: &str,
+) -> Result<serde_json::Value, String> {
+    let at = bundle
+        .schemas
+        .iter()
+        .position(|schema| schema.hash == current)
+        .ok_or("the current schema is not among the app's versions")?;
+    let of = migrations_digest(
+        bundle.schemas.iter().map(|s| s.hash.as_str()),
+        &bundle.migrations,
+    );
+    let json = serde_json::to_vec(bundle).map_err(|error| error.to_string())?;
+    let migrations = lowered_client_migrations(Some(&json))?;
+    let schema = migrations.schemas[at].clone();
+    let version = crate::db::block_on(crate::db::current_version(&schema, &migrations))
+        .map_err(|error| error.to_string())?;
+    serde_json::to_value(ShippedCurrentVersion { of, version }).map_err(|error| error.to_string())
+}
+
 /// `config` shipping the bundle in `migrations` (JSON, see
 /// [`client_migrations`]), as a binding's open configuration carries it.
 pub fn with_client_migrations(
@@ -366,8 +454,14 @@ pub fn with_client_migrations(
     match migrations {
         None => Ok(config),
         Some(json) => {
-            let (schemas, lenses) = client_migrations(json)?;
-            Ok(config.with_migrations(schemas, lenses))
+            let Some(current) = shipped_current_version(json)? else {
+                let (schemas, lenses) = client_migrations(json)?;
+                return Ok(config.with_migrations(schemas, lenses));
+            };
+            let json = json.to_vec();
+            Ok(config
+                .with_current_version(current)
+                .with_later_migrations(move || lowered_client_migrations(Some(&json))))
         }
     }
 }
@@ -434,5 +528,95 @@ mod tests {
         let error =
             client_migrations(&bundle(&v1, &v2, SchemaHash::compute(&v2).to_string())).unwrap_err();
         assert!(error.contains("content hash"), "{error}");
+    }
+
+    /// Alice's app renamed `todos.title` to `name`. Her client opens the
+    /// current version alone by data computed from these very migrations.
+    /// Data that is missing, was computed from other migrations (she forgot
+    /// to regenerate, or merged two branches' files), for another version, or
+    /// by a build meaning something else by it is not used: she opens along
+    /// the migrations, and either way reads `name` where the server keeps it.
+    ///
+    /// A unit test: whether a store opened alone is seen by no public call.
+    #[test]
+    fn a_current_version_computed_from_other_migrations_is_not_used() {
+        let rename = |to: &str| {
+            let (v1, v2) = (todos("title"), todos(to));
+            let (from, to_hash) = (SchemaHash::compute(&v1), SchemaHash::compute(&v2));
+            let json = serde_json::json!({
+                "schemas": [
+                    {"hash": from.to_string(), "schema": v1},
+                    {"hash": to_hash.to_string(), "schema": v2},
+                ],
+                "migrations": [{
+                    "fromHash": from.to_string(), "toHash": to_hash.to_string(),
+                    "forward": [{"table": "todos", "operations": [
+                        {"type": "rename", "column": "title", "value": to}]}],
+                }],
+            });
+            let bundle: ClientMigrations = serde_json::from_value(json.clone()).unwrap();
+            let current = current_version(&bundle, &to_hash.to_string()).unwrap();
+            (json, current, v2)
+        };
+        let (bundle, fitting, schema) = rename("name");
+        let (_, others, _) = rename("label");
+        let with = |key: &str, value: serde_json::Value| {
+            let mut changed = fitting.clone();
+            changed[key] = value;
+            changed
+        };
+        let first = SchemaHash::compute(&todos("title")).to_string();
+        let parsed: ClientMigrations = serde_json::from_value(bundle.clone()).unwrap();
+        let of_first = current_version(&parsed, &first).unwrap();
+        let mut dropped = bundle.clone();
+        dropped["migrations"] = serde_json::json!([]);
+        let cases = [
+            ("fits", &bundle, Some(fitting.clone()), true),
+            ("missing", &bundle, None, false),
+            ("another branch's", &bundle, Some(others), false),
+            ("another version's", &bundle, Some(of_first), false),
+            (
+                "another format",
+                &bundle,
+                Some(with("format", 2.into())),
+                false,
+            ),
+            (
+                "unreadable",
+                &bundle,
+                Some(with("lineage", "?".into())),
+                false,
+            ),
+            ("the wrong shape", &bundle, Some("?".into()), false),
+            (
+                "a migration gone since",
+                &dropped,
+                Some(fitting.clone()),
+                false,
+            ),
+        ];
+        for (label, bundle, current, alone) in cases {
+            let mut json = bundle.clone();
+            if let Some(current) = current {
+                json["currentVersion"] = current;
+            }
+            let schema = JazzSchema::new(&schema).unwrap();
+            let identity = crate::db::DbIdentity {
+                node: crate::ids::NodeUuid::from_bytes([1; 16]),
+                author: crate::ids::AuthorSubject::SYSTEM,
+            };
+            let config = with_client_migrations(
+                crate::db::DbConfig::new(schema, identity),
+                Some(&serde_json::to_vec(&json).unwrap()),
+            )
+            .unwrap();
+            let db = crate::db::block_on(crate::db::Db::open(config));
+            let db = db.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(
+                db.skipped_versions_for_test(),
+                usize::from(alone),
+                "{label}"
+            );
+        }
     }
 }

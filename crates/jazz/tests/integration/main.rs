@@ -207,6 +207,8 @@ mod negated_exists_policies;
 mod nested_exists_outer_row;
 #[path = "../nested_relation_reuse.rs"]
 mod nested_relation_reuse;
+#[path = "../open_current_version.rs"]
+mod open_current_version;
 #[path = "../open_long_lineage.rs"]
 mod open_long_lineage;
 #[path = "../order_by_unselected_column.rs"]

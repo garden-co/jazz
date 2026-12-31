@@ -11,6 +11,7 @@
 use crate::storage::SqlConnection;
 use crate::storage::Storage;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use crate::ids::SchemaVersionId;
 use crate::null_defaults::{NullDefault, NullDefaults};
@@ -260,7 +261,10 @@ pub(crate) fn names_digest(names: &StoredNames) -> [u8; 16] {
 /// The admitted versions' stored names, by version.
 #[derive(Clone, Default)]
 pub(crate) struct Names {
-    versions: HashMap<SchemaVersionId, (i64, StoredNames)>,
+    /// Each version's names behind an `Rc`: admitting a version clones
+    /// `Names` (to restore on failure), and an app with a long lineage
+    /// otherwise copied every earlier version's names at each admission.
+    versions: HashMap<SchemaVersionId, (i64, Rc<StoredNames>)>,
     lens_cells: Vec<LensCell>,
     /// By stored table: its stored branch columns and their defaults.
     branches: BTreeMap<String, BTreeMap<String, Option<Sql>>>,
@@ -280,6 +284,19 @@ pub(crate) struct Names {
     /// By (stored table, stored column): an enum column's default by name,
     /// where its `ADD COLUMN` default tag is stale (`_jazz_enum_defaults`).
     enum_defaults: std::cell::RefCell<BTreeMap<(String, String), String>>,
+    /// The versions this store knows of without having admitted them.
+    skipped: Rc<Skipped>,
+}
+
+/// The versions before (or, once the app went back to an earlier one,
+/// beside) the current one that a store opened under the current version
+/// alone did not admit (see [`crate::current`]).
+#[derive(Default)]
+struct Skipped {
+    /// Each one's place in the admission order and the digest of its names.
+    versions: HashMap<SchemaVersionId, (i64, [u8; 16])>,
+    /// Stored tables one of them keeps only the latest row version of.
+    latest_only: BTreeSet<String>,
 }
 
 /// Two lineages of a table whose derived stored names collide (one in
@@ -345,7 +362,7 @@ impl Names {
                 names.confirmed.insert(version, digest);
             }
             by_n.insert(n, version);
-            names.versions.insert(version, (n, StoredNames::default()));
+            names.versions.insert(version, (n, Rc::default()));
         }
         drop(rows);
         drop(statement);
@@ -373,7 +390,7 @@ impl Names {
                 .get(&n)
                 .ok_or_else(|| bad("version number in _jazz_names"))?;
             let (_, names) = names.versions.get_mut(version).expect("loaded above");
-            let (stored, columns) = names
+            let (stored, columns) = Rc::make_mut(names)
                 .tables
                 .entry(table)
                 .or_insert_with(|| (String::new(), BTreeMap::new()));
@@ -631,11 +648,11 @@ impl Names {
         table: &crate::values::Table,
     ) -> (Vec<(String, String)>, Vec<(String, Sql)>) {
         let (mut copies, mut dropped) = (Vec::new(), Vec::new());
-        let Some((n, _)) = self.versions.get(version) else {
+        let Some(n) = self.place(version) else {
             return (copies, dropped);
         };
         for cell in &self.lens_cells {
-            let Some((since, _)) = self.versions.get(&cell.since) else {
+            let Some(since) = self.place(&cell.since) else {
                 continue;
             };
             if table.stored != cell.table || table.columns.iter().any(|c| c.stored == cell.column) {
@@ -654,6 +671,108 @@ impl Names {
             }
         }
         (copies, dropped)
+    }
+
+    /// Where `version` comes in the admission order, admitted or skipped.
+    fn place(&self, version: &SchemaVersionId) -> Option<i64> {
+        self.versions
+            .get(version)
+            .map(|(n, _)| *n)
+            .or_else(|| self.skipped.versions.get(version).map(|(n, _)| *n))
+    }
+
+    /// The digest of the names `version` has, if this store skipped it.
+    pub(crate) fn skipped(&self, version: &SchemaVersionId) -> Option<[u8; 16]> {
+        self.skipped
+            .versions
+            .get(version)
+            .map(|(_, digest)| *digest)
+    }
+
+    pub(crate) fn skipped_versions(
+        &self,
+    ) -> impl Iterator<Item = (SchemaVersionId, [u8; 16])> + '_ {
+        self.skipped
+            .versions
+            .iter()
+            .map(|(version, (_, digest))| (*version, *digest))
+    }
+
+    /// Stored tables a skipped version keeps only the latest row version of.
+    pub(crate) fn skipped_latest_only(&self) -> &BTreeSet<String> {
+        &self.skipped.latest_only
+    }
+
+    /// Admit `schema`, the current version, alone (see [`crate::current`]):
+    /// `added` holds the stored tables and columns it does not declare.
+    pub(crate) async fn admit_current<Driver: SqlConnection + Send>(
+        &mut self,
+        conn: &crate::storage::Storage<Driver>,
+        schema: &Schema,
+        added: &Schema,
+        current: &crate::current::CurrentVersion,
+    ) -> Result<(), Error> {
+        let version = schema.jazz.version_id();
+        let mut skipped = Skipped {
+            latest_only: current.latest_only.iter().cloned().collect(),
+            ..Skipped::default()
+        };
+        let mut n = 1;
+        for (place, (id, digest)) in (1..).zip(current.versions()) {
+            if id == version {
+                n = place;
+            } else {
+                skipped.versions.insert(id, (place, digest));
+            }
+        }
+        self.skipped = Rc::new(skipped);
+        // A column an earlier version stored as optional keeps that type.
+        let mut optional = self.new_stored_columns(added)?;
+        let kept: BTreeSet<String> = optional
+            .iter()
+            .filter(|c| self.null_defaults.has_column(&c.table, &c.column))
+            .map(|c| c.table.clone())
+            .collect();
+        optional.retain(|c| {
+            kept.contains(&c.table)
+                && (c.column.is_empty() || self.null_defaults.has_column(&c.table, &c.column))
+        });
+        write_stored_columns(conn, &optional).await?;
+        self.note_stored_columns(optional);
+        self.admit_at(conn, schema, n).await?;
+        let columns = self.new_stored_columns(added)?;
+        write_stored_columns(conn, &columns).await?;
+        self.note_stored_columns(columns);
+        self.record_lens_cells(conn, current.lens_cells()?).await
+    }
+
+    /// Admit the versions skipped, each named as `full` (a store that
+    /// admitted the app's whole history) names it.
+    #[cfg(feature = "sqlite")]
+    pub(crate) async fn admit_skipped<Driver: SqlConnection + Send>(
+        &mut self,
+        conn: &crate::storage::Storage<Driver>,
+        schemas: &[Schema],
+    ) -> Result<(), Error> {
+        let skipped = std::mem::take(&mut self.skipped);
+        for schema in schemas {
+            if let Some((n, _)) = skipped.versions.get(&schema.jazz.version_id()) {
+                self.admit_at(conn, schema, *n).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `stored` is one of [`Self::stored_tables`], without listing
+    /// them: a version's tables are checked at each admission, and listing
+    /// every admitted version's tables each time grew with the square of
+    /// the app's migrations.
+    fn owns_table(&self, stored: &str) -> bool {
+        self.branches.contains_key(stored)
+            || self
+                .versions
+                .values()
+                .any(|(_, names)| names.tables.values().any(|(table, _)| table == stored))
     }
 
     /// Whether any admitted version gives stored table `table` branches.
@@ -677,7 +796,6 @@ impl Names {
         conn: &crate::storage::Storage<Driver>,
         schema: &Schema,
     ) -> Result<(), Error> {
-        let owned = self.stored_tables();
         // Each name is asked through pragmas, which read no stored row
         // (`sqlite_master` has no index: a lookup there visits every
         // object). Names match as SQLite matches identifiers, ASCII case
@@ -685,7 +803,7 @@ impl Names {
         for table in schema
             .tables
             .values()
-            .filter(|table| !owned.contains(&table.stored))
+            .filter(|table| !self.owns_table(&table.stored))
         {
             for name in [
                 &table.stored,
@@ -705,7 +823,7 @@ impl Names {
         for table in schema.tables.values() {
             // A catalogue-owned table's own indexes, asked once for all of
             // its indexes: on reopen every index is found here.
-            let own = if owned.contains(&table.stored) && !table.indexes.is_empty() {
+            let own = if self.owns_table(&table.stored) && !table.indexes.is_empty() {
                 crate::schema_objects::indexes_of(conn, &table.stored).await?
             } else {
                 Vec::new()
@@ -733,7 +851,7 @@ impl Names {
         self.versions
             .values()
             .max_by_key(|(n, _)| *n)
-            .map(|(_, names)| names)
+            .map(|(_, names)| &**names)
     }
 
     /// The most recently admitted version.
@@ -766,7 +884,7 @@ impl Names {
     }
 
     pub(crate) fn get(&self, version: &SchemaVersionId) -> Option<&StoredNames> {
-        self.versions.get(version).map(|(_, names)| names)
+        self.versions.get(version).map(|(_, names)| &**names)
     }
 
     /// Every admitted version with its names, in admission order.
@@ -774,7 +892,7 @@ impl Names {
         let mut versions: Vec<(i64, SchemaVersionId, &StoredNames)> = self
             .versions
             .iter()
-            .map(|(version, (n, names))| (*n, *version, names))
+            .map(|(version, (n, names))| (*n, *version, &**names))
             .collect();
         versions.sort_by_key(|(n, ..)| *n);
         versions
@@ -803,7 +921,25 @@ impl Names {
         if self.versions.contains_key(&version) {
             return crate::catalogue::record_equivalent(conn, &schema.jazz).await;
         }
-        let n = self.versions.values().map(|(n, _)| *n).max().unwrap_or(0) + 1;
+        let n = self
+            .versions
+            .values()
+            .map(|(n, _)| *n)
+            .chain(self.skipped.versions.values().map(|(n, _)| *n))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.admit_at(conn, schema, n).await
+    }
+
+    /// Record `schema`, not admitted yet, as the `n`th version.
+    async fn admit_at<Driver: SqlConnection + Send>(
+        &mut self,
+        conn: &crate::storage::Storage<Driver>,
+        schema: &Schema,
+        n: i64,
+    ) -> Result<(), Error> {
+        let version = schema.jazz.version_id();
         let names = schema.names();
         let columns = self.new_stored_columns(schema)?;
         conn.scope("jazz_names", async |conn| {
@@ -818,7 +954,12 @@ impl Names {
             crate::catalogue::record_admitted(conn, n, &schema.jazz).await
         })
         .await?;
-        self.versions.insert(version, (n, names));
+        self.versions.insert(version, (n, Rc::new(names)));
+        self.note_stored_columns(columns);
+        Ok(())
+    }
+
+    fn note_stored_columns(&mut self, columns: Vec<NewStoredColumn>) {
         for column in columns {
             let branches = self.branches.entry(column.table.clone()).or_default();
             let Some(ty) = column.ty else {
@@ -832,7 +973,6 @@ impl Names {
                 .or_default()
                 .insert(column.column, ty);
         }
-        Ok(())
     }
 
     /// `schema`'s tables and stored columns not recorded yet: each new

@@ -121,6 +121,39 @@ fn the_embedded_schema_is_what_load_client_lowers() {
     }
 }
 
+/// A backend loads what the bindings embed, whatever else they ship for
+/// clients: alice's app has migrations, so its bindings also hold the
+/// current version's own data, which must not reach the backend's loader.
+#[test]
+fn a_backend_loads_every_apps_bindings() {
+    use jazz::tools::deployment::artifact::{self, json};
+    let mut with_migrations = 0;
+    for dir in apps() {
+        let app_json = std::fs::read(dir.join("jazz.app.json")).unwrap();
+        let options =
+            json::parse(jazz_codegen::compile_app(&app_json).unwrap().as_bytes()).unwrap();
+        let schema = options.get("schema").unwrap().clone();
+        // An encrypted app loads only with its own permissions.
+        if schema.get("encryption").is_some() {
+            continue;
+        }
+        let migrates =
+            matches!(schema.get("migrations"), Some(json::Json::Array(m)) if !m.is_empty());
+        assert_eq!(options.get("currentVersion").is_some(), migrates);
+        with_migrations += usize::from(migrates);
+        let bound = json::Json::object(vec![
+            ("schema", schema),
+            ("relations", options.get("relations").unwrap().clone()),
+        ]);
+        artifact::load_backend(
+            json::print(&bound).as_bytes(),
+            br#"{"format":1,"tables":{}}"#,
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", dir.display()));
+    }
+    assert!(with_migrations > 0);
+}
+
 #[test]
 fn a_loaded_app_keeps_its_file_text_as_its_source_hashes_it() {
     let unix = b"{\n  \"format\": 1,\n  \"tables\": { \"t\": { \"columns\": { \"a\": \"string\" } } }\n}\n";

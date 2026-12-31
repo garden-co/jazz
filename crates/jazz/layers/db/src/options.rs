@@ -42,6 +42,15 @@ pub struct DbConfig {
     /// versions on a lens path to it first, so it stores each column where
     /// the authority does without asking (SPEC 10.7).
     pub migrations: Migrations,
+    /// What admitting `migrations` leaves for `schema`, computed by the
+    /// app's tooling: a store without tables opens under `schema` alone.
+    pub current: Option<crate::current::CurrentVersion>,
+    /// Lowers the app's migrations once something needs them, instead of
+    /// `migrations`.
+    pub(crate) later: Option<LaterMigrations>,
+    /// Not for a store whose file another build may open: it needs every
+    /// version's names there (see [`crate::current`]).
+    pub(crate) may_open_alone: bool,
     /// The node SYSTEM provenance names, when it is not this replica's own:
     /// a backend that draws a fresh node per open keeps one stable subject.
     pub(crate) system_node: Option<NodeUuid>,
@@ -57,6 +66,9 @@ pub struct DbConfig {
     /// them afresh.
     pub purge_horizon_ms: u64,
 }
+
+/// The app's migrations, not read yet.
+pub(crate) type LaterMigrations = std::rc::Rc<dyn Fn() -> Result<Migrations, String>>;
 
 /// Schema versions and the lenses between them (see
 /// [`DbConfig::with_migrations`]).
@@ -77,6 +89,9 @@ impl DbConfig {
             host_chunk_io: false,
             clock: None,
             migrations: Migrations::default(),
+            current: None,
+            later: None,
+            may_open_alone: true,
             system_node: None,
             #[cfg(feature = "e2ee-client")]
             e2ee: None,
@@ -101,6 +116,40 @@ impl DbConfig {
     pub fn with_e2ee(mut self, hooks: std::rc::Rc<dyn crate::e2ee::E2eeHooks>) -> Self {
         self.e2ee = Some(hooks);
         self
+    }
+
+    /// Open a store without tables under the schema alone, by what
+    /// admitting the app's migrations would leave for it
+    /// ([`crate::db::current_version`]). The migrations are still passed: a
+    /// store that needs an earlier version admits them then.
+    pub fn with_current_version(mut self, current: crate::current::CurrentVersion) -> Self {
+        self.current = Some(current);
+        self
+    }
+
+    /// Ship the app's migrations as [`DbConfig::with_migrations`] does,
+    /// lowered by `lower` only if the store turns out to need them.
+    pub fn with_later_migrations(
+        mut self,
+        lower: impl Fn() -> Result<Migrations, String> + 'static,
+    ) -> Self {
+        self.later = Some(std::rc::Rc::new(lower));
+        self
+    }
+
+    /// Open along the app's migrations whatever its tooling computed.
+    pub(crate) fn admit_history(&mut self) -> Result<(), Error> {
+        self.may_open_alone = false;
+        self.current = None;
+        self.lower_migrations()
+    }
+
+    /// Lower the migrations left for later.
+    pub(crate) fn lower_migrations(&mut self) -> Result<(), Error> {
+        if let Some(lower) = self.later.take() {
+            self.migrations = lower().map_err(|error| Error::new(ErrorCode::Schema, error))?;
+        }
+        Ok(())
     }
 
     /// Override the row id source, typically with [`SeededRowIdSource`] in tests.
