@@ -29,6 +29,12 @@ const DEFAULT_NAME = "jazz-private-store";
 /** The format of a protected secret: this byte, the nonce, then the sealed bytes. */
 const PROTECTED_FORMAT = 1;
 const NONCE_BYTES = 12;
+/**
+ * Browsers count a write as done once the operating system has it, so a power
+ * cut can undo it. The runtime relies on what it saved (a new device's keys, a
+ * spent approval nonce), so every write asks to be flushed to disk first.
+ */
+const FLUSHED: IDBTransactionOptions = { durability: "strict" };
 
 export interface BrowserPrivateStoreOptions {
   /** The IndexedDB database's name (default `jazz-private-store`). */
@@ -130,7 +136,7 @@ export function browserPrivateStore(
         "encrypt",
         "decrypt",
       ]);
-      const transaction = db.transaction(KEYS, "readwrite");
+      const transaction = db.transaction(KEYS, "readwrite", FLUSHED);
       // Add only: where there are no locks, the tab that lost the race
       // uses the key that won.
       const added = transaction.objectStore(KEYS).add(made, WRAP_KEY);
@@ -179,7 +185,7 @@ export function browserPrivateStore(
     async openScope(scope) {
       return exclusive(`scope:${scope}`, async () => {
         const db = await database();
-        const transaction = db.transaction([SCOPES, DOCS], "readwrite");
+        const transaction = db.transaction([SCOPES, DOCS], "readwrite", FLUSHED);
         const store = transaction.objectStore(SCOPES);
         const found = (await wait(store.get(scope))) as ScopeRow | undefined;
         if (found) return BigInt(found.incarnation);
@@ -199,7 +205,7 @@ export function browserPrivateStore(
 
     async save(scope, incarnation, doc, bytes, expected) {
       const db = await database();
-      const transaction = db.transaction([SCOPES, DOCS], "readwrite");
+      const transaction = db.transaction([SCOPES, DOCS], "readwrite", FLUSHED);
       const settled = finished(transaction);
       // Every outcome below is decided inside this one transaction.
       const verdict = (async () => {
@@ -240,7 +246,7 @@ export function browserPrivateStore(
     async delete(scope) {
       await exclusive(`scope:${scope}`, async () => {
         const db = await database();
-        const transaction = db.transaction([SCOPES, DOCS], "readwrite");
+        const transaction = db.transaction([SCOPES, DOCS], "readwrite", FLUSHED);
         transaction.objectStore(SCOPES).delete(scope);
         const docs = transaction.objectStore(DOCS);
         const keys = (await wait(docs.index("scope").getAllKeys(scope))) as IDBValidKey[];

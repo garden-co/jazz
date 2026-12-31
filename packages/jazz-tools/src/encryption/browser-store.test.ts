@@ -1,4 +1,4 @@
-import { IDBFactory, IDBObjectStore } from "fake-indexeddb";
+import { IDBDatabase, IDBFactory, IDBObjectStore } from "fake-indexeddb";
 import { describe, expect, it, vi } from "vitest";
 import { browserPrivateStore } from "./browser-store.js";
 import { PrivateStoreConflictError, PrivateStoreWipedError } from "./private-store.js";
@@ -80,6 +80,21 @@ describe("the browser private store", () => {
     const second = await store!.save("device", incarnation, "doc", bytes(2), first);
     expect(second).toBeGreaterThan(first);
     expect(await store!.list("device")).toEqual(["doc"]);
+  });
+
+  // A browser that crashes or loses power is the only way to see this from
+  // outside, so the test looks at what the store asks IndexedDB for.
+  it("asks for every write to be flushed to disk before it counts as done", async () => {
+    using opened = vi.spyOn(IDBDatabase.prototype, "transaction");
+    const [store] = tabs(1);
+    const incarnation = await store!.openScope("device");
+    await store!.protect(bytes(1));
+    await store!.save("device", incarnation, "doc", bytes(1), null);
+    await store!.delete("device");
+    const writes = opened.mock.calls.filter(([, mode]) => mode === "readwrite");
+    // The scope, the protecting key, the document, the delete.
+    expect(writes).toHaveLength(4);
+    for (const [, , options] of writes) expect(options).toEqual({ durability: "strict" });
   });
 
   it("refuses a save that names a stale revision, or none for a document that exists", async () => {

@@ -19,7 +19,7 @@ use jazz::db::{Db, Error, ErrorCode};
 use jazz::e2ee::{SpaceAddress as DbSpaceAddress, Unreadable, UnreadableCode};
 use jazz::query::{Operand, OrderDirection, Predicate, Query, col, eq, lit, ne};
 use jazz::tools::OpenTransactionId;
-use jazz_e2ee::protocol::account::{AccountFloor, PublicAccountLedger};
+use jazz_e2ee::protocol::account::{AccountFloor, AccountState, PublicAccountLedger};
 use jazz_e2ee::protocol::content::{HeldSpace, KeyMark, MissingKey};
 use jazz_e2ee::protocol::error::UnsupportedCapability;
 use jazz_e2ee::protocol::records::space::{SpaceAddress, SpaceDelivery, SpaceSuccessor};
@@ -1145,8 +1145,8 @@ impl E2eeClient {
             let marked = version
                 .rotation_mark(space, through, &members, &deliveries, &directory)?
                 .needs_rotation();
-            for (id, floor) in floors {
-                self.advance_floor(&id, &floor).await?;
+            for (id, floor, state) in floors {
+                self.advance_floor_to(&id, &floor, &state).await?;
             }
             let members: BTreeSet<_> = members
                 .iter()
@@ -1191,7 +1191,7 @@ impl E2eeClient {
         &self,
         accounts: &[PublicAccountLedger],
         directory: &AccountDirectory<'_>,
-    ) -> Result<Vec<(String, AccountFloor)>, ClientError> {
+    ) -> Result<Vec<(String, AccountFloor, AccountState)>, ClientError> {
         let own = &self.shared.account_id;
         let through = directory.through();
         if directory.has_ledger(own)
@@ -1264,8 +1264,8 @@ impl E2eeClient {
                 }
             }
         };
-        for (account_id, floor) in &floors {
-            self.advance_floor(account_id, floor).await?;
+        for (account_id, floor, state) in &floors {
+            self.advance_floor_to(account_id, floor, state).await?;
         }
         Ok((replayed, directory))
     }
@@ -1275,9 +1275,9 @@ impl E2eeClient {
     /// "Floors"): an account with a floor whose read shows no counting
     /// root, an earlier cut or generation, or a chain without the floor's
     /// epoch is `stale-state`; a replaced root is `root-not-mine`. Returns
-    /// the floors to store once the read is used: those of the accounts
-    /// with a current state that differs from their stored floor, or that
-    /// have none yet. An account whose current state cannot be evaluated
+    /// the floors to store once the read is used, each with its state: those
+    /// of the accounts with a current state that differs from their stored
+    /// floor, or that have none yet. An account whose current state cannot be evaluated
     /// is neither checked nor floored: every use of that state (its
     /// sealing keys, its current epoch) fails the same way.
     async fn check_others(
@@ -1285,7 +1285,7 @@ impl E2eeClient {
         accounts: &[PublicAccountLedger],
         through: Position,
         directory: &AccountDirectory<'_>,
-    ) -> Result<Vec<(String, AccountFloor)>, ClientError> {
+    ) -> Result<Vec<(String, AccountFloor, AccountState)>, ClientError> {
         let mut advance = Vec::new();
         for ledger in accounts {
             let account_id = &ledger.account_id;
@@ -1313,7 +1313,7 @@ impl E2eeClient {
                 } == stored
             });
             if !unchanged {
-                advance.push((account_id.clone(), floor));
+                advance.push((account_id.clone(), floor, state));
             }
         }
         Ok(advance)

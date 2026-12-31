@@ -1353,7 +1353,10 @@ the root of the floor's generation is not the one this device verified
 (for example a different generation-0 root), whatever later generations
 follow it. The checks run in that order: `stale-state`, then
 `root-not-mine`, then `device-no-longer-active`. Otherwise the floor
-advances to the newer state (§6.3a).
+advances to the newer state (§6.3a). The tabs of one device share the stored
+floor: a tab whose save finds a floor another tab stored since its check runs
+these checks again against that floor before it saves, so no tab replaces a
+root another one verified.
 
 **Private verification.** A device that wants the account key also reads the
 private tables (same cut) and accepts: the identity only if it matches the
@@ -4028,6 +4031,9 @@ established:
   `LocalOnly` read does not fetch at all (§4.6). An `Effective` ref names
   a version: a replica holding only an older version of the row lacks the
   input.
+- its mark leads back to the mark being derived: marks name only earlier
+  versions, so only a server that misreports origins (§8) makes such a
+  cycle, and the row stays `merge-pending`.
 
 A replica keeps the annotations it receives in its private local state
 (§6), never in the shared store, so a restart, offline too, still knows
@@ -4317,7 +4323,8 @@ Device private keys are never stored in the clear:
 
 - **Browser:** each private key is wrapped with a non-extractable WebCrypto
   key kept in IndexedDB; scripts can use the wrapping key through WebCrypto but
-  cannot export it.
+  cannot export it. Every write asks the browser to flush it to disk before
+  it counts as done (strict durability).
 - **Apple platforms:** Keychain. **Android:** Android Keystore.
 - **Other platforms:** app-supplied secure storage.
 

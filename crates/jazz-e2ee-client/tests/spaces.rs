@@ -13357,3 +13357,118 @@ fn a_call_that_drops_the_account_wakes_the_runtime_to_check_it() {
         assert!(bob.client.take_public_account_reads() > 0);
     });
 }
+
+/// Two copies of one authority that split before bob founded his account,
+/// each with another root of it, and alice's space with bob on each. Alice's
+/// two tabs share one store; the second opened before the first verified
+/// bob. `reset` moves bob's account on the second copy to generation 1.
+fn a_second_tab_shown_another_root_of_bob(reset: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("a.sqlite"), dir.path().join("b.sqlite")];
+    let settings = EncryptionSettings {
+        allow_account_reset: true,
+        ..Default::default()
+    };
+    let who = account(0xa1);
+    let store = MemoryStore::new();
+    let space = {
+        let server = secure_authority_with(&settings, Some(&paths[0]));
+        let client = open_account(Rc::new(store.clone()), who, settings.clone(), None);
+        let (db, link) = session(&client, &server, who, &settings, 1, None);
+        let alice = Device {
+            who,
+            client,
+            db,
+            _link: Some(link),
+            live: Default::default(),
+        };
+        alice.activate(&server);
+        let space = new_project(&server, &alice, "plans");
+        write_note(&server, &alice, space, SECRET).unwrap();
+        pump(&server, &alice.db);
+        space
+    };
+    copy_database(&paths[0], &paths[1]);
+    // Both tabs open before either verifies bob.
+    let tabs = [(); 2].map(|()| open_account(Rc::new(store.clone()), who, settings.clone(), None));
+    let mut outcomes = Vec::new();
+    let mut bob_id = String::new();
+    for (index, (client, path)) in tabs.into_iter().zip(&paths).enumerate() {
+        let node = 10 * (index as u8 + 1);
+        let server = secure_authority_with(&settings, Some(path));
+        let (db, link) = session(&client, &server, who, &settings, node, None);
+        let alice = Device {
+            who,
+            client,
+            db,
+            _link: Some(link),
+            live: Default::default(),
+        };
+        let bob = open_account(
+            Rc::new(MemoryStore::new()),
+            account(0xb0),
+            settings.clone(),
+            None,
+        );
+        let (bob_db, _bob_link) = session(&bob, &server, account(0xb0), &settings, node + 1, None);
+        drive(&server, &[&bob_db], bob.ensure_account(&bob_db)).unwrap();
+        if reset && index == 1 {
+            // A device of bob's that is not in the account starts it again.
+            let new = open_account(
+                Rc::new(MemoryStore::new()),
+                account(0xb0),
+                settings.clone(),
+                None,
+            );
+            let (db, _link) = session(&new, &server, account(0xb0), &settings, node + 2, None);
+            drive(&server, &[&db], new.ensure_account(&db)).unwrap();
+            drive(&server, &[&db], new.reset_account(&db)).unwrap();
+        }
+        bob_id = account_id(account(0xb0));
+        alice.activate(&server);
+        add_member(&server, &alice, space, &bob_id);
+        let address = space_address(&alice, space);
+        let outcome = drive(
+            &server,
+            &[&alice.db],
+            deliver_for(&alice.client, &alice.db, &address),
+        );
+        outcomes.push((outcome, block_on(alice.client.floor(&bob_id))));
+    }
+    let [(first, verified), (second, shown)] = &outcomes[..] else {
+        panic!("two tabs");
+    };
+    assert!(first.is_ok(), "{first:?}");
+    assert!(verified.is_some(), "the first tab floored bob");
+    assert!(
+        matches!(
+            second,
+            Err(ClientError::Protocol(ProtocolError::RootNotMine))
+        ),
+        "{second:?}"
+    );
+    assert_eq!(shown, verified, "the second tab takes the first's floor");
+    let again = open_account(Rc::new(store), who, settings, None);
+    assert_eq!(&block_on(again.floor(&bob_id)), verified, "the floor stays");
+}
+
+/// Contract: a floor one tab saved is checked by another tab that verified
+/// the same account without it: shown another root of bob, the second tab is
+/// `root-not-mine` and the first tab's floor stays.
+///
+/// ```text
+/// tab 1 ──bob's root R──► floor R saved
+/// tab 2 (opened before) ──bob's root S──► save conflicts ──► check S against R ✗
+/// ```
+#[test]
+fn a_second_tab_never_replaces_the_root_the_first_verified() {
+    within(|| a_second_tab_shown_another_root_of_bob(false));
+}
+
+/// Contract: as above when the state the second tab was shown is of a later
+/// generation, whose root the first tab's floor does not name: its earlier
+/// generation's root is still not the one verified.
+#[test]
+fn a_reset_does_not_hide_a_replaced_root_from_another_tabs_floor() {
+    within(|| a_second_tab_shown_another_root_of_bob(true));
+}

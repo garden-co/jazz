@@ -672,9 +672,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             loaded.retain(|mark, _| reached.contains(mark));
         }
         // Each mark after the marks it names: a depth-first post-order
-        // from the top, with an explicit stack.
+        // from the top, with an explicit stack. An honest server's marks
+        // name only earlier ones; one met again while it waits for the marks
+        // it names is a cycle, which no order satisfies.
         let mut order: Vec<(Vec<u8>, u64)> = Vec::with_capacity(loaded.len());
         let mut index: HashMap<(Vec<u8>, u64), usize> = HashMap::new();
+        let mut waiting: HashSet<(Vec<u8>, u64)> = HashSet::new();
         let mut stack: Vec<((Vec<u8>, u64), bool)> = vec![(top, false)];
         while let Some((mark, expanded)) = stack.pop() {
             if index.contains_key(&mark) {
@@ -684,6 +687,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 index.insert(mark.clone(), order.len());
                 order.push(mark);
                 continue;
+            }
+            if !waiting.insert(mark.clone()) {
+                return Ok(Found::Missing);
             }
             stack.push((mark.clone(), true));
             if let Some((refs, _)) = &loaded[&mark].inputs {

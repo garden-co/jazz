@@ -16,8 +16,8 @@ use jazz::tools::deployment::artifact::system_tables::{
 use jazz_e2ee::RandomSource;
 use jazz_e2ee::agility::SecretKey;
 use jazz_e2ee::protocol::ProtocolError;
-use jazz_e2ee::protocol::account::AccountFloor;
 use jazz_e2ee::protocol::account::build::LocalDevice;
+use jazz_e2ee::protocol::account::{AccountFloor, AccountState};
 use jazz_e2ee::protocol::content::HeldSpace;
 use jazz_e2ee::protocol::content::local::{
     DeviceSecrets, FLOOR_FORMAT, FloorRecord, FloorVerifier, HELD_CHAIN_FORMAT, HeldChainRecord,
@@ -2734,12 +2734,35 @@ impl E2eeClient {
     /// Stores `floor` as `account_id`'s floor, signed by the device. A floor
     /// only moves forward: one of an earlier cut, a lower generation or an
     /// earlier epoch position than the stored floor is `stale-state`, and
-    /// nothing is written. The caller has checked the newer state against
-    /// the stored floor first (`AccountState::check_floor`).
+    /// nothing is written. `state` is the state `floor` is of: it is checked
+    /// against the stored floor here too (`AccountState::check_floor`), as
+    /// another tab may have stored one since the caller checked.
+    pub(crate) async fn advance_floor_to(
+        &self,
+        account_id: &str,
+        floor: &AccountFloor,
+        state: &AccountState,
+    ) -> Result<(), ClientError> {
+        self.store_floor(account_id, floor, Some(state)).await
+    }
+
+    /// [`Self::advance_floor_to`] without the state, for a test's made-up
+    /// floors: only the order of the floors is checked.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub async fn advance_floor(
         &self,
         account_id: &str,
         floor: &AccountFloor,
+    ) -> Result<(), ClientError> {
+        self.store_floor(account_id, floor, None).await
+    }
+
+    async fn store_floor(
+        &self,
+        account_id: &str,
+        floor: &AccountFloor,
+        state: Option<&AccountState>,
     ) -> Result<(), ClientError> {
         let mut documents = self.documents.lock().await;
         self.ensure_open()?;
@@ -2752,6 +2775,9 @@ impl E2eeClient {
                 Some((current, revision)) => (current.as_ref(), Some(*revision)),
                 None => (None, None),
             };
+            if let (Some(state), Some(current)) = (state, current) {
+                state.check_floor(floor.through, current)?;
+            }
             // Every field that orders states moves forward: the cut, the
             // generation and the current epoch's position (§6.3a). A later
             // generation's epochs follow the earlier one's on the ledger.
