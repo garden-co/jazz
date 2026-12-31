@@ -1144,73 +1144,96 @@ describe("encryption on Node, end to end", () => {
     });
   }, 90_000);
 
-  it("writes with the current key when rotation misses the write deadline, then rotates before the next write", async () => {
-    const shared = structuredClone(permissions);
-    shared.tables.tasks.read = "true";
-    const host = await serve(undefined, shared);
-    const store = memoryPrivateStore();
-    const alice = await device(host, { privateStore: store });
-    const bob = await device(host);
-    const projectId = await makeProject(alice, "plans");
-    await addMember(alice, projectId, bob.account);
-    const insert = (title: string) =>
-      alice.db.insert(app.tasks, { projectId, title }).wait({ tier: "global" });
-    await insert("before");
-    await alice.db.encryption.keys.deliver();
-    const titles = async () =>
-      (await bob.db.all(app.tasks.where({ projectId }), { tier: "remote" })).map(
-        (row) => row.title,
-      );
-    await until(
-      async () => (await titles()).includes("before") || undefined,
-      "Bob to hold the current key",
-    );
-    const member = (await alice.db.all(app.__e2ee_members, { tier: "remote" })).find(
-      (row) => row.accountId === bob.account,
-    )!;
-    await alice.db.delete(app.__e2ee_members, member.id).wait({ tier: "global" });
-    const reports: unknown[] = [];
-    const unsubscribe = alice.db.encryption.onReport((report) => reports.push(report));
-    function signal() {
-      let resolve!: () => void;
-      const promise = new Promise<void>((done) => {
-        resolve = done;
-      });
-      return { promise, resolve };
-    }
-    const resume = signal();
-    const saving = signal();
-    const save = store.save.bind(store);
-    const delayed = vi.spyOn(store, "save").mockImplementationOnce(async (...args) => {
-      saving.resolve();
-      await resume.promise;
-      return save(...args);
-    });
-    // Hold the runtime gate before preparation starts by blocking the store
-    // write made by account verification. The waiting write has its own deadline.
-    const verifying = alice.db.encryption["native"].encryptionCall("ready");
-    try {
-      await saving.promise;
-      await insert("while undecided");
+  it.each(["edit", "new row"])(
+    "%s while a rotation is undecided",
+    async (kind) => {
+      const shared = structuredClone(permissions);
+      shared.tables.tasks.read = "true";
+      Object.assign(shared.tables.tasks, { update: "true" });
+      const host = await serve(undefined, shared);
+      const store = memoryPrivateStore();
+      const alice = await device(host, { privateStore: store });
+      const bob = await device(host);
+      const projectId = await makeProject(alice, "plans");
+      await addMember(alice, projectId, bob.account);
+      const insert = (title: string) =>
+        alice.db.insert(app.tasks, { projectId, title }).wait({ tier: "global" });
+      const before = await insert("before");
+      await alice.db.encryption.keys.deliver();
+      const titles = async () =>
+        (await bob.db.all(app.tasks.where({ projectId }), { tier: "remote" })).map(
+          (row) => row.title,
+        );
       await until(
-        async () =>
-          reports.some((report) => (report as { type: string }).type === "rotation-failed") ||
-          undefined,
-        "the undecided rotation report",
+        async () => (await titles()).includes("before") || undefined,
+        "Bob to hold the current key",
       );
-      expect(await titles()).toContain("while undecided");
-    } finally {
-      resume.resolve();
-      delayed.mockRestore();
-      unsubscribe();
-    }
-    await verifying;
-    const successors = (app as unknown as Record<string, never>)["__e2ee_space_successors"];
-    expect(await host.db.all(successors)).toHaveLength(0);
-    await insert("after rotation");
-    expect(await host.db.all(successors)).toHaveLength(1);
-    expect(await titles()).not.toContain("after rotation");
-  }, 90_000);
+      const member = (await alice.db.all(app.__e2ee_members, { tier: "remote" })).find(
+        (row) => row.accountId === bob.account,
+      )!;
+      await alice.db.delete(app.__e2ee_members, member.id).wait({ tier: "global" });
+      const reports: unknown[] = [];
+      const unsubscribe = alice.db.encryption.onReport((report) => reports.push(report));
+      function signal() {
+        let resolve!: () => void;
+        const promise = new Promise<void>((done) => {
+          resolve = done;
+        });
+        return { promise, resolve };
+      }
+      const resume = signal();
+      const saving = signal();
+      const save = store.save.bind(store);
+      const delayed = vi.spyOn(store, "save").mockImplementationOnce(async (...args) => {
+        saving.resolve();
+        await resume.promise;
+        return save(...args);
+      });
+      // Hold the runtime gate before preparation starts by blocking the store
+      // write made by account verification. The waiting write has its own deadline.
+      const verifying = alice.db.encryption["native"].encryptionCall("ready");
+      try {
+        await saving.promise;
+        if (kind === "edit") {
+          // An edit waits for the rotation before it is stored, up to its
+          // deadline: then it goes up under the current key.
+          await alice.db
+            .update(app.tasks, before.id, { title: "while undecided" })
+            .wait({ tier: "global" });
+          await until(
+            async () =>
+              reports.some((report) => (report as { type: string }).type === "rotation-failed") ||
+              undefined,
+            "the undecided rotation report",
+          );
+          expect(await titles()).toContain("while undecided");
+        } else {
+          // A new row is stored at once, and sent only after the rotation,
+          // however long that takes: Bob, who was removed, cannot read it.
+          const row = alice.db.insert(app.tasks, { projectId, title: "while undecided" });
+          await row.wait({ tier: "local" });
+          const own = await alice.db.all(app.tasks.where({ projectId }), { tier: "local-first" });
+          expect(own.map((task) => task.title)).toContain("while undecided");
+          await expect(row.wait({ tier: "global", timeoutMs: 12_000 })).rejects.toThrow();
+          expect(await host.db.all(app.tasks)).toHaveLength(1);
+          resume.resolve();
+          await row.wait({ tier: "global" });
+          expect(await titles()).toEqual(["before"]);
+        }
+      } finally {
+        resume.resolve();
+        delayed.mockRestore();
+        unsubscribe();
+      }
+      await verifying;
+      const successors = (app as unknown as Record<string, never>)["__e2ee_space_successors"];
+      expect(await host.db.all(successors)).toHaveLength(kind === "edit" ? 0 : 1);
+      await insert("after rotation");
+      expect(await host.db.all(successors)).toHaveLength(1);
+      expect(await titles()).not.toContain("after rotation");
+    },
+    90_000,
+  );
 
   it("recovers a space from an earlier key when the only current holder is gone", async () => {
     const shared = structuredClone(permissions);

@@ -560,8 +560,8 @@ impl NativeRelay {
             Ok(worker
                 .clients
                 .values()
-                .map(|client| client.binding.pending_upload_count())
-                .fold(worker.persistent.pending_upload_count(), usize::max))
+                .map(|client| client.binding.upload_status().pending)
+                .fold(worker.persistent.upload_status().pending, usize::max))
         })
     }
 

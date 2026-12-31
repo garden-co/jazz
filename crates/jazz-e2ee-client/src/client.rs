@@ -1840,6 +1840,7 @@ impl E2eeClient {
         self.background_step(
             db,
             &crate::spaces::BackgroundSpace {
+                for_uploads: false,
                 space: crate::spaces::protocol_address(space)?,
                 held: true,
                 newer: false,

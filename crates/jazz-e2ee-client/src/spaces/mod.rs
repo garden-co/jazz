@@ -1175,9 +1175,10 @@ impl E2eeClient {
                 .keys
                 .borrow_mut()
                 .mark_rotation(space, marked, Some(removals));
-            if others && !marked {
+            // Another member holds it, or there is none.
+            if (others || !more) && !marked {
                 self.key_shared(space, &asked, Some(&epoch));
-            } else if marked || more {
+            } else {
                 self.shared.uploads.borrow_mut().forget_shared(Some(space));
             }
             Ok(true)
@@ -2180,6 +2181,21 @@ impl E2eeClient {
         // closed), as after a removal.
         self.shared.note_write(space);
         self.shared.notice_member_changes();
+        // A new row is stored first, as offline: under a key made here, and
+        // its commit waits for the space's own (protocol §5.4).
+        let for_row = (self.shared.creations.borrow_mut().for_rows).remove(space);
+        if for_row
+            && online
+            && self.shared.commits_wait()
+            && self.account.borrow().is_some()
+            && !self.shared.keys.borrow().creation_refused.contains(space)
+            && !self.holds_live_key(space)
+        {
+            self.ensure_not_wiped().await?;
+            self.prepare_creation(space).await?;
+            self.commit_root(db, space, false).await?;
+            return Ok(true);
+        }
         let mut ready = false;
         if online && self.shared.keys.borrow().needs_evaluation(space) {
             self.shared

@@ -71,7 +71,10 @@ export interface SyncStatus {
    * nor rejected yet. In Node and React Native this includes ones recovered
    * from local storage after a restart; a browser tab counts only its own
    * commits, since the shared worker uploads recovered ones. Rejections are
-   * reported through `db.onMutationError`.
+   * reported through `db.onMutationError`. The first key Jazz makes for an
+   * encrypted space and texts it merges by itself are not counted, unless
+   * they share a transaction with a write of the app. A write that isn't
+   * stored yet, as it waits for its encryption key, counts too.
    */
   pendingUploads: number;
   /**
