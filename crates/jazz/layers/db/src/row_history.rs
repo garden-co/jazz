@@ -129,13 +129,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// The handle an app at the schema version with structural hash `hash`
     /// names `table` through: one that uses that version's names, so a table
     /// a migration created or renamed is found by the name the app gives it.
-    /// Where that version has no such table, this handle: a table it dropped
-    /// or renamed is still reached by the name it had in this handle's
-    /// schema.
+    /// Where that version has no such table, the name may be one a table had
+    /// in another version: it is taken if every admitted version that has it
+    /// means the same stored table by it, whichever one this store was
+    /// opened under.
     ///
     /// # Errors
     ///
-    /// `Schema` for a version this store has not admitted.
+    /// `Schema` for a version this store has not admitted, or a name that
+    /// version does not have and others gave to different stored tables.
     pub async fn handle_naming(
         &self,
         hash: &jazz_model::model::public_schema::SchemaHash,
@@ -162,7 +164,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let view = if schema.tables().iter().any(|t| t.name == table) {
             Some(Rc::new(inner.named(schema)))
         } else {
-            self.view.clone()
+            match inner.version_naming(schema, table)? {
+                Some(version) => admitted
+                    .iter()
+                    .find(|(id, _)| *id == version)
+                    .map(|(_, schema)| Rc::new(inner.named(schema))),
+                // Then it is an unknown table, as this handle reports it.
+                None => None,
+            }
+            .or_else(|| self.view.clone())
         };
         Ok(Db {
             inner: self.inner.clone(),
@@ -367,6 +377,73 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 }
 
 impl<Driver: SqlConnection + Send> Store<Driver> {
+    /// The newest admitted version with a table `name`, a name the caller's
+    /// version `caller` does not have; `None` if no version has it. Refused
+    /// if versions gave the name to different stored tables: the caller
+    /// could mean any of them.
+    fn version_naming(
+        &self,
+        caller: &JazzSchema,
+        name: &str,
+    ) -> Result<Option<crate::ids::SchemaVersionId>, Error> {
+        let names = self.names();
+        // Per stored table, the newest version that calls it `name`.
+        let mut meant: Vec<(crate::ids::SchemaVersionId, &str)> = Vec::new();
+        for (version, names) in names.in_order().into_iter().rev() {
+            if let Some((stored, _)) = names.tables.get(name)
+                && !meant.iter().any(|(_, known)| known == stored)
+            {
+                meant.push((version, stored.as_str()));
+            }
+        }
+        if meant.len() < 2 {
+            return Ok(meant.first().map(|(version, _)| *version));
+        }
+        let current = names.get(&caller.version_id());
+        let admitted = self.admitted();
+        let mut dropped = false;
+        // Oldest first, as the app's migrations tell it.
+        let tables: Vec<String> = meant
+            .iter()
+            .rev()
+            .map(|(version, stored)| {
+                let now = current.and_then(|names| {
+                    names
+                        .tables
+                        .iter()
+                        .find(|(_, (table, _))| table == stored)
+                        .map(|(now, _)| format!("`{now}`"))
+                });
+                now.unwrap_or_else(|| {
+                    dropped = true;
+                    let hash = admitted
+                        .iter()
+                        .find(|(id, _)| id == version)
+                        .map(|(_, schema)| {
+                            crate::catalogue::structural_hash(schema.public_schema()).to_string()
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "the `{name}` of schema version {}, which this version doesn't have",
+                        hash.get(..12).unwrap_or(&hash)
+                    )
+                })
+            })
+            .collect();
+        let advice = if dropped {
+            "Pass a table's current name, or make the call from a backend on a schema version \
+             that has the table"
+        } else {
+            "Pass the table's current name"
+        };
+        Err(schema_error(format!(
+            "`{name}` is not a table of this app's schema version, and other versions gave the \
+             name to {} different tables: {}. {advice}",
+            tables.len(),
+            tables.join("; ")
+        )))
+    }
+
     /// Why some admitted version, or the owner's schema, refuses `removal`
     /// of rows of stored table `stored`.
     fn shared_table_refusal(&self, removal: Removal, stored: &str) -> Option<Refusal> {
