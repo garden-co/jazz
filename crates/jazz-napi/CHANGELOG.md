@@ -1,5 +1,37 @@
 # jazz-napi
 
+## 2.0.0-beta.12
+
+### Patch Changes
+
+- ffb7004: A live query now keeps all of a session's own rows when another session of the same account is open with different claims. Before, rows the session had just written could be missing from its live query, and from later reads of the same query.
+- 3e1f430: One-shot reads from a session with claims now resume from where the client last settled, as subscriptions already do, instead of the server sending every row again. Every server session carries claims (an empty set when `authenticate` returns none), so before this change no one-shot read resumed, and an app's reopen re-downloaded rows it already held, such as each encrypted space's root row read by the background key pass. A read still resumes only when the session's bundle and claims are the same as when the client last settled; under other claims it opens fresh.
+
+  After upgrading the server, each client re-downloads its data once on its next sync, as a fresh client would. Later syncs resume as before.
+
+- 5fb1d57: Reads in a serializable transaction after its first one now resume from where the client last settled, instead of the server sending every row again. Before this change only a transaction's first read resumed: the reads after it run at the transaction's snapshot, and those always opened fresh, so a reopen re-downloaded rows the client already held, such as the account rows each encrypted space's background key pass reads. A read at a snapshot resumes only from where an earlier read at a snapshot settled, at or before its own snapshot, under the same identity, bundle and claims, and only while nothing its access depends on has changed since; otherwise it opens fresh.
+
+## 2.0.0-beta.11
+
+### Minor Changes
+
+- d2f8181: A closed database now reports `error.code === "closed"` (was `storage`, or `GenericFailure` from napi). This covers a call made after `close()`/`shutdown()`, a write refused by a closing database ("database is closing or closed"), and a wait the close ended, such as a pending `wait({ tier: "global" })` ("database is closed"). The TypeScript runtime's own "runtime is closed" errors, a closed backend client and a closed `createJazz` handle carry the same code, so callers can tell "ended by close, write kept" apart from a real storage failure. Thin clients also see it: a request a closing server refuses now answers `"closed"` (was `"storage"`). On React Native, a call into a closed foreground runtime, or into the native runtime after its teardown, throws with `code: "closed"` too (it had no code). Messages are unchanged apart from the code name in a native error's prefix (`Closed: …`). Rust: `ErrorCode::Closed` (`"closed"`); the sync wire still carries it as `storage`, so peers that predate it are unaffected.
+- ffa0456: Encrypted text merges are on. The `e2ee-text-merge` gate is gone: no flag or build feature is needed. The `e2ee-text-merge` cargo feature is kept as a no-op, so builds that name it still compile. This replaces the earlier notes that said encrypted text merges were behind the `e2ee-text-merge` gate, off by default.
+
+  What it does: a `text`, `markdown` or `html` merge strategy now works on an encrypted `string` column. Concurrent edits, offline ones included, merge on your users' devices as they would on a plain text column, and the server never sees the text. A device saves the merged value so others read it without merging again. A cell whose merge isn't known yet reads as `merge-pending`. `editedFrom` edits the merged value. Devices report `merge-fallback`, `merge-mismatch`, `merge-resolution-refused` and `merge-resolution-unreadable`, and `mergeResolutionMetrics` shows how saving merges is going. Every build advertises `FEATURE_ENCRYPTED_TEXT_MERGE`, still negotiated per link.
+
+  Roll an encrypted text column out in order:
+
+  1. Upgrade your servers and relays: a client of an app with an encrypted text column refuses to connect to one that doesn't support encrypted text.
+  2. Release your app's clients on this version.
+  3. Deploy the column once clients on an older Jazz are gone (mobile users may not update for a while). From then on, an older client can't open the app at all, since it can't read the schema. This can't be undone: the app keeps the `__e2ee_merge_resolutions` system table the column adds, even if you drop the column.
+
+  See the [Encrypted text](https://jazz.tools/docs/e2ee/text) docs.
+
+### Patch Changes
+
+- e73ce77: A Node or Bun process no longer aborts at exit (SIGABRT, exit code 134) when a write wait such as `insert(...).wait({ tier: "global" })` is still pending as its database closes. Closing a database now ends the waits still pending on it: such a wait (in practice a `global` one the server hasn't accepted yet) rejects with the native error "database is closed" (code `storage`) instead of never settling, and the closed database is released at once instead of at thread exit. Code that catches the TS adapter's "Wait for transaction failed: native runtime is closed" for a wait made before close sees this error instead. Writes that were made are kept and sync on the next open. Dropping a database during thread teardown no longer touches already-destroyed thread-local state either.
+
 ## 2.0.0-beta.10
 
 ## 2.0.0-beta.9

@@ -63,6 +63,27 @@ The merge keeps Markdown and HTML markup intact but is not tree-aware: it doesn'
 merged result is well formed. See [how text merges work](/docs/recipes/local-first/how-sync-works#text-merges)
 for the full rules.
 
+### When several people type at once
+
+Letters can end up in the wrong place or get lost when several people type in the same text at the
+same time. No error is reported. We're working on a fix. Until then, this helps:
+
+- **In a browser, use the local-first client from the start,** with `localFirst: "now"`. With the
+  default settings, an app starts on the thin client. There, letters get mixed up even when people
+  type in different places. See
+  [how to switch, and what it costs](/docs/recipes/data-patterns/collaborative-text-editing#write-and-read-it-like-any-string).
+- **In Node, set `tier: "local-first"`** on the live query that the editor shows. With the default
+  there, `"remote"`, whole words can get lost.
+- **For encrypted text,** [save one edit at a time](/docs/e2ee/text#save-one-edit-at-a-time).
+
+If people type at the very same spot, letters can still get mixed up, and some can get lost. On the
+local-first client, saving one edit at a time makes lost letters much rarer. The helper on that page
+also works for text that isn't encrypted.
+
+If you save in `db.transaction`, put only the `update` in the transaction. If the transaction waits
+for anything after the `update`, edits that other people make in the meantime can be lost too. To
+change other columns together with the text, set them in the same `update`.
+
 Merged values are not sanitized. Like any text users write, sanitize Markdown and HTML before you
 render them as HTML.
 
@@ -70,8 +91,9 @@ render them as HTML.
 
 Three habits keep an editor pleasant to use with a text column:
 
-- **Write every change**, without debouncing, so every merged value that arrives already contains
-  everything typed before it.
+- **Write every change**, without debouncing. On the local-first client, every merged value that
+  arrives then already contains everything typed before it. For encrypted text, use the helper that
+  [saves one edit at a time](/docs/e2ee/text#save-one-edit-at-a-time) instead.
 - **Apply incoming values as a change, not a reset**, so the cursor and selection stay where they
   are.
 - **Keep the serialization stable**: loading a value and saving it again without edits must give
