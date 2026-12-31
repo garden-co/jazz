@@ -2550,6 +2550,38 @@ pub(crate) async fn admit<Driver: SqlConnection + Send>(
     Ok(())
 }
 
+/// The nodes of `value`'s tree this store lacks, found by walking down
+/// from its root through the nodes it holds. A node whose bytes moved to
+/// the chunk store is held, and only leaves move there, so the walk never
+/// reads one. Absent nodes under an absent node are found once it arrives.
+pub(crate) async fn absent_nodes<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    value: &LargeValueRef,
+) -> Result<Vec<ChunkRequest>, Error> {
+    let mut absent = Vec::new();
+    let mut stack = vec![request_of(&value.root)];
+    let mut seen = BTreeSet::new();
+    while let Some(request) = stack.pop() {
+        if !seen.insert(request.object_hash) {
+            continue;
+        }
+        let Some(bytes) = node(conn, &request.object_hash).await? else {
+            absent.push(request);
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        // Stored nodes were verified on the way in.
+        if let ChunkNode::Branch { children, .. } =
+            lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
+        {
+            stack.extend(children.iter().map(|child| request_of(&child.node_ref)));
+        }
+    }
+    Ok(absent)
+}
+
 /// Whether the root `value` names is stored here.
 pub(crate) async fn root_is_local<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,

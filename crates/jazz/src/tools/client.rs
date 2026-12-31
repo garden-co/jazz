@@ -2783,6 +2783,67 @@ impl JazzClient {
             .map_err(|error| JazzError::Query(error.to_string()))
     }
 
+    /// Keep `columns` of every row `query` matches offline: their whole
+    /// values are fetched now, and those of rows that join the query and
+    /// of later versions as they arrive. Persisted across restarts. Keeping
+    /// the same query and columns again returns the same id.
+    pub async fn keep_offline_query(
+        &self,
+        query: &crate::query::Query,
+        columns: &[&str],
+    ) -> Result<crate::db::KeepId> {
+        let db = self.db()?;
+        let prepared = db
+            .prepare_query(query)
+            .map_err(|error| JazzError::Query(error.to_string()))?;
+        db.keep_offline_query(&prepared, columns)
+            .await
+            .map_err(|error| JazzError::Query(error.to_string()))
+    }
+
+    /// Keep `columns` of one row offline ([`Self::keep_offline_query`] of
+    /// `table where id = object_id`).
+    pub async fn keep_offline(
+        &self,
+        table: &str,
+        object_id: ObjectId,
+        columns: &[&str],
+    ) -> Result<crate::db::KeepId> {
+        self.db()?
+            .keep_offline(table, RowUuid(*object_id.uuid()), columns)
+            .await
+            .map_err(|error| JazzError::Query(error.to_string()))
+    }
+
+    /// Stop keeping a query offline; what was fetched stays until its row
+    /// version goes.
+    pub async fn release_offline(&self, id: crate::db::KeepId) -> Result<()> {
+        self.db()?
+            .release_offline(id)
+            .await
+            .map_err(|error| JazzError::Query(error.to_string()))
+    }
+
+    /// How much of a kept query's values this replica holds, as a
+    /// download's progress; `None` when `id` is not kept.
+    pub async fn kept_progress(
+        &self,
+        id: crate::db::KeepId,
+    ) -> Result<Option<crate::db::TransferProgress>> {
+        self.db()?
+            .kept_progress(id)
+            .await
+            .map_err(|error| JazzError::Query(error.to_string()))
+    }
+
+    /// The queries kept offline on this replica.
+    pub async fn kept_offline(&self) -> Result<Vec<crate::db::Kept>> {
+        self.db()?
+            .kept_offline()
+            .await
+            .map_err(|error| JazzError::Query(error.to_string()))
+    }
+
     /// Why the database stopped the upstream link on its own, until a new
     /// link is admitted: [`crate::db::ErrorCode::AuthorityChanged`] when the
     /// server serves another history than this store (its store was

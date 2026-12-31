@@ -139,6 +139,8 @@ mod include_live;
 mod inherits_from_policies;
 #[path = "../inherits_from_refusals.rs"]
 mod inherits_from_refusals;
+#[path = "../keep_offline.rs"]
+mod keep_offline;
 #[path = "../kept_plans.rs"]
 mod kept_plans;
 #[path = "../large_value_answers.rs"]

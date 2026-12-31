@@ -2091,6 +2091,64 @@ impl WasmDb {
         Ok(())
     }
 
+    /// Keep `columns` of every row `query` (a postcard client query, as for
+    /// `subscribe`) matches offline. Resolves to the keep's id.
+    #[wasm_bindgen(js_name = keepOfflineQuery)]
+    pub fn keep_offline_query(
+        &self,
+        query: Vec<u8>,
+        columns: Vec<String>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        let future = self
+            .binding()?
+            .keep_offline_query(&query, columns)
+            .map_err(host_error)?;
+        Ok(host_promise(future, |id| JsValue::from_f64(id as f64)))
+    }
+
+    /// Keep `columns` of row `row` (its id's 16 bytes) offline. Resolves
+    /// to the keep's id.
+    #[wasm_bindgen(js_name = keepOffline)]
+    pub fn keep_offline(
+        &self,
+        table: String,
+        row: Vec<u8>,
+        columns: Vec<String>,
+    ) -> Result<js_sys::Promise, JsValue> {
+        let future = self
+            .binding()?
+            .keep_offline(table, &row, columns)
+            .map_err(host_error)?;
+        Ok(host_promise(future, |id| JsValue::from_f64(id as f64)))
+    }
+
+    /// Stop keeping `id` offline.
+    #[wasm_bindgen(js_name = releaseOffline)]
+    pub fn release_offline(&self, id: f64) -> Result<js_sys::Promise, JsValue> {
+        let future = self.binding()?.release_offline(id as i64);
+        Ok(host_promise(future, |()| JsValue::UNDEFINED))
+    }
+
+    /// How much of keep `id`'s values this replica holds:
+    /// `{ totalBytes, doneBytes, state }`, or `null` when it is not kept.
+    #[wasm_bindgen(js_name = keptProgress)]
+    pub fn kept_progress(&self, id: f64) -> Result<js_sys::Promise, JsValue> {
+        let future = self.binding()?.kept_progress(id as i64);
+        Ok(host_promise(future, |progress| {
+            to_json_value(&progress).unwrap_or(JsValue::NULL)
+        }))
+    }
+
+    /// What is kept offline: `[{ id, table, columns }]`.
+    #[wasm_bindgen(js_name = keptOffline)]
+    pub fn kept_offline(&self) -> Result<js_sys::Promise, JsValue> {
+        let future = self.binding()?.kept_offline();
+        Ok(host_promise(future, |kept| {
+            let kept: Vec<KeptJs> = kept.into_iter().map(KeptJs::from).collect();
+            to_json_value(&kept).unwrap_or(JsValue::NULL)
+        }))
+    }
+
     /// How much of `column` of row `row` (its id's 16 bytes) this replica
     /// holds: `{ totalBytes, doneBytes, state }`, or `null` for a value
     /// held inline.
@@ -2789,5 +2847,19 @@ mod tests {
                 "invalid updatedAtMs {invalid:?} must fail before a write"
             );
         }
+    }
+}
+
+/// One keep as JavaScript sees it.
+#[derive(serde::Serialize)]
+struct KeptJs {
+    id: i64,
+    table: String,
+    columns: Vec<String>,
+}
+
+impl From<(i64, String, Vec<String>)> for KeptJs {
+    fn from((id, table, columns): (i64, String, Vec<String>)) -> Self {
+        Self { id, table, columns }
     }
 }

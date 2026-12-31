@@ -2599,6 +2599,22 @@ fn foreground_command(
                     .expect("a transfer's progress serializes"),
             }
         }
+        // Keeps live in the persistent store: the foreground's is in memory,
+        // and what it fetched would go with it.
+        Request::KeepOffline { query, columns } => Response::KeptOffline {
+            id: block_on(client.authority.keep_offline_query(&query, columns)?)?,
+        },
+        Request::ReleaseOffline { id } => {
+            block_on(client.authority.release_offline(id))?;
+            Response::ReleasedOffline
+        }
+        Request::KeptProgress { id } => {
+            let progress = block_on(client.authority.kept_progress(id))?;
+            Response::Progress {
+                progress_json: serde_json::to_string(&progress)
+                    .expect("a transfer's progress serializes"),
+            }
+        }
         Request::PendingUploadRows { table } => {
             let mut rows = binding.pending_upload_rows(&table)?;
             // Each store resolves the app's name itself: a store opened

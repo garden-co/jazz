@@ -26,6 +26,31 @@ it("encodes the transfer commands and decodes their answers with the native rela
   ).toEqual({ type: "progress", progressJson: "{}" });
 });
 
+it("encodes the keep-offline commands and decodes their answers with the native relay's pinned bytes", () => {
+  const relay = loadRelay(null);
+  // Pinned beside keep_offline_commands_have_pinned_bytes_and_keep_in_the_persistent_store.
+  expect(
+    relay.encodeNativeForegroundCommand({
+      type: "keepOffline",
+      query: Uint8Array.of(7),
+      columns: ["c"],
+    }),
+  ).toEqual(Uint8Array.of(51, 1, 7, 1, 1, "c".charCodeAt(0)));
+  expect(relay.encodeNativeForegroundCommand({ type: "releaseOffline", id: 3 })).toEqual(
+    Uint8Array.of(52, 6),
+  );
+  expect(relay.encodeNativeForegroundCommand({ type: "keptProgress", id: 3 })).toEqual(
+    Uint8Array.of(53, 6),
+  );
+  expect(relay.decodeNativeForegroundResponse(Uint8Array.of(43, 6))).toEqual({
+    type: "keptOffline",
+    id: 3,
+  });
+  expect(relay.decodeNativeForegroundResponse(Uint8Array.of(44))).toEqual({
+    type: "releasedOffline",
+  });
+});
+
 type FixtureNativeRelay = {
   getAbiVersion(): number;
   execute(commandBase64: string): Promise<string>;
@@ -48,6 +73,9 @@ type NativeForegroundCommand =
   | { type: "transfers" }
   | { type: "drainTransfers" }
   | { type: "downloadProgress"; table: string; rowId: Uint8Array; column: string }
+  | { type: "keepOffline"; query: Uint8Array; columns: string[] }
+  | { type: "releaseOffline"; id: number }
+  | { type: "keptProgress"; id: number }
   | {
       type: "updateLargeValuesWithOptions";
       table: string;

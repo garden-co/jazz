@@ -381,6 +381,30 @@ const url = URL.createObjectURL(new Blob([new Uint8Array(row!.content)], { type:
 const head = await db.one(app.files.where({ id }).select({ content: { from: 0, to: 1_048_576 } }));
 ```
 
+#### Keeping files offline
+
+A local-first client downloads only the parts of a large value that reads need. To have whole
+files on the device ahead of time, for example a folder the user marks "available offline", keep
+the query that selects them:
+
+```ts
+const kept = await db.keepOffline(app.files.where({ folder: folderId }), ["content"]);
+
+const { doneBytes, totalBytes, state } = (await kept.progress())!;
+setOfflineBar(doneBytes / totalBytes); // state is "done" once everything is here
+
+// Later, when the user unmarks the folder:
+await kept.release();
+```
+
+Files in the query download while the client is online, and so do files added to the folder later
+and new versions of files already in it. The keep is saved on the device, so it survives a reload.
+Releasing it stops further downloads; what is already downloaded stays until its row changes.
+
+Browsers can clear a site's storage when the device runs low on space. If you keep files offline,
+ask the browser to keep your app's storage with `navigator.storage.persist()`. Jazz doesn't call it
+for you, because some browsers show the user a prompt.
+
 ## Transactions
 
 Use a transaction when several reads and writes must share one commit. Use a mergeable transaction

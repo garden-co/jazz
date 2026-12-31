@@ -17,6 +17,7 @@ import kotlinx.cinterop.ptr
 import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.value
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -214,6 +215,19 @@ public class CAbiNative private constructor(
     override fun unwatchDownload(watch: Long) {
         call("unwatchDownload", buildJsonObject { put("watch", watch) })
     }
+    override fun keepOffline(queryJson: String, columns: List<String>): String =
+        call(
+            "keepOffline",
+            buildJsonObject {
+                put("query", jazzJson.parseToJsonElement(queryJson))
+                put("columns", JsonArray(columns.map(::JsonPrimitive)))
+            },
+        )
+    override fun releaseOffline(id: Long) {
+        call("releaseOffline", buildJsonObject { put("id", id) })
+    }
+    override fun keptProgress(id: Long): String? = nullable(call("keptProgress", buildJsonObject { put("id", id) }))
+    override fun keptOffline(): String = call("keptOffline")
     override fun refresh() {
         call("refresh")
     }

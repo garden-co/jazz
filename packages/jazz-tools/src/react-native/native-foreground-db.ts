@@ -532,6 +532,43 @@ export class NativeForegroundDb {
   }
 
   /**
+   * Keep `columns` of the rows `query` matches on this device, fetched whole
+   * and kept current. The keep lives in the scope's persistent store, so it
+   * outlives this foreground. Returns its id, the same for an equal keep.
+   */
+  keepOfflineQuery(query: Uint8Array, columns: string[]): number {
+    const response = this.keepAnswer({ type: "keepOffline", query, columns });
+    if (response.type !== "keptOffline") throw keepOfflineUnsupported();
+    return response.id;
+  }
+
+  /** Stop keeping a keep current; what it fetched stays on the device. */
+  releaseOffline(id: number): void {
+    const response = this.keepAnswer({ type: "releaseOffline", id });
+    if (response.type !== "releasedOffline") throw keepOfflineUnsupported();
+  }
+
+  /** How much of what a keep covers this device holds; `null` for an unknown keep. */
+  keptProgress(id: number): TransferProgress | null {
+    const response = this.keepAnswer({ type: "keptProgress", id });
+    if (response.type !== "progress") throw keepOfflineUnsupported();
+    return JSON.parse(response.progressJson) as TransferProgress | null;
+  }
+
+  /** A keep-offline command's answer; an older native build cannot keep. */
+  private keepAnswer(command: ForegroundCommand): ForegroundResponse {
+    let response: ForegroundResponse;
+    try {
+      response = this.execute(command);
+    } catch (error) {
+      if (rejectsCommand(error) || isUnencodedCommand(error)) throw keepOfflineUnsupported();
+      throw error;
+    }
+    if (response.type === "operationError") throw foregroundOperationError(response);
+    return response;
+  }
+
+  /**
    * Ids of `table`'s rows with a write the server has neither accepted nor
    * refused yet: this foreground's and the ones its scope's store recovered
    * after a restart. `null` from an older native build without the command:
@@ -1528,6 +1565,10 @@ function formatTransactionId(bytes: Uint8Array<ArrayBufferLike>): string {
 }
 
 /** A `jazz-rn` command codec from before a command cannot encode it. */
+function keepOfflineUnsupported(): Error {
+  return new Error("this native build cannot keep values offline");
+}
+
 function isUnencodedCommand(error: unknown): boolean {
   return error instanceof Error && error.message === "Unsupported native foreground command";
 }

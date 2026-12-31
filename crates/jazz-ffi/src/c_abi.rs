@@ -373,6 +373,24 @@ pub unsafe extern "C" fn jazz_call(
                     &opts(false)?,
                 )?
             }
+            "keepOffline" => {
+                let columns = field("columns")?
+                    .as_array()
+                    .and_then(|columns| {
+                        columns
+                            .iter()
+                            .map(|c| c.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .ok_or_else(|| refused("args_json.columns must be an array of strings"))?;
+                core.keep_offline(&field("query")?.to_string(), columns)?
+            }
+            "releaseOffline" => {
+                core.release_offline(keep_id(field("id")?)?)?;
+                "null".into()
+            }
+            "keptProgress" => core.kept_progress(keep_id(field("id")?)?)?,
+            "keptOffline" => core.kept_offline()?,
             "uploadBegin" => {
                 // jazz-app-support streams outside transactions only: an upload
                 // that named one would escape it.
@@ -1105,4 +1123,11 @@ pub unsafe extern "C" fn jazz_generate_device_key(err: *mut *mut c_char) -> *mut
     guarded(err, ptr::null_mut(), |_| {
         Ok(into_c(crate::core::generate_device_key()?))
     })
+}
+
+/// A keep's id, as `keepOffline` answered it.
+fn keep_id(value: &Json) -> Result<i64, FfiError> {
+    value
+        .as_i64()
+        .ok_or_else(|| refused("args_json.id must be a keep's id (an integer)"))
 }

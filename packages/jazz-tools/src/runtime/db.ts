@@ -2694,6 +2694,16 @@ export interface ShutdownOptions {
  */
 export type DbPhase = "open" | "closing" | "closed";
 
+/** What {@link Db.keepOffline} keeps on this device. */
+export interface KeptOffline {
+  /** The keep's id, stable across reloads. */
+  readonly id: number;
+  /** How much of the kept values is on this device; `null` once released. */
+  progress(): Promise<TransferProgress | null>;
+  /** Stop keeping it. What was downloaded stays until its row version goes. */
+  release(): Promise<void>;
+}
+
 export class Db {
   private config: DbConfig;
   private readonly runtimeSource: AnyRuntimeSource;
@@ -3952,6 +3962,43 @@ export class Db {
     }
     this.syncStatusSnapshot = next;
     return next;
+  }
+
+  /**
+   * Keep the large `columns` (files, long text) of every row `query` matches
+   * on this device: their whole values download now, and so do those of rows
+   * that join the query later and of new versions, while online. The keep is
+   * persisted, so it outlives a reload; keeping the same query and columns
+   * again gives the same keep. Pass a query by id to keep one row.
+   *
+   * Browsers may still evict site data under storage pressure: apps that
+   * keep files offline should ask for persistent storage themselves.
+   *
+   * ```ts
+   * const kept = await db.keepOffline(app.files.where({ folder: folderId }), ["body"]);
+   * await navigator.storage.persist();
+   * const progress = await kept.progress(); // { doneBytes, totalBytes, state }
+   * await kept.release();
+   * ```
+   */
+  async keepOffline<T>(query: QueryBuilder<T>, columns: readonly string[]): Promise<KeptOffline> {
+    const client = this.getClient(query._schema);
+    const preparation = getOwnerPreparation(client);
+    if (preparation?.pending) await preparation.drain();
+    const builderJson = query._build();
+    const builtQuery = normalizeBuiltQuery(JSON.parse(builderJson));
+    const planningSchema = requireSchemaWithTable(query._schema, builtQuery.table);
+    const outputTable = resolveQueryOutputTable(planningSchema, builtQuery);
+    const prepared = prepareTransformRead(query, builtQuery, outputTable);
+    const id = await client.keepOffline(
+      translateQuery(builderJson, planningSchema, prepared.physical),
+      columns,
+    );
+    return {
+      id,
+      progress: () => client.keptProgress(id),
+      release: () => client.releaseOffline(id),
+    };
   }
 
   /**

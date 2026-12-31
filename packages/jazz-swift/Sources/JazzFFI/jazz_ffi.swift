@@ -503,6 +503,22 @@ fileprivate struct FfiConverterUInt64: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterInt64: FfiConverterPrimitive {
+    typealias FfiType = Int64
+    typealias SwiftType = Int64
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Int64 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: Int64, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterBool : FfiConverter {
     typealias FfiType = Int8
     typealias SwiftType = Bool
@@ -891,6 +907,25 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
     func insertAt(table: String, rowJson: String, tier: String) throws  -> String
     
     /**
+     * Keeps the large `columns` of every row the query (JSON, as for
+     * `all`) matches on this device: their whole values download now, and
+     * so do those of rows that join the query and of new versions.
+     * Persisted. `{"id": n}`, the same id for the same query and columns.
+     */
+    func keepOffline(queryJson: String, columns: [String]) throws  -> String
+    
+    /**
+     * What is kept offline, as JSON: `[{"id", "table", "columns"}]`.
+     */
+    func keptOffline() throws  -> String
+    
+    /**
+     * How much of keep `id`'s values is on this device as JSON:
+     * `{"totalBytes", "doneBytes", "state"}`, or `null` when not kept.
+     */
+    func keptProgress(id: Int64) throws  -> String
+    
+    /**
      * Links this device account to the user's account with the app's own
      * sign-in (`bearer`): the session becomes that user's. Returns the user
      * as JSON. Not supported on a session's handle: use
@@ -943,6 +978,12 @@ public protocol JazzHandleProtocol: AnyObject, Sendable {
      * Asks the token provider for a fresh token (reason `refresh`).
      */
     func refresh() throws 
+    
+    /**
+     * Stops keeping `id` offline; what was downloaded stays until its row
+     * version goes.
+     */
+    func releaseOffline(id: Int64) throws 
     
     /**
      * Brings back a deleted row, as it was or with `patch_json` (a whole
@@ -1531,6 +1572,49 @@ open func insertAt(table: String, rowJson: String, tier: String)throws  -> Strin
 }
     
     /**
+     * Keeps the large `columns` of every row the query (JSON, as for
+     * `all`) matches on this device: their whole values download now, and
+     * so do those of rows that join the query and of new versions.
+     * Persisted. `{"id": n}`, the same id for the same query and columns.
+     */
+open func keepOffline(queryJson: String, columns: [String])throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_keep_offline(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(queryJson),
+        FfiConverterSequenceString.lower(columns),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * What is kept offline, as JSON: `[{"id", "table", "columns"}]`.
+     */
+open func keptOffline()throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_kept_offline(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * How much of keep `id`'s values is on this device as JSON:
+     * `{"totalBytes", "doneBytes", "state"}`, or `null` when not kept.
+     */
+open func keptProgress(id: Int64)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_kept_progress(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(id),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Links this device account to the user's account with the app's own
      * sign-in (`bearer`): the session becomes that user's. Returns the user
      * as JSON. Not supported on a session's handle: use
@@ -1656,6 +1740,19 @@ open func refresh()throws   {try rustCallWithError(FfiConverterTypeJazzError_lif
         uniffiCallStatus in
     uniffi_jazz_ffi_fn_method_jazzhandle_refresh(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Stops keeping `id` offline; what was downloaded stays until its row
+     * version goes.
+     */
+open func releaseOffline(id: Int64)throws   {try rustCallWithError(FfiConverterTypeJazzError_lift) {
+        uniffiCallStatus in
+    uniffi_jazz_ffi_fn_method_jazzhandle_release_offline(
+            self.uniffiCloneHandle(),
+        FfiConverterInt64.lower(id),uniffiCallStatus
     )
 }
 }
@@ -5026,6 +5123,15 @@ private let initializationResult: InitializationResult = {
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_insert_at() != 7087) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_keep_offline() != 51565) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_kept_offline() != 61725) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_kept_progress() != 17000) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_link() != 51862) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -5051,6 +5157,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_refresh() != 40251) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_jazz_ffi_checksum_method_jazzhandle_release_offline() != 16241) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_jazz_ffi_checksum_method_jazzhandle_restore() != 374) {

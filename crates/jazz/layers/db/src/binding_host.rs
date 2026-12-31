@@ -2521,6 +2521,74 @@ impl<Driver: SqlConnection + Send> Binding<Driver> {
         }))
     }
 
+    /// See [`crate::db::Db::keep_offline_query`]; `query` is a postcard
+    /// client query, as for [`Self::subscribe`]. The keep's id.
+    pub fn keep_offline_query(
+        &self,
+        query: &[u8],
+        columns: Vec<String>,
+    ) -> HostResult<HostFuture<i64>> {
+        let prepared = self.db.prepare_client_query(query)?;
+        let db = self.db.clone();
+        let hooks = self.hooks.clone();
+        Ok(Box::pin(async move {
+            let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+            let id = db.keep_offline_query(&prepared, &columns).await?;
+            // Its read goes upstream, and its fetches start, on a tick.
+            hooks.schedule_tick();
+            Ok(id.0)
+        }))
+    }
+
+    /// See [`crate::db::Db::keep_offline`]; `row` is the row id's 16 bytes.
+    pub fn keep_offline(
+        &self,
+        table: String,
+        row: &[u8],
+        columns: Vec<String>,
+    ) -> HostResult<HostFuture<i64>> {
+        let row = row_uuid(row)?;
+        let db = self.db.clone();
+        let hooks = self.hooks.clone();
+        Ok(Box::pin(async move {
+            let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+            let id = db.keep_offline(&table, row, &columns).await?;
+            hooks.schedule_tick();
+            Ok(id.0)
+        }))
+    }
+
+    /// See [`crate::db::Db::release_offline`].
+    pub fn release_offline(&self, id: i64) -> HostFuture<()> {
+        let db = self.db.clone();
+        let hooks = self.hooks.clone();
+        Box::pin(async move {
+            db.release_offline(crate::db::KeepId(id)).await?;
+            hooks.schedule_tick();
+            Ok(())
+        })
+    }
+
+    /// See [`crate::db::Db::kept_progress`].
+    pub fn kept_progress(&self, id: i64) -> HostFuture<Option<crate::db::TransferProgress>> {
+        let db = self.db.clone();
+        Box::pin(async move { Ok(db.kept_progress(crate::db::KeepId(id)).await?) })
+    }
+
+    /// See [`crate::db::Db::kept_offline`]: each keep's id, table and
+    /// columns.
+    pub fn kept_offline(&self) -> HostFuture<Vec<(i64, String, Vec<String>)>> {
+        let db = self.db.clone();
+        Box::pin(async move {
+            Ok(db
+                .kept_offline()
+                .await?
+                .into_iter()
+                .map(|kept| (kept.id.0, kept.query.table, kept.columns))
+                .collect())
+        })
+    }
+
     /// See [`crate::db::Db::pending_upload_rows`].
     pub fn pending_upload_rows(&self, table: &str) -> HostResult<Vec<RowUuid>> {
         Ok(self.db.pending_upload_rows(table)?)

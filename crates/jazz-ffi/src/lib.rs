@@ -213,6 +213,32 @@ impl JazzHandle {
         self.core().surface(self.core().session_state())
     }
 
+    /// Keeps the large `columns` of every row the query (JSON, as for
+    /// `all`) matches on this device: their whole values download now, and
+    /// so do those of rows that join the query and of new versions.
+    /// Persisted. `{"id": n}`, the same id for the same query and columns.
+    pub fn keep_offline(&self, query_json: String, columns: Vec<String>) -> Result<String> {
+        self.core()
+            .surface(self.core().keep_offline(&query_json, columns))
+    }
+
+    /// Stops keeping `id` offline; what was downloaded stays until its row
+    /// version goes.
+    pub fn release_offline(&self, id: i64) -> Result<()> {
+        self.core().surface(self.core().release_offline(id))
+    }
+
+    /// How much of keep `id`'s values is on this device as JSON:
+    /// `{"totalBytes", "doneBytes", "state"}`, or `null` when not kept.
+    pub fn kept_progress(&self, id: i64) -> Result<String> {
+        self.core().surface(self.core().kept_progress(id))
+    }
+
+    /// What is kept offline, as JSON: `[{"id", "table", "columns"}]`.
+    pub fn kept_offline(&self) -> Result<String> {
+        self.core().surface(self.core().kept_offline())
+    }
+
     /// The connection's status as JSON: `{"link": ...}`.
     pub fn sync_status(&self) -> Result<String> {
         self.core().surface(self.core().sync_status())

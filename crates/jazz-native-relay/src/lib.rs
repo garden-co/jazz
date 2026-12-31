@@ -613,6 +613,28 @@ pub enum ForegroundDbCommandRequest {
         row_id: [u8; 16],
         column: String,
     },
+    /// Keep `columns` of the rows `query` (canonical postcard query bytes)
+    /// matches on this device, fetched whole and kept current (SPEC 19.12),
+    /// answered with [`ForegroundDbCommandResponse::KeptOffline`]. The keep
+    /// lives in the scope's persistent store, so it outlives the foreground
+    /// and the app. Append-only: an older native build answers it with an
+    /// error, and the host reports keeping offline unsupported.
+    KeepOffline {
+        query: Vec<u8>,
+        columns: Vec<String>,
+    },
+    /// Stop keeping a [`ForegroundDbCommandRequest::KeepOffline`] current,
+    /// answered with [`ForegroundDbCommandResponse::ReleasedOffline`]. What
+    /// was fetched stays. Append-only.
+    ReleaseOffline {
+        id: i64,
+    },
+    /// How much of what a keep covers the scope's store holds, answered with
+    /// [`ForegroundDbCommandResponse::Progress`] (`null` for an unknown
+    /// keep). Append-only.
+    KeptProgress {
+        id: i64,
+    },
 }
 
 /// One refusal of a scope's credential by its upstream. Every refusal gets a
@@ -888,6 +910,13 @@ pub enum ForegroundDbCommandResponse {
     Progress {
         progress_json: String,
     },
+    /// Answer to [`ForegroundDbCommandRequest::KeepOffline`]: the keep's id,
+    /// the same for an equal keep made before.
+    KeptOffline {
+        id: i64,
+    },
+    /// Answer to [`ForegroundDbCommandRequest::ReleaseOffline`].
+    ReleasedOffline,
 }
 
 /// One already-materialized subscription event.  The byte payload deliberately

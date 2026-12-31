@@ -375,7 +375,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// The stored cell of `column` in the row visible to `identity`, with
     /// its column. Errors when the row is not visible.
-    async fn physical_cell(
+    pub(super) async fn physical_cell(
         &self,
         cell: &PreparedCell,
         identity: Option<Principal>,

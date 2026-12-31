@@ -414,6 +414,10 @@ type NativeDb = {
     column: string,
   ): number | null | Promise<number | null>;
   unwatchDownload?(id: number): void;
+  /** Keep `columns` of every row the postcard query matches offline; the keep's id. */
+  keepOfflineQuery?(query: NativeQueryInput, columns: string[]): number | Promise<number>;
+  releaseOffline?(id: number): void | Promise<void>;
+  keptProgress?(id: number): TransferProgress | null | Promise<TransferProgress | null>;
   /** Ids of `table`'s rows with an undecided write; `null` when the host cannot tell. */
   pendingUploadRows?(table: string): string[] | null;
   /**
@@ -2337,6 +2341,30 @@ export class NativeRuntimeAdapter implements Runtime {
       stopped = true;
       unwatch();
     };
+  }
+
+  /** Keep `columns` of every row a query matches offline; see {@link Runtime}. */
+  async keepOffline(queryJson: string, columns: string[]): Promise<number> {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.keepOffline(queryJson, columns);
+    const db = this.db;
+    if (this.closed || !db?.keepOfflineQuery) {
+      throw new Error("this runtime cannot keep values offline");
+    }
+    return Number(await db.keepOfflineQuery(nativeQueryInput(queryJson, this.schema), columns));
+  }
+
+  /** Stop keeping `id` offline; see {@link Runtime}. */
+  async releaseOffline(id: number): Promise<void> {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.releaseOffline(id);
+    if (this.closed) return;
+    await this.db?.releaseOffline?.(id);
+  }
+
+  /** How much of keep `id`'s values this replica holds; see {@link Runtime}. */
+  async keptProgress(id: number): Promise<TransferProgress | null> {
+    if (this !== this.ownerRuntime) return this.ownerRuntime.keptProgress(id);
+    if (this.closed) return null;
+    return (await this.db?.keptProgress?.(id)) ?? null;
   }
 
   /** Ids of `table`'s rows with a write the server has not decided yet; see {@link Runtime}. */
