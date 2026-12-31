@@ -509,7 +509,14 @@ public class Jazz internal constructor(
 
         private suspend fun <T> run(block: () -> T): T = lock.withLock {
             if (ended) throw JazzException.Closed()
-            io(block)
+            try {
+                io(block)
+            } catch (e: JazzException.StillQueued) {
+                // The write is only staged here, not queued for the server: a
+                // cancelled caller gets its cancellation, which rolls it back.
+                currentCoroutineContext().ensureActive()
+                throw e
+            }
         }
 
         /** Commits or rolls back: even once the app is closed, so a rollback after [close] still reaches the native core. */

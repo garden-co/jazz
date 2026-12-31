@@ -1309,6 +1309,264 @@ fn c_a_timeout_fires_on_time() {
     app.free();
 }
 
+/// A read of `shows` inside `tx` that only the server can answer.
+fn remote_read_in(tx: &Value) -> Value {
+    json!({ "query": { "table": "shows" }, "tier": "remote", "tx": tx })
+}
+
+/// Alice stages a show in a transaction while offline, and cancels each kind
+/// of read inside it: each ends at once, as outside one. A read leaves
+/// nothing behind, so the transaction still commits just what she staged.
+///
+/// ```text
+/// alice ──txBegin──insert──► read (remote) ──✗── server (offline)
+///                              ▲
+///                            cancel ──► "interrupted" ──► txCommit (local)
+/// ```
+#[test]
+fn c_cancel_ends_each_wait_inside_a_transaction() {
+    let app = device(&unreachable());
+    let chief = app.call("account", json!({})).unwrap();
+    let chief = chief.as_str().unwrap();
+    for (serializable, committed) in [(true, 1), (false, 2)] {
+        let tx = app
+            .call("txBegin", json!({ "serializable": serializable }))
+            .unwrap()["tx"]
+            .clone();
+        app.call(
+            "insert",
+            json!({ "table": "shows", "row": parse(&show(chief)), "tx": tx }),
+        )
+        .unwrap();
+        for method in ["all", "one"] {
+            let read = cancelled(app, method, remote_read_in(&tx));
+            interrupted(&read, "cancelled", false);
+        }
+        let mut relational = remote_read_in(&tx);
+        relational["query"]["includeDeleted"] = json!(true);
+        let read = cancelled(app, "all", relational);
+        interrupted(&read, "cancelled", false);
+        app.call("txCommit", json!({ "tx": tx, "tier": "local" }))
+            .unwrap();
+        let rows = app
+            .call("all", json!({ "query": { "table": "shows" } }))
+            .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), committed, "{rows}");
+    }
+    app.spawn("close", json!({}))
+        .within(PROMPT, "close")
+        .unwrap();
+    app.free();
+}
+
+/// Alice's reads inside one transaction each end at their own limit while
+/// she is offline: the second, with a fresh limit, isn't cut short by the
+/// first's. Reads leave nothing behind, so calls after them, with a limit or
+/// none, still work.
+#[test]
+fn c_a_timeout_fires_on_time_inside_a_transaction() {
+    let app = device(&unreachable());
+    let chief = app.call("account", json!({})).unwrap();
+    let chief = chief.as_str().unwrap();
+    let tx = app
+        .call("txBegin", json!({ "serializable": false }))
+        .unwrap()["tx"]
+        .clone();
+    for _ in 0..2 {
+        let started = Instant::now();
+        let call = call_begin(app, json!({ "timeoutMs": 300 }));
+        let mut args = remote_read_in(&tx);
+        args["call"] = call.clone();
+        let read = app.spawn("all", args).within(PROMPT, "all");
+        let took = started.elapsed();
+        interrupted(&read.expect_err("all"), "timeout", false);
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_millis(400),
+            "took {took:?}"
+        );
+        app.call("callEnd", json!({ "call": call })).unwrap();
+    }
+    let call = call_begin(app, json!({ "timeoutMs": 60_000 }));
+    app.call(
+        "insert",
+        json!({ "table": "shows", "row": parse(&show(chief)), "tx": tx, "call": call }),
+    )
+    .unwrap();
+    let local = json!({ "query": { "table": "shows" }, "tier": "local", "tx": tx });
+    let rows = app.call("all", local).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    app.call(
+        "txCommit",
+        json!({ "tx": tx, "tier": "local", "call": call }),
+    )
+    .unwrap();
+    app.call("callEnd", json!({ "call": call })).unwrap();
+    app.spawn("close", json!({}))
+        .within(PROMPT, "close")
+        .unwrap();
+    app.free();
+}
+
+/// A cancel inside Alice's transaction ends its own call only: not the read
+/// beside it without a control, nor, when what she cancels is the control
+/// the transaction was begun with, any call made in it since. That read ends
+/// when she closes the app.
+///
+/// This checks that the controls are isolated, not a supported use: a host
+/// uses a transaction from one thread at a time (see `jazz_ffi.h`). Two calls
+/// at once are the only way to see one's cancel miss the other.
+#[test]
+fn c_a_cancel_inside_a_transaction_ends_its_own_call_only() {
+    let app = device(&unreachable());
+    let begun = call_begin(app, json!({}));
+    let tx = app
+        .call("txBegin", json!({ "serializable": false, "call": begun }))
+        .unwrap()["tx"]
+        .clone();
+    let beside = app.spawn("all", remote_read_in(&tx));
+    let read = cancelled(app, "all", remote_read_in(&tx));
+    interrupted(&read, "cancelled", false);
+    app.call("cancel", json!({ "call": begun })).unwrap();
+    beside.still_running("the read beside it");
+    let read = cancelled(app, "all", remote_read_in(&tx));
+    interrupted(&read, "cancelled", false);
+    app.spawn("close", json!({}))
+        .within(PROMPT, "close")
+        .unwrap();
+    beside.within(PROMPT, "all").expect_err("all");
+    app.free();
+}
+
+/// How a test cuts a call short.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    Limit,
+    Cancel,
+}
+
+/// Alice's `method` renames a show in a serializable transaction (`restore`
+/// after deleting it there): it stages its write, then reads the row back,
+/// which waits for a server that answers late. Cut short there, it must say
+/// `queued`: the write is staged, so it applies if she commits, and is gone
+/// if she rolls back, as the header asks of her.
+///
+/// ```text
+/// alice ──upsert / restore──► staged ──read back──► server (1.5 s late)
+///                                         ▲
+///                            limit / cancel ──► "interrupted", queued
+///   ──txCommit──► the new name          ──txRollback──► the old name
+/// ```
+fn a_staged_write_cut_short_is_queued(method: &'static str) {
+    let app = App::start();
+    let alice = app.open(json!({ "bearer": true }), Host::new("token-alice"));
+    let chief = alice.call("account", json!({})).unwrap();
+    let row = parse(&show(chief.as_str().unwrap()));
+    let mut renamed = row.clone();
+    renamed["name"] = json!("Autumn Gala");
+    let slow_uplink = app.relay().upload_delay();
+    for (cut, commits) in [
+        (Cut::Limit, true),
+        (Cut::Limit, false),
+        (Cut::Cancel, true),
+        (Cut::Cancel, false),
+    ] {
+        let case = format!("{method}, {cut:?}, commits: {commits}");
+        let made = json!({ "table": "shows", "row": row, "tier": "global" });
+        let id = alice.call("insert", made).unwrap()["id"].clone();
+        let tx = alice.call("txBegin", json!({})).unwrap()["tx"].clone();
+        let mut args = json!({ "table": "shows", "id": id, "tx": tx });
+        if method == "restore" {
+            alice.call("delete", args.clone()).unwrap();
+            args["patch"] = renamed.clone();
+        } else {
+            args["row"] = renamed.clone();
+        }
+        slow_uplink(Duration::from_millis(1_500));
+        let (error, reason) = match cut {
+            Cut::Limit => {
+                let call = call_begin(alice, json!({ "timeoutMs": 300 }));
+                args["call"] = call.clone();
+                let written = alice.spawn(method, args).within(PROMPT, &case);
+                alice.call("callEnd", json!({ "call": call })).unwrap();
+                (written.expect_err(&case), "timeout")
+            }
+            Cut::Cancel => (cancelled(alice, method, args), "cancelled"),
+        };
+        slow_uplink(Duration::ZERO);
+        interrupted(&error, reason, true);
+        let (end, args) = if commits {
+            ("txCommit", json!({ "tx": tx, "tier": "global" }))
+        } else {
+            ("txRollback", json!({ "tx": tx }))
+        };
+        alice.spawn(end, args).within(PROMPT, &case).expect(&case);
+        let query = json!({ "table": "shows",
+            "where": [{ "column": "id", "op": "eq", "value": id }] });
+        let shows = alice
+            .spawn("one", json!({ "query": query, "tier": "remote" }))
+            .within(PROMPT, &case)
+            .unwrap();
+        let name = if commits { &renamed } else { &row }["name"].clone();
+        assert_eq!(shows["name"], name, "{case}: {shows}");
+    }
+    alice
+        .spawn("close", json!({}))
+        .within(PROMPT, "close")
+        .unwrap();
+    alice.free();
+}
+
+#[test]
+fn c_an_upsert_cut_short_in_a_transaction_is_queued() {
+    a_staged_write_cut_short_is_queued("upsert");
+}
+
+#[test]
+fn c_a_restore_cut_short_in_a_transaction_is_queued() {
+    a_staged_write_cut_short_is_queued("restore");
+}
+
+/// Alice's read in a serializable transaction leaves nothing behind when it
+/// is cut short: her phone then adds a show it would have listed, and the
+/// commit is not refused for it. Read to the end, the same read makes the
+/// commit a conflict.
+#[test]
+fn c_a_read_cut_short_in_a_transaction_leaves_nothing_behind() {
+    let app = App::start();
+    let open = || app.open(json!({ "bearer": true }), Host::new("token-alice"));
+    let (laptop, phone) = (open(), open());
+    let chief = laptop.call("account", json!({})).unwrap();
+    let row = parse(&show(chief.as_str().unwrap()));
+    let slow_uplink = app.relay().upload_delay();
+    for cut_short in [true, false] {
+        let tx = laptop.call("txBegin", json!({})).unwrap()["tx"].clone();
+        if cut_short {
+            slow_uplink(Duration::from_millis(1_500));
+            let read = cancelled(laptop, "all", remote_read_in(&tx));
+            interrupted(&read, "cancelled", false);
+            slow_uplink(Duration::ZERO);
+        } else {
+            laptop.call("all", remote_read_in(&tx)).unwrap();
+        }
+        let added = json!({ "table": "shows", "row": row, "tier": "global" });
+        phone.call("insert", added).unwrap();
+        let staged = json!({ "table": "shows", "row": row, "tx": tx });
+        laptop.call("insert", staged).unwrap();
+        let committed = laptop
+            .spawn("txCommit", json!({ "tx": tx, "tier": "global" }))
+            .within(PROMPT, "txCommit");
+        let expected = if cut_short { "ok" } else { "conflict" };
+        assert_eq!(kind(&committed), expected, "{committed:?}");
+    }
+    for handle in [laptop, phone] {
+        handle
+            .spawn("close", json!({}))
+            .within(PROMPT, "close")
+            .unwrap();
+        handle.free();
+    }
+}
+
 /// A refusal that arrives after its call was cancelled is still reported:
 /// the next waitForSync reports it.
 #[test]

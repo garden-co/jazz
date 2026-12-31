@@ -3262,6 +3262,25 @@ export class Db {
     this.assertOpen();
   }
 
+  /**
+   * {@link ensureReady} for a live query opened before a graceful shutdown.
+   * Reads and writes fail while that shutdown drains; the query waits for its
+   * outcome instead: a failed drain leaves the Db open, and the query starts.
+   */
+  private async ensureReadyToSubscribe(
+    requirement: ConnectionRequirement,
+    signal: AbortSignal,
+  ): Promise<void> {
+    for (;;) {
+      try {
+        return await this.ensureReady(requirement, signal);
+      } catch (error) {
+        if (!(error instanceof DbClosedError) || error.phase !== "draining") throw error;
+        await this.gracefulDrain?.done.catch(() => undefined);
+      }
+    }
+  }
+
   /** `result`, a write's handle, waits for this Db to be ready (see `setWriteWaitReadiness`). */
   private readied<T>(result: T): T {
     if (!(result instanceof WriteHandle)) return result;
@@ -5398,7 +5417,7 @@ export class Db {
         // Native initial snapshots may arrive synchronously. Defer the next
         // generation to avoid recursive installation as new inputs are found.
         queueMicrotask(() => {
-          if (!this.stopping) startNativeSubscription(replacement);
+          if (this.phase === "open") startNativeSubscription(replacement);
         });
       }
     };
@@ -5497,7 +5516,7 @@ export class Db {
     };
     const ready = initialReadiness
       ?.then(() => {
-        if (unsubscribed || terminalized || activeSubscription === null || this.stopping) {
+        if (unsubscribed || terminalized || activeSubscription === null || this.phase !== "open") {
           return;
         }
         deliveryReady = true;
@@ -5507,7 +5526,7 @@ export class Db {
         }
       })
       .catch((error: unknown) => {
-        if (unsubscribed || terminalized || activeSubscription === null || this.stopping) {
+        if (unsubscribed || terminalized || activeSubscription === null || this.phase !== "open") {
           return;
         }
         // Admission failed after native registration. Terminalize the same
@@ -5532,13 +5551,13 @@ export class Db {
     // Wait for catalogue identities and held keys before opening a live query.
     const encryptionReady = this.#encryptionReadiness(wasmQuery);
     const connectionReady = this.connection.shouldDeferSubscriptionStart(requirement)
-      ? this.ensureReady(requirement, readyAbort.signal)
+      ? this.ensureReadyToSubscribe(requirement, readyAbort.signal)
       : undefined;
     if (connectionReady || encryptionReady) {
       void Promise.all([connectionReady, encryptionReady])
         .then(() => startNativeSubscription(initialSubscription))
         .catch((error: unknown) => {
-          if (unsubscribed || readyAbort.signal.aborted || this.stopping) return;
+          if (unsubscribed || readyAbort.signal.aborted || this.phase !== "open") return;
           terminalizeSubscription(initialSubscription, error);
         });
     } else {

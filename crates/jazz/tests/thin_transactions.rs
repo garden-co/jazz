@@ -87,7 +87,7 @@ fn authority() -> Binding {
         author: AuthorSubject::SYSTEM,
     };
     let db = block_on(Db::open_history_complete(DbConfig::new(schema(), identity))).unwrap();
-    jazz::db::block_on(Binding::new(db, identity, true))
+    jazz::db::block_on(Binding::new(db, identity, true)).unwrap()
 }
 
 /// The session's client in its backend: in memory, linked to the core as
@@ -125,7 +125,7 @@ impl Session {
             author: own,
         };
         let db = block_on(Db::open(DbConfig::new(client_schema, identity))).unwrap();
-        let client = jazz::db::block_on(Binding::new(db, identity, false));
+        let client = jazz::db::block_on(Binding::new(db, identity, false)).unwrap();
         let upstream = client.connect_upstream();
         let subscriber = core
             .accept_subscriber(session_user(), Default::default())
@@ -1231,7 +1231,7 @@ fn a_trusted_sessions_writes_are_the_backends_own() {
         author: AuthorSubject::SYSTEM,
     };
     let db = block_on(Db::open(DbConfig::new(schema(), identity))).unwrap();
-    let client = jazz::db::block_on(Binding::new(db, identity, true));
+    let client = jazz::db::block_on(Binding::new(db, identity, true)).unwrap();
     let upstream = client.connect_upstream();
     let subscriber = core
         .accept_subscriber(AuthorSubject::SYSTEM, Default::default())

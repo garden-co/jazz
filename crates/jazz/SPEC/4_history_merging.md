@@ -699,8 +699,11 @@ upstream: the write counts as built
 on the newest version of the row the relay holds accepted upstream, so it may
 be flagged over a version its writer saw but never the other way round. A
 base on a commit the relay rejected or never received rejects the write there
-(`predecessor_rejected`); a `Commit` of another node than the relay's or the
-sender's is refused.
+(`predecessor_rejected`). A `Commit` of another session's node that never
+reached the relay (its store came back without it) may still come: that
+session sends its unanswered commits again once it connects. So the relay holds
+the commit built on it, and what its session sent after it (§8.2.1), for up to
+5 seconds, once per node the session names, and then refuses it (`predecessor_rejected`).
 
 Core resolves each base before it applies the commit: `Seq(S)` is the
 accepted version at `S` (not checked against the row's history: a seq the

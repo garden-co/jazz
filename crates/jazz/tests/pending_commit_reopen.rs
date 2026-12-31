@@ -275,7 +275,7 @@ fn an_update_that_changes_nothing_records_no_upload() {
     };
     let (inserted, unchanged) = {
         let client = open_file(&path);
-        jazz::db::block_on(client.become_replica());
+        jazz::db::block_on(client.become_replica()).unwrap();
         let inserted = block_on(client.insert(
             "docs",
             doc("kept"),

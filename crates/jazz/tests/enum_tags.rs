@@ -1054,7 +1054,7 @@ fn a_client_tags_its_variants_before_it_ever_syncs() {
     let dir = tempfile::tempdir().unwrap();
     let client_path = dir.path().join("client.sqlite");
     let client = open_at(v1(), 1, &client_path);
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     insert(&client, 1, "done");
     insert(&client, 2, "todo");
     insert(&client, 3, "doing");
@@ -1596,7 +1596,7 @@ fn a_peer_on_another_variant_order_is_refused_until_deployed() {
         1,
         &dir.path().join("client.sqlite"),
     );
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     let _link = link(&client, &server);
     let q = client.prepare_query(&Query::from("tasks")).unwrap();
     let _sub = block_on(client.subscribe(&q, ReadOpts::default())).unwrap();

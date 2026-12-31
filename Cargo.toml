@@ -91,7 +91,15 @@ divan = { package = "codspeed-divan-compat", version = "5.0.1" }
 [profile.dev]
 debug = "line-tables-only"
 
+# Third-party crates, lightly optimized in dev and test builds. Unoptimized,
+# they (bundled SQLite included: cc-rs follows this opt-level) took 20-32% of
+# the Rust tests' CPU time. Measured on one 8 vCPU CI runner, compiling after a
+# jazz-db change plus running the tests: 47 s less for the workspace suite and
+# 44 s less for the limits suite, of about 6 minutes each. "*" leaves out
+# workspace members, so Jazz's own code stays unoptimized and quick to rebuild.
+# The named packages below override it.
 [profile.dev.package."*"]
+opt-level = 1
 debug = false
 
 # The browser SQLite is C built by sqlite-wasm-rs. At -O0 its VDBE loop

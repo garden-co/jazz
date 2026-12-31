@@ -1359,7 +1359,7 @@ fn connect_authority_unreported(
     )))
     .unwrap();
     jazz::db::block_on(db.set_authority()).unwrap();
-    let server = block_on(Binding::new(db, root, true));
+    let server = block_on(Binding::new(db, root, true)).unwrap();
     let link = Rc::new(block_on(server.accept_subscriber(author, Default::default())).unwrap());
     let wire = relay.wire().unwrap();
     let (reported, reporting) = (link.clone(), relay.clone());
