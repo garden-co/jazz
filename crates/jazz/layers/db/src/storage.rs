@@ -798,12 +798,19 @@ pub mod managed_emulation {
     #[cfg(test)]
     mod suspending_tests {
         use super::*;
+        use crate::catalogue::CatalogueChange;
         use crate::db::{Db, DbConfig, DbIdentity};
         use crate::ids::{AuthorSubject, NodeUuid};
+        use crate::protocol::{LensOp, MigrationLens, TableLens};
+        use crate::records::Value as Cell;
         use crate::schema::JazzSchema;
         use crate::storage::{Storage, TransactionBody};
         use futures::{executor::block_on, poll};
-        use jazz_model::model::public_schema::{SchemaBuilder, TableSchemaBuilder};
+        use jazz_model::model::public_schema::{
+            ColumnType, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder,
+            Value as PublicValue,
+        };
+        use std::rc::Rc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::task::Poll;
 
@@ -896,9 +903,13 @@ pub mod managed_emulation {
         }
 
         fn storage() -> Storage<AsyncConnection> {
+            storage_on(&EmulatedObjectSql::open_in_memory().unwrap())
+        }
+
+        fn storage_on(sql: &EmulatedObjectSql) -> Storage<AsyncConnection> {
             Storage::from_connection(
                 AsyncSql {
-                    sql: EmulatedObjectSql::open_in_memory().unwrap(),
+                    sql: sql.clone(),
                     active: Arc::default(),
                     depth: 0,
                 }
@@ -923,6 +934,250 @@ pub mod managed_emulation {
             )
             .await
             .unwrap()
+        }
+
+        /// A lineage that renames a column, adds one, and adds enum
+        /// variants, with the lens into each version but the first. Every
+        /// version's own policies let rows be read as `read` says.
+        fn lineage(read: &PolicyExpr) -> Vec<(JazzSchema, Vec<MigrationLens>)> {
+            let states = |names: &[&str]| ColumnType::Enum {
+                variants: names.iter().map(|name| (*name).to_owned()).collect(),
+            };
+            let table = |title: &str, state: &[&str]| {
+                TableSchemaBuilder::new("notes")
+                    .column(title, ColumnType::Text)
+                    .column("state", states(state))
+                    .policies(TablePolicies::new().with_select(read.clone()))
+            };
+            let kind = |table: TableSchemaBuilder| {
+                table.column_with_default(
+                    "kind",
+                    states(&["plain", "rich"]),
+                    PublicValue::Text("plain".to_owned()),
+                )
+            };
+            let steps = [
+                (table("title", &["open", "done"]), vec![]),
+                (
+                    table("name", &["open", "done"]),
+                    vec![LensOp::RenameColumn {
+                        from: "title".to_owned(),
+                        to: "name".to_owned(),
+                    }],
+                ),
+                (
+                    kind(table("name", &["open", "done"])),
+                    vec![LensOp::AddColumn {
+                        column: "kind".to_owned(),
+                        default: Cell::String("plain".to_owned()),
+                    }],
+                ),
+                (kind(table("name", &["open", "blocked", "done"])), vec![]),
+            ];
+            let mut before = None;
+            steps
+                .into_iter()
+                .map(|(table, ops)| {
+                    let schema =
+                        JazzSchema::new(&SchemaBuilder::new().table(table).build()).unwrap();
+                    let version = schema.version_id();
+                    let lens = before.replace(version).map(|source| {
+                        let table = TableLens {
+                            source_table: "notes".to_owned(),
+                            target_table: "notes".to_owned(),
+                            ops,
+                        };
+                        MigrationLens::new(source, version, vec![table]).unwrap()
+                    });
+                    (schema, lens.into_iter().collect())
+                })
+                .collect()
+        }
+
+        async fn open_on(sql: &EmulatedObjectSql, schema: &JazzSchema) -> Db<AsyncConnection> {
+            let identity = DbIdentity {
+                author: AuthorSubject::SYSTEM,
+                node: NodeUuid::from_bytes([1; 16]),
+            };
+            let config = DbConfig::new(schema.clone(), identity);
+            Db::open_storage(config, storage_on(sql)).await.unwrap()
+        }
+
+        type Compiled = Vec<(crate::ids::SchemaVersionId, Rc<crate::values::Schema>)>;
+
+        /// Compiling any version now gives what `published` holds.
+        fn assert_compiles_as(db: &Db<AsyncConnection>, published: &Compiled, when: &str) {
+            db.forget_compiled();
+            for (version, eager) in published {
+                let late = db.governed_schema(*version).expect(when);
+                assert_eq!(format!("{late:?}"), format!("{eager:?}"), "{when}");
+            }
+        }
+
+        /// A server asks for a session's version while a deploy is
+        /// suspended partway through admitting another. At every point the
+        /// deploy suspends, each published version compiles as it would
+        /// have when it was published, and the new one is not served. That
+        /// holds whether the deploy then succeeds, fails or is dropped, and
+        /// a version compiled meanwhile stays right afterwards.
+        ///
+        /// White-box on purpose: compiling late from the store's own,
+        /// half-changed names reads wrongly only at some of these points.
+        ///
+        /// ```text
+        /// publish v1, v2 ──► deploy v3, v4: step │ step │ ... │ done or undone
+        ///                                        └ v1, v2? as published; v3, v4? none
+        /// ```
+        #[test]
+        fn a_version_compiled_while_a_deploy_is_suspended_is_the_published_one() {
+            #[derive(Clone, Copy, PartialEq)]
+            enum End {
+                Succeeds,
+                Fails,
+                /// After it suspended this many times.
+                Dropped(usize),
+            }
+            block_on(async {
+                let mut ends = std::collections::VecDeque::from([End::Fails, End::Succeeds]);
+                while let Some(end) = ends.pop_front() {
+                    let versions = lineage(&PolicyExpr::True);
+                    let sql = EmulatedObjectSql::open_in_memory().unwrap();
+                    let db = open_on(&sql, &versions[0].0).await;
+                    let (second, lenses) = versions[1].clone();
+                    db.admit_schema_with_lenses(second, &lenses).await.unwrap();
+                    let published = db.compiled_at_once();
+                    assert_eq!(published.len(), 2);
+
+                    let change = CatalogueChange {
+                        admit: versions[2..].to_vec(),
+                        ..Default::default()
+                    };
+                    let mut deploy =
+                        Box::pin(
+                            db.apply_catalogue_checked(change, &[], async |_| match end {
+                                End::Fails => Err(crate::options::Error::new(
+                                    crate::options::ErrorCode::Schema,
+                                    "the host refuses it",
+                                )),
+                                _ => Ok(()),
+                            }),
+                        );
+                    let mut suspended = 0;
+                    let result = loop {
+                        if let Poll::Ready(result) = poll!(&mut deploy) {
+                            break Some(result);
+                        }
+                        suspended += 1;
+                        assert_compiles_as(&db, &published, "during the deploy");
+                        for (version, _) in &versions[2..] {
+                            assert!(db.governed_schema(version.version_id()).is_none());
+                        }
+                        if end == End::Dropped(suspended) {
+                            break None;
+                        }
+                    };
+                    drop(deploy);
+                    match end {
+                        End::Succeeds => {
+                            result.unwrap().unwrap();
+                            assert!(suspended > 10, "suspended {suspended} times");
+                            ends.extend((1..=suspended).map(End::Dropped));
+                            let published = db.compiled_at_once();
+                            assert_eq!(published.len(), 4);
+                            assert_compiles_as(&db, &published, "after the deploy");
+                        }
+                        End::Fails => {
+                            assert!(result.unwrap().is_err());
+                            // Those compiled during the deploy, then anew.
+                            for (version, eager) in &published {
+                                let kept = db.governed_schema(*version).unwrap();
+                                assert_eq!(format!("{kept:?}"), format!("{eager:?}"));
+                            }
+                            assert_compiles_as(&db, &published, "after the failed deploy");
+                        }
+                        End::Dropped(_) => {
+                            assert_compiles_as(&db, &published, "after the dropped deploy");
+                        }
+                    }
+                }
+            });
+        }
+
+        /// Every version of a history compiles late to what compiling them
+        /// all at once gives, under the permissions current by then: after
+        /// each admission, after bundles with other permissions are
+        /// published, and after a restart under changed permissions.
+        ///
+        /// ```text
+        /// open v1, reads allowed ──► admit v2..v4 ──► publish a bundle, reads denied
+        ///   restart on v1, reads denied ──► every version now denies reads
+        /// ```
+        #[test]
+        fn a_version_compiled_late_has_the_permissions_of_one_compiled_at_once() {
+            block_on(async {
+                let sql = EmulatedObjectSql::open_in_memory().unwrap();
+                let open = lineage(&PolicyExpr::True);
+                let closed = lineage(&PolicyExpr::False);
+                let db = open_on(&sql, &open[0].0).await;
+                for (at, (schema, lenses)) in open.iter().enumerate().skip(1) {
+                    db.admit_schema_with_lenses(schema.clone(), lenses)
+                        .await
+                        .unwrap();
+                    let published = db.compiled_at_once();
+                    assert_eq!(published.len(), at + 1);
+                    assert_compiles_as(&db, &published, "after an admission");
+                }
+                let allowed = db.compiled_at_once();
+                db.publish_bundle(closed[0].0.public_schema())
+                    .await
+                    .unwrap();
+                assert_compiles_as(&db, &allowed, "after a bundle was published");
+                assert_compiles_as(&db, &db.compiled_at_once(), "beside a bundle");
+                drop(db);
+
+                let db = open_on(&sql, &closed[0].0).await;
+                let denied = db.compiled_at_once();
+                assert_eq!(denied.len(), allowed.len());
+                assert_compiles_as(&db, &denied, "after a restart");
+                for (version, before) in &allowed {
+                    let after = db.governed_schema(*version).unwrap();
+                    let read = |schema: &crate::values::Schema| {
+                        format!("{:?}", schema.table("notes").unwrap().policies)
+                    };
+                    assert_ne!(read(&after), read(before), "the restart's permissions");
+                }
+            });
+        }
+
+        /// After a restart nothing is compiled until a session asks, and
+        /// any number of sessions on a version share one compiled schema.
+        ///
+        /// White-box on purpose: sharing changes no result, only its cost.
+        #[test]
+        fn sessions_on_a_version_share_one_compiled_schema() {
+            block_on(async {
+                let sql = EmulatedObjectSql::open_in_memory().unwrap();
+                let versions = lineage(&PolicyExpr::True);
+                let db = open_on(&sql, &versions[0].0).await;
+                for (schema, lenses) in &versions[1..] {
+                    db.admit_schema_with_lenses(schema.clone(), lenses)
+                        .await
+                        .unwrap();
+                }
+                drop(db);
+                let db = open_on(&sql, &versions[0].0).await;
+                assert_eq!(db.forget_compiled(), 0, "opening compiles none");
+                for (schema, _) in &versions[..2] {
+                    let version = schema.version_id();
+                    let first = db.governed_schema(version).unwrap();
+                    for _ in 0..50 {
+                        assert!(Rc::ptr_eq(&first, &db.governed_schema(version).unwrap()));
+                        let pinned = db.pinned_view(version, None).await.unwrap().unwrap();
+                        assert!(pinned.governed_schema(version).is_some());
+                    }
+                }
+                assert_eq!(db.forget_compiled(), 2, "only the versions asked for");
+            });
         }
 
         /// Alice's cached host read must select the current handle on each side of a
