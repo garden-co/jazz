@@ -609,7 +609,11 @@ Reference counts are kept by triggers:
 
 The cell triggers on a table and its `__h` watch exactly its large-capable
 columns, under every schema version the store has held, so a reopened store
-learns from them which stored columns can hold a chunked cell.
+learns from them which stored columns can hold a chunked cell. They pass their
+cells to one view, `_jazz_lv_count`, whose trigger checks each cell's type and
+counts it, since SQLite keeps every trigger parsed on every connection. Tables
+and columns created before that view existed keep triggers that count on their
+own; both kinds count alike.
 
 An epoch whose `refs` reaches 0 is deleted, releasing its root; a root at 0
 releases its tree; a node no edge, root, lease or receipt holds is reclaimed.

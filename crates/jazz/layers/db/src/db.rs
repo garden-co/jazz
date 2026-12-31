@@ -1486,6 +1486,14 @@ thread_local! {
 #[cfg(any(test, feature = "testing"))]
 pub(crate) fn note_statement_for_test(sql: &str) {
     STATEMENTS.with(|n| n.set(n.get() + 1));
+    // A row REPLACE removes fires no delete trigger, so its large values
+    // would stay counted for good (`large::triggers`).
+    if let Some((_, into)) = sql.split_once("REPLACE INTO ") {
+        assert!(
+            into.trim_start_matches('"').starts_with("_jazz"),
+            "REPLACE on an application table skips its delete triggers: {sql}"
+        );
+    }
     if sql.contains("sqlite_master") {
         let _ = SCHEMA_READS.try_with(|reads| reads.borrow_mut().push(sql.to_owned()));
     }

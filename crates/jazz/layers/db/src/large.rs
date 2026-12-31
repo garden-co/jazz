@@ -136,6 +136,26 @@ CREATE TRIGGER IF NOT EXISTS _jazz_lv_epoch_free AFTER UPDATE OF refs ON _jazz_l
  WHEN NEW.refs <= 0 BEGIN DELETE FROM _jazz_lv_epoch WHERE id = NEW.id; END;
 ";
 
+/// The one place that counts cells against epochs. The triggers of every
+/// table ([`triggers`]) insert `(cell, delta)` rows into the view, and its
+/// trigger adds `delta` to the epoch a chunked cell names. Any other cell does
+/// nothing here: text may look like a cell number, so this type check is what
+/// keeps an epoch from being freed while a cell still names it.
+///
+/// SQLite keeps every trigger parsed on every connection. A check and an
+/// `UPDATE` per column in each table's own triggers took most of that memory
+/// in a store with many tables.
+///
+/// Created with the first table that needs it, not in [`DDL`]: opening a
+/// store that lacks it must not write to the file.
+const COUNT_DDL: &str = "\
+CREATE VIEW IF NOT EXISTS _jazz_lv_count (cell, delta) AS SELECT NULL, NULL WHERE 0;
+CREATE TRIGGER IF NOT EXISTS _jazz_lv_count_ins INSTEAD OF INSERT ON _jazz_lv_count \
+ WHEN typeof(NEW.cell) = 'integer' BEGIN \
+ UPDATE _jazz_lv_epoch SET refs = refs + NEW.delta WHERE id = NEW.cell / 4096; END;
+";
+const _: () = assert!(SPAN == 4096, "COUNT_DDL spells the cell span out");
+
 /// The chunk-store queues, in a store opened with a chunk store
 /// ([`crate::chunk_store`]); a store without one never has them, so its file
 /// is exactly what it was before chunk stores existed.
@@ -350,31 +370,31 @@ pub(crate) fn kind(column: &Column) -> LargeValueKind {
 /// new epoch before it releases any old one, so an epoch that moves from
 /// one column to another is never freed in between.
 ///
-/// Generated only for new tables or new column sets. A name already in use
-/// must fail: silently skipping a foreign trigger would lose refcount updates.
+/// The triggers only pass cells on: `_jazz_lv_count` checks and counts them
+/// ([`COUNT_DDL`]). Their `WHEN` spares the common write, which touches no
+/// chunked cell. `cell < ''` holds for every number and for no text, blob or
+/// NULL, since SQLite orders numbers before all text.
+///
+/// Generated only for new tables or new column sets. A store written before
+/// `_jazz_lv_count` keeps its earlier triggers, which count on their own;
+/// both kinds work side by side. A name already in use must fail: silently
+/// skipping a foreign trigger would lose refcount updates.
 pub(crate) fn triggers(table: &Table, columns: &[&Column], set: Option<&str>) -> String {
     let mut sql = String::new();
     if columns.is_empty() {
         return sql;
     }
+    sql.push_str(COUNT_DDL);
     let names: Vec<String> = columns.iter().map(|c| quote(&c.stored)).collect();
     let any = |test: &dyn Fn(&str) -> String| {
+        any_of(&names.iter().map(|name| test(name)).collect::<Vec<_>>())
+    };
+    let cells = |row: &str, by: i8| {
         names
             .iter()
-            .map(|name| test(name))
+            .map(|name| format!("({row}.{name}, {by})"))
             .collect::<Vec<_>>()
-            .join(" OR ")
-    };
-    // Each statement acts only on a chunked cell: a NULL epoch matches no
-    // row.
-    let count = |cell: &str, by: &str, unless: Option<&str>| {
-        let unless = unless.map_or(String::new(), |other| {
-            format!(" AND {} IS NOT {}", epoch_sql(cell), epoch_sql(other))
-        });
-        format!(
-            "UPDATE _jazz_lv_epoch SET refs = refs {by} 1 WHERE id = {}{unless};",
-            epoch_sql(cell)
-        )
+            .join(", ")
     };
     for target in [table.stored.clone(), format!("{}__h", table.stored)] {
         let on = quote(&target);
@@ -382,35 +402,41 @@ pub(crate) fn triggers(table: &Table, columns: &[&Column], set: Option<&str>) ->
             None => quote(&format!("{target}__lv_{what}")),
             Some(set) => quote(&format!("{target}__lv_{what}_{set}")),
         };
-        let each = |statement: &dyn Fn(&str) -> String| -> String {
-            names
-                .iter()
-                .map(|name| statement(name))
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
         sql.push_str(&format!(
-            "CREATE TRIGGER {ins} AFTER INSERT ON {on} WHEN {} BEGIN {} END;\n\
-             CREATE TRIGGER {del} AFTER DELETE ON {on} WHEN {} BEGIN {} END;\n\
-             CREATE TRIGGER {upd} AFTER UPDATE OF {} ON {on} WHEN {} BEGIN {} {} END;\n",
-            any(&|name| chunked_sql(&format!("NEW.{name}"))),
-            each(&|name| count(&format!("NEW.{name}"), "+", None)),
-            any(&|name| chunked_sql(&format!("OLD.{name}"))),
-            each(&|name| count(&format!("OLD.{name}"), "-", None)),
+            "CREATE TRIGGER {ins} AFTER INSERT ON {on} WHEN {} \
+             BEGIN INSERT INTO _jazz_lv_count VALUES {}; END;\n\
+             CREATE TRIGGER {del} AFTER DELETE ON {on} WHEN {} \
+             BEGIN INSERT INTO _jazz_lv_count VALUES {}; END;\n\
+             CREATE TRIGGER {upd} AFTER UPDATE OF {} ON {on} WHEN {} \
+             BEGIN INSERT INTO _jazz_lv_count VALUES {}, {}; END;\n",
+            any(&|name| format!("NEW.{name} < ''")),
+            cells("NEW", 1),
+            any(&|name| format!("OLD.{name} < ''")),
+            cells("OLD", -1),
             names.join(", "),
             any(&|name| format!(
-                "{} IS NOT {}",
-                epoch_sql(&format!("OLD.{name}")),
-                epoch_sql(&format!("NEW.{name}"))
+                "(NEW.{name} IS NOT OLD.{name} AND (NEW.{name} < '' OR OLD.{name} < ''))"
             )),
-            each(&|name| count(&format!("NEW.{name}"), "+", Some(&format!("OLD.{name}")))),
-            each(&|name| count(&format!("OLD.{name}"), "-", Some(&format!("NEW.{name}")))),
+            cells("NEW", 1),
+            cells("OLD", -1),
             ins = trigger("ins"),
             del = trigger("del"),
             upd = trigger("upd"),
         ));
     }
     sql
+}
+
+/// `tests` joined by OR as a balanced tree: a plain chain is as deep as it
+/// is long, and Durable Object SQLite refuses an expression over 100 deep.
+fn any_of(tests: &[String]) -> String {
+    match tests {
+        [test] => test.clone(),
+        _ => {
+            let (left, right) = tests.split_at(tests.len() / 2);
+            format!("({} OR {})", any_of(left), any_of(right))
+        }
+    }
 }
 
 /// The stored columns of each of `tables` that the refcount triggers of
@@ -486,11 +512,6 @@ fn quoted(sql: &str) -> Option<(String, &str)> {
 /// SQL: whether the cell `cell` is chunked.
 pub(crate) fn chunked_sql(cell: &str) -> String {
     format!("(typeof({cell}) = 'integer')")
-}
-
-/// SQL: a chunked cell's epoch; NULL for any other cell.
-fn epoch_sql(cell: &str) -> String {
-    format!("(CASE WHEN {} THEN {cell} / {SPAN} END)", chunked_sql(cell))
 }
 
 /// An inline cell of `kind`.
@@ -4142,5 +4163,358 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// The triggers stores were given before [`COUNT_DDL`]: the reference the
+    /// current ones must count like, and what existing stores still hold.
+    fn earlier_triggers(target: &str, columns: &[&str], set: &str) -> String {
+        let epoch =
+            |cell: &str| format!("(CASE WHEN (typeof({cell}) = 'integer') THEN {cell} / 4096 END)");
+        let each = |sep: &str, f: &dyn Fn(&str) -> String| {
+            columns.iter().map(|c| f(c)).collect::<Vec<_>>().join(sep)
+        };
+        let count = |cell: String, by: &str, unless: Option<String>| {
+            let unless = unless.map_or(String::new(), |other| {
+                format!(" AND {} IS NOT {}", epoch(&cell), epoch(&other))
+            });
+            format!(
+                "UPDATE _jazz_lv_epoch SET refs = refs {by} 1 WHERE id = {}{unless};",
+                epoch(&cell)
+            )
+        };
+        let (new, old) = (
+            |c: &str| format!("NEW.\"{c}\""),
+            |c: &str| format!("OLD.\"{c}\""),
+        );
+        format!(
+            "CREATE TRIGGER \"{target}__lv_ins{set}\" AFTER INSERT ON \"{target}\" WHEN {} BEGIN {} END;\n\
+             CREATE TRIGGER \"{target}__lv_del{set}\" AFTER DELETE ON \"{target}\" WHEN {} BEGIN {} END;\n\
+             CREATE TRIGGER \"{target}__lv_upd{set}\" AFTER UPDATE OF {} ON \"{target}\" WHEN {} BEGIN {} {} END;\n",
+            each(" OR ", &|c| format!("(typeof({}) = 'integer')", new(c))),
+            each(" ", &|c| count(new(c), "+", None)),
+            each(" OR ", &|c| format!("(typeof({}) = 'integer')", old(c))),
+            each(" ", &|c| count(old(c), "-", None)),
+            each(", ", &|c| format!("\"{c}\"")),
+            each(" OR ", &|c| format!(
+                "{} IS NOT {}",
+                epoch(&old(c)),
+                epoch(&new(c))
+            )),
+            each(" ", &|c| count(new(c), "+", Some(old(c)))),
+            each(" ", &|c| count(old(c), "-", Some(new(c)))),
+        )
+    }
+
+    fn counted_table(name: &str) -> Table {
+        Table {
+            name: name.to_owned(),
+            stored: name.to_owned(),
+            columns: Vec::new(),
+            references: Default::default(),
+            policies: Default::default(),
+            indexes: Vec::new(),
+            branch_by: Vec::new(),
+            branch_key_names: Vec::new(),
+            provenance: Vec::new(),
+            stored_provenance: Vec::new(),
+            latest_only: false,
+            partition_key: None,
+        }
+    }
+
+    fn large_column(name: &str) -> Column {
+        Column {
+            name: name.to_owned(),
+            stored: name.to_owned(),
+            ty: crate::records::ValueType::String,
+            default: None,
+            json: false,
+            json_type: None,
+            variants: None,
+            tags: None,
+            merge: Default::default(),
+            merge_fn: 1,
+            null_reads: None,
+            counting: None,
+        }
+    }
+
+    /// The triggers of `t` over `columns` as this build writes them.
+    fn current_triggers(columns: &[&str], set: Option<&str>) -> String {
+        let columns: Vec<Column> = columns.iter().map(|c| large_column(c)).collect();
+        triggers(
+            &counted_table("t"),
+            &columns.iter().collect::<Vec<_>>(),
+            set,
+        )
+    }
+
+    /// SplitMix64: the same histories on every run.
+    struct Draws(u64);
+
+    impl Draws {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        }
+    }
+
+    const EPOCHS: i64 = 12;
+
+    /// Every epoch's id and count.
+    fn counts(conn: &rusqlite::Connection) -> Vec<(i64, i64)> {
+        let mut statement = conn
+            .prepare_cached("SELECT id, refs FROM _jazz_lv_epoch ORDER BY id")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// How many cells of `t` and `t__h` name epoch `id`, counted from the
+    /// rows.
+    fn naming(conn: &rusqlite::Connection, columns: &[&str], id: i64) -> i64 {
+        let cells = |table: &str| {
+            let named = |c: &&str| format!("(typeof({c}) = 'integer' AND {c} / 4096 = ?1)");
+            let named: Vec<String> = columns.iter().map(named).collect();
+            format!(
+                "(SELECT coalesce(sum({}), 0) FROM {table})",
+                named.join(" + ")
+            )
+        };
+        conn.prepare_cached(&format!("SELECT {} + {}", cells("t"), cells("t__h")))
+            .unwrap()
+            .query_row([id], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Run one drawn history on a store per script in `stores`, and check
+    /// after every write that all hold the same counts, that each count is
+    /// the number of cells naming its epoch, and that no epoch a cell names
+    /// was freed. `archive` keeps the rows' old versions in `t__h` during a
+    /// write, as the engine does.
+    fn same_counts(
+        seed: u64,
+        columns: &[&str],
+        archive: bool,
+        stores: &[String],
+    ) -> Result<(), String> {
+        use rusqlite::types::Value;
+        let stores: Vec<rusqlite::Connection> = stores
+            .iter()
+            .map(|triggers| {
+                let conn = rusqlite::Connection::open_in_memory().unwrap();
+                #[cfg(feature = "durable-object-limits")]
+                crate::durable_object_limits::apply(&conn);
+                let columns = columns.join(", ");
+                conn.execute_batch(DDL).unwrap();
+                conn.execute_batch(&format!(
+                    "CREATE TABLE t (rid INTEGER PRIMARY KEY, n, {columns});
+                     CREATE TABLE t__h (rid INTEGER PRIMARY KEY, n, {columns});"
+                ))
+                .unwrap();
+                conn.execute_batch(triggers).unwrap();
+                conn
+            })
+            .collect();
+        let mut draws = Draws(seed);
+        let cell = |draws: &mut Draws| {
+            let number = draws.below(EPOCHS as u64 + 2) as i64 * 4096 + draws.below(4096) as i64;
+            match draws.below(9) {
+                0 => Value::Null,
+                1 => Value::Text(number.to_string()),
+                2 => Value::Blob(number.to_string().into_bytes()),
+                3 => {
+                    let texts = ["", "8192", "8192abc", " 8192", "1e4", "0x2000", "-4096"];
+                    Value::Text(texts[draws.below(7) as usize].to_owned())
+                }
+                4 => Value::Integer(-number),
+                _ => Value::Integer(number),
+            }
+        };
+        let pick = |draws: &mut Draws| columns[draws.below(columns.len() as u64) as usize];
+        for step in 0..120 {
+            // Every epoch a drawn cell may name is interned before the write,
+            // as the engine does.
+            for conn in &stores {
+                for id in 1..=EPOCHS {
+                    conn.prepare_cached(
+                        "INSERT OR IGNORE INTO _jazz_lv_epoch (id, root, base, edits, count)
+                         VALUES (?1, ?2, x'', x'', 0)",
+                    )
+                    .unwrap()
+                    .execute(rusqlite::params![id, [(id % 5) as u8]])
+                    .unwrap();
+                }
+            }
+            let mut params = vec![Value::Integer(1 + draws.below(8) as i64)];
+            let sql = match draws.below(6) {
+                0 | 1 => {
+                    params.extend(columns.iter().map(|_| cell(&mut draws)));
+                    let places: Vec<String> =
+                        (0..columns.len()).map(|i| format!("?{}", i + 2)).collect();
+                    let sets: Vec<String> = columns
+                        .iter()
+                        .map(|c| format!("{c} = excluded.{c}"))
+                        .collect();
+                    format!(
+                        "INSERT INTO t (rid, {}) VALUES (?1, {}) ON CONFLICT (rid) DO UPDATE SET {}",
+                        columns.join(", "),
+                        places.join(", "),
+                        sets.join(", ")
+                    )
+                }
+                2 => {
+                    params.push(cell(&mut draws));
+                    format!("UPDATE t SET {} = ?2 WHERE rid = ?1", pick(&mut draws))
+                }
+                3 => {
+                    params.push(cell(&mut draws));
+                    format!("UPDATE t SET {} = ?2 WHERE rid >= ?1", pick(&mut draws))
+                }
+                4 => {
+                    let (a, b) = (pick(&mut draws), pick(&mut draws));
+                    if a == b {
+                        "UPDATE t SET n = 1 WHERE rid = ?1".to_owned()
+                    } else {
+                        format!("UPDATE t SET {a} = {b}, {b} = {a} WHERE rid = ?1")
+                    }
+                }
+                _ => "DELETE FROM t WHERE rid = ?1".to_owned(),
+            };
+            for conn in &stores {
+                if archive {
+                    conn.execute_batch("INSERT INTO t__h SELECT * FROM t")
+                        .unwrap();
+                }
+                conn.prepare_cached(&sql)
+                    .unwrap()
+                    .execute(rusqlite::params_from_iter(&params))
+                    .unwrap();
+            }
+            let check = |when: &str| {
+                for conn in &stores {
+                    let held = counts(conn);
+                    if held != counts(&stores[0]) {
+                        return Err(format!(
+                            "seed {seed}, {when} step {step}: {sql} {params:?}: counts differ"
+                        ));
+                    }
+                    for id in 1..=EPOCHS {
+                        let refs = held.iter().find(|(held, _)| *held == id);
+                        let (refs, cells) =
+                            (refs.map_or(0, |(_, refs)| *refs), naming(conn, columns, id));
+                        if refs != cells {
+                            return Err(format!(
+                                "seed {seed}, {when} step {step}: {sql} {params:?}: epoch {id} \
+                                 counts {refs}, {cells} cells name it"
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            };
+            check("after")?;
+            if archive {
+                for conn in &stores {
+                    conn.execute_batch("DELETE FROM t__h").unwrap();
+                }
+                check("once history is dropped after")?;
+            }
+        }
+        Ok(())
+    }
+
+    const COLUMNS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+
+    /// The triggers count exactly what stores written before `_jazz_lv_count`
+    /// count, and what the rows hold: a count that is too low frees text a
+    /// row still shows. The histories hold text and bytes that look like cell
+    /// numbers, upserts, writes of several rows, and epochs swapped between
+    /// columns.
+    ///
+    /// Not black box: which epochs a store counts is visible outside only once
+    /// a wrong count has already freed a value.
+    #[test]
+    fn triggers_count_like_the_earlier_ones_and_like_the_rows() {
+        for seed in 0..60 {
+            let columns = &COLUMNS[..1 + (seed % 6) as usize];
+            same_counts(
+                seed,
+                columns,
+                false,
+                &[
+                    earlier_triggers("t", columns, ""),
+                    current_triggers(columns, None),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    /// The histories above do catch a wrong count: without the type check,
+    /// text that looks like a number is counted as a cell.
+    #[test]
+    fn counting_without_the_type_check_is_caught() {
+        let unchecked = current_triggers(&COLUMNS[..3], None)
+            .replace("typeof(NEW.cell) = 'integer'", "NEW.cell IS NOT NULL");
+        assert_ne!(unchecked, current_triggers(&COLUMNS[..3], None));
+        for seed in 0..5 {
+            same_counts(seed, &COLUMNS[..3], false, std::slice::from_ref(&unchecked)).unwrap_err();
+        }
+    }
+
+    /// A store written before `_jazz_lv_count` gains large columns from this
+    /// build: its earlier triggers go on counting the first columns, the
+    /// current ones count the added columns, also where both name one epoch.
+    ///
+    /// SQLite leaves open which of two trigger sets fires first, so an epoch
+    /// that one update moves from a column of one set to a column of the
+    /// other may be released before it is retained. The old version, which
+    /// the engine copies to `__h` before a later commit writes the row
+    /// (`Store::snapshot`), holds it meanwhile. That was so between two
+    /// earlier sets too.
+    #[test]
+    fn earlier_and_current_triggers_count_side_by_side() {
+        let (first, added) = (&COLUMNS[..2], &COLUMNS[2..4]);
+        let triggers = earlier_triggers("t", first, "")
+            + &earlier_triggers("t__h", first, "")
+            + &current_triggers(added, Some(added[0]));
+        for seed in 0..30 {
+            same_counts(seed, &COLUMNS[..4], true, std::slice::from_ref(&triggers)).unwrap();
+        }
+    }
+
+    /// A table as wide as Durable Object SQLite allows takes the triggers
+    /// under its limits (`durable_object_limits`), and they count its last
+    /// column.
+    #[test]
+    fn the_widest_tables_triggers_fit_durable_object_limits() {
+        let columns: Vec<String> = (0..90).map(|i| format!("c{i}")).collect();
+        let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        #[cfg(feature = "durable-object-limits")]
+        crate::durable_object_limits::apply(&conn);
+        conn.execute_batch(DDL).unwrap();
+        let list = columns.join(", ");
+        conn.execute_batch(&format!(
+            "CREATE TABLE t (rid INTEGER PRIMARY KEY, {list}); CREATE TABLE t__h ({list});
+             INSERT INTO _jazz_lv_epoch (id, root, base, edits, count) VALUES (1, x'01', x'', x'', 0);"
+        ))
+        .unwrap();
+        conn.execute_batch(&current_triggers(&columns, None))
+            .unwrap();
+        conn.execute_batch("INSERT INTO t (rid, c0, c89) VALUES (1, 4096, 'text')")
+            .unwrap();
+        conn.execute_batch("UPDATE t SET c0 = 'text', c89 = 4097")
+            .unwrap();
+        assert_eq!(counts(&conn), [(1, 1)]);
+        conn.execute_batch("DELETE FROM t").unwrap();
+        assert_eq!(counts(&conn), []);
     }
 }
