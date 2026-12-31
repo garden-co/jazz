@@ -1,5 +1,24 @@
 # jazz-tools
 
+## 2.0.0-beta.13
+
+### Patch Changes
+
+- 991af34: Fix a storage fault that could damage large text, JSON and bytes values.
+- 6525c0f: Fix a live query that never delivered when it became ready while its client was closing and the close then failed, as when a sign-in or sign-out waits for a server it can't reach. The client stays open in that case, and its query now delivers too.
+- 028b922: A browser tab no longer gets stuck when its worker loses the tab's first request, as WebKit can cause when a tab of an earlier deployment closes at that moment. The tab now asks again after 3 seconds. Before, it waited 10 seconds and failed to start (or stayed on the thin client), and `retry()` failed until the page was reloaded.
+- 16ea3a4: A Cloudflare Worker running Jazz is less than half the size: about 27.5 MiB instead of 63 MiB of Workers' 64 MiB limit, so apps with more code of their own fit again. Vercel and other backend functions shrink by about 37 MB. The Inspector's files, which every backend carries, now hold one compressed WebAssembly build instead of two uncompressed ones. The Inspector works as before, and nothing needs to change in your app or its config. In an app with encrypted columns, the in-page Inspector now says why it can't show rows.
+- 45eb489: A tab opened after a deploy now starts while a tab of the previous deployment is still open. This is about deploys that change the address of Jazz's worker file: a new Jazz version, a changed assets folder, or a `deploymentId` in Next.js. Only one of the two workers can have the account's local store.
+
+  - By default (`localFirst: "background"`), the new tab runs on the thin client meanwhile, and moves to the local store once the other tab closes or reloads. The `Db`, its live queries and its writes carry on. Until then `snapshot.localFirst` is `false`, and `snapshot.localFirstUnavailable.error` is a `StoreHeldByAnotherTabError`. Operations on encrypted columns wait for the local store, for up to 30 seconds. The tab stores nothing on the device in the meantime: a change made then that hasn't reached the server is lost if the tab is closed first, even if the tab has moved to the local store since.
+  - With `localFirst: "now"`, the start fails with a `StoreHeldByAnotherTabError` after about 5 seconds. A session from `startJazzClient` or a provider then starts by itself once the other tab lets go. `createJazzClient` rejects, and you can call it again.
+
+  A tab with encrypted tables no longer gets stuck when the other tab closes within a second or two of it opening. Before, it could say it was ready while reads failed or got no answer and inserts weren't stored.
+
+- 08d3a5b: In Safari 26, reloading or closing an app's last tab while it saves no longer leaves the app stuck on "connecting".
+  - jazz-wasm@2.0.0-beta.13
+  - jazz-rn@2.0.0-beta.13
+
 ## 2.0.0-beta.12
 
 ### Patch Changes
