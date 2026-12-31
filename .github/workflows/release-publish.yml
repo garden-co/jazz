@@ -9,18 +9,22 @@ name: Release publish
 #     every asset to the draft GitHub release.
 #   publish (one approval: every leg waits on `publish` at the same moment,
 #     so one review approves them all), in parallel:
-#     npm             the prebuilt tarballs, dependencies first
+#     npm             the prebuilt tarballs, dependencies first; then a job
+#                     without approval waits until npm serves them all
+#                     but the React Native ones
 #     crates.io       cargo publish in dependency order (already verified)
 #     Maven           the prebuilt jar/aar, bundled and checked; uploaded to
 #                     Maven Central only when dev/release-publish/kotlin-channel.sh
 #                     says central (paused: the GitHub release's files until then)
 #     Go              push packages/jazz-go/v<version>
-#     Swift           push and tag garden-co/jazz-swift
+#     Swift           push and tag garden-co/jazz-swift, once the GitHub release
+#                     is public: the package downloads its library from it
 #     Inspector       stage and promote the prebuilt deployment (after npm)
 #   The language files include, once jazz-kotlin is Kotlin Multiplatform,
 #   jazz-kotlin-maven-<version>.zip (a local Maven repository), next to the
 #   jar and AAR, which are unchanged.
-#   finalize: tag v<version> and publish the draft release, as Latest, last.
+#   finalize: tag v<version> and publish the draft release, as Latest, once npm
+#     serves them and every other leg but Swift, which waits for it, is done.
 #
 # Every leg skips what is already published, so "Re-run failed jobs" resumes
 # a partial publish. mode=dry-run (the default) does everything but publish:
@@ -33,9 +37,8 @@ name: Release publish
 # `release` or `changeset-release/*` that built a commit with the published
 # tree (the published
 # commit's own run first), whose release-manifest names
-# that commit, the tree and the version (dev/release-publish/producer-run.mjs). For dry runs only,
-# legacy-run-ids names runs of the old workflows holding the same files,
-# repacked under the new names here; see dev/release-publish/resolve-artifacts.sh.
+# that commit, the tree and the version (dev/release-publish/producer-run.mjs);
+# see dev/release-publish/resolve-artifacts.sh.
 #
 # It runs beside the existing publish workflows until it is proven; see
 # dev/RELEASE_RUNBOOK.md.
@@ -77,10 +80,6 @@ on:
         description: "A release-artifacts.yml run to take the artifacts from; it must have built <sha>'s tree on release or changeset-release/*. Empty: the newest that did, <sha>'s own first."
         required: false
         type: string
-      legacy-run-ids:
-        description: "Dry runs only: space-separated runs of the existing workflows holding the artifacts (preview release, attach-language-artifacts, swift-mirror, publish-jazz-kotlin dry runs). A publish refuses them."
-        required: false
-        type: string
 
 permissions:
   contents: read
@@ -94,8 +93,6 @@ env:
   VERSION: ${{ inputs.version }}
   SHA: ${{ inputs.sha }}
   MODE: ${{ inputs.mode }}
-  CACHE_SCOPE_REPOSITORY_ID: ${{ github.repository_id }}
-  JAZZ_RN_CARGO_NDK_VERSION: 4.1.2
   GO_VERSION: "1.23.4"
   GO_SHA256: 6924efde5de86fe277676e929dc9917d466efa02fb934197bc2eba35d5680971
   GO_MODULE: github.com/garden-co/jazz/packages/jazz-go/v2
@@ -134,12 +131,10 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      mode: ${{ steps.artifacts.outputs.mode }}
-      run_id: ${{ steps.artifacts.outputs.run_id || github.run_id }}
+      run_id: ${{ steps.artifacts.outputs.run_id }}
       source_sha: ${{ steps.artifacts.outputs.source_sha }}
       tree: ${{ steps.artifacts.outputs.tree }}
       inspector_run_id: ${{ steps.artifacts.outputs.inspector_run_id }}
-      legacy: ${{ steps.artifacts.outputs.legacy }}
       kotlin_channel: ${{ steps.kotlin.outputs.channel }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -229,132 +224,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACTS_RUN_ID: ${{ inputs.artifacts-run-id }}
-          LEGACY_RUN_IDS: ${{ inputs.legacy-run-ids }}
         run: bash dev/release-publish/resolve-artifacts.sh
-
-  # Legacy only: the existing workflows' artifacts, repacked under the
-  # release-artifacts.yml names (and the npm tarballs packed, exactly as
-  # "Publish jazz-tools alpha" packs them) into this run.
-  repack:
-    name: Repack legacy artifacts
-    needs: resolve
-    if: needs.resolve.outputs.mode == 'legacy'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      LEGACY: ${{ needs.resolve.outputs.legacy }}
-      SOURCE_SHA: ${{ needs.resolve.outputs.source_sha }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          ref: ${{ needs.resolve.outputs.source_sha }}
-
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
-        with:
-          version: 10.14.0
-          run_install: false
-
-      - name: Write cache scope
-        run: echo "${CACHE_SCOPE_REPOSITORY_ID}" > .github-cache-scope
-
-      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
-        with:
-          node-version-file: .nvmrc
-          cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            .github-cache-scope
-
-      - run: pnpm install --frozen-lockfile
-
-      - name: Download the legacy artifacts
-        run: |
-          set -euo pipefail
-          get() { # <name> <dest>: extracted over <dest> (gh refuses to overwrite)
-            local tmp="${RUNNER_TEMP}/dl/$1"
-            gh run download "$(jq -r --arg k "$1" '.[$k]' <<<"${LEGACY}")" -n "$1" -D "${tmp}"
-            mkdir -p "$2" && cp -a "${tmp}/." "$2/"
-          }
-          get pkg-jazz-tools packages/jazz-tools
-          get pkg-jazz-wasm crates/jazz-wasm
-          get pkg-jazz-napi crates/jazz-napi
-          get pkg-jazz-rn crates/jazz-rn
-          get pkg-create-jazz packages/create-jazz
-          mkdir -p out/server out/languages out/maven out/swift out/swift-mirror out/npm
-          get jazz-tools-linux-x64 out/server
-          get jazz-tools-linux-arm64 out/server
-          (cd out/server && sha256sum jazz-tools-linux-x64 jazz-tools-linux-arm64 > SHA256SUMS)
-          get language-artifacts out/languages
-          get jazz-kotlin-maven-dry-run out/maven
-          get JazzFFI.xcframework out/swift
-          get jazz-swift-mirror out/swift-mirror
-
-      - name: Pack the npm tarballs
-        run: |
-          set -euo pipefail
-          (cd crates/jazz-napi && pnpm exec napi version --npm-dir npm)
-          node -e 'const fs=require("fs");const p="crates/jazz-napi/package.json";const pkg=JSON.parse(fs.readFileSync(p,"utf8"));const deps=[];for(const e of fs.readdirSync("crates/jazz-napi/npm",{withFileTypes:true})){if(!e.isDirectory())continue;deps.push([JSON.parse(fs.readFileSync(`crates/jazz-napi/npm/${e.name}/package.json`,"utf8")).name,pkg.version]);}deps.sort((a,b)=>a[0].localeCompare(b[0]));pkg.optionalDependencies=Object.fromEntries(deps);fs.writeFileSync(p,`${JSON.stringify(pkg,null,2)}\n`);'
-          pnpm --filter inspector run build:embedded
-          pnpm --filter jazz-tools run stage:inspector-overlay
-          export JAZZ_NATIVE_RELAY_SOURCE_REVISION="${SOURCE_SHA}"
-          export JAZZ_NATIVE_RELAY_CARGO_NDK_VERSION="${JAZZ_RN_CARGO_NDK_VERSION}"
-          node dev/artifacts/rn-packages.mjs verify
-          out="${PWD}/out/npm"
-          for pkg in jazz-wasm jazz-napi jazz-tools create-jazz; do
-            pnpm --filter "${pkg}" pack --pack-destination "${out}"
-          done
-          for dir in crates/jazz-napi/npm/*/; do
-            npm pack "${dir}" --pack-destination "${out}"
-          done
-          node dev/artifacts/rn-packages.mjs pack "${out}"
-          rm -f "${out}/rn-packages.json"
-          node dev/artifacts/verify-packed-napi.mjs "${out}/jazz-napi-${VERSION}.tgz"
-          tar -tzf "${out}/jazz-tools-${VERSION}.tgz" > "${RUNNER_TEMP}/tools-files.txt"
-          grep -qx "package/dist/dev/inspector-overlay/embedded/embedded.html" "${RUNNER_TEMP}/tools-files.txt"
-          grep -qx "package/dist/dev/inspector-overlay/embedded/backend.html" "${RUNNER_TEMP}/tools-files.txt"
-          (cd "${out}" && sha256sum *.tgz > NPM-SHA256SUMS && cat NPM-SHA256SUMS)
-
-      - name: Manifest
-        env:
-          TREE: ${{ needs.resolve.outputs.tree }}
-        run: |
-          mkdir -p out/manifest
-          jq -n --arg sha "${SOURCE_SHA}" --arg tree "${TREE}" --arg version "${VERSION}" \
-            --arg run "${GITHUB_RUN_ID}" --argjson legacy "${LEGACY}" \
-            '{sha: $sha, source_sha: $sha, tree: $tree, version: $version, run_id: $run, legacy: $legacy}' \
-            > out/manifest/manifest.json
-          cat out/manifest/manifest.json
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: release-npm, path: out/npm, if-no-files-found: error }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: release-server, path: out/server, if-no-files-found: error }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: release-languages, path: out/languages, if-no-files-found: error }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: release-maven, path: out/maven, if-no-files-found: error }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: release-swift, path: out/swift, if-no-files-found: error }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          {
-            name: release-swift-mirror,
-            path: out/swift-mirror,
-            if-no-files-found: error,
-            include-hidden-files: true,
-          }
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with: { name: release-manifest, path: out/manifest, if-no-files-found: error }
 
   # Every artifact, checked before anything can be approved.
   checks:
     name: Check the artifacts
-    needs: [resolve, repack]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.repack.result) }}
+    needs: resolve
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 15
     permissions:
@@ -386,7 +261,6 @@ jobs:
           done
 
       - name: Verify the Rivet release binary
-        if: needs.resolve.outputs.mode == 'release-artifacts'
         run: |
           gh run download "${RUN}" -n release-rivet -D art/release-rivet
           cd art/release-rivet
@@ -412,8 +286,6 @@ jobs:
 
       - name: Language artifacts
         working-directory: art/release-languages
-        env:
-          MODE_ARTIFACTS: ${{ needs.resolve.outputs.mode }}
         run: |
           set -euo pipefail
           sha256sum --strict -c SHA256SUMS-languages
@@ -424,8 +296,8 @@ jobs:
             grep -q " ${f}\$" SHA256SUMS-languages || { echo "::error::no ${f}"; exit 1; }
           done
           built=$(tr -d '[:space:]' < libjazz_ffi-source.txt)
-          # Built from the producer's commit (release-artifacts), which has the published tree.
-          if [ "${MODE_ARTIFACTS}" = release-artifacts ] && [ "${built}" != "${SOURCE_SHA}" ]; then
+          # Built from the producer's commit, which has the published tree.
+          if [ "${built}" != "${SOURCE_SHA}" ]; then
             echo "::error::libjazz_ffi was built from ${built}, not the producer's ${SOURCE_SHA}"
             exit 1
           fi
@@ -468,7 +340,6 @@ jobs:
 
       # release-artifacts.yml attests every file it builds for a release.
       - name: Build provenance
-        if: needs.resolve.outputs.mode == 'release-artifacts'
         run: |
           set -euo pipefail
           find art -type f ! -path '*/release-swift-mirror/*' ! -path '*/release-maven/*' -print0 |
@@ -504,8 +375,7 @@ jobs:
   # checks), and handed to the go job as a git bundle.
   go-prepare:
     name: Embed the core in the Go module
-    needs: [resolve, repack]
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.repack.result) }}
+    needs: resolve
     runs-on: blacksmith-4vcpu-ubuntu-2204
     timeout-minutes: 30
     permissions:
@@ -665,11 +535,8 @@ jobs:
           done
           mkdir -p assets
           cp art/release-server/jazz-tools-linux-x64 art/release-server/jazz-tools-linux-arm64 art/release-server/SHA256SUMS assets/
-          # Legacy dry runs predate the Rivet release artifact.
-          if [ "${{ needs.resolve.outputs.mode }}" = release-artifacts ]; then
-            gh run download "${RUN}" -n release-rivet -D art/release-rivet
-            cp art/release-rivet/jazz-rivet-linux-x64{,.sha256} assets/
-          fi
+          gh run download "${RUN}" -n release-rivet -D art/release-rivet
+          cp art/release-rivet/jazz-rivet-linux-x64{,.sha256} assets/
           cp art/release-languages/* assets/
           cp art/release-swift/JazzFFI.xcframework.zip assets/
           ls -la assets
@@ -708,7 +575,6 @@ jobs:
   rivet-image:
     name: Build and smoke-test the Rivet Node base image
     needs: resolve
-    if: ${{ !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.mode == 'release-artifacts' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -760,7 +626,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.checks.result == 'success' && needs.crates-verify.result == 'success' &&
           needs.go-prepare.result == 'success' && needs.draft.result == 'success' &&
-          (needs.rivet-image.result == 'success' || needs.resolve.outputs.mode == 'legacy') }}
+          needs.rivet-image.result == 'success' }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 2
     steps:
@@ -838,6 +704,8 @@ jobs:
     # npm trusted publishing accepts only GitHub-hosted runners.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      packages: ${{ steps.publish.outputs.packages }}
     environment: ${{ inputs.mode == 'publish' && 'publish' || '' }}
     permissions:
       actions: read
@@ -866,7 +734,63 @@ jobs:
       - name: Refuse to move latest back
         run: node --input-type=module -e 'const { checkLatest } = await import("./dev/artifacts/latest-guard.mjs"); checkLatest(process.env.VERSION);'
       - name: Publish
+        id: publish
         run: node dev/release-publish/npm-publish.mjs npm "${VERSION}" ${{ inputs.mode == 'publish' && ' ' || '--dry-run' }}
+
+  # npm lists a version minutes after accepting it, the React Native packages
+  # sometimes much later: those don't hold up the release. A job of its own, so that
+  # "Re-run failed jobs" continues the wait without publishing or asking for
+  # approval again. It only reads the public registry.
+  npm-served:
+    name: npm serves every package
+    needs: [resolve, npm]
+    if: ${{ !cancelled() && needs.npm.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # Longer than the wait, so its log says what was missing.
+    timeout-minutes: 25
+    cache-mode: none
+    permissions:
+      contents: read
+    env:
+      PACKAGES: ${{ needs.npm.outputs.packages }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          sparse-checkout: dev/release-publish
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Wait until npm serves them
+        if: inputs.mode == 'publish'
+        env:
+          WAIT_MINUTES: "20"
+        run: node dev/release-publish/await-npm.mjs "${WAIT_MINUTES}"
+      # A dry run publishes nothing to wait for. It checks the answers on the
+      # real registry: the same packages at the latest version pass; another
+      # file and a version that doesn't exist are refused.
+      - name: Try the wait on the latest version (dry run)
+        if: inputs.mode != 'publish'
+        run: |
+          set -euo pipefail
+          await=dev/release-publish/await-npm.mjs
+          latest=$(npm view jazz-tools version)
+          released=$(jq -r '.[].spec | sub("@[^@/]+$"; "")' <<<"${PACKAGES}" | while read -r name; do
+            npm view "${name}@${latest}" dist.integrity --json |
+              jq -c --arg spec "${name}@${latest}" '{spec: $spec, integrity: .}'
+          done | jq -sc .)
+          [ "$(jq length <<<"${released}")" = "$(jq length <<<"${PACKAGES}")" ]
+          PACKAGES="${released}" node "${await}" 1
+          other=$(jq -c '.[0].integrity as $i | map(select(.spec | startswith("jazz-tools@")).integrity = $i)' <<<"${released}")
+          missing=$(jq -c --arg v "@${latest}" 'map(.spec |= rtrimstr($v) + "@0.0.0-missing")' <<<"${released}")
+          for refused in "${other}" "${missing}"; do
+            if PACKAGES="${refused}" node "${await}" 0; then
+              echo "::error::the wait accepted a package that isn't on npm"
+              exit 1
+            fi
+          done
+          echo "Dry run: would wait for $(jq -r 'map(.spec) | join(", ")' <<<"${PACKAGES}")"
 
   crates:
     name: crates.io
@@ -1093,12 +1017,58 @@ jobs:
     needs: [resolve, ready]
     if: ${{ !cancelled() && needs.ready.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Mostly the wait below. A job's limit starts once it runs, so the time
+    # until someone approves doesn't count.
+    timeout-minutes: 60
     environment: ${{ inputs.mode == 'publish' && 'publish' || '' }}
     permissions:
       actions: read
       contents: read
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          sparse-checkout: dev/release-publish
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          name: release-swift-mirror
+          path: jazz-swift
+      # SwiftPM pins the library by URL and checksum, and tags are never moved,
+      # so nothing is pushed before anyone can download it. finalize publishes
+      # the release after the other legs; if it fails or is skipped, this gives
+      # up with nothing pushed, and "Re-run failed jobs" runs both again.
+      - name: Wait for the public release to serve the library
+        if: inputs.mode == 'publish'
+        env:
+          WAIT_MINUTES: "45"
+          GH_TOKEN: ${{ github.token }}
+        run: node dev/release-publish/await-swift-library.mjs jazz-swift/Package.swift "${VERSION}" "${WAIT_MINUTES}"
+      # A dry run publishes no release to wait for. It checks both answers on
+      # real downloads: the latest release passes, and the same package naming
+      # a release that doesn't exist is refused.
+      - name: Try the wait on the latest release (dry run)
+        if: inputs.mode != 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          await=dev/release-publish/await-swift-library.mjs
+          latest=$(gh release view -R "${GH_REPO}" --json tagName --jq .tagName)
+          latest="${latest#v}"
+          curl -sSfL -o latest.swift "https://raw.githubusercontent.com/garden-co/jazz-swift/${latest}/Package.swift"
+          node "${await}" latest.swift "${latest}" 1
+          sed "s|/download/v${latest}/|/download/v0.0.0-missing/|" latest.swift > missing.swift
+          if node "${await}" missing.swift 0.0.0-missing 0; then
+            echo "::error::the wait accepted a library that isn't public"
+            exit 1
+          fi
+          echo "Dry run: would wait for v${VERSION}'s library:"
+          grep -F "/releases/download/v${VERSION}/" jazz-swift/Package.swift
       # A token for garden-co/jazz-swift alone (contents: write), minted per
       # run by the jazz-swift-mirror GitHub App.
       - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
@@ -1110,12 +1080,6 @@ jobs:
           owner: garden-co
           repositories: jazz-swift
           permission-contents: write
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.resolve.outputs.run_id }}
-          name: release-swift-mirror
-          path: jazz-swift
       - name: Push and tag the mirror
         env:
           MIRROR_TOKEN: ${{ steps.mirror-token.outputs.token }}
@@ -1198,21 +1162,20 @@ jobs:
     needs:
       [
         resolve,
-        npm,
+        npm-served,
         crates,
         maven,
         go,
-        swift,
         inspector-preflight,
         inspector-promote,
         rivet-image-publish,
       ]
     if: >-
       ${{ !cancelled() &&
-          (needs.rivet-image-publish.result == 'success' || needs.resolve.outputs.mode == 'legacy') &&
-          needs.npm.result == 'success' && needs.crates.result == 'success' &&
+          needs.rivet-image-publish.result == 'success' &&
+          needs.npm-served.result == 'success' && needs.crates.result == 'success' &&
           needs.maven.result == 'success' && needs.go.result == 'success' &&
-          needs.swift.result == 'success' && needs.inspector-preflight.result == 'success' &&
+          needs.inspector-preflight.result == 'success' &&
           (needs.inspector-promote.result == 'success' || inputs.mode != 'publish') }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
@@ -1286,7 +1249,6 @@ jobs:
     needs:
       [
         resolve,
-        repack,
         checks,
         crates-verify,
         go-prepare,
@@ -1295,6 +1257,7 @@ jobs:
         ready,
         rivet-image-publish,
         npm,
+        npm-served,
         crates,
         maven,
         go,

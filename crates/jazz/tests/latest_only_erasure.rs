@@ -206,8 +206,8 @@ fn stored_table(conn: &rusqlite::Connection) -> String {
     .unwrap()
 }
 
-/// Put a copy of row `id`'s current version into history, as cores before
-/// jazz#6759 left one behind when they deleted a latest-only row.
+/// Put a copy of row `id`'s current version into history, as a delete of a
+/// latest-only row can leave one behind.
 fn keep_a_history_copy(path: &Path, id: RowUuid) {
     let conn = rusqlite::Connection::open(path).unwrap();
     let stored = stored_table(&conn);

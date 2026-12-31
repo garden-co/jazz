@@ -1260,7 +1260,8 @@ fn server_with_history(bundle: &serde_json::Value) -> (jazz::binding_host::Bindi
         server_db,
         server_identity,
         true,
-    ));
+    ))
+    .unwrap();
     server
         .insert(
             "todos",

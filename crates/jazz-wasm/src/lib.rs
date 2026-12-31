@@ -1120,9 +1120,8 @@ impl WasmDb {
         let (config, identity, trusted) = Self::prepare_open(schema, config, how)?;
         let db = block_on(binding_host::open_memory(configure(config, identity)?))
             .map_err(to_js_error)?;
-        Ok(Self::runtime_owner(block_on(Binding::new(
-            db, identity, trusted,
-        ))))
+        let binding = block_on(Binding::new(db, identity, trusted)).map_err(to_js_error)?;
+        Ok(Self::runtime_owner(binding))
     }
 }
 
@@ -1583,7 +1582,8 @@ impl WasmDb {
         let (db, store) = browser::open(&spec, configure(db_config)).await?;
         // Commits reach IndexedDB only after they return.
         db.defer_durability_acks();
-        let owner = Self::runtime_owner(Binding::new(db, identity, trusted).await);
+        let binding = Binding::new(db, identity, trusted).await;
+        let owner = Self::runtime_owner(binding.map_err(to_js_error)?);
         let inner = owner.open_inner()?;
         // A commit's write failing starts the retries, whether or not an
         // ack waits on it. Removed at close.

@@ -1048,7 +1048,7 @@ fn remote_answer_coverage_preserves_local_first_pending_writes() {
 fn a_foreground_over_an_owner_without_a_server_reads_the_owners_store() {
     // A binding's store is a replica from the start, server or not.
     let worker = fresh_client(0x80);
-    jazz::db::block_on(worker.become_replica());
+    jazz::db::block_on(worker.become_replica()).unwrap();
     let foreground = foreground_over(0x81, 0x80, worker);
     block_on(foreground.tab.insert(
         "items",

@@ -5,16 +5,14 @@
 //! a client's network drops without a goodbye. Not ported from Jazz.
 
 use crate::common;
+use crate::common::net::{Pipe, cells};
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
-use jazz::db::{
-    Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, SyncMessage, Transport,
-    TransportError, block_on,
-};
+use jazz::db::{Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, Transport, block_on};
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::query::{OrderDirection, Query, col, eq, lit};
 use jazz::records::Value;
@@ -81,22 +79,6 @@ fn open(node: u8, author: AuthorSubject) -> Db {
     .unwrap()
 }
 
-struct Pipe {
-    out: Rc<RefCell<VecDeque<SyncMessage>>>,
-    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
-}
-
 /// (client side, server side)
 fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>) {
     let up = Rc::new(RefCell::new(VecDeque::new()));
@@ -118,13 +100,6 @@ fn id(kind: u8, n: u32) -> RowUuid {
     bytes[0] = kind;
     bytes[12..].copy_from_slice(&n.to_be_bytes());
     RowUuid::from_bytes(bytes)
-}
-
-fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
-        .collect()
 }
 
 fn connect(server: &Db, client: &Db, who: AuthorSubject) -> jazz::db::Upstream {

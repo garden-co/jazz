@@ -239,7 +239,7 @@ test("download-only native link jobs stage their payload before generating consu
   );
   for (const platform of ["android", "ios"]) {
     const steps = workflow.jobs[`${platform}-link`].steps;
-    const download = steps.findIndex((step) => step.with?.name === `jazz-rn-relay-${platform}`);
+    const download = steps.findIndex((step) => step.with?.name === `rn-link-relay-${platform}`);
     const stage = steps.findIndex((step) =>
       step.run?.includes(`rn-packages.mjs stage ${platform}`),
     );

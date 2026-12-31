@@ -322,6 +322,8 @@ export default {
     labels: {
       unit: "labels",
       start: 16,
+      // About twice what 2.0.0-beta.10 used: server 46 MiB, client 34 MiB.
+      check: { size: 2093, server: "92MiB", client: "68MiB" },
       describe: (labels: number) =>
         sum(
           Array.from({ length: labels }, (_, l) => ({ labels: 1, ...labelCounts(labelShape(l)) })),
@@ -349,6 +351,8 @@ export default {
     flagship: {
       unit: "releases",
       start: 1000,
+      // About twice what 2.0.0-beta.10 used: server 118 MiB, client 53 to 67 MiB.
+      check: { size: 292_005, server: "236MiB", client: "134MiB" },
       describe: (releases: number) => ({ labels: 1, ...labelCounts(flagshipShape(releases)) }),
       *transactions(from: number, to: number): Generator<Tx> {
         const shape = flagshipShape(Number.MAX_SAFE_INTEGER);

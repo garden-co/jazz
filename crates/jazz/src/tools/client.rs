@@ -1192,6 +1192,9 @@ impl JazzClient {
             }
             _ => JazzError::Storage(error.to_string()),
         })?;
+        // Its writes queue for a server from the start, connected or not.
+        crate::db::block_on(db.become_replica())
+            .map_err(|error| JazzError::Storage(error.to_string()))?;
         if let Some(session) = default_session.as_ref() {
             crate::db::block_on(
                 db.set_identity_claims(identity.author, session_claims_to_core_claims(session)?),
@@ -3071,6 +3074,16 @@ impl JazzClient {
     #[doc(hidden)]
     pub fn ending_waits_with(mut self, ends: watch::Receiver<bool>) -> Self {
         self.waits_end.push(ends);
+        self
+    }
+
+    /// This client with its waits on the server ended by the signals of
+    /// `call` instead of its own ([`JazzClient::ending_waits_with`]): for a
+    /// client kept between calls, such as a transaction's, which each call
+    /// uses under its own limit. Not public API.
+    #[doc(hidden)]
+    pub fn ending_waits_as(mut self, call: &JazzClient) -> Self {
+        self.waits_end = call.waits_end.clone();
         self
     }
 

@@ -11,6 +11,11 @@ this document or public receipts.
 - Merge approved changes. Cut the reviewed candidate from `main` into the protected, long-lived `release`
   branch. Confirm Changesets refreshes `changeset-release/release` targeting
   `release`; ordinary development continues on `main`.
+- Merge groups skip the suites and package builds that run once a night. The cut
+  PR, the `release` branch and `changeset-release/release` run all of them, so a
+  release never relies on a merge group's `full-suite` status. Still check the
+  `nightly` commit status on `main` first: it names what fails. If the commit to
+  cut has none, start one with `gh workflow run nightly-tests.yml --ref main`.
 - Audit changesets against the previous release: include important user-visible
   fixes, migrations and compatibility changes, with detailed commit/PR references.
   Keep announcement prose separate from the detailed package changelog.
@@ -95,8 +100,8 @@ this document or public receipts.
   that they must update their clients.
 - Merge the approved release PR only when ready. Nothing publishes on the
   merge: publish by dispatching `release-publish.yml` (below) for the merge
-  commit, once that `release` push's `release-artifacts.yml` run is green (or a
-  Version Packages run of the same tree can be reused). The old publisher
+  commit. It takes the packages from the Version Packages head's
+  `release-artifacts.yml` run, which built the same tree, or from `release`'s own. The old publisher
   (`publish-jazz-tools-alpha.yml`) and its manual legs are retired; the file
   remains only as the release candidate's preview dry run.
 - Watch individual jobs and inspect failure logs. Warm caches can shorten the run,
@@ -158,16 +163,33 @@ gh workflow run release-publish.yml --ref main \
 - Before the approval it takes the prebuilt artifacts of a
   `release-artifacts.yml` run on `release` or `changeset-release/*` that
   built the published tree: the release commit's own run first, else the
-  Version Packages head's (a dry run may name old workflows' runs with
-  `legacy-run-ids` instead). It checks them, runs `cargo package` on every crate, embeds and
+  Version Packages head's. It checks them, runs `cargo package` on every crate, embeds and
   tests the Go module, and attaches every asset to the draft release (create
   the draft with its notes first, with `github-release.yml`).
 - Every publish leg (npm, crates.io, Go tag, Swift mirror, and Maven while
   Kotlin's channel is `central`)
   waits on `publish` at the same moment: approve them together. Inspector
-  stages and promotes after npm; the draft is published as Latest last.
+  stages and promotes after npm; the draft is published as Latest after every
+  leg but Swift, and only once npm serves every package but the React Native ones.
+- npm lists a version minutes after accepting it. "npm serves every package"
+  waits up to 20 min, then fails and names what is missing; the release stays a
+  draft. "Re-run failed jobs" waits again, without a new npm approval or upload.
+  It doesn't wait for `jazz-rn`, `jazz-rn-android` and `jazz-rn-ios`, which npm can
+  list much later: a warning names those still missing. Say so when announcing the
+  release, until they can be installed.
+  If a package stays missing, see on npmjs.com whether it awaits approval.
+  It also fails, at once, if npm's file differs from this run's: the release was
+  partly published from another build. Continue with that build (`artifacts-run-id`).
+- The Swift leg starts with the others, but pushes its tag only once the public
+  release serves the library its package downloads (up to 45 min). If another
+  leg fails, the release stays a draft and Swift gives up soon after, with
+  nothing pushed.
+  If only Swift fails, the release is public without its Swift version until
+  the re-run.
 - Each leg skips what is already published: after a partial failure, use
   "Re-run failed jobs" (the re-run waits for approval again).
+  A new run may take a different build of the same tree (the release commit's own,
+  once it is done): give it the first run's `artifacts-run-id`.
 - While Maven Central is paused ([Kotlin](#kotlin)), the Maven leg needs no
   approval: it signs the bundle with a throwaway key, checks it and uploads
   nothing. It must still succeed. "Maven Central serves it" is skipped. The
@@ -220,7 +242,18 @@ gh workflow run release-publish.yml --ref main \
 ## Current automation boundaries
 
 `changesets-release-pr.yml` creates versions/changelogs and the release PR; it does
-not publish. `release-publish.yml`, dispatched by hand, publishes every registry
+not publish. A push to `release` is tested and built once:
+
+- With changesets to release, on the Version Packages head: full CI, Release
+  artifacts and the Release candidate dry run. Runs of its older commits are
+  cancelled, except those of a merged commit or one with a real candidate.
+- With none left (after merging the Version Packages PR), on `release` itself.
+
+If a run doesn't start, the workflow fails, the commit gets a failed
+`release-checks` status and publishing refuses it. Then run "Changesets Release
+PR" again on `release`.
+
+`release-publish.yml`, dispatched by hand, publishes every registry
 and then the GitHub Release (drafted first with `github-release.yml`). Do not
 assume a green Changesets action or an existing tag means the packages or the
 GitHub Release have been published.

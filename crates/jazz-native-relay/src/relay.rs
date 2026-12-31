@@ -1350,7 +1350,8 @@ impl RelayWorker {
             FileOptions::default(),
         ))
         .map_err(|error| RelayError::Host(error.into()))?;
-        let persistent = block_on(Binding::new(db, config.identity, false));
+        let persistent = block_on(Binding::new(db, config.identity, false))
+            .map_err(|error| RelayError::Host(error.into()))?;
         let (persistent_dirty, persistent_deadline) = hook(&persistent);
         Ok(Self {
             schema: config.schema,
@@ -1516,7 +1517,8 @@ impl RelayWorker {
             db.seed_seq_floor(high_water);
         }
         block_on(db.set_identity_claims(identity.author, claims.clone()));
-        let binding = block_on(Binding::new(db, identity, false));
+        let binding = block_on(Binding::new(db, identity, false))
+            .map_err(|error| RelayError::Host(error.into()))?;
         block_on(binding.set_non_durable_client());
         let (dirty, deadline) = hook(&binding);
         let encryption = runtime.map(|built| {
@@ -1812,13 +1814,15 @@ impl RelayWorker {
         db.seed_seq_floor(high_water);
         // Statuses compare by revision: the new store continues the old's.
         db.seed_pending_revision(revision);
+        block_on(db.become_replica()).map_err(|error| error.to_string())?;
         if let Some(hint) = self.remote_link_hint {
             block_on(db.set_remote_link_hint(hint));
         }
         let author = self.identity.author;
         let claims = self.claims.clone().unwrap_or_default();
         block_on(db.set_identity_claims(author, claims.clone()));
-        self.persistent = block_on(Binding::new(db, self.identity, false));
+        self.persistent =
+            block_on(Binding::new(db, self.identity, false)).map_err(|error| error.to_string())?;
         (self.persistent_dirty, self.persistent_deadline) = hook(&self.persistent);
         for client in self.clients.values_mut() {
             client.authority = self.persistent.clone();

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -61,23 +62,30 @@ test("provenance gate exempts only the listed Better Auth columns", () => {
 });
 
 test("official examples do not duplicate Jazz provenance", () => {
-  const offenders = [];
-
-  function visit(directory) {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      const file = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (entry.name !== "node_modules") visit(file);
-      } else if (entry.isFile() && entry.name === "jazz.app.json") {
-        for (const column of conventionalProvenanceColumns(
-          JSON.parse(fs.readFileSync(file, "utf8")),
-        ))
-          offenders.push(`${path.relative(root, file)}: ${column}`);
-      }
-    }
-  }
-
-  visit(path.join(root, "examples"));
+  // Git's list, not a walk of the folders: jazz-rn-packaging.test.mjs, which
+  // runs at the same time, regenerates the Expo example's ignored `android` and
+  // `ios`. New files that aren't committed yet are in it too.
+  const files = execFileSync(
+    "git",
+    [
+      "ls-files",
+      "-z",
+      "--cached",
+      "--others",
+      "--exclude-standard",
+      "--",
+      ":(glob)examples/**/jazz.app.json",
+    ],
+    { cwd: root, encoding: "utf8" },
+  )
+    .split("\0")
+    .filter((file) => file && fs.existsSync(path.join(root, file)));
+  assert.ok(files.length > 0, "no example has a jazz.app.json");
+  const offenders = files.flatMap((file) =>
+    conventionalProvenanceColumns(JSON.parse(fs.readFileSync(path.join(root, file), "utf8"))).map(
+      (column) => `${file}: ${column}`,
+    ),
+  );
   assert.deepEqual(
     offenders,
     [],

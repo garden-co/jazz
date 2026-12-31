@@ -2624,6 +2624,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 governed_builds: Cell::default(),
                 operation: futures::lock::Mutex::new(()),
                 staging_policy: Cell::default(),
+                base_wait: Cell::new(sync::BASE_WAIT),
                 unit_inserts: RefCell::default(),
                 account_registry: RefCell::default(),
                 #[cfg(feature = "e2ee-client")]
@@ -2717,7 +2718,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 deferred: RefCell::new(None),
                 trusted_rows: RefCell::new(BTreeMap::new()),
                 inherited_heads: RefCell::new(HashMap::new()),
-                unit_deletes: RefCell::new(Vec::new()),
                 column_codes: RefCell::default(),
                 gone: RefCell::new(Vec::new()),
                 #[cfg(any(test, feature = "testing"))]
@@ -3714,6 +3714,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     #[doc(hidden)]
     pub fn keep_variants_for_import(&self, kept: BTreeMap<(String, String), BTreeSet<String>>) {
         self.inner.kept_variants.replace(kept);
+    }
+
+    /// Tests only: how long this relay holds a commit built on another
+    /// session's that never reached it, instead of [`sync::BASE_WAIT`]. A
+    /// wait already running starts again, so zero ends it at the next tick.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_base_wait_for_test(&self, wait: std::time::Duration) {
+        self.inner.base_wait.set(wait);
+        for session in self.inner.sessions.borrow_mut().iter_mut() {
+            session.base_waits.clear();
+        }
     }
 
     /// Run this store's wall clock at `ms` (Unix ms) from now on, or the
@@ -4983,9 +4994,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .db_scope("w", async || {
                     // Boxed: applying a write is a large future, and every
                     // scope above would otherwise carry and move its state.
-                    inner.unit_deletes.borrow_mut().clear();
                     let handle = Box::pin(apply(inner, seq, origin, ops)).await?;
-                    inner.prune_unit_deletes().await?;
                     // The authority records the fate of a commit made under a
                     // client's id in the commit itself.
                     {
@@ -8972,7 +8981,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
-        self.unit_deletes.borrow_mut().clear();
     }
 
     /// Note a unit's fresh insert of `row` on branch `key` (see
@@ -9012,7 +9020,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         self.unit_shape.set((0, false));
         self.trusted_rows.borrow_mut().clear();
         self.unit_inserts.borrow_mut().clear();
-        self.unit_deletes.borrow_mut().clear();
     }
 
     /// End a unit written at `seq`: ground its writes (SPEC 7). The first
@@ -11099,58 +11106,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
-    /// For a latest-only table whose row's current version is an accepted
-    /// tombstone that authored no content ([`STATE_NO_CONTENT`]), drop
-    /// every accepted version in its history too (`INV-HIST-26`). Such a
-    /// tombstone holds the cells of the version it deleted, so keyed fanout
-    /// reads the row's keys from it and the superseded image is a second
-    /// copy of the row; no later write is built over a deleted row (a
-    /// restore supersedes the tombstone). A tombstone whose commit also
-    /// wrote the row (an update and a delete in one transaction, or an edit
-    /// merged over a delete) holds other cells than the version it
-    /// superseded, which keyed fanout still reads to find the subscriptions
-    /// the row leaves: that one stays, as for any write. Pending versions
-    /// stay, and a tombstone that is still pending (a replica's own delete)
-    /// keeps the settled image under it, which a rejection restores.
-    pub(crate) async fn prune_deleted_history(
-        &self,
-        prune: bool,
-        stored: &str,
-        row: RowUuid,
-        key: &[u8],
-    ) -> Result<(), Error> {
-        if !prune {
-            return Ok(());
-        }
-        let pending = Pos::UNSETTLED.t();
-        self.exec(
-            &format!(
-                "DELETE FROM {history} WHERE id = ?1 AND _branch = ?2 AND _writer = X'' \
-                 AND _clock BETWEEN 0 AND ?3 - 1 AND EXISTS (SELECT 1 FROM {current} \
-                 WHERE id = ?1 AND _branch = ?2 AND _writer = X'' AND _clock BETWEEN 0 AND ?3 - 1 \
-                 AND (_state & {STATE_DELETED}) <> 0 AND (_state & {STATE_NO_CONTENT}) <> 0)",
-                history = quote(&format!("{stored}__h")),
-                current = quote(stored),
-            ),
-            crate::storage::params![row.0.as_bytes().to_vec(), key, pending],
-        )
-        .await
-        .map_err(storage)?;
-        Ok(())
-    }
-
-    /// Prune the history of the latest-only rows the unit deleted
-    /// ([`Self::prune_deleted_history`]). Run once the unit has passed its
-    /// checks: a serializable upload's stale-base check reads the versions
-    /// a delete superseded to find those its writer missed.
-    pub(crate) async fn prune_unit_deletes(&self) -> Result<(), Error> {
-        let deleted = std::mem::take(&mut *self.unit_deletes.borrow_mut());
-        for (stored, row, key) in deleted {
-            self.prune_deleted_history(true, &stored, row, &key).await?;
-        }
-        Ok(())
-    }
-
     /// Copy-on-write: materialize an inherited base row into the head.
     #[allow(clippy::too_many_arguments)]
     async fn copy_on_write(
@@ -11357,22 +11312,28 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 }
             }
         }
-        // A replicated insert from a version without a branch column keys
-        // its row by that column's immutable default (INV-BVIEW-19).
-        if write.stored_names {
-            for column in &table.branch_by {
-                if !cells.contains_key(column)
-                    && let Some(default) = table.column(column).and_then(|c| c.default.clone())
-                {
-                    cells.insert(column.clone(), default);
-                }
+        // An insert that names no branch, or comes from a version without
+        // the branch column, keys its row by that column's immutable default
+        // (INV-BVIEW-19).
+        let as_named = table.row_branch_key(&cells);
+        for column in &table.branch_by {
+            if !cells.contains_key(column)
+                && let Some(default) = table.column(column).and_then(|c| c.default.clone())
+            {
+                cells.insert(column.clone(), default);
             }
         }
         let key = table.row_branch_key(&cells);
         let row = row_id.unwrap_or_else(|| self.ids.borrow_mut().next_row_id());
         let cells = self.merged_cells(table, row, None, None, cells).await?;
         self.refuse_withheld(table, row, &key).await?;
-        match self.existing_state(&table.stored, row, &key).await? {
+        let mut held = self.existing_state(&table.stored, row, &key).await?;
+        // A create that left a branch column out used to be stored without
+        // its default: that is this row still, not another of the same id.
+        if held.is_none() && as_named != key {
+            held = self.existing_state(&table.stored, row, &as_named).await?;
+        }
+        match held {
             Some((_, true, true)) => return Err(row_erased(&table_name.to_string(), row)),
             Some((_, true, false)) => return Err(row_already_deleted(row)),
             Some((_, false, _)) => return Err(row_already_exists(row)),
@@ -12082,11 +12043,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     false,
                 )
                 .await?;
-                if prune {
-                    self.unit_deletes
-                        .borrow_mut()
-                        .push((table.stored.clone(), row, key.clone()));
-                }
             }
             // Deleting an inherited row is a head register: a head tombstone
             // that masks the base row.
@@ -12635,6 +12591,20 @@ pub(crate) enum StagedOp {
         RestoreOptions,
     ),
     Move(String, BranchSelector, BranchSelector, RowUuid),
+}
+
+impl StagedOp {
+    /// Whether the write names the branch it is of.
+    pub(crate) fn names_branch(&self) -> bool {
+        match self {
+            StagedOp::Insert(.., opts) => opts.target != ExactWriteTarget::Root,
+            StagedOp::Restore(.., opts) => opts.target != ExactWriteTarget::Root,
+            StagedOp::Update(.., opts) => opts.target != WriteTarget::Root,
+            StagedOp::Upsert(.., opts) => opts.target != WriteTarget::Root,
+            StagedOp::Delete(.., opts) => opts.target != WriteTarget::Root,
+            StagedOp::Move(..) => true,
+        }
+    }
 }
 
 impl<Driver: SqlConnection + Send> Db<Driver> {
@@ -13449,12 +13419,6 @@ struct Store<
     /// base row (SPEC 7). Cleared at every unit and overlay boundary
     /// ([`Store::start_unit_heads`]), never left to another unit.
     inherited_heads: RefCell<InheritedHeads>,
-    /// Rows of latest-only tables the current unit deleted: (stored table,
-    /// row, branch key). Their history is pruned once the unit has passed
-    /// its checks ([`Store::prune_unit_deletes`]), which read the versions
-    /// the deletes superseded; cleared when a unit or a standalone write
-    /// starts, and when a unit rolls back.
-    unit_deletes: RefCell<Vec<(String, RowUuid, Vec<u8>)>>,
     /// Each stored table's column positions, the codes authored-column
     /// bitmasks use (SPEC 4 §4.6), read on first use.
     column_codes: RefCell<HashMap<String, HashMap<String, u32>>>,
@@ -13552,6 +13516,8 @@ struct Store<
     /// Limits on local streaming uploads and on pushed nodes awaiting
     /// their commit.
     staging_policy: Cell<LargeValueStagingPolicy>,
+    /// See [`sync::BASE_WAIT`].
+    base_wait: Cell<std::time::Duration>,
     /// Dropped uploads queue cleanup without recursively borrowing the owner.
     upload_cleanup: Rc<RefCell<Vec<[u8; 32]>>>,
     /// `conn.total_changes()` after the last large-value reclaim pass that
@@ -13783,14 +13749,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             return Ok(0);
         }
+        let unsaved = match &pending {
+            Some(pending) => self.unsaved_roots(pending).await?,
+            None => Default::default(),
+        };
         #[cfg(any(test, feature = "testing"))]
         self.reclaim_passes.set(self.reclaim_passes.get() + 1);
         let deleted = conn
             .scope("reclaim", async |conn| {
                 crate::large::reclaim_unnamed(conn, &self.chunks, budget, |root| {
-                    pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.borrow().names_root(root))
+                    unsaved.contains(root)
+                        || pending
+                            .as_ref()
+                            .is_some_and(|pending| pending.borrow().names_root(root))
                 })
                 .await
             })
@@ -15201,8 +15172,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner.defer_checks();
                     let applied = (async {
                         let () = inner.apply_with_edits(ops, &batch.edits, 0, seq).await?;
-                        inner.finish_checks(seq).await.map_err(refused_at_commit)?;
-                        inner.prune_unit_deletes().await
+                        inner.finish_checks(seq).await.map_err(refused_at_commit)
                     })
                     .await;
                     if applied.is_err() {
@@ -16301,6 +16271,77 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             .await
     }
 
+    /// Only widen a plain page of stored rows. One staged row can move one
+    /// other row across each edge. Related rows can change many results, and
+    /// fetching another parent can bring all its children along with it.
+    fn mergeable_fetch(
+        &self,
+        prepared: &PreparedQuery,
+        prefix: usize,
+        identity: Option<AuthorSubject>,
+        source: &ReadViewSourceSpec,
+    ) -> Result<Option<PreparedQuery>, Error> {
+        let query = &prepared.query;
+        let Some(limit) = query.limit else {
+            return Ok(None);
+        };
+        if limit == 0
+            || prefix == 0
+            || !query.array_subqueries.is_empty()
+            || !query.includes.is_empty()
+            || !row_local(query)
+            || !matches!(source, ReadViewSourceSpec::Current)
+            || prepared.schema.is_some()
+            || crate::schema::history::is_history_table(&query.table)
+        {
+            return Ok(None);
+        }
+        let inner = &self.db.inner;
+        let schema = inner.published_schema.borrow();
+        let Some(table) = schema.tables.get(&query.table) else {
+            return Ok(None);
+        };
+        // Staged rows are counted by UUID, which branch copies can share.
+        if !table.branch_by.is_empty() {
+            return Ok(None);
+        }
+        let batches = inner.batches.borrow();
+        let Some(batch) = batches.get(&self.id) else {
+            return Ok(None);
+        };
+        let staged = Store::<Driver>::staged_rows(batch, prefix)?;
+        let Some(&n) = staged.get(&table.stored) else {
+            return Ok(None);
+        };
+        // sync::remote_query sends the prefix through offset + limit. Its
+        // widened end is also an upper bound on the widened limit itself.
+        if limit
+            .checked_add(query.offset)
+            .and_then(|end| end.checked_add(n))
+            .is_none()
+        {
+            return Ok(None);
+        }
+        // Only the policy can read other tables here. Inspect it alone so
+        // the query's filters and ordering keep their actual read options.
+        let policies = schema.policy_schema();
+        if policies
+            .by_stored(&table.stored)
+            .and_then(|t| t.policy(Operation::Select))
+            .is_some_and(|policy| !row_local_policy(policy))
+        {
+            let author = identity.unwrap_or(inner.identity.author);
+            let reads = inner.policy_reads(policies, &table.stored, author)?;
+            if reads.iter().any(|name| staged.contains_key(name)) {
+                return Ok(None);
+            }
+        }
+        // Fetching an extra row also brings the rows its read policy needs.
+        let mut widened = query.clone();
+        widen(&mut widened.limit, &mut widened.offset, n);
+        Ok(Some(prepared.with_query(widened, "widened")))
+    }
+
     /// Also says whether the global authority answered the read: every
     /// fetch it made upstream was answered, and answered globally
     /// (`Db::fetch`). A read that fell back to the replica, or asked
@@ -16481,11 +16522,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             // least as new as that answer), with other writers' unsettled
             // rows visible, as a serializable read's overlay shows them.
             // As outside a transaction, the query must have a synced shape.
-            self.db.remote_shape(&prepared.query)?;
+            let widened = self.mergeable_fetch(prepared, prefix.ops, identity, source)?;
+            let hydrated = widened.as_ref().unwrap_or(prepared);
+            self.db.remote_shape(&hydrated.query)?;
             answer = self
                 .db
                 .fetch_marked(
-                    prepared,
+                    hydrated,
                     None,
                     include_deleted,
                     reach,
