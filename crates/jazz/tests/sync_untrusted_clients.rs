@@ -419,6 +419,48 @@ fn a_signed_up_guest_takes_over_its_node() {
     ));
 }
 
+/// A session asks again for a version its own commit wrote. The current
+/// version of a row it may read ships either way; an earlier one only to
+/// the identity that wrote it. Being able to take the writer's node over is
+/// not enough: a signed-in user gets the guest's once the node is theirs.
+#[test]
+fn an_earlier_version_is_sent_again_only_to_who_wrote_it() {
+    let server = server();
+    let (_store, id, kind) = owned_node(&server, guest_of(1));
+    let query = server.prepare_query(&Query::from("messages")).unwrap();
+    let all = || block_on(server.all(&query, ReadOpts::default())).unwrap();
+    let row = all()[0].row_uuid();
+    let first = server.accepted_through();
+    let body = [("body".to_owned(), Value::String("second".to_owned()))].into();
+    block_on(server.update("messages", row, body, Default::default())).unwrap();
+    let second = server.accepted_through();
+
+    let resent_to = |who: AuthorSubject| {
+        let (_c, s, up, down) = pipe();
+        server.accept_subscriber(s, who).unwrap();
+        up.borrow_mut().push_back(SyncMessage::ResendWhole {
+            rows: vec![("messages".to_owned(), *row.0.as_bytes(), Vec::new(), first)],
+        });
+        block_on(server.tick()).unwrap();
+        let sent: Vec<u64> = (down.borrow().iter())
+            .filter_map(|m| match m {
+                SyncMessage::Rows { images, .. } => Some(images),
+                _ => None,
+            })
+            .flatten()
+            .map(|image| image.at.seq)
+            .collect();
+        assert!(sent.contains(&second), "the current version: {sent:?}");
+        sent.contains(&first)
+    };
+    let signed_in = signed_in_as(1, "urn:jazz:backend");
+    assert!(resent_to(guest_of(1)));
+    assert!(!resent_to(user(9)));
+    assert!(!resent_to(signed_in));
+    assert!(commit_as(&server, signed_in, id.node, id.time.0 + 1, &kind));
+    assert!(resent_to(signed_in));
+}
+
 /// The account later signs in another way on the same device (another
 /// issuer, or an identity the backend linked): that principal takes the
 /// node over, and the earlier one takes it back when it signs in again.

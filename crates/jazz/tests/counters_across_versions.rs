@@ -1179,3 +1179,178 @@ fn a_thin_client_writes_by_its_own_version() {
         }
     }
 }
+
+/// A link of this build, which loses the commits it is to send while
+/// `losing`.
+struct Current {
+    inner: Box<dyn Transport>,
+    losing: bool,
+}
+
+impl Transport for Current {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        if self.losing && matches!(message, SyncMessage::Commit { .. }) {
+            return Ok(());
+        }
+        self.inner.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.inner.try_recv()
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        jazz::wire::current_wire_features()
+    }
+
+    fn features_known(&self) -> bool {
+        true
+    }
+}
+
+fn connect_current(client: &Db, server: &Db, losing: bool) -> Upstream {
+    let current = |inner, losing| Box::new(Current { inner, losing });
+    let (client_side, server_side) = duplex();
+    let up = block_on(client.connect_upstream(current(client_side, losing)));
+    block_on(server.accept_subscriber(current(server_side, false), AuthorSubject::SYSTEM)).unwrap();
+    up
+}
+
+/// The store at `path`, opened by a host that doesn't know the app's schema.
+fn open_without_tables(path: &Path, node: NodeUuid) -> Db {
+    let config = config(compile_schema(&Schema::default()), node);
+    let db = block_on(Db::open_at(config, path, FileOptions::default())).unwrap();
+    block_on(db.become_replica()).unwrap();
+    db.track_upstream_rejections();
+    db
+}
+
+/// A store opened without tables uploads an offline update of a number as
+/// the version it was made under means it, whether the server had the next
+/// version before the update, after it, or got it between two connections of
+/// this store.
+#[test]
+fn a_store_opened_without_tables_uploads_a_number_as_its_writer_meant_it() {
+    use N::{Counter, Plain};
+    for declared in [[Plain, Counter], [Counter, Plain]] {
+        for admitted in ["before", "after", "while connected"] {
+            let app = App::new(ColumnType::BigInt, &declared);
+            let dir = tempfile::tempdir().unwrap();
+            let core = app.core(&dir.path().join("core.sqlite"));
+            if admitted == "before" {
+                app.admit_into(&core);
+            }
+            let servers = [&core];
+            let row = app.insert(&servers, 0, "docs", 100);
+            let path = dir.path().join("client.sqlite");
+            let node = next_node();
+            {
+                let config = app.config(0, node);
+                let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
+                app.set(&app.attach(db, &servers, 0), "docs", row, 101);
+            }
+            if admitted == "after" {
+                app.admit_into(&core);
+            }
+            let db = open_without_tables(&path, node);
+            if admitted == "while connected" {
+                let up = connect_current(&db, &core, true);
+                pump(&servers, &db);
+                app.admit_into(&core);
+                pump(&servers, &db);
+                assert_eq!(db.pending_upload_count(), 1);
+                drop(up);
+            }
+            let _up = connect_current(&db, &core, false);
+            pump(&servers, &db);
+            let case = format!("{declared:?}, version 1 admitted {admitted}");
+            assert_eq!(rejections(&db), [""; 0], "{case}");
+            assert_eq!(db.pending_upload_count(), 0, "{case}");
+            assert_eq!(read(&app.client(&core, 1).db, "docs", row), 101, "{case}");
+        }
+    }
+}
+
+/// Where unsent updates of two versions mean a number differently, no one
+/// version reads both right: a store opened without tables keeps them all. So
+/// it does where the newest was made under a version without the number.
+#[test]
+fn a_store_opened_without_tables_keeps_numbers_no_one_version_reads_right() {
+    use N::{Absent, Counter, Plain};
+    for (declared, first, then) in [
+        (vec![Plain, Counter], 0, 1),
+        (vec![Counter, Plain], 0, 1),
+        (vec![Absent, Plain, Counter], 1, 0),
+    ] {
+        let app = App::new(ColumnType::BigInt, &declared);
+        let dir = tempfile::tempdir().unwrap();
+        let core = app.core(&dir.path().join("core.sqlite"));
+        app.admit_into(&core);
+        let servers = [&core];
+        let row = app.insert(&servers, first, "docs", 100);
+        let path = dir.path().join("client.sqlite");
+        let node = next_node();
+        {
+            let config = app.config(first, node);
+            let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
+            app.set(&app.attach(db, &servers, first), "docs", row, 101);
+        }
+        {
+            let config = app.config(then, node);
+            let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
+            let mut cells = BTreeMap::from([("title".to_owned(), Value::String("b".to_owned()))]);
+            if declared[then] != Absent {
+                cells.insert("n".to_owned(), number(&app.ty, 7));
+            }
+            block_on(db.insert("docs", cells, InsertOptions::default())).unwrap();
+        }
+        let db = open_without_tables(&path, node);
+        let _up = connect_current(&db, &core, false);
+        pump(&servers, &db);
+        assert_eq!(rejections(&db), [""; 0], "{declared:?}");
+        assert_eq!(db.pending_upload_count(), 2, "{declared:?}");
+        assert_eq!(
+            read(&app.client(&core, first).db, "docs", row),
+            100,
+            "{declared:?}"
+        );
+    }
+}
+
+/// An older build didn't record which version wrote an update. Where the
+/// app's versions mean its number differently, a store opened without tables
+/// keeps it: no server could be told how to read it.
+#[test]
+fn a_store_opened_without_tables_keeps_a_number_of_an_unknown_version() {
+    use N::{Counter, Plain};
+    for declared in [[Plain, Counter], [Counter, Plain]] {
+        let app = App::new(ColumnType::BigInt, &declared);
+        let dir = tempfile::tempdir().unwrap();
+        let core = app.core(&dir.path().join("core.sqlite"));
+        app.admit_into(&core);
+        let servers = [&core];
+        let row = app.insert(&servers, 0, "docs", 100);
+        let path = dir.path().join("client.sqlite");
+        let node = next_node();
+        {
+            let config = app.config(0, node);
+            let db = block_on(Db::open_at(config, &path, FileOptions::default())).unwrap();
+            app.set(&app.attach(db, &servers, 0), "docs", row, 101);
+        }
+        let forget = "DELETE FROM _jazz_meta WHERE k = 'pending_versions.v1'";
+        let forgotten = rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(forget, []);
+        assert_eq!(forgotten.unwrap(), 1);
+        let db = open_without_tables(&path, node);
+        let _up = connect_current(&db, &core, false);
+        pump(&servers, &db);
+        assert_eq!(rejections(&db), [""; 0], "{declared:?}");
+        assert_eq!(db.pending_upload_count(), 1, "{declared:?}");
+        assert_eq!(
+            read(&app.client(&core, 1).db, "docs", row),
+            100,
+            "{declared:?}"
+        );
+    }
+}

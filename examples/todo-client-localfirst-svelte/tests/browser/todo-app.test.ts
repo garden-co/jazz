@@ -1,4 +1,5 @@
 import { todoCrudTest } from "../../../testing/todo-app-scenarios.js";
+import { appReady } from "../../../testing/app-ready.js";
 /**
  * E2E browser tests for the Svelte todo app.
  *
@@ -63,11 +64,7 @@ describe("Svelte Todo App E2E", () => {
     mounts.push({ instance, container: el, storageNamespace });
 
     // Wait for JazzProvider to initialise and TodoList to render
-    await waitFor(
-      () => el.querySelector("#todo-list") !== null,
-      5000,
-      "App should render the todo list",
-    );
+    await appReady(el, "#todo-list");
 
     return el;
   }

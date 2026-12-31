@@ -1057,9 +1057,9 @@ export class SharedBrowserWorkerConnection implements BrowserWorkerConnection {
     this.connection?.updateAuth(authJson, sessionClaims);
   }
 
-  async disconnect(): Promise<void> {
+  async disconnect(options?: { repeat?: true }): Promise<void> {
     await this.ready();
-    await this.connection?.disconnect();
+    await this.connection?.disconnect(options);
   }
 
   async reconnect(authJson: string, sessionClaims: Record<string, unknown>): Promise<void> {

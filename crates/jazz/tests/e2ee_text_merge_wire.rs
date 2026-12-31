@@ -1530,6 +1530,51 @@ fn an_offline_edit_through_a_relay_that_lacks_the_doc_is_marked_all_the_same() {
     }
 }
 
+/// SPEC 4 §4.6: Alice types on top of what the user just wrote in Bob's tab,
+/// behind the same relay. Bob's edit is merged with Carol's before the relay
+/// hears of Alice's. Alice never saw Carol's words, so hers is marked too,
+/// rather than counted as having removed them.
+#[test]
+fn an_edit_on_another_tab_s_is_marked_for_what_neither_saw() {
+    let mut net = Net::new();
+    let carol = net.join(0x52, "red");
+    let all = current_wire_features();
+    let relay = open(0x60, true);
+    let [alice, bob] = [0x61, 0x62].map(|node| open(node, true));
+    for db in [&relay, &alice, &bob] {
+        block_on(db.set_identity_claims(author(0x60), claims("red")));
+    }
+    link_with(&net.core, &relay, author(0x60), "red", (all, all));
+    for tab in [&alice, &bob] {
+        link_with(&relay, tab, author(0x60), "red", (all, all));
+    }
+    let _subs = [&alice, &bob].map(subscribe_doc);
+    let pump = |dbs: &[&Db]| {
+        for _ in 0..12 {
+            for db in dbs {
+                block_on(db.tick()).unwrap();
+            }
+        }
+    };
+    let write = |tab: &Db, text: &str| {
+        let body = BTreeMap::from([("body".to_owned(), Value::Bytes(seal(text)))]);
+        block_on(tab.update("docs", doc(), body, UpdateOptions::default())).unwrap();
+    };
+    pump(&[&alice, &bob, &relay, &net.core]);
+    net.write_body(carol, "seed carol");
+    net.sync_only(&[carol]);
+    write(&bob, "bob seed");
+    pump(&[&bob, &relay, &alice]);
+    write(&alice, "bob seed alice");
+    pump(&[&relay, &net.core]);
+    let bobs = latest_seq(&net.core);
+    assert_eq!(net.marks(), [bobs]);
+    pump(&[&alice, &bob, &relay, &net.core]);
+    let alices = latest_seq(&net.core);
+    assert!(alices > bobs);
+    assert_eq!(net.marks(), [bobs, alices]);
+}
+
 /// SPEC 8 §8.1.1: a link that did not negotiate the feature carries none of
 /// it: no merge row (not even through the target row's watch), no
 /// `MergeRows`. Its rows ship as plain `Rows`, as on `main`.

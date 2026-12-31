@@ -297,7 +297,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd crates/jazz-napi && pnpm exec napi version --npm-dir npm)
-          node -e 'const fs=require("fs");const p="crates/jazz-napi/package.json";const pkg=JSON.parse(fs.readFileSync(p,"utf8"));const deps=[];for(const e of fs.readdirSync("crates/jazz-napi/npm",{withFileTypes:true})){if(!e.isDirectory())continue;deps.push([JSON.parse(fs.readFileSync(`crates/jazz-napi/npm/${e.name}/package.json`,"utf8")).name,pkg.version]);}deps.sort((a,b)=>a[0].localeCompare(b[0]));pkg.optionalDependencies=Object.fromEntries(deps);fs.writeFileSync(p,`${JSON.stringify(pkg,null,2)}\n`);'
+          node dev/artifacts/sync-napi-optional-deps.mjs
           pnpm --filter inspector run build:embedded
           pnpm --filter jazz-tools run stage:inspector-overlay
           export JAZZ_NATIVE_RELAY_SOURCE_REVISION="${SOURCE_SHA}"
@@ -313,9 +313,7 @@ jobs:
           node dev/artifacts/rn-packages.mjs pack "${out}"
           rm -f "${out}/rn-packages.json"
           node dev/artifacts/verify-packed-napi.mjs "${out}/jazz-napi-${VERSION}.tgz"
-          tar -tzf "${out}/jazz-tools-${VERSION}.tgz" > "${RUNNER_TEMP}/tools-files.txt"
-          grep -qx "package/dist/dev/inspector-overlay/embedded/embedded.html" "${RUNNER_TEMP}/tools-files.txt"
-          grep -qx "package/dist/dev/inspector-overlay/embedded/backend.html" "${RUNNER_TEMP}/tools-files.txt"
+          node dev/artifacts/verify-packed-inspector.mjs "${out}/jazz-tools-${VERSION}.tgz"
           (cd "${out}" && sha256sum *.tgz > NPM-SHA256SUMS && cat NPM-SHA256SUMS)
 
       - name: Manifest

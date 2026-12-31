@@ -72,6 +72,8 @@ type TabPeer = {
    * refused (`identity_mismatch`) rather than relayed as the first one's.
    */
   author: Uint8Array;
+  /** What the tab connected with, until its `init`; null for an Inspector's. */
+  joinedWith: BrowserWorkerInitOptions | null;
   port: MessagePort;
   pump: BrowserWorkerTransportPump | null;
   subscriber: Transport | null;
@@ -141,6 +143,8 @@ type RuntimeContext = {
   serverAuthJson: string;
   serverConnectionStarted: boolean;
   explicitlyDisconnected: boolean;
+  /** Whether a tab has asked this worker to disconnect or reconnect. */
+  transportChosen: boolean;
   transportTransition: Promise<void>;
   transportStateEpoch: number;
   transportStateWaiters: Set<() => void>;
@@ -204,6 +208,33 @@ async function publishWorkerSessionClaims(
     ),
   );
   context.options.sessionClaims = sessionClaims;
+}
+
+/**
+ * A tab joining with other claims than the worker holds (its user's changed
+ * since the store opened) brings them, with its credential, for every tab,
+ * as an `update-auth` does; `configureServer` keeps the principal. This
+ * doesn't wait for the server: a tab joins offline too, as one opening the
+ * store would.
+ *
+ * Another tab may have updated the worker since this one connected: then the
+ * tab's credential and claims are put in place again, together.
+ */
+async function adoptJoiningClaims(
+  { context, joinedWith }: TabPeer,
+  sessionClaims: Record<string, unknown>,
+): Promise<void> {
+  const claims = canonicalClaimsJson(sessionClaims);
+  if (
+    !joinedWith ||
+    claims === canonicalClaimsJson(context.options.sessionClaims) ||
+    claims !== canonicalClaimsJson(joinedWith.sessionClaims)
+  )
+    return;
+  if (context.serverAuthJson !== joinedWith.authJson) await configureServer(context, joinedWith);
+  // A tab without a credential doesn't replace a sibling's.
+  if (context.serverAuthJson !== joinedWith.authJson) return;
+  await publishWorkerSessionClaims(context, sessionClaims);
 }
 
 type ForegroundLeaseOwner = {
@@ -1286,7 +1317,7 @@ async function connectTab(
       assertAdmission();
     }
     // No await between the final fence, peer publication and listener handoff.
-    attachTab(context, message.tabId, port, message.options.author);
+    attachTab(context, message.tabId, port, message.options.author, message.options);
     releaseClaim();
     finishBootstrap();
     post(port, { type: "runtime-ready" });
@@ -1344,6 +1375,7 @@ function createContext(
     serverAuthJson: options.authJson,
     serverConnectionStarted: false,
     explicitlyDisconnected: false,
+    transportChosen: false,
     transportTransition: Promise.resolve(),
     transportStateEpoch: 0,
     transportStateWaiters: new Set(),
@@ -1711,6 +1743,14 @@ function enqueueTransportTransition(
   return queued;
 }
 
+/** Tells one tab whether the store it shares is explicitly offline. */
+function postTransportState(peer: TabPeer): void {
+  post(peer.port, {
+    type: "transport-state",
+    explicitlyDisconnected: peer.context.explicitlyDisconnected,
+  });
+}
+
 function publishExplicitOffline(context: RuntimeContext): void {
   context.transportStateEpoch += 1;
   broadcast(context, {
@@ -1766,6 +1806,7 @@ function attachTab(
   tabId: string,
   port: MessagePort,
   author: Uint8Array,
+  joinedWith: BrowserWorkerInitOptions | null,
   inspectorAttachment = false,
 ): void {
   closeTab(context, tabId);
@@ -1778,6 +1819,7 @@ function attachTab(
     tabId,
     context,
     author,
+    joinedWith,
     port,
     pump: null,
     subscriber: null,
@@ -2080,6 +2122,9 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
         if (peer.pump || peer.subscriber) throw new Error("Browser tab is already initialized");
         // Admission and installation share the auth transition queue: a rebind
         // must include this subscriber, rather than overtake its storage wait.
+        await adoptJoiningClaims(peer, message.sessionClaims);
+        if (!canPublishAdmission()) return;
+        peer.joinedWith = null;
         assertWorkerSessionClaims(peer.context, message.sessionClaims);
         let unownedSubscriber: Transport | null = null;
         try {
@@ -2103,11 +2148,11 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
             const pending = peer.pendingFrames.splice(0);
             pump.receive(pending);
           }
-          if (peer.context.explicitlyDisconnected) {
-            post(peer.port, { type: "transport-state", explicitlyDisconnected: true });
-          } else {
-            ensureServerConnection(peer.context);
-          }
+          // Once a tab has chosen, that is news to one that was offline
+          // before it joined, whichever way it went.
+          if (peer.context.explicitlyDisconnected || peer.context.transportChosen)
+            postTransportState(peer);
+          if (!peer.context.explicitlyDisconnected) ensureServerConnection(peer.context);
           if (peer.context.storageFailure !== null) {
             post(peer.port, { type: "storage-failure", message: peer.context.storageFailure });
           }
@@ -2171,6 +2216,10 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
     }
     if (message.type === "disconnect") {
       await enqueueTransportTransition(peer.context, async () => {
+        if (message.repeat && peer.context.transportChosen) {
+          postTransportState(peer);
+          return;
+        }
         const wasExplicitlyDisconnected = peer.context.explicitlyDisconnected;
         peer.context.explicitlyDisconnected = true;
         peer.context.serverConnectionStarted = false;
@@ -2185,6 +2234,7 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
           if (!wasExplicitlyDisconnected) ensureServerConnection(peer.context);
           throw error;
         }
+        peer.context.transportChosen = true;
         publishExplicitOffline(peer.context);
       });
       result(peer, message.id);
@@ -2238,6 +2288,7 @@ async function handleTabMessage(peer: TabPeer, message: BrowserFollowerPortReque
         peer.context.serverAuthJson = authJson;
         if (own) await publishWorkerSessionClaims(peer.context, message.sessionClaims);
         peer.context.explicitlyDisconnected = false;
+        peer.context.transportChosen = true;
         peer.context.serverConnectionStarted = dial;
         publishExplicitOffline(peer.context);
       });
@@ -2370,7 +2421,7 @@ function attachInspectorControl(authSessionKey: string, port: MessagePort): void
       } satisfies BrowserInspectorControlEvent);
       return;
     }
-    attachTab(context, message.tabId, message.port, context.options.author, true);
+    attachTab(context, message.tabId, message.port, context.options.author, null, true);
     port.postMessage({ type: "result", id: message.id } satisfies BrowserInspectorControlEvent);
   };
   const dispose = () => {

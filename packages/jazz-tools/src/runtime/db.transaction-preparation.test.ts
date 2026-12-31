@@ -9,6 +9,7 @@ import type { Db } from "./db.js";
 import { beginDbTransactionAfter } from "./db.js";
 import { localAccountConfig } from "./testing/account-fixtures.js";
 import { translateQuery } from "./query-adapter.js";
+import { ownerPreparation } from "./write-preparation.js";
 import { retryAfterKey } from "../encryption/key-retry.js";
 
 // Use the real database and handles with a controlled asynchronous preparation callback.
@@ -352,5 +353,34 @@ it("returns the committed row id when a transaction insert waits for its space k
   const inserted = tx.insert(app.documents, { payload: new Uint8Array([4]) });
   expect(inserted.id).toEqual(expect.any(String));
   await tx.commit().wait({ tier: "local" });
+  await expect(db.all(app.documents, { tier: "local-first" })).resolves.toEqual([inserted]);
+});
+
+it("waits for a space key in a transaction that waited behind another write", async () => {
+  let finish!: () => void;
+  const before = new Promise<void>((resolve) => (finish = resolve));
+  void ownerPreparation(source.client).run(() => before);
+  const tx = db.beginTransaction();
+  const inserted = tx.insert(app.documents, { payload: new Uint8Array([4]) });
+  let keyPending = true;
+  vi.spyOn(source.client, "retryAfterKey").mockImplementation(<T>(operation: () => T) =>
+    retryAfterKey(
+      () => {
+        if (keyPending) {
+          keyPending = false;
+          throw Object.assign(new Error("key needed"), {
+            reason: "key-pending",
+            space: { scopeId: "0a", identifier: "0b" },
+          });
+        }
+        return operation();
+      },
+      async () => "retry",
+    ),
+  );
+  const committed = tx.commit().wait({ tier: "local" });
+  finish();
+  await committed;
+  expect(keyPending).toBe(false);
   await expect(db.all(app.documents, { tier: "local-first" })).resolves.toEqual([inserted]);
 });

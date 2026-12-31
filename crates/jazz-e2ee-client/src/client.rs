@@ -2096,6 +2096,21 @@ impl E2eeClient {
         self.shared.held_clock.set(Some(now + by));
     }
 
+    /// Moves the runtime clock on by `by` and lets it run on from there. A
+    /// clock that is held ([`E2eeClient::advance_settle_clock`]) stays.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn pass_settle_time(&self, by: std::time::Duration) {
+        self.shared.passed.set(self.shared.passed.get() + by);
+    }
+
+    /// The time on the runtime clock, for a test's own deadlines.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
+    pub fn settle_clock(&self) -> web_time::Instant {
+        self.shared.now()
+    }
+
     /// This device: its ID and key pairs. [`ClientError::Closed`] once the
     /// store was wiped, here or by another writer: the device's secrets
     /// are dropped then.

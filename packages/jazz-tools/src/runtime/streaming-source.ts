@@ -50,3 +50,40 @@ export async function* streamingChunks(
     reader.releaseLock();
   }
 }
+
+/** `source`, calling `silent` each time it sends nothing for `ms`. */
+export function noticeSilence(
+  source: StreamingValueSource,
+  ms: number,
+  silent: () => void,
+): StreamingValueSource {
+  type Chunk = Uint8Array | string;
+  const watch = <T>(read: Promise<T>): Promise<T> => {
+    const timer = setTimeout(silent, ms);
+    return read.finally(() => clearTimeout(timer));
+  };
+  // Each call goes straight through: a generator would hold a cancellation
+  // back until the pending read settles.
+  const readable = source as ReadableStream<Chunk>;
+  if (typeof readable.getReader === "function") {
+    return {
+      getReader: () => {
+        const reader = readable.getReader();
+        return {
+          read: () => watch(reader.read()),
+          cancel: () => reader.cancel(),
+          releaseLock: () => reader.releaseLock(),
+        };
+      },
+    } as unknown as StreamingValueSource;
+  }
+  return {
+    [Symbol.asyncIterator]: () => {
+      const iterator = (source as AsyncIterable<Chunk>)[Symbol.asyncIterator]();
+      return {
+        next: () => watch(Promise.resolve(iterator.next())),
+        return: async () => (await iterator.return?.()) ?? { done: true, value: undefined },
+      };
+    },
+  };
+}
