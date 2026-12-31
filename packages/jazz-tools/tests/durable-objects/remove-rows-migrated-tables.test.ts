@@ -10,7 +10,12 @@ import {
   migratedPermissions,
   originalApp,
   originalPermissions,
+  refusesANameThatMeantTwoTables,
   removesRowsOfMigratedTables,
+  retiredNameApp,
+  retiredNamePermissions,
+  reusedNameApp,
+  reusedNamePermissions,
 } from "../../src/backend/fixtures/migrated-tables.js";
 import { createJazz, remote } from "../../src/backend/index.js";
 import { bundleWorker } from "./bundle.js";
@@ -56,6 +61,26 @@ describe.skipIf(!hostBuilt && !process.env.CI)("removing rows on a Durable Objec
           await stopCore();
         },
       };
+    });
+  });
+
+  it("refuses an old name that meant two tables", async () => {
+    const script = await bundleWorker(join(__dirname, "real-core-worker.ts"));
+    const core = await startDurableObjectCore({ script });
+    cleanups.push(() => core.dispose());
+    const appId = await core.appId();
+    await refusesANameThatMeantTwoTables(async (version) => {
+      const store = remote({ url: core.url, appId, secret: core.secret });
+      const jazz = await createJazz({
+        ...{
+          original: { app: originalApp, permissions: originalPermissions },
+          reused: { app: reusedNameApp, permissions: reusedNamePermissions },
+          retired: { app: retiredNameApp, permissions: retiredNamePermissions },
+        }[version],
+        store,
+      }).ready();
+      cleanups.push(() => jazz.close());
+      return jazz;
     });
   });
 });

@@ -1151,10 +1151,13 @@ the change superseded. It is refused outright for:
 Schema versions share stored tables (ch. 10), so the first two apply when
 any admitted version that shares the table declares them, whichever version
 the call names it by. The backend states its schema version's hash with
-the request, and `table` is looked up in that version's names; a table it
-does not have, or a request that states no version, is looked up in the
-schema the store opened with. A version the authority never admitted is
-refused. Erasure (§4.11) finds its table the same way.
+the request, and `table` is looked up in that version's names. A name it does
+not have is taken if every admitted version that has it stores that table
+as the same one, and refused if they differ: the error names the tables it
+could mean, each of which stays reachable by its current name or from a
+backend at a version that has it. A request that states no version is
+looked up in the schema the store opened with. A version the authority
+never admitted is refused. Erasure (§4.11) finds its table the same way.
 
 A truncation is a write of the authority's own. Each truncated row gets a
 new version at a fresh position: it keeps the row's cells and deletion

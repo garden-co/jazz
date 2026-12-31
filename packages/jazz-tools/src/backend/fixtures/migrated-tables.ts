@@ -78,3 +78,63 @@ export async function removesRowsOfMigratedTables(
     await stop();
   }
 }
+
+const one = { tables: { plants: label } };
+const two = { tables: { flowers: label } };
+const three = { tables: { flowers: label, plants: label } };
+const renameFirst = { from: "one", to: "two", renameTables: { flowers: "plants" } };
+
+/** The app whose `plants` is a new table: the first one is `flowers` now. */
+export const reusedNameApp = testApp({
+  ...three,
+  history: { one, two },
+  migrations: [renameFirst, { from: "two", createTables: ["plants"] }],
+});
+/** The app after it: the new `plants` is renamed too, to `pots`. */
+export const retiredNameApp = testApp({
+  tables: { flowers: label, pots: label },
+  history: { one, two, three },
+  migrations: [
+    renameFirst,
+    { from: "two", to: "three", createTables: ["plants"] },
+    { from: "three", renameTables: { pots: "plants" } },
+  ],
+});
+export const reusedNamePermissions = rules("flowers", "plants");
+export const retiredNamePermissions = rules("flowers", "pots");
+
+/**
+ * `plants` meant two tables in turn, and is a name of the newest app no
+ * more: both calls refuse it there and leave the rows. The app that still
+ * has the name, running beside the newest one, erases from its own table.
+ */
+export async function refusesANameThatMeantTwoTables(
+  start: (app: "original" | "reused" | "retired") => Promise<Jazz>,
+): Promise<void> {
+  await start("original");
+  const reused = await start("reused");
+  const newest = await start("retired");
+  const client = await newest.createClient();
+  try {
+    const { db } = client;
+    const flower = await db
+      .insert(retiredNameApp.flowers, { label: "rose" })
+      .wait({ tier: "global" });
+    const pot = await db.insert(retiredNameApp.pots, { label: "clay" }).wait({ tier: "global" });
+    const ids = [flower.id, pot.id];
+
+    for (const call of [newest.eraseRows, newest.truncateHistory]) {
+      await expect(call("plants", ids)).rejects.toMatchObject({
+        status: 400,
+        message: expect.stringMatching(/2 different tables: `flowers`; `pots`/),
+      });
+    }
+    expect(await db.all(retiredNameApp.flowers)).toHaveLength(1);
+    expect(await db.all(retiredNameApp.pots)).toHaveLength(1);
+
+    expect((await reused.eraseRows("plants", ids)).rows).toEqual([pot.id]);
+    expect((await newest.eraseRows(retiredNameApp.flowers, ids)).rows).toEqual([flower.id]);
+  } finally {
+    await client.close();
+  }
+}

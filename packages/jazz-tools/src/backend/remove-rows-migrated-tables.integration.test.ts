@@ -14,7 +14,12 @@ import {
   migratedPermissions,
   originalApp,
   originalPermissions,
+  refusesANameThatMeantTwoTables,
   removesRowsOfMigratedTables,
+  retiredNameApp,
+  retiredNamePermissions,
+  reusedNameApp,
+  reusedNamePermissions,
 } from "./fixtures/migrated-tables.js";
 import { createJazz, remote } from "./index.js";
 
@@ -50,6 +55,25 @@ describe("removing rows of tables a migration created or renamed", () => {
           await core.stop();
         },
       };
+    });
+  }, 60_000);
+
+  it("refuses an old name that meant two tables", async () => {
+    const appId = randomUUID();
+    const core = await startLocalJazzServer({ appId, inMemory: true });
+    cleanups.push(() => core.stop());
+    await refusesANameThatMeantTwoTables(async (version) => {
+      const store = remote({ url: core.url, appId, secret: core.adminSecret });
+      const jazz = await createJazz({
+        ...{
+          original: { app: originalApp, permissions: originalPermissions },
+          reused: { app: reusedNameApp, permissions: reusedNamePermissions },
+          retired: { app: retiredNameApp, permissions: retiredNamePermissions },
+        }[version],
+        store,
+      }).ready();
+      cleanups.push(() => jazz.close());
+      return jazz;
     });
   }, 60_000);
 

@@ -421,3 +421,114 @@ fn a_renamed_tables_old_name_is_refused_as_its_new_one() {
         }
     }
 }
+
+/// The versions of an app whose name `plants` meant two tables, then none:
+///
+/// ```text
+/// v1 plants ──► v2 flowers ──► v3 flowers, plants (new) ──► v4 flowers, pots
+/// ```
+fn reused_name() -> [JazzSchema; 4] {
+    [
+        labelled(&["plants"]),
+        labelled(&["flowers"]),
+        labelled(&["flowers", "plants"]),
+        labelled(&["flowers", "pots"]),
+    ]
+}
+
+/// A store at `path` with every version of [`reused_name`] admitted.
+fn reused_name_store(path: &Path) -> Db {
+    let [v1, v2, v3, v4] = reused_name();
+    let db = authority_at(v1.clone(), path);
+    let rename = |from: &str, to: &str| vec![table_lens(from, to, vec![])];
+    admit(&db, &v2, lens(&v1, &v2, rename("plants", "flowers")));
+    admit(&db, &v3, lens(&v2, &v3, vec![]));
+    admit(&db, &v4, lens(&v3, &v4, rename("plants", "pots")));
+    db
+}
+
+/// Every table a reused name has meant can be erased from by its name in a
+/// version that has it: the current names, or `plants` through the backend
+/// of a version where it means that table, whichever version the store was
+/// opened under.
+#[test]
+fn a_version_that_has_the_name_reaches_each_table_a_reused_name_meant() {
+    let dir = tempfile::tempdir().unwrap();
+    let [v1, _, v3, v4] = reused_name();
+    for (n, opened) in [&v1, &v3, &v4].into_iter().enumerate() {
+        let path = dir.path().join(format!("{n}.sqlite"));
+        drop(reused_name_store(&path));
+        let db = authority_at(opened.clone(), &path);
+        let current = naming(&db, &v4, "flowers");
+        for (version, name, reached, other) in [
+            (&v1, "plants", "flowers", "pots"),
+            (&v3, "plants", "pots", "flowers"),
+            (&v4, "flowers", "flowers", "pots"),
+            (&v4, "pots", "pots", "flowers"),
+        ] {
+            let id = RowUuid::from_bytes(*uuid::Uuid::new_v4().as_bytes());
+            write_twice(&current, reached, id);
+            write_twice(&current, other, id);
+            let (before, untouched) = (count(&current, reached), count(&current, other));
+            let handle = naming(&db, version, name);
+            assert_eq!(block_on(handle.erase_rows(name, &[id])).unwrap().rows, [id]);
+            assert_eq!(count(&current, reached), before - 1, "{name}, opened {n}");
+            assert_eq!(count(&current, other), untouched, "{name}, opened {n}");
+            block_on(db.tick()).unwrap();
+        }
+    }
+}
+
+/// At v4 of [`reused_name`], `plants` could mean `flowers` or `pots`:
+/// refused, naming both, whichever version the store was opened under. A
+/// version without one of the tables says which version has it.
+#[test]
+fn an_old_name_that_meant_two_tables_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let [v1, v2, v3, v4] = reused_name();
+    for (n, opened) in [&v1, &v2, &v3, &v4].into_iter().enumerate() {
+        let path = dir.path().join(format!("{n}.sqlite"));
+        drop(reused_name_store(&path));
+        let db = authority_at(opened.clone(), &path);
+
+        let at = |schema| refusal(block_on(db.handle_naming(&hash(schema), "plants")).map(|_| ()));
+        assert_eq!(
+            at(&v4),
+            "`plants` is not a table of this app's schema version, and other versions gave the \
+             name to 2 different tables: `flowers`; `pots`. Pass the table's current name",
+            "opened {n}"
+        );
+        let v3_hash = hash(&v3).to_string();
+        assert_eq!(
+            at(&v2),
+            format!(
+                "`plants` is not a table of this app's schema version, and other versions gave \
+                 the name to 2 different tables: `flowers`; the `plants` of schema version {}, \
+                 which this version doesn't have. Pass a table's current name, or make the call \
+                 from a backend on a schema version that has the table",
+                &v3_hash[..12]
+            ),
+            "opened {n}"
+        );
+    }
+}
+
+/// An old name that only ever meant one table reaches it, whichever version
+/// the store was opened under, also one that never had the name.
+#[test]
+fn an_old_name_that_meant_one_table_does_not_depend_on_the_opened_version() {
+    let dir = tempfile::tempdir().unwrap();
+    for (n, opened) in [opened(), migrated()].into_iter().enumerate() {
+        let path = dir.path().join(format!("{n}.sqlite"));
+        drop(migrated_store(&path));
+        let db = authority_at(opened, &path);
+        let flowers = naming(&db, &migrated(), "flowers");
+        write_twice(&flowers, "flowers", row(1));
+        let old_name = naming(&db, &migrated(), "plants");
+        let truncated = block_on(old_name.truncate_history("plants", &[row(1)])).unwrap();
+        assert_eq!(truncated.versions_deleted, 1, "opened {n}");
+        block_on(db.tick()).unwrap();
+        let erased = block_on(old_name.erase_rows("plants", &[row(1)])).unwrap();
+        assert_eq!(erased.rows, [row(1)], "opened {n}");
+    }
+}
