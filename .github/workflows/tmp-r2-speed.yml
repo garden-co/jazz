@@ -7,8 +7,25 @@ permissions:
   contents: read
   id-token: write
 jobs:
-  speed:
+  check:
     if: github.head_ref == 'tmp/r2-speed-test' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - name: Write, read and delete one small file in R2
+        env:
+          R2_ACCOUNT: f314f7ffc14d8d5729bfe24290b362c9
+          R2_BUCKET: tmp-ci-cache-speed-test
+          R2_KEY_ID: ${{ secrets.TMP_R2_SPEED_TEST_KEY_ID }}
+          R2_SECRET: ${{ secrets.TMP_R2_SPEED_TEST_SECRET }}
+        run: python3 -I dev/ci/tmp-r2-speed/speed.py check
+  speed:
+    needs: check
     strategy:
       fail-fast: false
       matrix:

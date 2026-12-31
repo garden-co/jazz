@@ -128,6 +128,24 @@ def quantile(v, q):
     return v[min(len(v) - 1, int(q * len(v)))]
 
 
+def check():
+    e = os.environ
+    for name in ("R2_KEY_ID", "R2_SECRET"):
+        v = e.get(name, "")
+        print(f"{name}: {'missing' if not v else 'present, surrounding whitespace' if v != v.strip() else 'present'}")
+        if not v:
+            sys.exit(1)
+    r2 = Store("R2", f"{e['R2_ACCOUNT']}.r2.cloudflarestorage.com", e["R2_BUCKET"], "auto",
+               e["R2_KEY_ID"], e["R2_SECRET"])
+    ok = True
+    for method, body, want in (("PUT", b"hello", 200), ("GET", b"", 200), ("DELETE", b"", 204), ("GET", b"", 404)):
+        status, answer = r2.request(method, "check/probe", body=body)
+        good = status == want and (method != "GET" or status != 200 or answer == b"hello")
+        ok = ok and good
+        print(f"{method}: {status} {error_code(answer) if status >= 400 else ''} {'ok' if good else 'UNEXPECTED'}")
+    sys.exit(0 if ok else 1)
+
+
 def main():
     e = os.environ
     s3 = Store("S3", f"s3.{e['S3_REGION']}.amazonaws.com", e["S3_BUCKET"], e["S3_REGION"],
@@ -192,4 +210,4 @@ def run(s3, r2, s3_prefix, account, prefix):
 
 
 if __name__ == "__main__":
-    main()
+    check() if sys.argv[1:] == ["check"] else main()
