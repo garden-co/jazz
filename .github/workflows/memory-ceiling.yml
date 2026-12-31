@@ -55,9 +55,11 @@ concurrency:
 jobs:
   ceiling:
     name: Memory ceiling
-    # 4 cores and 16 GB, like the machines the numbers in the README came
-    # from; the budgets, not the runner, bound what the processes may use.
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    # GitHub's own machine, which costs nothing for a public repository: 4 cores
+    # and 16 GB, like the machines the numbers in the README came from. The
+    # budgets, not the runner, bound what the processes may use.
+    runs-on: ubuntu-24.04
+    cache-mode: none
     timeout-minutes: 180
     env:
       MODE: ${{ inputs.mode || 'check' }}
