@@ -1375,6 +1375,138 @@ async fn remote_history_subscription_tracks_versions_and_deletion() {
         .await;
 }
 
+/// Alice follows the two newest versions of a task. Each edit Bob makes adds
+/// one and pushes out the older of the two she sees, and the change names that
+/// one, though both are versions of one row. The list she keeps by applying
+/// the changes stays the one a new read gives.
+///
+/// ```text
+/// bob ──third──► alice: [second, first] → [third, second], first removed
+/// ```
+#[tokio::test(flavor = "current_thread")]
+async fn a_history_subscription_names_the_version_that_leaves() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let schema = SchemaBuilder::new()
+                .table(TableSchema::builder("tasks").column("title", ColumnType::Text))
+                .allow_all()
+                .build();
+            let (_server, client) = backend(schema).await;
+            let bob = client.for_session(session("bob", 2));
+            let alice = client.for_session(session("alice", 1));
+            let (row, _, tx) = bob.insert("tasks", row_input!("title" => "first")).unwrap();
+            settled(&bob, tx).await;
+            let edit = |title: &str| {
+                let change = vec![("title".into(), Value::Text(title.into()))];
+                bob.update("tasks", row, change).unwrap()
+            };
+            settled(&bob, edit("second")).await;
+            let newest = Query::from("history.tasks")
+                .filter(eq(col("id"), lit(jazz::records::Value::Uuid(*row.uuid()))))
+                .order_by("$acceptedAt", OrderDirection::Desc)
+                .limit(2);
+            let mut stream = alice
+                .subscribe_with_read_tier(newest.clone(), ReadTier::LocalOnly)
+                .await
+                .unwrap();
+            let opening = next(&mut stream).await;
+            let mut held: Vec<_> = opening.added.into_iter().map(|added| added.id).collect();
+            assert_eq!(held.len(), 2);
+
+            for title in ["third", "fourth", "fifth"] {
+                settled(&bob, edit(title)).await;
+                let delta = next(&mut stream).await;
+                assert!(delta.updated.is_empty());
+                assert_eq!(
+                    delta
+                        .removed
+                        .iter()
+                        .map(|removed| (&removed.id, removed.index))
+                        .collect::<Vec<_>>(),
+                    [(&held[1], 1)],
+                    "{title}: the older of the two leaves"
+                );
+                held.pop();
+                held.insert(delta.added[0].index, delta.added[0].id.clone());
+                let read = alice.query(newest.clone(), ReadTier::LocalOnly).await;
+                let read: Vec<_> = read.unwrap().into_iter().map(|row| row.key).collect();
+                assert_eq!(held, read, "{title}");
+            }
+            client.shutdown().await.unwrap();
+        })
+        .await;
+}
+
+/// Alice follows the versions of two tasks, by title and then by when their
+/// task was deleted. When Bob deletes the first task, its second version moves
+/// behind the other task's. Its first version stays where it was. The change
+/// names the one that moved, without its row: nothing shown of it changed.
+///
+/// ```text
+/// bob ──delete one──► alice: [one a, one b, two b, two b]
+///                          → [one a, two b, two b, one b]
+/// ```
+#[tokio::test(flavor = "current_thread")]
+async fn a_history_subscription_names_the_version_that_moves() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let schema = SchemaBuilder::new()
+                .table(TableSchema::builder("tasks").column("title", ColumnType::Text))
+                .allow_all()
+                .build();
+            let (_server, client) = backend(schema).await;
+            let bob = client.for_session(session("bob", 2));
+            let alice = client.for_session(session("alice", 1));
+            let mut tasks = Vec::new();
+            for title in ["a", "b"] {
+                let (row, _, tx) = bob.insert("tasks", row_input!("title" => title)).unwrap();
+                settled(&bob, tx).await;
+                let change = vec![("title".into(), Value::Text("b".into()))];
+                settled(&bob, bob.update("tasks", row, change).unwrap()).await;
+                tasks.push(row);
+            }
+            let versions = Query::from("history.tasks")
+                .filter(jazz::query::in_list(
+                    col("id"),
+                    tasks
+                        .iter()
+                        .map(|row| lit(jazz::records::Value::Uuid(*row.uuid()))),
+                ))
+                .select(["title"])
+                .order_by("title", OrderDirection::Asc)
+                .order_by("$deletedAt", OrderDirection::Asc)
+                .order_by("$acceptedAt", OrderDirection::Asc);
+            let mut stream = alice
+                .subscribe_with_opts(
+                    versions,
+                    jazz::db::ReadOpts {
+                        tier: ReadTier::LocalOnly,
+                        read_view: jazz::protocol::ReadViewSpec {
+                            include_deleted: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let opening = next(&mut stream).await;
+            assert_eq!(opening.added.len(), 4);
+
+            settled(&bob, bob.delete("tasks", tasks[0]).unwrap()).await;
+            let delta = next(&mut stream).await;
+            assert!(delta.added.is_empty() && delta.removed.is_empty());
+            let [moved] = &delta.updated[..] else {
+                panic!("one version moves: {:?}", delta.updated);
+            };
+            assert_eq!(moved.id, opening.added[1].id);
+            assert_eq!((moved.old_index, moved.new_index), (1, 3));
+            assert!(moved.row.is_none(), "only its place changed: {moved:?}");
+            client.shutdown().await.unwrap();
+        })
+        .await;
+}
+
 /// Alice joins the current task to its history; Bob's updates change the current
 /// side once while retaining every historical occurrence.
 /// bob -> authority -> alice's mixed remote query and subscription
