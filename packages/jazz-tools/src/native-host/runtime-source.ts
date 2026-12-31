@@ -26,6 +26,7 @@ import { askBearer } from "../runtime/credentialed-transport.js";
 import {
   beginNativeAccountSession,
   attachNativeAccountSchema,
+  deviceAccountCredential,
   resolveNativeSession,
 } from "../react-native/account-session.js";
 import { serializeSchemaSource } from "../drivers/schema-wire.js";
@@ -480,7 +481,7 @@ export class NativeRuntimeSource extends RuntimeSource<ReactNativeDbConfig> {
     if (!session) throw new Error("Invalid account refresh token");
     this.foregroundFactory!.refreshAccountSession!(
       capability,
-      JSON.stringify({ jwt: token, claims: session.claims }),
+      JSON.stringify({ ...deviceAccountCredential(token), claims: session.claims }),
     );
     return true;
   }

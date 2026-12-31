@@ -2,6 +2,8 @@
 // the real RN implementation. No React Native/JSI behavior is claimed here.
 import { randomBytes } from "node:crypto";
 import { createRequire } from "node:module";
+import { signCompositeToken } from "../../src/local-first-auth/composite.js";
+import { formatAuthSecret } from "../../src/runtime/auth-secret-codec.js";
 import type { NativeForegroundRuntime } from "../../src/react-native/native-foreground-db.js";
 
 type NativeHandle = object; // NAPI External with Rust Drop, never a pointer number.
@@ -61,8 +63,22 @@ export function createPlatformHost(storageRoot?: string) {
     abiVersion,
     // Platform entropy is substituted; signing still uses the shared Rust JWT implementation.
     accountSecret: () => new Uint8Array(randomBytes(32)),
-    mintLocalFirstToken: (secret: Uint8Array, audience: string, ttlSeconds: number) =>
-      binding.mintLocalFirstToken(Buffer.from(secret).toString("base64url"), audience, ttlSeconds),
+    // A composite token (once the account's key is published) comes from the shared TypeScript
+    // implementation: the NAPI binding mints Ed25519 ones only.
+    mintLocalFirstToken: (
+      secret: Uint8Array,
+      audience: string,
+      ttlSeconds: number,
+      now?: number,
+      composite?: boolean,
+    ) =>
+      composite
+        ? signCompositeToken(formatAuthSecret(secret), { audience, ttlSeconds, now })
+        : binding.mintLocalFirstToken(
+            Buffer.from(secret).toString("base64url"),
+            audience,
+            ttlSeconds,
+          ),
     beginAccountSession: (config: string) => {
       if (!storageRoot) throw new Error("RN fixture requires a platform storage root");
       return new Uint8Array(

@@ -58,10 +58,11 @@ use node_lease::{ForegroundNodeLease, ForegroundNodeLeasePool};
 /// failure with the refusal's error code; 7 adds encrypted foreground setup
 /// and operations to the private account-owned foreground channel; 8 adds an
 /// account session's optional `founding` (the app id a device account was
-/// founded under), which an older relay refuses as an unknown field.
+/// founded under), which an older relay refuses as an unknown field; 9 adds
+/// its optional `author_token` (a composite token's Ed25519 twin), likewise.
 /// Append-only commands use optional native capabilities while existing
 /// command layouts remain stable.
-pub const NATIVE_RELAY_ABI_V1: u16 = 8;
+pub const NATIVE_RELAY_ABI_V1: u16 = 9;
 
 const FOREGROUND_WAKE_IMMEDIATE: u8 = 0;
 const FOREGROUND_WAKE_CANCELLED: u8 = 3;

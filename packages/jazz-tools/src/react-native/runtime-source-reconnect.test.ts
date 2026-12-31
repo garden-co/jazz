@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { withAuthorToken } from "../runtime/local-first-sign-in.js";
 import { ReactNativeRuntimeSource } from "./runtime-source.js";
 
 vi.mock("jazz-rn/relay", () => ({ installNativeForegroundRuntime: vi.fn() }));
@@ -34,7 +35,8 @@ function admittedSource(
     (
       source as unknown as { reconnectOwnedUpstream(config: never): Promise<void> }
     ).reconnectOwnedUpstream(config);
-  return { capability, refreshAccountSession, reconnectNativeUpstream, bearer, reconnect };
+  const refresh = (token: string) => source.refreshAccountToken(token);
+  return { capability, refreshAccountSession, reconnectNativeUpstream, bearer, reconnect, refresh };
 }
 
 describe("React Native reconnect of an admitted backend user", () => {
@@ -76,5 +78,30 @@ describe("React Native reconnect of an admitted backend user", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("React Native renewal of a device account's token", () => {
+  const token = (kind: string) =>
+    `e30.${btoa(JSON.stringify({ iss: "urn:jazz:local-first", sub: "00000000-0000-4000-8000-000000000001" }))}.${kind}`;
+
+  // The relay can't check a composite token (#7013), so its Ed25519 twin goes
+  // along as the account's proof.
+  it("hands the relay a composite token's Ed25519 twin with it", () => {
+    const source = admittedSource(null);
+    const composite = withAuthorToken(token("composite"), token("ed25519"));
+    expect(source.refresh(composite)).toBe(true);
+    expect(JSON.parse(source.refreshAccountSession.mock.calls[0]![1])).toMatchObject({
+      jwt: composite,
+      author_token: token("ed25519"),
+    });
+  });
+
+  it("sends an Ed25519 token alone, as its own proof", () => {
+    const source = admittedSource(null);
+    source.refresh(token("alone"));
+    const sent = JSON.parse(source.refreshAccountSession.mock.calls[0]![1]);
+    expect(sent.jwt).toBe(token("alone"));
+    expect(sent).not.toHaveProperty("author_token");
   });
 });
