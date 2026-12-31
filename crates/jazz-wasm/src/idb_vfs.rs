@@ -63,8 +63,9 @@
 //!   [`IdbVfsUtil::on_write_failed`] hook, so the host starts retrying even
 //!   when nothing waits on a flush.
 //!
-//! No transaction is ended with `IDBTransaction.commit()`, as upstream does:
-//! each ends by itself once its requests are done (see [`finished`]).
+//! Upstream ends every transaction with `IDBTransaction.commit()`. Here that
+//! happens only in Chromium and Firefox; elsewhere each ends by itself once
+//! its requests are done (see [`finished`]).
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -115,13 +116,50 @@ pub enum IdbVfsError {
     Generic(String),
 }
 
+/// Whether this engine is certainly Chromium or Firefox, so that [`finished`]
+/// may call `commit()`. Anything unknown counts as WebKit, and so does every
+/// browser built on it, whatever its name (all of them on iOS, usually).
+///
+/// It asks for what only those engines have, not for the user agent, which
+/// names other browsers and can be changed.
+fn commits_explicitly() -> bool {
+    thread_local! {
+        static ANSWER: bool = is_firefox() || is_chromium();
+    }
+    ANSWER.with(|answer| *answer)
+}
+
+/// Only Firefox's engine has the global `InternalError`.
+fn is_firefox() -> bool {
+    Reflect::get(&js_sys::global(), &"InternalError".into()).is_ok_and(|it| it.is_function())
+}
+
+/// Every Chromium browser names "Chromium" in `navigator.userAgentData`, which
+/// neither Firefox nor WebKit has. (Only on secure pages, as are the Web Locks
+/// a persistent store needs.)
+fn is_chromium() -> bool {
+    let get = |from: &JsValue, key: &str| Reflect::get(from, &key.into());
+    let brands = get(&js_sys::global(), "navigator")
+        .and_then(|navigator| get(&navigator, "userAgentData"))
+        .and_then(|data| get(&data, "brands"));
+    brands.is_ok_and(|brands| {
+        js_sys::Array::is_array(&brands)
+            && js_sys::Array::from(&brands).iter().any(|entry| {
+                get(&entry, "brand").is_ok_and(|brand| brand == JsValue::from("Chromium"))
+            })
+    })
+}
+
 /// Wait until `transaction`, whose requests are all queued, has ended: `Ok`
 /// once it is complete, so stored, or why it was aborted.
 ///
-/// It ends by itself. An explicit `commit()` would end it a little sooner,
-/// but in WebKit 26 a worker that goes away during one (its last tab
-/// reloads or closes) leaves the whole database locked: every later
-/// transaction waits until all tabs of the origin are closed.
+/// Without an explicit `commit()`, it ends once the worker has handled the
+/// answers to its requests. A busy worker delays that, and pages not stored
+/// yet are lost if it goes away meanwhile, so Chromium and Firefox get the
+/// `commit()`. In WebKit it gains nothing, and in WebKit 26 a worker that goes
+/// away during one (its last tab reloads or closes) leaves the whole database
+/// locked: every later transaction waits until all tabs of the origin are
+/// closed.
 ///
 /// Call it in the task that made the transaction, before anything else is
 /// awaited: a transaction that has already ended reports nothing.
@@ -140,6 +178,12 @@ async fn finished(transaction: &Transaction<'_>) -> std::result::Result<(), Stri
     });
     raw.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
     raw.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+    if commits_explicitly() {
+        // If it throws, the transaction still ends by itself, or has been
+        // aborted, which `onabort` reports.
+        #[allow(deprecated)]
+        let _ = raw.commit();
+    }
     let complete = ended.recv().await == Some(true);
     raw.set_oncomplete(None);
     raw.set_onabort(None);
