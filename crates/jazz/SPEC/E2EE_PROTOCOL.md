@@ -4574,6 +4574,9 @@ before it, the device has nothing to compare with (§8).
   pending private-store writes. Saved device and held-key records survive a
   normal sign-out, so a later offline sign-in can read. See the
   [shutdown test](../../jazz-e2ee-client/tests/signout_memory.rs#L23).
+  Native clients have no `clearOnSignOut`: to remove the records there, the
+  application deletes the account's scope from its private store after
+  sign-out.
 - With `clearOnSignOut`, the **last tab out** removes the account's device
   record and every held key bound to it (for a device-account store, together with
   the store's deletion). A tab that signs out while another holds the store

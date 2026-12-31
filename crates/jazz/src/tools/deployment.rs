@@ -876,12 +876,8 @@ fn check_encryption(
         reason,
     };
     for (table, policies) in &permissions {
-        for (_, clause) in artifact::policy_clauses(policies) {
-            if let Some(system) = [&clause.using, &clause.with_check]
-                .into_iter()
-                .flatten()
-                .find_map(declared::reaches_system_table)
-            {
+        for (_, expr) in artifact::policy_clauses(policies) {
+            if let Some(system) = declared::reaches_system_table(expr) {
                 return Err(refused(format!(
                     "a policy of {table} reaches {system}, one of Jazz's system tables; an app \
                      policy may only test the members table with `exists`"

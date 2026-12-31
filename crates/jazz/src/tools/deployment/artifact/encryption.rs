@@ -1350,7 +1350,9 @@ pub fn check_encrypted_reads(permissions: &Permissions, entries: &Entries) -> Re
             PolicyExpr::And(items) | PolicyExpr::Or(items) => items
                 .iter()
                 .find_map(|item| reads(item, table, outer, entries)),
-            PolicyExpr::Not(inner) => reads(inner, table, outer, entries),
+            PolicyExpr::Not(inner) | PolicyExpr::AtVersion(inner) => {
+                reads(inner, table, outer, entries)
+            }
             PolicyExpr::ExistsRel { rel } => relation_reads(rel, table, entries),
             _ => None,
         }
@@ -1408,12 +1410,8 @@ pub fn check_encrypted_reads(permissions: &Permissions, entries: &Entries) -> Re
         })
     }
     for (table, policies) in permissions {
-        for (op, policy) in super::policy_clauses(policies) {
-            if let Some((owner, column)) = [&policy.using, &policy.with_check]
-                .into_iter()
-                .flatten()
-                .find_map(|expr| reads(expr, table.as_str(), None, entries))
-            {
+        for (op, expr) in super::policy_clauses(policies) {
+            if let Some((owner, column)) = reads(expr, table.as_str(), None, entries) {
                 return Err(format!(
                     "tables.{table}.{op}: the policy reads {owner}.{column}, an encrypted \
                      column; the server sees only its ciphertext. Write the policy over \

@@ -231,8 +231,9 @@ app encrypts data it already stores. References: the
   and transaction-ID columns, and arrays of them, are refused. JSON is matched
   by its exact stored text and arrays element by element, as Jazz's own
   equality matches them.
-- Permissions that read an encrypted column's value are refused: the server
-  sees only bytes. A space table's read rule must come from the members table
+- Permissions that read an encrypted column's value are refused, in
+  `readHistory` rules (`past` included) as in the others: the server sees
+  only bytes. A space table's read rule must come from the members table
   (§4).
 
 ### 3.2 Between versions
