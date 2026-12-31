@@ -562,12 +562,16 @@ fn the_shipped_encoding_is_pinned() {
         lenses: lenses(&versions)[..3].to_vec(),
     };
     let current = block_on(current_version(&versions[3], &migrations)).unwrap();
-    let computed = serde_json::to_string_pretty(&current).unwrap() + "\n";
     if std::env::var_os("JAZZ_UPDATE_FIXTURES").is_some() {
+        let computed = serde_json::to_string_pretty(&current).unwrap() + "\n";
         std::fs::write(&path, &computed).unwrap();
     }
     let pinned = std::fs::read_to_string(&path).unwrap();
-    assert_eq!(computed, pinned);
+    // By content: the repo's formatter lays the file out its own way.
+    assert_eq!(
+        serde_json::to_value(&current).unwrap(),
+        serde_json::from_str::<serde_json::Value>(&pinned).unwrap()
+    );
 
     let alice = config(3, 0xa1, false).with_current_version(serde_json::from_str(&pinned).unwrap());
     let alice = block_on(Db::open(alice)).unwrap();
