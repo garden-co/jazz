@@ -10780,6 +10780,14 @@ fn a_member_left_without_a_delivery_gets_it_when_the_adder_starts_again() {
         let store = MemoryStore::new();
         let (client, db, runtime, others) = alice_runtime_and(&server, store.clone(), [0xb0]);
         let space = alices_space(&server, &client, &db, &account_id(account(0xa1)));
+        // The space's key goes up after its first note.
+        let roots = || all(&server, Query::from("__e2ee_spaces")).unwrap().len();
+        drive(&server, &[&db], async {
+            while roots() == 0 {
+                runtime.drive();
+                futures::pending!();
+            }
+        });
         stage_members(&db, space, [others[0].id().as_str()]);
         pump(&server, &db);
         runtime.stop();

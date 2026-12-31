@@ -619,6 +619,13 @@ impl Device {
         block_on(self.db.subscribe(&query, Default::default())).unwrap()
     }
 
+    /// One exchange with the server, without a turn of its runtime.
+    fn exchange(&self, world: &World) {
+        block_on(self.db.tick()).unwrap();
+        block_on(world.server.tick()).unwrap();
+        block_on(self.db.tick()).unwrap();
+    }
+
     fn held(&self) -> Vec<HeldUpload> {
         self.db.held_uploads()
     }
@@ -1230,6 +1237,61 @@ fn a_removed_member_with_the_key_is_told_its_offline_write_was_refused() {
     }
 }
 
+/// Contract: so is a member who adds a row offline after the removal, while
+/// their device also lacks a key made before it, whether or not the app reads
+/// the project.
+///
+/// ```text
+/// Alice ──new key, not delivered──removes Bob
+/// Bob, offline ──adds a row──► online ──► refused
+/// ```
+#[test]
+fn a_row_added_offline_after_a_removal_is_refused_and_told() {
+    for case in 0..4 {
+        let [only_creators, reads] = [1, 2].map(|bit| case & bit != 0);
+        let case = format!("only creators {only_creators}, reads {reads}");
+        let world = if only_creators {
+            World::new()
+        } else {
+            World::with(&members_update())
+        };
+        let alice = world.open(&world.disk(0xa1, 1));
+        let mut bob = world.open(&world.disk(0xb0, 2));
+        let mallory = world.open(&world.disk(0xc0, 3));
+        let project = world.project(&alice, &[&bob, &mallory]);
+        let _alices = alice.follow("tasks");
+        let open = bob.follow("tasks");
+        alice.task(&world, project, "first");
+        (0..3).for_each(|_| world.settle(&[&alice, &bob, &mallory]));
+        bob.task(&world, project, "his");
+        world.settle(&[&alice, &bob]);
+
+        alice.client.limit_rotation_first_batch_for_test(0);
+        alice.client.hold_rotation_batches_for_test(true);
+        alice.client.fail_rotation_batches_for_test(1000);
+        alice.client.hide_pass_writes_for_test(true);
+        alice.remove(project, &mallory);
+        alice.task(&world, project, "under the new key");
+        (0..2).for_each(|_| world.settle(&[&alice]));
+        assert_eq!(world.stored("__e2ee_space_successors"), 1, "{case}");
+        (0..2).for_each(|_| world.settle(&[&bob]));
+        let _open = reads.then_some(open);
+
+        bob.offline();
+        alice.remove(project, &bob);
+        world.settle(&[&alice]);
+        let row = bob.task(&world, project, "late");
+        assert!(bob.db.take_upstream_rejections().is_empty(), "{case}");
+        world.online(&mut bob);
+        (0..3).for_each(|_| world.settle(&[&alice, &bob]));
+        assert_eq!(bob.held(), [], "{case}");
+        assert_eq!(bob.db.take_upstream_rejections().len(), 1, "{case}");
+        assert!(!bob.titles(&world, project).contains(&"late".to_owned()));
+        let stored = all(&world.server, Query::from("tasks")).unwrap();
+        assert!(stored.iter().all(|task| task.row_uuid().0 != row), "{case}");
+    }
+}
+
 /// Contract: a change to a held row goes up behind it, sealed again too, and
 /// what does not depend on a held commit does not wait.
 #[test]
@@ -1769,10 +1831,11 @@ fn a_refused_large_text_that_was_sealed_again_is_not_kept() {
     assert_eq!(nodes(), 0);
 }
 
-/// Contract: a tab's write under a settled key does not need the tab again:
-/// one that closes right after it wrote leaves nothing behind.
+/// Contract: a tab's new row under a key that was checked does not need the
+/// tab again: one that closes right after it wrote leaves nothing behind.
+/// One stored offline waits for the check, which the next tab makes.
 #[test]
-fn a_tab_that_closes_after_a_write_leaves_none_waiting() {
+fn a_write_of_a_tab_that_closes_goes_up_with_the_next_tab() {
     let world = World::new();
     let alice = world.open(&world.disk(0xa1, 1));
     let mut bob = Browser::open(&world, 0xb0, 10);
@@ -1781,6 +1844,24 @@ fn a_tab_that_closes_after_a_write_leaves_none_waiting() {
     alice.task(&world, project, "owner");
     world.settle(&[&alice, &bob.tabs[0]]);
     assert_eq!(bob.tabs[0].titles(&world, project), ["owner"]);
+    let mut closing = world.open(&world.tab(bob.worker(), &bob.store, 13));
+    // It watches the project's members from its first write on, so the check
+    // of the second lasts.
+    for _ in 0..2 {
+        closing.task(&world, project, "checked");
+        world.settle(&[&alice, &closing]);
+    }
+    assert_eq!(world.stored("tasks"), 3);
+    assert_eq!(closing.held(), []);
+    closing.task(&world, project, "checked");
+    block_on(closing.db.tick()).unwrap();
+    block_on(bob.worker().db.tick()).unwrap();
+    assert_eq!(closing.held(), []);
+    closing.cut();
+    drop(closing);
+    pump(&world.server, &bob.worker().db);
+    assert_eq!(world.stored("tasks"), 4);
+
     bob.offline();
     bob.tabs[0].task(&world, project, "last");
     block_on(bob.tabs[0].db.tick()).unwrap();
@@ -1788,10 +1869,47 @@ fn a_tab_that_closes_after_a_write_leaves_none_waiting() {
     bob.tabs.clear();
     bob.online(&world);
     pump(&world.server, &bob.worker().db);
-    assert_eq!(world.stored("tasks"), 2);
+    // Only a tab can tell whether the key is still the one to use.
+    assert_eq!(world.stored("tasks"), 4);
+    let next = world.open(&world.tab(bob.worker(), &bob.store, 14));
+    world.settle(&[&alice, &next]);
+    assert_eq!(world.stored("tasks"), 5);
     world.settle(&[&alice]);
+    assert_eq!(
+        alice.titles(&world, project),
+        ["checked", "checked", "checked", "last", "owner"]
+    );
+}
+
+/// Contract: a new row whose tab closes while its key is still to be checked
+/// stays on the device, and goes up with the next tab.
+#[test]
+fn a_new_row_whose_key_was_not_checked_goes_up_with_the_next_tab() {
+    let world = World::new();
+    let alice = world.open(&world.disk(0xa1, 1));
+    let mut bob = Browser::open(&world, 0xb0, 10);
+    let project = world.project(&alice, &[&bob.tabs[0]]);
+    let _open = (alice.follow("tasks"), bob.tabs[0].follow("tasks"));
+    alice.task(&world, project, "owner");
+    world.settle(&[&alice, &bob.tabs[0]]);
+    assert_eq!(bob.tabs[0].titles(&world, project), ["owner"]);
+    bob.tabs.clear();
+
+    let mut closing = world.open(&world.tab(bob.worker(), &bob.store, 13));
+    let insert = (closing.db).insert("tasks", task(project, "last"), Default::default());
+    block_on(insert).unwrap();
+    block_on(closing.db.tick()).unwrap();
+    block_on(bob.worker().db.tick()).unwrap();
+    closing.cut();
+    drop(closing);
+    pump(&world.server, &bob.worker().db);
+    assert_eq!(world.stored("tasks"), 1);
+
+    let next = world.open(&world.tab(bob.worker(), &bob.store, 14));
+    world.settle(&[&alice, &next]);
+    assert_eq!(next.held(), []);
+    assert_eq!(world.stored("tasks"), 2);
     assert_eq!(alice.titles(&world, project), ["last", "owner"]);
-    let _shared = &bob.store;
 }
 
 /// Contract: any tab may discard a waiting write of its browser, connected
@@ -2610,12 +2728,45 @@ impl Look {
     }
 }
 
-/// Bob writes and loses the connection. With `steps`, he loses it that many
-/// steps into a look for the project's key, and writes afterwards, before the
-/// look ends. Meanwhile Alice makes that key, which cannot be checked. `false`
-/// if the look ends in fewer steps. His app stands still meanwhile, as one in
-/// the background does: the look goes on once he is connected again.
-fn a_connection_is_lost(steps: Option<usize>) -> bool {
+/// A device that wrote first in a project works on it for `rounds` exchanges
+/// with the server, and once more without one: a key it then lets go is not
+/// sent yet.
+fn works_on(world: &World, device: &Device, rounds: usize) {
+    for _ in 0..rounds {
+        device.drive();
+        device.exchange(world);
+    }
+    device.drive();
+}
+
+/// As [`works_on`], until a key of the device's own may go up: its next
+/// exchange with the server sends it. `false` if none may after 50.
+fn works_until_its_key_may_go_up(world: &World, device: &Device) -> bool {
+    for _ in 0..50 {
+        device.drive();
+        if device.client.root_may_go_up_for_test() {
+            return true;
+        }
+        device.exchange(world);
+    }
+    false
+}
+
+/// When Bob loses the connection.
+#[derive(Clone, Copy, Debug)]
+enum Lost {
+    /// That many steps into a look for the project's key. He writes
+    /// afterwards, before the look ends.
+    InALook(usize),
+    /// That many steps after he wrote.
+    AfterWriting(usize),
+}
+
+/// Bob writes and loses the connection. Meanwhile Alice makes the project's
+/// key, which cannot be checked. `false` if his look ended or his key went up
+/// before he lost it. His app stands still meanwhile, as one in the background
+/// does: the look goes on once he is connected again.
+fn a_connection_is_lost(lost: Lost) -> bool {
     let world = World::with(&members_update());
     let mut alice = world.open(&world.disk(0xa1, 1));
     let mut bob = world.open(&world.disk(0xb0, 2));
@@ -2624,18 +2775,24 @@ fn a_connection_is_lost(steps: Option<usize>) -> bool {
     let _bobs = (bob.follow("tasks"), bob.follow("projects"));
     let _carols = (carol.follow("tasks"), carol.follow("projects"));
     world.settle(&[&alice, &bob, &carol]);
-    let look = steps.map(|steps| {
-        let mut look = Look::of(&bob, project);
-        look.lasts(&world, &bob, steps).then_some(look)
-    });
-    if matches!(look, Some(None)) {
+    let look = match lost {
+        Lost::InALook(steps) => {
+            let mut look = Look::of(&bob, project);
+            if !look.lasts(&world, &bob, steps) {
+                return false;
+            }
+            Some(look)
+        }
+        Lost::AfterWriting(steps) => {
+            bob.task(&world, project, "bob");
+            works_on(&world, &bob, steps);
+            None
+        }
+    };
+    bob.offline();
+    if world.stored("__e2ee_spaces") > 0 {
         return false;
     }
-    if steps.is_none() {
-        bob.task(&world, project, "bob");
-    }
-    bob.offline();
-    assert_eq!(world.stored("__e2ee_spaces"), 0, "his key went up already");
     alice.task(&world, project, "alice");
     world.settle(&[&alice]);
     alice.offline();
@@ -2644,17 +2801,17 @@ fn a_connection_is_lost(steps: Option<usize>) -> bool {
         bob.task(&world, project, "bob");
     }
     world.online(&mut bob);
-    if let Some(Some(mut look)) = look {
-        assert!(!look.lasts(&world, &bob, 50), "{steps:?}: a look waits on");
+    if let Some(mut look) = look {
+        assert!(!look.lasts(&world, &bob, 50), "{lost:?}: a look waits on");
     }
     world.settle(&[&bob, &carol]);
     let hers = Some(Value::Uuid(alice.who.account_id().unwrap().0));
-    assert_eq!(key_makers(&world), [hers], "{steps:?}");
-    assert_eq!(world.stored("tasks"), 1, "{steps:?}");
-    assert!(!bob.held().is_empty(), "{steps:?}");
+    assert_eq!(key_makers(&world), [hers], "{lost:?}");
+    assert_eq!(world.stored("tasks"), 1, "{lost:?}");
+    assert!(!bob.held().is_empty(), "{lost:?}");
     let blamed = (project.to_string(), alice.client.account_id().to_owned());
-    assert_eq!(unchecked(&bob), [blamed], "{steps:?}");
-    if steps.is_some_and(|steps| steps > 0) {
+    assert_eq!(unchecked(&bob), [blamed], "{lost:?}");
+    if !matches!(lost, Lost::InALook(0) | Lost::AfterWriting(_)) {
         return true;
     }
 
@@ -2683,7 +2840,7 @@ fn a_connection_is_lost(steps: Option<usize>) -> bool {
 /// ```
 #[test]
 fn an_answer_from_before_a_lost_connection_lets_no_key_go_up() {
-    let lost = (0..).take_while(|steps| a_connection_is_lost(Some(*steps)));
+    let lost = (0..).take_while(|steps| a_connection_is_lost(Lost::InALook(*steps)));
     assert!(lost.count() > 1);
 }
 
@@ -2691,7 +2848,9 @@ fn an_answer_from_before_a_lost_connection_lets_no_key_go_up() {
 /// lost, and had not gone up.
 #[test]
 fn a_key_that_did_not_go_up_is_looked_for_again_after_a_lost_connection() {
-    assert!(a_connection_is_lost(None));
+    let lost = (0..).take_while(|steps| a_connection_is_lost(Lost::AfterWriting(*steps)));
+    // The last of them let the key go up.
+    assert!(lost.count() > 1);
 }
 
 /// What becomes of the key accepted right before Bob's.
@@ -2729,7 +2888,13 @@ fn a_text_waits_if_another_key_was_accepted_right_before_its_own() {
         let _bobs = (bob.follow("tasks"), bob.follow("projects"));
         let _carols = (carol.follow("tasks"), carol.follow("projects"));
         world.settle(&[&alice, &bob, &carol]);
+        // No wait from before ends while he works, however fast this runs.
+        world.settle(&[&alice, &bob, &carol]);
         bob.task(&world, project, "bob");
+        assert!(
+            works_until_its_key_may_go_up(&world, &bob),
+            "his key was not let go within 50 exchanges"
+        );
         assert_eq!(world.stored("__e2ee_spaces"), 0, "his key went up already");
         alice.task(&world, project, "alice");
         world.settle(&[&alice]);
@@ -3268,6 +3433,11 @@ fn others_write_beside_an_unchecked_key(seed: u64, steps: usize) -> Option<(usiz
                     && (other.write(&world, "tasks", task(project, &title))).is_ok()
                 {
                     titles.push(title);
+                    match random.below(3) {
+                        0 => works_on(&world, other, random.below(6)),
+                        // Not if it has no connection.
+                        _ => drop(works_until_its_key_may_go_up(&world, other)),
+                    }
                 }
             }
             let wrote = alice.write(&world, "tasks", task(project, "alice"));
@@ -3277,6 +3447,11 @@ fn others_write_beside_an_unchecked_key(seed: u64, steps: usize) -> Option<(usiz
             }
             alice.offline();
             contradict(&world.server, &alice);
+            // A key of theirs that was let go before arrives after hers.
+            for other in others.iter().filter(|_| crosses) {
+                block_on(other.db.tick()).unwrap();
+                block_on(world.server.tick()).unwrap();
+            }
             if random.below(3) > 0 {
                 let title = format!("{looks}-{step}, during the look");
                 // Not one that started offline: it has no account yet.
@@ -3419,7 +3594,10 @@ fn a_projects_creator_can_be_removed_while_her_key_cannot_be_checked() {
             alice
                 .write(&world, "tasks", task(project, "alice"))
                 .unwrap();
-            pump(&world.server, &alice.db);
+            while world.stored("tasks") == 0 {
+                alice.drive();
+                pump(&world.server, &alice.db);
+            }
             alice.offline();
             contradict(&world.server, &alice);
             bob.task(&world, project, "bob");
@@ -4467,7 +4645,8 @@ fn a_key_goes_up_before_a_task_written_with_its_project() {
     for _ in 0..3 {
         world.settle(&[&alice, &bob]);
     }
-    assert_eq!(roots(), 1);
+    // The one looked for alone; a spare may have gone with the task.
+    assert!(one_key(&[&alice, &bob], project).is_some());
     for device in [&alice, &bob] {
         assert_eq!(device.titles(&world, project), ["unseen"]);
     }
@@ -4581,6 +4760,12 @@ fn a_tabs_key_counts_only_once_the_server_answered() {
         let settle = |bob: &Browser| world.settle(&[&alice, &bob.tabs[0], &bob.tabs[1]]);
         settle(&bob);
         alice.task(&world, project, "first");
+        // Her key goes up once she has looked for another.
+        while world.stored("__e2ee_spaces") == 0 {
+            alice.drive();
+            block_on(alice.db.tick()).unwrap();
+            block_on(world.server.tick()).unwrap();
+        }
         for _ in 0..heard {
             block_on(alice.db.tick()).unwrap();
             block_on(world.server.tick()).unwrap();
@@ -4599,7 +4784,8 @@ fn a_tabs_key_counts_only_once_the_server_answered() {
         for _ in 0..4 {
             settle(&bob);
         }
-        assert_eq!(world.stored("__e2ee_spaces"), 1, "{case}");
+        let devices = [&alice, &bob.tabs[0], &bob.tabs[1]];
+        assert!(one_key(&devices, project).is_some(), "{case}");
         for device in [&alice, &bob.tabs[0], &bob.tabs[1]] {
             assert_eq!(
                 device.titles(&world, project),
@@ -5187,8 +5373,10 @@ fn no_order_of_tabs_standing_still_locks_anyone_out() {
     // still, which handed it over later. In 723 closed tabs left two keys. In
     // 190 a tab that had not loaded the other member took itself for the only
     // one, and nobody sent that member the key. In 434, 579 and 839 a tab that
-    // knew the project's key took over a spare one and never settled it.
-    let stood: Vec<usize> = orders(&[7, 35, 190, 434, 579, 723, 839, 1019])
+    // knew the project's key took over a spare one and never settled it. In
+    // 347 and 388 a tab looked for the key of another ever more rarely, and
+    // its rows waited that long.
+    let stood: Vec<usize> = orders(&[7, 35, 190, 347, 388, 434, 579, 723, 839, 1019])
         .into_iter()
         .map(|seed| tabs_stand_still(seed, 30))
         .collect();
@@ -5481,6 +5669,65 @@ fn a_text_right_after_a_change_of_members_waits_for_the_new_ones_key() {
     }
 }
 
+/// Contract: as above for an edit made without a connection: it goes up only
+/// once the member who was added meanwhile was sent the key. (A new row has
+/// its key checked for itself.)
+#[test]
+fn an_edit_made_offline_waits_for_the_key_of_a_member_added_meanwhile() {
+    let mut permissions: serde_json::Value = serde_json::from_str(&members_update()).unwrap();
+    let tasks = &mut permissions["tables"]["tasks"];
+    tasks["update"] = tasks["read"].clone();
+    let world = World::with(&permissions.to_string());
+    let mut alice = world.open(&world.disk(0xa1, 1));
+    let bob = world.open(&world.disk(0xb0, 2));
+    let carol = world.open(&world.disk(0xc0, 3));
+    let project = world.project(&alice, &[&bob]);
+    let row = alice.task(&world, project, "first");
+    (0..2).for_each(|_| world.settle(&[&alice, &bob]));
+    alice.offline();
+    for _ in 0..4 {
+        alice.drive();
+        block_on(alice.db.tick()).unwrap();
+    }
+    // Bob, the only other one with the key, is gone before he sends it to
+    // Carol.
+    bob.add(project, &carol);
+    bob.remove(project, &bob);
+    for _ in 0..20 {
+        block_on(bob.db.tick()).unwrap();
+        block_on(world.server.tick()).unwrap();
+    }
+    assert_eq!(world.stored(MEMBERS), 2);
+    let edited = || {
+        let rows = all(&world.server, Query::from("tasks")).unwrap();
+        rows.iter().map(|row| row.seq().seq).max().unwrap()
+    };
+    let before = edited();
+    let edit = alice.wrote(&world, async || {
+        let cells = task(project, "edited");
+        (alice.db)
+            .update("tasks", RowUuid(row), cells, Default::default())
+            .await
+    });
+    edit.unwrap();
+    let slow = SlowLink::default();
+    slow.connect(&world, &None, &mut alice);
+    let start = slow.now.get();
+    while edited() == before {
+        slow.trip(&world, &alice);
+        assert!(slow.now.get() - start < 100, "{:?}", alice.held());
+    }
+    let to_carol = Value::Uuid(account(0xc0).account_id().unwrap().0);
+    let key =
+        Query::from("__e2ee_space_deliveries").filter(eq(col("recipientAccountId"), lit(to_carol)));
+    let key = all(&world.server, key).unwrap();
+    let sent = key.iter().map(|row| row.seq().seq).max();
+    assert!(
+        sent.is_some_and(|sent| sent < edited()),
+        "the edit came first"
+    );
+}
+
 /// Contract: a tab that opens with another tab's undecided key beside the
 /// project's writes offline too, under the project's key; and once online it
 /// settles the other key by itself, without a write.
@@ -5537,4 +5784,368 @@ fn a_tab_opened_with_a_spare_key_writes_offline() {
             assert_eq!(device.titles(&world, project), expected, "writes: {writes}");
         }
     }
+}
+
+/// Trips until Alice sees a task she adds, and until the server has it.
+fn trips_of_a_new_task(
+    world: &World,
+    slow: &SlowLink,
+    alice: &Device,
+    project: uuid::Uuid,
+) -> (usize, usize) {
+    let (before, start) = (world.stored("tasks"), slow.now.get());
+    let mut write = std::pin::pin!(alice.retried(async || {
+        let cells = task(project, "new");
+        alice.db.insert("tasks", cells, Default::default()).await
+    }));
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    let mut shown = None;
+    while shown.is_none() || world.stored("tasks") == before {
+        if shown.is_none()
+            && let std::task::Poll::Ready(result) = write.as_mut().poll(&mut context)
+        {
+            result.unwrap();
+            shown = Some(slow.now.get() - start);
+        }
+        slow.trip(world, alice);
+        assert!(slow.now.get() - start < 80, "{shown:?} {:?}", alice.held());
+    }
+    (shown.unwrap(), slow.now.get() - start)
+}
+
+/// Contract: a new row is in the app before the authority was asked anything
+/// about its key: with no key of the project here yet, with one of an earlier
+/// run, and after a change of the members.
+#[test]
+fn a_new_row_is_shown_before_its_key_is_checked() {
+    for tab in [false, true] {
+        for owner in [true, false] {
+            let world = World::with(&members_update());
+            let worker = tab.then(|| world.worker(account(0xa1), 9));
+            let store = MemoryStore::new();
+            let disk = match &worker {
+                Some(worker) => world.tab(worker, &store, 1),
+                None => world.disk(0xa1, 1),
+            };
+            let mut alice = world.open(&disk);
+            let bob = world.open(&world.disk(0xb0, 2));
+            let carol = world.open(&world.disk(0xc0, 3));
+            let (own, by) = if owner {
+                (&alice, &bob)
+            } else {
+                (&bob, &alice)
+            };
+            let project = world.project(own, &[by, &carol]);
+            world.settle(&[&alice, &bob, &carol]);
+            alice.offline();
+            let slow = SlowLink::default();
+            slow.connect(&world, &worker, &mut alice);
+            for _ in 0..40 {
+                slow.trip(&world, &alice);
+            }
+            let case = format!("tab {tab}, owner {owner}");
+            let first = trips_of_a_new_task(&world, &slow, &alice, project);
+            assert_eq!(first.0, 0, "{case}: without a key {first:?}");
+            world.settle(&[&alice, &bob, &carol]);
+            alice.offline();
+            drop(alice);
+            let mut alice = world.start(&disk, false);
+            slow.connect(&world, &worker, &mut alice);
+            for _ in 0..40 {
+                slow.trip(&world, &alice);
+            }
+            let again = trips_of_a_new_task(&world, &slow, &alice, project);
+            assert_eq!(again.0, 0, "{case}: opened again {again:?}");
+            bob.remove(project, &carol);
+            for _ in 0..40 {
+                slow.trip(&world, &alice);
+            }
+            let removed = trips_of_a_new_task(&world, &slow, &alice, project);
+            assert_eq!(removed.0, 0, "{case}: after a removal {removed:?}");
+        }
+    }
+}
+
+/// The tasks at the authority sealed under a key `device` holds.
+fn open_to(world: &World, device: &Device) -> Vec<uuid::Uuid> {
+    let rows = all(&world.server, Query::from("tasks")).unwrap();
+    let open = rows.iter().filter(|row| {
+        let Some(Value::Bytes(title)) = cells_of(row).get("title").cloned() else {
+            panic!("no title");
+        };
+        let sealed = jazz_e2ee::records::read_stored_record(&title).unwrap();
+        device.client.with_held(|held| {
+            (held.spaces().iter()).any(|space| space.depth_of(sealed.epoch_id).is_some())
+        })
+    });
+    open.map(|row| row.row_uuid().0).collect()
+}
+
+/// Contract: a new row stored under a key that was not checked since the app
+/// opened stays here over a restart. If the key was replaced meanwhile, the
+/// row goes up under the new one, which the removed member cannot open.
+#[test]
+fn a_new_row_goes_up_under_the_key_that_replaced_its_own() {
+    let world = World::with(&members_update());
+    let alice = world.open(&world.disk(0xa1, 1));
+    let disk = world.disk(0xb0, 2);
+    let mut bob = world.open(&disk);
+    let mallory = world.open(&world.disk(0xc0, 3));
+    let project = world.project(&alice, &[&bob, &mallory]);
+    let _open = alice.follow("tasks");
+    alice.task(&world, project, "first");
+    for _ in 0..3 {
+        world.settle(&[&alice, &bob, &mallory]);
+    }
+    bob.task(&world, project, "earlier");
+    world.settle(&[&alice, &bob, &mallory]);
+    assert_eq!(bob.held(), []);
+    bob.offline();
+    alice.remove(project, &mallory);
+    alice.task(&world, project, "under the new key");
+    world.settle(&[&alice]);
+    assert_eq!(world.stored("__e2ee_space_successors"), 1);
+    bob.task(&world, project, "new");
+    drop(bob);
+    let mut bob = world.start(&disk, false);
+    let before = world.stored("tasks");
+    world.online(&mut bob);
+    for _ in 0..3 {
+        world.settle(&[&alice, &bob]);
+    }
+    assert_eq!(bob.held(), []);
+    assert_eq!(world.stored("tasks"), before + 1);
+    assert_eq!(world.stored("__e2ee_space_successors"), 1);
+    let titles = ["earlier", "first", "new", "under the new key"];
+    assert_eq!(alice.titles(&world, project), titles);
+    assert_eq!(
+        open_to(&world, &mallory).len(),
+        2,
+        "those before the removal"
+    );
+}
+
+/// Contract: a tab lets a row of another go up only after a check of the key
+/// that began once the row was there. One it made for its own row, before a
+/// member was removed elsewhere, says nothing about it: the row goes up under
+/// the new key, though the tab that wrote it stands still.
+///
+/// ```text
+/// tab 1 ──removes Mallory, writes──► checks the key ──► stands still ──► asked
+/// Alice ───────────────────────────────removes Carol──► new key
+/// tab 2 ─────────────────────────────────────────────────writes──► stands still
+/// ```
+#[test]
+fn a_tabs_check_does_not_count_for_a_later_row_of_another() {
+    let world = World::with(&members_update());
+    let alice = world.open(&world.disk(0xa1, 1));
+    let mallory = world.open(&world.disk(0xc0, 3));
+    let carol = world.open(&world.disk(0xd0, 4));
+    let bob = Browser::open(&world, 0xb0, 10);
+    let [one, two] = &bob.tabs[..] else {
+        panic!("two tabs");
+    };
+    let project = world.project(&alice, &[one, &mallory, &carol]);
+    alice.task(&world, project, "first");
+    for _ in 0..2 {
+        world.settle(&[&alice, one, two, &mallory, &carol]);
+    }
+    let turn = |tab: &Device, runs: bool| {
+        if runs {
+            tab.drive();
+        }
+        block_on(tab.db.tick()).unwrap();
+        block_on(bob.worker().db.tick()).unwrap();
+        block_on(world.server.tick()).unwrap();
+    };
+    one.remove(project, &mallory);
+    one.task(&world, project, "one");
+    let mut turns = 0;
+    while world.stored("tasks") < 2 {
+        turn(one, true);
+        turns += 1;
+        assert!(turns < 1_000, "tab 1's own row went up");
+    }
+    // She has the key of that row.
+    world.settle(&[&alice, &carol]);
+    assert_eq!(open_to(&world, &carol).len(), 2);
+    alice.remove(project, &carol);
+    alice.task(&world, project, "under the new key");
+    world.settle(&[&alice]);
+    assert_eq!(world.stored("__e2ee_space_successors"), 2);
+    let row = two.task(&world, project, "two");
+    // Its worker has the row.
+    (0..2).for_each(|_| turn(two, false));
+    (0..20).for_each(|_| turn(one, false));
+    for _ in 0..3 {
+        world.settle(&[&alice, one]);
+    }
+    assert_eq!(world.stored("tasks"), 4);
+    assert!(!open_to(&world, &carol).contains(&row));
+}
+
+/// Contract: a rotation that failed counts for the rows that waited for it,
+/// not for later ones: they have it tried again. If that fails too, they go
+/// up under the old key as well, and stay under it; once the reason has
+/// passed, nothing goes up under it any more.
+#[test]
+fn a_rotation_that_failed_is_tried_again_for_a_later_row() {
+    let world = World::with(&members_update());
+    let alice = world.open(&world.disk(0xa1, 1));
+    let bob = world.open(&world.disk(0xb0, 2));
+    let mallory = world.open(&world.disk(0xc0, 3));
+    let project = world.project(&alice, &[&bob, &mallory]);
+    let _open = (alice.follow("tasks"), bob.follow("tasks"));
+    alice.task(&world, project, "first");
+    (0..3).for_each(|_| world.settle(&[&alice, &bob, &mallory]));
+    bob.task(&world, project, "second");
+    (0..2).for_each(|_| world.settle(&[&alice, &bob, &mallory]));
+    let who = account_id(alice.who);
+    alice.remove(project, &mallory);
+    world.settle(&[&alice]);
+    assert_eq!(world.stored("__e2ee_space_successors"), 0);
+    drop(alice);
+
+    bob.client.hide_device_keys_for_test(Some(who));
+    world.settle(&[&bob]);
+    // None waits, as none would without waiting writes: each has the rotation
+    // tried again, and goes up under the old key.
+    let failures = || {
+        let told = bob.told.borrow();
+        let failed = |told: &&Report| matches!(told, Report::RotationFailed { .. });
+        told.iter().filter(failed).count()
+    };
+    let mut during = BTreeSet::new();
+    for (before, seconds) in [0, 0, 120, 600].into_iter().enumerate() {
+        (bob.client).advance_settle_clock(std::time::Duration::from_secs(seconds));
+        let told = failures();
+        during.insert(bob.task(&world, project, "while it fails"));
+        world.settle(&[&bob]);
+        assert_eq!(world.stored("tasks"), 3 + before);
+        assert_eq!(bob.held(), []);
+        assert!(failures() > told, "{before}: tried again");
+    }
+
+    bob.client.hide_device_keys_for_test(None);
+    let settle = || {
+        (bob.client).advance_settle_clock(std::time::Duration::from_secs(120));
+        world.settle(&[&bob]);
+    };
+    settle();
+    for title in ["later", "last"] {
+        let row = bob.task(&world, project, title);
+        (0..2).for_each(|_| settle());
+        assert!(!open_to(&world, &mallory).contains(&row), "{title}");
+    }
+    assert_eq!(world.stored("tasks"), 8);
+    // A row that went up is not sealed again: these stay under the old key.
+    let stay: BTreeSet<_> = open_to(&world, &mallory).into_iter().collect();
+    assert_eq!(stay.intersection(&during).count(), 4);
+    assert_eq!(world.stored("__e2ee_space_successors"), 1);
+}
+
+/// Contract: a tab that lets a new row go up first takes in the removal it
+/// received, whether it stood still meanwhile and the row is another tab's,
+/// or it runs and the row is its own.
+///
+/// ```text
+/// tab 1 ──checked the key──► stands still ─────────────► goes on, is asked
+/// Alice ─────────────────────removes Mallory
+/// tab 2 ───────────────────────────────────writes──► closes
+/// ```
+#[test]
+fn a_tab_takes_in_a_removal_before_a_new_row_goes_up() {
+    for stands_still in [true, false] {
+        let world = World::with(&members_update());
+        let alice = world.open(&world.disk(0xa1, 1));
+        let mallory = world.open(&world.disk(0xc0, 3));
+        let mut bob = Browser::open(&world, 0xb0, 10);
+        let project = world.project(&alice, &[&bob.tabs[0], &mallory]);
+        let mut open: Vec<_> = bob.tabs.iter().map(|tab| tab.follow("tasks")).collect();
+        alice.task(&world, project, "first");
+        let settle = |tabs: &[Device]| {
+            let tabs: Vec<&Device> = [&alice, &mallory].into_iter().chain(tabs).collect();
+            (0..2).for_each(|_| world.settle(&tabs));
+        };
+        settle(&bob.tabs);
+        if stands_still {
+            for tab in &bob.tabs {
+                tab.task(&world, project, "checked");
+                settle(&bob.tabs);
+            }
+        } else {
+            // The second tab is opened again while the first one's row waits.
+            bob.offline();
+            bob.tabs[1].task(&world, project, "offline");
+            for _ in 0..4 {
+                block_on(bob.tabs[1].db.tick()).unwrap();
+                block_on(bob.worker().db.tick()).unwrap();
+            }
+            drop(bob.tabs.pop());
+            let tab = world.start(&world.tab(bob.worker(), &bob.store, 20), true);
+            open.push(tab.follow("tasks"));
+            bob.tabs.push(tab);
+            bob.online(&world);
+            settle(&bob.tabs);
+        }
+        let before = world.stored("tasks");
+        alice.remove(project, &mallory);
+        world.settle(&[&alice]);
+        drop(alice);
+        let row = if stands_still {
+            let two = bob.tabs.pop().unwrap();
+            let turns = || {
+                for _ in 0..40 {
+                    block_on(two.db.tick()).unwrap();
+                    block_on(bob.worker().db.tick()).unwrap();
+                    block_on(world.server.tick()).unwrap();
+                }
+            };
+            turns();
+            let row = two.task(&world, project, "secret");
+            for _ in 0..4 {
+                block_on(two.db.tick()).unwrap();
+                block_on(bob.worker().db.tick()).unwrap();
+            }
+            row
+        } else {
+            bob.tabs[0].task(&world, project, "secret")
+        };
+        let tabs: Vec<&Device> = bob.tabs.iter().collect();
+        (0..3).for_each(|_| world.settle(&tabs));
+        let case = format!("stands still: {stands_still}");
+        assert_eq!(world.stored("tasks"), before + 1, "{case}: it went up");
+        assert!(!open_to(&world, &mallory).contains(&row), "{case}");
+    }
+}
+
+/// Contract: whoever was removed while their app was closed is told that the
+/// row they add then was refused; it never goes up, and is gone here.
+#[test]
+fn a_new_row_of_someone_removed_while_their_app_was_closed_is_refused() {
+    let world = World::with(&members_update());
+    let alice = world.open(&world.disk(0xa1, 1));
+    let disk = world.disk(0xb0, 2);
+    let mut bob = world.open(&disk);
+    let project = world.project(&alice, &[&bob]);
+    alice.task(&world, project, "first");
+    for _ in 0..3 {
+        world.settle(&[&alice, &bob]);
+    }
+    bob.task(&world, project, "earlier");
+    world.settle(&[&alice, &bob]);
+    bob.offline();
+    drop(bob);
+    alice.remove(project, &world.start(&disk, false));
+    world.settle(&[&alice]);
+    let before = world.stored("tasks");
+    let bob = world.start(&disk, true);
+    // Stored first: the app is told of the refusal afterwards.
+    bob.write(&world, "tasks", task(project, "after")).unwrap();
+    for _ in 0..4 {
+        world.settle(&[&alice, &bob]);
+    }
+    assert_eq!(world.stored("tasks"), before);
+    assert_eq!(bob.held(), []);
+    assert!(!bob.titles(&world, project).contains(&"after".to_owned()));
 }

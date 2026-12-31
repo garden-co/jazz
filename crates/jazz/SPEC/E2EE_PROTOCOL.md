@@ -2426,6 +2426,15 @@ that begins with a root the authority still shows).
 - **It did not:** the root, and any valid one accepted after it that does not
   count yet, hold the writes back, as above.
 
+Two limits follow. A member added while the root cannot be checked does not get
+its key until it can be. If the root's creator is removed first, that member's
+own root is valid for it and its writes go up under that one, while the devices
+with a record go on under the first root: the two sides do not open each other's
+new rows, and `chain-fork` is not reported. And a device that holds the root's
+key but lost its record (the save is best effort) counts as one that did not
+take the root. A new row it stored under that key (§5.4) then waits also after
+the creator's removal, unless a valid root arrives, until the app discards it.
+
 **After a refusal.** Once a creation is refused, the runtime's automatic
 path (the first encrypted write) stages no root for that space on this device while the
 client runs. Writes to the space wait on this device until a valid root
@@ -3001,8 +3010,10 @@ rotation is rotated:
   the rotation in its own transaction and, online, the write waits for its
   outcome within its own deadline and then uses `K'`. If the rotation is
   refused (the writer is not an updater), offline, or not decided within
-  the deadline, the write uses the current version. A refusal stops
-  automatic rotation of the space on this device (below);
+  the deadline, the write uses the current version. A new row is stored
+  before that, under the version held, and its commit waits for the outcome
+  (§5.4). A refusal stops automatic rotation of the space on this device
+  (below);
 - by `db.encryption.keys.rotate(space)`, at once, when the application wants
   the removal effective immediately.
 
@@ -3559,7 +3570,8 @@ it wait on the device (§5.4). Key binding, session lifetime and cancellation st
 key is held, key acquisition (§3.3) happens before the write proceeds, and a
 write that needs a key its member account lacks waits for a delivery within
 its own deadline. A write to a space that needs rotation may first rotate
-it (§3.5).
+it (§3.5). A new row does not wait here for that, nor for a key: it is stored
+first and its commit waits instead (§5.4, "New rows are stored first").
 
 A device that has not yet obtained the newest version writes with the newest
 one it holds (§5.2).
@@ -3659,6 +3671,36 @@ running tab remembers that it stopped waiting. If the authority accepts that
 root first after all, it is the space's in every tab, and what was sealed under
 the other key is sealed again. A tab that takes over such a key for a space
 whose key it knows reads the space once, so that a spare key ends as `refused`.
+
+**New rows are stored first.** An insert, or an upsert of a row this device
+does not have, does not wait for the authority. The device seals it under the newest key it holds, or
+makes a root as offline when it holds none, stores it and shows it. Where a
+write would first check the key (a rotation is due, or the device has not read
+the space since it started or came back online, §3.5), the commit is held
+until a check **that began after the row was stored** was answered:
+
+- nothing changed: it goes up as it is;
+- the device holds a newer version by then, or the check rotates the space: the
+  cells are sealed again under the newest version held before they are sent. If
+  the space has a newer version whose key has not reached the device, the row
+  goes up under the one it holds;
+- the account is no longer a member: the commit is refused with
+  `authorization_denied` and the app is told, as below;
+- a rotation the authority refuses leaves the current version, as for a write;
+- one that fails otherwise while online leaves it to the rows that waited for it
+  and wait for nothing else. For any other row it is tried again.
+
+A check an earlier row caused does not count for a later one, not even in
+another tab of the device, which may be the one that lets the commit go up:
+a member may have been removed in between. A tab first takes in the changes it
+received, and checks the key for a row it did not store itself. While a tab waits for a key another
+tab may still hand over, it looks for it every 2 s for the first minute, so
+that the back-off of earlier attempts does not hold back a new row.
+
+Updates, restores and streamed values are not stored first: they wait for the
+key as before (§5.1). A device without a verified account (§2) stores no row
+first either. A root made for a new row in this way may turn out to be a spare
+one: it ends as `refused`, and its rows are sealed again.
 
 - **What depends on a held commit is held too**: a later commit that writes
   one of its rows, that names a row it creates, in any table, or that read
