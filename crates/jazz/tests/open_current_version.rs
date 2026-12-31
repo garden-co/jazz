@@ -11,14 +11,15 @@ use common::duplex_transport::duplex;
 use common::{allow_all_policies, compile_schema};
 use jazz::db::{
     Db, DbConfig, DbIdentity, FileOptions, InsertOptions, Migrations, ReadOpts, RemoteLinkHint,
-    SubscriptionStream, Upstream, block_on, current_version,
+    SubscriptionStream, SyncMessage, Transport, Upstream, block_on, current_version,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
-use jazz::query::Query;
+use jazz::query::{Query, col, eq, lit};
 use jazz::records::Value;
 use jazz::schema::JazzSchema;
 use jazz::tools::{ColumnType, SchemaBuilder, TableSchemaBuilder};
+use jazz::wire::{TransportError, WireFeatures, current_wire_features};
 
 fn text(value: &str) -> Value {
     Value::String(value.to_owned())
@@ -140,21 +141,21 @@ fn core(count: usize) -> Db {
 fn memory(at: usize, node: u8) -> Db {
     let db = block_on(Db::open(config(at, node, true))).unwrap();
     assert_eq!(db.skipped_versions_for_test(), at, "opened alone");
-    block_on(db.become_replica());
+    block_on(db.become_replica()).unwrap();
     db
 }
 
 /// A client that admits the app's whole history.
 fn whole(at: usize, node: u8) -> Db {
     let db = block_on(Db::open(config(at, node, false))).unwrap();
-    block_on(db.become_replica());
+    block_on(db.become_replica()).unwrap();
     db
 }
 
 fn file(at: usize, node: u8, alone: bool, path: &Path) -> Db {
     let config = config(at, node, alone);
     let db = block_on(Db::open_at(config, path, FileOptions::default())).unwrap();
-    block_on(db.become_replica());
+    block_on(db.become_replica()).unwrap();
     db
 }
 
@@ -163,6 +164,23 @@ fn tab(db: Db) -> Db {
     block_on(db.set_non_durable_client());
     block_on(db.set_remote_link_hint(RemoteLinkHint::Live));
     db
+}
+
+/// A link that says it negotiated this build's features, as a real one does.
+struct Current(Box<dyn Transport>);
+
+impl Transport for Current {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        self.0.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.0.try_recv()
+    }
+
+    fn features(&self) -> WireFeatures {
+        current_wire_features()
+    }
 }
 
 struct Link {
@@ -174,9 +192,10 @@ struct Link {
 fn attach(client: &Db, servers: &[&Db]) -> Link {
     client.track_upstream_rejections();
     let (client_side, server_side) = duplex();
-    let up = block_on(client.connect_upstream(client_side));
+    let up = block_on(client.connect_upstream(Box::new(Current(client_side))));
     let server = servers.last().unwrap();
-    block_on(server.accept_subscriber(server_side, AuthorSubject::SYSTEM)).unwrap();
+    block_on(server.accept_subscriber(Box::new(Current(server_side)), AuthorSubject::SYSTEM))
+        .unwrap();
     pump(client, servers);
     let all = client.prepare_query(&Query::from("docs")).unwrap();
     let held = block_on(client.subscribe(&all, ReadOpts::default())).unwrap();
@@ -430,6 +449,105 @@ fn offline_writes_survive_the_app_moving_to_another_version() {
     }
 }
 
+/// The app's versions as `level` goes from optional to required (a stored
+/// null then reads as 3), and `note` is added after that.
+fn leveled() -> (Vec<JazzSchema>, Vec<MigrationLens>) {
+    let table = |optional: bool| {
+        let table = docs().column("name", ColumnType::Text);
+        let table = match optional {
+            true => table.nullable_column("level", ColumnType::BigInt),
+            false => table.column("level", ColumnType::BigInt),
+        };
+        table.composite_index(["level", "name"])
+    };
+    let versions = vec![
+        compiled(table(true)),
+        compiled(table(false)),
+        compiled(table(false).nullable_column("note", ColumnType::Text)),
+    ];
+    let steps = [
+        LensOp::RequireColumn {
+            column: "level".into(),
+            default: Value::I64(3),
+        },
+        LensOp::AddColumn {
+            column: "note".into(),
+            default: Value::Nullable(None),
+        },
+    ];
+    let lenses = steps.into_iter().enumerate().map(|(at, op)| {
+        let table = TableLens {
+            source_table: "docs".into(),
+            target_table: "docs".into(),
+            ops: vec![op],
+        };
+        let (from, to) = (versions[at].version_id(), versions[at + 1].version_id());
+        MigrationLens::new(from, to, vec![table]).unwrap()
+    });
+    let lenses = lenses.collect();
+    (versions, lenses)
+}
+
+/// alice's first build leaves the optional `level` empty; bob's build, which
+/// requires it, opened alone. He finds her row by the default and she still
+/// reads it as empty, also through his in-memory worker, which admits her
+/// version when she joins.
+#[test]
+fn a_client_opened_alone_reads_an_older_versions_nulls_as_the_default() {
+    let (versions, lenses) = leveled();
+    let open = |at: usize, node: u8, alone: bool| {
+        let node = NodeUuid::from_bytes([node; 16]);
+        let author = AuthorSubject::SYSTEM;
+        let migrations = Migrations {
+            schemas: versions[..at].to_vec(),
+            lenses: lenses[..at].to_vec(),
+        };
+        let mut config = DbConfig::new(versions[at].clone(), DbIdentity { node, author })
+            .with_migrations(migrations.schemas.clone(), migrations.lenses.clone());
+        if alone {
+            let current = block_on(current_version(&versions[at], &migrations)).unwrap();
+            let encoded = serde_json::to_vec(&current).unwrap();
+            config = config.with_current_version(serde_json::from_slice(&encoded).unwrap());
+        }
+        let db = block_on(Db::open(config)).unwrap();
+        if alone {
+            assert_eq!(db.skipped_versions_for_test(), at);
+        }
+        db
+    };
+    let at_level = |db: &Db, level: Value| {
+        let query = Query::from("docs").filter(eq(col("level"), lit(level)));
+        let query = db.prepare_query(&query).unwrap();
+        let rows = block_on(db.all(&query, ReadOpts::default())).unwrap();
+        rows.iter().map(|row| row.row_uuid()).collect::<Vec<_>>()
+    };
+    for at in [1, 2] {
+        let core = open(at, 0xc0, false);
+        block_on(core.set_authority()).unwrap();
+        let alice = open(0, 1, false);
+        block_on(alice.become_replica()).unwrap();
+        let empty = insert(&alice, &[("name", "a")]);
+        let _alice = attach(&alice, &[&core]);
+
+        let worker = open(at, 9, true);
+        block_on(worker.become_replica()).unwrap();
+        let _worker = attach(&worker, &[&core]);
+        let bob = open(at, 2, true);
+        block_on(bob.become_replica()).unwrap();
+        let _bob = attach(&bob, &[&core, &worker]);
+        assert_eq!(read(&bob, empty, &["name", "level"]), ["a", "3"]);
+        assert_eq!(at_level(&bob, Value::I64(3)), [empty]);
+        assert_eq!(bob.skipped_versions_for_test(), at, "he was sent none");
+
+        let carol = open(0, 3, false);
+        block_on(carol.become_replica()).unwrap();
+        let _carol = attach(&carol, &[&core, &worker]);
+        assert_eq!(worker.skipped_versions_for_test(), 0, "her version is held");
+        assert_eq!(read(&carol, empty, &["name", "level"]), ["a", "null"]);
+        assert_eq!(at_level(&worker, Value::I64(3)), [empty]);
+    }
+}
+
 /// What the tooling computes is committed with the app and read by later
 /// releases, so its encoding is pinned: alice opens by the bytes an earlier
 /// build wrote. A change of its meaning takes another `format` (which an
@@ -453,7 +571,7 @@ fn the_shipped_encoding_is_pinned() {
 
     let alice = config(3, 0xa1, false).with_current_version(serde_json::from_str(&pinned).unwrap());
     let alice = block_on(Db::open(alice)).unwrap();
-    block_on(alice.become_replica());
+    block_on(alice.become_replica()).unwrap();
     assert_eq!(alice.skipped_versions_for_test(), 3);
     let row = insert(&alice, &[("name", "plan"), ("label", "plan")]);
     assert_eq!(read(&alice, row, &["name", "label", "rank"]).len(), 3);

@@ -44,6 +44,8 @@ mod claims_registry_refresh;
 mod column_defaults;
 #[path = "../column_operators.rs"]
 mod column_operators;
+#[path = "../column_optionality.rs"]
+mod column_optionality;
 #[path = "../commit_atomicity_frames.rs"]
 mod commit_atomicity_frames;
 #[path = "../composite_indexes.rs"]
@@ -64,6 +66,8 @@ mod deleted_rows;
 mod denial_messages;
 #[path = "../deployment_preparation.rs"]
 mod deployment_preparation;
+#[path = "../draft_first_edits.rs"]
+mod draft_first_edits;
 #[path = "../dynamic_schema_views.rs"]
 mod dynamic_schema_views;
 #[path = "../e2ee_author_columns.rs"]
@@ -193,6 +197,8 @@ mod maybe_conflicting;
 mod merge_after_reopen;
 #[path = "../mirrored_lens_defaults.rs"]
 mod mirrored_lens_defaults;
+#[path = "../missing_claim_snapshot_read.rs"]
+mod missing_claim_snapshot_read;
 #[path = "../mutation_admission.rs"]
 mod mutation_admission;
 #[path = "../negated_exists_policies.rs"]
@@ -211,6 +217,8 @@ mod order_by_unselected_column;
 mod ordered_window_through_cut;
 #[path = "../parameterized_subscription_routing.rs"]
 mod parameterized_subscription_routing;
+#[path = "../past_rules.rs"]
+mod past_rules;
 #[path = "../pending_commit_reopen.rs"]
 mod pending_commit_reopen;
 #[path = "../pending_rebase_scope.rs"]
@@ -245,6 +253,8 @@ mod recheck_sync;
 mod reconnect_fanout;
 #[path = "../rejected_retry_store.rs"]
 mod rejected_retry_store;
+#[path = "../related_rows_missing_claim.rs"]
+mod related_rows_missing_claim;
 #[path = "../relation_literal_types.rs"]
 mod relation_literal_types;
 #[path = "../relation_policies.rs"]
@@ -279,6 +289,8 @@ mod replica_lost_tail;
 mod required_relation_policies;
 #[path = "../row_erasure.rs"]
 mod row_erasure;
+#[path = "../same_id_then_restart.rs"]
+mod same_id_then_restart;
 #[path = "../same_version_bundles.rs"]
 mod same_version_bundles;
 #[path = "../schema_activation.rs"]
@@ -321,6 +333,8 @@ mod shared_sqlite;
 mod sibling_builds;
 #[path = "../slow_queries.rs"]
 mod slow_queries;
+#[path = "../snapshot_resume_versions.rs"]
+mod snapshot_resume_versions;
 #[path = "../snapshots.rs"]
 mod snapshots;
 #[path = "../staged_transaction_cancellation.rs"]
@@ -393,6 +407,8 @@ mod text_affix_predicates;
 mod text_merge;
 #[path = "../text_merge_fn_pinning.rs"]
 mod text_merge_fn_pinning;
+#[path = "../text_merge_two_tabs.rs"]
+mod text_merge_two_tabs;
 #[path = "../text_splices.rs"]
 mod text_splices;
 #[path = "../thin_origin_entry_ages.rs"]
@@ -429,3 +445,33 @@ mod transaction_read_prefix;
 
 #[path = "../listed_view_required_relations.rs"]
 mod listed_view_required_relations;
+
+#[path = "../waiting_large_values.rs"]
+mod waiting_large_values;
+
+#[path = "../relay_inserts_sent_twice.rs"]
+mod relay_inserts_sent_twice;
+
+#[path = "../relay_missing_edits.rs"]
+mod relay_missing_edits;
+
+#[path = "../relay_missing_rows.rs"]
+mod relay_missing_rows;
+
+#[path = "../relay_missing_rows_long_values.rs"]
+mod relay_missing_rows_long_values;
+
+#[path = "../relay_missing_rows_settle.rs"]
+mod relay_missing_rows_settle;
+
+#[path = "../relay_missing_rows_branches.rs"]
+mod relay_missing_rows_branches;
+
+#[path = "../relay_missing_rows_identity.rs"]
+mod relay_missing_rows_identity;
+
+#[path = "../text_kept_until_saved.rs"]
+mod text_kept_until_saved;
+
+#[path = "../relay_passes_edits_on.rs"]
+mod relay_passes_edits_on;

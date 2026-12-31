@@ -86,6 +86,22 @@ pub enum DeploymentError {
     InvalidPermissions { schema: SchemaHash, reason: String },
     #[error("conflicting migrations from {from} to {to}")]
     ConflictingMigration { from: SchemaHash, to: SchemaHash },
+    #[error(
+        "the migration from {} to {} is deployed with `m.require({{ default: {deployed} }})` for `{column}`, \
+         and can't change it to {submitted}: clients already read its nulls as {deployed}. Put the default \
+         {deployed} back in that migration, generate and deploy again",
+        short_hash(Some(.from)),
+        short_hash(Some(.to))
+    )]
+    ChangedRequireDefault {
+        from: SchemaHash,
+        to: SchemaHash,
+        /// `table.column`, by the names after the migration.
+        column: Box<str>,
+        /// Both as an app author writes them.
+        deployed: Box<str>,
+        submitted: Box<str>,
+    },
     #[error("invalid migration from {from} to {to}: {reason}")]
     InvalidMigration {
         from: SchemaHash,
@@ -181,6 +197,41 @@ fn value_text(value: &Value) -> String {
     }
 }
 
+/// The first column two migrations between the same versions both require,
+/// with different defaults.
+fn changed_require_default(deployed: &Lens, submitted: &Lens) -> Option<DeploymentError> {
+    let default_of = |lens: &Lens, table: &str, column: &str| {
+        lens.forward.ops.iter().find_map(|op| match op {
+            LensOp::RequireColumn {
+                table: t,
+                column: c,
+                default,
+                ..
+            } if t == table && c == column => Some(default.clone()),
+            _ => None,
+        })
+    };
+    submitted.forward.ops.iter().find_map(|op| {
+        let LensOp::RequireColumn {
+            table,
+            column,
+            default,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        let before = default_of(deployed, table, column)?;
+        (before != *default).then(|| DeploymentError::ChangedRequireDefault {
+            from: submitted.source_hash,
+            to: submitted.target_hash,
+            column: format!("{table}.{column}").into(),
+            deployed: value_text(&before).into(),
+            submitted: value_text(default).into(),
+        })
+    })
+}
+
 /// Where two projections of one schema first differ, by table and column.
 fn projection_difference(first: &Projection, second: &Projection) -> String {
     let describe = |origin: Option<&ColumnOrigin>| match origin {
@@ -251,7 +302,9 @@ fn check_system_table_lenses(
             | LensOp::RemoveTable { table, .. }
             | LensOp::AddColumn { table, .. }
             | LensOp::RemoveColumn { table, .. }
-            | LensOp::RenameColumn { table, .. } => table,
+            | LensOp::RenameColumn { table, .. }
+            | LensOp::RequireColumn { table, .. }
+            | LensOp::RelaxColumn { table, .. } => table,
         };
         is_system_table(table).then_some(table)
     }
@@ -588,10 +641,12 @@ fn prepare(
                 || previous.forward.draft_ops != lens.forward.draft_ops
                 || previous.backward.draft_ops != lens.backward.draft_ops
             {
-                return Err(DeploymentError::ConflictingMigration {
-                    from: lens.source_hash,
-                    to: lens.target_hash,
-                });
+                return Err(changed_require_default(previous, lens).unwrap_or(
+                    DeploymentError::ConflictingMigration {
+                        from: lens.source_hash,
+                        to: lens.target_hash,
+                    },
+                ));
             }
         } else {
             migrations.insert(edge, lens.clone());
@@ -1037,6 +1092,54 @@ fn validate_public_operations(lens: &Lens, source: &Schema, target: &Schema) -> 
                     return Err(format!("table declaration does not match {table}"));
                 }
             }
+            LensOp::RequireColumn {
+                table,
+                column,
+                column_type,
+                default,
+            } => {
+                let mut with_default = target.clone();
+                let descriptor = with_default
+                    .get_mut(&TableName::from(table.as_str()))
+                    .and_then(|table| {
+                        table
+                            .columns
+                            .columns
+                            .iter_mut()
+                            .find(|candidate| candidate.name.as_str() == column)
+                    })
+                    .ok_or_else(|| format!("unknown column {table}.{column}"))?;
+                if &descriptor.column_type != column_type {
+                    return Err(format!("column type does not match {table}.{column}"));
+                }
+                if *default == Value::Null {
+                    return Err(format!(
+                        "{table}.{column}: the default a null reads as must not itself be null"
+                    ));
+                }
+                // The store keeps the default in its statements and indexes.
+                let too_long = |len| len > crate::large_values::INLINE_VALUE_MAX_BYTES;
+                let bad = match default {
+                    Value::Text(text) if text.contains('\0') => {
+                        Some("must not contain a NUL character")
+                    }
+                    Value::Text(text) if too_long(text.len()) => Some("is too long"),
+                    Value::Bytea(bytes) if too_long(bytes.len()) => Some("is too long"),
+                    _ => None,
+                };
+                if let Some(bad) = bad {
+                    return Err(format!(
+                        "{table}.{column}: the default a null reads as {bad}"
+                    ));
+                }
+                descriptor.default = Some(default.clone());
+                JazzSchema::new(&with_default).map_err(|error| error.to_string())?;
+            }
+            LensOp::RelaxColumn { table, column, .. } => {
+                return Err(format!(
+                    "making the required column {table}.{column} optional is not supported"
+                ));
+            }
             LensOp::RenameTable { .. } | LensOp::RenameColumn { .. } => {}
         }
     }
@@ -1157,6 +1260,15 @@ fn project(mut state: Projection, lens: &Lens) -> Result<Projection, String> {
                     .remove(old_name)
                     .ok_or_else(|| format!("unknown column {table}.{old_name}"))?;
                 columns.insert(new_name.clone(), origin);
+            }
+            LensOp::RequireColumn { table, column, .. }
+            | LensOp::RelaxColumn { table, column, .. } => {
+                if !state
+                    .get(table)
+                    .is_some_and(|table| table.columns.contains_key(column))
+                {
+                    return Err(format!("unknown column {table}.{column}"));
+                }
             }
         }
     }

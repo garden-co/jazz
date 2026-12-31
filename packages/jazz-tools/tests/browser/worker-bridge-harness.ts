@@ -43,6 +43,7 @@ import { app as nullableAppFile } from "./apps/worker-bridge-nullable/jazz.gener
 import nullablePermissionsFile from "./apps/worker-bridge-nullable/jazz.permissions.json";
 import { app as catalogueAppV1File } from "./apps/worker-bridge-catalogue-v1/jazz.generated.js";
 import cataloguePermissionsV1File from "./apps/worker-bridge-catalogue-v1/jazz.permissions.json";
+import { app as catalogueAppBackInV1File } from "./apps/worker-bridge-catalogue-back-in-v1/jazz.generated.js";
 import {
   app as catalogueAppV2File,
   type Todo as CatalogueTodo,
@@ -177,6 +178,8 @@ export const allTodos: QueryBuilder<Todo> = app.todos;
 // V1 as history and the lens adding `description` (default null).
 export const catalogueAppV1 = catalogueAppV1File;
 export const catalogueAppV2 = catalogueAppV2File;
+/** V1 again, after V2 was deployed: the app went back. */
+export const catalogueAppBackInV1 = catalogueAppBackInV1File;
 export const { todos: catalogueTodos } = catalogueAppV2;
 export type { CatalogueTodo };
 const allCatalogueTodos: QueryBuilder<CatalogueTodo> = catalogueAppV2.todos;

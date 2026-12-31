@@ -88,7 +88,7 @@ fn ordinary_write_only_case(serializable: bool) {
         },
     )))
     .unwrap();
-    jazz::db::block_on(alice.become_replica());
+    jazz::db::block_on(alice.become_replica()).unwrap();
     let bob = block_on(Db::open(DbConfig::new(
         schema,
         jazz::db::DbIdentity {
@@ -172,7 +172,7 @@ fn policy_pair(policies: jazz::tools::TablePolicies) -> (Db, Db) {
         },
     )))
     .unwrap();
-    jazz::db::block_on(alice.become_replica());
+    jazz::db::block_on(alice.become_replica()).unwrap();
     let bob = block_on(Db::open(DbConfig::new(
         schema,
         jazz::db::DbIdentity {
@@ -510,9 +510,9 @@ fn an_own_update_out_of_read_scope_evicts_the_row_without_a_subscription() {
 #[test]
 fn a_write_only_insert_superseded_by_another_writer_is_evicted() {
     let alice = open_as(write_only(), 31, author("alice"));
-    jazz::db::block_on(alice.become_replica());
+    jazz::db::block_on(alice.become_replica()).unwrap();
     let carol = open_as(write_only(), 32, AuthorSubject::SYSTEM);
-    jazz::db::block_on(carol.become_replica());
+    jazz::db::block_on(carol.become_replica()).unwrap();
     let bob = open_as(write_only(), 33, AuthorSubject::SYSTEM);
     jazz::db::block_on(bob.set_authority()).unwrap();
     connect(&alice, &bob, "alice");

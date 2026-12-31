@@ -705,7 +705,7 @@
     "migration": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["from"],
+      "anyOf": [{ "required": ["from"] }, { "required": ["to"] }],
       "properties": {
         "name": {
           "type": "string",
@@ -716,7 +716,7 @@
         },
         "from": {
           "type": "string",
-          "description": "A version of `history`."
+          "description": "A version of `history`; absent means the current tables, which the app went back to from `to`."
         },
         "to": {
           "type": "string",
@@ -769,6 +769,18 @@
                     },
                     "backwardsDefault": {}
                   }
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["require", "default"],
+                  "properties": {
+                    "require": {
+                      "$ref": "#/$defs/columnType"
+                    },
+                    "default": {}
+                  },
+                  "description": "An optional column becomes required; its nulls read as `default`."
                 },
                 {
                   "type": "object",

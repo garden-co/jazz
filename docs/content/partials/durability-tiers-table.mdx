@@ -1,6 +1,6 @@
 Write waits distinguish local persistence from Core acceptance. Synchronization continues with either choice.
 
-| Tier       | Where       | What confirmation means                                                                             |
-| ---------- | ----------- | --------------------------------------------------------------------------------------------------- |
-| `"local"`  | This device | Saved by the local persistence driver, without waiting for the network.                             |
-| `"global"` | Core        | Authorized and durably accepted by Core. Other clients receive updates through their subscriptions. |
+| Tier       | Where       | What confirmation means                                                                                                                                                                                                                                            |
+| ---------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `"local"`  | This device | Saved in this device's local store, without waiting for the network. In a browser, the wait can also end because Core accepted the write before the browser stored it. The write is then safe in Core, but can be missing on this device until it is online again. |
+| `"global"` | Core        | Authorized and durably accepted by Core. Other clients receive updates through their subscriptions.                                                                                                                                                                |

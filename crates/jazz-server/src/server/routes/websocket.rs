@@ -1952,8 +1952,7 @@ fn session_open_wire_error(error: &crate::runtime::SessionOpenError) -> WireErro
         SessionOpenError::Runtime(message) => {
             WireError::new(WireErrorCode::Internal, WireRetry::Later, message.clone())
         }
-        // The app's encryption stage needs a newer client: update.
-        SessionOpenError::UpdateRequired => error
+        SessionOpenError::UpdateRequired | SessionOpenError::NullDefaultsRequired => error
             .update_required()
             .expect("an update refusal names its reason"),
         // Reconnects after a schema change are paced, alike on every host.
@@ -10663,6 +10662,77 @@ mod tests {
             error.message.starts_with("post_quantum_required"),
             "{error:?}"
         );
+    }
+
+    /// Alice gets a permanent refusal before Hello on older Jazz, even
+    /// when connecting as a thin client. Updated Jazz can use the same app.
+    #[tokio::test]
+    async fn ws_require_refuses_older_jazz_before_hello() {
+        use jazz::protocol::{LensOp, MigrationLens, TableLens};
+        use jazz::wire::{FEATURE_NULL_DEFAULTS, FEATURE_THIN_RESULTS};
+        let schema = |optional| {
+            let table = PublicTableSchema::builder("tasks");
+            let table = if optional {
+                table.nullable_column("priority", ColumnType::Integer)
+            } else {
+                table.column("priority", ColumnType::Integer)
+            };
+            SchemaBuilder::new()
+                .table(table.policies(public_table_policies()))
+                .build()
+        };
+        let state = ServerBuilder::new(AppId::random())
+            .with_auth_config(AuthConfig {
+                admin_secret: Some("admin-secret".to_owned()),
+                backend_secret: Some("backend-secret".to_owned()),
+                ..Default::default()
+            })
+            .with_storage(StorageBackend::InMemory)
+            .with_schema(schema(true))
+            .build()
+            .await
+            .unwrap()
+            .state;
+        let addr = start_ws_test_server(state.clone()).await;
+        let alice = AuthorSubject::for_test_bytes([0xc3; 16]);
+        let old = current_wire_features() & !FEATURE_NULL_DEFAULTS;
+        assert!(matches!(
+            ws_first_frame(addr, &state, alice, old).await,
+            WireFrame::Hello(_)
+        ));
+        let from = JazzSchema::new(&schema(true)).unwrap();
+        let to = JazzSchema::new(&schema(false)).unwrap();
+        let lens = MigrationLens::new(
+            from.version_id(),
+            to.version_id(),
+            vec![TableLens {
+                source_table: "tasks".into(),
+                target_table: "tasks".into(),
+                ops: vec![LensOp::RequireColumn {
+                    column: "priority".into(),
+                    default: jazz::records::Value::I32(0),
+                }],
+            }],
+        )
+        .unwrap();
+        state
+            .runtime_for_client()
+            .unwrap()
+            .publish_schema_with_lens(to, lens)
+            .await
+            .unwrap();
+        for features in [old, FEATURE_THIN_RESULTS] {
+            let response = ws_first_frame(addr, &state, alice, features).await;
+            let WireFrame::Error(error) = response else {
+                panic!("expected refusal, got {response:?}")
+            };
+            assert_eq!(error.code, WireErrorCode::UnsupportedFeature);
+            assert_eq!(error.retry, WireRetry::Never);
+            assert!(error.message.starts_with("update_required:"));
+            let current =
+                ws_first_frame(addr, &state, alice, features | FEATURE_NULL_DEFAULTS).await;
+            assert!(matches!(current, WireFrame::Hello(_)), "{current:?}");
+        }
     }
 
     /// A client whose link does not read the encryption stage (one from

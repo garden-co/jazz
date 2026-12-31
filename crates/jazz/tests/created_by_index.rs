@@ -828,7 +828,8 @@ fn a_binding_asks_for_the_ticks_that_build_its_creator_indexes() {
         open_at(notes_logs_plain(true), &path),
         identity,
         false,
-    ));
+    ))
+    .unwrap();
     binding.db.set_clock_for_test(Some(T0));
     let asked = Rc::new(Cell::new(false));
     let later = Rc::new(RefCell::new(Vec::new()));

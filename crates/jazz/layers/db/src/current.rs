@@ -19,6 +19,7 @@ use crate::ids::SchemaVersionId;
 use crate::names::LensCell;
 #[cfg(feature = "sqlite")]
 use crate::names::{Names, names_digest};
+use crate::null_defaults::NullDefault;
 use crate::options::Error;
 use crate::records::{Value, ValueType};
 use crate::schema::{JazzSchema, MergeStrategy};
@@ -28,22 +29,45 @@ use crate::values::{Column, Counting, Schema, StoredNames, Table};
 /// from migrations: a build that changes either writes another number.
 const FORMAT: u32 = 1;
 
+/// A version id or names digest, which the JSON writes as lowercase hex.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hex16([u8; 16]);
+
+impl serde::Serialize for Hex16 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&crate::compile::hex(&self.0))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Hex16 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+        let digits = text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit());
+        digits
+            .then(|| u128::from_str_radix(&text, 16).ok())
+            .flatten()
+            .map(|bits| Self(bits.to_be_bytes()))
+            .ok_or_else(|| serde::de::Error::custom("not 32 hex digits"))
+    }
+}
+
 /// See the module documentation.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CurrentVersion {
     /// [`FORMAT`]: another build's is not read.
     format: u32,
     /// The current version.
-    pub(crate) version: [u8; 16],
+    version: Hex16,
     /// Every version admitting the app's history admits, in admission
     /// order, with the digest of its names; the current one among them.
-    pub(crate) lineage: Vec<([u8; 16], [u8; 16])>,
+    lineage: Vec<(Hex16, Hex16)>,
     /// The current version's tables and columns stored under another name:
     /// (table, stored table, (column, stored column)).
     pub(crate) names: Vec<(String, String, Vec<(String, String)>)>,
     /// Stored tables and columns the current version does not declare, or
     /// declares otherwise than the store keeps them.
     pub(crate) stored: Vec<StoredTable>,
+    /// The cells lenses fill, and what versions read nulls as.
     pub(crate) cells: Vec<CatalogueCell>,
     /// Stored tables some version keeps only the latest row version of.
     pub(crate) latest_only: Vec<String>,
@@ -99,6 +123,7 @@ impl StoredColumn {
             json_type: None,
             variants: self.variants.as_deref().map(Rc::from),
             tags: None,
+            null_reads: None,
             merge: self.merge,
             merge_fn: self.merge_fn,
             counting: Some(match self.counts {
@@ -147,11 +172,11 @@ impl CurrentVersion {
         }
         Self {
             format: FORMAT,
-            version: *current.version.as_bytes(),
+            version: Hex16(*current.version.as_bytes()),
             lineage: names
                 .in_order()
                 .into_iter()
-                .map(|(version, names)| (*version.as_bytes(), names_digest(names)))
+                .map(|(version, names)| (Hex16(*version.as_bytes()), Hex16(names_digest(names))))
                 .collect(),
             names: current
                 .tables
@@ -168,7 +193,17 @@ impl CurrentVersion {
                 })
                 .collect(),
             stored,
-            cells: names.cells().iter().map(CatalogueCell::from).collect(),
+            cells: names
+                .cells()
+                .iter()
+                .map(CatalogueCell::from)
+                .chain(
+                    names
+                        .null_defaults()
+                        .iter()
+                        .map(CatalogueCell::null_default),
+                )
+                .collect(),
             latest_only: latest_only.iter().cloned().collect(),
         }
     }
@@ -190,13 +225,25 @@ impl CurrentVersion {
     }
 
     pub(crate) fn lens_cells(&self) -> Result<Vec<LensCell>, Error> {
-        self.cells.iter().cloned().map(LensCell::try_from).collect()
+        let mut cells = Vec::new();
+        for cell in &self.cells {
+            if cell.as_null_default()?.is_none() {
+                cells.push(LensCell::try_from(cell.clone())?);
+            }
+        }
+        Ok(cells)
+    }
+
+    /// What versions read nulls of columns they require as (SPEC 10.11).
+    pub(crate) fn null_defaults(&self) -> Result<Vec<NullDefault>, Error> {
+        let nulls = self.cells.iter().map(CatalogueCell::as_null_default);
+        nulls.filter_map(Result::transpose).collect()
     }
 
     pub(crate) fn versions(&self) -> impl Iterator<Item = (SchemaVersionId, [u8; 16])> {
         self.lineage
             .iter()
-            .map(|(version, digest)| (SchemaVersionId::from_bytes(*version), *digest))
+            .map(|(version, digest)| (SchemaVersionId::from_bytes(version.0), digest.0))
     }
 
     /// The store's tables as `(created, added)`: unioned in that order they
@@ -269,7 +316,7 @@ impl CurrentVersion {
     /// Whether this was computed for `schema`.
     pub(crate) fn fits(&self, schema: &JazzSchema) -> bool {
         self.format == FORMAT
-            && *schema.version_id().as_bytes() == self.version
+            && *schema.version_id().as_bytes() == self.version.0
             && self.lineage.iter().any(|(id, _)| *id == self.version)
     }
 }

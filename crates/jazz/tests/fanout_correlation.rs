@@ -11,6 +11,7 @@
 //! randomized differentials at the end cover the rest.
 
 use crate::common;
+pub(crate) use crate::common::net::cells;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -235,13 +236,6 @@ pub(crate) fn uuid(row: RowUuid) -> Value {
 
 pub(crate) fn text(s: &str) -> Value {
     Value::String(s.to_owned())
-}
-
-pub(crate) fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
-        .collect()
 }
 
 pub(crate) fn insert(db: &Db, table: &str, row: RowUuid, pairs: &[(&str, Value)]) {

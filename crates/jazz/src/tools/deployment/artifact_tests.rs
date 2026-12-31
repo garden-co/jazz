@@ -343,6 +343,72 @@ fn the_writer_reproduces_each_fixture_byte_for_byte() {
     }
 }
 
+/// A migration that makes a column required is written into the app file as the
+/// DSL says it, and reads back to the same steps.
+#[test]
+fn a_column_made_required_round_trips_through_the_app_file() {
+    let v1 = schema(vec![(
+        "tasks",
+        table(vec![nullable("owner", ColumnType::Text)]),
+    )]);
+    let v2 = schema(vec![(
+        "tasks",
+        table(vec![ColumnDescriptor::new("owner", ColumnType::Text)]),
+    )]);
+    let (h1, h2) = (SchemaHash::compute(&v1), SchemaHash::compute(&v2));
+    let migration: PublishMigrationRequest = serde_json::from_value(serde_json::json!({
+        "fromHash": h1.to_string(),
+        "toHash": h2.to_string(),
+        "forward": [{
+            "table": "tasks",
+            "operations": [
+                {"type": "require", "column": "owner",
+                 "column_type": {"type": "Text"},
+                 "value": {"type": "Text", "value": "nobody"}}
+            ]
+        }]
+    }))
+    .unwrap();
+    let input = ArtifactInput {
+        current: h2.to_string(),
+        schemas: vec![v1, v2],
+        migrations: vec![migration],
+        permissions: Permissions::from([(TableName::from("tasks"), always())]),
+        codegen: Codegen::default(),
+    };
+    let written = write(input).unwrap();
+    let app: serde_json::Value = serde_json::from_str(&written.app).unwrap();
+    assert_eq!(
+        app["migrations"][0]["migrate"]["tasks"],
+        serde_json::json!({
+            "owner": { "require": "string", "default": "nobody" }
+        })
+    );
+    let loaded = load(written.app.as_bytes(), written.permissions.as_bytes()).unwrap();
+    assert_eq!(loaded.current_hash(), h2);
+
+    // A default a null could be itself, or none at all, is refused, as is
+    // another step in the same one, and one the store couldn't keep.
+    let long = format!("\"default\": \"{}\"", "x".repeat(70_000));
+    for (with, why) in [
+        (long.as_str(), "too long a default"),
+        (r#""default": "a\u0000b""#, "default with a NUL"),
+        ("\"default\": null", "null default"),
+        ("\"$comment\": \"\"", "missing default"),
+        (
+            "\"default\": \"nobody\", \"renameFrom\": \"assignee\"",
+            "rename",
+        ),
+    ] {
+        let broken = written.app.replace("\"default\": \"nobody\"", with);
+        assert_ne!(broken, written.app);
+        assert!(
+            load(broken.as_bytes(), written.permissions.as_bytes()).is_err(),
+            "{why} accepted"
+        );
+    }
+}
+
 #[test]
 fn written_files_read_back_to_the_engine_input() {
     for input in [todo_server(), shared_todos()] {
@@ -382,6 +448,57 @@ fn written_files_read_back_to_the_engine_input() {
             loaded.bundle(),
             crate::db::block_on(db.publish_bundle(&target)).unwrap()
         );
+    }
+}
+
+/// `items`, with `number` as the lower bound a JSON column's schema sets and
+/// in another's default.
+fn app_with_number(number: f64) -> ArtifactInput {
+    let mut preset = ColumnDescriptor::new("preset", ColumnType::Json { schema: None });
+    preset.default = Some(Value::Text(serde_json::json!({ "x": number }).to_string()));
+    let bounded = ColumnType::Json {
+        schema: Some(serde_json::json!({ "type": "number", "minimum": number })),
+    };
+    let items = schema(vec![(
+        "items",
+        table(vec![ColumnDescriptor::new("reading", bounded), preset]),
+    )]);
+    ArtifactInput {
+        current: SchemaHash::compute(&items).to_string(),
+        schemas: vec![items],
+        migrations: Vec::new(),
+        permissions: Permissions::from([(TableName::from("items"), always())]),
+        codegen: Codegen::default(),
+    }
+}
+
+/// Generated files hold a long number as an earlier, inexact parser printed
+/// it. They keep the hash they were published under, so their stores still
+/// open: this one is from such a release.
+#[test]
+fn a_number_printed_by_an_earlier_release_keeps_its_schema_hash() {
+    let loaded = loaded(app_with_number(7.97287714666143e-10));
+    assert_eq!(
+        loaded.current_hash().to_string(),
+        "8e13b4e46027d2bc29be3286af6dd167024f2fa85b3a600ff17d0f12d5c50ec2"
+    );
+}
+
+/// Numbers the inexact parser read differently at each reading, float32's
+/// bounds (zod's `float32()`) among them, can be written to the app file.
+#[test]
+fn an_app_file_expresses_every_long_number() {
+    for number in [
+        f64::from(f32::MAX),
+        f64::from(f32::MIN),
+        7.972877146661437e-10,
+        9.798104955800101e-10,
+    ] {
+        let input = app_with_number(number);
+        let hash = input.current.clone();
+        let written = write(input).unwrap_or_else(|error| panic!("{number:e}: {error}"));
+        let loaded = load(written.app.as_bytes(), written.permissions.as_bytes()).unwrap();
+        assert_eq!(loaded.current_hash().to_string(), hash, "{number:e}");
     }
 }
 
@@ -2195,6 +2312,30 @@ fn a_version_whose_rows_pass_unchanged_needs_no_written_migration() {
         app.stranded()[0].contains("history.a1b2c3d4e5f6: no migration leads from it"),
         "{:?}",
         app.stranded()
+    );
+}
+
+#[test]
+fn a_migration_from_the_current_version_leads_to_one_the_app_went_back_from() {
+    let file = r#"{ "format": 1,
+        "tables": { "todos": { "columns": { "title": "string" } } },
+        "history": { "later": { "tables": { "todos": { "columns": { "title": "string", "note": "string?" } } } } },
+        "migrations": [{ "to": "later", "migrate": { "todos": { "note": { "add": "string" } } } }] }"#;
+    let app = load_app(file.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(app.stranded().is_empty(), "{:?}", app.stranded());
+    assert_eq!(load_client(file.as_bytes()).unwrap().schemas.len(), 2);
+    let [migration] = app.migrations() else {
+        panic!("one migration");
+    };
+    assert_eq!(migration.from_hash, app.current_hash().to_string());
+    assert_ne!(migration.to_hash, migration.from_hash);
+
+    // Neither end named says nothing.
+    let neither = file.replace(r#""to": "later", "#, "");
+    let error = load_app(neither.as_bytes()).unwrap_err().to_string();
+    assert!(
+        error.contains("migrations[0]: a migration needs `from`, a version of `history`"),
+        "{error}"
     );
 }
 

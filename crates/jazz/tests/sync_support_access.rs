@@ -4,6 +4,7 @@
 //! access returns).
 
 use crate::common;
+use crate::common::net::cells;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use crate::common::duplex_transport;
@@ -78,13 +79,6 @@ fn open(node: u8, author: AuthorSubject) -> Db {
 
 fn id(kind: u8, n: u8) -> RowUuid {
     RowUuid::from_bytes([kind, n, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
-}
-
-fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
-        .collect()
 }
 
 fn local(db: &Db, table: &str) -> Vec<RowUuid> {

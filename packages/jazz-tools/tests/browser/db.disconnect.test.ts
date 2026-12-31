@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Db, type QueryBuilder } from "../../src/runtime/db.js";
 import { createInspectorLocalQueryOptions as inspectorLocalQueryOptions } from "../../src/internal/inspector-query.js";
 import { ReadTier } from "../../src/runtime/client.js";
+import { GracefulShutdownSyncError } from "../../src/runtime/graceful-shutdown-error.js";
 import { generateAuthSecret } from "../../src/runtime/auth-secret-store.js";
 import {
   TestCleanup,
@@ -110,6 +111,70 @@ describe("Db disconnect/reconnect", () => {
         "the row that left the query stayed in the foreground local cache",
       );
       stop();
+    },
+    60_000,
+  );
+
+  it.each(["fails", "goes through"] as const)(
+    "a remote live query that becomes ready while the Db drains follows a graceful shutdown that %s",
+    async (outcome) => {
+      const label = uniqueDbName("live-query-drain");
+      const server = await publishSyncServerSchemaAndPermissions(label);
+      const db = ctx.track(
+        await createDb({
+          appId: server.appId,
+          driver: { type: "persistent", dbName: uniqueDbName(label) },
+          serverUrl: server.serverUrl,
+          secret: generateAuthSecret(),
+        }),
+      );
+      await db.insert(todos, { title: label, done: false }).wait({ tier: "global" });
+      await db.disconnect();
+
+      // A remote query waits for the server before it starts.
+      const seen: string[][] = [];
+      const errors: Error[] = [];
+      ctx.trackSubscription(
+        db.subscribe(
+          todoByTitle(label),
+          {
+            onUpdate: (rows) => void seen.push(rows.map((row) => row.title)),
+            onError: (error) => void errors.push(error),
+          },
+          { tier: "remote" },
+        ),
+      );
+
+      // Hold the drain open, so the server is back before it ends.
+      const { connection } = db as unknown as {
+        connection: { waitForPendingWrites: () => Promise<void> };
+      };
+      let endDrain!: (upload: Promise<void>) => void;
+      vi.spyOn(connection, "waitForPendingWrites").mockReturnValueOnce(
+        new Promise<void>((resolve) => (endDrain = resolve)),
+      );
+      const shutdown = db.shutdown({ waitForSync: true });
+      await db.reconnect();
+      await sleep(PENDING_ASSERTION_MS);
+      expect({ seen, errors }).toEqual({ seen: [], errors: [] });
+
+      if (outcome === "fails") {
+        endDrain(Promise.reject(new Error("upload failed")));
+        await expect(shutdown).rejects.toBeInstanceOf(GracefulShutdownSyncError);
+        // The Db stays in use, and so does its query.
+        await vi.waitFor(() => expect(seen.at(-1)).toEqual([label]), SYNC_OPERATION_TIMEOUT_MS);
+        await db.insert(todos, { title: label, done: true }).wait({ tier: "global" });
+        await vi.waitFor(
+          () => expect(seen.at(-1)).toEqual([label, label]),
+          SYNC_OPERATION_TIMEOUT_MS,
+        );
+      } else {
+        endDrain(Promise.resolve());
+        await shutdown;
+        await sleep(PENDING_ASSERTION_MS);
+        expect(seen).toEqual([]);
+      }
+      expect(errors).toEqual([]);
     },
     60_000,
   );
@@ -874,7 +939,7 @@ async function createWorkerDb(
   secret: string,
   server: JazzServerInfo,
 ): Promise<Db> {
-  return ctx.track(
+  const db = ctx.track(
     await createDb({
       appId: server.appId,
       driver: { type: "persistent", dbName: uniqueDbName(label) },
@@ -882,6 +947,11 @@ async function createWorkerDb(
       secret,
     }),
   );
+  // The first use of a new database also starts the worker and compiles its
+  // WASM, which can take seconds with the unoptimized test build. Finish that
+  // here, so the tests' limits time only the operations they are about.
+  await db.all(todos, inspectorLocalQueryOptions());
+  return db;
 }
 
 async function createDbPair(

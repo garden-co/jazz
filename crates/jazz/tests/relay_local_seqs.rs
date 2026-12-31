@@ -884,6 +884,130 @@ fn a_refused_write_a_tab_only_read_once_leaves_that_tab_too() {
     assert!(one_shot_bodies(&net, net.tab(0)).is_empty());
 }
 
+fn body_is_not(body: &str) -> PolicyExpr {
+    PolicyExpr::Cmp {
+        column: "body".to_owned(),
+        op: CmpOp::Ne,
+        value: PolicyValue::Literal(PublicValue::Text(body.into())),
+    }
+}
+
+/// Notes are readable and writable, but the authority refuses a write that
+/// makes a body "refused", and deleting one whose body is "kept".
+fn refusing_more_schema() -> JazzSchema {
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("notes")
+                    .column("body", ColumnType::Text)
+                    .policies(
+                        allow_all_policies()
+                            .with_insert(body_is_not("refused"))
+                            .with_update(Some(PolicyExpr::True), body_is_not("refused"))
+                            .with_delete(body_is_not("kept")),
+                    ),
+            )
+            .build(),
+    )
+}
+
+/// The same for a tab that saw the write through a subscription and closed it
+/// before the refusal: no watch tells it, the worker still does.
+#[test]
+fn a_refused_write_leaves_a_tab_that_closed_its_subscription_too() {
+    let mut wrong = Vec::new();
+    for refused in ["insert", "update", "delete"] {
+        let mut net = Net::with_schema(2, refusing_more_schema, author(WORKER), author(WORKER));
+        let watch = net.watch(net.tab(0));
+        let _writer_watches = net.watch(net.tab(1));
+        let kept = net.insert(net.tab(1), "kept");
+        for _ in 0..4 {
+            net.pump();
+        }
+        assert_eq!(net.bodies(&net.core), ["kept"]);
+        net.worker_offline();
+        let waits: &[&str] = match refused {
+            "insert" => {
+                net.insert(net.tab(1), "refused");
+                &["kept", "refused"]
+            }
+            "update" => {
+                net.update(net.tab(1), kept, "refused");
+                &["refused"]
+            }
+            _ => {
+                block_on(net.tab(1).delete("notes", kept, Default::default())).unwrap();
+                &[]
+            }
+        };
+        for _ in 0..4 {
+            net.pump();
+        }
+        let mut shown = net.bodies(net.tab(0));
+        shown.sort();
+        assert_eq!(shown, waits, "{refused}: the write that waits shows");
+        drop(watch);
+        net.pump();
+
+        net.worker_online();
+        for _ in 0..4 {
+            net.pump();
+        }
+        assert_eq!(net.bodies(&net.core), ["kept"], "{refused}: refused");
+        assert_eq!(net.bodies(&net.worker), ["kept"], "{refused}: reverted");
+        for (what, shown) in [
+            ("locally", net.bodies(net.tab(0))),
+            ("by a one-shot read", one_shot_bodies(&net, net.tab(0))),
+        ] {
+            if shown != ["kept"] {
+                wrong.push(format!("{refused}, {what}: {shown:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Tab 0 changes a row that someone else has just deleted, and the authority
+/// refuses the change. Tab 1 shows the row through a subscription that stays
+/// open. The answer reaches the worker before tab 1 has processed the change,
+/// so the change leaves with the row all the same.
+///
+/// ```text
+/// core: row deleted
+/// tab 0 ─changes the row─► worker ─► core ✗ refused, and the row is deleted
+///                            └─► tab 1: hears of both at once: []
+/// ```
+#[test]
+fn a_tab_drops_another_tabs_change_to_a_row_deleted_meanwhile() {
+    let net = Net::new(2);
+    let _watches = [net.watch(net.tab(0)), net.watch(net.tab(1))];
+    let row = net.insert(net.tab(0), "kept");
+    for _ in 0..4 {
+        net.pump();
+    }
+    assert_eq!(net.bodies(net.tab(1)), ["kept"]);
+
+    block_on(net.core.delete("notes", row, Default::default())).unwrap();
+    net.update(net.tab(0), row, "changed");
+    // The deletion is on its way before the change is.
+    block_on(net.core.tick()).unwrap();
+    for _ in 0..4 {
+        net.pump();
+    }
+    for (who, db) in [
+        ("the authority", &net.core),
+        ("the worker", &net.worker),
+        ("the tab that wrote", net.tab(0)),
+        ("the other tab", net.tab(1)),
+    ] {
+        assert!(
+            net.bodies(db).is_empty(),
+            "{who} shows {:?}",
+            net.bodies(db)
+        );
+    }
+}
+
 /// A refusal counts for the store whose commit it was: the tab that wrote
 /// it, never the worker that relayed it nor the tab that only read it.
 ///
@@ -1735,11 +1859,16 @@ fn a_tab_writes_over_another_tabs_commit_its_worker_has_settled() {
 /// only a commit the worker settled resolves.
 #[test]
 fn a_base_on_a_commit_the_worker_never_carried_is_refused() {
-    for (name, schema) in [
-        ("latest-only", latest_only_schema as fn() -> JazzSchema),
-        ("full history", schema),
+    for (name, schema, refusal) in [
+        (
+            "latest-only",
+            latest_only_schema as fn() -> JazzSchema,
+            "cannot resolve",
+        ),
+        ("full history", schema, "rejected or does not know"),
     ] {
         let net = tab_writes_over_another_tabs_settled_commit(schema);
+        net.worker.set_base_wait_for_test(std::time::Duration::ZERO);
         *net.rename.borrow_mut() = Some(BuiltOn::Commit {
             node: [0x77; 16],
             tx: 1,
@@ -1750,12 +1879,26 @@ fn a_base_on_a_commit_the_worker_never_carried_is_refused() {
         }
         let error =
             block_on(net.tab(1).wait_for_transaction(tx, DurabilityTier::Global)).expect_err(name);
-        assert!(
-            error.to_string().contains("cannot resolve"),
-            "{name}: {error}"
-        );
+        assert!(error.to_string().contains(refusal), "{name}: {error}");
         assert_eq!(net.bodies(&net.core), ["a1"], "{name}");
     }
+}
+
+/// A tab's write whose base names a commit of its own that cannot exist is
+/// malformed, not built on a lost edit: the worker refuses it at once, as a
+/// protocol error.
+#[test]
+fn a_base_no_commit_can_have_is_a_protocol_error() {
+    let net = tab_writes_over_another_tabs_settled_commit(schema);
+    *net.rename.borrow_mut() = Some(BuiltOn::Own { back: u64::MAX });
+    let tx = net.update(net.tab(1), net.row, "b1");
+    for _ in 0..4 {
+        net.pump();
+    }
+    let error =
+        block_on(net.tab(1).wait_for_transaction(tx, DurabilityTier::Global)).expect_err("refused");
+    assert_eq!(error.code, ErrorCode::Protocol, "{error}");
+    assert_eq!(net.bodies(&net.core), ["a1"]);
 }
 
 /// `notes(body)`, latest-only (SPEC 4 §4.9).

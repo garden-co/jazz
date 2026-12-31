@@ -1571,6 +1571,10 @@ mod core_host {
             }
             let core = self.core.as_mut().ok_or_else(|| js("no admitted schema"))?;
             let thin = matches!(frames, SavedReads::Thin { .. });
+            core.admit_schema_features(
+                admission.client_features & jazz::wire::current_wire_features(),
+            )
+            .map_err(js)?;
             // A restored socket is no new connection: never paced.
             let open = if thin {
                 ServerCore::open_thin_session
@@ -1818,6 +1822,12 @@ mod core_host {
             } else {
                 None
             };
+            if let Err(error) = core.admit_schema_features(hello.features) {
+                return refused(error_frame(
+                    &error.durable_object_refusal(),
+                    client_features,
+                ));
+            }
             if !link.thin {
                 if let Err(error) = core.admit_encryption_features(hello.features) {
                     return refused(error_frame(

@@ -180,6 +180,30 @@ public struct KeyDeliveryResult: Decodable, Sendable {
     }
 }
 
+/// A row a waiting write writes.
+public struct WaitingRow: Decodable, Sendable, Equatable {
+    public let table: String
+    public let id: String
+}
+
+/// A write to encrypted columns that Jazz keeps on this device until the
+/// space's key is settled, or a write that builds on one. The app shows it
+/// like any other local write; no one else has it yet.
+public struct WaitingWrite: Decodable, Sendable, Equatable {
+    /// What it waits for: `space-key` with the space, `earlier-write` (a
+    /// waiting write it builds on), or `unknown-key` (a key this device no
+    /// longer holds).
+    public struct Reason: Decodable, Sendable, Equatable {
+        public let type: String
+        public let space: DeliverySpace?
+    }
+
+    /// Names it for `Encryption.discardWaitingWrite(id:)`.
+    public let id: String
+    public let rows: [WaitingRow]
+    public let waitsFor: Reason
+}
+
 /// How saving merged values of encrypted text columns is going on a device
 /// (`Encryption.mergeResolutionMetrics()`). Every device that reads an
 /// encrypted text cell edited on two devices at once computes the merge; one
@@ -349,6 +373,21 @@ public struct Encryption: Sendable {
     /// Rotates the key of the space row `id` of `table`.
     public func keysRotate(table: String, id: String) async throws {
         _ = try await call("keysRotate", ["table": .string(table), "id": .string(id)])
+    }
+
+    /// The writes this device keeps until a space's key is settled, oldest
+    /// first. After a restart, they are listed once the device is connected.
+    public func waitingWrites() async throws -> [WaitingWrite] {
+        try await call("waitingWrites", as: [WaitingWrite].self)
+    }
+
+    /// Takes back a waiting write and those that build on it: their rows go
+    /// back to what they were, for good, and no one else ever sees them.
+    /// `false` if it no longer waits or may already have been sent, and then
+    /// nothing is taken back.
+    @discardableResult
+    public func discardWaitingWrite(id: String) async throws -> Bool {
+        try await call("discardWaitingWrite", ["id": .string(id)], as: Bool.self)
     }
 
     /// A new recovery phrase (24 words) to keep. It registers nothing:

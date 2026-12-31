@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { app } from "../fixtures/encrypted/jazz.generated.js";
 import { browserPrivateStore } from "../../src/encryption/browser-store.js";
 import { buildEncryption } from "../../src/encryption/build.js";
@@ -46,7 +46,9 @@ describe("the private store in a browser", () => {
       })),
     );
 
-    using transaction = vi.spyOn(IDBDatabase.prototype, "transaction");
+    // Not `using`: WebKit has no Symbol.dispose yet.
+    const transaction = vi.spyOn(IDBDatabase.prototype, "transaction");
+    onTestFinished(() => transaction.mockRestore());
     expect(await store.loadAll("device", incarnation)).toEqual(expected);
     expect(transaction).toHaveBeenCalledOnce();
     await store.delete("device");

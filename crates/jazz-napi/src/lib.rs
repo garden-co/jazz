@@ -437,6 +437,11 @@ pub struct DirOptions {
     /// The language assumed when nothing in the directory names one and
     /// no other language's manifest is there (the npm CLI passes `"ts"`).
     pub fallback: Option<String>,
+    /// `generateForDir`: write (or, with `check`, require) the Effect
+    /// Schemas beside the TS bindings, `jazz.effect.generated.ts`, even
+    /// before there is one (`--effect-schema`). Once committed, it is kept
+    /// current either way.
+    pub effect_schema: Option<bool>,
 }
 
 fn dir_languages(
@@ -480,7 +485,11 @@ pub fn generate_for_dir(dir: String, options: Option<DirOptions>) -> js::Result<
     let dir = std::path::Path::new(&dir);
     let langs = dir_languages(dir, &options)?;
     let check = options.as_ref().and_then(|o| o.check).unwrap_or(false);
-    jazz_codegen::project::generate(dir, &langs, check)
+    let effect_schema = options
+        .as_ref()
+        .and_then(|o| o.effect_schema)
+        .unwrap_or(false);
+    jazz_codegen::project::generate_with(dir, &langs, check, effect_schema)
         .map(dir_outcome)
         .map_err(project_error)
 }
@@ -2393,7 +2402,8 @@ impl NapiDb {
             )),
         }
         .map_err(|error| napi_core_error(&error))?;
-        let binding = block_on(Binding::new(db, identity, trusted));
+        let binding = block_on(Binding::new(db, identity, trusted))
+            .map_err(|error| napi_core_error(&error))?;
         let owner = Self::runtime_owner(binding);
         if let Some(runtime) = runtime {
             let inner = owner.inner.borrow();
@@ -4379,6 +4389,43 @@ mod encryption_tests {
             .err()
             .expect("the runtime is attached only once");
         assert!(failure.reason.contains("not ready"), "{failure}");
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use std::io::Read as _;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    /// Telemetry for an `https` collector starts a TLS handshake. Here and
+    /// not in jazz-otel, because CI builds jazz-napi's tests on their own:
+    /// in a workspace build, other crates turn on the exporter's TLS.
+    #[test]
+    fn telemetry_reaches_out_to_an_https_collector() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("https://{}/v1/traces", listener.local_addr().unwrap());
+        let (sender, first_byte) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut byte = [0];
+            let (mut connection, _) = listener.accept().unwrap();
+            connection.read_exact(&mut byte).unwrap();
+            sender.send(byte[0]).unwrap();
+        });
+
+        let provider = jazz_otel::init_tracer_provider_with_endpoint("test", Some(&endpoint));
+        let subscriber = tracing_subscriber::registry().with(jazz_otel::layer(&provider));
+        tracing::subscriber::with_default(subscriber, || drop(tracing::info_span!("work")));
+        // Fails either way: the listener hangs up after the first byte.
+        let exported = provider.force_flush();
+
+        const TLS_HANDSHAKE: u8 = 0x16;
+        assert_eq!(
+            first_byte.recv_timeout(Duration::from_secs(5)),
+            Ok(TLS_HANDSHAKE),
+            "{exported:?}"
+        );
     }
 }
 

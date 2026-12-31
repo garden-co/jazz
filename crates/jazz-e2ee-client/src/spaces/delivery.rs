@@ -78,6 +78,14 @@ pub(crate) struct BackgroundSpace {
     pub newer: bool,
 }
 
+impl BackgroundSpace {
+    /// One step for the same space does what `other` was queued for too.
+    pub(crate) fn also(&mut self, other: &Self) {
+        self.held |= other.held;
+        self.newer |= other.newer;
+    }
+}
+
 /// What a pass over a space did, for a space whose members this client
 /// changed (protocol §3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +177,8 @@ impl E2eeClient {
     /// needs-rotation mark from the same read. How many deliveries it
     /// wrote; what the read showed: [`PassOutcome::Served`] when it showed
     /// this device a member of a space with an accepted root, so that what
-    /// it wrote is all it had to write, else [`PassOutcome::Premature`] or
+    /// it wrote is all it had to write, [`PassOutcome::Partial`] when that
+    /// gave no member yet all it lacked, else [`PassOutcome::Premature`] or
     /// [`PassOutcome::NotMember`]; and how many members lacked a version
     /// this device delivers.
     async fn deliver_step<'a>(
@@ -188,6 +197,10 @@ impl E2eeClient {
         let mut read = self
             .read_space_of(db, tx, space, SpaceReadPurpose::Deliver(previous))
             .await?;
+        if read.chain.is_some() && !read.unchecked.is_empty() {
+            self.record_unchecked(space, std::mem::take(&mut read.unchecked));
+            return Ok((0, PassOutcome::Premature, 0));
+        }
         let members = read.ledger.member_accounts().len();
         if members > MEMBER_LIMIT {
             self.shared.event(
@@ -218,6 +231,10 @@ impl E2eeClient {
         // this chain, which can be a skipped version without the current one
         // (protocol §3.4).
         if !member {
+            // Being added again is then a change of the members.
+            let members = read.ledger.member_accounts();
+            self.shared.members_seen(space, &members);
+            self.record_unchecked_in_use(space, None);
             if let Some(deps) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
                 *deps = Default::default();
             }
@@ -229,6 +246,7 @@ impl E2eeClient {
             members: read.ledger.member_accounts(),
             ..Default::default()
         };
+        self.shared.members_seen(space, &deps.members);
         for account in &deps.members {
             let state = match directory.current(account) {
                 Err(ProtocolError::Unsupported(_) | ProtocolError::Intrinsic(_)) => continue,
@@ -250,12 +268,26 @@ impl E2eeClient {
                 );
             }
         }
+        // The space has a root, but none that can be checked. If this device
+        // took one of them for the space's before, it goes on with it.
+        let in_use = if chain.is_none() {
+            let prefix = self.verified_prefix(space).await?;
+            prefix.is_some_and(|prefix| {
+                let used = &prefix.root().row.id;
+                read.ledger.roots.iter().any(|root| root.row.id == *used)
+            })
+        } else {
+            false
+        };
+        let unchecked = in_use.then(|| std::mem::take(&mut read.unchecked));
+        self.record_unchecked_in_use(space, unchecked);
         let (Some(chain), Some(acquisition)) = (chain, acquisition) else {
             if let Some(watched) = self.shared.member_watch.borrow_mut().spaces.get_mut(space) {
                 *watched = deps;
             }
             return Ok((0, PassOutcome::Premature, 0));
         };
+        self.settle_own_root(db, space, &chain).await?;
         let eligible = acquisition.has_current(&chain)
             && !self.shared.keys.borrow().rotation_refused.contains(space);
         if eligible {
@@ -330,6 +362,8 @@ impl E2eeClient {
         let writer = self.space_writer(suite);
         let batch = self.delivery_batch();
         let mut written = 0;
+        // Whether a member was sent all it lacked, the newest version last.
+        let mut served_one = false;
         'members: for member in &lacking.lacking {
             if member.account_id == self.shared.account_id {
                 continue;
@@ -401,6 +435,7 @@ impl E2eeClient {
                 self.stage(db, tx, &delivery).await?;
                 written += 1;
             }
+            served_one = true;
         }
         if written > 0 {
             // Tests may drop the writes, as a server that hides them would
@@ -433,7 +468,12 @@ impl E2eeClient {
         {
             *watched = deps;
         }
-        Ok((written, PassOutcome::Served, due))
+        let outcome = if written == 0 || served_one {
+            PassOutcome::Served
+        } else {
+            PassOutcome::Partial { lacking: due }
+        };
+        Ok((written, outcome, due))
     }
 
     /// The rest of this device's last rotation of `space`, found again after
@@ -598,6 +638,7 @@ impl E2eeClient {
         let mut previous = None;
         let mut first_lacking = None;
         for _ in 0..self.max_batches() {
+            let asked = self.asks_who_shares(space);
             // Each batch reads the authority, which the core waits for
             // across reconnects. Going offline ends the wait: the batch's
             // transaction is abandoned, and the pass fails as one that
@@ -617,9 +658,23 @@ impl E2eeClient {
                     // Nothing left to deliver: the rotation's author removes
                     // what the version it replaced no longer needs.
                     self.compact_after_pass(db, space, previous.as_ref()).await;
+                    // Of an account that is no member any more, the authority
+                    // refuses what waits: only that tells the app.
+                    // Nor can it show who else holds a key that this device
+                    // goes on with although it cannot be checked now.
+                    if matches!(read, PassOutcome::Served | PassOutcome::NotMember)
+                        || read == PassOutcome::Premature && self.is_unchecked_in_use(space)
+                    {
+                        self.key_shared(space, &asked, None);
+                        db.recheck_held_uploads();
+                    }
                     return Ok((total, read));
                 }
-                Ok((written, _, lacking)) => {
+                Ok((written, read, lacking)) => {
+                    if read == PassOutcome::Served {
+                        self.key_shared(space, &asked, None);
+                        db.recheck_held_uploads();
+                    }
                     first_lacking.get_or_insert(lacking);
                     total += written;
                 }
@@ -669,6 +724,7 @@ impl E2eeClient {
         };
         let mut previous = None;
         for _ in 0..self.max_batches() {
+            let asked = self.asks_who_shares(space);
             let outcome = self
                 .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
                     // What the pass finds lacking is the authority's to
@@ -720,7 +776,11 @@ impl E2eeClient {
                 Ok((0, PassOutcome::Premature, _)) => return Ok(TargetedOutcome::Premature),
                 Ok((0, PassOutcome::NotMember, _)) => return Ok(TargetedOutcome::NotMember),
                 #[cfg(any(test, feature = "testing"))]
-                Ok((written, _, _)) => {
+                Ok((written, read, _)) => {
+                    if read == PassOutcome::Served {
+                        self.key_shared(space, &asked, None);
+                        db.recheck_held_uploads();
+                    }
                     self.shared
                         .member_watch
                         .borrow_mut()
@@ -728,7 +788,12 @@ impl E2eeClient {
                         .push(written);
                 }
                 #[cfg(not(any(test, feature = "testing")))]
-                Ok(_) => {}
+                Ok((_, read, _)) => {
+                    if read == PassOutcome::Served {
+                        self.key_shared(space, &asked, None);
+                        db.recheck_held_uploads();
+                    }
+                }
                 Err(error) => return Err(self.forget_account_on(error)),
             }
         }
@@ -940,7 +1005,7 @@ impl E2eeClient {
         }
         if outcome.is_ok()
             && self.may_need_repair(space)
-            && let Err(error) = self.repair_auto(db, space).await
+            && let Err(error) = self.repair_auto(db, space, resume).await
         {
             outcome = Err(error);
         }
@@ -1033,6 +1098,7 @@ impl E2eeClient {
         step: &BackgroundSpace,
     ) -> Result<bool, ClientError> {
         let space = &step.space;
+        self.shared.keys.borrow_mut().repair_running = None;
         #[cfg(any(test, feature = "testing"))]
         self.shared
             .member_watch
@@ -1052,21 +1118,56 @@ impl E2eeClient {
             std::future::pending::<()>().await;
         }
         let mut held = step.held;
+        // Another tab's undecided key beside the space's is settled by a read.
+        let newer = step.newer || self.holds_a_spare(space);
         let mut acquired = Ok(());
-        if step.newer {
+        // A pass reads all an acquisition does, for every member. Where this
+        // device's own root turns out not to be the space's current key, the
+        // acquisition follows.
+        if newer && self.only_lacks_a_member(db, space).await? {
+            let (_, premature) = self.pass_outside_watch(db, space, true).await?;
+            if !premature && self.roots_settled(space) {
+                return Ok(!self.repair_untried(db, space));
+            }
+        }
+        if newer {
+            let link = self.link();
             match self.acquire_full(db, space).await {
-                Ok(done) => held |= done.state == super::SpaceKeyState::Held,
+                Ok(done) => {
+                    held |= done.state == super::SpaceKeyState::Held;
+                    if done.state == super::SpaceKeyState::NoRoot && done.member {
+                        self.make_awaited_root(db, space, link).await?;
+                    }
+                    self.tell_writes_wait(space);
+                }
                 Err(error) => acquired = Err(error),
             }
+        }
+        // A member's root cannot be checked yet, or one of this account may
+        // still be on its way or is not settled: looked at again later.
+        if acquired.is_ok()
+            && (self.root_waits(space)
+                || self.is_unchecked(space)
+                || self.awaits_other_tab(space)
+                || self.holds_a_spare(space))
+        {
+            return Ok(false);
+        }
+        if acquired.is_ok() {
+            acquired = self.rotate_for_uploads(db, space).await;
         }
         let passed = if held {
             self.pass_outside_watch(db, space, true)
                 .await
-                .map(|(_, premature)| !premature)
+                // A refused repair due again that could not be tried (the
+                // key is checked first, a row not accepted yet) stays due.
+                .map(|(_, premature)| !premature && !self.repair_untried(db, space))
         } else {
             Ok(true)
         };
-        acquired.and(passed)
+        // Its answer may have come too late to tell who holds the key.
+        let told = !self.shared.uploads.borrow().awaits_member(space);
+        acquired.and(passed.map(|done| done && told))
     }
 
     /// After a device removal this device made: the pass over every space
@@ -1153,6 +1254,7 @@ impl E2eeClient {
             .copied();
         // Going offline ends the rotation's wait for the authority, as in a
         // delivery pass.
+        let asked = self.asks_who_shares(space);
         let rotated = self
             .while_online(crate::account::serializable(db, ATTEMPTS, async |tx| {
                 self.rotate_step(db, tx, space, kind, deadline).await
@@ -1211,6 +1313,9 @@ impl E2eeClient {
         // so the next write reads the space again before rotating: finding
         // this rotation landed, it clears the mark instead.
         self.acquire_full(db, space).await?;
+        if first > 0 {
+            self.key_shared(space, &asked, Some(&rest.epoch_id));
+        }
         {
             let mut keys = self.shared.keys.borrow_mut();
             if keys.rotation_pending.get(space).copied() == mark {
@@ -1399,7 +1504,7 @@ impl E2eeClient {
                 // its step over the space resumes this rotation's rest from
                 // what it reads, retrying with a back-off and never giving up.
                 watch.pending_deliveries.remove(space);
-                watch.background_requests.insert(space.clone());
+                watch.background_requests.entry(space.clone()).or_default();
             }
         }
         drop(watch);
@@ -1478,10 +1583,10 @@ impl E2eeClient {
     pub(crate) fn take_background_requests(&self) -> Vec<BackgroundSpace> {
         std::mem::take(&mut self.shared.member_watch.borrow_mut().background_requests)
             .into_iter()
-            .map(|space| BackgroundSpace {
+            .map(|(space, newer)| BackgroundSpace {
                 space,
                 held: true,
-                newer: false,
+                newer,
             })
             .collect()
     }
@@ -1515,7 +1620,7 @@ impl E2eeClient {
             Some(wait) => pending.retry_at = Some(now + wait),
             None => {
                 watch.member_passes.remove(space);
-                watch.background_requests.insert(space.clone());
+                watch.background_requests.entry(space.clone()).or_default();
                 // Whoever waits for the space's added members is told: the
                 // background pass goes on with them.
                 self.shared.added_members.borrow_mut().settle_space(
@@ -1837,7 +1942,7 @@ impl E2eeClient {
         let writer = self.space_writer(suite);
         let records = {
             let account = self.account.borrow();
-            let account = account.as_ref().ok_or(ClientError::NoAccount)?;
+            let account = account.as_ref().ok_or_else(|| self.no_account())?;
             let device = self.shared.device()?.clone();
             let author = Author::new(&directory, &self.shared.account_id, &account.key, &device)?;
             let make = match kind {

@@ -1,6 +1,4 @@
 import { describe, expect, test } from "vitest";
-import { translateQuery } from "../../../../../packages/jazz-tools/src/runtime/query-adapter.js";
-import { app } from "../jazz.generated.js";
 import {
   ALBUM_TRACK_LIMIT,
   JazzRecordPlayerStore,
@@ -44,7 +42,7 @@ describe("RecordPlayer scenario receipt", () => {
     expect(PLAYLIST_WINDOW_LIMIT).toBe(16);
   });
 
-  test("lowers metadata browsing without selecting streamed audio", async () => {
+  test("browses metadata without selecting streamed audio", async () => {
     let capturedQuery: { _build(): string } | undefined;
     const db = {
       all: async (query: { _build(): string }) => {
@@ -73,25 +71,16 @@ describe("RecordPlayer scenario receipt", () => {
       ],
     );
 
-    const runtimeQuery = JSON.parse(translateQuery(capturedQuery!._build(), app.wasmSchema));
-    expect(runtimeQuery.table).toBe("tracks");
-    // `id` is an implicit row key in the runtime query contract, so only
-    // ordinary metadata columns appear in `select_columns`. The descriptor
-    // shape also makes the requested full-value materialization explicit.
-    expect(runtimeQuery.select_columns).toEqual([
-      { column: "album_id", kind: "full" },
-      { column: "title", kind: "full" },
-      { column: "ordinal", kind: "full" },
-      { column: "duration_ms", kind: "full" },
-    ]);
-    expect(
-      runtimeQuery.select_columns.map((selection: { column: string }) => selection.column),
-    ).not.toContain("audio_bytes");
-    expect(runtimeQuery.order_by).toEqual([{ column: "ordinal", direction: "Asc" }]);
-    expect(runtimeQuery.limit).toBe(ALBUM_TRACK_LIMIT);
+    // The query the app asks for: metadata columns only, never `audio_bytes`.
+    const query = JSON.parse(capturedQuery!._build());
+    expect(query.table).toBe("tracks");
+    expect(query.conditions).toEqual([{ column: "album_id", op: "eq", value: "album-1" }]);
+    expect(query.select).toEqual(["id", "album_id", "title", "ordinal", "duration_ms"]);
+    expect(query.orderBy).toEqual([["ordinal", "asc"]]);
+    expect(query.limit).toBe(ALBUM_TRACK_LIMIT);
   });
 
-  test("lowers playlist browsing to the requested bounded window", async () => {
+  test("browses a playlist in the requested bounded window", async () => {
     let capturedQuery: { _build(): string } | undefined;
     let capturedOptions: unknown;
     const db = {
@@ -111,19 +100,11 @@ describe("RecordPlayer scenario receipt", () => {
     ).resolves.toEqual([]);
 
     expect(capturedOptions).toEqual({ tier: "local-first", firstLoadRemoteWaitMs: 5_000 });
-    const runtimeQuery = JSON.parse(translateQuery(capturedQuery!._build(), app.wasmSchema));
-    expect(runtimeQuery.table).toBe("playlist_entries");
-    expect(runtimeQuery.conditions).toEqual([
-      {
-        Cmp: {
-          left: { column: "playlist_id" },
-          op: "Eq",
-          right: { Literal: { type: "Uuid", value: "playlist-1" } },
-        },
-      },
-    ]);
-    expect(runtimeQuery.order_by).toEqual([{ column: "position", direction: "Asc" }]);
-    expect(runtimeQuery.offset).toBe(PLAYLIST_WINDOW_OFFSET);
-    expect(runtimeQuery.limit).toBe(2);
+    const query = JSON.parse(capturedQuery!._build());
+    expect(query.table).toBe("playlist_entries");
+    expect(query.conditions).toEqual([{ column: "playlist_id", op: "eq", value: "playlist-1" }]);
+    expect(query.orderBy).toEqual([["position", "asc"]]);
+    expect(query.offset).toBe(PLAYLIST_WINDOW_OFFSET);
+    expect(query.limit).toBe(2);
   });
 });

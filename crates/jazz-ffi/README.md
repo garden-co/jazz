@@ -34,7 +34,7 @@ overrides. CI runs [`dev/gates/jazz-ffi.sh`](../../dev/gates/jazz-ffi.sh) in
 the `rust-workspace` partition. It links `libjazz_ffi.a` into
 [`tests/c/jazz_ffi_test.c`](tests/c/jazz_ffi_test.c) and runs it, writes both
 languages' sources to `target/jazz-ffi-bindings`, and uploads them as the
-`jazz-ffi-bindings` artifact. The `test-jazz-ffi-bindings` job runs
+`uniffi-bindings` artifact. The `test-jazz-ffi-bindings` job runs
 [`dev/gates/jazz-ffi-compile-bindings.sh`](../../dev/gates/jazz-ffi-compile-bindings.sh),
 which compiles the generated Kotlin (with JNA) and Swift sources together
 with small smoke programs ([`tests/kotlin`](tests/kotlin),
@@ -274,8 +274,9 @@ Values are plain JSON, typed by the schema:
 | array              | JSON array                                     |
 | optional           | `null`                                         |
 
-A float that isn't finite (NaN, ±infinity) reads as `null`; JSON can't
-write one. Text-merge
+A finite float reads back as the same float, so a row's value filters and
+pages exactly. One that isn't finite (NaN, ±infinity) reads as `null`; JSON
+can't write one. Text-merge
 columns (`merge: "text"`) take plain string writes.
 
 - **Query:** `{ "table", "where": [{ "column", "op", "value"? }], "orderBy":
@@ -515,6 +516,7 @@ Use `encryption_call(op, args_json)` for the runtime operations below. In C, pas
 | `remove`, `requestRemoval`, `completeRemovals`                                            | Remove a device or process removal requests.                                                                                                                                |
 | `recoveryCreate`, `recoveryRegister`, `recoveryRestore`, `recoveryRetire`, `recoveryList` | Manage recovery. Register and restore accept a 24-word `phrase` or a 64-character hexadecimal `secret`.                                                                     |
 | `keysDeliver`, `keysRotate`, `keysRecoverRotation`                                        | Deliver keys or rotate a space's key.                                                                                                                                       |
+| `waitingWrites`, `discardWaitingWrite`                                                    | List the writes this device keeps until a space's key is settled, or take back the one with the given `id`. Discarding returns `false` if it no longer waits.               |
 | `spaceRow`                                                                                | Resolve the address of a space. Pass its `table` and row `id`, then use the returned `scopeId` and `identifier` in the member row.                                          |
 | `prepareSpace`, `retryWithCurrentKey`                                                     | Prepare a space for a write or retry the write with the current key.                                                                                                        |
 | `retryWrite`                                                                              | Wait for the refused write’s space. Returns `"retry"`, `"last"` (one attempt with the current key), or `"stop"`.                                                            |

@@ -449,7 +449,7 @@ fn a_binding_host_streamed_insert_keeps_the_claims_it_began_with() {
         author: AuthorSubject::SYSTEM,
     };
     let db = block_on(Db::open_history_complete(DbConfig::new(schema(), identity))).unwrap();
-    let binding = block_on(jazz::binding_host::Binding::new(db, identity, true));
+    let binding = block_on(jazz::binding_host::Binding::new(db, identity, true)).unwrap();
     let alice = alice().canonical().to_owned();
     let author = alice.as_bytes();
     block_on(binding.set_identity_claims(author, serde_json::json!({ "orgId": "a" }))).unwrap();
@@ -489,7 +489,7 @@ fn binding_host_transaction_keeps_the_claims_it_began_with() {
         author: AuthorSubject::SYSTEM,
     };
     let db = block_on(Db::open_history_complete(DbConfig::new(schema(), identity))).unwrap();
-    let binding = block_on(jazz::binding_host::Binding::new(db, identity, true));
+    let binding = block_on(jazz::binding_host::Binding::new(db, identity, true)).unwrap();
     let alice = alice().canonical().to_owned();
     let author = alice.as_bytes();
     let as_a = || {

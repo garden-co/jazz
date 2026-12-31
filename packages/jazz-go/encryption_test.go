@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -403,6 +404,21 @@ func TestKeyDeliveryNamesEachFailedSpaceAndItsReason(t *testing.T) {
 	want := KeyDeliveryResult{Delivered: 2, Failed: 1, Failures: []DeliveryFailure{{Space: DeliverySpace{ScopeID: "s", ID: "p"}, Reason: "database: refused"}}}
 	if fmt.Sprint(result) != fmt.Sprint(want) {
 		t.Fatalf("decoded %+v, want %+v", result, want)
+	}
+}
+
+func TestWaitingWritesDecodeTheRuntimesNames(t *testing.T) {
+	var writes []WaitingWrite
+	if err := json.Unmarshal([]byte(`[{"id":"7-n","rows":[{"table":"notes","id":"a"}],"waitsFor":{"type":"space-key","space":{"scopeId":"s","id":"p","table":"projects"}}},{"id":"8-n","rows":[{"table":"notes","id":"a"}],"waitsFor":{"type":"earlier-write"}}]`), &writes); err != nil {
+		t.Fatal(err)
+	}
+	rows := []WaitingRow{{Table: "notes", ID: "a"}}
+	want := []WaitingWrite{
+		{ID: "7-n", Rows: rows, WaitsFor: WaitingFor{Type: "space-key", Space: &DeliverySpace{ScopeID: "s", ID: "p"}}},
+		{ID: "8-n", Rows: rows, WaitsFor: WaitingFor{Type: "earlier-write"}},
+	}
+	if !reflect.DeepEqual(writes, want) {
+		t.Fatalf("decoded %+v, want %+v", writes, want)
 	}
 }
 

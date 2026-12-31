@@ -4,6 +4,7 @@
 //! those writes once they can, or are refused with a typed error.
 
 use crate::common;
+use crate::common::net::Pipe;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use std::cell::RefCell;
@@ -96,22 +97,6 @@ fn authority_at(schema: JazzSchema, path: &Path) -> Db {
     let db = open_at(schema, 0, path);
     jazz::db::block_on(db.set_authority()).unwrap();
     db
-}
-
-struct Pipe {
-    out: Rc<RefCell<VecDeque<SyncMessage>>>,
-    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
 }
 
 /// `client` connected to `server`, which serves it as SYSTEM.
@@ -255,7 +240,7 @@ fn a_store_that_became_a_replica_before_writing_uploads_on_first_connect() {
     let server = authority_at(v1(), &dir.path().join("server.sqlite"));
     insert(&server, 1, &[("title", "on the server")]);
     let client = open_at(v1(), 1, &dir.path().join("client.sqlite"));
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     insert(&client, 2, &[("title", "written offline")]);
 
     let _link = link(&client, &server);
@@ -298,7 +283,7 @@ fn an_offline_view_write_uploads_once_the_server_has_its_version() {
     let server = authority_at(v1(), &server_path);
     insert(&server, 1, &[("title", "on the server")]);
     let client = open_at(v1(), 1, &dir.path().join("client.sqlite"));
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     block_on(client.admit_schema_with_lenses(v2(), &[lens()])).unwrap();
     let ahead = block_on(client.register_schema_view(v2())).unwrap();
     insert(&ahead, 2, &[("title", "ahead"), ("tag", "new")]);
@@ -326,7 +311,7 @@ fn a_view_write_the_server_lacks_at_sync_is_refused() {
     let server = authority_at(v1(), &dir.path().join("server.sqlite"));
     insert(&server, 1, &[("title", "on the server")]);
     let client = open_at(v1(), 1, &dir.path().join("client.sqlite"));
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     block_on(client.admit_schema_with_lenses(v2(), &[lens()])).unwrap();
     let ahead = block_on(client.register_schema_view(v2())).unwrap();
     let refused = insert(&ahead, 2, &[("title", "ahead"), ("tag", "new")]);
@@ -396,7 +381,7 @@ fn a_client_opened_ahead_uploads_once_its_server_has_the_version() {
         FileOptions::default(),
     ))
     .unwrap();
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     insert(&client, 2, &[("title", "ahead"), ("tag", "new")]);
     let server = common::reinstall(server, &server_path, config(v2(), 0), vec![lens()]);
     let _link = link(&client, &server);
@@ -634,7 +619,7 @@ fn a_pending_view_write_survives_a_reopen() {
     let path = dir.path().join("client.sqlite");
     {
         let client = open_at(v1(), 1, &path);
-        jazz::db::block_on(client.become_replica());
+        jazz::db::block_on(client.become_replica()).unwrap();
         block_on(client.admit_schema_with_lenses(v2(), &[lens()])).unwrap();
         let ahead = block_on(client.register_schema_view(v2())).unwrap();
         insert(&ahead, 2, &[("title", "ahead"), ("tag", "new")]);
@@ -658,7 +643,7 @@ fn interleaved_versions_upload_in_order() {
     let server_path = dir.path().join("server.sqlite");
     let server = authority_at(v1(), &server_path);
     let client = open_at(v1(), 1, &dir.path().join("client.sqlite"));
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     block_on(client.admit_schema_with_lenses(v2(), &[lens()])).unwrap();
     let ahead = block_on(client.register_schema_view(v2())).unwrap();
     insert(&client, 1, &[("title", "a")]);
@@ -727,7 +712,7 @@ fn a_pending_write_uploads_under_its_version_after_an_upgrade() {
     block_on(server.admit_schema_with_lenses(renamed(), std::slice::from_ref(&rename))).unwrap();
     let client_path = dir.path().join("client.sqlite");
     let client = open_at(v1(), 1, &client_path);
-    jazz::db::block_on(client.become_replica());
+    jazz::db::block_on(client.become_replica()).unwrap();
     let tx = insert(&client, 7, &[("title", "offline v1 write")]);
     let client = common::reinstall(client, &client_path, config(renamed(), 1), vec![rename]);
     let _link = link(&client, &server);
@@ -845,7 +830,7 @@ fn an_offline_worker_keeps_a_view_write_pending() {
     let core_path = dir.path().join("core.sqlite");
     let core = authority_at(v1(), &core_path);
     let worker = open_at(v1(), 0xa0, &dir.path().join("worker.sqlite"));
-    jazz::db::block_on(worker.become_replica());
+    jazz::db::block_on(worker.become_replica()).unwrap();
     let up = link(&worker, &core);
     jazz::db::block_on(worker.set_remote_link_hint(RemoteLinkHint::Live));
     let (tab, ahead, _tab_link) = tab_on(&worker);
@@ -927,4 +912,271 @@ fn a_view_write_naming_only_stored_columns_the_server_holds_applies() {
         })
         .collect();
     assert_eq!(titles, vec![Value::String("untitled".into())]);
+}
+
+// ---- a store opened without tables ----------------------------------------
+
+/// A [`Pipe`] between two of this build that counts the commits it takes.
+/// `merges`: whether the link merges encrypted text.
+struct Wire {
+    pipe: Pipe,
+    commits: Rc<RefCell<usize>>,
+    merges: bool,
+}
+
+impl Transport for Wire {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        if matches!(message, SyncMessage::Commit { .. }) {
+            *self.commits.borrow_mut() += 1;
+        }
+        self.pipe.send(message)
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.pipe.try_recv()
+    }
+
+    fn features(&self) -> jazz::wire::WireFeatures {
+        let all = jazz::wire::current_wire_features();
+        if self.merges {
+            all
+        } else {
+            all & !jazz::wire::FEATURE_ENCRYPTED_TEXT_MERGE
+        }
+    }
+
+    fn features_known(&self) -> bool {
+        true
+    }
+}
+
+/// `client` connected to `server` by a [`Wire`], and the commits it sent.
+fn wire(client: &Db, server: &Db, merges: bool) -> (jazz::db::Upstream, Rc<RefCell<usize>>) {
+    let up = Rc::new(RefCell::new(VecDeque::new()));
+    let down = Rc::new(RefCell::new(VecDeque::new()));
+    let commits = Rc::new(RefCell::new(0));
+    let end = |out: &Rc<RefCell<VecDeque<SyncMessage>>>, inbound: &Rc<RefCell<_>>| {
+        Box::new(Wire {
+            pipe: Pipe {
+                out: out.clone(),
+                inbound: inbound.clone(),
+            },
+            commits: commits.clone(),
+            merges,
+        })
+    };
+    let link = block_on(client.connect_upstream(end(&up, &down)));
+    server
+        .accept_subscriber(end(&down, &up), AuthorSubject::SYSTEM)
+        .unwrap();
+    (link, commits)
+}
+
+/// The client's store at `path`, opened by a host that doesn't know its
+/// app's schema.
+fn open_without_tables(path: &Path) -> Db {
+    let client = open_at(compile_schema(&SchemaBuilder::new().build()), 1, path);
+    block_on(client.become_replica()).unwrap();
+    client
+}
+
+/// A client's closed store with one unsent note of v1 and, after the app's
+/// migration, one of v2. `synced`: it synced with `server` before.
+fn unsent_of_two_versions(path: &Path, server: &Db, synced: bool) {
+    let client = open_at(v1(), 1, path);
+    block_on(client.become_replica()).unwrap();
+    if synced {
+        let _link = link(&client, server);
+        pump(server, &[&client]);
+    }
+    insert(&client, 2, &[("title", "of v1")]);
+    let client = common::reinstall(client, path, config(v2(), 1), vec![lens()]);
+    block_on(client.become_replica()).unwrap();
+    insert(&client, 3, &[("title", "of v2"), ("tag", "new")]);
+    assert_eq!(client.pending_upload_count(), 2);
+}
+
+/// A store opened without tables uploads what it holds of every version its
+/// server has, also one the app never opened, and the app then opens it as
+/// before.
+#[test]
+fn a_store_opened_without_tables_uploads_what_it_holds() {
+    for synced in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server_path, path) = (dir.path().join("server"), dir.path().join("client"));
+        let server = authority_at(v1(), &server_path);
+        insert(&server, 1, &[("title", "on the server")]);
+        unsent_of_two_versions(&path, &server, synced);
+        let server = common::reinstall(server, &server_path, config(v2(), 0), vec![lens()]);
+
+        let client = open_without_tables(&path);
+        assert_eq!(client.pending_upload_count(), 2);
+        let (_link, commits) = wire(&client, &server, true);
+        pump(&server, &[&client]);
+        assert_eq!(client.pending_upload_count(), 0);
+        assert_eq!(client.upload_status().rejected, 0);
+        assert_eq!(*commits.borrow(), 2);
+        assert_eq!(ids(&server), [1, 2, 3]);
+        assert_eq!(tag(&server, 3), some("new"));
+
+        drop((_link, client));
+        let client = open_at(v2(), 1, &path);
+        assert!(ids(&client).ends_with(&[2, 3]));
+        assert_eq!(tag(&client, 3), some("new"));
+    }
+}
+
+/// A store that holds a version its server lacks sends nothing while it is
+/// open without tables, so nothing is refused. It uploads once the server has
+/// that version.
+#[test]
+fn a_store_opened_without_tables_waits_for_a_version_its_server_lacks() {
+    for synced in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server_path, path) = (dir.path().join("server"), dir.path().join("client"));
+        let server = authority_at(v1(), &server_path);
+        unsent_of_two_versions(&path, &server, synced);
+
+        let client = open_without_tables(&path);
+        let (up, commits) = wire(&client, &server, true);
+        pump(&server, &[&client]);
+        assert_eq!(*commits.borrow(), 0);
+        assert_eq!(client.pending_upload_count(), 2);
+        assert_eq!(client.upload_status().rejected, 0);
+        drop((up, client));
+
+        let server = common::reinstall(server, &server_path, config(v2(), 0), vec![lens()]);
+        let client = open_without_tables(&path);
+        let _link = wire(&client, &server, true);
+        pump(&server, &[&client]);
+        assert_eq!(client.pending_upload_count(), 0);
+        assert_eq!(client.upload_status().rejected, 0);
+        assert_eq!(ids(&server), [2, 3]);
+    }
+}
+
+/// No schema says which columns are encrypted: on a link that merges no
+/// encrypted text, the server would refuse such a column's write for good.
+#[test]
+fn a_store_opened_without_tables_waits_for_a_link_that_merges_encrypted_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server_path, path) = (dir.path().join("server"), dir.path().join("client"));
+    let server = authority_at(v1(), &server_path);
+    unsent_of_two_versions(&path, &server, true);
+    let server = common::reinstall(server, &server_path, config(v2(), 0), vec![lens()]);
+    let client = open_without_tables(&path);
+    let (link, commits) = wire(&client, &server, false);
+    pump(&server, &[&client]);
+    assert_eq!((*commits.borrow(), client.pending_upload_count()), (0, 2));
+    drop(link);
+    let _link = wire(&client, &server, true);
+    pump(&server, &[&client]);
+    assert_eq!(client.pending_upload_count(), 0);
+    assert_eq!(ids(&server), [2, 3]);
+}
+
+/// v1 as an encrypted app has it, with one of Jazz's system tables.
+fn encrypted_v1() -> JazzSchema {
+    let table = |name: &str, column: &str| {
+        TableSchemaBuilder::new(name)
+            .column(column, ColumnType::Text)
+            .policies(allow_all_policies())
+    };
+    compile_schema(
+        &SchemaBuilder::new()
+            .table(table("notes", "title"))
+            .table(table("__e2ee_spaces", "space"))
+            .build(),
+    )
+}
+
+/// Only an encrypted app's own client can tell which of its writes must wait
+/// for their key: its store sends none while it is open without tables, and
+/// all of them once the app opens it.
+#[test]
+fn a_store_opened_without_tables_keeps_an_encrypted_apps_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("client");
+    let server = authority_at(encrypted_v1(), &dir.path().join("server"));
+    let client = open_at(encrypted_v1(), 1, &path);
+    block_on(client.become_replica()).unwrap();
+    insert(&client, 2, &[("title", "unsent")]);
+    drop(client);
+
+    let client = open_without_tables(&path);
+    let (link, commits) = wire(&client, &server, true);
+    pump(&server, &[&client]);
+    assert_eq!((*commits.borrow(), client.pending_upload_count()), (0, 1));
+    drop((link, client));
+
+    let client = open_at(encrypted_v1(), 1, &path);
+    block_on(client.become_replica()).unwrap();
+    let _link = wire(&client, &server, true);
+    pump(&server, &[&client]);
+    assert_eq!(client.pending_upload_count(), 0);
+    assert_eq!(ids(&server), [2]);
+}
+
+/// A write made before the app had encryption was never sealed: it uploads
+/// although the server's version is an encrypted one by now. Where the store
+/// doesn't record which version made it, it waits.
+#[test]
+fn a_store_opened_without_tables_uploads_writes_from_before_encryption() {
+    for recorded in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server_path, path) = (dir.path().join("server"), dir.path().join("client"));
+        let server = authority_at(v1(), &server_path);
+        let client = open_at(v1(), 1, &path);
+        block_on(client.become_replica()).unwrap();
+        insert(&client, 2, &[("title", "unsent")]);
+        drop(client);
+        if !recorded {
+            let forget = "DELETE FROM _jazz_meta WHERE k = 'pending_versions.v1'";
+            let store = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(store.execute(forget, []).unwrap(), 1);
+        }
+        let lens = MigrationLens::new(
+            v1().version_id(),
+            encrypted_v1().version_id(),
+            vec![TableLens {
+                source_table: "notes".into(),
+                target_table: "notes".into(),
+                ops: vec![],
+            }],
+        )
+        .unwrap();
+        let server = common::reinstall(server, &server_path, config(encrypted_v1(), 0), vec![lens]);
+
+        let client = open_without_tables(&path);
+        let (_link, commits) = wire(&client, &server, true);
+        pump(&server, &[&client]);
+        assert_eq!(*commits.borrow(), usize::from(recorded));
+        assert_eq!(client.pending_upload_count(), usize::from(!recorded));
+        let uploaded: &[u8] = if recorded { &[2] } else { &[] };
+        assert_eq!(ids(&server), uploaded);
+    }
+}
+
+/// A new store opened without tables has nothing to send, and the app opens
+/// it as a new one afterwards.
+#[test]
+fn an_empty_store_opened_without_tables_stays_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = authority_at(v1(), &dir.path().join("server"));
+    insert(&server, 1, &[("title", "on the server")]);
+    let path = dir.path().join("client");
+    let client = open_without_tables(&path);
+    let (up, commits) = wire(&client, &server, true);
+    pump(&server, &[&client]);
+    assert_eq!((*commits.borrow(), client.pending_upload_count()), (0, 0));
+    drop((up, client));
+
+    let client = open_at(v1(), 1, &path);
+    let _link = link(&client, &server);
+    let q = client.prepare_query(&Query::from("notes")).unwrap();
+    let _sub = block_on(client.subscribe(&q, ReadOpts::default())).unwrap();
+    insert(&client, 2, &[("title", "mine")]);
+    pump(&server, &[&client]);
+    assert_eq!(ids(&client), [1, 2]);
+    assert_eq!(ids(&server), [1, 2]);
 }

@@ -116,6 +116,17 @@ The `test` target owns the React Native/Expo compile-only contract, so
 Compare the complete partition as well as focused phases before claiming a
 performance improvement.
 
+### Before merging a toolchain upgrade
+
+An upgrade of TypeScript, Next.js, Expo or another build tool can break the
+examples' production builds while every merge-group check passes. Start the
+nightly tests on the upgrade's branch first; on a branch they run only those
+builds (about 13 minutes), installed fresh from npm:
+
+```sh
+gh workflow run nightly-tests.yml --ref <branch>
+```
+
 ### Focus one Rust test safely
 
 `dev/t` first asks Cargo for the test inventory using the same target and

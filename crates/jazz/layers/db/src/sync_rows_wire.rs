@@ -13,6 +13,8 @@ const ROWS_TAG: u32 = 8;
 const LEGACY_MERGE_ROWS_TAG: u32 = 23;
 const ENCRYPTION_STAGE_TAG: u32 = 24;
 const CURRENT_HIDDEN_TAG: u32 = 25;
+const HELD_UPLOADS_TAG: u32 = 28;
+const SETTLE_UPLOAD_TAG: u32 = 29;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -61,6 +63,26 @@ impl Serialize for ForPeer<'_> {
                 CURRENT_HIDDEN_TAG,
                 "CurrentHidden",
                 hidden,
+            );
+        }
+        if !serializer.is_human_readable()
+            && let SyncMessage::HeldUploads(held) = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                HELD_UPLOADS_TAG,
+                "HeldUploads",
+                held,
+            );
+        }
+        if !serializer.is_human_readable()
+            && let SyncMessage::SettleUpload(settled) = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                SETTLE_UPLOAD_TAG,
+                "SettleUpload",
+                settled,
             );
         }
         let SyncMessage::Rows {
@@ -146,6 +168,8 @@ impl<'de> Visitor<'de> for MessageVisitor {
             LEGACY_MERGE_ROWS_TAG => body.tuple_variant(4, LegacyMergeRowsVisitor),
             ENCRYPTION_STAGE_TAG => body.newtype_variant().map(SyncMessage::EncryptionStage),
             CURRENT_HIDDEN_TAG => body.newtype_variant().map(SyncMessage::CurrentHidden),
+            HELD_UPLOADS_TAG => body.newtype_variant().map(SyncMessage::HeldUploads),
+            SETTLE_UPLOAD_TAG => body.newtype_variant().map(SyncMessage::SettleUpload),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),
         }
     }

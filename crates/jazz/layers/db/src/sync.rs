@@ -91,15 +91,26 @@ pub use crate::options::{FirstLoad, RemoteLinkHint};
 #[path = "sync_conflicts.rs"]
 mod conflicts;
 
+#[cfg(feature = "e2ee-client")]
+#[path = "sync_held.rs"]
+mod held;
+#[cfg(feature = "e2ee-client")]
+#[path = "sync_held_relay.rs"]
+mod held_relay;
 #[path = "sync_pending.rs"]
 mod pending;
+#[path = "sync_reseal.rs"]
+mod reseal;
 pub use crate::wire::TransportError;
 pub(crate) use conflicts::Built;
 pub use conflicts::CellRef;
 #[cfg(any(test, feature = "testing"))]
 pub use conflicts::WriteConflict;
+#[cfg(feature = "e2ee-client")]
+pub use held::{HeldFor, HeldUpload};
 pub use large_delta::{CellDelta, WireDelta};
 pub(crate) use pending::PENDING_DDL;
+pub(crate) use reseal::RESEALS;
 
 /// What [`Db::upload_status`] reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1949,6 +1960,56 @@ pub enum SyncMessage {
     /// [`crate::wire::FEATURE_HIDDEN_CURRENT`], ahead of the rows of a
     /// history or past read: see [`HiddenCurrent`].
     CurrentHidden(HiddenCurrent),
+    /// Relay → its replica (tag 28), only with
+    /// [`crate::wire::FEATURE_HOLDS_UPLOADS`]: the sealed commits the relay
+    /// holds until a replica with the keys says what becomes of each (E2EE
+    /// §5.4).
+    HeldUploads(HeldUploads),
+    /// Replica → its relay (tag 29), only with the same feature: what
+    /// becomes of one of them.
+    SettleUpload(SettledUpload),
+}
+
+/// The changes to what a relay holds for its replicas' word, since it last
+/// told this one ([`SyncMessage::HeldUploads`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HeldUploads {
+    pub held: Vec<AskedUpload>,
+    /// Those it holds no longer.
+    pub gone: Vec<TxId>,
+    /// Those this replica had it refuse, and whether that was in time.
+    pub refused: Vec<(TxId, bool)>,
+}
+
+/// A commit a relay holds, in the order the relay will send them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AskedUpload {
+    pub id: TxId,
+    /// Its writes. Unless `whole`, a longer sealed cell is given by its
+    /// first [`crate::e2ee::UPLOAD_CELL_PREFIX`] bytes.
+    pub ops: Vec<WireOp>,
+    pub whole: bool,
+    /// Whether it may have reached the relay's upstream before.
+    pub may_have_gone: bool,
+}
+
+/// What a replica with the keys says of commit `id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SettledUpload {
+    pub id: TxId,
+    pub verdict: UploadVerdict,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum UploadVerdict {
+    /// It may go up as it is.
+    Send,
+    /// The replica will seal it again and needs its cells whole.
+    Whole,
+    /// It goes up with these writes: the same, sealed again.
+    Resealed(Vec<WireOp>),
+    /// It never goes up: refused with this.
+    Refused(WireError),
 }
 
 /// A row whose current version, at authority seq `at`, this reader may not
@@ -2209,6 +2270,41 @@ pub struct CatalogueCell {
     pub default: Cell,
 }
 
+/// The `source` of a [`CatalogueCell`] that says what a version reads a null
+/// of a stored column as (`catalogue-null-default-v1`, SPEC 10.11): `since` is
+/// the version requiring the column and `default` what it reads (an enum's
+/// variant by name). No stored column's name starts with `$`. Sent only over
+/// links with [`crate::wire::FEATURE_NULL_DEFAULTS`]: an earlier Jazz would
+/// take it for a copy.
+const NULL_DEFAULT: &str = "$null-default";
+
+impl CatalogueCell {
+    pub(crate) fn null_default(default: &crate::null_defaults::NullDefault) -> Self {
+        Self {
+            table: default.table.clone(),
+            column: default.column.clone(),
+            since: *default.since.as_bytes(),
+            source: Some(NULL_DEFAULT.to_owned()),
+            default: Cell::from(default.default.clone()),
+        }
+    }
+
+    /// The null default this cell carries, if it is one.
+    pub(crate) fn as_null_default(
+        &self,
+    ) -> Result<Option<crate::null_defaults::NullDefault>, Error> {
+        if self.source.as_deref() != Some(NULL_DEFAULT) {
+            return Ok(None);
+        }
+        Ok(Some(crate::null_defaults::NullDefault {
+            table: self.table.clone(),
+            column: self.column.clone(),
+            since: crate::ids::SchemaVersionId::from_bytes(self.since),
+            default: Sql::try_from(&self.default)?,
+        }))
+    }
+}
+
 /// The default stored column `column` of stored table `table` was added
 /// with (`ADD COLUMN ... DEFAULT`): what rows written before it read. A
 /// lens's default for a column it adds travels only here. A value, not a
@@ -2249,6 +2345,8 @@ impl SyncMessage {
             Self::FetchMergeInputs { .. } => "FetchMergeInputs",
             Self::EncryptionStage(_) => "EncryptionStage",
             Self::CurrentHidden(_) => "CurrentHidden",
+            Self::HeldUploads(_) => "HeldUploads",
+            Self::SettleUpload(_) => "SettleUpload",
         }
     }
 }
@@ -2353,8 +2451,51 @@ struct Pending {
     /// The rows the commit wrote as stored here: the server may name them
     /// `as_written` instead of shipping them. `None` once this store cannot
     /// name them as the upstream does: the commit was written under an
-    /// older schema version, or the upstream's catalogue changed since.
+    /// older schema version, or the upstream's catalogue changed since. Nor
+    /// where it has not applied the commit (see [`Unapplied`]).
     expected: Option<Vec<Expected>>,
+    /// The roots of its chunked values that travel as trees: their nodes
+    /// stay stored until it settles, for it to be sent (again).
+    roots: Vec<[u8; 32]>,
+}
+
+/// The chunked values in `value`.
+fn large_values(value: &Value, out: &mut Vec<jazz_types::large_values::LargeValueRef>) {
+    match value {
+        Value::Large(value) => out.push((**value).clone()),
+        Value::Nullable(Some(inner)) => large_values(inner, out),
+        _ => {}
+    }
+}
+
+/// The roots of the chunked values a commit carries as trees.
+fn tree_roots(commit: &SyncMessage) -> Vec<[u8; 32]> {
+    let SyncMessage::Commit { ops, .. } = commit else {
+        return Vec::new();
+    };
+    let mut values = Vec::new();
+    for op in ops {
+        let (cells, created) = match &op.write {
+            WireWrite::Upsert { cells, created, .. } => (Some(cells), Some(created)),
+            WireWrite::Insert { cells, .. } | WireWrite::Update { cells, .. } => {
+                (Some(cells), None)
+            }
+            WireWrite::Restore { cells, .. } => (cells.as_ref(), None),
+            _ => (None, None),
+        };
+        for value in [cells, created]
+            .into_iter()
+            .flatten()
+            .flat_map(BTreeMap::values)
+        {
+            large_values(value, &mut values);
+        }
+    }
+    let roots: BTreeSet<_> = values
+        .iter()
+        .map(|value| value.root.object_hash.0)
+        .collect();
+    roots.into_iter().collect()
 }
 
 /// Whose a commit of these ops is, for [`Db::wait_for_sync`]: a trusted
@@ -2367,25 +2508,26 @@ fn writer(ops: &[StagedOp]) -> Option<AuthorSubject> {
     }
 }
 
-/// Whether a commit of these ops is an encrypting client's resolution
-/// (E2EE §5.7, "Resolving"): its only op inserts a `resolution` row of
-/// `__e2ee_merge_resolutions`. The client runtime makes it and reads its
-/// fate itself; it is never the app's write, so the app's waits
+/// Whether a commit of these ops is the encrypting client runtime's own: its
+/// only op inserts a space's root (E2EE §5.4) or a `resolution` row of
+/// `__e2ee_merge_resolutions` (E2EE §5.7, "Resolving"). The runtime makes it
+/// and reads its fate itself; it is never the app's write, so the app's waits
 /// ([`Db::wait_for_sync`], [`Db::wait_for_pending_writes`]) neither wait
 /// for it nor report its refusal. Told from the ops alone, as stored, so
 /// it holds after a restart too. Names may be logical or stored
 /// (`name~hash`). An app that inserts such a row itself, by hand (the
-/// generated API offers no way to), gets the same treatment: R20 decides it
-/// alike, and its fate is not reported to the app's waits.
-fn resolution_commit(ops: &[StagedOp]) -> bool {
+/// generated API offers no way to), gets the same treatment: the authority
+/// decides it alike, and its fate is not reported to the app's waits.
+fn runtime_commit(ops: &[StagedOp]) -> bool {
     fn logical(name: &str) -> &str {
         name.split('~').next().unwrap_or(name)
     }
     let [StagedOp::Insert(table, cells, _)] = ops else {
         return false;
     };
-    logical(table) == jazz_model::schema::MERGE_RESOLUTIONS_TABLE
-        && cells.iter().any(|(name, value)| {
+    match logical(table) {
+        "__e2ee_spaces" => true,
+        jazz_model::schema::MERGE_RESOLUTIONS_TABLE => cells.iter().any(|(name, value)| {
             logical(name) == "role"
                 && match value {
                     Value::String(role) => role == "resolution",
@@ -2394,7 +2536,9 @@ fn resolution_commit(ops: &[StagedOp]) -> bool {
                     }
                     _ => false,
                 }
-        })
+        }),
+        _ => false,
+    }
 }
 
 impl Pending {
@@ -2470,6 +2614,8 @@ pub(super) struct PendingQueue {
     /// branch view copies the row from its base branch, so a commit
     /// depends on every branch of the rows it writes.
     by_id: HashMap<(String, RowUuid), BTreeSet<u64>>,
+    /// How many of the commits name each root (see [`Pending::roots`]).
+    roots: HashMap<[u8; 32], usize>,
     /// Bumped whenever a commit joins or leaves the queue.
     revision: u64,
 }
@@ -2507,15 +2653,59 @@ impl PendingQueue {
                 .or_default()
                 .insert(pending.tx);
         }
+        for root in &pending.roots {
+            *self.roots.entry(*root).or_default() += 1;
+        }
         self.commits.insert(pending.tx, pending);
         self.revision += 1;
     }
 
-    fn remove(&mut self, tx: u64) {
-        if let Some(pending) = self.commits.remove(&tx) {
-            self.unindex(&pending);
-            self.revision += 1;
+    /// Returns the roots no commit names any more: their nodes may be
+    /// reclaimed, unless a row holds them ([`crate::large::release`]).
+    fn remove(&mut self, tx: u64) -> Vec<[u8; 32]> {
+        let Some(pending) = self.commits.remove(&tx) else {
+            return Vec::new();
+        };
+        self.unindex(&pending);
+        self.revision += 1;
+        let mut released = pending.roots;
+        released.retain(|root| {
+            let Some(named) = self.roots.get_mut(root) else {
+                return false;
+            };
+            *named -= 1;
+            let last = *named == 0;
+            if last {
+                self.roots.remove(root);
+            }
+            last
+        });
+        released
+    }
+
+    /// Commit `tx` carries the trees at `roots` from now on, instead of those
+    /// it had.
+    #[cfg(feature = "e2ee-client")]
+    fn replace_roots(&mut self, tx: u64, roots: Vec<[u8; 32]>) {
+        let Some(pending) = self.commits.get_mut(&tx) else {
+            return;
+        };
+        for root in &roots {
+            *self.roots.entry(*root).or_default() += 1;
         }
+        for root in std::mem::replace(&mut pending.roots, roots) {
+            if let Some(named) = self.roots.get_mut(&root) {
+                *named -= 1;
+                if *named == 0 {
+                    self.roots.remove(&root);
+                }
+            }
+        }
+    }
+
+    /// Whether a commit yet to settle names the tree at `root`.
+    pub(super) fn names_root(&self, root: &[u8; 32]) -> bool {
+        self.roots.contains_key(root)
     }
 
     fn unindex(&mut self, pending: &Pending) {
@@ -2662,6 +2852,10 @@ impl SentCommits {
         }
     }
 
+    fn holds(&self, id: &TxId) -> bool {
+        self.order_of.contains_key(id)
+    }
+
     /// The commits still owed a fate, in the order they went.
     fn in_order(&self) -> Vec<SyncMessage> {
         self.by_order.values().cloned().collect()
@@ -2669,6 +2863,12 @@ impl SentCommits {
 
     fn len(&self) -> usize {
         self.by_order.len()
+    }
+
+    /// Whether commit `id` went up and has no fate yet.
+    #[cfg(feature = "e2ee-client")]
+    fn has(&self, id: &TxId) -> bool {
+        self.order_of.contains_key(id)
     }
 }
 
@@ -2897,6 +3097,9 @@ struct LiveRead {
     /// point may still count them as held (a support row released with
     /// no change to the result settles nothing), so losing one forgets it.
     released: HashMap<String, HashSet<[u8; 16]>>,
+    /// Its result rows that its first `Holds` on this connection left out,
+    /// until its answer tells whether the server reported them.
+    left: HashSet<(String, [u8; 16])>,
     /// Whether its resume point was settled in this process. One loaded
     /// from the store (a reload, or the read reopened) may count rows its
     /// holds here never named, so it is never kept until it settles again.
@@ -3016,6 +3219,10 @@ fn frozen_at(source: &ReadViewSourceSpec) -> Option<&SnapshotRef> {
     }
 }
 
+/// The most changed rows, over all the tables a read depends on, that
+/// [`Store::resume_from`] resumes across, if none of them has branches.
+const RESUME_CHANGES_MAX: usize = 5_000;
+
 /// What a client knows about its path to the server.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Link {
@@ -3061,6 +3268,41 @@ struct UpstreamQueues {
     unavailable: RefCell<BTreeSet<ChunkRequest>>,
     outbox: RefCell<Vec<SyncMessage>>,
     unsent: RefCell<Vec<SyncMessage>>,
+    /// Commits the encryption hooks hold back, in order: not owed a send
+    /// until something they wait for changes (see [`held`]).
+    #[cfg(feature = "e2ee-client")]
+    held: RefCell<Vec<(SyncMessage, HeldFor)>>,
+    /// Those of `unsent` that were held, and why, until the next send has
+    /// looked at them again: they still count as held.
+    #[cfg(feature = "e2ee-client")]
+    rechecked: RefCell<HashMap<TxId, HeldFor>>,
+    /// The commits that may have gone up before this store was opened.
+    #[cfg(feature = "e2ee-client")]
+    sent_before: held::SentBefore,
+    /// How many held commits this store let go up (see
+    /// [`Db::held_uploads_sent`]).
+    #[cfg(feature = "e2ee-client")]
+    held_sent: StdCell<u64>,
+    /// On a relay without the keys: what its replicas said of those.
+    #[cfg(feature = "e2ee-client")]
+    replicas: RefCell<held_relay::Replicas>,
+    /// On a replica: what its relay holds and asks it about.
+    #[cfg(feature = "e2ee-client")]
+    asked: RefCell<Vec<held_relay::Asked>>,
+    /// On a replica: what the app discards there and the relay has not
+    /// answered.
+    #[cfg(feature = "e2ee-client")]
+    discards: RefCell<Vec<held_relay::Discard>>,
+    /// Whether to look at `asked` on the next send.
+    #[cfg(feature = "e2ee-client")]
+    asked_again: StdCell<bool>,
+    /// When to look again at the held commits (or those of a relay) whose
+    /// look failed.
+    #[cfg(feature = "e2ee-client")]
+    look_again: StdCell<Option<Instant>>,
+    /// Whether the first of `unsent` waits for the answer to a repair (see
+    /// [`reseal`]): not owed a send until that arrives.
+    behind_reseal: StdCell<bool>,
     /// Advances when a send drains both queues.
     send_batch: StdCell<u64>,
 }
@@ -3068,7 +3310,67 @@ struct UpstreamQueues {
 impl UpstreamQueues {
     /// Whether requests or commits wait to go out.
     fn owes(&self) -> bool {
-        !self.outbox.borrow().is_empty() || !self.unsent.borrow().is_empty()
+        #[cfg(feature = "e2ee-client")]
+        if self.asked_again.get() || self.discards.borrow().iter().any(|d| d.owed()) {
+            return true;
+        }
+        !self.outbox.borrow().is_empty()
+            || (!self.unsent.borrow().is_empty() && !self.behind_reseal.get())
+    }
+
+    /// A send failed before anything went out: what it took goes back to
+    /// where it was, ahead of what was queued since.
+    fn put_back(
+        &self,
+        mut commits: Vec<SyncMessage>,
+        mut out: Vec<SyncMessage>,
+        mut reads: Vec<SyncMessage>,
+    ) {
+        let mut unsent = self.unsent.borrow_mut();
+        commits.append(&mut unsent);
+        *unsent = commits;
+        let mut outbox = self.outbox.borrow_mut();
+        out.append(&mut reads);
+        out.append(&mut outbox);
+        *outbox = out;
+    }
+
+    /// Commit `id` has its fate: it is held no longer.
+    #[cfg(feature = "e2ee-client")]
+    fn settle_held(&self, id: &TxId) {
+        self.held.borrow_mut().retain(
+            |(commit, _)| !matches!(commit, SyncMessage::Commit { id: held, .. } if held == id),
+        );
+        self.rechecked.borrow_mut().remove(id);
+        self.replicas.borrow_mut().settle(id);
+    }
+
+    /// Looks again, on the next send, at what the relay asks about. Whether
+    /// it asks about anything.
+    #[cfg(feature = "e2ee-client")]
+    fn ask_again(&self) -> bool {
+        let any = !self.asked.borrow().is_empty();
+        self.asked_again.set(any);
+        any
+    }
+
+    /// Queues the held commits for the next send, ahead of those committed
+    /// since. Whether there was one.
+    #[cfg(feature = "e2ee-client")]
+    fn recheck_held(&self) -> bool {
+        let mut rechecked = self.rechecked.borrow_mut();
+        let mut held = Vec::new();
+        for (commit, held_for) in self.held.take() {
+            if let Some(id) = held::commit_id(&commit) {
+                rechecked.insert(id, held_for);
+            }
+            held.push(commit);
+        }
+        let any = !held.is_empty();
+        let mut unsent = self.unsent.borrow_mut();
+        held.append(&mut unsent);
+        *unsent = held;
+        any
     }
 }
 
@@ -3122,6 +3424,8 @@ pub(crate) struct Client {
     refused: Vec<SyncMessage>,
     /// The versions pending commits were made under (see `counting.rs`).
     pub(super) pending_versions: super::counting::KnownPendingVersions,
+    /// The version the current link's `Join` declared.
+    joined: Option<crate::ids::SchemaVersionId>,
     /// Commits the relay this non-durable replica writes through holds
     /// in its store, their fate still to come ([`SyncMessage::Stored`]).
     stored: HashSet<u64>,
@@ -3136,6 +3440,11 @@ pub(crate) struct Client {
     /// what it knows does not hold them yet, so a snapshot or a
     /// serializable transaction names them by tx.
     own_accepted: BTreeSet<(u64, u64)>,
+    /// The commits that only encrypt rows again.
+    reseals: reseal::Reseals,
+    /// The rows this connection sent while a live read still waits for its
+    /// answer: an answer that sent every row it lists was sent whole.
+    arrived_rows: HashSet<(String, [u8; 16])>,
     /// Per stored table, the newest accepted position of a version the
     /// upstream sent: a result reading no table past its position needs
     /// no cut.
@@ -3198,6 +3507,9 @@ pub(crate) struct Client {
     /// Each with the version of it this store must also hold, if any: an
     /// own commit's, which it could not install (0 for none).
     whole: HashMap<WholeRow, u64>,
+    /// The rows an answer listed that this store lacked, asked for on the
+    /// connection they are kept with: once each, whatever the answer was.
+    lacked: (u64, HashSet<WholeRow>),
     /// By one-shot request id, the rows its answer left out though this
     /// store's view of the read admits them by rows the answer does not
     /// ship, asked for whole instead of evicted ([`admits_by_other_rows`]):
@@ -3230,6 +3542,67 @@ pub(crate) struct Relayed {
     /// The session's commit clock (see [`Order`]).
     clock: u64,
     bases: Vec<(usize, WireBase)>,
+    named: Vec<Named>,
+    /// Set when this relay lacks what the commit was built on, so it is
+    /// stored and uploaded without being applied here (see [`Unapplied`]).
+    unapplied: Option<Unapplied>,
+}
+
+/// A session's commit its relay cannot apply yet, as it lacks a row the
+/// writer held or the commit it built on (its store came back without its
+/// newest changes, or the session reached another relay). Only the authority
+/// decides it (`INV-TX-23`); it replays here once the rows arrive.
+struct Unapplied {
+    /// The rows it writes, which no version stored here names.
+    rows: Vec<RowKey>,
+}
+
+/// An op's chunked cells sent as edits, and its access proof, as a session
+/// sent them. Its writer pushed no node of the version they name.
+struct Named {
+    deltas: Vec<CellDelta>,
+    proof: Option<AccessProof>,
+}
+
+impl Named {
+    fn of(ops: &[WireOp]) -> Vec<Self> {
+        ops.iter()
+            .map(|op| Self {
+                deltas: op.deltas.clone(),
+                proof: op.access_proof.clone(),
+            })
+            .collect()
+    }
+
+    /// Whether the op names a version.
+    fn is_any(&self) -> bool {
+        self.proof.is_some() || !self.deltas.is_empty()
+    }
+
+    /// `op`, whose chunked cells are whole, as the session sent it.
+    fn restore(self, op: &mut WireOp) {
+        for delta in &self.deltas {
+            if let Some(cell) = tree_cells_mut(op).and_then(|cells| cells.get_mut(&delta.column)) {
+                *large_delta::unwrap(cell).0 = Value::Nullable(None);
+            }
+        }
+        op.deltas = self.deltas;
+        op.access_proof = self.proof;
+    }
+}
+
+/// The cells of `op` that may hold chunked values, without an upsert's
+/// created ones.
+fn tree_cells_mut(op: &mut WireOp) -> Option<&mut BTreeMap<String, Value>> {
+    match &mut op.write {
+        WireWrite::Insert { cells, .. }
+        | WireWrite::Update { cells, .. }
+        | WireWrite::Upsert { cells, .. }
+        | WireWrite::Restore {
+            cells: Some(cells), ..
+        } => Some(cells),
+        _ => None,
+    }
 }
 
 /// A session's commit a relay uploads: (session, the commit's id, the rows
@@ -3882,6 +4255,12 @@ impl SettledBy {
 
 // ---- server state ---------------------------------------------------------
 
+/// How long a relay holds a session's commit built on one that never reached
+/// it, before it goes on without that one: long enough for a tab that is still
+/// open to connect and send its unanswered commits again, or for this relay to
+/// hear from its upstream.
+pub(crate) const BASE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// An upstream subscription's identity: query, binding, include_deleted.
 type RemoteRead = (Query, BTreeMap<String, Value>, bool, ReadViewSourceSpec);
 
@@ -3911,11 +4290,12 @@ pub(crate) struct Session {
     /// Refused targets refresh only when currently readable. A refusal
     /// does not create a read owner or imply an access-loss event.
     refused: BTreeSet<(String, RowUuid, Vec<u8>)>,
-    /// On a relay, rows a one-shot answer shipped at one of this store's
-    /// unsettled versions (by its position), which no watch keeps
-    /// current: each ships again once uploads settle and that version is no
-    /// longer the row's, since a refused write leaves the replica holding a
-    /// version no later answer replaces (SPEC 8 §8.5).
+    /// On a relay, rows shipped at one of this store's unsettled versions
+    /// (by its position): each ships again once uploads settle and that
+    /// version is no longer the row's. No watch need keep it current until
+    /// then: a one-shot answer has none, and one that shipped it may have
+    /// ended. The replica would hold a version no later answer replaces
+    /// (SPEC 8 §8.5).
     unsettled: BTreeMap<(String, RowUuid, Vec<u8>), Pos>,
     /// When (this store's clock, ms) each recent position this session's
     /// one-shot answers settled through was last served to it: a
@@ -3968,9 +4348,18 @@ pub(crate) struct Session {
     /// Pushed chunk bytes admitted in the current staging-policy window,
     /// and when it started (the ingress rate limit).
     ingress: (Instant, usize),
-    /// Inbound messages held back by the rate limit, or reads waiting for
-    /// large-value chunks from this relay's upstream, in order.
+    /// Inbound messages held back by the rate limit, reads waiting for
+    /// large-value chunks from this relay's upstream, or a commit waiting
+    /// for the one it was built on (see `base_waits`), in order.
     backlog: VecDeque<SyncMessage>,
+    /// As a relay's: until when a commit of this session waits as this relay
+    /// never got the one it was built on, by that one's node (see
+    /// `waits_for_base`). Kept once over, so the session waits for each node
+    /// once.
+    pub(crate) base_waits: HashMap<[u8; 16], Instant>,
+    /// Whether that wait is what holds the first commit in `backlog`, not
+    /// one of the other reasons to hold it.
+    held_for_base: bool,
     /// The tables each read in `backlog` depends on (`None`: unknown), so a
     /// read held across ticks is not compiled again on each; valid while
     /// the schema (and its policies) it was worked out under is current.
@@ -4050,6 +4439,9 @@ pub(crate) struct Session {
     /// The [`Db::encryption_stage_version`] of the encryption stage the
     /// client was last sent.
     stage_told: Option<u64>,
+    /// What it was told of the sealed commits this relay holds.
+    #[cfg(feature = "e2ee-client")]
+    held_told: held_relay::HeldTold,
 }
 
 /// A relayed subscription's settle, forwarded from its upstream read.
@@ -4079,6 +4471,38 @@ struct FirstLoadWait {
 }
 
 impl Session {
+    /// Note which of the shipped `images` are unsettled versions
+    /// ([`Self::unsettled`]).
+    fn note_unsettled(&mut self, images: &[Image]) {
+        self.unsettled.extend(images.iter().filter_map(|image| {
+            let row = RowUuid::from_bytes(image.id);
+            let key = (image.table.clone(), row, image.key.clone());
+            (!image.at.accepted()).then_some((key, image.at))
+        }));
+    }
+
+    /// `row` was written and is at `now` (`None`: gone). If the session was
+    /// shipped an unsettled version of it that has settled since, or was
+    /// withdrawn, the row ships again as it is now, accepted or evicted. A
+    /// newer unsettled version waits: the row is written again when that one
+    /// settles, and a read asks for the row anyway.
+    ///
+    /// Whatever replaces a row's version writes the row (a verdict, an
+    /// upstream's image, a withdrawn or resent write, an eviction), so looking
+    /// at the written rows alone misses none.
+    fn reconcile_unsettled(&mut self, row: &RowKey, now: Option<Pos>) {
+        let Some(&shipped) = self.unsettled.get(row) else {
+            return;
+        };
+        match now {
+            Some(now) if !now.accepted() && now >= shipped => {}
+            _ => {
+                self.unsettled.remove(row);
+                self.touched.insert(row.clone());
+            }
+        }
+    }
+
     /// Note that this session was told, at `ms`, that a read was settled
     /// through position `through`.
     fn note_served(&mut self, through: u64, ms: u64) {
@@ -4113,6 +4537,8 @@ impl Session {
             generation: 0,
             ingress: (Instant::now(), 0),
             backlog: VecDeque::new(),
+            base_waits: HashMap::new(),
+            held_for_base: false,
             backlog_reads: (None, HashMap::new()),
             version: None,
             bundle: None,
@@ -4136,6 +4562,8 @@ impl Session {
             merge_rechecks: BTreeSet::new(),
             merge_fetches: Vec::new(),
             stage_told: None,
+            #[cfg(feature = "e2ee-client")]
+            held_told: Default::default(),
         }
     }
 
@@ -6713,33 +7141,38 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             None => crate::compile::Session::system(),
         };
         let binding = BTreeMap::new();
-        let mut ctx = Ctx::new(reader.policies, None, &session, &binding)
-            .with_cut(Some(Cut::as_of(at)), false);
-        let source = ctx.source(schema)?;
-        let readable = ctx.read_policy(schema, "v", &session)?;
-        let tagged = (!contains)
-            .then(|| self.tag_for_lookup(table, column, value))
-            .flatten();
-        ctx.params.push(tagged.unwrap_or_else(|| value.clone()));
-        let bound = ctx.params.len();
-        let filter = if column == "id" {
-            format!("v.id = ?{bound}")
-        } else if contains {
-            format!(
-                "EXISTS (SELECT 1 FROM json_each(v.{}) AS r \
-                 WHERE unhex(replace(r.value, '-', '')) = ?{bound})",
-                quote(column)
-            )
-        } else {
-            format!("v.{} = ?{bound}", quote(column))
-        };
-        let sql = format!(
-            "SELECT v.id, v._clock FROM {source} AS v WHERE {filter} \
+        // Again without making past rows once, when that takes too long a
+        // statement.
+        let mut past_once = true;
+        let (sql, params) = loop {
+            let mut ctx = Ctx::new(reader.policies, None, &session, &binding)
+                .with_short_statements(self.short_statements())
+                .with_cut(Some(Cut::as_of(at)), false)
+                .with_past_once(past_once);
+            let source = ctx.source(schema)?;
+            let readable = ctx.read_policy(schema, "v", &session)?;
+            let tagged = (!contains)
+                .then(|| self.tag_for_lookup(table, column, value))
+                .flatten();
+            ctx.params.push(tagged.unwrap_or_else(|| value.clone()));
+            let bound = ctx.params.len();
+            let filter = if column == "id" {
+                format!("v.id = ?{bound}")
+            } else {
+                self.holds_sql(table, column, contains, value, "v.", bound)
+            };
+            let sql = format!(
+                "SELECT v.id, v._clock FROM {source} AS v WHERE {filter} \
              AND (v._state & {STATE_DELETED}) = 0 AND ({readable})"
-        );
+            );
+            if !ctx.fits_otherwise(sql.len()) {
+                break (sql, ctx.params);
+            }
+            past_once = false;
+        };
         let mut statement = self.conn.prepare(&sql, true).map_err(storage)?;
         let rows: Vec<(Vec<u8>, i64)> = statement
-            .query_map(params_from_iter(ctx.params.iter()), |r| {
+            .query_map(params_from_iter(params.iter()), |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .await
@@ -7158,31 +7591,32 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         } else {
             self.tag_for_lookup(table, column, value)
         };
+        let named = value;
         let value = tagged.as_ref().unwrap_or(value);
         // With a composite key, every further part binds its value too.
-        let further: Vec<(&str, Sql)> = composite
+        let further: Vec<(&str, &Sql, Sql)> = composite
             .iter()
             .skip(1)
             .map(|(column, value)| {
                 let bound = self.tag_for_lookup(table, column, value);
-                (column.as_str(), bound.unwrap_or_else(|| value.clone()))
+                (
+                    column.as_str(),
+                    value,
+                    bound.unwrap_or_else(|| value.clone()),
+                )
             })
             .collect();
         let read = async || {
             let mut filter = if column == "id" {
                 "id = ?1".to_owned()
-            } else if contains {
-                format!(
-                    "EXISTS (SELECT 1 FROM json_each({}) AS r WHERE unhex(replace(r.value, '-', '')) = ?1)",
-                    quote(column)
-                )
             } else {
-                format!("{} = ?1", quote(column))
+                self.holds_sql(table, column, contains, named, "", 1)
             };
             let mut values: Vec<&dyn crate::storage::ToSql> = vec![value];
-            for (column, value) in &further {
+            for (column, named, value) in &further {
                 values.push(value);
-                filter.push_str(&format!(" AND {} = ?{}", quote(column), values.len()));
+                filter.push_str(" AND ");
+                filter.push_str(&self.holds_sql(table, column, false, named, "", values.len()));
             }
             self.images_where(table, false, &filter, &values).await
         };
@@ -7412,7 +7846,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             let filter = if reach.member == "id" {
                 "id = ?1".to_owned()
             } else {
-                format!("{} = ?1", quote(reach.member))
+                self.holds_sql(reach.edges, reach.member, false, &value, "", 1)
             };
             for found in self
                 .images_where(reach.edges, false, &filter, &[&value])
@@ -7814,7 +8248,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             cells.push(("id".to_owned(), vec![Sql::Blob(row.0.as_bytes().to_vec())]));
         }
         for (column, cell) in &image.cells {
-            let forms = self.stored_forms(cell).await?;
+            let forms = self.column_forms(table, column, cell).await?;
             for form in &forms {
                 for element in array_elements(form).unwrap_or_default() {
                     keys.push(wk((table.to_owned(), column.clone(), watch_key(&element))));
@@ -7859,13 +8293,74 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .collect())
     }
 
-    /// `column`'s cell of `image` as its [`Self::stored_forms`], leaving
+    /// The [`Self::stored_forms`] of `cell`, in `column` of stored table
+    /// `table`. A null some version reads as a default (SPEC 10.11) is held
+    /// as that default too, so a row holding it is keyed, followed and
+    /// woken as one holding the default: a version that reads the null
+    /// itself only follows more than it needs.
+    async fn column_forms(
+        &self,
+        table: &str,
+        column: &str,
+        cell: &Cell,
+    ) -> Result<Vec<Sql>, Error> {
+        let mut forms = self.stored_forms(cell).await?;
+        if matches!(cell, Cell::Null) {
+            forms.extend(
+                self.names()
+                    .null_defaults()
+                    .of_column(table, column)
+                    .into_iter()
+                    .cloned(),
+            );
+        }
+        Ok(forms)
+    }
+
+    /// `column = ?param` (or, `contains`, `column`'s array holds it) over
+    /// stored cells: a null matches too when some version reads it as a
+    /// default equal to (or holding) `value`, which names an enum's variant
+    /// as images do. `at` prefixes the column (`v.`).
+    fn holds_sql(
+        &self,
+        table: &str,
+        column: &str,
+        contains: bool,
+        value: &Sql,
+        at: &str,
+        param: usize,
+    ) -> String {
+        let cell = format!("{at}{}", quote(column));
+        let holds = if contains {
+            format!(
+                "EXISTS (SELECT 1 FROM json_each({cell}) AS r \
+                 WHERE unhex(replace(r.value, '-', '')) = ?{param})"
+            )
+        } else {
+            format!("{cell} = ?{param}")
+        };
+        let names = self.names();
+        let null = names
+            .null_defaults()
+            .of_column(table, column)
+            .into_iter()
+            .any(|default| match contains {
+                true => array_elements(default).is_some_and(|items| items.contains(value)),
+                false => default == value,
+            });
+        match null {
+            true => format!("({holds} OR {cell} IS NULL)"),
+            false => holds,
+        }
+    }
+
+    /// `column`'s cell of `image` as its [`Self::column_forms`], leaving
     /// out NULL: none when the image has no such column or it is NULL.
     async fn image_values(&self, image: &Image, column: &str) -> Result<Vec<Sql>, Error> {
         let Some(cell) = image_cell(image, column) else {
             return Ok(Vec::new());
         };
-        let mut values = self.stored_forms(&cell).await?;
+        let mut values = self.column_forms(&image.table, column, &cell).await?;
         values.retain(|value| !matches!(value, Sql::Null));
         Ok(values)
     }
@@ -9529,10 +10024,14 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         let Some((_, node, tx)) = image.written.filter(|_| !image.at.accepted()) else {
             return false;
         };
-        self.own_order
-            .borrow()
-            .values()
-            .any(|&(_, n, t)| (n, t) == (node, tx))
+        // A store's own commit is kept under its writer's tx, so try that
+        // entry first: the map holds every commit since the store opened,
+        // and searching all of it per echoed row slows long imports down.
+        let own_order = self.own_order.borrow();
+        own_order
+            .get(&tx)
+            .is_some_and(|&(_, n, t)| (n, t) == (node, tx))
+            || own_order.values().any(|&(_, n, t)| (n, t) == (node, tx))
             || self.client().is_some_and(|client| {
                 client.pending.borrow().iter().any(|p| {
                     let (_, n, t) = p.order();
@@ -9861,26 +10360,34 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// Drop the receipts of pushed nodes that expired by `now`
+    /// ([`crate::large::expire_receipts`]). A relay with anything left to
+    /// upload keeps them all: only its receipts hold the nodes of a commit it
+    /// has not applied (see [`Unapplied`]).
+    pub(crate) async fn expire_receipts(&self, now: i64) -> Result<(), Error> {
+        if crate::large::receipts_expired(&self.conn, now).await?
+            && pending::txs(&self.conn).await?.is_empty()
+        {
+            crate::large::expire_receipts(&self.conn, now).await?;
+        }
+        Ok(())
+    }
+
     /// The nodes a commit's large values need pushed first: (their
     /// hashes, the batches carrying them). Every node goes but those under
     /// the trees of the settled version each op names as its access proof
     /// (SPEC 19.4). `None` when this replica must first fetch nodes it
     /// lacks (a value copied from a row it holds only partly): they are
-    /// asked for, and the commit waits.
+    /// asked for, and the commit waits. A session's commit a relay uploads
+    /// never waits: its writer pushed here every node it did not name.
     async fn pushes_for(
         &self,
         commit: &SyncMessage,
     ) -> Result<Option<(Vec<jazz_types::large_values::ContentHash>, Vec<SyncMessage>)>, Error> {
-        let SyncMessage::Commit { ops, .. } = commit else {
+        let SyncMessage::Commit { id, ops, .. } = commit else {
             return Ok(Some((Vec::new(), Vec::new())));
         };
-        fn large(value: &Value, out: &mut Vec<jazz_types::large_values::LargeValueRef>) {
-            match value {
-                Value::Large(value) => out.push((**value).clone()),
-                Value::Nullable(Some(inner)) => large(inner, out),
-                _ => {}
-            }
-        }
+        let relayed = id.node != self.identity.node;
         let mut hashes = Vec::new();
         let mut batches = Vec::new();
         let mut batch = Vec::new();
@@ -9909,7 +10416,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             };
             let mut values = Vec::new();
             for value in cells.values().chain(created.values()) {
-                large(value, &mut values);
+                large_values(value, &mut values);
             }
             if values.is_empty() {
                 continue;
@@ -9923,7 +10430,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             for value in &values {
                 let nodes =
-                    match crate::large::to_push(&self.conn, &self.chunks, value, &named).await? {
+                    match crate::large::to_push(&self.conn, &self.chunks, value, &named, relayed)
+                        .await?
+                    {
                         Ok(nodes) => nodes,
                         Err(missing) => {
                             absent.extend(missing);
@@ -9984,6 +10493,163 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
         }
         Ok(roots)
+    }
+
+    /// Whether this store lacks a version `ops` need to apply: any of a row
+    /// their writer built on, a pending commit's it has not applied, or the
+    /// one their chunked edits or access proof name.
+    async fn lacks_bases(
+        &self,
+        schema: &crate::values::Schema,
+        ops: &[WireOp],
+    ) -> Result<bool, Error> {
+        for op in ops {
+            let Some(row) = wire_row(op) else { continue };
+            let table = schema.stored_table(op.table())?;
+            if !op.bases.is_empty() {
+                let held = self.current_versions(table, row).await?;
+                for base in &op.bases {
+                    if !held.iter().any(|(key, _)| *key == base.key)
+                        || (self.awaits_unapplied(table, row, &base.key)).await?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            let named = (op.deltas.iter().map(|d| (&d.key, d.delta.seq)))
+                .chain(op.access_proof.iter().map(|proof| (&proof.key, proof.seq)));
+            for (key, seq) in named {
+                if (self.version_image(table, row, key, Pos::at(seq)).await?).is_none() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a pending commit wrote the row and was not applied here (see
+    /// [`Unapplied`]). One that was left a version here, current or not.
+    async fn awaits_unapplied(&self, table: &str, row: RowUuid, key: &[u8]) -> Result<bool, Error> {
+        let row_key = (table.to_owned(), row, key.to_vec());
+        let unnamed: Vec<u64> = match self.client() {
+            Some(client) => {
+                let pending = client.pending.borrow();
+                let writes = pending.by_row.get(&row_key).into_iter().flatten();
+                let unnamed = |tx: &u64| pending.get(*tx).is_some_and(|p| p.expected.is_none());
+                writes.copied().filter(unnamed).collect()
+            }
+            None => Vec::new(),
+        };
+        for tx in unnamed {
+            let written = self.own_rank(tx);
+            if (self.ranked_image(table, row, key, written).await?).is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `ops` insert a row this store holds, in a commit made before
+    /// it opened: an earlier relay may have uploaded it, and the row be its
+    /// own. Only the authority knows its commits.
+    async fn may_have_landed(&self, ops: &[WireOp], clock: u64) -> Result<bool, Error> {
+        if crate::db::shard::hlc_ms(clock) > self.opened_ms {
+            return Ok(false);
+        }
+        for op in ops {
+            if !matches!(op.write, WireWrite::Insert { .. }) {
+                continue;
+            }
+            for (table, row, key) in self.named_rows(std::slice::from_ref(op))? {
+                let held = self.current_versions(&table, row).await?;
+                if held.iter().any(|(at, _)| *at == key) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// The rows `ops` write, from the commit alone: by the bases they name,
+    /// and by their target where the writer held no version.
+    fn named_rows(&self, ops: &[WireOp]) -> Result<Vec<RowKey>, Error> {
+        let owner = self.owner();
+        let mut rows = BTreeSet::new();
+        for op in ops {
+            let (Some(row), Some(source)) = (wire_row(op), owner.by_stored(op.table())) else {
+                continue;
+            };
+            let mut table = source.physical();
+            if table.branch_key_names.is_empty() {
+                table.branch_key_names = source.branch_by.clone();
+            }
+            let mut add = |key| rows.insert((table.stored.clone(), row, key));
+            match &op.write {
+                WireWrite::Move { from, to, .. } => {
+                    add(table.selector_key(from)?);
+                    add(table.selector_key(to)?);
+                }
+                WireWrite::Insert { target, .. }
+                | WireWrite::Update { target, .. }
+                | WireWrite::Upsert { target, .. }
+                | WireWrite::Delete { target, .. }
+                | WireWrite::Restore { target, .. } => {
+                    add(match target {
+                        WireTarget::Root => Vec::new(),
+                        WireTarget::Exact(branch)
+                        | WireTarget::View { head: branch, .. }
+                        | WireTarget::FrozenView { head: branch, .. } => {
+                            table.selector_key(branch)?
+                        }
+                    });
+                }
+            }
+        }
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Whether a chunked value `op` carries as a tree has nodes that are
+    /// neither here nor under the version it names as its access proof.
+    async fn lacks_nodes(&self, op: &WireOp) -> Result<bool, Error> {
+        fn large(value: &Value) -> Option<&jazz_types::large_values::LargeValueRef> {
+            match value {
+                Value::Large(value) => Some(value),
+                Value::Nullable(Some(inner)) => large(inner),
+                _ => None,
+            }
+        }
+        let cells = match &op.write {
+            WireWrite::Insert { cells, .. }
+            | WireWrite::Update { cells, .. }
+            | WireWrite::Upsert { cells, .. }
+            | WireWrite::Restore {
+                cells: Some(cells), ..
+            } => cells,
+            _ => return Ok(false),
+        };
+        let values: Vec<_> = cells.values().filter_map(large).collect();
+        if values.is_empty() {
+            return Ok(false);
+        }
+        let named = match (&op.access_proof, wire_row(op)) {
+            (Some(proof), Some(row)) => {
+                match self
+                    .held_version(op.table(), row, &proof.key, proof.seq)
+                    .await?
+                {
+                    Some(image) => self.large_roots(op.table(), &image).await?,
+                    None => BTreeSet::new(),
+                }
+            }
+            _ => BTreeSet::new(),
+        };
+        for value in values {
+            let nodes = crate::large::to_push(&self.conn, &self.chunks, value, &named, false);
+            if nodes.await?.is_err() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn persist_pending(
@@ -10351,12 +11017,43 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         crate::schema_objects::has_table(&self.conn, "_jazz_rejected").await
     }
 
+    /// Whether commits yet to settle are stored here.
+    pub(super) async fn has_pending_commits(&self) -> Result<bool, Error> {
+        if !self.has_table("_jazz_pending").await? {
+            return Ok(false);
+        }
+        self.conn
+            .cached_row("SELECT EXISTS (SELECT 1 FROM _jazz_pending)", [], |r| {
+                r.get(0)
+            })
+            .await
+            .map_err(storage)
+    }
+
+    /// The trees named by the commits that wait on the disk but not in
+    /// `queue`: their fate arrived, and the disk failed to save it. The
+    /// next open sends them again.
+    pub(super) async fn unsaved_roots(
+        &self,
+        queue: &RefCell<PendingQueue>,
+    ) -> Result<HashSet<[u8; 32]>, Error> {
+        let mut roots = HashSet::new();
+        for tx in pending::txs(&self.conn).await? {
+            if !queue.borrow().contains(tx) {
+                roots.extend(tree_roots(&pending::read(&self.conn, tx).await?));
+            }
+        }
+        Ok(roots)
+    }
+
     /// Forget settled commit `tx`: its items, rows and version go with it
     /// (`_jazz_pending_forget`).
     async fn forget_pending(&self, tx: u64) -> Result<(), Error> {
         self.exec("DELETE FROM _jazz_pending WHERE tx = ?1", [tx as i64])
             .await
             .map_err(storage)?;
+        #[cfg(feature = "e2ee-client")]
+        self.forget_sent(tx).await?;
         Ok(())
     }
 
@@ -10659,8 +11356,9 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         }
     }
 
-    /// Whether `node` is one `identity` writes as (see [`Store::claim_node`]),
-    /// without claiming it.
+    /// Whether `identity` may commit as `node` (see [`Store::claim_node`]),
+    /// without claiming it: the node is its own, or one it takes over by
+    /// committing as it.
     async fn writes_as(&self, node: [u8; 16], identity: &AuthorSubject) -> Result<bool, Error> {
         let author = self.author_code(&author_key(identity)).await?;
         match self
@@ -10672,7 +11370,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             )
             .await
         {
-            Ok(owner) => Ok(owner == Some(author)),
+            Ok(Some(owner)) if owner != author => self.takes_over_from(owner, identity).await,
+            Ok(owner) => Ok(owner.is_some()),
             Err(crate::storage::SqlError::QueryReturnedNoRows) => Ok(false),
             Err(error) => Err(storage(error)),
         }
@@ -11088,6 +11787,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         })
     }
 
+    /// Whether this relay carries `node`'s commit `tx`, or knows how it ended.
+    async fn received_commit(&self, node: [u8; 16], tx: u64) -> Result<bool, Error> {
+        let carried = self.client().is_some_and(|client| {
+            let id = tx_id(node, tx);
+            client.pending.borrow().iter().any(|p| p.id == id)
+        });
+        Ok(carried || self.settled(node, tx).await?.is_some())
+    }
+
     /// Where `node`'s commit `tx` landed: `Some(Some(position))`, rejected
     /// (`Some(None)`), or unknown here (`None`). A row with no `seq` reads as
     /// rejected: every `record_fate` is paired with a `record_settled` in the
@@ -11414,6 +12122,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             .cells()
             .iter()
             .map(CatalogueCell::from)
+            .chain(
+                self.names()
+                    .null_defaults()
+                    .iter()
+                    .map(CatalogueCell::null_default),
+            )
             .collect();
         let defaults = self
             .added_defaults(sent_schemas.iter().map(|(jazz, names)| (jazz, names)))
@@ -11493,14 +12207,19 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                  yet. Retry the transaction"
             ))
         };
-        for stored in tables {
+        // Each table, and whether its check may make past rows once: again
+        // without, when that takes too long a statement.
+        let mut tables: VecDeque<_> = tables.into_iter().map(|table| (table, true)).collect();
+        while let Some((stored, past_once)) = tables.pop_front() {
             let Some(table) = schema.by_stored(&stored) else {
                 // Internal tables have no row policy.
                 continue;
             };
             let mut ctx = Ctx::new(schema, None, &session, &binding)
+                .with_short_statements(self.short_statements())
                 .with_namespace(namespace)
-                .with_cut(Some(cut.clone()), false);
+                .with_cut(Some(cut.clone()), false)
+                .with_past_once(past_once);
             let visible = ctx.operation_policy(table, Operation::Select, "v", &session)?;
             let consulted = ctx.tables.clone();
             let Some(allowed) = ctx.history_gate(table, "v", &session)? else {
@@ -11546,6 +12265,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     written.insert(dep.clone());
                 }
             }
+            let written_since = writes;
             let source = ctx.source(table)?;
             let seq = ctx.params.len() + 1;
             ctx.params.push(Sql::Integer(cut.seq.t()));
@@ -11609,13 +12329,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 conditions.push(format!("(v._state & {STATE_DELETED}) = 0"));
             }
             // Driven from the candidates: each searches the rows as of the
-            // cut by its key.
+            // cut by its key. The limit is bound last: a comparison with a
+            // claim the session lacks is false and leaves its value unused,
+            // and SQLite takes none past the last one a statement names.
+            ctx.params.push(Sql::Integer(1));
             let sql = format!(
                 "SELECT 1 FROM ({}) AS k WHERE EXISTS (SELECT 1 FROM {source} AS v WHERE {}) \
-                 LIMIT 1",
+                 LIMIT ?{}",
                 candidates.join(" UNION ALL "),
-                conditions.join(" AND ")
+                conditions.join(" AND "),
+                ctx.params.len()
             );
+            if ctx.fits_otherwise(sql.len()) {
+                writes = written_since;
+                tables.push_front((stored, false));
+                continue;
+            }
             let withheld: Option<i64> = self
                 .conn
                 .cached_row(&sql, params_from_iter(ctx.params.iter()), |r| r.get(0))
@@ -11655,6 +12384,36 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(tables)
     }
 
+    /// Whether more than [`RESUME_CHANGES_MAX`] rows of stored `tables`
+    /// together changed after `since`. Stops counting there.
+    async fn changed_past_limit(
+        &self,
+        tables: &BTreeSet<String>,
+        since: u64,
+    ) -> Result<bool, Error> {
+        let physical = self.physical();
+        let mut left = RESUME_CHANGES_MAX;
+        for table in tables
+            .iter()
+            .filter(|table| physical.tables.contains_key(*table))
+        {
+            let sql = format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM {} WHERE _clock > ?1 LIMIT ?2)",
+                quote(table)
+            );
+            let changed: i64 = self
+                .conn
+                .cached_row(&sql, [since as i64, left as i64 + 1], |r| r.get(0))
+                .await
+                .map_err(storage)?;
+            match left.checked_sub(changed as usize) {
+                Some(rest) => left = rest,
+                None => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
     /// How a subscription resuming from `since` opens (see [`Resume`]):
     /// `None` opens it fresh, shipping the whole result.
     ///
@@ -11668,7 +12427,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// cut or past what this store serves (a reset store), one at or before the current schema's activation (its
     /// policies may read differently), or one below a delete this store
     /// purged of a table the read depends on (the purged row left no
-    /// version to find). A session's claims are part of its read context:
+    /// version to find), or one more than [`RESUME_CHANGES_MAX`] changes
+    /// behind. A session's claims are part of its read context:
     /// the callers resume only from a `since` settled under the same
     /// context, so a live or one-shot read of a session with claims
     /// resumes as one without.
@@ -11710,6 +12470,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         {
             return Ok(None);
         }
+        let owner_schema = self.owner();
+        // The read's own table, by its stored name. The query names it as
+        // the reader's version does. The owner's schema stays the one this
+        // store opened with, where a table a later version introduced or
+        // renamed has no such name, or another table has it.
+        let root = prepared
+            .source_schema(&owner_schema)
+            .stored_table(&query.table)?
+            .to_owned();
         // Membership inputs: every table the read and its policies read
         // (its own included: a filter or policy may read other rows of
         // it), and the supporting tables with their policies' inputs.
@@ -11721,7 +12490,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         )?;
         // The policies that govern the read: a pinned session's bundle's,
         // as `read_dependencies_in` takes them.
-        let owner_schema = self.owner();
         let policies = prepared
             .schema
             .as_ref()
@@ -11759,7 +12527,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // otherwise it opens fresh. A row of its own table changed since
         // ships as changed, or is judged again below as any resume does.
         if read.cut.is_some() {
-            let root = self.owner().table(&query.table)?.stored.clone();
             let mut judged: BTreeSet<String> = inputs
                 .iter()
                 .filter(|table| **table != root)
@@ -11798,6 +12565,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     return Ok(None);
                 }
             }
+        }
+        // Sent whole, a read of a table with branches doesn't say which
+        // branch's copy of a row left: such a read always resumes.
+        let branched = inputs.iter().any(|table| self.names().has_branches(table));
+        if !branched && self.changed_past_limit(&inputs, since).await? {
+            return Ok(None);
         }
         // A row this store purged after `since` left no version to find:
         // the replica may hold it live, so the read opens fresh.
@@ -11860,13 +12633,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         // a table it reads besides cannot be told apart, so the read opens
         // fresh.
         let mut merged = HashSet::new();
-        let root = self
-            .owner()
-            .table(&query.table)
-            .map(|table| table.stored.clone())
-            .ok();
         for (table, row) in self.merged_since(since).await? {
-            if Some(&table) == root.as_ref() {
+            if table == root {
                 merged.insert(row);
             } else if inputs.contains(&table) {
                 return Ok(None);
@@ -12056,6 +12824,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         client.known = self.meta("known").await?.unwrap_or(0);
         client.persisted_known = client.known;
         client.pending_versions = self.load_pending_versions().await?;
+        self.load_refused_reseals(&mut client.reseals).await?;
+        #[cfg(feature = "e2ee-client")]
+        self.load_sent_uploads(&client, pending.map(|tx| tx as u64))
+            .await?;
         for tx in pending::txs(&self.conn).await? {
             let commit = pending::read(&self.conn, tx).await?;
             let rows = self.pending_rows(tx).await?;
@@ -12070,6 +12842,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             };
             let (id, clock) = (*id, *clock);
+            client.reseals.note(&commit);
             // Its versions sit at its commit clock: the rows below are
             // looked up there.
             self.own_order
@@ -12103,9 +12876,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                     over.insert(row_key.clone());
                 }
             }
-            let expected = Some(self.expected_rows(tx, &ops, &rows, &over).await?);
+            // A commit this store has not applied expects none (it made no
+            // image of a row it lacked): see [`Unapplied`].
+            let expected = self.expected_rows(tx, &ops, &rows, &over).await?;
+            let expected = (expected.len() == rows.len()).then_some(expected);
             // Refused here, connected or not, as a rejected fate.
-            let misread = self.misread_pending(&client.pending_versions.entries, tx, &ops);
+            let misread = self.misread_pending(
+                &client.pending_versions.entries,
+                tx,
+                &ops,
+                self.owner_version.get(),
+                &self.owner(),
+            );
             client.pending.borrow_mut().push(Pending {
                 tx,
                 clock,
@@ -12114,6 +12896,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 ops,
                 rows,
                 expected,
+                roots: tree_roots(&commit),
             });
             if let Some(error) = misread {
                 client.refused.push(SyncMessage::Fate {
@@ -12254,6 +13037,14 @@ impl Client {
             .any(|rows| rows.contains(row))
     }
 
+    /// Whether a live read waits for its answer on this connection.
+    fn awaits_answer(&self) -> bool {
+        self.reads
+            .values()
+            .filter_map(ActiveRead::live)
+            .any(|live| matches!(live.link.phase, Phase::Unsent | Phase::Sent))
+    }
+
     /// Whether one-shot request `id`'s answer is still being judged, or
     /// rows it asked for whole have not arrived (see `Client::owed`).
     fn owes(&self, id: u64) -> bool {
@@ -12387,11 +13178,14 @@ impl Client {
             local_fates: HashSet::new(),
             refused: Vec::new(),
             pending_versions: Default::default(),
+            joined: None,
             stored: HashSet::new(),
             baselines: HashMap::new(),
             known: 0,
             persisted_known: 0,
             own_accepted: BTreeSet::new(),
+            reseals: Default::default(),
+            arrived_rows: HashSet::new(),
             newest_foreign: HashMap::new(),
             visibility_moved: false,
             answers: HashMap::new(),
@@ -12411,6 +13205,7 @@ impl Client {
             catalogued: false,
             context: None,
             whole: HashMap::new(),
+            lacked: Default::default(),
             owed: HashMap::new(),
             deferred: VecDeque::new(),
             releasing: None,
@@ -12488,9 +13283,16 @@ fn stranded() -> Error {
 impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Connect this database to its server. Writes from now on upload, and
     /// subscriptions attach remotely.
+    ///
+    /// # Panics
+    ///
+    /// If the store is no replica yet and cannot record that it is one: see
+    /// [`Self::become_replica`].
     pub async fn connect_upstream(&self, transport: Box<dyn Transport>) -> Upstream {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease()
+            .await
+            .expect("become a replica");
         let inner = self.inner.without_overlay();
         let (port, resubscribe) = {
             let client = &mut *inner.client_mut().expect("client");
@@ -12558,7 +13360,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             });
             (port, resubscribe)
         };
-        let version = *inner.owner_version.get().as_bytes();
+        let joined = inner.joined_version();
+        let version = *joined.as_bytes();
         // The versions whose names this store keeps and whose schema it
         // holds: the server sends those it stores otherwise, or it has and
         // this store lacks. One only an earlier process admitted is sent
@@ -12582,6 +13385,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         inner.clear_unavailable();
         let reask = {
             let client = &mut *inner.client_mut().expect("client");
+            client.joined = Some(joined);
             client
                 .port
                 .queues
@@ -12647,12 +13451,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .borrow_mut()
                 .push(ask);
         }
+        // The relay of the new link asks anew.
+        #[cfg(feature = "e2ee-client")]
+        inner.new_relay();
         let (connection, refused) = {
             let client = &mut *inner.client_mut().expect("client");
+            #[cfg(feature = "e2ee-client")]
+            client.port.queues.recheck_held();
             // Sent-but-unsettled commits go first, in their original order.
+            // They are among the unsent already if the last link went before
+            // this store's turn: each goes once, and has one fate to tell.
             let mut resend = client.sent.in_order();
-            resend.append(&mut client.port.queues.unsent.borrow_mut());
+            let mut unsent = client.port.queues.unsent.take();
+            unsent.retain(
+                |commit| !matches!(commit, SyncMessage::Commit { id, .. } if client.sent.holds(id)),
+            );
+            resend.append(&mut unsent);
             client.port.queues.unsent.replace(resend);
+            client.port.queues.behind_reseal.set(false);
             // A new session answers nothing the old one was asked.
             for slot in client.advice.values_mut() {
                 slot.get_or_insert(PermissionAdvice::Unknown);
@@ -12662,6 +13478,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             client.unadmitted = false;
             client.catalogued = false;
             client.context = None;
+            client.arrived_rows.clear();
             let connection = client.connection;
             (connection, client.stranded)
         };
@@ -12672,6 +13489,73 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             connection,
             port: Rc::downgrade(&port),
         }
+    }
+
+    /// The rows live read `id`'s includes, arrays and joins reach in this
+    /// store from the rows it shows.
+    async fn related_rows(&self, id: u64) -> Result<Vec<(String, [u8; 16])>, Error> {
+        let inner = self.inner.without_overlay();
+        let read = {
+            let client = inner.client().expect("client");
+            client.reads.get(&id).map(|read| {
+                let (query, binding) = (read.query.clone(), read.binding.clone());
+                (query, binding, read.include_deleted, read.view.clone())
+            })
+        };
+        let Some((mut query, binding, include_deleted, view)) = read else {
+            return Ok(Vec::new());
+        };
+        query.reachable.clear();
+        let schema = self.operation_schema();
+        let table = schema.table(&query.table)?;
+        let mut support = inner.query_support_of(&schema, &query)?;
+        support.extend(inner.array_support(&schema, table, &query.array_subqueries)?);
+        if support.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some((prepared, mut read)) = self
+            .listed_view(&query, &binding, include_deleted, &view, 0, false)
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
+        read.cut = None;
+        let rows = match inner.run(&prepared, None, &read).await {
+            Err(error) if crate::large::is_missing(&error) => return Ok(Vec::new()),
+            rows => rows?,
+        };
+        let mut watch = Watches::default();
+        watch.opened(id);
+        let mut follow = Follow {
+            owner: id,
+            identity: None,
+            policies: schema.clone(),
+            then: None,
+            out: &mut Vec::new(),
+            watch: &mut watch,
+            held: &mut Kept::default(),
+            gone: &mut Vec::new(),
+            followed: &mut HashMap::new(),
+        };
+        for row in rows {
+            let row = row.id.0.as_bytes().to_vec();
+            let images = inner
+                .images_where(&table.stored, false, "id = ?1", &[&row])
+                .await?;
+            for image in images {
+                inner
+                    .follow_support(&support, &image, None, &mut follow)
+                    .await?;
+            }
+        }
+        let rows = watch
+            .take_holds()
+            .into_iter()
+            .filter_map(|told| match told {
+                SyncMessage::Holds { added, .. } => Some(added),
+                _ => None,
+            });
+        Ok(rows.flatten().collect())
     }
 
     /// How the settled view of a remote query is read as of `through`, as
@@ -12747,6 +13631,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// admits here and the answer leaves out is asked for whole instead of
     /// evicted. The server ships it as it is, or its eviction. Returns the
     /// rows asked for.
+    ///
+    /// Asks for the rows `listed` names that this store lacks
+    /// ([`Store::ask_lacking`]); no read waits for them.
     #[allow(clippy::too_many_arguments)]
     async fn evict_unanswered(
         &self,
@@ -12757,6 +13644,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         listed: &[[u8; 16]],
         through: u64,
         ask_only: bool,
+        ask_held: bool,
     ) -> Result<Vec<WholeRow>, Error> {
         let active_schema = self.operation_schema();
         let Some((prepared, read)) = self
@@ -12766,7 +13654,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Ok(Vec::new());
         };
         let listed: HashSet<[u8; 16]> = listed.iter().copied().collect();
-        let (table, head, base) = {
+        let (table, branched, head, base, default) = {
             let schema = active_schema.clone();
             let table = schema.table(&prepared.query.table)?;
             let (head, base) = match &read.view {
@@ -12779,7 +13667,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ),
                 _ => (None, None),
             };
-            (table.stored.clone(), head, base)
+            // The answer names no branch: without a view a row it lists may be
+            // on any, and is asked for on the default one, if there is one.
+            let default = table.selector_key(&BranchSelector::default()).ok();
+            (
+                table.stored.clone(),
+                !table.branch_by.is_empty(),
+                head,
+                base,
+                default,
+            )
         };
         let mut previous = Vec::new();
         loop {
@@ -12790,15 +13687,37 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 Err(error) if crate::large::is_missing(&error) => return Ok(Vec::new()),
                 rows => rows?,
             };
+            if previous.is_empty() {
+                let shown: HashSet<[u8; 16]> =
+                    rows.iter().map(|row| *row.id.0.as_bytes()).collect();
+                let keys: Vec<Vec<u8>> = match &head {
+                    Some(head) => std::iter::once(head).chain(&base).cloned().collect(),
+                    None => default.iter().cloned().collect(),
+                };
+                let lacking = listed.difference(&shown);
+                inner
+                    .ask_lacking(&table, &keys, head.is_none(), lacking)
+                    .await?;
+            }
             let mut stale: Vec<RowUuid> = rows
                 .into_iter()
                 .filter(|row| row.union_arm.is_none() && !listed.contains(row.id.0.as_bytes()))
                 .map(|row| row.id)
                 .collect();
             // A row a live read holds stays: the server keeps it current
-            // for that read and would not ship it again.
+            // for that read and would not ship it again. Of a table with
+            // branches, that read may hold it on another one: with
+            // `ask_held`, the server is asked about the copy this view holds.
+            let mut held = HashSet::new();
             if let Some(client) = inner.client() {
-                stale.retain(|row| !client.holds_row(&table, row.0.as_bytes()));
+                stale.retain(|row| {
+                    let holds = client.holds_row(&table, row.0.as_bytes());
+                    let ask = holds && branched && ask_held;
+                    if ask {
+                        held.insert(*row);
+                    }
+                    !holds || ask
+                });
             }
             if stale.is_empty() || stale == previous {
                 return Ok(Vec::new());
@@ -12820,7 +13739,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if ask_only {
                         asked.push((table.clone(), *row.0.as_bytes(), image.key));
                     } else if head.as_ref().is_none_or(|head| *head == image.key) {
-                        evict.push((row, image.key));
+                        if held.contains(&row) {
+                            ask.push((table.clone(), *row.0.as_bytes(), image.key));
+                        } else {
+                            evict.push((row, image.key));
+                        }
                     } else if let (Some(head), Some(base)) = (&head, &base)
                         && *base == image.key
                     {
@@ -12895,36 +13818,42 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// the authority's positions, which its upstream numbers its own versions
     /// by, and was never recorded for upload, so such a store keeps it and
     /// refuses every upstream (see [`stranded`]).
-    pub async fn become_replica(&self) {
+    ///
+    /// Fails if the store cannot record it (a full disk, a locked store): the
+    /// store is then as it was, and a later call tries again. Connecting or a
+    /// remote link hint does the same for a store that is no replica yet, but
+    /// panics where this fails: a host calls this first.
+    pub async fn become_replica(&self) -> Result<(), Error> {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease().await
     }
 
-    async fn become_replica_under_lease(&self) {
+    async fn become_replica_under_lease(&self) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
         if inner.client().is_some() {
-            return;
+            return Ok(());
         }
-        let stranded =
-            !inner.authority.get() && inner.holds_rows().await.expect("read the store's tables");
-        inner
-            .me
-            .set(inner.own_code().await.expect("intern this replica's node"));
-        let node = *inner.identity.node.as_bytes();
-        let mut client = Client::new(node);
+        let me = inner.own_code().await?;
+        let stranded = !inner.authority.get() && inner.holds_rows().await?;
+        let mut client = Client::new(*inner.identity.node.as_bytes());
         client.stranded = stranded;
+        // All or nothing: a replica that forgot it is stranded would upload.
+        inner
+            .conn
+            .db_scope("become_replica", async || {
+                if stranded {
+                    inner.persist_meta("stranded", 1).await?;
+                }
+                inner.persist_meta("client", 1).await?;
+                #[cfg(feature = "e2ee-client")]
+                inner.load_sent_uploads(&client, None).await?;
+                Ok(())
+            })
+            .await?;
+        inner.me.set(me);
         self.inner.pending.replace(Some(client.pending.clone()));
         inner.client.replace(Some(client));
-        if stranded {
-            inner
-                .persist_meta("stranded", 1)
-                .await
-                .expect("persist stranded flag");
-        }
-        inner
-            .persist_meta("client", 1)
-            .await
-            .expect("persist replica flag");
+        Ok(())
     }
 
     /// Report ready work or its deadline to the host without reentering the database.
@@ -12939,7 +13868,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
     pub async fn set_remote_link_hint(&self, hint: RemoteLinkHint) {
         let _operation = self.write_operation().await;
-        self.become_replica_under_lease().await;
+        self.become_replica_under_lease()
+            .await
+            .expect("become a replica");
         let inner = self.inner.without_overlay();
         let client = inner.client().expect("client");
         let link = client.hint.get();
@@ -13047,7 +13978,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 author: author.canonical().to_owned(),
             },
         };
-        let rows = inner.written_rows(&ops, seq).await?;
+        let unapplied = relayed.as_ref().and_then(|r| r.unapplied.as_ref());
+        let rows = match unapplied {
+            Some(unapplied) => unapplied.rows.clone(),
+            None => inner.written_rows(&ops, seq).await?,
+        };
         let mut baselines = Vec::new();
         // What this replica built each row it wrote on (SPEC 4 §4.6): its
         // newest pending commit to the row, else the settled image under
@@ -13204,16 +14139,24 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         // A relayed commit is a session's, not this store's: its refusal is
         // that session's to report.
-        // Nor is a resolution the app's (`resolution_commit`).
-        let unreported = (relayed.is_none() && !resolution_commit(&ops)).then(|| writer(&ops));
+        // Nor is a resolution the app's (`runtime_commit`).
+        let unreported = (relayed.is_none() && !runtime_commit(&ops)).then(|| writer(&ops));
         // A session's commit goes up under its own id, at its own clock;
         // this store's at the stamp its writes took.
+        #[cfg(feature = "e2ee-client")]
+        let own_commit = relayed.is_none();
+        let mut unapplied = None;
+        let mut named = Vec::new();
         let (bases, id, clock) = match relayed {
-            Some(relayed) => (
-                relayed.bases,
-                tx_id(relayed.origin.0, relayed.origin.1),
-                relayed.clock,
-            ),
+            Some(relayed) => {
+                unapplied = relayed.unapplied;
+                named = relayed.named;
+                (
+                    relayed.bases,
+                    tx_id(relayed.origin.0, relayed.origin.1),
+                    relayed.clock,
+                )
+            }
             // A commit made as another writer's (a thin client's write,
             // see `Db::write_as_origin`) goes up under that writer's id.
             None => {
@@ -13226,6 +14169,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 (bases, tx_id(node, tx), inner.commit_hlc(seq))
             }
         };
+        let applied = unapplied.is_none();
         let mut wire: Result<Vec<WireOp>, Error> = ops.iter().map(to_wire).collect();
         if let Ok(wire) = &mut wire {
             for (op, base) in bases {
@@ -13239,13 +14183,43 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 })?;
                 op.bases.push(base);
             }
-            inner.commit_deltas(wire, &rows, &settled_images).await?;
+            if applied {
+                let whole = (!named.is_empty()).then(|| wire.clone());
+                inner.commit_deltas(wire, &rows, &settled_images).await?;
+                // The nodes of the version its writer named are not all here:
+                // the authority has them, under that version.
+                for (index, (whole, named)) in whole.into_iter().flatten().zip(named).enumerate() {
+                    let op = &mut wire[index];
+                    if named.is_any() && inner.lacks_nodes(op).await? {
+                        *op = whole;
+                        named.restore(op);
+                    }
+                }
+            } else {
+                for (op, named) in wire.iter_mut().zip(named) {
+                    named.restore(op);
+                }
+            }
         }
         // Each written row as this replica now holds it: the authority
         // does not echo a row it infers is exactly this, and names it
         // `as_written` instead.
-        let expected = inner.expected_rows(seq, &ops, &rows, &over).await?;
+        // A commit this store has not applied expects none: it made no image.
+        let expected = if applied {
+            Some(inner.expected_rows(seq, &ops, &rows, &over).await?)
+        } else {
+            None
+        };
         let serializable = matches!(kind, Kind::Serializable { .. });
+        // A session's commit is told of in the session's own store.
+        #[cfg(feature = "e2ee-client")]
+        if own_commit
+            && wire.is_ok()
+            && let Some(hooks) = inner.e2ee_hooks()
+        {
+            let written: Vec<RowUuid> = rows.iter().map(|(_, row, _)| *row).collect();
+            hooks.committed(id, &written);
+        }
         match wire {
             Ok(wire) => {
                 let kind = match kind {
@@ -13274,6 +14248,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 {
                     let client = &mut *inner.client_mut().expect("client");
                     client.baselines.extend(baselines);
+                    client.reseals.note(&commit);
                     client.port.queues.unsent.borrow_mut().push(commit.clone());
                     client.pending.borrow_mut().push(Pending {
                         tx: seq,
@@ -13282,7 +14257,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         serializable,
                         ops,
                         rows: rows.clone(),
-                        expected: Some(expected),
+                        expected,
+                        roots: tree_roots(&commit),
                     });
                     // A commit that orders before one already pending on a row
                 }
@@ -13317,6 +14293,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         ops: Vec::new(),
                         rows,
                         expected: None,
+                        roots: Vec::new(),
                     });
                 }
                 let _ = self.settle_locally(seq, retention).await;
@@ -13466,6 +14443,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 visible: None,
                 holds: HashMap::new(),
                 released: HashMap::new(),
+                left: HashSet::new(),
                 settled_here: false,
             };
             live.publish();
@@ -14077,7 +15055,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .pending
                 .borrow()
                 .iter()
-                .filter(|p| !resolution_commit(&p.ops))
+                .filter(|p| !runtime_commit(&p.ops))
                 .map(|p| p.tx)
                 .collect()
         };
@@ -14113,7 +15091,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .pending
                 .borrow()
                 .iter()
-                .filter(|p| !resolution_commit(&p.ops) && self::writer(&p.ops) == writer)
+                .filter(|p| !runtime_commit(&p.ops) && self::writer(&p.ops) == writer)
                 .map(|p| p.tx)
                 .collect()
         };
@@ -14735,6 +15713,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // Rows a live read held on an earlier connection and its first
         // `Holds` on this one leaves out (see `Db::client_apply`).
         let mut unheld: Vec<(u64, String, [u8; 16])> = Vec::new();
+        // The live reads the global authority answered, each with the
+        // position it asked to resume from and the rows its answer lists.
+        let mut answered_live: Vec<(u64, Option<u64>, Vec<[u8; 16]>)> = Vec::new();
         // The tables whose merge rows, inputs or annotations arrived: their
         // reads of encrypted text cells may derive what they could not
         // (E2EE §5.7).
@@ -14887,6 +15868,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 )
                             }))
                             .await?;
+                        {
+                            let client = &mut *inner.client_mut().expect("client");
+                            if client.awaits_answer() {
+                                let rows = images.iter().map(|i| (i.table.clone(), i.id));
+                                client.arrived_rows.extend(rows);
+                            }
+                        }
                         let received = (async {
                             let mut floors = Vec::new();
                             for mut image in images {
@@ -15098,6 +16086,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     } => {
                         // A read's settle speaks for that read alone.
                         let at = Pos::at(through);
+                        // Whether to ask about rows its listing leaves out: a
+                        // relay, which passes on answers too, may lack them.
+                        let ask_left = global && !inner.non_durable.get();
                         let live_watermark = {
                             let client = &mut *inner.client_mut().expect("client");
                             let resumable = client.whole.is_empty();
@@ -15145,6 +16136,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         if !live.answered(connection, global) {
                                             continue;
                                         }
+                                        if ask_left && let Some(listed) = &members {
+                                            answered_live.push((id, read.through, listed.clone()));
+                                        }
                                         if live
                                             .visible
                                             .is_none_or(|v| v.n != at.n || v.seq < at.seq)
@@ -15180,6 +16174,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         if save_after { read.watermark } else { None },
                                         asks,
                                         id,
+                                        ask_left,
                                     ));
                                 }
                             }
@@ -15353,11 +16348,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             result,
                             relayed,
                             resolution,
+                            repair,
                             refused_rows,
                         ) = {
                             let client = &mut *inner.client_mut().expect("client");
                             // From the pending commit, not what was sent: a
                             // commit refused before sending was never sent.
+                            // Nor is the refusal of a repair the app's: it is
+                            // told of its rows (E2EE §3.2).
+                            let repair = client.reseals.is_unanswered(&id);
                             let (serializable, settling_writer, resolution, refused_rows) = {
                                 let queue = client.pending.borrow();
                                 let settling = queue.get(tx);
@@ -15372,13 +16371,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 });
                                 let serializable = settling.is_some_and(|p| p.serializable);
                                 // The client runtime's resolution: its fate
-                                // is the runtime's alone (`resolution_commit`).
+                                // is the runtime's alone (`runtime_commit`).
                                 let resolution =
-                                    settling.is_some_and(|p| resolution_commit(&p.ops));
+                                    repair || settling.is_some_and(|p| runtime_commit(&p.ops));
                                 // A resolution's refusal is the runtime's,
                                 // never reported to the app: `None` here.
                                 let settling_writer = match settling {
-                                    Some(p) if resolution_commit(&p.ops) => None,
+                                    Some(_) if resolution => None,
                                     Some(p) => Some(writer(&p.ops)),
                                     None => Some(None),
                                 };
@@ -15391,6 +16390,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             };
                             client.stored.remove(&tx);
                             client.sent.settle(&id);
+                            #[cfg(feature = "e2ee-client")]
+                            {
+                                client.port.queues.settle_held(&id);
+                                if accepted {
+                                    inner.tell_accepted_inserts(client, tx);
+                                }
+                            }
                             let result = result.map_err(from_wire_error);
                             // A relayed session's refusal is that session's to
                             // report, not this store's. One whose session is gone
@@ -15402,9 +16408,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 result,
                                 relayed,
                                 resolution,
+                                repair,
                                 refused_rows,
                             )
                         };
+                        if let Some(client) = inner.client().as_deref() {
+                            client.port.queues.behind_reseal.set(false);
+                        }
+                        if result.is_err() {
+                            inner.step_over_refused_reseal(&id, tx).await?;
+                        } else if let Some(client) = inner.client_mut().as_deref_mut() {
+                            client.reseals.accepted(&id);
+                        }
                         if let Err(error) = &result {
                             let origins = inner.relayed_origins(tx)?;
                             // The keys this store's own commit rested on are
@@ -15460,12 +16475,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 if origins.is_empty() && !resolution {
                                     rejections.push(rejection(me, tx));
                                 }
-                                rejections.extend(
-                                    origins.into_iter().map(|(node, t)| rejection(node, t)),
-                                );
+                                if !repair {
+                                    rejections.extend(
+                                        origins.into_iter().map(|(node, t)| rejection(node, t)),
+                                    );
+                                }
                             }
                         }
-                        let (node, hashes) = {
+                        let (node, hashes, released) = {
                             let client = &mut *inner.client_mut().expect("client");
                             if accepted && !global {
                                 client.local_fates.insert(tx);
@@ -15477,14 +16494,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             {
                                 client.unreported_rejections.insert(tx, writer);
                             }
-                            client.pending.borrow_mut().remove(tx);
+                            let released = client.pending.borrow_mut().remove(tx);
                             client.fates.insert(tx, result);
                             if !relayed {
                                 client.pending.borrow_mut().settled_upstream += 1;
                             }
                             let node = client.node;
-                            (node, client.pushed.remove(&tx))
+                            (node, client.pushed.remove(&tx), released)
                         };
+                        // Before its record goes: a store that stops in
+                        // between still names the roots when it reopens.
+                        crate::large::release(&inner.conn, &released).await?;
                         if let Some(hashes) = hashes {
                             crate::large::mark_pushed(&inner.conn, &hashes).await?;
                         }
@@ -15630,6 +16650,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             inner.hold_encryption_stage(stages);
                         }
                     }
+                    SyncMessage::HeldUploads(_told) => {
+                        #[cfg(feature = "e2ee-client")]
+                        inner.receive_held(_told);
+                    }
                     SyncMessage::ConnectionSettled { through } => {
                         inner.learn_known(through);
                         let client = &mut *inner.client_mut().expect("client");
@@ -15643,7 +16667,6 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         if rebase {
             self.rebase(changed, None).await?;
-            self.inner.without_overlay().reconcile_unsettled().await?;
         }
         if !merge_tables.is_empty() {
             let inner = self.inner.without_overlay();
@@ -15662,8 +16685,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // replica's view of that result holds and the server's lacks lost
         // their listing (INV-SYNC-14), as rows a commit took away do. A
         // resumed opening lists its result too.
-        for (query, binding, include_deleted, view, listed, through, watermark, asks, id) in
-            answered_remotes
+        for (
+            query,
+            binding,
+            include_deleted,
+            view,
+            listed,
+            through,
+            watermark,
+            asks,
+            id,
+            ask_left,
+        ) in answered_remotes
         {
             // Carries out answer `id`: it removes nothing the answer lists.
             // `removal_source` is store-wide and held across the await
@@ -15682,6 +16715,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     &listed,
                     through,
                     asks.is_some(),
+                    ask_left,
                 )
                 .await;
             inner.removal_source.set(None);
@@ -15723,30 +16757,88 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // the support it rested on with it; nothing else would say so. A
         // row the listings above evicted is gone already, and not asked for.
         let inner = self.inner.without_overlay();
-        // Only support: the read's own result rows are the server's resume
-        // to reconcile (what left the result ships as it is now, or its
-        // eviction, and its listing judges the rest), while a supporting row
+        // The read's own result rows are the server's resume to reconcile
+        // (what left the result ships as it is now, or its eviction, and its
+        // listing judges the rest), so they are judged again only when the
+        // read was sent whole, which reports none of them. A supporting row
         // leaves the replica only through an `AccessLost` for a read that
         // still holds it, which a read that no longer does never gets.
         let mut unheld = {
-            let client = inner.client().expect("client");
-            let unheld: Vec<(String, [u8; 16])> = unheld
-                .into_iter()
-                .filter(|(id, table, _)| {
-                    let root = client.reads.get(id).and_then(|read| {
-                        inner
-                            .owner()
-                            .table(&read.query.table)
-                            .ok()
-                            .map(|root| root.stored.clone())
-                    });
-                    root.is_some_and(|root| root != *table)
-                })
-                .map(|(_, table, row)| (table, row))
-                .filter(|(table, row)| !client.holds_row(table, row))
-                .collect();
-            unheld
+            let owner = inner.owner();
+            let client = &mut *inner.client_mut().expect("client");
+            let mut support = Vec::new();
+            for (id, table, row) in unheld {
+                let Some(read) = client.reads.get_mut(&id) else {
+                    continue;
+                };
+                let root = owner.table(&read.query.table).ok();
+                match root.map(|root| root.stored == table) {
+                    // A tab never asks about them (`ask_left`).
+                    Some(true) if inner.non_durable.get() => {}
+                    Some(true) => {
+                        let live = read.live_mut().expect("a live read's holds");
+                        live.left.insert((table, row));
+                    }
+                    Some(false) => support.push((table, row)),
+                    None => {}
+                }
+            }
+            support
         };
+        for (id, since, listed) in answered_live {
+            let left = {
+                let mut client = inner.client_mut().expect("client");
+                let live = client.reads.get_mut(&id).and_then(ActiveRead::live_mut);
+                live.map(|live| std::mem::take(&mut live.left))
+            };
+            let mut left = left.unwrap_or_default();
+            let table = {
+                let client = inner.client().expect("client");
+                let query = client.reads.get(&id).map(|read| &read.query);
+                // Only its own rows and its related ones may have left.
+                let query = query.filter(|query| {
+                    let related = query.includes.len() + query.array_subqueries.len();
+                    !left.is_empty() || related + query.joins.len() > 0
+                });
+                query.and_then(|query| {
+                    let owner = inner.owner();
+                    let table = owner.table(&query.table).ok()?;
+                    Some(table.stored.clone())
+                })
+            };
+            let Some(table) = table else {
+                continue;
+            };
+            if inner.sent_whole(id, &table, since, &listed).await? {
+                // Nor does it say which related rows left: this store tells
+                // which it still shows, whatever this process held before.
+                // Asking about one forgets the read's resume point, which
+                // may count it as held.
+                let mut related = self.related_rows(id).await?;
+                let mut client = inner.client_mut().expect("client");
+                related.retain(|(table, row)| !client.holds_row(table, row));
+                if let Some(live) = client.reads.get_mut(&id).and_then(ActiveRead::live_mut) {
+                    for (table, row) in &related {
+                        let released = live.released.entry(table.clone()).or_default();
+                        released.insert(*row);
+                    }
+                }
+                drop(client);
+                left.extend(related);
+                // A row a pending write touches waits for that write's fate.
+                unheld.extend(left.into_iter().filter(|(table, row)| {
+                    let row = (table.clone(), RowUuid::from_bytes(*row), Vec::new());
+                    !inner.pending_on_row(&row)
+                }));
+            }
+        }
+        {
+            let client = &mut *inner.client_mut().expect("client");
+            unheld.retain(|(table, row)| !client.holds_row(table, row));
+            if !client.awaits_answer() {
+                client.arrived_rows.clear();
+            }
+        }
         unheld.sort();
         unheld.dedup();
         for (table, row) in unheld {
@@ -15776,6 +16868,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
 
     async fn client_send(&self) -> Result<(), Error> {
         let inner = self.inner.without_overlay();
+        #[cfg(feature = "e2ee-client")]
+        inner.look_again_if_due();
         let had_batch = inner
             .client()
             .is_some_and(|client| client.port.queues.owes());
@@ -15845,25 +16939,61 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             let client = inner.client().expect("client");
             !client.catalogued && !client.port.queues.unsent.borrow().is_empty()
         };
-        let hold = awaiting_catalogue && inner.namespace().await?.is_some();
+        let keeps = {
+            let client = inner.client().expect("client");
+            let features = client
+                .port
+                .transport
+                .borrow()
+                .as_ref()
+                .map_or(crate::wire::FEATURE_NONE, |transport| {
+                    transport.borrow().features()
+                });
+            inner.keeps_unsent(&client, features)
+        };
+        let hold = keeps || awaiting_catalogue && inner.namespace().await?.is_some();
         let mut commits = if hold {
             Vec::new()
         } else {
             inner.client().expect("client").port.queues.unsent.take()
         };
+        #[cfg(feature = "e2ee-client")]
+        if !commits.is_empty()
+            && let Err(error) = inner.hold_uploads(&mut commits).await
+        {
+            let client = inner.client().expect("client");
+            client.port.queues.put_back(commits, out, reads);
+            return Err(error);
+        }
+        #[cfg(feature = "e2ee-client")]
+        out.extend(inner.answer_relay());
         // Each commit's large-value nodes go ahead of it. A commit whose
-        // nodes must be fetched first waits, and so do those after it.
+        // nodes must be fetched first waits, and so do those after it. One
+        // made over an unanswered repair waits likewise, in the store that
+        // uploads to the authority (see `sync_reseal.rs`).
         let mut pushes = Vec::with_capacity(commits.len());
+        let mut behind_reseal = false;
         for commit in &commits {
-            match inner.pushes_for(commit).await? {
-                Some(push) => pushes.push(push),
-                None => break,
+            behind_reseal =
+                !inner.non_durable.get() && inner.client().expect("client").reseals.holds(commit);
+            if behind_reseal {
+                break;
+            }
+            match inner.pushes_for(commit).await {
+                Ok(Some(push)) => pushes.push(push),
+                Ok(None) => break,
+                Err(error) => {
+                    let client = inner.client().expect("client");
+                    client.port.queues.put_back(commits, out, reads);
+                    return Err(error);
+                }
             }
         }
         let waiting = commits.split_off(pushes.len());
         let trusted = inner.identity.author == AuthorSubject::SYSTEM;
         let mut client_guard = inner.client_mut().expect("client");
         let client = &mut *client_guard;
+        client.port.queues.behind_reseal.set(behind_reseal);
         if !hold {
             client.port.queues.unsent.replace(waiting);
         }
@@ -15995,6 +17125,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             out.extend(batches);
             out.push(commit);
         }
+        #[cfg(feature = "e2ee-client")]
+        out.extend(client.discards_to_send());
         if hold {
             // Reads stay behind the commits they follow (INV-SYNC-49).
             client.port.queues.outbox.borrow_mut().splice(0..0, reads);
@@ -16241,7 +17373,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 };
                                 let at = image.at;
                                 inner.drop_row(table, *row, key, at, false).await?;
-                                inner.apply(&prepared, tx, retention).await.map(drop)
+                                inner.apply(&prepared, tx, retention).await?;
+                                // Theirs stays beneath as history, as under an
+                                // update: `baselines` does not outlive a restart,
+                                // and the server does not ship it again.
+                                inner.put_image(image, true).await
                             }
                             other => other.map(drop),
                         }?;
@@ -16354,41 +17490,6 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 remote.refuse_link(error.clone());
             }
         }
-    }
-
-    /// After uploads settled: rows sessions were shipped at an unsettled
-    /// version that is no longer current here ship again as they are now,
-    /// accepted or evicted (see [`Session::unsettled`]).
-    async fn reconcile_unsettled(&self) -> Result<(), Error> {
-        let count = self.sessions.borrow().len();
-        for index in 0..count {
-            if !self.sessions.borrow()[index].open
-                || self.sessions.borrow()[index].unsettled.is_empty()
-            {
-                continue;
-            }
-            let rows = std::mem::take(&mut self.sessions.borrow_mut()[index].unsettled);
-            let mut still = BTreeMap::new();
-            let mut moved = Vec::new();
-            for ((table, row, key), shipped) in rows {
-                let current = self
-                    .current_image(&table, row, &key)
-                    .await?
-                    .map(|image| image.at)
-                    .filter(|at| !at.accepted());
-                if current != Some(shipped) {
-                    moved.push((table.clone(), row, key.clone()));
-                }
-                // Shipped again below while still unsettled: tracked anew.
-                if let Some(current) = current {
-                    still.insert((table, row, key), current);
-                }
-            }
-            let session = &mut self.sessions.borrow_mut()[index];
-            session.unsettled = still;
-            session.touched.extend(moved);
-        }
-        Ok(())
     }
 
     /// Drop the upstream link: reads stop waiting, writes queue.
@@ -16619,9 +17720,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 continue;
             }
             // An answer whose left-out rows are owed whole is served once
-            // they arrived.
-            let answered = matches!(client.answers.get(&fetch.upstream), Some(Some(_)))
-                && !client.owes(fetch.upstream);
+            // they arrived. One that covers a commit of the session whose
+            // fate is still held (see [`HeldFate`]) goes with that fate:
+            // told first, the session would leave its own write out of a
+            // Remote read as still pending.
+            let answered = match client.answers.get(&fetch.upstream) {
+                Some(Some(Ok((through, ..)))) => !client
+                    .held_fates
+                    .iter()
+                    .any(|held| held.session == index && held.at <= through.seq),
+                Some(Some(Err(_))) => true,
+                _ => false,
+            } && !client.owes(fetch.upstream);
             let given_up =
                 !fetch.strict && (!can_wait || fetch.until.is_some_and(|until| now >= until));
             if fetch.session != index || !answered && !given_up {
@@ -17027,6 +18137,106 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         })
     }
 
+    /// Whether this store was opened without tables: by a host that uploads
+    /// or wipes what it holds and doesn't know its app's schema.
+    fn opened_without_tables(&self) -> bool {
+        self.owner().jazz.tables.is_empty()
+    }
+
+    /// The versions this store holds besides its own, in admission order.
+    fn other_versions(&self) -> Vec<crate::ids::SchemaVersionId> {
+        let own = self.owner_version.get();
+        self.names()
+            .in_order()
+            .into_iter()
+            .map(|(version, _)| version)
+            .filter(|version| *version != own)
+            .collect()
+    }
+
+    /// The schema version this store joins its upstream under: its own. No
+    /// server deployed the version of a store opened without tables, and it
+    /// writes nothing under it: it joins under the one its newest unsent
+    /// commit was made under, which the server then reads it by, or under
+    /// the latest it holds where none is recorded.
+    fn joined_version(&self) -> crate::ids::SchemaVersionId {
+        let own = self.owner_version.get();
+        if !self.opened_without_tables() {
+            return own;
+        }
+        let held = self.other_versions();
+        self.client()
+            .and_then(|client| {
+                let newest = client.pending.borrow().iter().map(|p| p.tx).max()?;
+                Self::version_written(&client.pending_versions.entries, newest)
+            })
+            .filter(|version| held.contains(version))
+            .or(held.last().copied())
+            .unwrap_or(own)
+    }
+
+    /// Whether this link's server would misread a number that a pending
+    /// commit of a store opened without tables updates (see
+    /// [`Store::misread_pending`]), or can't tell how to read it.
+    fn misreads_unsent(&self, client: &Client) -> bool {
+        let Some(joined) = client.joined else {
+            return true;
+        };
+        let Some(read_by) = self.governed(joined) else {
+            return client.pending.borrow().iter().next().is_some();
+        };
+        let versions = &client.pending_versions.entries;
+        client.pending.borrow().iter().any(|pending| {
+            self.misread_pending(versions, pending.tx, &pending.ops, joined, &read_by)
+                .is_some()
+                || self.updates_unread_number(&pending.ops, &read_by)
+        })
+    }
+
+    /// Whether an encrypted app made a pending commit of this store, opened
+    /// without tables: only encryption hooks can tell whether such a commit
+    /// must wait for its key, and they need the app's tables. A version keeps
+    /// Jazz's system tables once an earlier one added them. Where no version
+    /// is recorded for a commit, any held one may have made it.
+    fn unsent_of_encrypted_app(&self, client: &Client) -> bool {
+        let names = self.names();
+        let encrypted: Vec<_> = names
+            .in_order()
+            .into_iter()
+            .filter(|(_, names)| {
+                let mut tables = names.tables.keys();
+                tables.any(|table| jazz_model::schema::is_system_table(table))
+            })
+            .map(|(version, _)| version)
+            .collect();
+        let versions = &client.pending_versions.entries;
+        !encrypted.is_empty()
+            && client.pending.borrow().iter().any(|pending| {
+                Self::version_written(versions, pending.tx)
+                    .is_none_or(|version| encrypted.contains(&version))
+            })
+    }
+
+    /// Whether this store, opened without tables, keeps its unsent commits
+    /// for now. A commit doesn't tell its server which version wrote it, and one of a
+    /// version the server lacks would be refused for good (INV-SYNC-52): all
+    /// wait until this link's server has confirmed every version held here.
+    /// They wait likewise on a link that can't merge encrypted text, as no
+    /// schema says here which columns are encrypted, while its server would
+    /// misread one of them, and for good if an encrypted app made one.
+    fn keeps_unsent(&self, client: &Client, features: crate::wire::WireFeatures) -> bool {
+        self.opened_without_tables()
+            && (!client.catalogued
+                || client.unadmitted
+                || features & crate::wire::FEATURE_ENCRYPTED_TEXT_MERGE == 0
+                || self
+                    .other_versions()
+                    .iter()
+                    .any(|version| !self.names().confirmed(version))
+                || self.unsent_of_encrypted_app(client)
+                || self.misreads_unsent(client))
+    }
+
     /// Whether this store admitted schema `version`.
     fn deployed(&self, version: crate::ids::SchemaVersionId) -> bool {
         version == self.owner_version.get() || self.admitted().iter().any(|(id, _)| *id == version)
@@ -17384,6 +18594,81 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 .push(SyncMessage::ResendWhole { rows: asked });
         }
         Ok(())
+    }
+
+    /// Ask for the rows of `table` an answer listed that this store lacks on
+    /// every branch of `keys`, though the upstream counts them as held: one
+    /// was lost here. With `any`, a copy on another branch will do, unless
+    /// deleted. The upstream ships each as it is, or its eviction. Not one a
+    /// pending write touches, and each once per connection.
+    async fn ask_lacking(
+        &self,
+        table: &str,
+        keys: &[Vec<u8>],
+        any: bool,
+        rows: impl Iterator<Item = &[u8; 16]>,
+    ) -> Result<(), Error> {
+        let mut lacking = Vec::new();
+        for id in rows {
+            let row = (table.to_owned(), RowUuid::from_bytes(*id), Vec::new());
+            if keys.is_empty() || self.pending_on_row(&row) {
+                continue;
+            }
+            let held = self
+                .images_where(table, false, "id = ?1", &[&id.to_vec()])
+                .await?;
+            let holds = |image: &Image| any && !image.deleted || keys.contains(&image.key);
+            if !held.iter().any(holds) {
+                lacking.extend(keys.iter().map(|key| (table.to_owned(), *id, key.clone())));
+            }
+        }
+        if !lacking.is_empty() {
+            let client = &mut *self.client_mut().expect("client");
+            if client.lacked.0 != client.connection {
+                client.lacked = (client.connection, HashSet::new());
+            }
+            let asked = &mut client.lacked.1;
+            lacking.retain(|row| !client.whole.contains_key(row) && asked.insert(row.clone()));
+        }
+        self.ask_whole_all(&lacking).await
+    }
+
+    /// Whether the answer to live read `id`, listing `listed` of `table`,
+    /// was sent whole though the read asked to resume from `since`. A resumed
+    /// answer leaves out the rows unchanged since then: one that this
+    /// connection didn't send, and that no other live read holds, tells.
+    async fn sent_whole(
+        &self,
+        id: u64,
+        table: &str,
+        since: Option<u64>,
+        listed: &[[u8; 16]],
+    ) -> Result<bool, Error> {
+        let Some(since) = since else {
+            return Ok(true);
+        };
+        for row in listed {
+            let sent = {
+                let client = self.client().expect("client");
+                client.arrived_rows.contains(&(table.to_owned(), *row))
+                    || client.reads.iter().any(|(other, read)| {
+                        let holds = read.live().and_then(|live| live.holds.get(table));
+                        *other != id && holds.is_some_and(|rows| rows.contains(row))
+                    })
+            };
+            if sent {
+                continue;
+            }
+            let row = row.to_vec();
+            let images = self.images_where(table, false, "id = ?1", &[&row]).await?;
+            if images
+                .iter()
+                .any(|image| image.at.accepted() && image.at.seq <= since)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn ask_whole(&self, (table, id, key): WholeRow, seq: u64) -> Result<(), Error> {
@@ -17883,6 +19168,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Some(transport.features() & crate::wire::FEATURE_ENCRYPTION_STAGE != 0)
     }
 
+    /// The digest of who and what this replica's upstream connection is
+    /// checked under: its identity, its pinned permissions bundle and its
+    /// claims. It changes when the connection comes back under other
+    /// permissions. `None` until the connection's `Welcome` arrived, from an
+    /// upstream that names none, and with no upstream. A relay names its own,
+    /// which does not change with the authority's permissions.
+    pub fn upstream_context(&self) -> Option<[u8; 32]> {
+        self.inner.without_overlay().client()?.context?
+    }
+
     /// Counts the changes of [`Db::encryption_stage`], from 0, so a caller
     /// notices one by comparing without subscribing.
     pub fn encryption_stage_version(&self) -> u64 {
@@ -17936,6 +19231,17 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         self.inner.closed.borrow_mut().get_or_insert_with(Vec::new);
     }
 
+    /// Once any admitted version uses a null default, every subscriber must
+    /// understand it, even after the app goes back to an optional version.
+    pub fn requires_null_defaults(&self) -> bool {
+        !self
+            .inner
+            .without_overlay()
+            .names()
+            .null_defaults()
+            .is_empty()
+    }
+
     /// Serve one session's inbound messages for this tick.
     async fn serve_session(&self, index: usize) -> Result<(), Error> {
         let (inbound, failed): (Vec<SyncMessage>, bool) = {
@@ -17954,9 +19260,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 return Ok(());
             };
             let mut transport = transport.transport.borrow_mut();
+            // A relay may have learned a new version since this link opened.
+            // Check before taking writes or sending even a partial answer.
+            if transport.features() & crate::wire::FEATURE_NULL_DEFAULTS == 0
+                && self.requires_null_defaults()
+            {
+                return Err(Error::new(
+                    ErrorCode::Protocol,
+                    crate::wire::NULL_DEFAULTS_REQUIRED,
+                ));
+            }
             if let Err(TransportError::Failed(error)) = transport.flush() {
                 return Err(Error::new(ErrorCode::Protocol, error));
             }
+            session.held_for_base = false;
             let mut inbound = std::mem::take(&mut session.backlog);
             inbound.extend(
                 std::iter::from_fn(|| transport.try_recv())
@@ -17990,6 +19307,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 &view,
                 &listed,
                 through,
+                false,
                 false,
             )
             .await?;
@@ -18046,6 +19364,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     .commit_waits(crate::db::shard::CommitRef::from(id), ops)
                     .await?
             {
+                self.note_held(&mut barrier, &message);
+                held.push_back(message);
+                continue;
+            }
+            if let SyncMessage::Commit { id, ops, .. } = &message
+                && self.waits_for_base(index, *id, ops).await?
+            {
+                self.inner.without_overlay().sessions.borrow_mut()[index].held_for_base = true;
                 self.note_held(&mut barrier, &message);
                 held.push_back(message);
                 continue;
@@ -18193,6 +19519,64 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         Ok(())
     }
 
+    /// Tick again where a commit held for its base (see `waits_for_base`)
+    /// got it from a session served after its own.
+    async fn wake_answered_waits(&self, sessions: usize) -> Result<(), Error> {
+        let inner = self.inner.without_overlay();
+        for index in 0..sessions {
+            let held = {
+                let session = &inner.sessions.borrow()[index];
+                let commit = session.backlog.iter().find_map(|message| match message {
+                    SyncMessage::Commit { id, ops, .. } => Some((*id, ops.clone())),
+                    _ => None,
+                });
+                commit.filter(|_| session.held_for_base)
+            };
+            if let Some((id, ops)) = held
+                && !self.waits_for_base(index, id, &ops).await?
+            {
+                // Once: what else may hold the commit wakes for itself.
+                inner.sessions.borrow_mut()[index].held_for_base = false;
+                inner.wakes.wake_now();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a commit of session `index`, with this `id`, waits: this
+    /// relay has not received the commit it was built on. Another session may
+    /// still send its own again (its tab outlived this relay's store, or has
+    /// yet to reconnect). The session's own never comes again, but the
+    /// upstream may have it, and this relay leaves it to an upstream only once
+    /// it has its catalogue. Bounded by [`BASE_WAIT`]; then the upstream
+    /// decides it, or this relay refuses it (see `left_to_upstream`).
+    async fn waits_for_base(&self, index: usize, id: TxId, ops: &[WireOp]) -> Result<bool, Error> {
+        if !self.is_client() {
+            return Ok(false);
+        }
+        let inner = self.inner.without_overlay();
+        let sender = (*id.node.as_bytes(), id.time.0);
+        // Only a commit this relay may leave to its upstream.
+        let own_waits = !inner.knows_deployed()
+            && inner.sessions.borrow()[index].identity == inner.identity.author
+            && !inner.client().is_some_and(|client| client.no_server());
+        for base in ops.iter().flat_map(|op| &op.bases) {
+            let Some((writer, tx)) = inner.session_commit(sender, base) else {
+                continue;
+            };
+            if writer == sender.0 && !own_waits || inner.received_commit(writer, tx).await? {
+                continue;
+            }
+            let until = *(inner.sessions.borrow_mut()[index].base_waits.entry(writer))
+                .or_insert_with(|| Instant::now() + inner.base_wait.get());
+            if Instant::now() < until {
+                inner.wakes.wake_at(until);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `message` may be served ahead of what session `index` has
     /// held: an unsubscribe of a read not itself held, an advice request
     /// (advisory, it changes nothing), or a read that depends on no table
@@ -18311,7 +19695,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         if sessions == 0 {
             return Ok(());
         }
-        crate::large::expire_receipts(&self.inner.without_overlay().conn, now_ms()).await?;
+        self.inner
+            .without_overlay()
+            .expire_receipts(now_ms())
+            .await?;
         self.inner
             .without_overlay()
             .retry_store_failed_pulls_when_due();
@@ -18328,6 +19715,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 }
             }
         }
+        self.wake_answered_waits(sessions).await?;
         self.notify().await;
         let inner = self.inner.without_overlay();
         // From here the tick ships to its sessions: what one session's
@@ -18369,6 +19757,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             composite_sets.insert(table, sets);
         }
         let mut written_keys: Vec<((String, RowUuid, Vec<u8>), Vec<u64>)> = Vec::new();
+        // Where each written row is now, for the sessions that may hold an
+        // unsettled version of it.
+        let mut now_at: Vec<Option<Pos>> = Vec::new();
         // Gathered before anything is fanned out: if that fails, the rows
         // go back for the next tick rather than being lost to every
         // session.
@@ -18379,10 +19770,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     "id".to_owned(),
                     watch_key(&Sql::Blob(row.0.as_bytes().to_vec())),
                 ))];
-                if let Some(image) = inner.current_image(table, *row, key).await? {
+                let image = inner.current_image(table, *row, key).await?;
+                if let Some(image) = &image {
                     let sets = &composite_sets[table.as_str()];
-                    keys.extend(inner.image_watch_keys(table, *row, &image, sets).await?);
+                    keys.extend(inner.image_watch_keys(table, *row, image, sets).await?);
                 }
+                now_at.push(image.map(|image| image.at));
                 written_keys.push(((table.clone(), *row, key.clone()), keys));
             }
             Ok::<(), Error>(())
@@ -18395,6 +19788,15 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             return Err(error);
         }
         drop(composite_sets);
+        for session in inner.sessions.borrow_mut().iter_mut() {
+            if !session.open || session.unsettled.is_empty() {
+                continue;
+            }
+            for ((row, _), now) in written_keys.iter().zip(&now_at) {
+                session.reconcile_unsettled(row, *now);
+            }
+        }
+        drop(now_at);
         let written_tables: BTreeSet<&str> = written_keys
             .iter()
             .map(|((table, ..), _)| table.as_str())
@@ -18554,6 +19956,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     && inner.sessions.borrow()[index].idle()
                     && !inner.sessions.borrow()[index].catalogue_owed
                     && self.stage_owed(index).is_none()
+                    && !self.held_owed(index)
                     && !(relaying && inner.owes_positions(index, through))
                     && !written_keys.iter().any(|(_, keys)| {
                         keys.iter()
@@ -19813,6 +21216,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner.sessions.borrow_mut()[index].stage_told = Some(version);
                     out.push(SyncMessage::EncryptionStage(stages));
                 }
+                if self.held_owed(index) {
+                    out.extend(self.tell_held(index).await?);
+                }
                 // Encrypted text merges (SPEC 8 §8.3, §8.4): annotations and
                 // merge rows with the rows, and with each accepted fate its
                 // commit's marks and eager inputs. A relay ships a cell it
@@ -20177,6 +21583,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 for message in &mut out {
                     if let SyncMessage::Rows { images, .. } = message {
                         inner.mark_written(images).await?;
+                        // The watch may end before the version settles.
+                        inner.sessions.borrow_mut()[index].note_unsettled(images);
                     }
                 }
                 // Chunked cells go as deltas over the version of their row the
@@ -20542,6 +21950,42 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         (inner.publishes_catalogue() || self.upstream_sends_encryption_stage() == Some(false))
             .then(|| crate::protocol::EncryptionStage::Accept.into())
+    }
+
+    /// Whether session `index` is owed word of the sealed commits this relay
+    /// holds (E2EE §5.4).
+    fn held_owed(&self, _index: usize) -> bool {
+        #[cfg(feature = "e2ee-client")]
+        {
+            let inner = self.inner.without_overlay();
+            inner.asks_replicas() && inner.held_owed(_index, self.session_features(_index))
+        }
+        #[cfg(not(feature = "e2ee-client"))]
+        false
+    }
+
+    /// That word.
+    async fn tell_held(&self, _index: usize) -> Result<Vec<SyncMessage>, Error> {
+        #[cfg(feature = "e2ee-client")]
+        {
+            let inner = self.inner.without_overlay();
+            if self.answers_uploads(_index) {
+                return inner.tell_held(_index).await;
+            }
+            let sessions = inner.sessions.borrow().len();
+            if !(0..sessions).any(|index| self.answers_uploads(index)) {
+                inner.send_unasked();
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Whether session `index` is a replica that says what becomes of the
+    /// sealed commits it is told of.
+    #[cfg(feature = "e2ee-client")]
+    fn answers_uploads(&self, index: usize) -> bool {
+        self.inner.without_overlay().sessions.borrow()[index].open
+            && self.session_features(index) & crate::wire::FEATURE_HOLDS_UPLOADS != 0
     }
 
     /// The optional wire features session `index`'s link negotiated.
@@ -21611,11 +23055,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 if at.is_none() {
                     session.note_served(through, served);
                 }
-                session.unsettled.extend(images.iter().filter_map(|image| {
-                    let row = RowUuid::from_bytes(image.id);
-                    let key = (image.table.clone(), row, image.key.clone());
-                    (!image.at.accepted()).then_some((key, image.at))
-                }));
+                session.note_unsettled(&images);
                 session.outbox.extend(lost);
                 session.outbox.extend(hidden);
                 // Ahead of the rows: the replica files them as history.
@@ -21631,6 +23071,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     global,
                 });
             }
+            SyncMessage::SettleUpload(_said) => {
+                #[cfg(feature = "e2ee-client")]
+                self.inner.without_overlay().replica_says(index, _said);
+            }
             SyncMessage::Commit {
                 id,
                 clock,
@@ -21638,6 +23082,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 ops,
                 acting,
             } => {
+                #[cfg(feature = "e2ee-client")]
+                if !self.answers_uploads(index) {
+                    self.inner.without_overlay().relayed_unasked(id);
+                }
+                let (mut kind, mut ops) = (kind, ops);
+                // Its tab made it before it was told of a refused repair.
+                self.inner
+                    .without_overlay()
+                    .step_over_refused(&id, &mut kind, &mut ops)
+                    .await?;
                 let (node, tx) = (*id.node.as_bytes(), id.time.0);
                 // A commit keeps its writer's id at every hop: a link may
                 // send one only as a node its identity writes as. A
@@ -21687,6 +23141,12 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     known => known,
                 };
                 let resent = known.is_some();
+                // A relay may refuse a repair itself, for what is beneath it.
+                let beneath = self
+                    .inner
+                    .without_overlay()
+                    .client()
+                    .and_then(|_| reseal::beneath(&id, &kind, &ops));
                 // A cross-shard part that already landed holds nothing (its
                 // gateway may hold it again for the resend).
                 if resent {
@@ -21776,15 +23236,40 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     .check_acts_pinned(index, policy, who.clone())
                                     .await
                                     .map_err(|error| (error, Vec::new()))?;
-                                let (ops, mut roots) = db
-                                    .resolve_deltas(policy, ops)
+                                // Only a session of this relay's own identity,
+                                // whose upload the authority checks as that
+                                // same identity. For any other, a row it lacks
+                                // or has already refuses the commit here.
+                                let applied = !self.is_client()
+                                    || identity != self.inner.identity.author
+                                    || (async {
+                                        let inner = self.inner.without_overlay();
+                                        let schema = db.operation_schema();
+                                        Ok(!inner.lacks_bases(&schema, &ops).await?
+                                            && !inner.builds_on_unknown((node, tx), &ops).await?
+                                            && !inner.may_have_landed(&ops, clock).await?)
+                                    })
                                     .await
                                     .map_err(|error| (error, Vec::new()))?;
-                                roots.extend(
-                                    db.proof_roots(policy, &ops)
+                                let named = if self.is_client() {
+                                    Named::of(&ops)
+                                } else {
+                                    Vec::new()
+                                };
+                                let (ops, roots) = if applied {
+                                    let (ops, mut roots) = db
+                                        .resolve_deltas(policy, ops)
                                         .await
-                                        .map_err(|error| (error, Vec::new()))?,
-                                );
+                                        .map_err(|error| (error, Vec::new()))?;
+                                    roots.extend(
+                                        db.proof_roots(policy, &ops)
+                                            .await
+                                            .map_err(|error| (error, Vec::new()))?,
+                                    );
+                                    (ops, roots)
+                                } else {
+                                    (ops, BTreeSet::new())
+                                };
                                 let possession = crate::large::Possession {
                                     author: receipt_author(&identity),
                                     checked: policy.is_some(),
@@ -21803,6 +23288,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                         possession,
                                         &retention,
                                         false,
+                                        applied,
+                                        named,
                                     )
                                     .await
                                 })
@@ -21831,6 +23318,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     ..error
                                 };
                                 let result = Err(wire_error(&error));
+                                // Before its fate: a store closed in between
+                                // decides it again.
+                                if let Some(beneath) = beneath {
+                                    inner.note_refused_reseal(id, beneath).await?;
+                                }
                                 inner.record_fate(node, tx, &result).await?;
                                 inner.record_settled(node, tx, None).await?;
                                 // A refusal is no history's record: a thin
@@ -21920,13 +23412,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     });
                 if let Some(local) = upload {
                     let client = &mut *inner.client_mut().expect("client");
-                    client
-                        .pending
-                        .borrow_mut()
+                    let mut pending = client.pending.borrow_mut();
+                    // The rows it writes, as the upload names them: one this
+                    // relay has not applied left no version here to name, and
+                    // of one whose newer unsettled version was here first,
+                    // nothing else tells the writer what its write made.
+                    let rows = pending.get(local).map_or(rows, |p| p.rows.clone());
+                    pending
                         .relayed_fates
                         .entry(local)
                         .or_default()
                         .push((index, id, rows));
+                    drop(pending);
                     inner.push_durability_ack(index, SyncMessage::Stored { id });
                 } else {
                     // A replica's own last word (it has no server) orders
@@ -22464,6 +23961,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 possession,
                 &retention,
                 true,
+                true,
+                Vec::new(),
             )
             .await
         })
@@ -22473,7 +23972,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     /// Applies an uploaded commit, or with `trial` only checks it: it
-    /// applies and every check runs, then nothing of it is kept.
+    /// applies and every check runs, then nothing of it is kept. A relay
+    /// that lacks what the commit was built on stores and uploads it without
+    /// applying it (`applied` false, see [`Unapplied`]).
     #[allow(clippy::too_many_arguments)]
     async fn authorize_commit(
         &self,
@@ -22486,6 +23987,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         possession: crate::large::Possession,
         retention: &BTreeSet<String>,
         trial: bool,
+        applied: bool,
+        named: Vec<Named>,
     ) -> Result<(Vec<RowKey>, Vec<Echoable>), (Error, Vec<RowKey>)> {
         let active_schema = self.operation_schema();
         // A clock past what this store counts (its own plus the offset
@@ -22500,6 +24003,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .flat_map(|(index, op)| op.bases.iter().map(move |base| (index, base.clone())))
             .collect();
         let probes = crate::db::row_history::BaseProbe::of(&ops);
+        let unapplied = if applied {
+            None
+        } else {
+            let rows =
+                (self.inner.without_overlay().named_rows(&ops)).map_err(|e| (e, Vec::new()))?;
+            Some(Unapplied { rows })
+        };
         let ops: Vec<StagedOp> = match ops.into_iter().map(from_wire).collect::<Result<_, _>>() {
             Ok(ops) => ops,
             Err(error) => return Err((error, Vec::new())),
@@ -22716,10 +24226,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 // Where the bases landed in this relay's own history, for
                 // the echo inference alone (see `Echoable`).
                 (async {
-                    let landed = inner.relay_landed(id, &prepared, &bases).await?;
+                    let landed = inner.relay_landed(id, &prepared, &bases, applied).await?;
                     {
                         inner
-                            .relay_bases(id, &prepared, bases)
+                            .relay_bases(id, &prepared, bases, applied)
                             .await
                             .map(|bases| (bases, HashMap::new(), landed))
                     }
@@ -22835,6 +24345,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         // written row was built on (INV-TX-20), checked where it lands.
         let serializable = matches!(kind, WireKind::Serializable { .. });
         let mut merged = HashSet::new();
+        let mut copies = Vec::new();
         let landed_unit = conn
             .db_scope_then("upload", async || {
                 let inner = self.inner.without_overlay();
@@ -22857,8 +24368,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     inner
                         .check_inherited_merge_bases(&inherit_policies, identity)
                         .await?;
-                    for op in &prepared {
-                        let applied = inner
+                    if !relay {
+                        copies = inner.copies_over_edits().await?;
+                    }
+                    for op in prepared.iter().filter(|_| applied) {
+                        let written = inner
                             .apply_as(op, who.clone(), seq, None, Some(retention))
                             .await;
                         // What the write's text merges derived (a spliced
@@ -22867,7 +24381,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         // over the same tree would store those nodes again,
                         // and every later bind would scan them.
                         inner.clear_derived();
-                        applied?;
+                        written?;
                     }
                     // Encrypted text cells whose merge decision said
                     // "merge" get their marks with the writes (E2EE §5.7).
@@ -22948,6 +24462,8 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 origin: id,
                                 clock,
                                 bases,
+                                named,
+                                unapplied,
                             }),
                             None,
                             Some(retention),
@@ -22958,7 +24474,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                     if !relay {
                         let inner = self.inner.without_overlay();
                         inner
-                            .record_bases(&prepared, &by_row, &built, seq, &rows)
+                            .record_bases(&prepared, &by_row, (&built, &copies), seq, &rows)
                             .await?;
                         inner.record_as_sent(seq, id.0, &built, &rows).await?;
                     }
@@ -23222,8 +24738,11 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .is_some_and(|mut client| std::mem::take(&mut client.relay_ready));
         if ready {
             self.server_tick().await?;
-            // Chunks a relayed read found missing go upstream now.
-            if self.owes_chunk_requests() {
+            // Chunks a relayed read found missing go upstream now, and a
+            // commit that waited for the catalogue (see `waits_for_base`).
+            let inner = self.inner.without_overlay();
+            let owes = inner.client().is_some_and(|c| c.port.queues.owes());
+            if owes || self.owes_chunk_requests() {
                 self.client_send().await?;
             }
         }
@@ -24412,6 +25931,27 @@ fn versions_filter(count: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// How the catalogue carries null defaults (`catalogue-null-default-v1`).
+    /// Released once written; never changed.
+    #[test]
+    fn null_default_catalogue_cells_are_pinned() {
+        let default = crate::null_defaults::NullDefault {
+            table: "t".into(),
+            column: "n".into(),
+            since: crate::ids::SchemaVersionId::from_bytes([7; 16]),
+            default: crate::values::Sql::Integer(3),
+        };
+        let cell = super::CatalogueCell::null_default(&default);
+        let bytes = postcard::to_allocvec(&cell).unwrap();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "0174016e07070707070707070707070707070707010d246e756c6c2d64656661756c740106"
+        );
+        let read: super::CatalogueCell = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(read.as_null_default().unwrap(), Some(default));
+    }
+
     /// Alice's read may reach its deadline before the host arms it. Test
     /// the scheduler directly to reproduce the boundary without sleeping.
     #[test]
@@ -25116,6 +26656,7 @@ mod tests {
             visible: None,
             holds: HashMap::new(),
             released: HashMap::new(),
+            left: HashSet::new(),
             settled_here: false,
         };
         live.publish();

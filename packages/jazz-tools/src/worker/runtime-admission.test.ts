@@ -104,6 +104,19 @@ describe("compareBuildLineage", () => {
     expect(compareBuildLineage(lineage("v1"), lineage("v1", "v2", "v3"))).toBe("newer");
   });
 
+  it("orders a build that went back to an earlier version after the one it went back from", () => {
+    const at = (current: string, ...history: string[]) => ({
+      ...lineage(...history, current),
+      migrations: [
+        { fromHash: "v1", toHash: "v2", forward: [] },
+        { fromHash: "v2", toHash: "v3", forward: [] },
+      ],
+    });
+    expect(compareBuildLineage(at("v3", "v1", "v2"), at("v1", "v2", "v3"))).toBe("newer");
+    expect(compareBuildLineage(at("v1", "v2", "v3"), at("v2", "v1", "v3"))).toBe("older");
+    expect(compareBuildLineage(at("v1", "v2", "v3"), at("v1", "v3", "v2"))).toBe("unknown");
+  });
+
   it("can't order builds of the same history, unrelated histories, or a build that ships none", () => {
     expect(compareBuildLineage(lineage("v1", "v2"), lineage("v1", "v2"))).toBe("unknown");
     // A rollback, or a preview build of another branch.

@@ -561,6 +561,27 @@ describe("the lifecycle, scenario by scenario", () => {
       identity: alice.identity,
     });
   });
+
+  it("says writes may be lost when it wipes a store that couldn't be opened", async () => {
+    const lifecycle = replicaLifecycle({
+      registry: REGISTRY,
+      ledger: replicaLedger(REGISTRY),
+      locks: new LockManager().view("A"),
+      heldHere: () => false,
+      deleteStore: async () => "deleted",
+      backendUser: async () => null,
+      deviceKeyKept: async () => false,
+    });
+    replicaLedger(REGISTRY).record({
+      account: alice.id,
+      kind: "backend",
+      identity: alice.identity,
+    });
+    expect(await lifecycle.signedOut(alice.id, "unknown")).toBe("wiped");
+    expect(vi.mocked(console.warn).mock.calls).toEqual([
+      [expect.stringMatching(/couldn't read it first.*may have been lost/)],
+    ]);
+  });
 });
 
 // One window for the file: the page cache listens on the first one it sees.

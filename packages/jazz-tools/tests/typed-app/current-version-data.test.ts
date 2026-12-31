@@ -54,32 +54,39 @@ describe("the current version's generated data", () => {
     ["another app's", other.currentVersion],
     ["of a format this build doesn't know", { ...(options.currentVersion as object), format: 99 }],
     ["unreadable", { nonsense: true }],
-  ])("%s: alice and an app still on v1 read each other's rows", async (_label, data) => {
-    expect(options.currentVersion).toBeDefined();
-    const old = bindApp(compileTestApp(v1) as never) as any;
-    const app = bound(data) as any;
-    server = await startTestJazz({ app, permissions });
-    const open = async () => {
-      const db = await createDb({
-        ...(await localAccountConfig(server!.appId, server!.url)),
-        driver: { type: "memory" },
-      });
-      dbs.push(db);
-      return db;
-    };
-    const alice = await open();
-    const bob = await open();
-    await alice.insert(app.notes, { body: "from alice", stars: 5 }).wait({ tier: "global" });
-    await bob.insert(old.notes, { title: "from bob" }).wait({ tier: "global" });
+  ])(
+    "%s: alice and an app still on v1 read each other's rows",
+    async (_label, data) => {
+      expect(options.currentVersion).toBeDefined();
+      const old = bindApp(compileTestApp(v1) as never) as any;
+      const app = bound(data) as any;
+      server = await startTestJazz({ app, permissions });
+      const open = async () => {
+        const db = await createDb({
+          ...(await localAccountConfig(server!.appId, server!.url)),
+          driver: { type: "memory" },
+        });
+        dbs.push(db);
+        return db;
+      };
+      const alice = await open();
+      const bob = await open();
+      await alice.insert(app.notes, { body: "from alice", stars: 5 }).wait({ tier: "global" });
+      await bob.insert(old.notes, { title: "from bob" }).wait({ tier: "global" });
 
-    const rows = async (db: Db, table: any) =>
-      (await db.all(table, { tier: "remote" }))
-        .map(({ id: _id, ...row }: any) => JSON.stringify(row, Object.keys(row).sort()))
-        .sort();
-    expect(await rows(alice, app.notes)).toEqual([
-      '{"body":"from alice","stars":5}',
-      '{"body":"from bob","stars":3}',
-    ]);
-    expect(await rows(bob, old.notes)).toEqual(['{"title":"from alice"}', '{"title":"from bob"}']);
-  }, 30_000);
+      const rows = async (db: Db, table: any) =>
+        (await db.all(table, { tier: "remote" }))
+          .map(({ id: _id, ...row }: any) => JSON.stringify(row, Object.keys(row).sort()))
+          .sort();
+      expect(await rows(alice, app.notes)).toEqual([
+        '{"body":"from alice","stars":5}',
+        '{"body":"from bob","stars":3}',
+      ]);
+      expect(await rows(bob, old.notes)).toEqual([
+        '{"title":"from alice"}',
+        '{"title":"from bob"}',
+      ]);
+    },
+    30_000,
+  );
 });

@@ -39,9 +39,15 @@ const sccacheExportStep = Object.freeze({
   env: {
     CACHE_BUCKET: "${{ vars.SCCACHE_BUCKET }}",
     CACHE_REGION: "${{ vars.SCCACHE_REGION }}",
+    CACHE_STORE: "${{ vars.SCCACHE_STORE }}",
+    CACHE_FUNCTION: "jazz-ci-r2-cache-${{ inputs.sccache-write && 'write' || 'read' }}",
   },
   run:
     [
+      'if [ "${CACHE_STORE}" = "r2" ]; then',
+      '  node dev/ci/r2-cache-credentials.mjs || echo "SHARED_COMPILE_CACHE=off" >> "${GITHUB_ENV}"',
+      "  exit 0",
+      "fi",
       'echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"',
       'echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"',
       'echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"',
@@ -136,17 +142,20 @@ function assertCiSuiteUsesOnlySharedCorrectnessPartitions(model) {
     [
       'test "${WORKSPACE_RESULT}" = success\n' +
         'test "${STORAGE_COMPAT_RESULT}" = success\n' +
-        'test "${DURABLE_OBJECT_LIMITS_RESULT}" = success\n' +
-        'test "${JAZZ_FFI_BINDINGS_RESULT}" = success\n' +
         'test "${CRATES_PACKAGE_RESULT}" = success\n' +
-        'test "${KOTLIN_RESULT}" = success\n' +
-        'test "${KOTLIN_ANDROID_RESULT}" = success\n' +
-        'test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success\n' +
-        '# The corpus jobs pass, or skip only on a detected "unchanged".\n' +
-        'for corpus in "${TEXT_MERGE_CORPUS_MACOS_RESULT}" "${TEXT_MERGE_CORPUS_WINDOWS_RESULT}"; do\n' +
-        '  if [ "${corpus}" = success ]; then continue; fi\n' +
-        '  if [ "${corpus}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${TEXT_MERGE_CHANGED}" = false ]; then continue; fi\n' +
-        '  echo "text merge corpus: ${corpus}" >&2\n' +
+        '# The rest pass, or skip only on a detected "unchanged".\n' +
+        "for job in \\\n" +
+        '  "durable-object-limits ${DURABLE_OBJECT_LIMITS_RESULT} ${DURABLE_OBJECT_LIMITS_CHANGED}" \\\n' +
+        '  "jazz-ffi-bindings ${JAZZ_FFI_BINDINGS_RESULT} ${BINDINGS_CHANGED}" \\\n' +
+        '  "kotlin ${KOTLIN_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "kotlin-android ${KOTLIN_ANDROID_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "kotlin-android-emulator ${KOTLIN_ANDROID_EMULATOR_RESULT} ${KOTLIN_CHANGED}" \\\n' +
+        '  "text-merge-corpus-macos ${TEXT_MERGE_CORPUS_MACOS_RESULT} ${TEXT_MERGE_CHANGED}" \\\n' +
+        '  "text-merge-corpus-windows ${TEXT_MERGE_CORPUS_WINDOWS_RESULT} ${TEXT_MERGE_CHANGED}"; do\n' +
+        '  read -r name result changed <<<"${job}"\n' +
+        '  if [ "${result}" = success ]; then continue; fi\n' +
+        '  if [ "${result}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${changed}" = false ]; then continue; fi\n' +
+        '  echo "${name}: ${result}" >&2\n' +
         "  exit 1\n" +
         "done",
     ],
@@ -348,7 +357,7 @@ test("CI-equivalent partitions cannot silently substitute their Rust or TypeScri
 });
 
 test("Rust partition runs the NAPI and wasm encryption tests", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   const napi = rust.find(({ label }) => label === "jazz-napi encryption tests");
   assert.ok(napi);
   assert.equal(napi.executable, "bash");
@@ -367,7 +376,7 @@ test("Rust partition runs the NAPI and wasm encryption tests", () => {
 });
 
 test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   const vectors = rust.find(({ label }) => label === "jazz-e2ee SLH-DSA vectors on wasm32");
   assert.ok(vectors, "the partition must run the SLH-DSA vectors on wasm32");
   assert.equal(vectors.executable, "bash");
@@ -394,7 +403,7 @@ test("Rust partition runs jazz-e2ee's SLH-DSA vectors on wasm32", () => {
 });
 
 test("Rust partition runs jazz-e2ee's X-Wing and composite signature vectors on wasm32", () => {
-  const rust = planFor({ partition: "rust-workspace" });
+  const rust = planFor({ partition: "rust-binding-encryption" });
   for (const [label, target] of [
     ["jazz-e2ee X-Wing vectors on wasm32", "xwing"],
     ["jazz-e2ee composite signature vectors on wasm32", "composite_signature"],

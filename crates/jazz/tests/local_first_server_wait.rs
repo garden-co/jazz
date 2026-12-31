@@ -556,7 +556,7 @@ fn a_read_asked_before_the_first_connection_waits_for_its_answer() {
 /// connecting its upstream.
 fn connecting_backend(node: u8) -> Db {
     let backend = fresh_client(node);
-    block_on(backend.become_replica());
+    block_on(backend.become_replica()).unwrap();
     backend.set_upstream_connecting(true);
     backend
 }
@@ -724,7 +724,7 @@ fn a_backends_attempt_is_over_once_its_upstream_connects() {
 fn a_backends_waits_on_a_lost_link_end_though_it_connects_again() {
     let server = seeded_server();
     let alice = fresh_client(0x7d);
-    block_on(alice.become_replica());
+    block_on(alice.become_replica()).unwrap();
     let (transport, _unanswered) = duplex();
     let upstream = block_on(alice.connect_upstream(transport));
     let mut stream = subscribe(&alice, &items(), first_load_remote_wait(LONG));
@@ -774,7 +774,7 @@ fn a_backends_waits_on_a_lost_link_end_though_it_connects_again() {
 fn a_backends_first_load_made_before_the_old_link_detaches_asks_the_new_one() {
     let server = seeded_server();
     let alice = fresh_client(0x7e);
-    block_on(alice.become_replica());
+    block_on(alice.become_replica()).unwrap();
     let (transport, _unanswered) = duplex();
     let upstream = block_on(alice.connect_upstream(transport));
     alice.set_upstream_connecting(true);

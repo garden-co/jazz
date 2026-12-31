@@ -517,7 +517,10 @@ impl<'a> DeliveryChain<'a> {
             *cut = (*cut).max(position);
         }
         cuts.into_iter()
-            .filter_map(|(author, cut)| Some(accounts.replay(author).ok()?.ledger().before(cut)))
+            .filter_map(|(author, cut)| {
+                accounts.state_at(author, cut).ok()?;
+                Some(accounts.replay(author).ok()?.ledger().before(cut))
+            })
             .collect()
     }
 }

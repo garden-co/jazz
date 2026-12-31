@@ -500,10 +500,28 @@ impl<C: jazz::storage::SqlConnection + Send> Owner<C> {
         ends: &dyn Fn(&jazz::catalogue::BundleId) -> bool,
         error: &jazz::wire::WireError,
     ) -> usize {
+        self.end_thin_matching(|thin| thin.bundle.as_ref().is_some_and(ends), error)
+    }
+
+    pub(super) fn end_incompatible_thin_sessions(
+        &mut self,
+        error: &jazz::wire::WireError,
+    ) -> usize {
+        self.end_thin_matching(
+            |thin| thin.features & jazz::wire::FEATURE_NULL_DEFAULTS == 0,
+            error,
+        )
+    }
+
+    fn end_thin_matching(
+        &mut self,
+        ends: impl Fn(&ThinSession<C>) -> bool,
+        error: &jazz::wire::WireError,
+    ) -> usize {
         let ending: Vec<ServerSession> = self
             .thin
             .iter()
-            .filter(|(_, thin)| thin.bundle.as_ref().is_some_and(ends))
+            .filter(|(_, thin)| ends(thin))
             .map(|(id, _)| *id)
             .collect();
         for id in &ending {

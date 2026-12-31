@@ -5,9 +5,8 @@
 //! the row or in the same transaction.
 
 use crate::common;
+use crate::common::net::cells;
 use jazz_types::legacy_test_future::ResultFutureExt;
-
-use std::collections::BTreeMap;
 
 use jazz::db::{
     Db, DbConfig, DbIdentity, FileOptions, ReadOpts, ReadTier, SubscriptionEvent,
@@ -60,13 +59,6 @@ fn config(node: u8, author: AuthorSubject) -> DbConfig {
             author,
         },
     )
-}
-
-fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
-        .collect()
 }
 
 /// A core holding alice's game "planner" and her participant row.

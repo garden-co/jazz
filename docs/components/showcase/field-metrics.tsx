@@ -3,7 +3,7 @@ import { Grid } from "@astryxdesign/core/Grid";
 import { Link } from "@astryxdesign/core/Link";
 import { VStack } from "@astryxdesign/core/Stack";
 import { Heading, Text } from "@astryxdesign/core/Text";
-import { memoryCeilings, type MemoryCeiling } from "@/lib/showcase/field-metrics";
+import { memoryTests, type MemoryTest } from "@/lib/showcase/field-metrics";
 
 const repo = "https://github.com/garden-co/jazz";
 
@@ -16,59 +16,52 @@ function Harness({ path }: { path: string | null }) {
   );
 }
 
-function CeilingCard({ ceiling }: { ceiling: MemoryCeiling }) {
-  const value = `${ceiling.ceiling.toLocaleString("en-US")} ${ceiling.unit}`;
+function MemoryCard({ result }: { result: MemoryTest }) {
   return (
     <Card className="h-full">
       <VStack gap={1}>
         <Text type="supporting" display="block">
-          {ceiling.scenario}
+          {result.scenario}
         </Text>
         <Text size="2xl" weight="medium" hasTabularNumbers display="block">
-          {value}
+          At least {result.held.toLocaleString("en-US")} {result.unit}
         </Text>
-        {ceiling.previous && (
-          <Text type="supporting" hasTabularNumbers display="block">
-            {ceiling.previous.label}: {ceiling.previous.ceiling.toLocaleString("en-US")}{" "}
-            {ceiling.unit}
-          </Text>
-        )}
-        <Text as="p" display="block">
-          First to run out: {ceiling.firstToCross}
+        <Text as="p" hasTabularNumbers display="block">
+          The server used at most {result.serverPeakMiB} MiB.
         </Text>
       </VStack>
     </Card>
   );
 }
 
-function MemoryCeilings({ ceilings }: { ceilings: MemoryCeiling[] }) {
+function MemoryTests({ results }: { results: MemoryTest[] }) {
   return (
     <VStack gap={2}>
-      <Heading level={4}>Memory ceiling</Heading>
+      <Heading level={4}>Memory use</Heading>
       <Text as="p" color="secondary" display="block" className="max-w-3xl">
-        The most data the app holds before its server or a client crosses its memory budget:{" "}
-        {memoryCeilings.budgets}.
+        How much data the app held in our memory test. The test ended before either case reached its
+        memory limits: {memoryTests.limits}. It measures memory, not speed.
       </Text>
       <VStack gap={3}>
-        {ceilings.map((ceiling) => (
-          <CeilingCard key={ceiling.scenario} ceiling={ceiling} />
+        {results.map((result) => (
+          <MemoryCard key={result.scenario} result={result} />
         ))}
       </VStack>
       <Text type="supporting" display="block">
-        Measured {memoryCeilings.measured} on {memoryCeilings.build}. {memoryCeilings.method}
+        Measured {memoryTests.measured} on {memoryTests.build}. {memoryTests.method}
       </Text>
-      <Harness path={memoryCeilings.harness} />
+      <Harness path={memoryTests.harness} />
     </VStack>
   );
 }
 
-/** Memory ceilings for one example, when it has been measured. */
+/** Memory use of one example, when it has been measured. */
 export function FieldMetrics({ exampleId }: { exampleId: string }) {
-  const ceilings = memoryCeilings.byExample[exampleId] ?? [];
-  if (!ceilings.length) return null;
+  const results = memoryTests.byExample[exampleId] ?? [];
+  if (!results.length) return null;
   return (
     <Grid columns={{ minWidth: 320, max: 2 }} gap={6}>
-      <MemoryCeilings ceilings={ceilings} />
+      <MemoryTests results={results} />
     </Grid>
   );
 }

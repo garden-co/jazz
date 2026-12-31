@@ -20,13 +20,13 @@ use jazz::app_id::AppId;
 use jazz::db::CurrentRow;
 use jazz::db::{
     Db, DbConfig, DbIdentity, ErrorCode, FileOptions, InsertOptions, ReadOpts, ReadTier, Reason,
-    SubscriptionEvent, SyncMessage, Transport, TransportError, block_on, encode_frames,
+    SubscriptionEvent, SyncMessage, Transport, TransportError, WireOp, block_on, encode_frames,
 };
 use jazz::e2ee::{
-    E2eeDeclarations, E2eeHooks, E2eeRefusal, EncryptedColumn, EncryptionEntry, EncryptionSettings,
-    EpochSetId, OpenOutcome, PlainType, Provisional, QueryPlan, ReadSite, Residual, ResidualPred,
-    SealError, SpaceAddress, StreamSealer, StreamTarget, TransactionFate, Unreadable,
-    UnreadableCode, WriteCells, WriteKind,
+    AppNames, E2eeDeclarations, E2eeHooks, E2eeRefusal, EncryptedColumn, EncryptionEntry,
+    EncryptionSettings, EpochSetId, OpenOutcome, PlainType, Provisional, QueryPlan, ReadSite,
+    Residual, ResidualPred, SealError, SpaceAddress, StreamSealer, StreamTarget, TransactionFate,
+    Unreadable, UnreadableCode, Upload, WriteCells, WriteKind,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::{LensOp, MigrationLens, TableLens};
@@ -228,6 +228,12 @@ struct Fake {
     created_attachment: RefCell<Option<Vec<u8>>>,
     /// The companion rows core said it dropped, call by call.
     dropped: RefCell<Vec<Vec<(String, RowUuid)>>>,
+    /// What becomes of a commit about to go up; `None` sends every one.
+    upload: RefCell<Option<Upload>>,
+    /// How many more times sealing a commit again fails.
+    failing_reseals: Cell<u32>,
+    /// What sealing a commit again puts into a note's body.
+    resealed: RefCell<Option<Value>>,
 }
 
 impl Fake {
@@ -289,6 +295,39 @@ impl E2eeHooks for Fake {
 
     fn built_from_encrypted_app(&self) -> bool {
         self.encrypted_app.get() || !self.declarations().tables.is_empty()
+    }
+
+    fn may_hold_uploads(&self) -> bool {
+        self.upload.borrow().is_some()
+    }
+
+    fn upload(&self, _ops: &[WireOp], _names: &AppNames<'_>, _may_have_gone: bool) -> Upload {
+        self.upload.borrow().clone().unwrap_or(Upload::Send)
+    }
+
+    fn seals(&self, table: &str, column: &str) -> bool {
+        self.upload.borrow().is_some() && table == "notes" && column == "body"
+    }
+
+    fn reseal(&self, ops: &mut [WireOp], names: &AppNames<'_>) -> Result<bool, jazz::db::Error> {
+        let left = self.failing_reseals.get();
+        self.failing_reseals.set(left.saturating_sub(1));
+        if left > 0 {
+            return Err(jazz::db::Error::new(ErrorCode::Storage, "cannot seal now"));
+        }
+        if let Some(sealed) = &*self.resealed.borrow() {
+            for op in ops {
+                let jazz::db::WireWrite::Insert { table, cells, .. } = &mut op.write else {
+                    continue;
+                };
+                for (column, cell) in cells {
+                    if names.column(table, column) == Some("body") {
+                        *cell = sealed.clone();
+                    }
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn companions_dropped(&self, rows: &[(String, RowUuid)]) {
@@ -1906,7 +1945,7 @@ fn a_bindings_partial_large_value_update_seals_its_patch() {
     let row = block_on(alice.insert("notes", note(space, "first"), Default::default()))
         .unwrap()
         .row_uuid();
-    let binding = block_on(jazz::binding_host::Binding::new(alice, identity(1), false));
+    let binding = block_on(jazz::binding_host::Binding::new(alice, identity(1), false)).unwrap();
     let descriptor =
         jazz::records::RecordDescriptor::new([("attachment", jazz::records::ValueType::Bytes)]);
     let patch = jazz::records::OwnedRecord::new(
@@ -2212,6 +2251,196 @@ fn transaction_fates_survive_a_restart() {
     ));
 }
 
+/// Contract: a commit that was sent goes again as it was after a restart,
+/// whatever the hooks say of a new one: the server may know it by its ID.
+#[test]
+fn a_sent_commit_goes_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let (hooks, server) = (Fake::new(), authority());
+    let space = uuid::Uuid::new_v4();
+    hooks.hold(space);
+    hooks.upload.replace(Some(Upload::Send));
+    {
+        let alice = client_at(&hooks, &path);
+        let (_link, _, sent) = link_recording(&alice, &server, AuthorSubject::SYSTEM, None);
+        pump(&server, &alice);
+        block_on(alice.insert("notes", note(space, "sent"), Default::default())).unwrap();
+        block_on(alice.tick()).unwrap();
+        let sent = sent.borrow();
+        assert!((sent.iter()).any(|message| matches!(message, SyncMessage::Commit { .. })));
+        assert!(
+            all(&server, "notes").is_empty(),
+            "the server has not read it"
+        );
+    }
+    hooks.upload.replace(Some(Upload::Wait(address(space))));
+    let alice = client_at(&hooks, &path);
+    let _link = link(&alice, &server);
+    block_on(alice.insert("notes", note(space, "new"), Default::default())).unwrap();
+    pump(&server, &alice);
+    assert_eq!(all(&server, "notes").len(), 1);
+    assert_eq!(alice.held_uploads().len(), 1);
+}
+
+/// Contract: a commit that could not be sealed again is tried again by
+/// itself, without another write or message.
+#[test]
+fn sealing_a_commit_again_is_retried() {
+    let (hooks, server) = (Fake::new(), authority());
+    let space = uuid::Uuid::new_v4();
+    hooks.hold(space);
+    hooks.failing_reseals.set(2);
+    hooks.upload.replace(Some(Upload::Reseal(address(space))));
+    let alice = client(&hooks);
+    let _link = link(&alice, &server);
+    block_on(alice.insert("notes", note(space, "again"), Default::default())).unwrap();
+    pump(&server, &alice);
+    assert_eq!(alice.held_uploads().len(), 1);
+    let since = std::time::Instant::now();
+    while all(&server, "notes").is_empty() {
+        assert!(since.elapsed().as_secs() < 20, "it was not tried again");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        pump(&server, &alice);
+    }
+    assert!(alice.held_uploads().is_empty());
+}
+
+/// Contract: a commit that was sealed again is stored that way before it is
+/// sent: it goes again as it was sent after a restart, a large text too, and
+/// what it was sealed with first is gone.
+///
+/// ```text
+/// Alice ──sealed again──► sent ... ✗ closed ──► sent again, the same cells
+/// ```
+#[test]
+fn a_commit_sealed_again_goes_again_as_it_was_sent() {
+    for body in ["short".to_owned(), "long ".repeat(20_000)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alice.sqlite");
+        let (hooks, server) = (Fake::new(), authority());
+        let (refused, settled) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        hooks.hold(refused);
+        hooks.hold(settled);
+        hooks.upload.replace(Some(Upload::Wait(address(refused))));
+        {
+            let alice = client_at(&hooks, &path);
+            let _link = link(&alice, &server);
+            block_on(alice.insert("notes", note(refused, &body), Default::default())).unwrap();
+            pump(&server, &alice);
+            assert_eq!(alice.held_uploads().len(), 1);
+
+            let sealed = Value::Bytes(seal(settled, body.as_bytes()));
+            hooks.resealed.replace(Some(sealed));
+            hooks.upload.replace(Some(Upload::Reseal(address(settled))));
+            alice.recheck_held_uploads();
+            block_on(alice.tick()).unwrap();
+            assert!(alice.held_uploads().is_empty());
+            assert!(all(&server, "notes").is_empty(), "the server has not read");
+        }
+        hooks.upload.replace(Some(Upload::Send));
+        let alice = client_at(&hooks, &path);
+        let (_link, wire) = link(&alice, &server);
+        pump(&server, &alice);
+        let goes_again = |space| contains(&wire.borrow(), &seal(space, &body.as_bytes()[..5]));
+        assert!(goes_again(settled) && !goes_again(refused));
+        let sealed = Value::Bytes(seal(settled, body.as_bytes()));
+        assert!(all(&server, "notes")[0].cell("body") == Some(sealed));
+        assert!(bodies(&all(&alice, "notes")) == [text(&body)]);
+    }
+}
+
+/// Contract: a store that fails while commits are about to go up loses none
+/// of them: they go up once it works again.
+#[test]
+fn a_failed_send_loses_no_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let (hooks, server) = (Fake::new(), authority());
+    let space = uuid::Uuid::new_v4();
+    hooks.hold(space);
+    hooks.upload.replace(Some(Upload::Send));
+    drop(client_at(&hooks, &path));
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE _jazz_sent_uploads (tx INTEGER PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE failures (until REAL);
+             INSERT INTO failures VALUES (julianday('now') + 4.0 / 86400);
+             CREATE TRIGGER failing BEFORE INSERT ON _jazz_sent_uploads
+             WHEN julianday('now') < (SELECT until FROM failures)
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+        )
+        .unwrap();
+    let alice = client_at(&hooks, &path);
+    let _link = link(&alice, &server);
+    pump(&server, &alice);
+    block_on(alice.insert("notes", note(space, "one"), Default::default())).unwrap();
+    assert!(block_on(alice.tick()).is_err(), "the send fails");
+    block_on(alice.insert("notes", note(space, "two"), Default::default())).unwrap();
+    let since = std::time::Instant::now();
+    while all(&server, "notes").len() < 2 {
+        assert!(since.elapsed().as_secs() < 20, "a commit was lost");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _ = block_on(alice.tick());
+        block_on(server.tick()).unwrap();
+    }
+}
+
+/// Contract: what a store notes of the commits it sent is stored as
+/// `sent_uploads_store_v1.json` says (`SPEC/8_sync_protocol.md`): each by its
+/// transaction, and the last one that was pending when it was first opened.
+#[test]
+fn sent_uploads_match_their_stored_fixture() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/sent_uploads_store_v1.json")).unwrap();
+    let quoted = |tx: u64| {
+        let bytes = postcard::to_allocvec(&tx).unwrap();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+        format!("X'{hex}'")
+    };
+    for example in fixture["meta_values"].as_array().unwrap() {
+        assert_eq!(quoted(example["tx"].as_u64().unwrap()), example["stored"]);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alice.sqlite");
+    let (hooks, server) = (Fake::new(), authority());
+    let space = uuid::Uuid::new_v4();
+    hooks.hold(space);
+    hooks.upload.replace(Some(Upload::Send));
+    let open = || {
+        let alice = client_at(&hooks, &path);
+        let link = link(&alice, &server);
+        (alice, link)
+    };
+    let (alice, up) = open();
+    pump(&server, &alice);
+    let write = alice.insert("notes", note(space, "one"), Default::default());
+    let tx = block_on(write).unwrap().mergeable_tx_id();
+    // It is sent, and closes before it hears the fate.
+    block_on(alice.tick()).unwrap();
+    drop((up, alice));
+
+    let key = fixture["meta_key"].as_str().unwrap();
+    let through = "SELECT quote(v) FROM _jazz_meta WHERE k = ?1";
+    let store = || rusqlite::Connection::open(&path).unwrap();
+    let text = |sql: &str, key: &str| -> String {
+        store().query_row(sql, [key], |row| row.get(0)).unwrap()
+    };
+    let table = "SELECT sql FROM sqlite_master WHERE name = ?1";
+    assert_eq!(text(table, "_jazz_sent_uploads"), fixture["table"]);
+    let sent = "SELECT group_concat(quote(tx)) FROM _jazz_sent_uploads WHERE ?1 = ?1";
+    assert_eq!(text(sent, ""), tx.to_string());
+    assert_eq!(text(through, key), quoted(0));
+
+    // As an earlier version left it.
+    store()
+        .execute("DELETE FROM _jazz_meta WHERE k = ?1", [key])
+        .unwrap();
+    drop(open());
+    assert_eq!(text(through, key), quoted(tx));
+}
+
 /// `schema()` before `notes` had `body` and its tokens.
 fn without_body() -> JazzSchema {
     schema_with_notes_body(false)
@@ -2506,7 +2735,7 @@ fn a_binding_reads_the_row_it_mutates_strictly() {
     let row = block_on(alice.insert("notes", note(space, SECRET), Default::default()))
         .unwrap()
         .row_uuid();
-    let binding = block_on(jazz::binding_host::Binding::new(alice, identity(1), false));
+    let binding = block_on(jazz::binding_host::Binding::new(alice, identity(1), false)).unwrap();
     assert!(binding.local_current_row("notes", row.0.as_bytes()).is_ok());
     hooks.forget(space);
     assert!(
@@ -3404,6 +3633,54 @@ fn an_encrypted_app_opens_only_with_encryption_hooks() {
         FileOptions::default(),
     ))
     .unwrap();
+}
+
+/// An encrypted store also notes, as it becomes a replica, that it sent
+/// nothing yet. When only that note cannot be written, the store reports why
+/// and stays as it was. It becomes a replica, whose writes upload, once there
+/// is room.
+#[test]
+fn an_encrypted_store_that_cannot_become_a_replica_says_so_and_can_try_again() {
+    let hooks = Fake::new();
+    let space = uuid::Uuid::new_v4();
+    hooks.hold(space);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("client.sqlite");
+    let db = client_at(&hooks, &path);
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON _jazz_meta \
+             WHEN NEW.k = 'uploads_unnoted_through' \
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+        )
+        .unwrap();
+    let kept = || -> i64 {
+        other
+            .query_row(
+                "SELECT count(*) FROM _jazz_meta \
+                 WHERE k IN ('client', 'stranded', 'uploads_unnoted_through')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let error = block_on(db.become_replica()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Storage, "{error:?}");
+        assert!(error.to_string().contains("disk is full"), "{error}");
+        assert_eq!(kept(), 0, "nothing of it was saved");
+    }
+    // Opened again while there is still no room, it is no replica either.
+    drop(db);
+    let db = client_at(&hooks, &path);
+    block_on(db.become_replica()).unwrap_err();
+
+    other.execute_batch("DROP TRIGGER full").unwrap();
+    block_on(db.become_replica()).unwrap();
+    assert_eq!(kept(), 2);
+    block_on(db.insert("notes", note(space, SECRET), Default::default())).unwrap();
+    assert_eq!(db.upload_status().pending, 1, "its write waits for upload");
 }
 
 /// The bodies a live result holds after its opening.

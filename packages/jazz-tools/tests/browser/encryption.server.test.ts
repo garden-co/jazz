@@ -31,6 +31,10 @@ import permissions from "../fixtures/encrypted/jazz.permissions.json";
 
 // A Node client of the app (tests/browser/encrypted-node-peer-node.ts).
 type PeerCommands = {
+  encryptedNodePeerCreateProject(id: string, name: string): Promise<string>;
+  encryptedNodePeerAddMember(id: string, project: string, account: string): Promise<void>;
+  encryptedNodePeerInsertTask(id: string, project: string, title: string): Promise<void>;
+  encryptedNodePeerTaskTitles(id: string, project: string): Promise<string[]>;
   encryptedNodePeerOpen(id: string, frontUrl: string): Promise<string>;
   encryptedNodePeerClose(id: string): Promise<void>;
 };
@@ -829,3 +833,66 @@ it("leaves the second tab able to use its keys when Alice signs out of the first
     }),
   ).toEqual(["after sign-out", "before sign-out"]);
 }, 120_000);
+
+// Only a project's creator may make its key, and it has made none yet. The
+// worker holds what the browser's account writes there; it has no keys, so a
+// tab must say what becomes of each, also after a reload.
+it("a member's writes wait in the browser through a reload, one is taken back, and the rest open for the creator once it wrote", async () => {
+  const server = await serverAt("encryption-waiting-writes");
+  const dbName = uniqueDbName("encryption-waiting-writes-db");
+  const first = await step("load", load(server, dbName), 40_000);
+  let db = first.getSnapshot().client!.db;
+  expect(await step("ready", db.encryption.ready({ timeoutMs: 40_000 }), 45_000)).toBe("active");
+  const account = first.getSnapshot().user!.accountId;
+  await step("peer", peer.encryptedNodePeerOpen("creator", server.front), 40_000);
+  cleanups.push(() => peer.encryptedNodePeerClose("creator"));
+  const projectId = await peer.encryptedNodePeerCreateProject("creator", "plans");
+  await peer.encryptedNodePeerAddMember("creator", projectId, account);
+  const tasks = app.tasks.where({ projectId });
+  const waits = async (count: number) => {
+    const list = () => db.encryption.waitingWrites.list();
+    await waitForCondition(
+      async () => {
+        const waiting = await list();
+        return waiting.length === count && waiting.every((w) => w.waitsFor.type === "space-key");
+      },
+      30_000,
+      `${count} waiting writes`,
+    );
+    return list();
+  };
+  await waitForCondition(
+    async () =>
+      (await db.all(app.projects.where({ id: projectId }), { tier: "remote" })).length > 0,
+    30_000,
+    "the project reaches the browser",
+  );
+
+  await db.insert(app.tasks, { projectId, title: "kept" }).wait({ tier: "local" });
+  await db.insert(app.tasks, { projectId, title: "mistake" }).wait({ tier: "local" });
+  await waits(2);
+
+  // Reloaded, another tab with the same keys finds them in the worker.
+  await first.close();
+  const second = await step("reload", load(server, dbName), 40_000);
+  db = second.getSnapshot().client!.db;
+  expect(await step("ready", db.encryption.ready({ timeoutMs: 40_000 }), 45_000)).toBe("active");
+  const waiting = await waits(2);
+  const local = await db.all(tasks, { tier: "local-first" });
+  expect(local.map((task) => task.title).sort()).toEqual(["kept", "mistake"]);
+  const mistake = local.find((task) => task.title === "mistake")!.id;
+  const write = waiting.find((w) => w.rows.some((row) => row.id === mistake))!;
+  expect(await db.encryption.waitingWrites.discard(write.id)).toBe(true);
+  await waits(1);
+  expect(await peer.encryptedNodePeerTaskTitles("creator", projectId)).toEqual([]);
+
+  await peer.encryptedNodePeerInsertTask("creator", projectId, "from the creator");
+  await waits(0);
+  await waitForCondition(
+    async () =>
+      (await peer.encryptedNodePeerTaskTitles("creator", projectId)).join() ===
+      "from the creator,kept",
+    30_000,
+    "the creator reads the browser's row",
+  );
+}, 180_000);

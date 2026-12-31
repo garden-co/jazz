@@ -1,0 +1,73 @@
+{
+  "format": 1,
+  "version": "1a5739c39bd65beea62f4aad412982a6",
+  "lineage": [
+    ["2d7fde6de47d542aac32e40647d9891c", "01d4f33de4728bfa2c7c7e23b76f7c02"],
+    ["e774aec8cba2535ba8829547e883994f", "27aaea4dcb00bbc11ded5e4ac6ca5427"],
+    ["7d0cc63074db5c899022a08c05bf0e7e", "2867ff732683ffcc218c3498c4ed3cc7"],
+    ["1a5739c39bd65beea62f4aad412982a6", "1a0a1d76a3d665f0af8225fb200d9afc"]
+  ],
+  "names": [
+    [
+      "docs",
+      "docs",
+      [
+        ["name", "title~ee5107"],
+        ["rank", "rank~7d54e1"],
+        ["label", "label~cf7c24"],
+        ["note", "note~019467"]
+      ]
+    ]
+  ],
+  "stored": [
+    {
+      "stored": "docs",
+      "branch_by": [],
+      "columns": [
+        {
+          "stored": "old~abb5e7",
+          "ty": "String",
+          "default": null,
+          "json": false,
+          "variants": null,
+          "merge": "Lww",
+          "merge_fn": 1,
+          "counts": false
+        },
+        {
+          "stored": "note~019467",
+          "ty": {
+            "Nullable": "String"
+          },
+          "default": {
+            "Nullable": null
+          },
+          "json": false,
+          "variants": null,
+          "merge": "Lww",
+          "merge_fn": 1,
+          "counts": false
+        }
+      ]
+    }
+  ],
+  "cells": [
+    {
+      "table": "docs",
+      "column": "old~abb5e7",
+      "since": [125, 12, 198, 48, 116, 219, 92, 137, 144, 34, 160, 140, 5, 191, 14, 126],
+      "source": null,
+      "default": {
+        "Text": [103, 111, 110, 101]
+      }
+    },
+    {
+      "table": "docs",
+      "column": "label~cf7c24",
+      "since": [125, 12, 198, 48, 116, 219, 92, 137, 144, 34, 160, 140, 5, 191, 14, 126],
+      "source": "title~ee5107",
+      "default": "Null"
+    }
+  ],
+  "latest_only": []
+}

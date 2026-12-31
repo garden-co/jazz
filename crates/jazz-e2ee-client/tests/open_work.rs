@@ -3243,6 +3243,7 @@ fn a_background_step_after_a_refused_first_write_keeps_its_space_queued() {
         let carol = Returning::new(dir.path(), account(0xc0), 3);
         carol.open(&server).close();
         let session = alice.open(&server);
+        session.client.write_like_an_older_client_for_test();
         let space = pre_root_space_in_background(&session, &server, &alice.id(), &carol.id());
         let address = session.address(space);
 

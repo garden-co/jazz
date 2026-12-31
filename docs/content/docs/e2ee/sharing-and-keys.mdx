@@ -111,6 +111,78 @@ the space. To deliver straight away:
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-deliver-keys-ts
 </include>
 
+### Writes that wait for a key
+
+The first encrypted write to a space creates the space's key, and the server accepts that key only
+from a user who may update the space row. Jazz sends the key first. What this device writes to the
+space stays on the device until the server has accepted the key and another member has been sent it
+(or there is no other member who can receive it yet). That takes a moment while the client is
+online, and until it reconnects otherwise. So the first writes to a new space reach the server and
+the other members a few round trips later than the writes after them. The app shows all of them at
+once, like any other local write.
+
+If the server doesn't accept the key, because the user may not update the space row or another
+member's key came first, the writes stay on the device until it has the space's key. Jazz then
+encrypts them again and sends them. This has no time limit, and lasts through restarts. Writes to
+other spaces go ahead, except those to a waiting row or that refer to a row created by a waiting
+write.
+
+Jazz tells the app with `onReport`:
+
+- `writes-wait-for-space-key`: only another member can create the key of `space`. The writes go on
+  once a member who may update the space row has made an encrypted write to it.
+- `unchecked-space-key`: `account`, a member, created the key of `space`, and this device can't
+  check that key, because the account's own data contradicts itself or hasn't all arrived. If this
+  device already used the key, writes go on under it. If not, they wait until Jazz can check the
+  key, `account` is no longer a member, or another member's key arrives.
+
+A member whose account data contradicts itself can therefore hold up what other people write in
+a space whose key isn't in use yet. The waiting writes go on by themselves once that member's account
+is in order, or once you remove the member. What was already stored stays readable to those who could
+read it.
+
+If the key is already in use, nothing waits, but the key can't be changed anymore while Jazz can't
+check it. After you remove that member, writes still use the old key, and `onReport` tells you with
+`rotation-failed`. Let only members read the space's rows: the server then no longer sends new ones
+to someone who was removed.
+
+`db.encryption.waitingWrites.list()` returns the writes that wait, each with its `rows` and what it
+`waitsFor`. `db.encryption.waitingWrites.discard(id)` takes one back, with the waiting writes that
+build on it. It returns `false` if the write no longer waits, or may already have been sent. After a
+restart, writes are listed once the device is connected.
+
+Show people which of their rows still wait, so a wait doesn't look like a fault:
+
+<include cwd lang="ts">
+  ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-waiting-writes-ts
+</include>
+
+Read the list again when the write's `wait({ tier: "global" })` resolves: the server has the row then.
+
+A wait at the global tier for a waiting write goes on until the server has accepted the row. If its
+`timeoutMs` passes first, the write stays queued. A waiting write is refused, and its rows go back
+to what they were, once the user is no longer a member of the space.
+
+In a browser, such a write can also stay in `waitingWrites.list()` after the user was removed: a tab
+that can't find out whether the server took a key it made keeps the write rather than lose it. Your
+app can discard it.
+
+With `clearOnSignOut`, sign-out deletes writes that still wait after up to 5 seconds. Look at
+`waitingWrites.list()` before you sign the user out, and tell them what would be lost.
+
+**Let more than one member update a space's row.** Any of them can then create its key, so nobody
+depends on one person to write first. With an update rule such as `$createdBy.account =
+session.user`, only the creator can.
+
+The same rule decides who may add and remove members. If only some people in your app may do that,
+give those people a role and check it in the update rule. First writes can then wait for one of them.
+
+If a space can't go on because of one member's key, remove that member: `members.remove`, from a
+member who may update the space row or from your [backend](#on-the-backend). The device of another
+member who may update the space row then creates a new key by itself, and the waiting writes go out.
+If nobody else may update the space row, also deploy permissions that let another member do so.
+That member's app creates the key after it restarts.
+
 ### Waiting for a new member's key
 
 A wait at the global tier for a write that added members also waits for their keys:
@@ -223,10 +295,17 @@ rotated tries again the next time it starts.
   space, and unwrap it.
 </Callout>
 
-A removed member keeps everything they could already read, and the old key. The server stops
-sending them rows, and they don't get the new key. Until every device has the new key, some
-writes still use the old one: writes made offline, and writes from a device that hasn't heard of
-the rotation yet. The removed member can read those if they get hold of them.
+A removed member keeps everything they could already read, and the old key. They don't get the
+new key.
+
+Until every device has the new key, some writes still use the old one: writes made offline, and
+writes from a device that hasn't heard of the rotation or hasn't received the new key yet. This is
+expected. Each device switches to the new key once it has received it. An upload that has already
+started finishes under the old key.
+
+The server sends rows only to accounts that may read them. If only members may read the space's
+rows, the removed member doesn't get these writes. If they got hold of them another way, they could
+read them.
 
 To delete your own rows in the same transaction as the membership, use
 `db.serializableTransaction`. Read the member rows with the filter from
@@ -305,8 +384,14 @@ the removed member may hold. Listen for this with `onReport`:
 - `rotation-failed`: the key wasn't changed before a write. The next write tries again. After a
   permission refusal, this client stops trying for the session.
 - `delivery-failed`: Jazz couldn't deliver keys to the space's members. It tries again later.
-- `row-unreadable-to-others`: this user wrote a row that no other device can read. See
-  [Rows only their writer can read](#rows-only-their-writer-can-read).
+- `row-unreadable-to-others`: this device wrote a row under a key the server refused, so no other
+  device can read it. `repair` says where that stands:
+  - `waiting-for-key`: Jazz encrypts the row again once this device has the space's key. Keep this
+    device's data until then.
+  - `refused`: this user may not update the row, so the server refused the new version. If you deploy
+    permissions that allow it, Jazz tries again when the app reconnects, or in a browser after a
+    reload.
+  - `repaired`: other members can read the row again.
 - `chain-fork`: the server showed this device a key history for the space that differs from the
   one it checked before. The device keeps its keys and refuses the server's version. See
   [Encryption limits](/docs/e2ee/limits#what-the-server-can-do).
@@ -315,30 +400,6 @@ the removed member may hold. Listen for this with `onReport`:
   [encrypted text columns](/docs/e2ee/text#what-users-see).
 - `compaction-failed`: Jazz couldn't delete the deliveries of a replaced key. See
   [old key deliveries](#old-key-deliveries).
-
-### Rows only their writer can read
-
-The first encrypted write to a space also creates the space's key, and the server accepts that key
-only from a user who may update the space row. If another member writes first, the server refuses
-that write. Writes the member made right after it, or queued offline, can still be stored, but they
-use a key nobody else has. The member can read those rows, and everyone else gets them as
-unreadable.
-
-Jazz tells the member's app about each such row with `row-unreadable-to-others`, and says in
-`repair` what happens next:
-
-- `waiting-for-key`: Jazz encrypts the row again once this device gets the space's real key. That
-  needs a user who may update the space row to make an encrypted write, and a member who has the key
-  to be online. Keep this device's data until then: only this device can read the row. A member who
-  has been removed from the space gets this too, but their row stays as it is unless they are added
-  again.
-- `refused`: the server refused to let Jazz encrypt the row again, because this user may not update
-  it, or may not update another row of the same table that Jazz tried with it. If your rules let a
-  row's creator update it, Jazz can repair it.
-
-The report comes once per row and `repair` value, and again after a restart if it still holds. Jazz
-reports at most 10,000 such rows of a table at a time, and with that many it can report the same row
-more than once.
 
 ## On the backend
 

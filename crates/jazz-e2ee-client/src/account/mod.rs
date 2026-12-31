@@ -46,7 +46,7 @@ pub use devices::{ApprovedBy, DeviceInfo, DeviceStatus, PendingApproval};
 
 use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
-use crate::state::Report;
+use crate::state::{AccountCheck, Report};
 use rows::{Row, account_id_cell, uuid_cell};
 
 /// Reads and publications that keep meeting concurrent writes give up
@@ -412,6 +412,12 @@ impl E2eeClient {
         let mut accounts = self.read_public_rows(db, tx, skipped, account_ids).await?;
         self.read_public_device_keys(db, tx, skipped, &mut accounts)
             .await?;
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(hidden) = &self.shared.member_watch.borrow().keys_not_shown_of
+            && let Some((account, ..)) = accounts.get_mut(hidden)
+        {
+            account.keys.clear();
+        }
         Ok(account_ids
             .iter()
             .map(|id| accounts.remove(id).expect("every account has a ledger").0)
@@ -707,6 +713,16 @@ impl E2eeClient {
     ) -> Result<bool, ClientError> {
         self.check_stage(db)?;
         let receipt = db.commit_serializable_handle(tx).await?;
+        self.accepted_unless_offline(db, receipt).await
+    }
+
+    /// Whether the authority accepted the transaction of `receipt`: `false`
+    /// if the client went offline before it was known.
+    pub(crate) async fn accepted_unless_offline(
+        &self,
+        db: &Db,
+        receipt: jazz::db::TxReceipt,
+    ) -> Result<bool, ClientError> {
         let accepted = async {
             #[cfg(any(test, feature = "testing"))]
             self.confirmation_hold().await;
@@ -757,6 +773,10 @@ impl E2eeClient {
             let abandon = AbandonOnDrop(db, tx);
             let outcome = Box::pin(self.step(db, tx)).await;
             drop(abandon);
+            if matches!(outcome, Ok(Step::Done(_))) {
+                self.shared.account_check.set(AccountCheck::None);
+                *self.shared.account_dropped.borrow_mut() = None;
+            }
             match outcome {
                 Ok(Step::Again) => continue,
                 Ok(Step::Done(status))
@@ -1309,11 +1329,22 @@ impl E2eeClient {
                     | ProtocolError::Unsupported(_),
             )
         ) {
-            *self.account.borrow_mut() = None;
+            if self.account.borrow_mut().take().is_some() {
+                self.shared.account_check.set(AccountCheck::Owed);
+                *self.shared.account_dropped.borrow_mut() = Some(error.clone());
+            }
             *self.verified_read.borrow_mut() = None;
             *self.awaiting_read.borrow_mut() = None;
         }
         error
+    }
+
+    /// Why this device has no verified account now.
+    pub(crate) fn no_account(&self) -> ClientError {
+        match &*self.shared.account_dropped.borrow() {
+            Some(error) => ClientError::AccountDropped(Box::new(error.clone())),
+            None => ClientError::NoAccount,
+        }
     }
 
     /// Calls `f` with the last verified account while this device is active

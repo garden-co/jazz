@@ -1,3 +1,8 @@
+import {
+  heldByAnotherWorker,
+  isStoreHeldByAnotherTabError,
+  otherWorkerReleased,
+} from "../store-held-by-another-tab-error.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createBrowserSharedWorkerBaseName,
@@ -114,6 +119,9 @@ class DelayedLeasePort {
     this.emit({ type: "foreground-node-lease-cancelled" });
   }
 }
+
+/** The port of a worker that never answers. */
+const silentPort = () => new DelayedLeasePort(0, false, false);
 
 class ScriptedRuntimePort {
   private readonly listeners = new Map<string, Set<(event: MessageEvent) => void>>();
@@ -513,10 +521,11 @@ describe("browser SharedWorker realm identity", () => {
   it("returns the public timeout while retaining cancellation cleanup for a wedged worker", async () => {
     vi.useFakeTimers();
     const port = new DelayedLeasePort(10_001, false);
+    let workerCount = 0;
     vi.stubGlobal(
       "SharedWorker",
       class {
-        readonly port = port;
+        readonly port = ++workerCount === 1 ? port : silentPort();
       },
     );
 
@@ -584,7 +593,8 @@ describe("browser SharedWorker realm identity", () => {
     vi.stubGlobal(
       "SharedWorker",
       class {
-        readonly port = ++workerCount === 1 ? rejectedPort : retryPort;
+        // The first start asks two more times while no answer comes.
+        readonly port = [rejectedPort, silentPort(), silentPort(), retryPort][workerCount++]!;
       },
     );
     const options = { dbName: "cancelled-owner-admission", storageOwner: "owner" };
@@ -602,7 +612,7 @@ describe("browser SharedWorker realm identity", () => {
     const retry = SharedBrowserForegroundNodeLease.acquire(options);
     await vi.runAllTimersAsync();
     const lease = await retry;
-    expect(workerCount).toBe(2);
+    expect(workerCount).toBe(4);
     const retired = lease.retire();
     await vi.runAllTimersAsync();
     await retired;
@@ -682,6 +692,41 @@ describe("browser SharedWorker realm identity", () => {
     const retired = lease.retire();
     await vi.runAllTimersAsync();
     await retired;
+  });
+
+  it("names a worker that keeps the store, and whether it still does", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "SharedWorker",
+      class {
+        readonly port = new DelayedLeasePort(0, true, true, 0, false, "owned by another realm");
+      },
+    );
+    let query = async () => ({ held: [{ name: "jazz:browser-physical-database:kept-root" }] });
+    vi.stubGlobal("navigator", { locks: { query: () => query() } });
+
+    const acquiring = SharedBrowserForegroundNodeLease.acquire({
+      dbName: "kept-root",
+      storageOwner: "owner",
+    }).catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    const error = await acquiring;
+    expect(isStoreHeldByAnotherTabError(error)).toBe(true);
+    if (!heldByAnotherWorker(error)) throw error;
+
+    let released: boolean | undefined;
+    void otherWorkerReleased(error, () => false).then((answer) => (released = answer));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(released).toBeUndefined();
+    // A page the browser is putting away gets no answer: that isn't a release.
+    query = async () => {
+      throw new DOMException("not fully active", "InvalidStateError");
+    };
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(released).toBeUndefined();
+    query = async () => ({ held: [{ name: "jazz:browser-physical-database:other-root" }] });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(released).toBe(true);
   });
 
   it("rejects readiness when an alive runtime never finishes its five-minute startup grace", async () => {
@@ -1131,39 +1176,47 @@ describe("browser SharedWorker realm identity", () => {
     await retired;
   });
 
-  it("coalesces repeated opens behind one wedged cancellation cleanup and retries after acknowledgement", async () => {
+  it("opens again behind a wedged cancellation cleanup, up to a limit", async () => {
     vi.useFakeTimers();
-    const wedgedPort = new DelayedLeasePort(10_001, false);
-    const recoveredPort = new DelayedLeasePort(0, true);
-    let workerCount = 0;
+    const ports: DelayedLeasePort[] = [];
+    let wedged = true;
     vi.stubGlobal(
       "SharedWorker",
       class {
-        readonly port = ++workerCount === 1 ? wedgedPort : recoveredPort;
+        readonly port = wedged ? new DelayedLeasePort(10_001, false) : new DelayedLeasePort(0);
+        constructor() {
+          ports.push(this.port);
+        }
       },
     );
-    const options = { dbName: "coalesced-timeout-root", storageOwner: "owner" };
+    const options = { dbName: "wedged-cleanup-root", storageOwner: "owner" };
 
-    const first = SharedBrowserForegroundNodeLease.acquire(options);
-    const firstRejected = expect(first).rejects.toThrow("did not issue a foreground node lease");
-    await vi.advanceTimersByTimeAsync(10_000);
-    await firstRejected;
+    // Each start asks three times. A gone worker never acknowledges a
+    // cancellation, so the page may start again all the same.
+    for (let start = 1; start <= 4; start += 1) {
+      const failed = expect(SharedBrowserForegroundNodeLease.acquire(options)).rejects.toThrow(
+        "did not issue a foreground node lease",
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      await failed;
+      expect(ports).toHaveLength(3 * start);
+    }
     await expect(SharedBrowserForegroundNodeLease.acquire(options)).rejects.toThrow(
       "cancellation cleanup is still pending",
     );
-    expect(workerCount).toBe(1);
+    expect(ports).toHaveLength(12);
+    expect(ports.every((port) => !port.closed)).toBe(true);
 
-    wedgedPort.acknowledgeCancellationNow();
-    expect(wedgedPort.closed).toBe(true);
-
+    ports[0]!.acknowledgeCancellationNow();
+    expect(ports[0]!.closed).toBe(true);
+    wedged = false;
     const recovered = SharedBrowserForegroundNodeLease.acquire(options);
     await vi.runAllTimersAsync();
-    const recoveredLease = await recovered;
-    expect(recoveredLease).toBeInstanceOf(SharedBrowserForegroundNodeLease);
-    const retired = recoveredLease.retire();
+    const retired = (await recovered).retire();
     await vi.runAllTimersAsync();
     await retired;
-    expect(workerCount).toBe(2);
+    expect(ports).toHaveLength(13);
+    for (const port of ports) port.acknowledgeCancellationNow();
   });
 
   it("does not let a concurrent successful admission clear another timeout cleanup", async () => {
@@ -1177,12 +1230,15 @@ describe("browser SharedWorker realm identity", () => {
     vi.stubGlobal(
       "SharedWorker",
       class {
+        // Each of the two starts asks two more times while no answer comes.
         readonly port =
           ++workerCount === 1
             ? timedOutPort
             : workerCount === 2
               ? concurrentSuccessPort
-              : retryPort;
+              : workerCount <= 6
+                ? silentPort()
+                : retryPort;
       },
     );
     const options = { dbName: "concurrent-timeout-root", storageOwner: "owner" };
@@ -1195,18 +1251,17 @@ describe("browser SharedWorker realm identity", () => {
     await firstRejected;
     const secondLease = await second;
 
-    // The successful second admission did not own the first timeout's cleanup
-    // token. A third caller must still be coalesced rather than opening port 3.
-    await expect(SharedBrowserForegroundNodeLease.acquire(options)).rejects.toThrow(
-      "cancellation cleanup is still pending",
-    );
-    expect(workerCount).toBe(2);
+    // The successful second admission did not own the first timeout's cleanup:
+    // that port stays open until its worker has retired a possible late lease.
+    expect(timedOutPort.closed).toBe(false);
+    expect(workerCount).toBe(6);
 
     timedOutPort.acknowledgeCancellationNow();
+    expect(timedOutPort.closed).toBe(true);
     const retried = SharedBrowserForegroundNodeLease.acquire(options);
     await vi.runAllTimersAsync();
     const retriedLease = await retried;
-    expect(workerCount).toBe(3);
+    expect(workerCount).toBe(7);
 
     const retiredSecond = secondLease.retire();
     const retiredRetry = retriedLease.retire();
@@ -1274,6 +1329,33 @@ function stubUnloadableSharedWorker(failAfterMs: number | null | Array<number | 
 }
 
 describe("broker worker that never starts", () => {
+  it.each(["every time", "the first time"])(
+    "asks only once when the worker can't be created %s",
+    async (when) => {
+      vi.useFakeTimers();
+      let created = 0;
+      vi.stubGlobal(
+        "SharedWorker",
+        class {
+          readonly port = new DelayedLeasePort(0);
+          constructor() {
+            created += 1;
+            if (created === 1 || when === "every time") throw new Error("blocked worker URL");
+          }
+        },
+      );
+      const rejected = expect(
+        SharedBrowserForegroundNodeLease.acquire({
+          dbName: `uncreatable-worker-root-${when}`,
+          storageOwner: "owner",
+        }),
+      ).rejects.toThrow("blocked worker URL");
+      await vi.advanceTimersByTimeAsync(10_000);
+      await rejected;
+      expect(created).toBe(1);
+    },
+  );
+
   it("rejects the foreground lease as soon as the worker script fails to load", async () => {
     vi.useFakeTimers();
     const { ports } = stubUnloadableSharedWorker(5);
@@ -1326,21 +1408,16 @@ describe("broker worker that never starts", () => {
   it("releases a timed-out admission's retained cleanup once the worker reports it never started", async () => {
     vi.useFakeTimers();
     // The load failure arrives only after the admission timeout.
-    const { ports } = stubUnloadableSharedWorker([10_500, 5]);
+    const { ports } = stubUnloadableSharedWorker([10_500, null, null, 5]);
     const options = { dbName: "late-load-failure-root", storageOwner: "owner" };
 
     const first = SharedBrowserForegroundNodeLease.acquire(options);
     const firstRejected = expect(first).rejects.toThrow("did not issue a foreground node lease");
     await vi.advanceTimersByTimeAsync(10_000);
     await firstRejected;
-    await expect(SharedBrowserForegroundNodeLease.acquire(options)).rejects.toThrow(
-      "cancellation cleanup is still pending",
-    );
-    expect(ports[0]!.closed).toBe(false);
-
-    // No realm ever ran, so no late lease can exist: nothing is left to retain.
-    await vi.advanceTimersByTimeAsync(500);
-    expect(ports[0]!.closed).toBe(true);
+    // The worker never answered the probe, so no late lease can exist:
+    // nothing is left to retain.
+    expect(ports.every((port) => port.closed)).toBe(true);
     const second = SharedBrowserForegroundNodeLease.acquire(options);
     const secondRejected = expect(second).rejects.toBeInstanceOf(BrowserWorkerScriptLoadError);
     await vi.advanceTimersByTimeAsync(10);
