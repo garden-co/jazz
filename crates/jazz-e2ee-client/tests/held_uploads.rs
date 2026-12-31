@@ -1912,6 +1912,42 @@ fn a_new_row_whose_key_was_not_checked_goes_up_with_the_next_tab() {
     assert_eq!(alice.titles(&world, project), ["last", "owner"]);
 }
 
+/// Contract: a key made here for a first write is not told as a write that
+/// waits, also where nothing has the app's encryption, after a restart too.
+///
+/// Bob's tab ──key, task──► worker: 2 commits wait, 1 of them his
+#[test]
+fn a_key_made_for_a_first_write_is_not_counted_as_a_waiting_write() {
+    let world = World::new();
+    let alice = world.open(&world.disk(0xa1, 1));
+    let mut bob = Browser::open(&world, 0xb0, 10);
+    let project = world.project(&alice, &[&bob.tabs[0]]);
+    let _open = (alice.follow("tasks"), bob.tabs[0].follow("tasks"));
+    world.settle(&[&alice, &bob.tabs[0]]);
+    bob.offline();
+    bob.tabs[0].task(&world, project, "his");
+    world.settle(&[&bob.tabs[0]]);
+
+    let counts = |db: &Db| {
+        let told = db.upload_status();
+        assert_eq!(told.pending, db.pending_upload_ids().len());
+        assert_eq!(told.oldest_pending_at.is_some(), told.pending > 0);
+        (db.pending_upload_count(), told.pending)
+    };
+    assert_eq!(counts(&bob.tabs[0].db), (2, 1), "in the tab");
+    assert_eq!(counts(&bob.worker().db), (2, 1), "in the worker");
+    bob.restart(&world);
+    assert_eq!(counts(&bob.worker().db), (2, 1), "after a restart");
+
+    bob.online(&world);
+    alice.task(&world, project, "owner");
+    for _ in 0..2 {
+        world.settle(&[&bob.tabs[0], &alice]);
+    }
+    assert_eq!(counts(&bob.worker().db), (0, 0));
+    assert_eq!(alice.titles(&world, project), ["his", "owner"]);
+}
+
 /// Contract: any tab may discard a waiting write of its browser, connected
 /// or not. Every tab stops showing it, and what else waits goes on.
 #[test]
@@ -4505,6 +4541,24 @@ fn a_task_written_with_its_unseen_project_goes_up_while_the_owner_makes_the_key(
 #[test]
 fn a_task_written_with_its_unseen_project_brings_the_projects_key() {
     task_with_an_unseen_project(OwnersKey::After);
+}
+
+/// Contract: a key that goes up in one commit with rows of the app does not
+/// hide them: the commit is told as a write that waits.
+#[test]
+fn a_transaction_that_holds_a_key_and_a_row_is_counted_as_a_waiting_write() {
+    let world = World::with(&members_update());
+    let alice = world.open(&world.disk(0xa1, 1));
+    let mut bob = world.open(&world.disk(0xb0, 2));
+    bob.offline();
+    let project = world.project(&alice, &[&bob]);
+    bob.project_and_task(&world, project, "his", None).unwrap();
+    for table in ["__e2ee_spaces", "projects", "tasks"] {
+        let waiting = bob.db.pending_upload_rows(table).unwrap();
+        assert_eq!(waiting.len(), 1, "{table}");
+    }
+    assert_eq!(bob.db.pending_upload_count(), 1, "one commit");
+    assert_eq!(bob.db.upload_status().pending, 1);
 }
 
 fn task_with_an_unseen_project(owner: OwnersKey) {

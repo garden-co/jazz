@@ -663,6 +663,38 @@ fn the_fallback_fires_after_the_delay() {
     assert_eq!(metrics.resolved_by_writer, 0);
 }
 
+/// Contract: a resolution that is lost with the device that made it is not
+/// told as a write that waits, and costs nothing: another device makes the
+/// same merge.
+///
+/// ```text
+/// writer ──resolution──✗ (never comes back)
+/// editor ──after the delay──► resolution, "a B C"
+/// ```
+#[test]
+fn a_resolution_lost_with_its_device_is_made_again_by_another() {
+    let net = Net::with(true, "editor");
+    let row = net.insert(0, "a b c");
+    net.sync_all();
+    net.concurrent(row, "a B c", "a b C");
+    net.settle(&[2]);
+    net.resolve(&[1]);
+    let writer = &net.devices[1].db;
+    assert_eq!(writer.pending_upload_count(), 1, "its resolution waits");
+    assert_eq!(writer.upload_status().pending, 0);
+    assert!(net.rows("resolution").is_empty(), "it never went up");
+    net.offline(1);
+
+    net.advance(RESOLUTION_DELAY + RESOLUTION_JITTER);
+    net.settle(&[2]);
+    let resolutions = net.rows("resolution");
+    assert_eq!(resolutions.len(), 1);
+    assert_eq!(kind(&resolutions[0]).as_deref(), Some("merged"));
+    for i in [0, 2] {
+        assert_eq!(net.read(i, row).as_deref(), Some("a B C"));
+    }
+}
+
 /// Contract: a client writing the row (here only its plaintext title)
 /// resolves the row's unresolved marks at once, in commits of their own.
 #[test]

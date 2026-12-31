@@ -128,7 +128,9 @@ pub struct SyncStatus {
     pub link: Link,
     /// Transactions this client committed that the server has neither
     /// accepted nor rejected yet, including ones recovered from local
-    /// storage after a restart.
+    /// storage after a restart. The first key Jazz makes for an
+    /// encrypted space and texts it merges by itself are not counted, unless
+    /// they share a transaction with a write of the app.
     pub pending_uploads: usize,
     /// When the oldest of them was committed, in Unix ms.
     pub oldest_pending_at: Option<u64>,

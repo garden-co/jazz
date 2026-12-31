@@ -2484,9 +2484,10 @@ impl JazzClient {
         self.shared.settle(transactions.release(db)).await
     }
 
-    /// How many of this client's commits await the server's verdict.
+    /// How many of this client's writes await the server's verdict, as
+    /// [`Self::upload_status`] counts them.
     pub fn pending_uploads(&self) -> usize {
-        self.shared.db.pending_upload_count()
+        self.shared.db.upload_status().pending
     }
 
     /// Wait until every write committed so far reached the server, failing

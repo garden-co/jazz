@@ -117,7 +117,9 @@ pub(crate) use reseal::RESEALS;
 #[serde(rename_all = "camelCase")]
 pub struct UploadStatus {
     /// Commits awaiting the upstream's verdict (see
-    /// [`Db::pending_upload_count`]).
+    /// [`Db::pending_upload_count`]), without those the encryption runtime
+    /// makes by itself: this is what an app is told waits, or is lost with
+    /// the store, and what [`Db::wait_for_sync`] waits for.
     pub pending: usize,
     /// When the oldest of them was committed, in Unix ms.
     pub oldest_pending_at: Option<u64>,
@@ -2545,6 +2547,11 @@ impl Pending {
     /// Where it orders among unsettled versions.
     fn order(&self) -> Order {
         (self.clock, *self.id.node.as_bytes(), self.id.time.0)
+    }
+
+    /// Whether the app wrote it, not the encryption runtime by itself.
+    fn of_app(&self) -> bool {
+        !runtime_commit(&self.ops)
     }
 }
 
@@ -15142,9 +15149,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .map_or_else(Vec::new, |queue| queue.borrow().row_ids(stored)))
     }
 
-    /// The ids the pending commits upload under, sorted: a relayed commit
-    /// uploads under its session's id, so a host holding both a session and
-    /// the store that relays it counts each write once by this id.
+    /// The ids under which the commits [`UploadStatus::pending`] counts
+    /// upload, sorted: a relayed commit uploads under its session's id, so a
+    /// host holding both a session and the store that relays it counts each
+    /// write once by this id.
     pub fn pending_upload_ids(&self) -> Vec<TxId> {
         let mut ids: Vec<_> = self
             .inner
@@ -15152,7 +15160,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             .borrow()
             .as_ref()
             .map_or_else(Vec::new, |queue| {
-                queue.borrow().iter().map(|pending| pending.id).collect()
+                let queue = queue.borrow();
+                let of_app = queue.iter().filter(|pending| pending.of_app());
+                of_app.map(|pending| pending.id).collect()
             });
         ids.sort_unstable();
         ids.dedup();
@@ -15171,13 +15181,14 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .as_ref()
                 .map_or((0, None), |queue| {
                     let queue = queue.borrow();
-                    (
-                        queue.len(),
-                        queue
-                            .iter()
-                            .map(|p| crate::db::shard::hlc_ms(p.clock))
-                            .min(),
-                    )
+                    let of_app = queue.iter().filter(|pending| pending.of_app());
+                    of_app.fold((0, None), |(count, oldest), pending| {
+                        let at = crate::db::shard::hlc_ms(pending.clock);
+                        (
+                            count + 1,
+                            Some(oldest.map_or(at, |oldest: u64| oldest.min(at))),
+                        )
+                    })
                 });
         let refusals = self.inner.refusals.borrow();
         UploadStatus {
