@@ -4,12 +4,20 @@
 //! empty page cache. SQLite then reads it one page at a time, each read
 //! paying the disk's latency (about 9 ms on a Drive: about 1 MB/s), so for
 //! minutes after a start queries crawl and time out. Reading the same file
-//! in large blocks from several readers at once runs at the disk's
-//! bandwidth instead, and fills the page cache in seconds.
+//! in larger blocks from several readers at once runs at the disk's
+//! bandwidth instead, and fills the page cache far sooner.
 //!
 //! The warm-up runs beside the core: connections are served while it reads,
-//! and every page it has read is a page a query no longer waits for. It
-//! reads the WAL first, then the store from its start (where SQLite keeps
+//! and every page it has read is a page a query no longer waits for. But a
+//! query's own reads share the disk with it. On a disk with a limited
+//! bandwidth or number of reads per second (most cloud volumes), everything
+//! the warm-up asks for beyond that limit only queues, and each page a query
+//! needs waits behind that queue. So the warm-up starts with one reader and
+//! uses more only while that reads clearly more (`Pace`): a Drive gets many
+//! readers, a limited disk one or two, which read it about as fast. Queries
+//! can still be slower than on an idle disk until it ends.
+//!
+//! It reads the WAL first, then the store from its start (where SQLite keeps
 //! its schema and the first pages of its tables and indexes), and stops at
 //! the smaller of the store's size and [`DEFAULT_SHARE_PERCENT`] of the
 //! core's memory, the share past which the memory warning
@@ -38,7 +46,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
@@ -46,11 +55,20 @@ use tracing::{info, warn};
 /// The share of the core's memory the warm-up may fill: the memory
 /// warning's threshold.
 pub const DEFAULT_SHARE_PERCENT: u64 = crate::memory_warning::DEFAULT_THRESHOLD_PERCENT;
-/// Readers reading at once. A network disk serves parallel reads at many
-/// times the rate of one sequential reader.
-pub const DEFAULT_READERS: usize = 16;
-/// Bytes each read asks for.
-pub const DEFAULT_BLOCK_BYTES: usize = 2 * 1024 * 1024;
+/// The most readers reading at once. A disk with a high latency (a Drive)
+/// serves this many reads at many times the rate of one sequential reader;
+/// `Pace` uses fewer where more would only queue.
+pub const DEFAULT_MAX_READERS: usize = 64;
+/// Bytes each read asks for: small, because a query's read waits for the
+/// reads queued before it.
+pub const DEFAULT_BLOCK_BYTES: usize = 256 * 1024;
+/// How long the warm-up reads with one number of readers before `Pace`
+/// looks at what that got.
+const PACE_WINDOW: Duration = Duration::from_millis(200);
+/// The blocks each reader reads in a window, on average: a window on a slow
+/// or stalled disk lasts until they are read, so `Pace` never takes "too
+/// little read to tell" for "no slower".
+const PACE_WINDOW_BLOCKS: u64 = 4;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -251,6 +269,103 @@ impl WarmupProgress {
     }
 }
 
+/// How many readers the warm-up uses, from how fast the last window read.
+///
+/// ```text
+/// Up:   twice the readers, kept while they read at least 25% more
+/// Hold: PACE_HOLD windows, then try Up or Down, in turns
+/// Down: half the readers, kept while they read at least 90% as much
+/// ```
+///
+/// It needs to know nothing about the disk, or about the queries running
+/// beside it, and a wrong step (a window that read cached blocks, or shared
+/// the disk with a burst of queries) is tried again a few seconds later.
+#[derive(Debug)]
+struct Pace {
+    readers: usize,
+    max_readers: usize,
+    /// Bytes per second before the step being tried.
+    before: f64,
+    step: PaceStep,
+    try_up_next: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PaceStep {
+    Up,
+    Down,
+    /// Windows left before the next try.
+    Hold(u32),
+}
+
+/// Windows between two tries: 3 s.
+const PACE_HOLD: PaceStep = PaceStep::Hold(15);
+
+impl Pace {
+    fn new(max_readers: usize) -> Self {
+        Self {
+            readers: 1,
+            max_readers: max_readers.max(1),
+            before: 0.0,
+            step: PaceStep::Up,
+            try_up_next: false,
+        }
+    }
+
+    fn double(&mut self) {
+        self.readers = (self.readers * 2).min(self.max_readers);
+    }
+
+    fn halve(&mut self) {
+        self.readers = (self.readers / 2).max(1);
+    }
+
+    /// The last window read `rate` bytes per second with `self.readers`:
+    /// set how many the next one uses.
+    fn next(&mut self, rate: f64) {
+        match self.step {
+            PaceStep::Up if rate >= 1.25 * self.before => {
+                self.before = rate;
+                if self.readers < self.max_readers {
+                    self.double();
+                } else {
+                    self.step = PACE_HOLD;
+                }
+            }
+            PaceStep::Up => {
+                self.halve();
+                self.step = PACE_HOLD;
+            }
+            PaceStep::Down if rate >= 0.9 * self.before => {
+                if self.readers > 1 {
+                    self.halve();
+                } else {
+                    self.step = PACE_HOLD;
+                }
+            }
+            PaceStep::Down => {
+                self.double();
+                self.step = PACE_HOLD;
+            }
+            PaceStep::Hold(left) if left > 1 => self.step = PaceStep::Hold(left - 1),
+            PaceStep::Hold(_) => {
+                self.before = rate;
+                let up = self.try_up_next;
+                self.try_up_next = !up;
+                if up && self.readers < self.max_readers {
+                    self.double();
+                    self.step = PaceStep::Up;
+                } else if !up && self.readers > 1 {
+                    self.halve();
+                    self.step = PaceStep::Down;
+                } else {
+                    self.step = PACE_HOLD;
+                }
+            }
+        }
+    }
+}
+
 /// What a finished warm-up did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WarmupOutcome {
@@ -258,17 +373,20 @@ pub struct WarmupOutcome {
     pub elapsed: Duration,
     /// Whether it stopped early because it was asked to.
     pub stopped: bool,
-    /// Reads that failed. A failed read ends that reader: the warm-up only
-    /// ever speeds reads up, so it gives up rather than retries.
+    /// Reads that failed. A failed read ends the reading of that file: the
+    /// warm-up only ever speeds reads up, so it gives up rather than retries.
     pub errors: u64,
+    /// The most readers it used at once.
+    pub peak_readers: usize,
 }
 
-/// Read `plan` with `readers` readers taking `block` bytes at a time, in
-/// file order, until done or `stop` is set, reporting to `progress`.
+/// Read `plan` with up to `max_readers` readers (`Pace`) taking `block`
+/// bytes at a time, in file order, until done or `stop` is set, reporting to
+/// `progress`.
 pub fn warm(
     plan: &WarmupPlan,
     progress: &WarmupProgress,
-    readers: usize,
+    max_readers: usize,
     block: usize,
     stop: &AtomicBool,
 ) -> WarmupOutcome {
@@ -278,38 +396,84 @@ pub fn warm(
     progress.warming.store(true, Ordering::Release);
     let read_bytes = AtomicU64::new(0);
     let errors = AtomicU64::new(0);
+    let mut pace = Pace::new(max_readers);
+    let mut peak_readers = 0;
     let mut stopped = false;
     for file in &plan.files {
         let cursor = AtomicU64::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..readers.max(1) {
-                scope.spawn(|| {
-                    let mut buf = vec![0u8; block.max(4096)];
-                    loop {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let offset = cursor.fetch_add(buf.len() as u64, Ordering::Relaxed);
-                        if offset >= file.bytes {
-                            return;
-                        }
-                        let want = (file.bytes - offset).min(buf.len() as u64) as usize;
-                        match read_at(&file.file, &mut buf[..want], offset) {
-                            // The file shrank (a checkpoint truncated the WAL).
-                            Ok(0) => return,
-                            Ok(read) => {
-                                read_bytes.fetch_add(read as u64, Ordering::Relaxed);
-                                progress
-                                    .read_bytes
-                                    .fetch_add(read as u64, Ordering::Relaxed);
-                            }
-                            Err(_) => {
-                                errors.fetch_add(1, Ordering::Relaxed);
-                                return;
-                            }
-                        }
+        // Readers past this many return; the pace may start them again.
+        let readers = AtomicUsize::new(pace.readers);
+        // Set by the first reader that finds nothing more to read.
+        let ended = AtomicBool::new(false);
+        let (end, file_end) = mpsc::channel();
+        let read = |index: usize| {
+            let mut buf = vec![0u8; block.max(4096)];
+            while index < readers.load(Ordering::Relaxed) {
+                let offset = cursor.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                if stop.load(Ordering::Relaxed)
+                    || ended.load(Ordering::Relaxed)
+                    || offset >= file.bytes
+                {
+                    return true;
+                }
+                let want = (file.bytes - offset).min(buf.len() as u64) as usize;
+                match read_at(&file.file, &mut buf[..want], offset) {
+                    // The file shrank (a checkpoint truncated the WAL).
+                    Ok(0) => return true,
+                    Ok(read) => {
+                        read_bytes.fetch_add(read as u64, Ordering::Relaxed);
+                        progress
+                            .read_bytes
+                            .fetch_add(read as u64, Ordering::Relaxed);
                     }
-                });
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let (read, ended) = (&read, &ended);
+        std::thread::scope(|scope| {
+            let mut running: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
+            loop {
+                peak_readers = peak_readers.max(pace.readers);
+                for index in 0..pace.readers {
+                    if running
+                        .get(index)
+                        .is_some_and(|reader| !reader.is_finished())
+                    {
+                        continue;
+                    }
+                    let end = end.clone();
+                    let reader = scope.spawn(move || {
+                        if read(index) {
+                            ended.store(true, Ordering::Relaxed);
+                            let _ = end.send(());
+                        }
+                    });
+                    if index < running.len() {
+                        running[index] = reader;
+                    } else {
+                        running.push(reader);
+                    }
+                }
+                let window = Instant::now();
+                let before = read_bytes.load(Ordering::Relaxed);
+                let enough = PACE_WINDOW_BLOCKS * (pace.readers * block.max(4096)) as u64;
+                let read = loop {
+                    if file_end.recv_timeout(PACE_WINDOW).is_ok() {
+                        // The scope waits for the reads in flight.
+                        return;
+                    }
+                    let read = read_bytes.load(Ordering::Relaxed) - before;
+                    if read >= enough {
+                        break read;
+                    }
+                };
+                pace.next(read as f64 / window.elapsed().as_secs_f64());
+                readers.store(pace.readers, Ordering::Relaxed);
             }
         });
         if stop.load(Ordering::Relaxed) {
@@ -323,6 +487,7 @@ pub fn warm(
         elapsed: started.elapsed(),
         stopped,
         errors: errors.into_inner(),
+        peak_readers,
     }
 }
 
@@ -362,7 +527,7 @@ pub fn spawn(
         String::new()
     };
     info!(
-        "Store warm-up: reading {} MiB of the {} MiB store{capped} with {DEFAULT_READERS} readers",
+        "Store warm-up: reading {} MiB of the {} MiB store{capped}",
         plan.bytes() / MIB,
         plan.store_bytes / MIB,
     );
@@ -374,13 +539,13 @@ pub fn spawn(
             let outcome = warm(
                 &plan,
                 &progress,
-                DEFAULT_READERS,
+                DEFAULT_MAX_READERS,
                 DEFAULT_BLOCK_BYTES,
                 &stop,
             );
             let secs = outcome.elapsed.as_secs_f64();
             let line = format!(
-                "Store warm-up: {} {} MiB in {secs:.1}s ({:.0} MiB/s)",
+                "Store warm-up: {} {} MiB in {secs:.1}s ({:.0} MiB/s, up to {} at once)",
                 if outcome.stopped {
                     "stopped after"
                 } else {
@@ -388,6 +553,10 @@ pub fn spawn(
                 },
                 outcome.bytes / MIB,
                 outcome.bytes as f64 / MIB as f64 / secs.max(0.001),
+                match outcome.peak_readers {
+                    1 => "1 read".to_owned(),
+                    readers => format!("{readers} reads"),
+                },
             );
             if outcome.errors > 0 {
                 warn!(
@@ -482,6 +651,75 @@ mod tests {
             ]
         );
         assert_eq!(run(&plan, 3, 100_000).bytes, plan.cap_bytes);
+    }
+
+    /// A warm-up starts with one reader, however many it may use. The store
+    /// is smaller than the four blocks the first window reads, so it ends
+    /// before the pace could change.
+    #[test]
+    fn a_warm_up_starts_with_one_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = store(dir.path(), 200_000, 0);
+        let outcome = run(&WarmupPlan::new(&files, GIB, 70), 64, 64 * 1024);
+        assert_eq!((outcome.bytes, outcome.peak_readers), (200_000, 1));
+    }
+
+    /// Pace a warm-up for `windows` windows on a disk that gives each reader
+    /// `per_reader` MiB/s, and all of them at most `limit`: the readers of
+    /// each window.
+    fn paced(pace: &mut Pace, windows: usize, per_reader: f64, limit: f64) -> Vec<usize> {
+        (0..windows)
+            .map(|_| {
+                let readers = pace.readers;
+                pace.next((readers as f64 * per_reader).min(limit) * MIB as f64);
+                readers
+            })
+            .collect()
+    }
+
+    /// On a limited disk (a cloud volume) more readers read no more, they
+    /// only make queries' reads wait: the warm-up tries more now and then,
+    /// for one window, and otherwise keeps to the fewest that use the disk.
+    #[test]
+    fn a_limited_disk_gets_few_readers() {
+        // One reader nearly fills it.
+        let mut pace = Pace::new(64);
+        let readers = paced(&mut pace, 1000, 110.0, 125.0);
+        assert_eq!(readers[..4], [1, 2, 1, 1]);
+        assert_eq!(readers.iter().max(), Some(&2));
+        let more = readers.iter().filter(|readers| **readers > 1).count();
+        assert!(more <= 40, "{more} of 1000 windows used a second reader");
+
+        // It takes two to fill it.
+        let mut pace = Pace::new(64);
+        let readers = paced(&mut pace, 1000, 70.0, 125.0);
+        assert_eq!(readers[..5], [1, 2, 4, 2, 2]);
+        let more = readers.iter().filter(|readers| **readers > 2).count();
+        assert!(more <= 40, "{more} of 1000 windows used over two readers");
+    }
+
+    /// A Drive takes 9 ms for each read but serves many at once: 256 KiB
+    /// per 9 ms is 28 MiB/s for one reader, and the warm-up is at full speed
+    /// after six windows (1.2 s).
+    #[test]
+    fn a_disk_with_a_high_latency_gets_many_readers() {
+        let mut pace = Pace::new(64);
+        let readers = paced(&mut pace, 1000, 28.0, 10_000.0);
+        assert_eq!(readers[..8], [1, 2, 4, 8, 16, 32, 64, 64]);
+        let fewer = readers.iter().filter(|readers| **readers < 64).count();
+        assert!(fewer <= 50, "{fewer} of 1000 windows used fewer readers");
+    }
+
+    /// A misleading window corrects itself: a Drive whose first blocks were
+    /// cached (one reader looks faster than two) still gets its readers.
+    #[test]
+    fn a_misleading_window_is_tried_again() {
+        let mut pace = Pace::new(64);
+        pace.next(5_000.0 * MIB as f64);
+        paced(&mut pace, 3, 28.0, 10_000.0);
+        assert_eq!(pace.readers, 1, "two readers looked slower than the cache");
+        paced(&mut pace, 50, 28.0, 10_000.0);
+        assert_eq!(pace.readers, 64);
     }
 
     /// A cap under the WAL's size reads only part of the WAL, nothing of

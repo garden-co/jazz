@@ -389,10 +389,11 @@ pub async fn run_until(
             })?,
         )
     };
-    // Warms the store beside the listener: it never delays serving, and
-    // stops when this function returns. Its files are opened before the
-    // store opens and never closed: closing a handle would drop SQLite's
-    // locks on the file (see `store_warmup`).
+    // Warms the store beside the listener: serving doesn't wait for it, but
+    // queries share the disk with it (`store_warmup` says how it leaves them
+    // room). It stops when this function returns. Its files are opened before
+    // the store opens and never closed: closing a handle would drop SQLite's
+    // locks on the file.
     let warm_files = if in_memory {
         None
     } else if limits.warm_store {
