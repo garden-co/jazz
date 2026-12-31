@@ -9,18 +9,22 @@ name: Release publish
 #     every asset to the draft GitHub release.
 #   publish (one approval: every leg waits on `publish` at the same moment,
 #     so one review approves them all), in parallel:
-#     npm             the prebuilt tarballs, dependencies first
+#     npm             the prebuilt tarballs, dependencies first; then a job
+#                     without approval waits until npm serves them all
+#                     but the React Native ones
 #     crates.io       cargo publish in dependency order (already verified)
 #     Maven           the prebuilt jar/aar, bundled and checked; uploaded to
 #                     Maven Central only when dev/release-publish/kotlin-channel.sh
 #                     says central (paused: the GitHub release's files until then)
 #     Go              push packages/jazz-go/v<version>
-#     Swift           push and tag garden-co/jazz-swift
+#     Swift           push and tag garden-co/jazz-swift, once the GitHub release
+#                     is public: the package downloads its library from it
 #     Inspector       stage and promote the prebuilt deployment (after npm)
 #   The language files include, once jazz-kotlin is Kotlin Multiplatform,
 #   jazz-kotlin-maven-<version>.zip (a local Maven repository), next to the
 #   jar and AAR, which are unchanged.
-#   finalize: tag v<version> and publish the draft release, as Latest, last.
+#   finalize: tag v<version> and publish the draft release, as Latest, once npm
+#     serves them and every other leg but Swift, which waits for it, is done.
 #
 # Every leg skips what is already published, so "Re-run failed jobs" resumes
 # a partial publish. mode=dry-run (the default) does everything but publish:
@@ -700,6 +704,8 @@ jobs:
     # npm trusted publishing accepts only GitHub-hosted runners.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      packages: ${{ steps.publish.outputs.packages }}
     environment: ${{ inputs.mode == 'publish' && 'publish' || '' }}
     permissions:
       actions: read
@@ -728,7 +734,63 @@ jobs:
       - name: Refuse to move latest back
         run: node --input-type=module -e 'const { checkLatest } = await import("./dev/artifacts/latest-guard.mjs"); checkLatest(process.env.VERSION);'
       - name: Publish
+        id: publish
         run: node dev/release-publish/npm-publish.mjs npm "${VERSION}" ${{ inputs.mode == 'publish' && ' ' || '--dry-run' }}
+
+  # npm lists a version minutes after accepting it, the React Native packages
+  # sometimes much later: those don't hold up the release. A job of its own, so that
+  # "Re-run failed jobs" continues the wait without publishing or asking for
+  # approval again. It only reads the public registry.
+  npm-served:
+    name: npm serves every package
+    needs: [resolve, npm]
+    if: ${{ !cancelled() && needs.npm.result == 'success' }}
+    runs-on: ubuntu-24.04
+    # Longer than the wait, so its log says what was missing.
+    timeout-minutes: 25
+    cache-mode: none
+    permissions:
+      contents: read
+    env:
+      PACKAGES: ${{ needs.npm.outputs.packages }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          sparse-checkout: dev/release-publish
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Wait until npm serves them
+        if: inputs.mode == 'publish'
+        env:
+          WAIT_MINUTES: "20"
+        run: node dev/release-publish/await-npm.mjs "${WAIT_MINUTES}"
+      # A dry run publishes nothing to wait for. It checks the answers on the
+      # real registry: the same packages at the latest version pass; another
+      # file and a version that doesn't exist are refused.
+      - name: Try the wait on the latest version (dry run)
+        if: inputs.mode != 'publish'
+        run: |
+          set -euo pipefail
+          await=dev/release-publish/await-npm.mjs
+          latest=$(npm view jazz-tools version)
+          released=$(jq -r '.[].spec | sub("@[^@/]+$"; "")' <<<"${PACKAGES}" | while read -r name; do
+            npm view "${name}@${latest}" dist.integrity --json |
+              jq -c --arg spec "${name}@${latest}" '{spec: $spec, integrity: .}'
+          done | jq -sc .)
+          [ "$(jq length <<<"${released}")" = "$(jq length <<<"${PACKAGES}")" ]
+          PACKAGES="${released}" node "${await}" 1
+          other=$(jq -c '.[0].integrity as $i | map(select(.spec | startswith("jazz-tools@")).integrity = $i)' <<<"${released}")
+          missing=$(jq -c --arg v "@${latest}" 'map(.spec |= rtrimstr($v) + "@0.0.0-missing")' <<<"${released}")
+          for refused in "${other}" "${missing}"; do
+            if PACKAGES="${refused}" node "${await}" 0; then
+              echo "::error::the wait accepted a package that isn't on npm"
+              exit 1
+            fi
+          done
+          echo "Dry run: would wait for $(jq -r 'map(.spec) | join(", ")' <<<"${PACKAGES}")"
 
   crates:
     name: crates.io
@@ -955,12 +1017,58 @@ jobs:
     needs: [resolve, ready]
     if: ${{ !cancelled() && needs.ready.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Mostly the wait below. A job's limit starts once it runs, so the time
+    # until someone approves doesn't count.
+    timeout-minutes: 60
     environment: ${{ inputs.mode == 'publish' && 'publish' || '' }}
     permissions:
       actions: read
       contents: read
     steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          sparse-checkout: dev/release-publish
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          name: release-swift-mirror
+          path: jazz-swift
+      # SwiftPM pins the library by URL and checksum, and tags are never moved,
+      # so nothing is pushed before anyone can download it. finalize publishes
+      # the release after the other legs; if it fails or is skipped, this gives
+      # up with nothing pushed, and "Re-run failed jobs" runs both again.
+      - name: Wait for the public release to serve the library
+        if: inputs.mode == 'publish'
+        env:
+          WAIT_MINUTES: "45"
+          GH_TOKEN: ${{ github.token }}
+        run: node dev/release-publish/await-swift-library.mjs jazz-swift/Package.swift "${VERSION}" "${WAIT_MINUTES}"
+      # A dry run publishes no release to wait for. It checks both answers on
+      # real downloads: the latest release passes, and the same package naming
+      # a release that doesn't exist is refused.
+      - name: Try the wait on the latest release (dry run)
+        if: inputs.mode != 'publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          await=dev/release-publish/await-swift-library.mjs
+          latest=$(gh release view -R "${GH_REPO}" --json tagName --jq .tagName)
+          latest="${latest#v}"
+          curl -sSfL -o latest.swift "https://raw.githubusercontent.com/garden-co/jazz-swift/${latest}/Package.swift"
+          node "${await}" latest.swift "${latest}" 1
+          sed "s|/download/v${latest}/|/download/v0.0.0-missing/|" latest.swift > missing.swift
+          if node "${await}" missing.swift 0.0.0-missing 0; then
+            echo "::error::the wait accepted a library that isn't public"
+            exit 1
+          fi
+          echo "Dry run: would wait for v${VERSION}'s library:"
+          grep -F "/releases/download/v${VERSION}/" jazz-swift/Package.swift
       # A token for garden-co/jazz-swift alone (contents: write), minted per
       # run by the jazz-swift-mirror GitHub App.
       - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
@@ -972,12 +1080,6 @@ jobs:
           owner: garden-co
           repositories: jazz-swift
           permission-contents: write
-      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ needs.resolve.outputs.run_id }}
-          name: release-swift-mirror
-          path: jazz-swift
       - name: Push and tag the mirror
         env:
           MIRROR_TOKEN: ${{ steps.mirror-token.outputs.token }}
@@ -1060,11 +1162,10 @@ jobs:
     needs:
       [
         resolve,
-        npm,
+        npm-served,
         crates,
         maven,
         go,
-        swift,
         inspector-preflight,
         inspector-promote,
         rivet-image-publish,
@@ -1072,9 +1173,9 @@ jobs:
     if: >-
       ${{ !cancelled() &&
           needs.rivet-image-publish.result == 'success' &&
-          needs.npm.result == 'success' && needs.crates.result == 'success' &&
+          needs.npm-served.result == 'success' && needs.crates.result == 'success' &&
           needs.maven.result == 'success' && needs.go.result == 'success' &&
-          needs.swift.result == 'success' && needs.inspector-preflight.result == 'success' &&
+          needs.inspector-preflight.result == 'success' &&
           (needs.inspector-promote.result == 'success' || inputs.mode != 'publish') }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
@@ -1156,6 +1257,7 @@ jobs:
         ready,
         rivet-image-publish,
         npm,
+        npm-served,
         crates,
         maven,
         go,
