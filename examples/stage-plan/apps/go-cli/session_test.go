@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -125,5 +126,78 @@ func TestSessionDeviceAccounts(t *testing.T) {
 	restored := waitStatus(t, ow, jazz.SessionReady)
 	if restored.User == nil || created.User == nil || restored.User.Account != created.User.Account {
 		t.Fatalf("restored %+v, created %+v", restored.User, created.User)
+	}
+}
+
+// A new user who signs in on a device with a guest gets the guest's account
+// and data, unless the app turned that off: then the guest stays until the
+// app links it.
+//
+//	guest ──► a show    carol signs in ──► default: carol has the show
+//	                                   └─► off:     still the guest, until
+//	                                                LinkDeviceAccount
+func TestSessionLinksTheGuestUnlessTurnedOff(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	srv := testServer(t)
+	off := false
+	for _, test := range []struct {
+		name string
+		link *bool
+	}{{"default", nil}, {"off", &off}} {
+		t.Run(test.name, func(t *testing.T) {
+			var token atomic.Value
+			token.Store("")
+			s := openSession(t, ctx, srv, jazz.Token(func(context.Context, jazz.TokenReason) (string, error) {
+				return token.Load().(string), nil
+			}), jazz.SessionOptions{Start: jazz.StartWithDevice, LinkGuest: test.link})
+			w, err := s.Watch(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			guest := waitStatus(t, w, jazz.SessionReady)
+			if guest.User == nil || guest.User.Kind != "device" {
+				t.Fatalf("the guest: %+v", guest.User)
+			}
+			asGuest, err := s.DB(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer asGuest.Close()
+			show, err := ensureShow(ctx, asGuest, "Guest Night")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			token.Store("token-carol-" + test.name)
+			if err := s.Refresh(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if test.link != nil {
+				still, err := s.Snapshot(ctx)
+				if err != nil || still.User == nil || still.User.Kind != "device" ||
+					still.User.Account != guest.User.Account {
+					t.Fatalf("after carol signed in: %+v, %v; want still the guest", still.User, err)
+				}
+				if err := s.LinkDeviceAccount(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			carol := waitStatus(t, w, jazz.SessionReady)
+			for carol.User == nil || carol.User.Kind != "backend" {
+				carol = waitStatus(t, w, jazz.SessionReady)
+			}
+			if carol.User.Account != guest.User.Account {
+				t.Fatalf("carol has account %s, the guest had %s", carol.User.Account, guest.User.Account)
+			}
+			asCarol, err := s.DB(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer asCarol.Close()
+			if got, err := ensureShow(ctx, asCarol, "Carol's own"); err != nil || got.ID != show.ID {
+				t.Fatalf("carol's show: %+v, %v; want the guest's %s", got, err, show.ID)
+			}
+		})
 	}
 }
