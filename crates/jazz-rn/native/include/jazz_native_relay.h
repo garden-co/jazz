@@ -58,6 +58,9 @@ typedef enum jazz_native_relay_status {
   /* The local store was written in a storage format this build does not read.
    * Wrappers surface it with the stable code "unsupported_storage_codecs". */
   JAZZ_NATIVE_RELAY_UNSUPPORTED_STORAGE_CODECS = 10,
+  /* The app's schema, with the versions and migrations it ships, is over the
+   * attachment limit (16 MiB). */
+  JAZZ_NATIVE_RELAY_SCHEMA_TOO_LARGE = 11,
 } jazz_native_relay_status;
 
 /* Stateless account crypto. No database or network is opened. Secret output

@@ -170,7 +170,11 @@ the `JazzSchema`, validates scope and the non-`SYSTEM` author, and validates
 the typed claims before it admits the scope. `auth_scope` is required: omitted,
 `null`, empty, and whitespace-only values fail before a capability is minted or
 a relay registry entry can exist. Admission input is bounded to
-1 MiB independently of peer-frame limits. Credential-bearing claims named
+1 MiB independently of peer-frame limits. A schema attached separately, to an
+account or private session, carries every schema version the app ships in full
+and has its own 16 MiB bound: one over it returns
+`JAZZ_NATIVE_RELAY_SCHEMA_TOO_LARGE`, which React Native throws with the stable
+`error.code` `schema_too_large`. Credential-bearing claims named
 `authorization`, `access_token`, `refresh_token`, `id_token`,
 `bearer_token`, or `token` (case-insensitive) fail closed. This is a boundary
 rule, not a replacement for JWT verification: platform authentication verifies
