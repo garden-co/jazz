@@ -5877,14 +5877,17 @@ export class Db {
     resolveDrain(
       (async () => {
         try {
+          const onlyWaiting = this.onlyWaitingForKeys(syncAbort.signal, options.waitForKeys);
           await Promise.race([
             this.settleUnwritten(syncAbort.signal, options.waitForKeys),
             cancelled,
           ]);
           let unwritten: number;
+          let waiting: number | void;
           do {
             unwritten = this.unwrittenWrites().length;
-            await Promise.race([
+            waiting = await Promise.race([
+              onlyWaiting,
               this.runtimeSource.waitForPendingWrites?.(syncAbort.signal) ??
                 this.connection.waitForPendingWrites({
                   inFlightStreams: this.streamsMayFinish?.signal,
@@ -5897,6 +5900,15 @@ export class Db {
             console.warn(
               `Jazz closed while ${unwritten} write(s) still waited for an encryption key. They weren't stored yet and are lost.`,
             );
+          if (waiting)
+            console.warn(
+              `Jazz closed while ${waiting} write(s) still waited for an encryption key. ${
+                this.config.driver?.type === "memory"
+                  ? "They are lost, as this client keeps its data only in memory."
+                  : "They stay on this device, and upload once the account signs in here again and has the key."
+              }`,
+            );
+          syncAbort.abort();
         } catch (error) {
           syncAbort.abort();
           if (this.gracefulDrain === drain) this.gracefulDrain = null;
@@ -5932,6 +5944,29 @@ export class Db {
     });
     ended.addEventListener("abort", () => clearTimeout(timer));
     await Promise.race([Promise.allSettled(unwritten), expired]);
+  }
+
+  /** How many stored writes wait for a key, once only those are left and none moved for {@link KEY_WAIT_MS} online. */
+  private async onlyWaitingForKeys(ended: AbortSignal, waitForKeys?: boolean): Promise<number> {
+    const encryption = this.runtimeSource.encryptionHandle?.();
+    if (waitForKeys || !encryption || this.successor) return new Promise<never>(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    ended.addEventListener("abort", () => clearTimeout(timer));
+    let since = performance.now();
+    for (let ids: string[] = [], unwritten = 0; ;) {
+      await new Promise<void>((resolve) => (timer = setTimeout(resolve, 200)));
+      const inStore = await this.connection.storePendingUploads().catch(() => undefined);
+      const { link, pendingUploads } = this.getSyncStatus();
+      const left = this.unwrittenWrites().length;
+      const now = (await encryption.waitingWrites.list().catch(() => [])).map(({ id }) => id);
+      if (ended.aborted) return 0;
+      // One added starts nothing anew: another tab may go on adding them.
+      if (link.state !== "connected" || left < unwritten || ids.some((id) => !now.includes(id)))
+        since = performance.now();
+      else if (now.length >= Math.max(1, inStore ?? pendingUploads - left))
+        if (performance.now() - since >= KEY_WAIT_MS) return now.length;
+      [ids, unwritten] = [now, left];
+    }
   }
 
   /** @internal Credential invalidation must interrupt a graceful sync wait. */

@@ -295,16 +295,17 @@ it("uploads or reports a write whose key comes as the 5 seconds end", async () =
 it("leaves no timer behind", async () => {
   say("one");
   const givenUp = db.shutdown({ waitForSync: true });
-  expect(limits.size).toBe(1);
+  expect([limits.size, looks.size]).toEqual([1, 1]);
   db.abortGracefulShutdown();
   await expect(givenUp).rejects.toThrow();
-  expect(limits.size).toBe(0);
+  expect([limits.size, looks.size]).toEqual([0, 0]);
 
   answer("made");
   await db.waitForSync();
   const closing = db.shutdown({ waitForSync: true });
+  expect([limits.size, looks.size]).toEqual([0, 1]);
   await closing;
-  expect(limits.size).toBe(0);
+  expect([limits.size, looks.size]).toEqual([0, 0]);
   expect(warnings()).toEqual([]);
 });
 
@@ -328,3 +329,167 @@ it("keeps waiting for an ordinary write that is still being sent", async () => {
   await vi.waitFor(() => expect(closing.how).toBe("done"));
   expect(warnings()).toEqual([]);
 });
+
+/** Contract: a write stored at the last moment gets the time its upload takes. */
+it("uploads a write that is stored just before the 5 seconds end", async () => {
+  const write = say("one");
+  const uploaded = told(write.wait(GLOBAL));
+  const closing = db.shutdown({ waitForSync: true });
+  await idle();
+  answer("made");
+  await write.wait({ tier: "local" });
+  expire();
+  await closing;
+  await vi.waitFor(() => expect(uploaded.how).toBe("done"));
+  expect(warnings()).toEqual([]);
+});
+
+/**
+ * Contract: an outage during the sign-out costs no write. Back online, each is
+ * listed for a moment while its key is checked, which isn't a wait for a key.
+ */
+it("uploads what is stored once the connection is back", async () => {
+  answer("made");
+  const bob = await openEncryptedTestDevice(host, { app, permissions }, cleanups);
+  await db.encryption.members.add(app.rooms, roomId, bob.account).wait(GLOBAL);
+  await say("one").wait(GLOBAL);
+  await db.disconnect();
+  await say("two").wait({ tier: "local" });
+  const closing = told(db.shutdown({ waitForSync: true }));
+  await idle();
+  expire(7_000);
+  await idle();
+  expect(closing).toEqual({});
+  await db["connection"].reconnect();
+  await vi.waitFor(() => expect(closing.how).toBe("done"), 10_000);
+  await vi.waitFor(async () => expect(await texts(bob.db)).toEqual(["one", "two"]), 10_000);
+  expect(warnings()).toEqual([]);
+});
+
+/** Bob, a member of a room whose key only Alice can make, and two messages he wrote there. */
+async function withoutKey(dataPath?: string) {
+  answer("made");
+  const bob = await openEncryptedTestDevice(host, { app, permissions, dataPath }, cleanups);
+  await db.encryption.members.add(app.rooms, roomId, bob.account).wait(GLOBAL);
+  await vi.waitFor(async () => {
+    expect(await bob.db.all(app.rooms, { tier: "remote" })).toHaveLength(1);
+  }, 10_000);
+  const his = ["one", "two"].map((text) => bob.db.insert(app.messages, { roomId, text }));
+  expect(bob.db.getSyncStatus().pendingUploads).toBe(2);
+  await Promise.all(his.map((write) => write.wait({ tier: "local" })));
+  await vi.waitFor(async () => {
+    expect(await bob.db.encryption.waitingWrites.list()).toHaveLength(2);
+  }, 10_000);
+  expect(bob.db.getSyncStatus().pendingUploads).toBe(2);
+  return bob;
+}
+const texts = async (from: Db) =>
+  (await from.all(app.messages, { tier: "remote" })).map(({ text }) => text).sort();
+/** Runs the 5 seconds' end until `work` is done. */
+const pastLimit = async (work: Promise<void>) => {
+  const over = told(work);
+  await vi.waitFor(() => {
+    expire();
+    expect(over.how).toBeDefined();
+  }, 10_000);
+  return work;
+};
+
+/**
+ * Contract: stored writes that no key comes for hold no sign-out. They stay on
+ * the device, out of sight of who signs in next, and go up once each when
+ * their account is back and the key is there.
+ *
+ * ```text
+ * Bob ──one, two──► device ──sign-out──► Carol ──► Bob again ◄──key── Alice
+ * ```
+ */
+it("keeps stored writes without a key on the device over a sign-out", async () => {
+  const bob = await withoutKey(`${await mkdtemp(`${tmpdir()}/e2ee-waiting-`)}/device`);
+  await expect(bob.db.waitForSync({ timeoutMs: 20 })).rejects.toThrow(WriteWaitTimeoutError);
+  const key = bob.session.exportDeviceKey();
+  await pastLimit(bob.session.signOut());
+  expect(warnings()).toEqual([expect.stringMatching(/2 write\(s\).*stay on this device/)]);
+
+  await bob.session.createDeviceAccount();
+  const carols = bob.session.db;
+  expect(carols.getSyncStatus().pendingUploads).toBe(0);
+  expect(await carols.all(app.messages, { tier: "local-first" })).toEqual([]);
+  await carols.insert(app.notes, { text: "hers" }).wait(GLOBAL);
+  await bob.session.signOut();
+  expect(await texts(db)).toEqual([]);
+
+  await bob.session.restoreDeviceAccount(key);
+  await say("from Alice").wait(GLOBAL);
+  await vi.waitFor(async () => {
+    expect(await texts(db)).toEqual(["from Alice", "one", "two"]);
+    expect(bob.session.db.getSyncStatus().pendingUploads).toBe(0);
+  }, 20_000);
+  expect(await texts(bob.session.db)).toEqual(["from Alice", "one", "two"]);
+}, 60_000);
+
+/** Contract: one that isn't stored either adds nothing to the 5 seconds, and is reported. */
+it("ends a sign-out with stored and unstored writes that need a key", async () => {
+  const bob = await withoutKey();
+  const more = new Promise<void>(() => {});
+  bob.db.currentRuntime()!.countUntilWritten!(more);
+  await pastLimit(bob.session.signOut());
+  expect(warnings()).toEqual([
+    expect.stringMatching(/1 write\(s\).*weren't stored/),
+    expect.stringMatching(/2 write\(s\).*They are lost/),
+  ]);
+}, 60_000);
+
+/** Contract: another tab that goes on adding such writes doesn't hold the sign-out. */
+it("ends a sign-out while another tab adds writes that need a key", async () => {
+  const bob = await withoutKey();
+  const { waitingWrites } = bob.db.encryption;
+  const own = await waitingWrites.list();
+  const added: typeof own = [];
+  vi.spyOn(waitingWrites, "list").mockImplementation(async () => {
+    expire(2_000);
+    added.push({ ...own[0]!, id: `other-${added.length}` });
+    return [...own, ...added];
+  });
+  vi.spyOn(bob.db["connection"], "storePendingUploads").mockImplementation(
+    async () => own.length + added.length,
+  );
+  await bob.db.shutdown({ waitForSync: true });
+  expect(added.length).toBeLessThan(6);
+  expect(warnings()).toHaveLength(1);
+}, 60_000);
+
+/** Contract: `close()` has a limit of its own, and fails when writes are lost. */
+it("fails the close of a client in memory that loses writes", async () => {
+  const bob = await withoutKey();
+  const closing = bob.session.close({ timeoutMs: 1_000 });
+  await idle();
+  expire();
+  await expect(closing).rejects.toThrow(/closed with 2 writes the server never accepted/);
+  expect(warnings()).toEqual([]);
+}, 60_000);
+
+/** Contract: a client that keeps nothing says that they are lost. */
+it("says that stored writes without a key are lost with a client in memory", async () => {
+  const bob = await withoutKey();
+  await pastLimit(bob.session.signOut());
+  expect(warnings()).toEqual([expect.stringMatching(/2 write\(s\).*They are lost/)]);
+}, 60_000);
+
+/** Contract: beside them, an ordinary write still gets all the time it needs. */
+it("waits for an ordinary write beside stored ones without a key", async () => {
+  const bob = await withoutKey();
+  const count = vi.spyOn(bob.db["connection"], "storePendingUploads").mockResolvedValue(3);
+  const signingOut = told(bob.session.signOut());
+  for (let turn = 0; turn < 5; turn++) {
+    await idle();
+    expire();
+  }
+  expect(signingOut).toEqual({});
+  count.mockRestore();
+  await vi.waitFor(() => {
+    expire();
+    expect(signingOut.how).toBe("done");
+  }, 10_000);
+  expect(warnings()).toEqual([expect.stringMatching(/2 write\(s\)/)]);
+}, 60_000);

@@ -196,11 +196,14 @@ In a browser, such a write can also stay in `waitingWrites.list()` after the use
 that can't find out whether the server took a key it made keeps the write rather than lose it. Your
 app can discard it.
 
-With `clearOnSignOut`, sign-out deletes writes that still wait after up to 5 seconds.
+Signing out waits up to 5 seconds for keys that don't come, then goes on and logs how many writes are left:
 
-Some writes wait for the key before they are stored: any write while the key of a new space is being made, and
-an update or restore while Jazz checks the key, for example right after the app starts. Every sign-out waits up
-to 5 seconds for them, then logs that they are lost. The write's `wait({ tier: "local" })` resolves once it is stored.
+- **Stored writes** stay on the device. They upload once the same account signs in there again and has the key.
+  With `clearOnSignOut`, or a client that keeps its data only in memory, they are lost. Offline, signing out
+  without `clearOnSignOut` waits for the connection first, as it does for any stored write.
+- **Writes that aren't stored yet** are lost. Some writes wait for the key first: any write while the key of a
+  new space is being made, and an update or restore while Jazz checks the key, for example right after the app
+  starts. The write's `wait({ tier: "local" })` resolves once it is stored.
 
 `db.getSyncStatus().pendingUploads` counts both. Look at it before you sign the user out, and tell them what
 would be lost. Closing or reloading the page doesn't wait at all.
