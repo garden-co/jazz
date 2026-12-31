@@ -58,9 +58,10 @@ type SessionOptions struct {
 	// Start is what the session follows at first (StartWithBackend if
 	// empty).
 	Start SessionStart
-	// LinkGuest: a user with no account yet takes over the device guest's
-	// (otherwise only LinkDeviceAccount does).
-	LinkGuest bool
+	// LinkGuest: a user with no account yet takes over the device guest's,
+	// with its data, when they sign in. A nil value uses the default (true);
+	// with false only LinkDeviceAccount does that.
+	LinkGuest *bool
 }
 
 // Session is an open user-following session. It is safe for concurrent
@@ -106,7 +107,7 @@ func OpenSession(ctx context.Context, cfg Config, opts SessionOptions) (*Session
 		Contract  int            `json:"contract"`
 		AuthJSON  map[string]any `json:"auth,omitempty"`
 		Initial   SessionStart   `json:"initial,omitempty"`
-		LinkGuest bool           `json:"linkGuest,omitempty"`
+		LinkGuest *bool          `json:"linkGuest,omitempty"`
 	}{cfg.withStorage(), 2, auth, opts.Start, opts.LinkGuest})
 	if err != nil {
 		return nil, err
