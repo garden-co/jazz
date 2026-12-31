@@ -25,7 +25,9 @@ describe("unwrapValue", () => {
 
   it("throws on invalid stored Json text when column type is Json", () => {
     const v: WasmValue = { type: "Text", value: "{broken" };
-    expect(() => unwrapValue(v, { type: "Json" })).toThrow("Invalid stored JSON value");
+    expect(() => unwrapValue(v, { type: "Json" }, "payload")).toThrow(
+      /^Invalid stored JSON value in column `payload`$/,
+    );
   });
 
   it("unwraps Uuid to string", () => {

@@ -513,6 +513,35 @@ fn an_offline_chain_merges_each_write_over_what_its_writer_saw() {
     assert_eq!(net.core.as_sent_versions_for_test().unwrap(), 0);
 }
 
+/// A writer whose large value was merged twice sent the same text each time:
+/// the version kept as sent for the first is dropped as the second is kept,
+/// and a write chained on the second still merges over it.
+#[test]
+fn a_large_value_sent_again_is_kept_as_sent() {
+    let mut net = Net::on_file(2);
+    let long: String = (0..2_000).map(|i| format!("line {i}\n")).collect();
+    let row = net.seed(0, &[("body", &long)]);
+    let sent = format!("{long}alice\n");
+    for round in 0..3 {
+        net.offline(0);
+        let alice = net.edit(0, row, &[("body", &sent)]);
+        let chained = net.edit(0, row, &[("body", &format!("{sent}again\n"))]);
+        // A line of its own each round, so no edit overlaps another.
+        let (line, edited) = (format!("line 1{round}\n"), format!("bob {round}\n"));
+        let current = Net::read(&net.core, row, "body");
+        let bob = net.edit(1, row, &[("body", &current.replacen(&line, &edited, 1))]);
+        net.settle(1, bob);
+        net.online(0);
+        net.settle(0, alice);
+        net.settle(0, chained);
+        let merged = Net::read(&net.core, row, "body");
+        assert!(merged.contains(&edited), "{round}");
+        assert!(merged.contains("alice\nagain\n"), "{round}");
+        let dir = net.dir.as_ref().unwrap();
+        crate::large_value_moves::check_counts(&dir.path().join("core.sqlite"));
+    }
+}
+
 /// A read through a cut never takes an as-sent version for a version of
 /// its row: not before the row existed, nor between its versions.
 #[test]

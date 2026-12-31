@@ -593,9 +593,20 @@ releases its tree; a node no edge, root, lease or receipt holds is reclaimed.
 Reclamation is queued in the transaction that released the last reference and
 runs on tick, so a version's value is retained exactly as long as the version.
 An update retains every new cell's epoch before it releases any old one, so an
-epoch that moves between columns of a row is never freed in between. An epoch
+epoch that moves between columns of a row is never freed in between. Within
+the triggers of one column set the statement order ensures it; columns of
+different sets, whose triggers run in no set order, rely on the write, which
+holds the epochs of its new cells once more while the statement runs. A
+version kept as sent (SPEC 4 §4.3) has its epochs held from its merge until it
+is written. An epoch
 interned for a write that then stored another cell is named by no cell; the
 next reclamation deletes it.
+
+Epoch ids only go up. The row `lv_epoch.v1` of `_jazz_meta` holds the highest
+one so far. A trigger on `_jazz_lv_epoch` raises it, also for a build that
+knows nothing of it. The row and the trigger come with the store's first new
+epoch. A store without them, or whose row is below an id it holds, starts
+2^32 above its highest.
 
 `INV-CONTENT-8`: collection removes only epochs and nodes unreachable from
 every retained version, lease and receipt.

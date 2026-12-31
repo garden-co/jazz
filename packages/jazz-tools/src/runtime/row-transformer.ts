@@ -267,9 +267,12 @@ export function unwrapValue(v: WasmValue, columnType?: ColumnType, columnName?: 
       if (columnType?.type === "Json") {
         try {
           return JSON.parse(v.value);
-        } catch (error) {
+        } catch {
+          // Name the column: the parser's message can't.
           throw new Error(
-            `Invalid stored JSON value: ${error instanceof Error ? error.message : String(error)}`,
+            columnName === undefined
+              ? "Invalid stored JSON value"
+              : `Invalid stored JSON value in column \`${columnName}\``,
           );
         }
       }
