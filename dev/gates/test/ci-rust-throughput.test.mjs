@@ -391,7 +391,7 @@ const assertEntryCacheTrustBoundary = (source) => {
   assert.equal(aggregate.if, "always()");
   assert.deepEqual(aggregate.needs, ["main-coverage", "untrusted", "trusted"]);
   assert.deepEqual(aggregate.permissions, { contents: "read" });
-  // Both callers may be skipped only for drafts and covered main pushes.
+  // Both callers may be skipped only for drafts and covered pushes.
   assert.match(
     aggregate.steps[0].run,
     /if \[ "\$\{DRAFT\}" = true \] \|\| \[ "\$\{COVERED\}" = true \]; then\n\s+test "\$\{UNTRUSTED_RESULT\}:\$\{TRUSTED_RESULT\}" = "skipped:skipped" && exit 0/,
@@ -401,8 +401,8 @@ const assertEntryCacheTrustBoundary = (source) => {
     "${{ needs.main-coverage.outputs.covered == 'true' }}",
   );
 
-  // The main-push skip reads git and commit statuses, nothing more, and runs
-  // only for main pushes.
+  // The skip reads git, changesets and commit statuses, nothing more, and runs
+  // only for pushes to main and release.
   assert.deepEqual(Object.keys(mainCoverage).sort(), [
     "if",
     "outputs",
@@ -411,23 +411,39 @@ const assertEntryCacheTrustBoundary = (source) => {
     "steps",
     "timeout-minutes",
   ]);
-  assert.equal(mainCoverage.if, "github.event_name == 'push' && github.ref == 'refs/heads/main'");
+  assert.equal(
+    mainCoverage.if,
+    "github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')",
+  );
+  assert.equal(
+    mainCoverage.outputs.covered,
+    "${{ steps.coverage.outputs.covered || steps.release.outputs.covered }}",
+  );
   assert.deepEqual(mainCoverage.permissions, {
     contents: "read",
     statuses: "read",
   });
-  assert.equal(mainCoverage.steps.length, 3);
+  assert.equal(mainCoverage.steps.length, 4);
   assert.equal(
     mainCoverage.steps[0].uses,
     "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
   );
   assert.equal(mainCoverage.steps[0].with["persist-credentials"], false);
-  assert.match(mainCoverage.steps[1].run, /dev\/ci\/main-push-coverage\.sh /);
-  assert.match(mainCoverage.steps[1].run, /echo "covered=true" >> "\$\{GITHUB_OUTPUT\}"/);
+  // A release push skips only when a version pull request will test its code.
+  const [, onRelease, onMain, atHead] = mainCoverage.steps;
+  assert.equal(onRelease.if, "github.ref == 'refs/heads/release'");
+  assert.match(
+    onRelease.run,
+    /^if \[ "\$\(node dev\/ci\/release-version-pr\.mjs\)" = true \]; then\n[^\n]*\n\s+echo "covered=true" >> "\$\{GITHUB_OUTPUT\}"\nfi\n$/,
+  );
+  assert.equal(onMain.if, "github.ref == 'refs/heads/main'");
+  assert.equal(atHead.if, "github.ref == 'refs/heads/main'");
+  assert.match(onMain.run, /dev\/ci\/main-push-coverage\.sh /);
+  assert.match(onMain.run, /echo "covered=true" >> "\$\{GITHUB_OUTPUT\}"/);
   // Only the push still at main's head warms, so a landed group's
   // per-PR pushes do not race each other for one native cache key.
-  assert.match(mainCoverage.steps[2].run, /repos\/\$\{REPO\}\/git\/ref\/heads\/main/);
-  assert.match(mainCoverage.steps[2].run, /echo "head=true" >> "\$\{GITHUB_OUTPUT\}"/);
+  assert.match(atHead.run, /repos\/\$\{REPO\}\/git\/ref\/heads\/main/);
+  assert.match(atHead.run, /echo "head=true" >> "\$\{GITHUB_OUTPUT\}"/);
 
   // Only dispatched runs may write a commit status, and only test-rust's own.
   assert.deepEqual(Object.keys(dispatchedStatus).sort(), [
