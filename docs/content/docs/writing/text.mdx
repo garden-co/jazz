@@ -54,6 +54,11 @@ Each write is merged against the version its writer had seen:
 - A device that edits offline merges its whole session when it reconnects. Until the server's result
   arrives, it shows its own text, then switches to the merged value.
 
+Without [`editedFrom`](/docs/recipes/data-patterns/collaborative-text-editing#write-and-read-it-like-any-string),
+a save replaces the whole text the device has at that moment, including newer words from someone else
+that have arrived but that the user hasn't seen yet. Pass the text the user started from, and Jazz merges
+the two edits.
+
 The merge keeps Markdown and HTML markup intact but is not tree-aware: it doesn't check that the
 merged result is well formed. See [how text merges work](/docs/recipes/local-first/how-sync-works#text-merges)
 for the full rules.

@@ -33,6 +33,10 @@ didn't see, pass the value the editor started from as `editedFrom`, as for any t
   ../examples/docs/e2ee-ts/src/snippets.ts#e2ee-text-edit-ts
 </include>
 
+Without `editedFrom`, a save replaces the whole text the device has at that moment, including newer words
+from someone else that have arrived but that the user hasn't seen yet. Pass the text the user started
+from, and Jazz merges the two edits.
+
 The [text field](/docs/writing/text#connecting-an-editor) and ProseMirror helpers work unchanged.
 
 ## How merges work when the text is encrypted
