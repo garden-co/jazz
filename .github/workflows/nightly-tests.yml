@@ -151,7 +151,10 @@ jobs:
   sync-soak:
     name: 100-seed sync soak
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-16vcpu-ubuntu-2404
+    # GitHub's own machine, which costs nothing for a public repository. The job
+    # takes about 5 minutes there.
+    runs-on: ubuntu-24.04
+    cache-mode: none
     timeout-minutes: 45
     container:
       image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
@@ -160,13 +163,13 @@ jobs:
         password: ${{ secrets.GITHUB_TOKEN }}
     env:
       RUST_MIN_STACK: "4194304"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-blacksmith
-        with:
-          sccache-s3: false
+      # Not setup-blacksmith: the image has Rust and Node, and this needs no
+      # packages and no cache.
       - name: Run the 100 seeds
         run: dev/gates/sync-convergence-soak.sh
 
