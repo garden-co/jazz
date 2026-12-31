@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
-import { awaitServed, readPackages } from "./await-npm.mjs";
+import { NOT_AWAITED, awaitServed, readPackages } from "./await-npm.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 const { jobs } = parse(
@@ -48,8 +48,8 @@ function registry(from, { fileLag = 0, integrity = sha512 } = {}) {
     },
   };
 }
-const wait = (npm, ms = 1_000) =>
-  awaitServed(packages, {
+const wait = (npm, ms = 1_000, list = packages) =>
+  awaitServed(list, {
     deadline: Date.now() + ms,
     everyMs: 1,
     log: (line) => npm.log.push(line),
@@ -93,6 +93,53 @@ test("another file under our version fails at once", async () => {
   const npm = registry(from, { integrity: () => sha512("someone else's") });
   await assert.rejects(wait(npm), /npm serves another file as jazz-tools@1\.2\.3/);
   assert.equal(npm.asked["jazz-tools"], 1);
+});
+
+const native = ["jazz-rn", "jazz-rn-android", "jazz-rn-ios"];
+const withNative = [
+  ...packages,
+  ...native.map((name) => ({ spec: `${name}@1.2.3`, integrity: sha512(name) })),
+];
+
+test("the React Native packages don't hold up the release, but are named", async () => {
+  assert.deepEqual([...NOT_AWAITED].sort(), native);
+  const from = { "jazz-tools": 3, "@garden-co/jazz-napi-linux-x64-gnu": 1 };
+  const late = { "jazz-rn": Infinity, "jazz-rn-android": 2, "jazz-rn-ios": undefined };
+  const npm = registry({ ...from, ...late });
+  // Still waits for the others, and reports only what is missing by then.
+  assert.deepEqual(await wait(npm, 1_000, withNative), ["jazz-rn@1.2.3", "jazz-rn-ios@1.2.3"]);
+  assert.equal(npm.asked["jazz-tools"], 3);
+
+  const all = registry({ ...from, "jazz-rn": 1, "jazz-rn-android": 1, "jazz-rn-ios": 1 });
+  assert.deepEqual(await wait(all, 1_000, withNative), []);
+
+  // They excuse no other package.
+  const stuck = registry({ ...from, ...late, "jazz-tools": Infinity });
+  await assert.rejects(wait(stuck, 20, withNative), (error) => {
+    assert.match(error.message, /jazz-tools@1\.2\.3/);
+    assert.doesNotMatch(error.message, /jazz-rn/);
+    return true;
+  });
+});
+
+test("another file under a React Native package's version still stops the release", async () => {
+  const from = { "jazz-tools": 1, "@garden-co/jazz-napi-linux-x64-gnu": 1, "jazz-rn-ios": 1 };
+  const npm = registry(from, {
+    integrity: (name) => sha512(name === "jazz-rn-ios" ? "someone else's" : name),
+  });
+  await assert.rejects(wait(npm, 1_000, withNative), /another file as jazz-rn-ios@1\.2\.3/);
+});
+
+test("nothing that is awaited needs a React Native package to install", () => {
+  for (const dir of ["packages/jazz-tools", "packages/create-jazz", "crates/jazz-napi"]) {
+    const pkg = JSON.parse(fs.readFileSync(path.join(root, dir, "package.json"), "utf8"));
+    for (const name of native) {
+      assert.equal(pkg.dependencies?.[name], undefined, `${dir} depends on ${name}`);
+      assert.equal(pkg.optionalDependencies?.[name], undefined, `${dir} depends on ${name}`);
+      if (pkg.peerDependencies?.[name])
+        assert.equal(pkg.peerDependenciesMeta?.[name]?.optional, true, `${dir} needs ${name}`);
+    }
+  }
 });
 
 test("running it again continues the wait", async () => {

@@ -170,10 +170,13 @@ gh workflow run release-publish.yml --ref main \
   Kotlin's channel is `central`)
   waits on `publish` at the same moment: approve them together. Inspector
   stages and promotes after npm; the draft is published as Latest after every
-  leg but Swift, and only once npm serves every package.
+  leg but Swift, and only once npm serves every package but the React Native ones.
 - npm lists a version minutes after accepting it. "npm serves every package"
   waits up to 20 min, then fails and names what is missing; the release stays a
   draft. "Re-run failed jobs" waits again, without a new npm approval or upload.
+  It doesn't wait for `jazz-rn`, `jazz-rn-android` and `jazz-rn-ios`, which npm can
+  list much later: a warning names those still missing. Say so when announcing the
+  release, until they can be installed.
   If a package stays missing, see on npmjs.com whether it awaits approval.
   It also fails, at once, if npm's file differs from this run's: the release was
   partly published from another build. Continue with that build (`artifacts-run-id`).
