@@ -5946,7 +5946,7 @@ export class Db {
     await Promise.race([Promise.allSettled(unwritten), expired]);
   }
 
-  /** How many stored writes wait for a key, once only those are left and none moved for {@link KEY_WAIT_MS} online. */
+  /** How many stored writes wait for a key, once only those have been left, and none moved, for {@link KEY_WAIT_MS} online. */
   private async onlyWaitingForKeys(ended: AbortSignal, waitForKeys?: boolean): Promise<number> {
     const encryption = this.runtimeSource.encryptionHandle?.();
     if (waitForKeys || !encryption || this.successor) return new Promise<never>(() => {});
@@ -5961,10 +5961,10 @@ export class Db {
       const now = (await encryption.waitingWrites.list().catch(() => [])).map(({ id }) => id);
       if (ended.aborted) return 0;
       // One added starts nothing anew: another tab may go on adding them.
-      if (link.state !== "connected" || left < unwritten || ids.some((id) => !now.includes(id)))
-        since = performance.now();
-      else if (now.length >= Math.max(1, inStore ?? pendingUploads - left))
-        if (performance.now() - since >= KEY_WAIT_MS) return now.length;
+      const only = now.length >= Math.max(1, inStore ?? pendingUploads - left);
+      const moved = left < unwritten || ids.some((id) => !now.includes(id));
+      if (!only || moved || link.state !== "connected") since = performance.now();
+      else if (performance.now() - since >= KEY_WAIT_MS) return now.length;
       [ids, unwritten] = [now, left];
     }
   }

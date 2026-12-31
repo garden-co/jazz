@@ -476,17 +476,24 @@ it("says that stored writes without a key are lost with a client in memory", asy
   expect(warnings()).toEqual([expect.stringMatching(/2 write\(s\).*They are lost/)]);
 }, 60_000);
 
-/** Contract: beside them, an ordinary write still gets all the time it needs. */
+/**
+ * Contract: beside them, an ordinary write still gets all the time it needs,
+ * and the 5 seconds start only after it: a slow upload also holds up the check
+ * of a key, and the row that waits for that check.
+ */
 it("waits for an ordinary write beside stored ones without a key", async () => {
   const bob = await withoutKey();
   const count = vi.spyOn(bob.db["connection"], "storePendingUploads").mockResolvedValue(3);
   const signingOut = told(bob.session.signOut());
   for (let turn = 0; turn < 5; turn++) {
-    await idle();
     expire();
+    await idle();
   }
   expect(signingOut).toEqual({});
   count.mockRestore();
+  await idle();
+  await idle();
+  expect(signingOut).toEqual({});
   await vi.waitFor(() => {
     expire();
     expect(signingOut.how).toBe("done");
