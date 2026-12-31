@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   acquireBrowserPhysicalDatabaseEpoch,
   BrowserPhysicalDatabaseBusyError,
+  browserWorkerIdentity,
   canJoinBrowserPhysicalDatabase,
 } from "./browser-physical-database-epoch.js";
 
@@ -58,6 +59,26 @@ describe("browser physical database epoch", () => {
       // Its own worker has it: those tabs are of this build.
       held.add("jazz:browser-physical-database:shared-root").add(own);
       expect(await canJoin(true)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("tells its own worker from another deployment's of the same name by its address", async () => {
+    const held = new Set<string>();
+    vi.stubGlobal("navigator", {
+      locks: { query: async () => ({ held: [...held].map((name) => ({ name })) }) },
+    });
+    const name = "jazz-runtime:generation-0";
+    vi.stubGlobal("name", name);
+    vi.stubGlobal("location", { href: "https://app.example/worker-1.js" });
+    const canJoin = (url: string) =>
+      canJoinBrowserPhysicalDatabase("shared-root", browserWorkerIdentity(name, url));
+    try {
+      const epoch = await acquireBrowserPhysicalDatabaseEpoch("shared-root", testLocks(held));
+      expect(await canJoin("https://app.example/worker-1.js")).toBe(true);
+      expect(await canJoin("https://app.example/worker-2.js")).toBe(false);
+      await epoch.release();
     } finally {
       vi.unstubAllGlobals();
     }

@@ -71,20 +71,28 @@ function physicalDatabaseLockName(databaseName: string): string {
   return `jazz:browser-physical-database:${databaseName}`;
 }
 
-/** A lock the worker named `workerName` holds for as long as it holds a database. */
-function databaseWorkerLockName(workerName: string): string {
-  return `jazz:browser-database-worker:${workerName}`;
+/**
+ * What tells a worker from those of other deployments: its name is the same in
+ * each deployment of a bundled app, only the address of its file differs.
+ */
+export function browserWorkerIdentity(workerName: string, url: string | undefined): string {
+  return url ? `${url} ${workerName}` : workerName;
+}
+
+/** A lock the worker holds for as long as it holds a database. */
+function databaseWorkerLockName(worker: string): string {
+  return `jazz:browser-database-worker:${worker}`;
 }
 
 /**
- * Whether a page whose worker's name begins with `workerName` could open the
+ * Whether a page whose worker's identity begins with `worker` could open the
  * database now, as far as the page can see: no worker holds it, or its own
  * does (another tab of the same build got there first). `inUse` says whether
  * any tab still uses the database although no worker holds it.
  */
 export async function canJoinBrowserPhysicalDatabase(
   databaseName: string,
-  workerName: string,
+  worker: string,
   inUse?: () => Promise<boolean>,
 ): Promise<boolean> {
   const locks = (globalThis.navigator as Navigator | undefined)?.locks;
@@ -94,7 +102,7 @@ export async function canJoinBrowserPhysicalDatabase(
   const answer = await locks.query().catch(() => null);
   if (!answer) return false;
   const held = answer.held ?? [];
-  const ownWorker = databaseWorkerLockName(workerName);
+  const ownWorker = databaseWorkerLockName(worker);
   if (held.some((lock) => lock.name?.startsWith(ownWorker))) return true;
   if (held.some((lock) => lock.name === name)) return false;
   return !(await inUse?.());
@@ -156,7 +164,7 @@ export async function acquireBrowserPhysicalDatabaseEpoch(
         if (typeof workerName === "string" && workerName)
           void lockManager
             .request(
-              databaseWorkerLockName(workerName),
+              databaseWorkerLockName(browserWorkerIdentity(workerName, globalThis.location?.href)),
               { mode: "exclusive", ifAvailable: true },
               () => released,
             )

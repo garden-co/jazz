@@ -1047,6 +1047,7 @@ async function acquireForegroundNodeLease(
       post(port, {
         type: "foreground-node-lease-busy",
         message: error.message,
+        workerUrl: globalThis.location?.href,
       } satisfies BrowserForegroundNodeLeaseAcquireResponse);
     } else {
       post(port, {

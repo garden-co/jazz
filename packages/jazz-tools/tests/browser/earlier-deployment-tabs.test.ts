@@ -311,6 +311,46 @@ function countRefusals(): () => number {
   return () => refusals;
 }
 
+it("waits for a worker of the same name at another address, as bundled deployments have", async () => {
+  const { serverUrl, config } = await deployedAgain("earlier-deployment-same-name");
+  const other = await openSessionTab("earlier-deployment-same-name", serverUrl, {
+    localFirst: "now",
+  });
+  cleanups.push(() => other.close());
+  await other.insert("synced by the other tab");
+
+  let asked = 0;
+  const { SharedWorker } = globalThis;
+  globalThis.SharedWorker = class extends SharedWorker {
+    constructor(url: string | URL, options?: string | WorkerOptions) {
+      const address = new URL(url, location.href);
+      address.searchParams.set("deployment", "next");
+      super(address, options);
+      asked += 1;
+    }
+  };
+  cleanups.push(async () => {
+    globalThis.SharedWorker = SharedWorker;
+  });
+  const session = await createJazzClient({ ...config, runtimeSources: undefined });
+  cleanups.push(() => session.close());
+  await waitForCondition(
+    async () => isStoreHeldByAnotherTabError(session.getSnapshot().localFirstUnavailable?.error),
+    15_000,
+    "this tab should find the store held",
+  );
+  // Another try would take the store while the other tab's worker is replaced.
+  const before = asked;
+  await new Promise((resolve) => setTimeout(resolve, 5_000));
+  expect(asked).toBe(before);
+  await other.close();
+  await waitForCondition(
+    async () => session.getSnapshot().localFirst === true,
+    20_000,
+    "this tab should move to the local store",
+  );
+}, 90_000);
+
 for (const count of [1, 2]) {
   it(`${count} waiting tab(s) answer and keep every write when the other tab goes away just after they asked for the store`, async () => {
     const { serverUrl, config } = await deployedAgain(
