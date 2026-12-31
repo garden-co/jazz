@@ -74,3 +74,16 @@ test("Jazz stores, reads and restarts on a Durable Object's SQL", async () => {
     rmSync(persist, { recursive: true, force: true });
   }
 });
+
+// A read continues where the device left off, over more rows than one
+// statement takes values (100): all 250 are sent once, then the changed one.
+test("a long list resumes with only the row that changed", async () => {
+  const persist = mkdtempSync(join(tmpdir(), "jazz-do-"));
+  const mf = start(persist);
+  try {
+    assert.deepEqual(await step(mf, "resume"), [250, 1, 250, 1]);
+  } finally {
+    await mf.dispose();
+    rmSync(persist, { recursive: true, force: true });
+  }
+});
