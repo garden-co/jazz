@@ -2733,6 +2733,122 @@ pub(crate) async fn pulled<Driver: SqlConnection + Send>(
     Ok((out, foreign, absent, rest, damaged))
 }
 
+/// The largest leaf the chunker cuts (SPEC 19.2).
+pub(crate) const LEAF_MAX_BYTES: u64 = 256 << 10;
+
+/// What to name in the next pull of a tree ([`absent_in`]).
+pub(crate) struct Absent {
+    pub(crate) nodes: Vec<[u8; 32]>,
+    /// How many of the tree's bytes they bring.
+    pub(crate) size: u64,
+    /// The part of the tree that holds after its answer, but for what the
+    /// encoding of its nodes left no room for.
+    pub(crate) covers: std::ops::Range<u64>,
+}
+
+/// The nodes of `root`'s tree absent here that cover `span` (base-tree
+/// bytes), in the order [`pulled`] sends them, as many as bring `budget`
+/// bytes of the `most` one answer holds. Nodes `skip` accepts, by hash and
+/// where they start, are left out.
+/// Only branches are read: this runs for every answer of a large value.
+pub(crate) async fn absent_in<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    root: &[u8; 32],
+    span: std::ops::Range<u64>,
+    (budget, most): (u64, u64),
+    skip: impl Fn(&[u8; 32], u64) -> bool,
+) -> Result<Absent, Error> {
+    let mut nodes = Vec::new();
+    let mut size = 0;
+    let mut covers = span.start..span.start;
+    let mut stack = vec![(*root, 0, span.end)];
+    while let Some((hash, start, end)) = stack.pop() {
+        if size >= budget {
+            break;
+        }
+        let Some(bytes) = node(conn, &hash).await? else {
+            let from = start.max(span.start);
+            if !skip(&hash, from) {
+                if nodes.is_empty() {
+                    covers.start = from;
+                }
+                nodes.push(hash);
+                // A leaf comes whole; of a branch, what the span covers, as
+                // far as one answer goes.
+                let brings = if end - start <= LEAF_MAX_BYTES {
+                    end - start
+                } else {
+                    (end.min(span.end) - from).min(most - size)
+                };
+                size += brings;
+                covers.end = end.min(from + brings);
+            }
+            continue;
+        };
+        let Ok(ChunkNode::Branch { children, .. }) = lv::decode_node_untyped_verified(&bytes)
+        else {
+            continue;
+        };
+        let held = held_children(conn, &hash).await?;
+        let mut at = start;
+        let first = stack.len();
+        for child in children {
+            let next = at.saturating_add(child.metrics.byte_length);
+            let hash = child.node_ref.object_hash.0;
+            let held_leaf = held.get(&hash) == Some(&false);
+            if at < span.end && span.start < next && !held_leaf {
+                stack.push((hash, at, next));
+            }
+            at = next;
+        }
+        stack[first..].reverse();
+    }
+    Ok(Absent {
+        nodes,
+        size,
+        covers,
+    })
+}
+
+/// The children of `parent` this store holds, and whether each is a branch.
+async fn held_children<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    parent: &[u8; 32],
+) -> Result<HashMap<[u8; 32], bool>, Error> {
+    let rows: Vec<(Vec<u8>, bool)> = (async {
+        let mut children = conn.prepare(
+            "SELECT edge.child, EXISTS (SELECT 1 FROM _jazz_lv_edge WHERE parent = edge.child) \
+             FROM _jazz_lv_edge edge JOIN _jazz_lv_node node ON node.hash = edge.child \
+             WHERE edge.parent = ?1",
+            true,
+        )?;
+        let rows = children
+            .query_map([parent.as_slice()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .await?;
+        rows.collect().await
+    })
+    .await
+    .map_err(storage)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(child, branch)| Some((child.try_into().ok()?, branch)))
+        .collect())
+}
+
+/// Whether this store holds the node `hash`.
+pub(crate) async fn has_node<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hash: &[u8; 32],
+) -> Result<bool, Error> {
+    conn.cached_row(
+        "SELECT EXISTS (SELECT 1 FROM _jazz_lv_node WHERE hash = ?1)",
+        [hash.as_slice()],
+        |r| r.get(0),
+    )
+    .await
+    .map_err(storage)
+}
+
 /// Whether a parent this store holds names `hash`: a node a range pull
 /// sent beneath one this replica asked for.
 pub(crate) async fn has_parent<Driver: SqlConnection + Send>(
