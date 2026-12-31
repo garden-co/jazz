@@ -305,7 +305,7 @@ impl Net {
     }
 }
 
-/// Knobs for the nightly soak (`dev/gates/run-continuous-simulation-soak.sh`):
+/// Knobs for the nightly soak (`dev/gates/sync-convergence-soak.sh`):
 /// - `JAZZ_SEED`: run this one seed instead of seeds `1..=SEEDS` (default 8);
 /// - `JAZZ_COMMIT_COUNT`: random writes per seed (default 600).
 #[test]

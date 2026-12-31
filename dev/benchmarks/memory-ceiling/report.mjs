@@ -1,4 +1,6 @@
 // Renders a memory-ceiling run (summary.json and steps.json) as Markdown.
+import { peaks } from "./check.mjs";
+
 const MiB = 1024 * 1024;
 const GiB = 1024 * MiB;
 
@@ -26,13 +28,29 @@ export function renderSummary(summary, steps) {
     `jazz-tools ${summary.jazzTools}; budgets: server ${fmt(summary.budgets.server)}, client ${fmt(summary.budgets.client)} of growth; growth writes: ${summary.writes}.`,
     "",
   );
-  if (summary.error) {
+  if (summary.check) {
+    const { size, problems } = summary.check;
+    const what = `${size.toLocaleString("en-US")} ${summary.unit}`;
+    const used = steps.length ? peaks(steps.at(-1)) : { server: 0, client: 0 };
+    const failed = problems.map((p) =>
+      p.error ? p.error.split("\n")[0] : `the ${p.side} is over its limit`,
+    );
+    lines.push(
+      failed.length ? `**Failed** at ${what}: ${failed.join("; ")}.` : `**Passed** at ${what}.`,
+      "",
+      `- server peak: ${fmt(used.server)}, limit ${fmt(summary.budgets.server)}`,
+      `- client growth: ${fmt(used.client)}, limit ${fmt(summary.budgets.client)}`,
+      "",
+    );
+  } else if (summary.error) {
     lines.push(
       `**Run failed** at ${summary.error.at.toLocaleString("en-US")} ${summary.unit}, before any budget was crossed: ${summary.error.error.split("\n")[0]}`,
       "",
     );
   }
-  if (summary.firstToCross) {
+  if (summary.check) {
+    // Said above: a check has no ceiling.
+  } else if (summary.firstToCross) {
     const c = summary.ceilings[summary.firstToCross];
     lines.push(
       `**Ceiling: ${c.units.toLocaleString("en-US")} ${summary.unit}** (${renderCounts(c.counts, summary.unit)}); first to cross: ${sideNames[summary.firstToCross]}, over budget at ${c.overAt.toLocaleString("en-US")} ${summary.unit}.`,
@@ -54,7 +72,7 @@ export function renderSummary(summary, steps) {
       : `- ${label}: ${(v / 1024).toFixed(1)} KiB per ${summary.unit.replace(/s$/, "")}`;
   lines.push(
     "",
-    "Growth per unit (least squares over the steps):",
+    ...(summary.check ? [] : ["Growth per unit (least squares over the steps):"]),
     ...[
       perLine("server peak while importing", per.serverImportPeak),
       perLine("server peak during a user's edits", per.serverEditPeak),
