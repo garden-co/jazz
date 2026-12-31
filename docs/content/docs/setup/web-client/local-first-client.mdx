@@ -82,6 +82,7 @@ while a tab of the previous deployment is open. What happens then depends on `lo
   store, and fail with an `EncryptionNeedsLocalFirstError` after 30 seconds. A write that failed isn't
   stored: your app has to make it again. Live queries on them wait without an error. Ask the user to
   close or reload the older tab.
+
 - `"now"`: after about 5 seconds the session's `status` is `"error"`, with a
   `StoreHeldByAnotherTabError`: ask the user to close or reload the app's other tabs. A session from a
   provider or `startJazzClient` starts by itself once they have. `createJazzClient` rejects with the
