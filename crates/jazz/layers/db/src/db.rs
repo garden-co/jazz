@@ -8388,7 +8388,12 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// Resolve which stored row a patch-style write addresses.
-    async fn locate(&self, table: &Table, row: RowUuid, target: &Target) -> Result<Located, Error> {
+    async fn locate<'a>(
+        &self,
+        table: &Table,
+        row: RowUuid,
+        target: &'a Target,
+    ) -> Result<Located<'a>, Error> {
         let at = async |key: Vec<u8>, cells: BTreeMap<String, Value>| -> Result<Located, Error> {
             Ok(match self.existing_state(&table.stored, row, &key).await? {
                 Some((seq, deleted, purged)) => Located::Row {
@@ -8454,15 +8459,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 if let Some(base) = base {
                     let base_key = table.selector_key(base)?;
                     if base_key != head_key
-                        && let Some((_, false)) = self
+                        && let Some((seq, false)) = self
                             .existing_at(&table.stored, row, &base_key, at.as_ref())
                             .await?
                     {
                         return Ok(Located::Inherited {
                             from: base_key,
                             to: head_key,
+                            seq,
                             head_cells,
-                            at: at.clone(),
+                            at: at.as_ref(),
                         });
                     }
                 }
@@ -10382,6 +10388,60 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(edits)
     }
 
+    async fn staged_text_write(
+        &self,
+        write: &PreparedWrite,
+        own: u64,
+    ) -> Result<Option<StagedTextWrite>, Error> {
+        let (row, cells, target) = match &write.op {
+            StagedOp::Update(_, row, cells, options) => (*row, cells, &options.target),
+            StagedOp::Upsert(_, row, cells, _, options) => (*row, cells, &options.target),
+            _ => return Ok(None),
+        };
+        let table = &write.layout.table;
+        let mut text_columns = table
+            .columns
+            .iter()
+            .filter(|column| column.merge.text_format().is_some())
+            .peekable();
+        if cells.is_empty() || text_columns.peek().is_none() {
+            return Ok(None);
+        }
+        let authors_text = text_columns.any(|column| cells.contains_key(&column.name));
+        let target = Target::of(target, self).await?;
+        let (key, from, seq) = match self.locate(table, row, &target).await? {
+            Located::Row {
+                key,
+                seq,
+                deleted: false,
+                ..
+            } => (key, None, seq),
+            Located::Inherited {
+                from,
+                to,
+                seq,
+                at: None,
+                ..
+            } => (to, Some(from), seq),
+            // A frozen view already names the version it copies via its cut.
+            _ => return Ok(None),
+        };
+        // A row already supplied by the overlay has no new external base.
+        let base = if seq == self.own_pos(own) {
+            None
+        } else {
+            let rank = self
+                .current_rank(&table.stored, row, from.as_deref().unwrap_or(&key), seq)
+                .await?;
+            Some(StagedTextBase { rank, from })
+        };
+        Ok(Some(StagedTextWrite {
+            key,
+            base,
+            authors_text,
+        }))
+    }
+
     /// Turn a write's counter cells from the values it sets into the
     /// changes it makes to what this node holds (see [`crate::merge`]).
     async fn counter_deltas(&self, prepared: &mut PreparedWrite) -> Result<(), Error> {
@@ -11796,15 +11856,16 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 to,
                 head_cells,
                 at,
+                ..
             } => {
                 self.authorize_patch(write, row, &from, &who, verb, seq)
                     .await?;
                 let cells = self
                     .merged_cells(table, row, Some(&from), Some((&to, seq)), cells)
                     .await?;
-                self.note_copy(table, row, (&from, &to), at.as_ref(), &cells, seq)
+                self.note_copy(table, row, (&from, &to), at, &cells, seq)
                     .await?;
-                self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
+                self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at, seq)
                     .await?;
                 self.set_cells(
                     stamp,
@@ -12051,14 +12112,15 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 to,
                 head_cells,
                 at,
+                ..
             } => {
                 check(self, &from).await?;
                 // The tombstone carries the base version's cells as stored:
                 // an encrypted text cell whose origin there is a mark keeps
                 // it through a copy row (E2EE §5.7, "Inherited cells").
-                self.note_copy(table, row, (&from, &to), at.as_ref(), &BTreeMap::new(), seq)
+                self.note_copy(table, row, (&from, &to), at, &BTreeMap::new(), seq)
                     .await?;
-                self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at.as_ref(), seq)
+                self.copy_on_write(stamp, table, row, &from, &to, &head_cells, at, seq)
                     .await?;
                 self.set_cells(
                     stamp,
@@ -12491,7 +12553,7 @@ impl Target {
 }
 
 /// Where a patch-style write lands.
-enum Located {
+enum Located<'a> {
     Row {
         key: Vec<u8>,
         seq: Pos,
@@ -12502,9 +12564,10 @@ enum Located {
     Inherited {
         from: Vec<u8>,
         to: Vec<u8>,
+        seq: Pos,
         head_cells: BTreeMap<String, Value>,
         /// A frozen base's cut.
-        at: Option<Cut>,
+        at: Option<&'a Cut>,
     },
     Absent {
         cells: BTreeMap<String, Value>,
@@ -12554,6 +12617,22 @@ struct WriteLayouts {
 struct PreparedWrite {
     layout: Rc<WriteTable>,
     op: StagedOp,
+    /// Staging metadata for an edit of an existing row on a text-merging table.
+    staged_text: Option<StagedTextWrite>,
+}
+
+#[derive(Clone)]
+struct StagedTextWrite {
+    key: Vec<u8>,
+    base: Option<StagedTextBase>,
+    authors_text: bool,
+}
+
+#[derive(Clone)]
+struct StagedTextBase {
+    rank: sync::Rank,
+    /// The live source branch when the write copied into its head.
+    from: Option<Vec<u8>>,
 }
 
 /// A staged mergeable transaction handle (`Db::mergeable_tx`). Writes are
@@ -13207,8 +13286,8 @@ struct Store<
     derived: RefCell<Vec<jazz_types::large_values::LargeValueRef>>,
     /// Rows written since the last server tick (only while serving).
     since_tick: RefCell<Vec<(String, RowUuid, Vec<u8>)>>,
-    /// On the authority, what each row of the upload being applied was
-    /// built on (SPEC 4 §4.6), by (stored table, row, branch key): a text
+    /// On the authority, what each row of the upload or local transaction
+    /// was built on (SPEC 4 §4.6), by (stored table, row, branch key): a text
     /// merge reads its base from it. Empty otherwise.
     merge_bases: RefCell<HashMap<(String, RowUuid, Vec<u8>), sync::Built>>,
     /// On the authority, for each head row of the upload being applied that
@@ -13972,6 +14051,22 @@ impl Batch {
             .map(|row| *row.0.as_bytes())
             .collect()
     }
+    /// The first staged write sets each row's base. Use it only on rows
+    /// where some write in the batch authors a text-merging column.
+    fn text_bases(&self) -> impl Iterator<Item = ((&str, RowUuid, &[u8]), &StagedTextBase)> {
+        let mut rows = HashMap::new();
+        for op in &self.ops {
+            if let (Some(write), Some(row)) = (&op.staged_text, op.op.row()) {
+                let key = (op.op.table(), row, write.key.as_slice());
+                let (_, authors_text) = rows.entry(key).or_insert((write.base.as_ref(), false));
+                *authors_text |= write.authors_text;
+            }
+        }
+        rows.into_iter().filter_map(|(key, (base, authors_text))| {
+            base.filter(|_| authors_text).map(|base| (key, base))
+        })
+    }
+
     fn snapshot(&self) -> Option<(Pos, Rc<[u64]>)> {
         match &self.kind {
             BatchKind::Mergeable => None,
@@ -14534,7 +14629,11 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         } else {
             op.by_stored_names(source)
         };
-        Ok(PreparedWrite { op, layout })
+        Ok(PreparedWrite {
+            op,
+            layout,
+            staged_text: None,
+        })
     }
 
     fn write_layout(&self, schema: &Rc<Schema>, source: &Table) -> Rc<WriteTable> {
@@ -15151,6 +15250,18 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     }
 
     async fn commit_ops_now(&self, batch: &Batch, kind: sync::Kind) -> Result<TxReceipt, Error> {
+        // Keep a cancelled commit's merge state from reaching the next write.
+        struct LocalTextMerge<'a, C: SqlConnection + Send>(&'a Store<C>);
+        impl<C: SqlConnection + Send> Drop for LocalTextMerge<'_, C> {
+            fn drop(&mut self) {
+                self.0.merge_bases.borrow_mut().clear();
+                self.0.inherited_merge_bases.borrow_mut().clear();
+                self.0.as_sent.borrow_mut().clear();
+                self.0.forget_decisions();
+                self.0.deciding.set(false);
+            }
+        }
+
         self.inner.without_overlay().require_mutation_admission()?;
         self.inner.refuse_held(&batch.rows())?;
         let ops = &batch.ops;
@@ -15167,11 +15278,41 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // in a cycle.
             inner.cover_commit_seq().await?;
             inner.start_unit_heads();
+            // A local authority applies the same text decisions as an upload.
+            // Replicas send the staged base and the original edits upstream.
+            let mut bases = HashMap::new();
+            let mut inherited = HashMap::new();
+            if inner.client().is_none() {
+                for ((table, row, key), base) in batch.text_bases() {
+                    let (at, _) = base.rank;
+                    let built = sync::Built::Seq(at.seq);
+                    let written = (table.to_owned(), row, key.to_vec());
+                    if let Some(from) = &base.from {
+                        inherited.insert(written, (from.clone(), built, false));
+                    } else {
+                        inner
+                            .refuse_truncated_text_base((table, row, key), at.seq)
+                            .await?;
+                        bases.insert(written, built);
+                    }
+                }
+            }
             let applied = conn
                 .db_scope("commit_batch", async || {
+                    let text_merge = (!bases.is_empty() || !inherited.is_empty()).then(|| {
+                        // As on upload, keep the copy's version available to later writes
+                        // of the head in this unit.
+                        inner.deciding.set(!inherited.is_empty());
+                        inner.merge_bases.replace(bases);
+                        inner.inherited_merge_bases.replace(inherited);
+                        LocalTextMerge(inner)
+                    });
                     inner.defer_checks();
                     let applied = (async {
                         let () = inner.apply_with_edits(ops, &batch.edits, 0, seq).await?;
+                        if text_merge.is_some() {
+                            inner.insert_marks(seq, None).await?;
+                        }
                         inner.finish_checks(seq).await.map_err(refused_at_commit)
                     })
                     .await;
@@ -15202,7 +15343,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             let ops = encoded;
             {
-                self.record_stored_upload(ops, seq, kind, None, batch.claims.clone(), None)
+                self.record_stored_upload(ops, seq, kind, None, Some(batch), None)
                     .await
             }
         })
@@ -15334,6 +15475,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         let applied = match extra {
             Some(op) => {
                 (async {
+                    if snapshot.is_none() {
+                        op.staged_text = inner.staged_text_write(op, own).await?;
+                    }
                     let () = inner.counter_deltas(op).await?;
                     {
                         // The write continues the unit its batch staged so far:

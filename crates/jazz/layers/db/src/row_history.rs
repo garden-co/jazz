@@ -646,6 +646,24 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(false)
     }
 
+    /// A local transaction's staged text edit names an accepted version.
+    /// Refuse it if truncation removed that version, as for an upload.
+    pub(super) async fn refuse_truncated_text_base(
+        &self,
+        (table, row, key): (&str, RowUuid, &[u8]),
+        seq: u64,
+    ) -> Result<(), Error> {
+        if self
+            .current_state(table, row, key)
+            .await?
+            .is_some_and(|(_, state)| state & STATE_HISTORY_DROPPED != 0)
+            && !self.holds_version(table, row, key, seq).await?
+        {
+            return Err(base_truncated(&self.table_name(table), row, seq));
+        }
+        Ok(())
+    }
+
     /// Refuse an upload with a write that needs its base and was built on
     /// a version a history truncation removed (SPEC 4 §4.10): a write
     /// that authors a text-merging column (its merge would find no base
@@ -729,17 +747,36 @@ pub(crate) struct BaseProbe {
 }
 
 impl BaseProbe {
-    /// The probes of an upload's ops that name a base or a version.
-    pub(crate) fn of(ops: &[WireOp]) -> Vec<BaseProbe> {
-        ops.iter()
-            .filter(|op| !op.bases.is_empty() || op.access_proof.is_some())
-            .map(|op| BaseProbe {
-                table: op.table().to_owned(),
-                row: RowUuid::from_bytes(op.write.row()),
-                columns: written_columns(&op.write)
+    /// An unbranched row's base travels on its first op, even when a later
+    /// op writes the text. On branched layouts, keep the probes per op.
+    pub(crate) fn of(ops: &[WireOp], schema: &Schema) -> Vec<BaseProbe> {
+        let mut based: HashMap<_, usize> = HashMap::new();
+        let mut probes: Vec<Self> = Vec::new();
+        for op in ops {
+            let row = (op.table(), op.write.row());
+            let columns = || {
+                written_columns(&op.write)
                     .chain(op.deltas.iter().map(|delta| &delta.column))
                     .cloned()
-                    .collect(),
+            };
+            if let Some(&index) = based.get(&row) {
+                probes[index].columns.extend(columns());
+            }
+            if op.bases.is_empty() && op.access_proof.is_none() {
+                continue;
+            }
+            if ops.len() > 1
+                && !op.bases.is_empty()
+                && schema
+                    .by_stored(row.0)
+                    .is_some_and(|table| table.branch_by.is_empty())
+            {
+                based.insert(row, probes.len());
+            }
+            probes.push(BaseProbe {
+                table: row.0.to_owned(),
+                row: RowUuid::from_bytes(row.1),
+                columns: columns().collect(),
                 chunked: !op.deltas.is_empty() || op.access_proof.is_some(),
                 keys: op
                     .bases
@@ -750,8 +787,9 @@ impl BaseProbe {
                     .access_proof
                     .as_ref()
                     .map(|proof| (proof.key.clone(), proof.seq)),
-            })
-            .collect()
+            });
+        }
+        probes
     }
 }
 

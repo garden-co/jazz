@@ -364,6 +364,70 @@ fn an_edit_of_main_made_meanwhile_stays_in_the_draft() {
     assert_eq!(net.end(), "carol | bob again");
 }
 
+/// Bob starts the draft from live main. Carol edits main and Bob receives
+/// her edit before committing. The draft must keep both writers' text.
+///
+/// Bob    stage draft ──────────────► commit
+/// Carol               edit main ──┘
+#[test]
+fn a_first_draft_transaction_merges_a_base_edit_received_before_commit() {
+    let net = Net::new("[c] | [b0] [b1]");
+    let bob = &net.users[BOB];
+    let tx = block_on(bob.mergeable_tx()).unwrap();
+    let (head, base) = draft();
+    block_on(tx.update(
+        "pages",
+        net.page,
+        BTreeMap::from([(
+            "body".to_owned(),
+            Value::String("[c] | bob [b1]".to_owned()),
+        )]),
+        UpdateOptions {
+            target: WriteTarget::BranchView { head, base },
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    net.write(&net.server, main(), "body", "carol | [b0] [b1]".to_owned());
+    net.sync();
+    assert_eq!(net.main_on(bob), "carol | [b0] [b1]");
+    assert!(!net.draft_has_its_own());
+
+    block_on(tx.commit()).unwrap();
+    assert_eq!(net.end(), "carol | bob [b1]");
+}
+
+/// Bob stages a title then a body for the draft's first copy. Carol edits
+/// main on the same local store before he commits.
+///
+/// Bob    stage draft title and body ──────────────► commit
+/// Carol                               edit main ──┘
+#[test]
+fn a_first_local_draft_transaction_merges_a_base_edit_before_commit() {
+    let net = Net::new("[c] | [b0] [b1]");
+    let db = &net.server;
+    let tx = block_on(db.mergeable_tx()).unwrap();
+    let (head, base) = draft();
+    let options = UpdateOptions {
+        target: WriteTarget::BranchView { head, base },
+        ..Default::default()
+    };
+    for (column, content) in [("title", "bob's title"), ("body", "[c] | bob [b1]")] {
+        block_on(tx.update(
+            "pages",
+            net.page,
+            BTreeMap::from([(column.to_owned(), Value::String(content.to_owned()))]),
+            options.clone(),
+        ))
+        .unwrap();
+    }
+    net.write(db, main(), "body", "carol | [b0] [b1]".to_owned());
+
+    block_on(tx.commit()).unwrap();
+    assert_eq!(net.end(), "carol | bob [b1]");
+    assert_eq!(net.main_on(db), "carol | [b0] [b1]");
+}
+
 /// What a writer takes out stays out: bob, over alice's words, saves a word
 /// and then takes it out again, and alice cuts a word both had inherited.
 #[test]
