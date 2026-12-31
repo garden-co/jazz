@@ -3076,6 +3076,16 @@ impl JazzClient {
         self
     }
 
+    /// This client with its waits on the server ended by the signals of
+    /// `call` instead of its own ([`JazzClient::ending_waits_with`]): for a
+    /// client kept between calls, such as a transaction's, which each call
+    /// uses under its own limit. Not public API.
+    #[doc(hidden)]
+    pub fn ending_waits_as(mut self, call: &JazzClient) -> Self {
+        self.waits_end = call.waits_end.clone();
+        self
+    }
+
     /// Ready once this client's waits on the server are over, for a
     /// caller's own network wait beside them. Not public API.
     #[doc(hidden)]
