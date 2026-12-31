@@ -2624,6 +2624,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 governed_builds: Cell::default(),
                 operation: futures::lock::Mutex::new(()),
                 staging_policy: Cell::default(),
+                base_wait: Cell::new(sync::BASE_WAIT),
                 unit_inserts: RefCell::default(),
                 account_registry: RefCell::default(),
                 #[cfg(feature = "e2ee-client")]
@@ -3714,6 +3715,13 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     #[doc(hidden)]
     pub fn keep_variants_for_import(&self, kept: BTreeMap<(String, String), BTreeSet<String>>) {
         self.inner.kept_variants.replace(kept);
+    }
+
+    /// Tests only: how long this relay holds a commit built on another
+    /// session's that never reached it, instead of [`sync::BASE_WAIT`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_base_wait_for_test(&self, wait: std::time::Duration) {
+        self.inner.base_wait.set(wait);
     }
 
     /// Run this store's wall clock at `ms` (Unix ms) from now on, or the
@@ -13552,6 +13560,8 @@ struct Store<
     /// Limits on local streaming uploads and on pushed nodes awaiting
     /// their commit.
     staging_policy: Cell<LargeValueStagingPolicy>,
+    /// See [`sync::BASE_WAIT`].
+    base_wait: Cell<std::time::Duration>,
     /// Dropped uploads queue cleanup without recursively borrowing the owner.
     upload_cleanup: Rc<RefCell<Vec<[u8; 32]>>>,
     /// `conn.total_changes()` after the last large-value reclaim pass that
