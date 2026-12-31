@@ -761,10 +761,11 @@ pub(crate) struct KeyState {
     /// The account epoch `rotation_evaluated` was evaluated against: a
     /// verification that finds another one empties it.
     pub(crate) evaluated_epoch: Option<String>,
-    /// Per space, whether any of its member accounts removed a device or
-    /// was reset, as the last pass over it read them; `true` again when a
-    /// member account changed since. A space whose members never did skips
-    /// the read before a write: no removed device can hold its versions.
+    /// Per space, whether any of its member accounts removed a device,
+    /// retired a recovery root or was reset, as the last pass over it read
+    /// them; `true` again when a member account changed since. A space whose
+    /// members never did skips the read before a write: nobody they cut off
+    /// can hold its versions.
     pub(crate) space_removals: BTreeMap<SpaceAddress, bool>,
     /// Tables, by space, whose repair is not done: it was cut short, or the
     /// authority refused rows (this device may not update them). The natural

@@ -194,19 +194,21 @@ impl E2eeClient {
         Ok(View { state, key, device })
     }
 
-    /// The approval code this challenge and proof give the requester's keys
-    /// (protocol §2.5).
+    /// The approval code this challenge and proof give the keys of the
+    /// device that signed the challenge and of the requester (protocol §2.5).
     fn code(
         &self,
         challenge: &jazz_e2ee::protocol::records::account::DeviceChallenge,
-        keys: &jazz_e2ee::protocol::records::KeyColumns,
+        approver_keys: &jazz_e2ee::protocol::records::KeyColumns,
+        requester_keys: &jazz_e2ee::protocol::records::KeyColumns,
         proof_nonce: &[u8],
     ) -> Result<String, ClientError> {
         Ok(approval_code(
             &self.shared.domain.account(&self.shared.account_id)?,
             &self.shared.account_id,
             challenge.coordinates(),
-            keys,
+            approver_keys,
+            requester_keys,
             &challenge.nonce,
             proof_nonce,
         )?)
@@ -278,6 +280,7 @@ impl E2eeClient {
         };
         Ok(Some(self.code(
             &pending.challenge.challenge,
+            &self.shared.device()?.keys(),
             &pending.challenge.request.keys,
             &proof.row.nonce,
         )?))
@@ -343,16 +346,26 @@ impl E2eeClient {
                         &mut SharedRandom(&self.shared.random),
                     )
                 })?;
-                Ok(Attempt::Ready((proof, candidate.row.clone())))
+                // The keys the signer's signature was just verified with.
+                let approver_keys = state
+                    .keys
+                    .get(&candidate.row.signer_id)
+                    .cloned()
+                    .ok_or(ProtocolError::Refused(RefusalCode::InvalidChallenge))?;
+                Ok(Attempt::Ready((
+                    proof,
+                    candidate.row.clone(),
+                    approver_keys,
+                )))
             })
             .await?;
-        let Attempt::Ready((proof, challenge)) = attempt else {
+        let Attempt::Ready((proof, challenge, approver_keys)) = attempt else {
             self.reenrol().await?;
             return Err(ClientError::NoChallenge);
         };
         // Spent in the store, and confirmed, before the proof reveals it.
         let keys = self.shared.device()?.keys();
-        let code = self.code(&challenge, &keys, &proof.nonce)?;
+        let code = self.code(&challenge, &approver_keys, &keys, &proof.nonce)?;
         self.mark_nonce_spent().await?;
         self.publish_proof(db, &proof).await?;
         Ok(code)
@@ -400,7 +413,12 @@ impl E2eeClient {
                 .find(|request| request.row.id == pending.challenge.request.id)
                 .map(|request| request.row.clone())
                 .ok_or(ProtocolError::Refused(RefusalCode::NoDeviceRequest))?;
-            let shown = self.code(&pending.challenge.challenge, &request.keys, &proof.nonce)?;
+            let shown = self.code(
+                &pending.challenge.challenge,
+                &view.device.keys(),
+                &request.keys,
+                &proof.nonce,
+            )?;
             if shown != code {
                 return Err(ClientError::ApprovalCodeMismatch);
             }
@@ -563,16 +581,18 @@ impl E2eeClient {
         self.rotate_account(db, RotationTarget::RemoveDevice(device_id.to_owned()))
             .await?;
         self.ensure_account(db).await?;
-        self.mark_after_device_removal(db).await;
+        self.mark_after_removal(db).await;
         Ok(())
     }
 
     /// Retires the recovery root `root_id` in an account rotation (protocol
-    /// §2.8, §2.9).
+    /// §2.8, §2.9), then marks the spaces a holder of its secret could open,
+    /// as [`E2eeClient::remove_device`] does for a removed device.
     pub async fn retire_recovery_root(&self, db: &Db, root_id: &str) -> Result<(), ClientError> {
         self.rotate_account(db, RotationTarget::RetireRecoveryRoot(root_id.to_owned()))
             .await?;
         self.ensure_account(db).await?;
+        self.mark_after_removal(db).await;
         Ok(())
     }
 
@@ -751,7 +771,7 @@ impl E2eeClient {
                 if let Err(error) = self.ensure_account(db).await {
                     return (outcomes, Err(error));
                 }
-                self.mark_after_device_removal(db).await;
+                self.mark_after_removal(db).await;
             }
         }
     }

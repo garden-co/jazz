@@ -248,8 +248,11 @@ impl std::fmt::Debug for OwnAccount {
     }
 }
 
-pub(crate) fn has_removed_devices(state: &AccountState) -> bool {
-    !state.removed.is_empty() || state.generation > 0
+/// Whether the account ever removed a device, retired a recovery root or was
+/// reset: only then can a space key sealed to one of its earlier epochs be
+/// open to someone it no longer gives keys to (protocol §3.5).
+pub(crate) fn has_removals(state: &AccountState) -> bool {
+    !state.removed.is_empty() || !state.retired_recovery_roots.is_empty() || state.generation > 0
 }
 
 /// The account's rows of one read.
@@ -886,17 +889,17 @@ impl E2eeClient {
             return Ok(Step::Again);
         }
         {
-            // A new account epoch (a device removed, wherever that was
-            // done) may supersede the epoch a space's current version was
-            // sealed to: each space's mark is evaluated again before this
-            // runtime's next write to it.
+            // A new account epoch (a device removed or a recovery root
+            // retired, wherever that was done) may supersede the epoch a
+            // space's current version was sealed to: each space's mark is
+            // evaluated again before this runtime's next write to it.
             let mut keys = self.shared.keys.borrow_mut();
-            let removals = has_removed_devices(&state);
+            let removals = has_removals(&state);
             if keys.evaluated_epoch.as_deref() != Some(state.epoch_id()) {
                 keys.rotation_evaluated.clear();
                 keys.evaluated_epoch = Some(state.epoch_id().to_owned());
                 // A removal of this account's own makes every space one
-                // with a member that removed a device.
+                // with a member that has removals.
                 if removals {
                     keys.space_removals.clear();
                 }

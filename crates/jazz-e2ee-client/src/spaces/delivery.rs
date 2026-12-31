@@ -26,7 +26,7 @@ use jazz_e2ee::protocol::space::members::{
 };
 
 use super::{ATTEMPTS, Replayed, SpaceReadPurpose, SpaceWatch, offline, protocol_address};
-use crate::account::has_removed_devices;
+use crate::account::has_removals;
 use crate::client::{E2eeClient, SharedRandom};
 use crate::error::ClientError;
 use crate::state::{ChainVersion, PendingRotation, Report, db_address};
@@ -312,7 +312,7 @@ impl E2eeClient {
                 .holders
                 .iter()
                 .any(|account| match directory.current(account) {
-                    Ok(Some(state)) => has_removed_devices(&state),
+                    Ok(Some(state)) => has_removals(&state),
                     Ok(None) => false,
                     Err(_) => true,
                 });
@@ -1170,15 +1170,16 @@ impl E2eeClient {
         acquired.and(passed.map(|done| done && told))
     }
 
-    /// After a device removal this device made: the pass over every space
-    /// it holds keys of, which marks each one whose current version the
-    /// removed device could open (protocol §2.8, §3.5), so that this device's
+    /// After a device removal or a recovery root's retirement this device
+    /// made: the pass over every space it holds keys of, which marks each one
+    /// whose current version the removed device, or a holder of the retired
+    /// root, could open (protocol §2.8, §3.5), so that this device's
     /// next write to it rotates first. A space whose pass fails (offline, a
     /// refused or failed read) is marked anyway, unless its rotation was
     /// refused: a needless rotation costs one rotation, but a write sealed
-    /// under a version the removed device holds cannot be undone. A later
+    /// under a version they could open cannot be undone. A later
     /// pass that succeeds clears a mark the space does not need.
-    pub(crate) async fn mark_after_device_removal(&self, db: &Db) {
+    pub(crate) async fn mark_after_removal(&self, db: &Db) {
         let held = self.held_addresses();
         for address in held {
             if self.deliver_pass(db, &address).await.is_err() {

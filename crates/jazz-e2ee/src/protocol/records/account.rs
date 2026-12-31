@@ -975,26 +975,33 @@ pub fn challenge_signed_bytes(
 
 /// The approval comparison code (§2.5): six decimal digits, zero-padded,
 /// from the first four bytes (big-endian) of `SHA-256(P("approval-code") ‖
-/// frame[env(signingMechanism, signingPublicKey), env(mechanism,
-/// publicKey), n_A, n_R])` modulo 10⁶, with the requester's key columns and
-/// both nonces. Each side commits to its nonce before it learns the other's
-/// (the requester in its request, the approver in its signed challenge), so
-/// nobody between them can search for a match. The approver computes it
-/// from the keys it was shown once the proof reveals `n_R`, the requester
-/// from its own keys once it accepted the challenge; the user confirms they
-/// match before approving.
+/// frame[env(approver.signingMechanism, approver.signingPublicKey),
+/// env(signingMechanism, signingPublicKey), env(mechanism, publicKey), n_A,
+/// n_R])` modulo 10⁶, with the approver's signing key, the requester's key
+/// columns and both nonces. Each side commits to its nonce before it learns
+/// the other's (the requester in its request, the approver in its signed
+/// challenge), so nobody between them can search for a match. The approver
+/// computes it from the keys it was shown once the proof reveals `n_R`, the
+/// requester from its own keys and the signing key it verified the challenge
+/// with once it accepted the challenge; the user confirms they match before
+/// approving. `approver_keys` are the approver's own on its side, and those of
+/// the challenge's signer, as the account's replay shows them, on the
+/// requester's.
 pub fn approval_code(
     application: &AccountDomain,
     account_id: &str,
     challenge: ChallengeCoordinates<'_>,
+    approver_keys: &KeyColumns,
     requester_keys: &KeyColumns,
     approver_nonce: &[u8],
     requester_nonce: &[u8],
 ) -> ProtocolResult<String> {
+    approver_keys.validate()?;
     requester_keys.validate()?;
     let bytes = append_framed(
         approval_context(application, account_id, challenge, "approval-code")?,
         &[
+            &approver_keys.signing_envelope()?,
             &requester_keys.signing_envelope()?,
             &requester_keys.sealing_envelope()?,
             approver_nonce,

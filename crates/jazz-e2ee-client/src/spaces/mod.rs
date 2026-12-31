@@ -32,7 +32,7 @@ use jazz_e2ee::protocol::space::{
 use jazz_e2ee::protocol::{Accepted, Position, ProtocolError};
 
 use crate::account::rows::{self, account_id_cell, uuid_cell};
-use crate::account::{ReadTally, has_removed_devices};
+use crate::account::{ReadTally, has_removals};
 use crate::client::E2eeClient;
 use crate::error::ClientError;
 use crate::hooks::code;
@@ -1157,7 +1157,7 @@ impl E2eeClient {
             let removals = holders
                 .iter()
                 .any(|account| match directory.current(account) {
-                    Ok(Some(state)) => has_removed_devices(&state),
+                    Ok(Some(state)) => has_removals(&state),
                     Ok(None) => false,
                     Err(_) => true,
                 });

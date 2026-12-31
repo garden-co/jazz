@@ -557,7 +557,13 @@ impl SharedSpace {
     }
 
     fn with_store(alice_store: Rc<dyn jazz_e2ee_client::PrivateStore>) -> Self {
-        let settings = EncryptionSettings::default();
+        Self::with(alice_store, EncryptionSettings::default())
+    }
+
+    fn with(
+        alice_store: Rc<dyn jazz_e2ee_client::PrivateStore>,
+        settings: EncryptionSettings,
+    ) -> Self {
         let server = secure_authority_with(&settings, None);
         let (alice_id, bob_id) = (account(0xa1), account(0xb0));
         let alice = device(&server, alice_id, alice_store.clone(), 1, &settings);
@@ -1579,15 +1585,21 @@ fn a_rotation_check_reports_storage_failure_even_when_rotation_succeeds() {
     });
 }
 
-/// Contract: a space whose member accounts never removed a device or were
-/// reset is not read again before a write when only this account's epoch
-/// changes without a removal (a recovery root retired): its pass recorded
-/// that no removed device can hold its version. A runtime that shares spaces
+/// Contract: a space whose member accounts never removed a device, retired
+/// a recovery root or were reset is not read again before a write when only
+/// this account's epoch changes without a removal (its key moved to
+/// post-quantum keys, `rotate-keys`): its pass recorded that nobody cut off
+/// can hold its version. A runtime that shares spaces
 /// with other accounts otherwise reads a space before its first write to it.
 #[test]
 fn a_space_whose_members_never_removed_a_device_skips_the_read() {
     within(|| {
-        let shared = SharedSpace::new();
+        // System policies 2 is the first version that allows `rotate-keys`.
+        let settings = EncryptionSettings {
+            system_policies: 2,
+            ..Default::default()
+        };
+        let shared = SharedSpace::with(memory(), settings);
         let SharedSpace {
             server,
             settings,
@@ -1599,7 +1611,23 @@ fn a_space_whose_members_never_removed_a_device_skips_the_read() {
         drop(alice);
         // A new runtime of alice's device, which kept bob's floor: a space it
         // has not read yet is read before its first write.
-        let alice = device(&server, account(0xa1), alice_store, 4, &settings);
+        // Its link negotiates the encryption stage, as a current build's does.
+        let client = open_account(alice_store, account(0xa1), settings.clone(), None);
+        let (db, link, _) = session_with_features(
+            &client,
+            &server,
+            account(0xa1),
+            &settings,
+            4,
+            None,
+            jazz::wire::FEATURE_ENCRYPTION_STAGE,
+        );
+        let alice = Device {
+            client,
+            db,
+            notes: None,
+            _link: link,
+        };
         assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
         let unread = block_on(
             alice
@@ -1621,33 +1649,27 @@ fn a_space_whose_members_never_removed_a_device_skips_the_read() {
         )
         .unwrap();
 
-        let secret = jazz_e2ee::protocol::derive::RecoverySecret::from_bytes([5; 32]);
-        drive(
-            &server,
-            &[&alice.db],
-            alice.client.register_recovery(&alice.db, &secret),
-        )
-        .unwrap();
-        alice.status(&server, &[]);
-        let root = alice
-            .client
-            .with_account(|account| account.state.recovery_roots[0].row.id.clone())
-            .unwrap();
         let before = alice
             .client
             .with_account(|account| account.state.epoch_id().to_owned())
             .unwrap();
-        drive(
-            &server,
-            &[&alice.db],
-            alice.client.retire_recovery_root(&alice.db, &root),
-        )
-        .unwrap();
+        // Alice publishes her post-quantum keys, then the stage that has them
+        // used moves her account to a new epoch.
+        server.set_encryption_stage(jazz::db::EncryptionStage::Accept);
+        pump(&server, &alice.db);
+        alice.status(&server, &[]);
+        alice.status(&server, &[]);
+        server.set_encryption_stage(jazz::db::EncryptionStage::UnpublishedOnly {
+            from: server.accepted_through(),
+        });
+        pump(&server, &alice.db);
+        assert_eq!(alice.status(&server, &[]), AccountStatus::Active);
+        alice.status(&server, &[]);
         let after = alice
             .client
             .with_account(|account| account.state.epoch_id().to_owned())
             .unwrap();
-        assert_ne!(before, after, "the retirement made a new account epoch");
+        assert_ne!(before, after, "the account moved to a new epoch");
         // A write no runtime call wraps seals at once: no read was needed.
         block_on(
             alice
@@ -1656,6 +1678,99 @@ fn a_space_whose_members_never_removed_a_device_skips_the_read() {
         )
         .unwrap();
         assert_eq!(count(&server, "__e2ee_space_successors"), 0);
+    });
+}
+
+/// Contract: whoever holds a retired recovery root's secret cannot read rows
+/// written after the retirement (protocol §2.8, §3.5): the retirement marks
+/// the spaces the account could open without a pass by hand, and the next
+/// write rotates the space first, once.
+///
+/// ```text
+/// first ──register root, retire it (account rotation)──► the space needs
+/// rotation first ──write──► space rotated, note under K'; next write: no
+/// rotation ```
+#[test]
+fn retiring_a_recovery_root_rotates_the_space_at_the_next_write() {
+    within(|| {
+        let settings = EncryptionSettings::default();
+        let server = secure_authority_with(&settings, None);
+        let alice = account(0xa1);
+        let first = device(&server, alice, memory(), 1, &settings);
+        first.status(&server, &[]);
+        let space = space_with_a_note(&server, &first, &account_id(alice));
+        let secret = jazz_e2ee::protocol::derive::RecoverySecret::from_bytes([5; 32]);
+        drive(
+            &server,
+            &[&first.db],
+            first.client.register_recovery(&first.db, &secret),
+        )
+        .unwrap();
+        first.status(&server, &[]);
+        let address = space_address(&first, space);
+        assert!(!first.client.needs_rotation(&address).unwrap());
+        let root = first
+            .client
+            .with_account(|account| account.state.recovery_roots[0].row.id.clone())
+            .unwrap();
+        drive(
+            &server,
+            &[&first.db],
+            first.client.retire_recovery_root(&first.db, &root),
+        )
+        .unwrap();
+        assert!(
+            first.client.needs_rotation(&address).unwrap(),
+            "the retirement itself marks the space: no pass by hand"
+        );
+        for body in ["after", "later"] {
+            drive(
+                &server,
+                &[&first.db],
+                host_write(&first.client, &first.db, async || {
+                    first
+                        .db
+                        .insert("notes", note(space, body), Default::default())
+                        .await
+                }),
+            )
+            .unwrap();
+            pump(&server, &first.db);
+            assert_eq!(count(&server, "__e2ee_space_successors"), 1);
+        }
+        assert!(!first.client.needs_rotation(&address).unwrap());
+    });
+}
+
+/// Contract: another member's retirement of a recovery root, seen only
+/// through the watch of the members' accounts, rotates the space before this
+/// member's next write, as a device removal does.
+#[test]
+fn another_members_retired_recovery_root_rotates_the_space() {
+    within(|| {
+        let mut shared = SharedSpace::new();
+        let secret = jazz_e2ee::protocol::derive::RecoverySecret::from_bytes([5; 32]);
+        let bob = &shared.bob_first;
+        drive(
+            &shared.server,
+            &[&bob.db],
+            bob.client.register_recovery(&bob.db, &secret),
+        )
+        .unwrap();
+        bob.status(&shared.server, &[]);
+        let root = bob
+            .client
+            .with_account(|account| account.state.recovery_roots[0].row.id.clone())
+            .unwrap();
+        drive(
+            &shared.server,
+            &[&bob.db],
+            bob.client.retire_recovery_root(&bob.db, &root),
+        )
+        .unwrap();
+        shared.turns();
+        shared.alice_writes("after the retirement");
+        assert_eq!(count(&shared.server, "__e2ee_space_successors"), 1);
     });
 }
 
