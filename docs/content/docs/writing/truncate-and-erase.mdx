@@ -35,6 +35,8 @@ const { rows, versionsDeleted } = await jazz.eraseRows(app.notes, [noteId]);
 
 An erased row disappears from live and historical reads. Core keeps a tombstone without row content and refuses later writes that use the same ID with `row_erased`, including offline edits when they sync.
 
+After erasing rows, restart the core. Let each app connect and sync, including apps that were offline or closed at the time. Then restart the app, or reload every open tab. Until then, a live query can keep showing an erased row.
+
 You can erase live rows and rows you have already deleted, including in [latest-only tables](/docs/schemas/defining-tables#latest-only-tables). Deleting a row from a latest-only table keeps its last values so that you can restore it. Erase the row to remove those too.
 
 ## Limits
@@ -45,4 +47,4 @@ Each call runs as one transaction, and other writes wait until it finishes. To p
 
 Both methods skip IDs the table doesn't hold. If a row is still busy after retries, the call throws with status `503`. Retry later.
 
-Compatible devices drop the affected history when they sync the removal. Older or offline devices can keep their copies. A device that already synced the row's ordinary deletion can keep its copy. Backups made before the operation can still hold the data, and removed versions may remain on the core's disk until it scrubs freed pages.
+Compatible devices drop the affected history when they sync the removal. Older or offline devices can keep their copies. A device that no longer reads the row [can keep its copy](https://github.com/garden-co/jazz/issues/6860). A device that already synced the row's ordinary deletion can keep its copy. Backups made before the operation can still hold the data. Removed data can remain in the database file until the database reuses the space.
