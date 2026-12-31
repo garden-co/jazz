@@ -20,7 +20,25 @@ function hostCommand(command) {
   return execFileSync("sh", ["-lc", `command -v ${command}`], { encoding: "utf8" }).trim();
 }
 
+// The script counts whole seconds, so a limit of 1 second can end after a few
+// milliseconds. That is enough where the limit should expire. A test that waits
+// for anything else passes `bootSeconds: AMPLE_BOOT_SECONDS`.
+const AMPLE_BOOT_SECONDS = 30;
+
+// An adb that sees a booted device once the stand-in emulator has written its
+// process ID, so a test can stop it after the script has finished.
+const BOOTED_ADB =
+  'case "$1" in get-state) [[ -s "$JAZZ_TEST_EMULATOR_PID" ]] || exit 1; echo device ;; shell) echo 1 ;; *) exit 2 ;; esac';
+
+/** The process ID in `file`; never 0, which would signal the test's own group. */
+function readPid(file) {
+  const text = readFileSync(file, "utf8").trim();
+  assert.match(text, /^[1-9][0-9]*$/, `the stand-in emulator's process ID is "${text}"`);
+  return Number(text);
+}
+
 const withFixture = (name, adbBody, emulatorBody, assertion, options = {}) => {
+  const bootSeconds = options.bootSeconds ?? 1;
   const fixture = mkdtempSync(join(tmpdir(), `jazz-rn-boot-${name}-`));
   try {
     const adb = join(fixture, "adb");
@@ -59,7 +77,7 @@ const withFixture = (name, adbBody, emulatorBody, assertion, options = {}) => {
         ...process.env,
         JAZZ_DEVICE_ADB: adb,
         JAZZ_DEVICE_EMULATOR: emulator,
-        JAZZ_ANDROID_BOOT_TIMEOUT_SECONDS: "1",
+        JAZZ_ANDROID_BOOT_TIMEOUT_SECONDS: String(bootSeconds),
         JAZZ_ANDROID_BOOT_POLL_SECONDS: "0.05",
         ...(options.portableNoTimeout ? { PATH: portableBin } : {}),
         ...(options.portableNoTimeout || process.platform !== "linux"
@@ -70,7 +88,7 @@ const withFixture = (name, adbBody, emulatorBody, assertion, options = {}) => {
           : {}),
         ...options.env,
       },
-      timeout: 5_000,
+      timeout: (bootSeconds + 4) * 1_000,
     });
     assertion(result);
   } finally {
@@ -108,27 +126,33 @@ test("Android boot receipt caps a long poll interval at its boot deadline", () =
 });
 
 test("Android boot receipt diagnoses an emulator that exits before adb registration", () => {
-  withFixture("early-exit", "exit 1", 'echo "fatal startup"; exit 17', (result) => {
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /process exited before boot completed/);
-    assert.match(result.stderr, /fatal startup/);
-    assert.match(result.stderr, /avd.id=acceptance/);
-  });
+  withFixture(
+    "early-exit",
+    "exit 1",
+    'echo "fatal startup"; exit 17',
+    (result) => {
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /process exited before boot completed/);
+      assert.match(result.stderr, /fatal startup/);
+      assert.match(result.stderr, /avd.id=acceptance/);
+    },
+    { bootSeconds: AMPLE_BOOT_SECONDS },
+  );
 });
 
 test("Android boot receipt accepts the device-to-boot-complete transition", () => {
   const emulatorFile = join(tmpdir(), `jazz-rn-boot-emulator-${process.pid}-${Date.now()}`);
   withFixture(
     "booted",
-    'case "$1" in get-state) echo device ;; shell) echo 1 ;; *) exit 2 ;; esac',
-    'echo $$ > "$JAZZ_TEST_EMULATOR_PID"; echo "started"; sleep 10',
+    BOOTED_ADB,
+    'echo $$ > "$JAZZ_TEST_EMULATOR_PID"; echo "started"; sleep 60',
     (result) => {
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /booted/);
     },
-    { env: { JAZZ_TEST_EMULATOR_PID: emulatorFile } },
+    { bootSeconds: AMPLE_BOOT_SECONDS, env: { JAZZ_TEST_EMULATOR_PID: emulatorFile } },
   );
-  const emulatorPid = Number(readFileSync(emulatorFile, "utf8").trim());
+  const emulatorPid = readPid(emulatorFile);
   try {
     assert.doesNotThrow(() => process.kill(emulatorPid, 0));
   } finally {
@@ -139,18 +163,24 @@ test("Android boot receipt accepts the device-to-boot-complete transition", () =
 
 test("Android boot receipt uses the Perl macOS fallback without GNU timeout", () => {
   const perlMarker = join(tmpdir(), `jazz-rn-perl-fallback-${process.pid}-${Date.now()}`);
+  const emulatorFile = join(tmpdir(), `jazz-rn-perl-booted-${process.pid}-${Date.now()}`);
   withFixture(
     "portable-launcher",
-    'case "$1" in get-state) echo device ;; shell) echo 1 ;; *) exit 2 ;; esac',
-    'echo "started"; exec sleep 1',
+    BOOTED_ADB,
+    'echo $$ > "$JAZZ_TEST_EMULATOR_PID"; echo "started"; exec sleep 60',
     (result) => assert.equal(result.status, 0, result.stderr),
     {
+      bootSeconds: AMPLE_BOOT_SECONDS,
       env: {
         JAZZ_TEST_PERL_MARKER: perlMarker,
+        JAZZ_TEST_EMULATOR_PID: emulatorFile,
       },
       portableNoTimeout: true,
     },
   );
+  // A booted emulator is left running for the next step: stop the stand-in.
+  process.kill(readPid(emulatorFile), "SIGKILL");
+  rmSync(emulatorFile, { force: true });
   // Plant the old macOS-only failure: no source receipt may hard-code the
   // Linux coreutils path. On macOS the launcher takes its Perl fallback.
   assert.doesNotMatch(readFileSync(script, "utf8"), /\/usr\/bin\/timeout/);
