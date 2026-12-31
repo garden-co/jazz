@@ -1044,9 +1044,12 @@ pub(crate) fn feeds_caches(table: &str, trigger: Option<&str>) -> bool {
     match table {
         // Commit records.
         "_jazz_transactions" => false,
-        // Every write's commit-seq triggers raise the seq row; other writes
-        // there (the namespace) are cached.
-        "_jazz_meta" => !trigger.is_some_and(crate::commit_seq::is_seq_trigger),
+        // Every write's commit-seq triggers raise the seq row, and a new
+        // large value's trigger the highest epoch id, neither ever
+        // cached; other writes there (the namespace) are.
+        "_jazz_meta" => !trigger.is_some_and(|trigger| {
+            crate::commit_seq::is_seq_trigger(trigger) || trigger == crate::large::ISSUED_TRIGGER
+        }),
         // Author codes never change once committed, and a miss reads the
         // table (`Store::author_parts`).
         "_jazz_authors" => false,
