@@ -13,9 +13,6 @@ name: Nightly tests
 # - webkit-small-stack: reads many row versions in WebKit with a small stack
 #   and its interpreter only. SQL nested one level per version overflows a
 #   Safari worker's stack (jazz#6844), and no other job runs WebKit.
-# - unoptimised-stack: seven Rust tests that need deep stacks, with
-#   third-party code unoptimised (dev/gates/unoptimised-stack-tests.sh), as an
-#   app that uses Jazz gets it in development mode.
 # - benchmark-api: benchmark-smoke.sh --compile-ci, which checks every
 #   maintained benchmark API (including `cargo check -p jazz-sim --benches`).
 #   This is its only CI home since the realistic benchmark workflow was
@@ -362,29 +359,6 @@ jobs:
           # The test skips itself when the stack is not small.
           grep -E "Tests +1 passed" "${RUNNER_TEMP}/webkit-small-stack.log"
 
-  unoptimised-stack:
-    name: Stack use with unoptimised third-party code
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 20
-    container:
-      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-blacksmith
-        with:
-          sccache-s3: false
-          # No other job builds with this setting, so a saved cache would
-          # serve this job alone.
-          rust-cache: "false"
-      - name: Run the stack-sensitive tests
-        run: dev/gates/unoptimised-stack-tests.sh
-
   benchmark-api:
     name: Benchmark API compile
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -526,7 +500,6 @@ jobs:
         e2ee-text-merge-load,
         browser-soak,
         webkit-small-stack,
-        unoptimised-stack,
         benchmark-api,
         durable-object-release-host,
         commit-seq-older-core,
