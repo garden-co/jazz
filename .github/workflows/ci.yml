@@ -32,17 +32,19 @@ concurrency:
 # cache access. GitHub's native repository/ref-scoped cache remains available
 # without any explicit cloud credential from this workflow.
 jobs:
-  # A main push whose tree a green merge group already tested skips the suite
-  # (dev/ci/main-push-coverage.sh). Any failure here runs the suite.
+  # A push skips the suite when its code is tested elsewhere: on main, when a
+  # green merge group already tested this tree (dev/ci/main-push-coverage.sh); on
+  # release, when the push leads to a version pull request, whose commit gets the
+  # full suite (dev/ci/release-version-pr.mjs). Any failure here runs the suite.
   main-coverage:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:
       contents: read
       statuses: read
     outputs:
-      covered: ${{ steps.coverage.outputs.covered }}
+      covered: ${{ steps.coverage.outputs.covered || steps.release.outputs.covered }}
       head: ${{ steps.head.outputs.head }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
@@ -50,8 +52,17 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - name: Will the version pull request test this push?
+        id: release
+        if: github.ref == 'refs/heads/release'
+        run: |
+          if [ "$(node dev/ci/release-version-pr.mjs)" = true ]; then
+            echo "::notice::changeset-release/release runs the full suite on this code with its new version; skipping it here"
+            echo "covered=true" >> "${GITHUB_OUTPUT}"
+          fi
       - name: Look for a merge group that already tested this tree
         id: coverage
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -67,6 +78,7 @@ jobs:
       # (stale) tree's entry could win.
       - name: Check this push is still main's head
         id: head
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -166,7 +178,7 @@ jobs:
           COVERED: ${{ needs.main-coverage.outputs.covered == 'true' }}
         run: |
           # A draft's suite runs no jobs, so its invocation reports skipped. So
-          # does a main push whose tree a green merge group already tested.
+          # does a push whose code is tested elsewhere (main-coverage).
           if [ "${DRAFT}" = true ] || [ "${COVERED}" = true ]; then
             test "${UNTRUSTED_RESULT}:${TRUSTED_RESULT}" = "skipped:skipped" && exit 0
           fi

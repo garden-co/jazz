@@ -5,6 +5,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
+
+import { VERSION_PR_CHECKS } from "../ci/dispatch-release-checks.mjs";
+
 const root = resolve(import.meta.dirname, "../..");
 const workflow = (name) => parse(readFileSync(join(root, `.github/workflows/${name}.yml`), "utf8"));
 const publisher = workflow("publish-jazz-tools-alpha");
@@ -72,6 +75,11 @@ const pr = {
   base: { ref: "release" },
   head: { ref: "changeset-release/release", sha: "preview" },
 };
+test("jobs that install a fixture without a lockfile get only a read token", () => {
+  const { jobs } = workflow("build-jazz-packages");
+  for (const id of ["verify-jazz-rn-android-consumer", "verify-jazz-rn-ios-consumer"])
+    assert.deepEqual(jobs[id].permissions, { contents: "read" }, id);
+});
 test("release triggers and cache trust retain development and release separation", () => {
   // Retired as a publisher: no trigger on release; release-publish.yml publishes.
   assert.equal(publisher.on.push, undefined);
@@ -80,22 +88,49 @@ test("release triggers and cache trust retain development and release separation
   assert.deepEqual(changesets.on.push.branches, ["release"]);
   assert.match(changesets.jobs["release-pr"].if, /refs\/heads\/release/);
   assert.match(changesets.concurrency.group, /github.ref/);
-  assert.equal(
-    changesets.jobs["release-pr"].steps.at(-1).env.BASE_BRANCH,
-    "${{ github.ref_name }}",
+  // The runs of the Version Packages head (dev/ci/release-checks.test.mjs). The
+  // release preview runs inside the release candidate gate, on the artifacts
+  // release-artifacts.yml builds for this head.
+  const { "release-pr": releasePr, "start-runs": startRuns } = changesets.jobs;
+  const steps = releasePr.steps;
+  const start = startRuns.steps.at(-1);
+  assert.equal(start.run, "node dev/ci/dispatch-release-checks.mjs");
+  assert.equal(start.env.RELEASE_SHA, "${{ github.sha }}");
+  assert.equal(start.env.VERSION_PR, "${{ needs.release-pr.outputs.version-pr }}");
+  assert.equal(releasePr.outputs["version-pr"], "${{ steps.version-pr.outputs.expected }}");
+  // A push without its runs must not go unnoticed, even if release-pr failed.
+  assert.match(startRuns.if, /^\$\{\{ !cancelled\(\) && /);
+  // Installed code never holds the token that starts runs and sets statuses.
+  assert.deepEqual(changesets.permissions, {});
+  assert.deepEqual(releasePr.permissions, { contents: "write", "pull-requests": "write" });
+  assert.deepEqual(startRuns.permissions, {
+    actions: "write",
+    contents: "read",
+    "pull-requests": "read",
+    statuses: "write",
+  });
+  assert.equal(startRuns.steps.length, 2, "a checkout and the script: nothing is installed");
+  assert.equal(startRuns.steps[0].with["persist-credentials"], false);
+  assert.ok(
+    steps.findIndex((step) => step.id === "version-pr") <
+      steps.findIndex((step) => step.id === "changesets"),
+    "asked before changesets/action changes the checkout",
   );
-  const dispatch = changesets.jobs["release-pr"].steps.at(-1).run;
-  assert.match(dispatch, /gh workflow run ci.yml/);
-  // The release preview runs inside the release candidate gate, on the
-  // artifacts release-artifacts.yml builds for this head.
-  assert.match(dispatch, /gh workflow run release-artifacts.yml/);
-  assert.match(dispatch, /gh workflow run release-candidate.yml[^\n]*-f dry-run=true/);
+  assert.equal(changesets.concurrency["cancel-in-progress"], false);
+  assert.deepEqual(
+    VERSION_PR_CHECKS.map(({ file, inputs }) => [file, inputs("abc")]),
+    [
+      ["ci.yml", {}],
+      ["release-artifacts.yml", { ref: "abc" }],
+      ["release-candidate.yml", { "dry-run": "true" }],
+    ],
+  );
+  // The same code is built once: a push starts no build of its own.
+  assert.equal(workflow("release-artifacts").on.push, undefined);
   assert.equal(
     workflow("release-candidate").jobs.preview.uses,
     "./.github/workflows/preview-jazz-tools-alpha-release.yml",
   );
-  assert.match(dispatch, /CURRENT_SHA.*!=.*RELEASE_SHA/);
-  assert.match(dispatch, /PR_SHA.*!=.*RELEASE_SHA/);
   assert.deepEqual(workflow("ci").on.push.branches, ["main", "release", "merge-group/**"]);
   assert.match(JSON.stringify(workflow("ci")), /OWNER.*MEMBER.*COLLABORATOR/);
   assert.equal(JSON.parse(readFileSync(join(root, ".changeset/config.json"))).baseBranch, "main");
@@ -185,40 +220,6 @@ test("Changesets prerelease consumption survives release cut, fix, version and m
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("release refresh dispatches required CI and refuses a moved branch", () => {
-  const script = workflow("changesets-release-pr").jobs["release-pr"].steps.at(-1).run;
-  const mock = `
-    gh() {
-      case "$1 $2" in
-        "pr list") echo 1 ;;
-        "pr view") echo candidate ;;
-        "api repos/fixture/git/ref/heads/changeset-release/release") echo "$MOCK_BRANCH_SHA" ;;
-        "workflow run") echo "DISPATCH $3" ;;
-        *) echo "unexpected gh call" >&2; return 1 ;;
-      esac
-    }
-  `;
-  const run = (source, sha) =>
-    execFileSync("bash", ["-e", "-c", mock + source], {
-      encoding: "utf8",
-      env: { ...process.env, REPO: "fixture", BASE_BRANCH: "release", MOCK_BRANCH_SHA: sha },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  assert.match(
-    run(script, "candidate"),
-    /DISPATCH ci.yml[\s\S]*DISPATCH release-artifacts.yml[\s\S]*DISPATCH release-candidate.yml/,
-  );
-  assert.throws(
-    () => run(script, "moved"),
-    (error) => error.status === 1 && !String(error.stdout).includes("DISPATCH"),
-  );
-  const mutation = script.replace(
-    'if [ "${CURRENT_SHA}" != "${RELEASE_SHA}" ] || [ "${PR_SHA}" != "${RELEASE_SHA}" ]; then',
-    "if false; then",
-  );
-  assert.match(run(mutation, "moved"), /DISPATCH ci.yml/);
 });
 
 test("a called publish dry run ignores the caller's dispatch inputs", () => {
