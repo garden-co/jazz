@@ -496,3 +496,6 @@ mod text_kept_until_saved;
 
 #[path = "../relay_passes_edits_on.rs"]
 mod relay_passes_edits_on;
+
+#[path = "../long_text_changed_twice.rs"]
+mod long_text_changed_twice;

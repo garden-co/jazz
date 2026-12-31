@@ -1673,12 +1673,14 @@ fn an_upstreams_later_version_on_one_branch_leaves_a_tabs_write_on_another() {
 
 /// Holds back the `ConnectionSettled` messages it receives while `hold`,
 /// then lets them through in order.
+#[cfg(feature = "e2ee-client")]
 struct HoldSettled {
     inner: Box<dyn Transport>,
     hold: Rc<std::cell::Cell<bool>>,
     held: VecDeque<SyncMessage>,
 }
 
+#[cfg(feature = "e2ee-client")]
 impl Transport for HoldSettled {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
         self.inner.send(message)
