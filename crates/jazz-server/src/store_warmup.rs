@@ -382,10 +382,11 @@ pub struct WarmupOutcome {
     pub elapsed: Duration,
     /// Whether it stopped early because it was asked to.
     pub stopped: bool,
-    /// Reads that failed. The warm-up skips their blocks, and gives up on a
-    /// file at `MAX_ERRORS`: it only ever speeds reads up, so it never
-    /// retries.
+    /// Reads that failed. The warm-up skips their blocks: it only ever speeds
+    /// reads up, so it never retries.
     pub errors: u64,
+    /// Whether it gave up on a file, after `MAX_ERRORS` failed reads in it.
+    pub gave_up: bool,
     /// The most readers it used at once.
     pub peak_readers: usize,
 }
@@ -426,12 +427,14 @@ fn warm_with(
     progress.of_bytes.store(plan.bytes(), Ordering::Relaxed);
     progress.warming.store(true, Ordering::Release);
     let read_bytes = AtomicU64::new(0);
-    let errors = AtomicU64::new(0);
+    let mut errors = 0;
+    let mut gave_up = false;
     let mut pace = Pace::new(max_readers);
     let mut peak_readers = 0;
     let mut stopped = false;
     for file in &plan.files {
         let cursor = AtomicU64::new(0);
+        let failed = AtomicU64::new(0);
         // The readers from `first` on, this many, read; the others return
         // after their read. The pace may start later ones again; the ones
         // before `first` were stuck, and others took their place.
@@ -465,7 +468,7 @@ fn warm_with(
                             .fetch_add(read as u64, Ordering::Relaxed);
                     }
                     Err(_) => {
-                        if errors.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_ERRORS {
+                        if failed.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_ERRORS {
                             return true;
                         }
                     }
@@ -523,6 +526,9 @@ fn warm_with(
                 readers.store(pace.readers, Ordering::Relaxed);
             }
         });
+        let failed = failed.into_inner();
+        errors += failed;
+        gave_up |= failed >= MAX_ERRORS;
         if stop.load(Ordering::Relaxed) {
             stopped = true;
             break;
@@ -533,7 +539,8 @@ fn warm_with(
         bytes: read_bytes.into_inner(),
         elapsed: started.elapsed(),
         stopped,
-        errors: errors.into_inner(),
+        errors,
+        gave_up,
         peak_readers,
     }
 }
@@ -610,7 +617,7 @@ pub fn spawn(
                     "{line}; {} read{} failed{}",
                     outcome.errors,
                     if outcome.errors == 1 { "" } else { "s" },
-                    if outcome.errors >= MAX_ERRORS {
+                    if outcome.gave_up {
                         ", so it ended early"
                     } else {
                         ""
@@ -741,6 +748,7 @@ mod tests {
             _ => Ok(()),
         });
         assert_eq!((outcome.bytes, outcome.errors), (99 * 4096, 1));
+        assert!(!outcome.gave_up);
     }
 
     /// A disk whose reads all fail is not read to the end: the warm-up gives
@@ -749,9 +757,35 @@ mod tests {
     fn many_failed_reads_end_the_warm_up() {
         let outcome = warm_from(10_000, |_| Err(std::io::ErrorKind::Other.into()));
         assert_eq!(outcome.bytes, 0);
+        assert!(outcome.gave_up);
         // Each reader may have one more read in flight.
         let most = MAX_ERRORS + outcome.peak_readers as u64;
         assert!((MAX_ERRORS..most).contains(&outcome.errors), "{outcome:?}");
+    }
+
+    /// Failed reads count per file: a WAL the warm-up gave up on doesn't make
+    /// it give up on the store at its first failed read.
+    #[test]
+    fn failed_reads_count_per_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (main, wal) = (100 * 4096, 40 * 4096);
+        let files = store(dir.path(), main, wal);
+        let outcome = warm_with(
+            &WarmupPlan::new(&files, GIB, 70),
+            &WarmupProgress::default(),
+            64,
+            4096,
+            &AtomicBool::new(false),
+            Duration::from_millis(5),
+            |file, buf, offset| {
+                if file.metadata()?.len() == wal as u64 || offset == 10 * 4096 {
+                    return Err(std::io::ErrorKind::Other.into());
+                }
+                Ok(buf.len())
+            },
+        );
+        assert_eq!(outcome.bytes, 99 * 4096, "all of the store but one block");
+        assert!(outcome.gave_up, "on the WAL");
     }
 
     /// The first read hangs until everything else is read, while there is
