@@ -1859,9 +1859,13 @@ fn a_tab_writes_over_another_tabs_commit_its_worker_has_settled() {
 /// only a commit the worker settled resolves.
 #[test]
 fn a_base_on_a_commit_the_worker_never_carried_is_refused() {
-    for (name, schema) in [
-        ("latest-only", latest_only_schema as fn() -> JazzSchema),
-        ("full history", schema),
+    for (name, schema, refusal) in [
+        (
+            "latest-only",
+            latest_only_schema as fn() -> JazzSchema,
+            "cannot resolve",
+        ),
+        ("full history", schema, "rejected or does not know"),
     ] {
         let net = tab_writes_over_another_tabs_settled_commit(schema);
         net.worker.set_base_wait_for_test(std::time::Duration::ZERO);
@@ -1875,10 +1879,7 @@ fn a_base_on_a_commit_the_worker_never_carried_is_refused() {
         }
         let error =
             block_on(net.tab(1).wait_for_transaction(tx, DurabilityTier::Global)).expect_err(name);
-        assert!(
-            error.to_string().contains("cannot resolve"),
-            "{name}: {error}"
-        );
+        assert!(error.to_string().contains(refusal), "{name}: {error}");
         assert_eq!(net.bodies(&net.core), ["a1"], "{name}");
     }
 }
