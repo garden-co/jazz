@@ -484,9 +484,22 @@ function releaseInvalidatedPhysicalDatabaseOwner(dbName: string): void {
 
 export function installJazzBrokerWorker(options: JazzBrokerWorkerOptions = {}): void {
   foregroundLeaseTestHooks = options.foregroundLeaseTestHooks ?? null;
+  const lock = `jazz-worker-alive:${workerRealmId}`;
+  // Named to a tab only once held: the tab would be granted it before.
+  const lockHeld = new Promise<void>((resolve) => {
+    globalThis.navigator?.locks
+      ?.request(lock, () => {
+        resolve();
+        return new Promise<void>(() => undefined);
+      })
+      .catch(() => undefined);
+  });
   workerGlobal.onconnect = (event) => {
     const port = event.ports[0];
-    if (port) attachBootstrapPort(port);
+    if (!port) return;
+    post(port, { type: "worker-connected" });
+    void lockHeld.then(() => post(port, { type: "worker-lock", name: lock }));
+    attachBootstrapPort(port);
   };
 }
 

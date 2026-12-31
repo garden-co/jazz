@@ -584,6 +584,8 @@ function connectRuntimeChannel(
   const messages: Array<BrowserSharedWorkerConnectResponse | BrowserFollowerPortEvent> = [];
   const waiters = new Set<() => void>();
   channel.port1.addEventListener("message", (event) => {
+    // Every port's first messages, which have a test of their own.
+    if (event.data.type === "worker-connected" || event.data.type === "worker-lock") return;
     messages.push(event.data);
     for (const notify of waiters) notify();
   });
@@ -699,6 +701,26 @@ describe("broker worker context initialization", () => {
     vi.resetModules();
     // The worker owns process-global state, so each case must evaluate a fresh module instance.
     await import("./jazz-broker-worker.js");
+  });
+
+  it("greets each port it gets, once and before anything else, and names a lock it holds", async () => {
+    for (const attemptId of ["first", "second"]) {
+      const channel = new MessageChannel();
+      const messages: { type: string; name?: string }[] = [];
+      channel.port1.addEventListener("message", (event) => messages.push(event.data));
+      channel.port1.start();
+      (globalThis as WorkerGlobal).onconnect!({ ports: [channel.port2] } as MessageEvent & {
+        ports: MessagePort[];
+      });
+      channel.port1.postMessage({ type: "probe-foreground-node-lease-worker", attemptId });
+      await vi.waitFor(() => expect(messages).toHaveLength(3));
+      expect(messages[0]).toEqual({ type: "worker-connected" });
+      expect(messages).toContainEqual({ type: "foreground-node-lease-worker-alive", attemptId });
+      const lock = messages.find((message) => message.type === "worker-lock")!.name;
+      expect((await navigator.locks.query()).held!.map((held) => held.name)).toContain(lock);
+      channel.port1.postMessage({ type: "cancel-foreground-node-lease" });
+      channel.port1.close();
+    }
   });
 
   it.each(["wait-server", "flush-pending-writes"] as const)(

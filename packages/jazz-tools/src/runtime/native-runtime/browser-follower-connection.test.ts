@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { AuthorityChangedError, isAuthorityChangedError } from "../authority-changed-error.js";
 import { MessagePortBrowserFollowerConnection } from "./browser-follower-connection.js";
 import {
+  BrowserWorkerReplacedError,
   BrowserWorkerUnresponsiveError,
   serializeBrowserRelayError,
   type BrowserFollowerPortEvent,
@@ -114,6 +115,33 @@ describe("MessagePortBrowserFollowerConnection", () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(["another worker greets its port", "the worker's lock is free"])(
+    "gives up its worker as soon as %s",
+    async (sign) => {
+      const fixture = await createWatchdogFollower();
+      fixture.setLocalSettlementsPending(true);
+      const name = `test-worker-lock-${crypto.randomUUID()}`;
+      let end!: () => void;
+      const ended = new Promise<void>((resolve) => (end = resolve));
+      await new Promise<void>((resolve) => {
+        void navigator.locks.request(name, () => {
+          resolve();
+          return ended;
+        });
+      });
+      fixture.port.emit({ type: "worker-lock", name });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(fixture.onFailure).not.toHaveBeenCalled();
+
+      if (sign.startsWith("another")) fixture.port.emit({ type: "worker-connected" });
+      end();
+      await vi.waitFor(() => expect(fixture.onFailure).toHaveBeenCalledTimes(1));
+      expect(fixture.onFailure.mock.calls[0]![0]).toBeInstanceOf(BrowserWorkerReplacedError);
+      // The next connection replays its writes: their waits go on.
+      expect(fixture.runtime.reportRemoteServerTransportError).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps pending mutations alive with pongs and stops probing after local durability", async () => {
     vi.useFakeTimers();
