@@ -166,6 +166,9 @@ Messages, with their postcard variant tags:
 | 25  | `CurrentHidden`      | server → client | Ahead of a history or past read's rows: a listed row's current version the reader may not read (§8.4), only with `FEATURE_HIDDEN_CURRENT` |
 | 28  | `HeldUploads`        | server → client | What a relay holds for a replica with the keys (§8.13), only with `FEATURE_HOLDS_UPLOADS`                                                 |
 | 29  | `SettleUpload`       | client → server | What a replica says of such a commit (§8.13), only with `FEATURE_HOLDS_UPLOADS`                                                           |
+| 30  | `ChunksStored`       | server → client | The session's first `through` pushes are stored, end to end (§8.12), only with `FEATURE_CHUNK_ACKS`                                       |
+| 31  | `HeldChunks`         | client → server | Before a push resumes: which of these nodes the server holds for this session (§8.12), only with `FEATURE_CHUNK_RESUME`                   |
+| 32  | `Held`               | server → client | The answer to `HeldChunks`, a bit per hash (§8.12)                                                                                        |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a
