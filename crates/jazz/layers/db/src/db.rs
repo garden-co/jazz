@@ -6733,9 +6733,8 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     }
 
     /// What [`Db::governed_view`] serves each admitted version by, as of
-    /// now: each is named on first use, not here, since a store with a long
-    /// lineage published every version's names at each open and schema
-    /// change while most are never served.
+    /// now. Each version is compiled on first use, not here: most versions
+    /// of a long lineage are never served, and a compiled one is large.
     fn governed_versions(&self) -> PublishedVersions {
         PublishedVersions {
             names: self.names(),
@@ -17010,8 +17009,11 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
 }
 
 /// The admitted versions [`Db::governed_view`] serves, as the store had
-/// them when it last published its schema, each named on first use under
-/// the then current schema's policies.
+/// them when it last published its schema. A version is compiled on first
+/// use and kept until the next publish, so every session on it shares one.
+/// It may be asked for while an operation is suspended partway through a
+/// schema change, so it is compiled from what was published, never from
+/// the store's own names, versions and schema, which that change replaces.
 struct PublishedVersions {
     names: Rc<crate::names::Names>,
     admitted: Rc<Vec<(crate::ids::SchemaVersionId, JazzSchema)>>,
@@ -17037,6 +17039,42 @@ impl PublishedVersions {
         let built = Rc::new(named.with_policies_of(self.owner.clone()));
         self.built.insert(version, built.clone());
         Some(built)
+    }
+}
+
+#[cfg(test)]
+impl<Driver: SqlConnection + Send> Db<Driver> {
+    /// Every admitted version compiled at once from the store's own state,
+    /// as an oracle for [`Self::governed_view`]. Only between operations is
+    /// that state what was last published.
+    pub(crate) fn compiled_at_once(&self) -> Vec<(crate::ids::SchemaVersionId, Rc<Schema>)> {
+        let store = self.inner.without_overlay();
+        let owner = store.owner();
+        let compile = |schema: &JazzSchema| {
+            let governed = store.named(schema).with_policies_of(owner.clone());
+            (schema.version_id(), Rc::new(governed))
+        };
+        let earlier = store.admitted();
+        let earlier = earlier
+            .iter()
+            .filter(|(id, _)| *id != store.owner_version.get());
+        std::iter::once(compile(&owner.jazz))
+            .chain(earlier.map(|(_, schema)| compile(schema)))
+            .collect()
+    }
+
+    /// The compiled schema [`Self::governed_view`] serves `version` by.
+    pub(crate) fn governed_schema(
+        &self,
+        version: crate::ids::SchemaVersionId,
+    ) -> Option<Rc<Schema>> {
+        self.governed_view(version)?.view
+    }
+
+    /// Drop the versions compiled so far, so the next use compiles again.
+    pub(crate) fn forget_compiled(&self) -> usize {
+        let mut published = self.inner.published_versions.borrow_mut();
+        std::mem::take(&mut published.as_mut().unwrap().built).len()
     }
 }
 
