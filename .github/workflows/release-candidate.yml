@@ -872,7 +872,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Not GitHub's macOS machines: the organisation gets five at a time, and
+        # pull requests use them (swift-mirror.yml), so a release would queue.
+        os: [ubuntu-latest, blacksmith-6vcpu-macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
