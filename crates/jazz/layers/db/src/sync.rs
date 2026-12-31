@@ -4356,7 +4356,7 @@ pub(crate) struct Session {
     /// never got the one it was built on, by that one's node (see
     /// `waits_for_base`). Kept once over, so the session waits for each node
     /// once.
-    base_waits: HashMap<[u8; 16], Instant>,
+    pub(crate) base_waits: HashMap<[u8; 16], Instant>,
     /// Whether that wait is what holds the first commit in `backlog`, not
     /// one of the other reasons to hold it.
     held_for_base: bool,
