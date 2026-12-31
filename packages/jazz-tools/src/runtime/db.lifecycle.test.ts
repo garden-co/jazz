@@ -1,10 +1,13 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { testApp } from "../testing/test-app.js";
 import { createDb } from "./default-create-db.js";
 import type { Db } from "./db.js";
+import { DbReplacedError } from "./db-replaced-error.js";
 import { DbClosedError, GracefulShutdownSyncError } from "./graceful-shutdown-error.js";
 import { localAccountConfig } from "./testing/account-fixtures.js";
 import { startTestJazz } from "../testing/index.js";
+import { AccountManager, type AccountHandle } from "../accounts/state.js";
+import { createJazzSessionOwner } from "../session/state.js";
 
 const app = testApp({ tables: { notes: { columns: { title: "string" } } } });
 
@@ -114,3 +117,142 @@ it("a listener registered during a drain that fails stays armed for the later te
     expect(observed).toBe(1);
   });
 });
+
+/** A live query opened with the page, which waits for the tab's worker until `admit`. */
+function openWaitingQuery(db: Db) {
+  let admit!: () => void;
+  const admission = new Promise<void>((resolve) => (admit = resolve));
+  const { connection } = db as unknown as {
+    connection: { initialExplicitOfflineState: () => Promise<void> | null };
+  };
+  vi.spyOn(connection, "initialExplicitOfflineState").mockReturnValueOnce(admission);
+  const seen: string[][] = [];
+  const errors: Error[] = [];
+  const unsubscribe = db.subscribe(
+    app.notes,
+    {
+      onUpdate: (notes) => void seen.push(notes.map((note) => note.title).sort()),
+      onError: (error) => void errors.push(error),
+    },
+    { tier: "local-first" },
+  );
+  return {
+    seen,
+    errors,
+    unsubscribe,
+    admit: async () => {
+      admit();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    },
+  };
+}
+
+it("a live query that becomes ready during a drain that fails still delivers", async () => {
+  await withDb(async (db) => {
+    await db.disconnect();
+    await db.insert(app.notes, { title: "offline" }).wait({ tier: "local" });
+    const query = openWaitingQuery(db);
+
+    // A sign-in closes this client first; the worker answers meanwhile.
+    const draining = db.shutdown({ waitForSync: true });
+    await query.admit();
+    db.abortGracefulShutdown();
+    await expect(draining).rejects.toBeInstanceOf(GracefulShutdownSyncError);
+
+    // The Db stays in use, and so does its query.
+    await vi.waitFor(() => expect(query.seen.at(-1)).toEqual(["offline"]));
+    await db.insert(app.notes, { title: "later" }).wait({ tier: "local" });
+    await vi.waitFor(() => expect(query.seen.at(-1)).toEqual(["later", "offline"]));
+    expect(query.errors).toEqual([]);
+    query.unsubscribe();
+  });
+});
+
+it("a live query that becomes ready after a shutdown went through stays silent", async () => {
+  await withDb(async (db) => {
+    await db.insert(app.notes, { title: "uploaded" }).wait({ tier: "global" });
+    const query = openWaitingQuery(db);
+    await db.shutdown({ waitForSync: true });
+    await query.admit();
+    expect(query.seen).toEqual([]);
+  });
+});
+
+it("a live query that becomes ready during a drain ends with the shutdown that follows it", async () => {
+  await withDb(async (db) => {
+    await db.disconnect();
+    await db.insert(app.notes, { title: "offline" }).wait({ tier: "local" });
+    const query = openWaitingQuery(db);
+    const draining = db.shutdown({ waitForSync: true });
+    await query.admit();
+    // The app closes the client anyway: the failed drain doesn't keep it open.
+    const closing = db.shutdown();
+    db.abortGracefulShutdown();
+    await expect(draining).rejects.toBeInstanceOf(GracefulShutdownSyncError);
+    await closing;
+    const delivered = query.seen.length;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(query.seen).toHaveLength(delivered);
+  });
+});
+
+it.each([
+  ["becomes ready while the sign-out waits for the server", true],
+  ["is still waiting when the user has signed out", false],
+] as const)(
+  "a sign-out given up offline keeps the user's live query; the next one ends it, when it %s",
+  async (_, readyDuringSignOut) => {
+    const server = await startTestJazz({ app, permissions, coreOptions: { inMemory: true } });
+    const account = { id: "user", identity: { issuer: "test", subject: "user" } } as AccountHandle;
+    const session = await createJazzSessionOwner({
+      accounts: new AccountManager({
+        createLocalFirst: () => account,
+        restoreLocalFirst: () => account,
+        logout() {},
+        loginWithBackend: async () => account,
+        linkWithBackend: async () => account,
+      }),
+      initial: "local-first",
+      openClient: async () => {
+        const db = await createDb(await localAccountConfig(server.appId, server.url));
+        return { db, shutdown: (options?: { waitForSync?: boolean }) => db.shutdown(options) };
+      },
+    });
+    const { db } = session.getSnapshot().client!;
+    const other = await createDb(await localAccountConfig(server.appId, server.url));
+    try {
+      await db.disconnect();
+      await db.insert(app.notes, { title: "offline" }).wait({ tier: "local" });
+      const query = openWaitingQuery(db);
+
+      const leaving = session.logout();
+      await vi.waitFor(() => expect(db.isUsable()).toBe(false));
+      if (readyDuringSignOut) await query.admit();
+      db.abortGracefulShutdown();
+      await expect(leaving).rejects.toBeInstanceOf(GracefulShutdownSyncError);
+
+      // No one signed out: the user, their Db and its query all stay.
+      expect(session.getSnapshot()).toMatchObject({ status: "ready", account, client: { db } });
+      if (readyDuringSignOut)
+        await vi.waitFor(() => expect(query.seen.at(-1)).toEqual(["offline"]));
+      expect(query.errors).toEqual([]);
+
+      await db.reconnect();
+      await session.logout();
+      expect(session.getSnapshot().status).toBe("signed-out");
+      expect(query.errors).toEqual([expect.any(DbReplacedError)]);
+
+      // Signed out: neither a late start nor the server brings more rows.
+      const delivered = query.seen.length;
+      await query.admit();
+      await other.insert(app.notes, { title: "after" }).wait({ tier: "global" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(query.seen).toHaveLength(delivered);
+      if (!readyDuringSignOut) expect(delivered).toBe(0);
+    } finally {
+      await other.shutdown();
+      await session.close();
+      await server.stop();
+    }
+  },
+);
