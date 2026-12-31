@@ -124,7 +124,7 @@ test("the nightly runs what merge groups can skip, or everything on an untested 
   const skippable = full.filter((name) => !unchanged.includes(name));
   // These two are decided by text-merge-changed.mjs and are not nightly suites.
   const corpus = ["test-text-merge-corpus-macos", "test-text-merge-corpus-windows"];
-  assert.equal(skippable.length, 11);
+  assert.equal(skippable.length, 12);
   assert.deepEqual(
     runs("nightly"),
     skippable.filter((name) => !corpus.includes(name)),
