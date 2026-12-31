@@ -1187,9 +1187,8 @@ What reads or builds on the removed versions:
 
 Replicas keep the history they already received. Live readers are not told
 to drop it yet, and a replica that never resumes keeps its copy, so a
-truncation removes data from the authority, not from every device. Until
-the store scrubs freed SQLite pages, deleted versions may also remain on
-the authority's disk: the removal is logical.
+truncation removes data from the authority, not from every device. Removed
+data can remain in the database file until the database reuses the space.
 
 ### 4.11 Row erasure
 
@@ -1237,9 +1236,9 @@ What reads the erased row:
 
 Replicas that held the row keep the versions they received until they
 learn of the erasure. A device that already synced the row's ordinary
-deletion can keep its copy. Until the store scrubs freed SQLite pages the
-removal is logical on the authority's disk too, and backups taken before
-the erasure still hold the row.
+deletion can keep its copy. Removed data can remain in the database file
+until the database reuses the space. Backups taken before the erasure still
+hold the row.
 
 ## Open Questions
 
