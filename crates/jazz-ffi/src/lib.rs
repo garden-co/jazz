@@ -90,8 +90,9 @@ impl std::ops::Deref for ControlledSession<'_> {
 /// or once `timeout_ms` passed since it was made. A binding makes one per
 /// suspending call and cancels it when its coroutine or task is cancelled.
 /// A call it ends fails `Interrupted`, with `queued` when the call
-/// committed a write locally (which may still apply); a call made once it
-/// ended does nothing.
+/// committed a write locally (which may still apply) or staged one in a
+/// transaction (which applies if that commits); a call made once it ended
+/// does nothing.
 #[derive(uniffi::Object)]
 pub struct CallControl(jazz_app_support::CallControl);
 

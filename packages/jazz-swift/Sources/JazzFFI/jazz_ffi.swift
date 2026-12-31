@@ -596,8 +596,9 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
  * or once `timeout_ms` passed since it was made. A binding makes one per
  * suspending call and cancels it when its coroutine or task is cancelled.
  * A call it ends fails `Interrupted`, with `queued` when the call
- * committed a write locally (which may still apply); a call made once it
- * ended does nothing.
+ * committed a write locally (which may still apply) or staged one in a
+ * transaction (which applies if that commits); a call made once it ended
+ * does nothing.
  */
 public protocol CallControlProtocol: AnyObject, Sendable {
     
@@ -612,8 +613,9 @@ public protocol CallControlProtocol: AnyObject, Sendable {
  * or once `timeout_ms` passed since it was made. A binding makes one per
  * suspending call and cancels it when its coroutine or task is cancelled.
  * A call it ends fails `Interrupted`, with `queued` when the call
- * committed a write locally (which may still apply); a call made once it
- * ended does nothing.
+ * committed a write locally (which may still apply) or staged one in a
+ * transaction (which applies if that commits); a call made once it ended
+ * does nothing.
  */
 open class CallControl: CallControlProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -4290,7 +4292,9 @@ enum JazzError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      * short, by `interruption` (`"cancelled"` or `"timeout"`). `queued`
      * when it committed a write locally, which may still apply: its
      * refusal, if one comes, reaches mutation errors and the next
-     * waitForSync. Not queued, it did nothing the host must account for.
+     * waitForSync. Also `queued` when it staged a write in a transaction,
+     * which applies if that commits: roll it back. Not queued, it did
+     * nothing the host must account for.
      */
     case Interrupted(interruption: String, queued: Bool, reason: String
     )
