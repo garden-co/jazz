@@ -39,9 +39,15 @@ const sccacheExportStep = Object.freeze({
   env: {
     CACHE_BUCKET: "${{ vars.SCCACHE_BUCKET }}",
     CACHE_REGION: "${{ vars.SCCACHE_REGION }}",
+    CACHE_STORE: "${{ vars.SCCACHE_STORE }}",
+    CACHE_FUNCTION: "jazz-ci-r2-cache-${{ inputs.sccache-write && 'write' || 'read' }}",
   },
   run:
     [
+      'if [ "${CACHE_STORE}" = "r2" ]; then',
+      '  node dev/ci/r2-cache-credentials.mjs || echo "SHARED_COMPILE_CACHE=off" >> "${GITHUB_ENV}"',
+      "  exit 0",
+      "fi",
       'echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"',
       'echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"',
       'echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"',

@@ -84,15 +84,27 @@ runs:
         echo "SCCACHE_DIR=${cache_dir}" >> "${GITHUB_ENV}"
         echo "SCCACHE_SERVER_UDS=${socket}" >> "${GITHUB_ENV}"
         echo "SCCACHE_CACHE_SIZE=5G" >> "${GITHUB_ENV}"
-        if [[ "${ENABLE_S3}" == "true" ]]; then
-          echo "SCCACHE_MULTILEVEL_CHAIN=disk,s3" >> "${GITHUB_ENV}"
-          echo "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0" >> "${GITHUB_ENV}"
-          SCCACHE_BASEDIRS="${GITHUB_WORKSPACE}" \
+        if [[ "${ENABLE_S3}" == "true" && "${SHARED_COMPILE_CACHE:-}" != "off" ]]; then
+          chain=disk,s3
+          if ! SCCACHE_BASEDIRS="${GITHUB_WORKSPACE}" \
             SCCACHE_MULTILEVEL_CHAIN=disk,s3 \
             SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0 \
             SCCACHE_DIR="${cache_dir}" \
             SCCACHE_SERVER_UDS="${socket}" \
-            sccache --start-server
+            sccache --start-server; then
+            # Only R2 sets an endpoint. It must never fail a job; S3 still does.
+            [[ -n "${SCCACHE_ENDPOINT:-}" ]] || exit 1
+            echo "::warning::Compiling without the shared compile cache: sccache can't reach R2"
+            # "disk" alone, not unset: SCCACHE_BUCKET would select the remote store.
+            chain=disk
+            SCCACHE_BASEDIRS="${GITHUB_WORKSPACE}" \
+              SCCACHE_MULTILEVEL_CHAIN=disk \
+              SCCACHE_DIR="${cache_dir}" \
+              SCCACHE_SERVER_UDS="${socket}" \
+              sccache --start-server
+          fi
+          echo "SCCACHE_MULTILEVEL_CHAIN=${chain}" >> "${GITHUB_ENV}"
+          echo "SCCACHE_MULTILEVEL_WRITE_ERROR_POLICY=l0" >> "${GITHUB_ENV}"
         else
           SCCACHE_BASEDIRS="${GITHUB_WORKSPACE}" \
             SCCACHE_DIR="${cache_dir}" \
