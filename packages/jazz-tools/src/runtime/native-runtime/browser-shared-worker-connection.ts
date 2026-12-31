@@ -318,8 +318,8 @@ export class SharedBrowserForegroundNodeLease implements BrowserForegroundNodeLe
     let busyAttempt = 0;
     let lastBusyMessage: string | null = null;
     const heldError = (busy: string) =>
-      storeHeldByAnotherWorkerError(busy, () =>
-        canJoinBrowserPhysicalDatabase(options.dbName, `${workerName}:generation-`),
+      storeHeldByAnotherWorkerError(busy, (inUse) =>
+        canJoinBrowserPhysicalDatabase(options.dbName, `${workerName}:generation-`, inUse),
       );
     for (
       let generationAttempt = 0;

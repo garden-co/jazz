@@ -71,12 +71,14 @@ export function isStoreHeldByAnotherTabError(
   return (error as { code?: unknown }).code === STORE_HELD_BY_ANOTHER_TAB_ERROR_CODE;
 }
 
-const releases = new WeakMap<object, () => Promise<boolean>>();
+/** Whether the store is free, or this build's own worker has it. `inUse` asks for signs of other tabs. */
+type IsFree = (inUse?: () => Promise<boolean>) => Promise<boolean>;
+const releases = new WeakMap<object, IsFree>();
 
 /** @internal A worker of another build owns the store: `isFree` asks whether it still does. */
 export function storeHeldByAnotherWorkerError(
   busy: string,
-  isFree: () => Promise<boolean>,
+  isFree: IsFree,
 ): StoreHeldByAnotherTabError {
   const error = new StoreHeldByAnotherTabError(
     `Another tab runs another deployment of this app and holds this account's local store: close or reload that tab (${busy})`,
@@ -88,6 +90,17 @@ export function storeHeldByAnotherWorkerError(
 /** @internal Whether a worker of another build held the store when this start failed. */
 export function heldByAnotherWorker(error: unknown): error is StoreHeldByAnotherTabError {
   return typeof error === "object" && error !== null && releases.has(error);
+}
+
+/**
+ * @internal The start that failed with `error` waits for the tabs too, not
+ * only for their worker: WebKit can replace a worker while its tabs stay open,
+ * and nothing holds the store for that moment.
+ */
+export function waitForTabsToo(error: unknown, inUse: () => Promise<boolean>): void {
+  if (!heldByAnotherWorker(error)) return;
+  const isFree = releases.get(error)!;
+  releases.set(error, () => isFree(inUse));
 }
 
 const RELEASE_CHECK_MS = 1_000;

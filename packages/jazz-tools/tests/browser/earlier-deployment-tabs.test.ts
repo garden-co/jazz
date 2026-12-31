@@ -129,6 +129,56 @@ for (const end of ["close", "crash"] as const) {
   }, 90_000);
 }
 
+it("waits while another tab uses the store, also when no worker holds it", async () => {
+  const { serverUrl, config } = await deployedAgain("earlier-deployment-worker-replaced");
+  const other = await openSessionTab("earlier-deployment-worker-replaced", serverUrl, {
+    localFirst: "now",
+  });
+  cleanups.push(() => other.close());
+  await other.insert("synced by the other tab");
+  const session = await createJazzClient(config);
+  cleanups.push(() => session.close());
+  expect(isThinDb(session.db)).toBe(true);
+  await waitForCondition(
+    async () => isStoreHeldByAnotherTabError(session.getSnapshot().localFirstUnavailable?.error),
+    15_000,
+    "this tab should find the store held",
+  );
+
+  // WebKit can replace a worker when one of its tabs closes, and nothing holds
+  // the store until the new one has started. Here another tab stays open (its
+  // lock does) and has no worker at all.
+  const { held = [] } = await navigator.locks.query();
+  const tabLocks = held.filter((lock) => lock.name?.startsWith("jazz-replica-v1:"));
+  expect(tabLocks).toHaveLength(1);
+  let closeLastTab!: () => void;
+  const lastTab = new Promise<void>((resolve) => (closeLastTab = resolve));
+  cleanups.push(async () => closeLastTab());
+  await new Promise<void>((resolve) => {
+    void navigator.locks.request(tabLocks[0]!.name!, { mode: "shared" }, () => {
+      resolve();
+      return lastTab;
+    });
+  });
+  await other.close();
+  await waitForCondition(
+    async () => (await storeHolders(serverUrl)) === 0,
+    15_000,
+    "the other tab's worker should let go of the store",
+  );
+  // This tab looks about once a second.
+  await new Promise((resolve) => setTimeout(resolve, 4_000));
+  expect(await storeHolders(serverUrl)).toBe(0);
+  expect(session.getSnapshot().localFirst).toBe(false);
+
+  closeLastTab();
+  await waitForCondition(
+    async () => session.getSnapshot().localFirst === true,
+    20_000,
+    "this tab should move to the local store",
+  );
+}, 90_000);
+
 it('with localFirst: "now" says why it can\'t start, and starts once the other tab closes', async () => {
   const { serverUrl, config } = await deployedAgain("earlier-deployment-now");
   const other = await openSessionTab("earlier-deployment-now", serverUrl, { localFirst: "now" });

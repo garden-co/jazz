@@ -50,6 +50,7 @@ import {
   heldByAnotherWorker,
   otherWorkerReleased,
   startOnceReleased,
+  waitForTabsToo,
 } from "../runtime/store-held-by-another-tab-error.js";
 import { clientScope, DEFAULT_SERVER_URL, refuseClientAppId } from "../runtime/client-scope.js";
 import { browserBackendWatchEvents } from "./backend-watch.js";
@@ -62,6 +63,7 @@ import {
 } from "./follow-user.js";
 import {
   holdReplicaStore,
+  replicaStoreInUse,
   replicaLedger,
   replicaLifecycle,
   type ReplicaLifecycle,
@@ -419,6 +421,8 @@ export async function openBrowserSessionCore(
         client = await openLocalFirst(createDb, account);
       } catch (error) {
         await release();
+        // Every tab with the store open holds it, also one of an earlier version.
+        waitForTabsToo(error, () => replicaStoreInUse(registry, account.id));
         throw error;
       }
       const shutdown = client.shutdown.bind(client);

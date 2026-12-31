@@ -79,11 +79,13 @@ function databaseWorkerLockName(workerName: string): string {
 /**
  * Whether a page whose worker's name begins with `workerName` could open the
  * database now, as far as the page can see: no worker holds it, or its own
- * does (another tab of the same build got there first).
+ * does (another tab of the same build got there first). `inUse` says whether
+ * any tab still uses the database although no worker holds it.
  */
 export async function canJoinBrowserPhysicalDatabase(
   databaseName: string,
   workerName: string,
+  inUse?: () => Promise<boolean>,
 ): Promise<boolean> {
   const locks = (globalThis.navigator as Navigator | undefined)?.locks;
   if (!locks?.query) return true;
@@ -93,10 +95,9 @@ export async function canJoinBrowserPhysicalDatabase(
   if (!answer) return false;
   const held = answer.held ?? [];
   const ownWorker = databaseWorkerLockName(workerName);
-  return (
-    !held.some((lock) => lock.name === name) ||
-    held.some((lock) => lock.name?.startsWith(ownWorker))
-  );
+  if (held.some((lock) => lock.name?.startsWith(ownWorker))) return true;
+  if (held.some((lock) => lock.name === name)) return false;
+  return !(await inUse?.());
 }
 
 /** Acquire the liveness fence for exactly one physical IndexedDB database. */

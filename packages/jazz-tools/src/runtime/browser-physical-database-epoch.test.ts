@@ -44,6 +44,25 @@ describe("browser physical database epoch", () => {
     await successor.release();
   });
 
+  it("tells a page to wait while another tab uses the root that no worker holds", async () => {
+    const own = "jazz:browser-database-worker:build-1:generation-0";
+    const held = new Set<string>();
+    vi.stubGlobal("navigator", {
+      locks: { query: async () => ({ held: [...held].map((name) => ({ name })) }) },
+    });
+    const canJoin = (inUse: boolean) =>
+      canJoinBrowserPhysicalDatabase("shared-root", "build-1:generation-", async () => inUse);
+    try {
+      expect(await canJoin(true)).toBe(false);
+      expect(await canJoin(false)).toBe(true);
+      // Its own worker has it: those tabs are of this build.
+      held.add("jazz:browser-physical-database:shared-root").add(own);
+      expect(await canJoin(true)).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("tells a page whether its own worker holds the root", async () => {
     const held = new Set<string>();
     const locks = testLocks(held);
