@@ -16,10 +16,18 @@ on:
         # dispatches and release PRs). fast: lint and
         # typecheck only (ready PRs). none: nothing (draft PRs). warm: only
         # warm-native-builds (main pushes a green merge group already tested).
-        description: Which partitions to run, full, fast, warm or none.
+        # nightly: only the suites merge groups can skip
+        # (dev/gates/nightly-suites.mjs), all of them. nightly-tests.yml uses it
+        # when a green merge group ran the rest on the same tree.
+        description: Which partitions to run, full, fast, nightly, warm or none.
         required: false
         type: string
         default: full
+      all-suites:
+        description: In a full run, don't skip the suites whose code is unchanged.
+        required: false
+        type: boolean
+        default: false
     outputs:
       skipped:
         description: The nightly suites this run skipped because nothing changed their code, comma-separated.
@@ -207,7 +215,7 @@ jobs:
   # after the corpus and oracle and was most of that job's wall time.
   test-durable-object-limits:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.durable-object-limits != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.durable-object-limits != 'false')) }}
     # A full workspace test build and run, like test-rust-workspace.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
@@ -255,7 +263,7 @@ jobs:
   # against the -O1 host; this one needs test-only dev builds of its own.
   test-wasm-durable-object:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.durable-object-runtime != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.durable-object-runtime != 'false')) }}
     # Two dev wasm32 builds of jazz-wasm (one compile), then its three test
     # files in parallel.
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -348,7 +356,7 @@ jobs:
   # runs on the runner image (JDK, kotlinc, swiftc), not the Rust container.
   test-jazz-ffi-bindings:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.bindings != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.bindings != 'false')) }}
     # Five cargo builds (jazz-ffi, uniffi-bindgen, jazz-codegen's tests and
     # the jazz-tools and relay binaries) took over half the job on four cores
     # without a compile cache: 16 vCPUs and the trusted shared compile cache,
@@ -460,8 +468,9 @@ jobs:
   # group pays for no macOS or Windows runner. If the detection fails, they
   # run: a skip passes test-rust only when the detection said "unchanged".
   # The same job decides, the same way, which of the suites that otherwise run
-  # once a night (nightly-tests.yml) a merge group or main push runs, because
-  # it changes their own code (dev/gates/nightly-suites.mjs).
+  # once a night (nightly-tests.yml) a merge group, a main push or a dispatched
+  # branch run runs, because it changes their own code
+  # (dev/gates/nightly-suites.mjs). The nightly scope runs them all, undetected.
   text-merge-changes:
     if: inputs.scope == 'full'
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -489,6 +498,7 @@ jobs:
         id: nightly
         env:
           PUSH_BEFORE: ${{ github.event.before }}
+          ALL_SUITES: ${{ inputs.all-suites }}
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition nightly-suite-changes
 
   test-text-merge-corpus-macos:
@@ -598,7 +608,7 @@ jobs:
   # the StagePlan Go example, on Linux: see dev/gates/go-bindings.sh.
   test-go:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.go != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.go != 'false')) }}
     # Three jazz-ffi/jazz-tools cargo builds, then go vet and the Go suites
     # against jazz-tools' Rust server: 16 vCPUs and the trusted shared compile
     # cache, like the other Rust jobs.
@@ -653,7 +663,7 @@ jobs:
   # the jazz-napi cdylib's optimized build can't come from sccache.
   test-go-ts-backend:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.go != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.go != 'false')) }}
     # Compile-bound, like the test-ts shards that build the same pair.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
@@ -959,7 +969,7 @@ jobs:
   # for native bridge coverage.
   test-react-native:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.react-native != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.react-native != 'false')) }}
     # The Turbo signing key lives in this environment, whose deployment
     # branches are main and merge-group/* only. Other runs (pull requests,
     # dispatches) get no environment, so they can neither read the key nor
@@ -1023,7 +1033,7 @@ jobs:
   # against jazz-ffi and an in-memory `jazz-tools server`.
   test-kotlin:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false')) }}
     # 16 vCPUs like the other test jobs: on 4, its cargo and Gradle builds
     # made it the slowest merge-group job (250-300 s, g880-g884).
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -1071,7 +1081,7 @@ jobs:
   # for arm64-v8a, armeabi-v7a and x86_64 (test-kotlin-android-emulator runs it).
   test-kotlin-android:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false')) }}
     # Three cargo-ndk builds of jazz-ffi (arm64-v8a, armeabi-v7a, x86_64) and
     # Gradle: with the S3 tier already hitting ~100 %, the rest is cdylib
     # links, build scripts and proc macros, which want cores.
@@ -1122,7 +1132,7 @@ jobs:
   # not after it: it builds its one ABI while the emulator boots.
   test-kotlin-android-emulator:
     needs: [text-merge-changes]
-    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false') }}
+    if: ${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false')) }}
     # The runner image, not the toolchain container: the emulator needs
     # /dev/kvm and the image's X and audio libraries.
     runs-on: blacksmith-16vcpu-ubuntu-2404
