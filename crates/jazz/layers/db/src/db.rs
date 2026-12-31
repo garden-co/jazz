@@ -16301,6 +16301,77 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             .await
     }
 
+    /// Only widen a plain page of stored rows. One staged row can move one
+    /// other row across each edge. Related rows can change many results, and
+    /// fetching another parent can bring all its children along with it.
+    fn mergeable_fetch(
+        &self,
+        prepared: &PreparedQuery,
+        prefix: usize,
+        identity: Option<AuthorSubject>,
+        source: &ReadViewSourceSpec,
+    ) -> Result<Option<PreparedQuery>, Error> {
+        let query = &prepared.query;
+        let Some(limit) = query.limit else {
+            return Ok(None);
+        };
+        if limit == 0
+            || prefix == 0
+            || !query.array_subqueries.is_empty()
+            || !query.includes.is_empty()
+            || !row_local(query)
+            || !matches!(source, ReadViewSourceSpec::Current)
+            || prepared.schema.is_some()
+            || crate::schema::history::is_history_table(&query.table)
+        {
+            return Ok(None);
+        }
+        let inner = &self.db.inner;
+        let schema = inner.published_schema.borrow();
+        let Some(table) = schema.tables.get(&query.table) else {
+            return Ok(None);
+        };
+        // Staged rows are counted by UUID, which branch copies can share.
+        if !table.branch_by.is_empty() {
+            return Ok(None);
+        }
+        let batches = inner.batches.borrow();
+        let Some(batch) = batches.get(&self.id) else {
+            return Ok(None);
+        };
+        let staged = Store::<Driver>::staged_rows(batch, prefix)?;
+        let Some(&n) = staged.get(&table.stored) else {
+            return Ok(None);
+        };
+        // sync::remote_query sends the prefix through offset + limit. Its
+        // widened end is also an upper bound on the widened limit itself.
+        if limit
+            .checked_add(query.offset)
+            .and_then(|end| end.checked_add(n))
+            .is_none()
+        {
+            return Ok(None);
+        }
+        // Only the policy can read other tables here. Inspect it alone so
+        // the query's filters and ordering keep their actual read options.
+        let policies = schema.policy_schema();
+        if policies
+            .by_stored(&table.stored)
+            .and_then(|t| t.policy(Operation::Select))
+            .is_some_and(|policy| !row_local_policy(policy))
+        {
+            let author = identity.unwrap_or(inner.identity.author);
+            let reads = inner.policy_reads(policies, &table.stored, author)?;
+            if reads.iter().any(|name| staged.contains_key(name)) {
+                return Ok(None);
+            }
+        }
+        // Fetching an extra row also brings the rows its read policy needs.
+        let mut widened = query.clone();
+        widen(&mut widened.limit, &mut widened.offset, n);
+        Ok(Some(prepared.with_query(widened, "widened")))
+    }
+
     /// Also says whether the global authority answered the read: every
     /// fetch it made upstream was answered, and answered globally
     /// (`Db::fetch`). A read that fell back to the replica, or asked
@@ -16481,11 +16552,13 @@ impl<Driver: SqlConnection + Send> TxRef<'_, Driver> {
             // least as new as that answer), with other writers' unsettled
             // rows visible, as a serializable read's overlay shows them.
             // As outside a transaction, the query must have a synced shape.
-            self.db.remote_shape(&prepared.query)?;
+            let widened = self.mergeable_fetch(prepared, prefix.ops, identity, source)?;
+            let hydrated = widened.as_ref().unwrap_or(prepared);
+            self.db.remote_shape(&hydrated.query)?;
             answer = self
                 .db
                 .fetch_marked(
-                    prepared,
+                    hydrated,
                     None,
                     include_deleted,
                     reach,
