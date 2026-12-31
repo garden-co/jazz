@@ -30,7 +30,14 @@ describe.skipIf(!hostBuilt && !process.env.CI)("removing rows on a Durable Objec
 
     await removesRowsOfMigratedTables(async (version) => {
       const core = await startDurableObjectCore({ script, persist });
-      cleanups.push(() => core.dispose());
+      // Miniflare refuses to stop twice: the scenario stops each core itself,
+      // and the cleanup only one it left running.
+      let running = true;
+      const stopCore = async () => {
+        if (running) await core.dispose();
+        running = false;
+      };
+      cleanups.push(stopCore);
       const store = remote({ url: core.url, appId: await core.appId(), secret: core.secret });
       const jazz = await createJazz({
         ...(version === "original"
@@ -46,7 +53,7 @@ describe.skipIf(!hostBuilt && !process.env.CI)("removing rows on a Durable Objec
         stop: async () => {
           await client.close();
           await jazz.close();
-          await core.dispose();
+          await stopCore();
         },
       };
     });

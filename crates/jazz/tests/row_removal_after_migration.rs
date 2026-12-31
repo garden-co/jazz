@@ -32,7 +32,7 @@ fn labelled(tables: &[&str]) -> JazzSchema {
     let mut builder = SchemaBuilder::new();
     for table in tables {
         builder = builder.table(
-            TableSchemaBuilder::new(*table)
+            TableSchemaBuilder::new(table)
                 .column("label", ColumnType::Text)
                 .policies(allow_all_policies()),
         );

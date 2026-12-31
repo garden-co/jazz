@@ -143,7 +143,7 @@ mod tests {
         let mut builder = SchemaBuilder::new();
         for table in tables {
             builder =
-                builder.table(TableSchemaBuilder::new(*table).column("label", ColumnType::Text));
+                builder.table(TableSchemaBuilder::new(table).column("label", ColumnType::Text));
         }
         JazzSchema::new(&builder.build()).unwrap()
     }
