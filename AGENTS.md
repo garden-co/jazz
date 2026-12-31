@@ -52,7 +52,9 @@ layers, WASM + NAPI + React Native bindings.
 - Before a perf trial, read `dev/benchmarks/rejected-experiments.md` and
   search PRs for the same mechanism.
 - Don't claim an end-to-end win from a local phase or fewer allocations.
-  Compare same-base CodSpeed runs (`benchmark` label).
+  Compare same-base CodSpeed runs. Adding the `benchmark` label to a PR starts
+  one run; later pushes don't. Add it once, after the review. To measure again,
+  remove it and add it again.
 
 ## Pull requests
 
@@ -67,7 +69,12 @@ Marking a PR ready puts it in the review and merge queue. A PR is approved by a
 GitHub review or by its author's own approval comment once the agent review
 passes. The queue merges approved heads together on a `merge-group/<n>` branch,
 whose push runs the full suite once (its PR into main runs only lint); on green
-it merges each PR in order with its own merge commit. A main push whose tree
+it merges each PR in order with its own merge commit. A group runs the Kotlin,
+Go, Swift, React Native and Durable Object suites only when it changes their
+own code (`dev/gates/nightly-suites.mjs`); `nightly-tests.yml` runs them all on
+main once a night, builds every release package, and posts the result as a
+`nightly` commit status. To run them earlier, dispatch the CI workflow on your
+branch. A main push whose tree
 equals a commit on a green group's first-parent chain skips the suite, so those
 merges don't rerun it. Only the group's tip was tested, so if the queue stops
 before merging every PR of a group, it dispatches CI on main. Group pushes run
@@ -79,6 +86,16 @@ docs-only and hotfixes included) goes through a merge group, and pushing to a
 covered PR voids its coverage. A hotfix goes into a group of its own. Like
 `test-rust`, the status trusts repository writers: the workflow that posts it
 comes from the ref under test.
-PRs into `release` still run the full suite. To get a full run earlier,
-dispatch the CI workflow on your branch: it tests the branch as it is, not
-merged with main, so it posts `test-rust` but never `full-suite`.
+PRs into `release` still run the full suite.
+
+Don't start a full CI run on a branch by default: the merge group is the full
+test. Start one (dispatch the CI workflow on your branch), once and after the
+review, only for:
+
+- changes to CI or build scripts,
+- dependency or toolchain updates,
+- large changes across the engine and the TypeScript client.
+
+It tests the branch as it is, not merged with main, so it posts `test-rust` but
+never `full-suite`. At most two such runs go at a time; the others wait, and a
+newer run on the same branch cancels the older one.

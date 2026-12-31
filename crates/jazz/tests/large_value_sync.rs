@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use jazz::db::{
-    AccessProof, Acting, BuiltOn, CellDelta, Db, DbConfig, DbIdentity, InsertOptions, Outcome,
-    ReadOpts, ReadSpan, ReadTier, RemoteLinkHint, SubscriptionStream, SyncCell, SyncMessage,
-    Transport, TransportError, UpsertOptions, WireBase, WireChunk, WireDelta, WireError, WireKind,
-    WireOp, WirePull, WireTarget, WireWrite, block_on, encode_frames,
+    AccessProof, Acting, BuiltOn, CellDelta, Db, DbConfig, DbIdentity, FirstLoad, InsertOptions,
+    Outcome, ReadOpts, ReadSpan, ReadTier, RemoteLinkHint, SubscriptionStream, SyncCell,
+    SyncMessage, Transport, TransportError, UpsertOptions, WireBase, WireChunk, WireDelta,
+    WireError, WireKind, WireOp, WirePull, WireTarget, WireWrite, block_on, encode_frames,
 };
 use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
 use jazz::protocol::ReadViewSourceSpec;
@@ -1871,7 +1871,7 @@ fn a_small_streamed_upload_reaches_the_server() {
 fn a_small_value_streamed_before_connecting_reaches_the_server() {
     let server = open(0, AuthorSubject::SYSTEM);
     let alice = open(1, user(1));
-    jazz::db::block_on(alice.become_replica());
+    jazz::db::block_on(alice.become_replica()).unwrap();
     block_on(alice.insert_streaming_value_with_id(
         "docs",
         row(1),
@@ -4853,4 +4853,93 @@ fn wire_snapshot_read_ships_draft(rule: HistoryPolicy) -> bool {
             .join(", ")
     };
     shipped.contains("draft") || shipped.contains(&bytes("draft"))
+}
+
+/// Bob's two tabs share a worker, which has yet to fetch the text of a doc.
+/// One tab asks for all docs, and the doc is written while the text is on
+/// its way. The other asks for the same docs before, while, or after that,
+/// or once the first has stopped: it gets them too.
+///
+/// ```text
+/// first ───┐
+///          ├──► worker ──► core ◄── write
+/// second ──┘
+/// ```
+#[test]
+fn every_tab_of_a_worker_gets_a_result_that_waited_for_its_text() {
+    // Reads with `tier: "remote"`, and what apps in a browser do by default.
+    let waits = FirstLoad::WaitForRemote { timeout_ms: 2_000 };
+    for (tier, first_load) in [
+        (ReadTier::Remote, FirstLoad::Deliver),
+        (ReadTier::LocalFirst, waits),
+    ] {
+        for joins in ["with the first", "while it waits", "after", "once it left"] {
+            for written in [false, true] {
+                let case = format!("{tier:?}, joins {joins}, written meanwhile: {written}");
+                let core = open(0, AuthorSubject::SYSTEM);
+                let worker = open(5, user(5));
+                let [first, second] = [6, 7].map(|node| open(node, user(5)));
+                connect(&core, &worker, user(5));
+                for tab in [&first, &second] {
+                    block_on(tab.set_non_durable_client());
+                    connect(&worker, tab, user(5));
+                }
+                let body = Value::String(text(61, LARGE));
+                let cells = vec![("body", body.clone()), ("blob", Value::Bytes(vec![1]))];
+                insert(&core, "docs", 1, cells);
+                // The worker holds the doc, without its text.
+                let _held = subscribe(&worker, Query::from("docs").select(["blob"]));
+                pump(&core, &[&worker]);
+                assert_eq!(worker.large_value_nodes_for_test().unwrap().0, 0);
+
+                let view = |tab: &Db| {
+                    let all = tab.prepare_query(&Query::from("docs")).unwrap();
+                    let opts = ReadOpts {
+                        tier,
+                        first_load,
+                        ..ReadOpts::default()
+                    };
+                    block_on(tab.subscribe(&all, opts)).unwrap()
+                };
+                let tick = |dbs: &[&Db]| {
+                    for db in dbs {
+                        block_on(db.tick()).unwrap();
+                    }
+                };
+                let mut views = vec![view(&first)];
+                if joins == "with the first" {
+                    views.push(view(&second));
+                }
+                for _ in 0..2 {
+                    tick(&[&first, &second, &worker]);
+                }
+                if joins == "while it waits" {
+                    views.push(view(&second));
+                    tick(&[&first, &second, &worker]);
+                }
+                if written {
+                    let patch = BTreeMap::from([("blob".to_owned(), Value::Bytes(vec![2]))]);
+                    block_on(core.update("docs", row(1), patch, Default::default())).unwrap();
+                }
+                for _ in 0..6 {
+                    tick(&[&core, &worker, &first, &second]);
+                }
+                let shown = local_cell(&first, "docs", 1, "body").unwrap();
+                assert_eq!(shown.as_ref(), Some(&body), "{case}");
+
+                if joins == "once it left" {
+                    views.clear();
+                    pump_chain(&core, &worker, &first);
+                }
+                if ["after", "once it left"].contains(&joins) {
+                    views.push(view(&second));
+                }
+                for _ in 0..12 {
+                    tick(&[&core, &worker, &first, &second]);
+                }
+                let shown = local_cell(&second, "docs", 1, "body").unwrap();
+                assert_eq!(shown.as_ref(), Some(&body), "{case}");
+            }
+        }
+    }
 }

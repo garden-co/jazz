@@ -874,7 +874,7 @@ async function createWorkerDb(
   secret: string,
   server: JazzServerInfo,
 ): Promise<Db> {
-  return ctx.track(
+  const db = ctx.track(
     await createDb({
       appId: server.appId,
       driver: { type: "persistent", dbName: uniqueDbName(label) },
@@ -882,6 +882,11 @@ async function createWorkerDb(
       secret,
     }),
   );
+  // The first use of a new database also starts the worker and compiles its
+  // WASM, which can take seconds with the unoptimized test build. Finish that
+  // here, so the tests' limits time only the operations they are about.
+  await db.all(todos, inspectorLocalQueryOptions());
+  return db;
 }
 
 async function createDbPair(

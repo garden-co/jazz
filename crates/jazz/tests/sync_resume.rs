@@ -3943,3 +3943,604 @@ fn access_lost_and_regained_after_a_shared_snapshot_leaves_a_later_read_whole() 
         "the result a fresh snapshot read returns"
     );
 }
+
+/// Alice holds a window and is away for `changes` changes: the first
+/// message of her window is deleted, she writes one herself, and the rest
+/// are other people's messages and memberships. Her window ends on the
+/// server's, with `shipped_rows` sent.
+fn a_window_returns_after(changes: u32, shipped_rows: usize) {
+    let server = seeded(20);
+    let client = open(1, alice());
+    let (upstream, _) = reconnect(&server, &client);
+    let query = window(0, 10);
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    let held = window_ids(&client, &query, None);
+    assert_eq!(held.len(), 10);
+    assert!(client.detach_connection(&upstream));
+
+    block_on(server.delete("messages", held[0], Default::default())).unwrap();
+    let as_system = |row| jazz::db::InsertOptions {
+        row_id: Some(row),
+        identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+        ..Default::default()
+    };
+    for n in 2..changes {
+        let room = ("room", Value::Uuid(id(1, 1).0));
+        let (table, row, last) = if n % 2 == 0 {
+            ("messages", id(3, 10_000 + n), ("body", "hello"))
+        } else {
+            ("memberships", id(2, 10_000 + n), ("member", "bob"))
+        };
+        let values = cells(&[room, (last.0, Value::String(last.1.into()))]);
+        block_on(server.insert(table, values, as_system(row))).unwrap();
+    }
+    let own = block_on(client.insert(
+        "messages",
+        cells(&[
+            ("room", Value::Uuid(id(1, 0).0)),
+            ("body", Value::String("a".into())),
+        ]),
+        Default::default(),
+    ))
+    .unwrap()
+    .row_uuid();
+    assert_eq!(window_ids(&client, &query, None)[0], own);
+
+    let (_upstream, shipped) = reconnect(&server, &client);
+    pump(&server, &client);
+    let now = window_ids(&client, &query, None);
+    assert_eq!(now, window_ids(&server, &query, Some(alice())));
+    assert_eq!(now[0], own, "her own message stays");
+    assert!(!now.contains(&held[0]), "the deleted message left");
+    assert_eq!(*shipped.borrow(), shipped_rows);
+}
+
+/// Up to 5,000 changes, a returning window is sent only what changed in it.
+#[test]
+fn a_window_returning_within_the_limit_is_sent_its_changes() {
+    a_window_returns_after(5_000, 2);
+}
+
+/// Past 5,000 changes, a returning window is sent whole.
+#[test]
+fn a_window_returning_past_the_limit_is_sent_whole() {
+    a_window_returns_after(5_001, 10);
+}
+
+/// Write `count` messages of other people to room 1, away from Alice's room.
+fn write_elsewhere(server: &Db, count: u32) {
+    for n in 0..count {
+        let values = cells(&[
+            ("room", Value::Uuid(id(1, 1).0)),
+            ("body", Value::String("hello".into())),
+        ]);
+        let options = jazz::db::InsertOptions {
+            row_id: Some(id(3, 20_000 + n)),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            ..Default::default()
+        };
+        block_on(server.insert("messages", values, options)).unwrap();
+    }
+}
+
+/// A tab of Alice's, connected to her `device`, which stays connected to it.
+fn tab_over(device: &Db) -> Db {
+    let tab = open(4, alice());
+    block_on(tab.set_non_durable_client());
+    let _ = reconnect(device, &tab);
+    tab
+}
+
+/// Exchange everything between the server, the device and its tab, if any.
+fn settle_through(server: &Db, device: &Db, tab: Option<&Db>) {
+    for _ in 0..4 {
+        pump(server, device);
+        if let Some(tab) = tab {
+            pump(device, tab);
+        }
+    }
+}
+
+/// Delete message `row`.
+fn delete_message(server: &Db, row: RowUuid) {
+    block_on(server.delete("messages", row, Default::default())).unwrap();
+}
+
+/// Alice holds a window. While she is away `leave` takes one of its messages
+/// out, one stays, and newer messages fill the window. Sent whole, the window
+/// and her device match the server. With `tab`, she reads in a tab that stays
+/// connected to her device.
+fn a_window_comes_back_whole(tab: bool, leave: fn(&Db, RowUuid)) {
+    let server = seeded(20);
+    let device = open(1, alice());
+    let (upstream, _) = reconnect(&server, &device);
+    let tab = tab.then(|| tab_over(&device));
+    let client = tab.as_ref().unwrap_or(&device);
+    let settle = || settle_through(&server, &device, tab.as_ref());
+    let query = window(0, 5);
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    settle();
+    let held = window_ids(client, &query, None);
+    assert_eq!(held.len(), 5);
+    assert!(device.detach_connection(&upstream));
+
+    leave(&server, held[0]);
+    for n in 0..5 {
+        let values = cells(&[
+            ("room", Value::Uuid(id(1, 0).0)),
+            ("body", Value::String(format!("a{n}"))),
+        ]);
+        block_on(server.insert("messages", values, Default::default())).unwrap();
+    }
+    write_elsewhere(&server, 5_000);
+
+    let _upstream = reconnect(&server, &device);
+    settle();
+    assert_eq!(
+        window_ids(client, &query, None),
+        window_ids(&server, &query, Some(alice()))
+    );
+    let (local, listed) = (ids(&device, None), ids(&server, Some(alice())));
+    assert!(local.iter().all(|row| listed.contains(row)));
+    assert!(local.contains(&held[1]), "a message below the window stays");
+}
+
+#[test]
+fn a_window_sent_whole_leaves_the_messages_the_server_lists() {
+    a_window_comes_back_whole(false, delete_message);
+}
+
+#[test]
+fn a_window_sent_whole_leaves_a_tab_the_messages_the_server_lists() {
+    a_window_comes_back_whole(true, delete_message);
+}
+
+/// Alice lists rooms, each with its messages; one arrives while the list is
+/// open. While she is away `leave` takes it out. The list comes back whole,
+/// to the same app or, with `reopened`, to one started again: her device then
+/// has the messages the server lists. With `tab`, she reads in a tab that
+/// stays connected to her device.
+fn rooms_come_back_whole(tab: bool, reopened: bool, leave: fn(&Db, RowUuid)) {
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        let node = NodeUuid::from_bytes([1; 16]);
+        let author = alice();
+        let config = DbConfig::new(schema(), DbIdentity { node, author });
+        let path = dir.path().join("device.sqlite");
+        block_on(Db::open_at(config, &path, Default::default())).unwrap()
+    };
+    let server = seeded(5);
+    let mut device = start();
+    let (upstream, _) = reconnect(&server, &device);
+    let mut tabs = tab.then(|| tab_over(&device));
+    let messages = jazz::query::ArraySubquery::new("messages", "messages", "room", "id");
+    let rooms = Query::from("rooms").array_subquery(messages);
+    let list = |db: &Db| {
+        let prepared = db.prepare_query(&rooms).unwrap();
+        block_on(db.subscribe(&prepared, ReadOpts::default())).unwrap()
+    };
+    let mut stream = Some(list(tabs.as_ref().unwrap_or(&device)));
+    settle_through(&server, &device, tabs.as_ref());
+    let message = |body: &str| {
+        cells(&[
+            ("room", Value::Uuid(id(1, 0).0)),
+            ("body", Value::String(body.into())),
+        ])
+    };
+    let late = block_on(server.insert("messages", message("late"), Default::default()));
+    let late = late.unwrap().row_uuid();
+    settle_through(&server, &device, tabs.as_ref());
+    assert!(ids(&device, None).contains(&late));
+    assert!(device.detach_connection(&upstream));
+
+    leave(&server, late);
+    write_elsewhere(&server, 5_000);
+    if reopened {
+        drop((stream.take(), tabs.take()));
+        block_on(device.close()).unwrap();
+        drop(device);
+        device = start();
+        tabs = tab.then(|| tab_over(&device));
+    }
+    let _upstream = reconnect(&server, &device);
+    let client = tabs.as_ref().unwrap_or(&device);
+    let _stream = stream.or_else(|| Some(list(client)));
+    settle_through(&server, &device, tabs.as_ref());
+    let listed = ids(&server, Some(alice()));
+    assert_eq!(listed.len(), 5);
+    assert_eq!(ids(&device, None), listed);
+    assert_eq!(ids(client, None), listed);
+}
+
+#[test]
+fn rooms_sent_whole_have_the_messages_the_server_lists() {
+    rooms_come_back_whole(false, false, delete_message);
+    rooms_come_back_whole(true, false, delete_message);
+}
+
+#[test]
+fn rooms_sent_whole_to_a_started_app_have_the_messages_the_server_lists() {
+    rooms_come_back_whole(false, true, delete_message);
+    rooms_come_back_whole(true, true, delete_message);
+}
+
+/// The main branch's copies of documents.
+fn main_copies() -> jazz::db::WriteTarget {
+    let branch = [("branch", Value::Uuid(id(9, 0).0))];
+    jazz::db::WriteTarget::BranchView {
+        head: jazz::protocol::BranchSelector::new(branch),
+        base: None,
+    }
+}
+
+/// Delete the main copy of document `row`.
+fn delete_main_copy(server: &Db, row: RowUuid) {
+    let options = jazz::db::DeleteOptions {
+        target: main_copies(),
+        ..Default::default()
+    };
+    block_on(server.delete("documents", row, options)).unwrap();
+}
+
+/// Alice lists the documents of the main branch, and those of a draft over it.
+/// While she is away `leave` takes one main copy out; its draft copy stays.
+/// Lists sent whole match the server's. With `tab`, she reads in a tab that
+/// stays connected to her device.
+fn branch_lists_come_back_whole(tab: bool, leave: fn(&Db, RowUuid)) {
+    use jazz::db::{ExactWriteTarget, InsertOptions, UpdateOptions, WriteTarget};
+    use jazz::protocol::{BranchSelector, BranchViewBase};
+
+    let member = exists(
+        "memberships",
+        vec![outer_eq("room", "room"), session_eq("member", &ME)],
+    );
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("memberships")
+                    .column("room", ColumnType::Text)
+                    .column("member", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq("member", &ME))),
+            )
+            .table(
+                TableSchemaBuilder::new("documents")
+                    .column("branch", ColumnType::Uuid)
+                    .column("room", ColumnType::Text)
+                    .column("title", ColumnType::Text)
+                    .branch_by("branch")
+                    .policies(read_and_allow_all_writes(member)),
+            )
+            .build(),
+    );
+    let open = |node, author| {
+        let node = NodeUuid::from_bytes([node; 16]);
+        let config = DbConfig::new(schema.clone(), DbIdentity { node, author });
+        match author == AuthorSubject::SYSTEM {
+            true => block_on(Db::open_history_complete(config)).unwrap(),
+            false => block_on(Db::open(config)).unwrap(),
+        }
+    };
+    let text = |value: &str| Value::String(value.into());
+    let branch = |n| BranchSelector::new([("branch", Value::Uuid(id(9, n).0))]);
+    let main = || ReadOpts::default().branch_view(branch(0), None);
+    let base = || Some(BranchViewBase::Current(branch(0)));
+    let draft = || ReadOpts::default().branch_view(branch(1), base());
+    let on = |head, base| WriteTarget::BranchView { head, base };
+
+    let server = open(0, AuthorSubject::SYSTEM);
+    let insert = |table: &str, row, values, target| {
+        let options = InsertOptions {
+            row_id: Some(row),
+            identity: jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM),
+            target,
+            ..Default::default()
+        };
+        block_on(server.insert(table, values, options)).unwrap();
+    };
+    let title = |room: &str, title: &str| cells(&[("room", text(room)), ("title", text(title))]);
+    let update = |row, values, target| {
+        let options = UpdateOptions {
+            target,
+            ..Default::default()
+        };
+        block_on(server.update("documents", row, values, options)).unwrap();
+    };
+    insert(
+        "memberships",
+        id(2, 0),
+        cells(&[("room", text("hers")), ("member", text(&subject()))]),
+        ExactWriteTarget::Root,
+    );
+    for n in 0..3 {
+        let main = ExactWriteTarget::Branch(branch(0));
+        insert("documents", id(3, n), title("hers", "main"), main);
+        let edit = cells(&[("title", text("draft"))]);
+        update(id(3, n), edit, on(branch(1), base()));
+    }
+
+    let device = open(1, alice());
+    let (upstream, _) = reconnect(&server, &device);
+    let tab = tab.then(|| {
+        let tab = open(4, alice());
+        block_on(tab.set_non_durable_client());
+        let _ = reconnect(&device, &tab);
+        tab
+    });
+    let client = tab.as_ref().unwrap_or(&device);
+    let settle = || settle_through(&server, &device, tab.as_ref());
+    let documents = client.prepare_query(&Query::from("documents")).unwrap();
+    let _main = block_on(client.subscribe(&documents, main())).unwrap();
+    let _draft = block_on(client.subscribe(&documents, draft())).unwrap();
+    settle();
+    let hers = |view: ReadOpts| {
+        let view = ReadOpts {
+            tier: ReadTier::LocalOnly,
+            ..view
+        };
+        let mut rows: Vec<RowUuid> = block_on(client.all(&documents, view))
+            .unwrap()
+            .iter()
+            .map(|row| row.row_uuid())
+            .collect();
+        rows.sort();
+        rows
+    };
+    let all = [id(3, 0), id(3, 1), id(3, 2)];
+    assert_eq!((hers(main()), hers(draft())), (all.into(), all.into()));
+    assert!(device.detach_connection(&upstream));
+
+    leave(&server, id(3, 0));
+    for n in 0..5_000 {
+        let main = ExactWriteTarget::Branch(branch(0));
+        insert("documents", id(3, 100 + n), title("theirs", "main"), main);
+    }
+
+    let _upstream = reconnect(&server, &device);
+    settle();
+    assert_eq!(hers(main()), [id(3, 1), id(3, 2)]);
+    let prepared = server.prepare_query(&Query::from("documents")).unwrap();
+    let mut listed: Vec<RowUuid> = block_on(server.all_for_identity(&prepared, draft(), alice()))
+        .unwrap()
+        .iter()
+        .map(|row| row.row_uuid())
+        .collect();
+    listed.sort();
+    assert_eq!(hers(draft()), listed);
+}
+
+#[test]
+fn branch_lists_sent_whole_match_the_servers() {
+    branch_lists_come_back_whole(false, delete_main_copy);
+}
+
+#[test]
+fn a_tabs_branch_lists_sent_whole_match_the_servers() {
+    branch_lists_come_back_whole(true, delete_main_copy);
+}
+
+/// Alice's tab lists her room's messages. It comes back to a relay that has
+/// none of them and no server yet: the list stays as it was, and keeps the
+/// messages the server has once the relay reaches it.
+#[test]
+fn a_tab_keeps_its_list_from_a_relay_without_a_server() {
+    let server = seeded(3);
+    let client = open(1, alice());
+    block_on(client.set_non_durable_client());
+    let (upstream, _) = reconnect(&server, &client);
+    let messages = client.prepare_query(&Query::from("messages")).unwrap();
+    let _stream = block_on(client.subscribe(&messages, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    let held = ids(&client, None);
+    assert_eq!(held.len(), 3);
+    assert!(client.detach_connection(&upstream));
+
+    let relay = open(2, alice());
+    block_on(relay.set_remote_link_hint(jazz::db::RemoteLinkHint::Failed));
+    let _to_relay = reconnect(&relay, &client);
+    pump(&relay, &client);
+    assert_eq!(ids(&client, None), held);
+
+    let _to_server = reconnect(&server, &relay);
+    block_on(relay.set_remote_link_hint(jazz::db::RemoteLinkHint::Live));
+    for _ in 0..3 {
+        pump(&relay, &client);
+        pump(&server, &relay);
+    }
+    pump(&relay, &client);
+    assert_eq!(ids(&client, None), ids(&server, Some(alice())));
+}
+
+/// A connection that loses the commits its client sends.
+struct LosesCommits(Box<dyn Transport>);
+
+impl Transport for LosesCommits {
+    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        match message {
+            SyncMessage::Commit { .. } => Ok(()),
+            message => self.0.send(message),
+        }
+    }
+
+    fn try_recv(&mut self) -> Option<SyncMessage> {
+        self.0.try_recv()
+    }
+}
+
+/// Every message `db` stores, with its body.
+fn stored_bodies(db: &Db) -> BTreeMap<RowUuid, String> {
+    let prepared = db.prepare_query(&Query::from("messages")).unwrap();
+    let local = ReadOpts {
+        tier: ReadTier::LocalOnly,
+        ..ReadOpts::default()
+    };
+    let rows = block_on(db.all(&prepared, local)).unwrap();
+    bodies(&rows).into_iter().collect()
+}
+
+/// While away Alice edits a message out of her window and writes another, and
+/// newer messages fill it. Her window comes back whole before the server has
+/// her writes: both stay as she wrote them, then and once it has them.
+#[test]
+fn a_window_sent_whole_keeps_writes_the_server_lacks() {
+    let server = seeded(20);
+    let client = open(1, alice());
+    let (upstream, _) = reconnect(&server, &client);
+    let query = window(0, 5);
+    let prepared = client.prepare_query(&query).unwrap();
+    let _stream = block_on(client.subscribe(&prepared, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    let held = window_ids(&client, &query, None);
+    assert!(client.detach_connection(&upstream));
+
+    let edit = cells(&[("body", Value::String("z edited".into()))]);
+    block_on(client.update("messages", held[0], edit, Default::default())).unwrap();
+    let message = |body: String| {
+        cells(&[
+            ("room", Value::Uuid(id(1, 0).0)),
+            ("body", Value::String(body)),
+        ])
+    };
+    let own = message("z written".into());
+    let own = block_on(client.insert("messages", own, Default::default())).unwrap();
+    let own = own.row_uuid();
+    for n in 0..5 {
+        let newer = message(format!("a{n}"));
+        block_on(server.insert("messages", newer, Default::default())).unwrap();
+    }
+    write_elsewhere(&server, 5_000);
+
+    let check = |when: &str| {
+        let bodies = stored_bodies(&client);
+        assert_eq!(bodies[&held[0]], "z edited", "{when}");
+        assert_eq!(bodies[&own], "z written", "{when}");
+        assert_eq!(bodies[&held[1]], "m10", "{when}: an unedited message");
+    };
+    let (client_side, server_side, _) = pipe();
+    let lossy = block_on(client.connect_upstream(Box::new(LosesCommits(client_side))));
+    server.accept_subscriber(server_side, alice()).unwrap();
+    for _ in 0..3 {
+        pump(&server, &client);
+        check("before the server has her writes");
+    }
+    let newest = window_ids(&server, &query, Some(alice()));
+    assert_eq!(window_ids(&client, &query, None), newest);
+    assert!(client.detach_connection(&lossy));
+
+    let _upstream = reconnect(&server, &client);
+    pump(&server, &client);
+    check("once the server has them");
+    assert!(ids(&server, Some(alice())).contains(&own));
+}
+
+/// Alice's tab reads through a relay: its window slides on while the tab is
+/// away. The tab comes back to a new relay, whose store never had the older
+/// messages. It keeps them, whether that relay reaches the server or not.
+#[test]
+fn a_tab_keeps_messages_its_relay_never_had() {
+    let server = seeded(20);
+    let relay = open(2, alice());
+    let to_server = reconnect(&server, &relay);
+    let tab = open(1, alice());
+    block_on(tab.set_non_durable_client());
+    let (to_relay, _) = reconnect(&relay, &tab);
+    let query = window(0, 5);
+    let prepared = tab.prepare_query(&query).unwrap();
+    let _stream = block_on(tab.subscribe(&prepared, ReadOpts::default())).unwrap();
+    let settle = |relay: &Db| {
+        for _ in 0..4 {
+            pump(relay, &tab);
+            pump(&server, relay);
+        }
+        pump(relay, &tab);
+    };
+    settle(&relay);
+    let held = window_ids(&tab, &query, None);
+    assert_eq!(held.len(), 5);
+    assert!(tab.detach_connection(&to_relay));
+    drop((to_server, relay));
+    for n in 0..5 {
+        let newer = cells(&[
+            ("room", Value::Uuid(id(1, 0).0)),
+            ("body", Value::String(format!("a{n}"))),
+        ]);
+        block_on(server.insert("messages", newer, Default::default())).unwrap();
+    }
+
+    let relay = open(3, alice());
+    let (to_server, _) = reconnect(&server, &relay);
+    let _to_relay = reconnect(&relay, &tab);
+    settle(&relay);
+    let newest = window_ids(&server, &query, Some(alice()));
+    assert_eq!(window_ids(&tab, &query, None), newest);
+    let kept = |when: &str| {
+        let local = ids(&tab, None);
+        assert!(held.iter().all(|row| local.contains(row)), "{when}");
+    };
+    kept("the relay reaches the server");
+    assert!(relay.detach_connection(&to_server));
+    pump(&relay, &tab);
+    kept("the relay lost the server");
+}
+
+/// An app may name a table `past`: messages read through it still resume.
+#[test]
+fn a_read_through_a_table_named_past_resumes() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("past")
+                    .column("room", ColumnType::Text)
+                    .column("member", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(session_eq("member", &ME))),
+            )
+            .table(
+                TableSchemaBuilder::new("messages")
+                    .column("room", ColumnType::Text)
+                    .policies(read_and_allow_all_writes(exists(
+                        "past",
+                        vec![outer_eq("room", "room"), session_eq("member", &ME)],
+                    ))),
+            )
+            .build(),
+    );
+    let open = |node: u8, author| {
+        let node = NodeUuid::from_bytes([node; 16]);
+        DbConfig::new(schema.clone(), DbIdentity { node, author })
+    };
+    let server = block_on(Db::open_history_complete(open(0, AuthorSubject::SYSTEM))).unwrap();
+    let client = block_on(Db::open(open(1, alice()))).unwrap();
+    let text = |value: &str| Value::String(value.into());
+    let insert = |table: &str, values| {
+        let identity = jazz::db::WriteIdentity::Attribution(AuthorSubject::SYSTEM);
+        let options = jazz::db::InsertOptions {
+            identity,
+            ..Default::default()
+        };
+        block_on(server.insert(table, values, options)).unwrap();
+    };
+    insert(
+        "past",
+        cells(&[("room", text("a")), ("member", text(&subject()))]),
+    );
+    for _ in 0..5 {
+        insert("messages", cells(&[("room", text("a"))]));
+    }
+    let (upstream, _) = reconnect(&server, &client);
+    let messages = client.prepare_query(&Query::from("messages")).unwrap();
+    let _stream = block_on(client.subscribe(&messages, ReadOpts::default())).unwrap();
+    pump(&server, &client);
+    assert_eq!(ids(&client, None).len(), 5);
+    assert!(client.detach_connection(&upstream));
+
+    insert(
+        "past",
+        cells(&[("room", text("b")), ("member", text("bob"))]),
+    );
+    insert("messages", cells(&[("room", text("a"))]));
+    let (_upstream, shipped) = reconnect(&server, &client);
+    assert_eq!(ids(&client, None).len(), 6);
+    assert!(*shipped.borrow() < 5, "the messages she holds stay unsent");
+}

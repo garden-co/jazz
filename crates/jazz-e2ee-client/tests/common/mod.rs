@@ -273,12 +273,36 @@ struct Recorded {
     features: jazz::wire::WireFeatures,
 }
 
+thread_local! {
+    /// Messages sent over this test's in-memory links, either way.
+    static SENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn note_sent() {
+    SENT.set(SENT.get() + 1);
+}
+
+/// Runs `turn` at most `turns` times, until two in a row sent nothing over
+/// any link: another would find nothing new to take.
+pub fn until_quiet(turns: usize, mut turn: impl FnMut()) {
+    let mut quiet = 0;
+    for _ in 0..turns {
+        let before = SENT.get();
+        turn();
+        quiet = if SENT.get() == before { quiet + 1 } else { 0 };
+        if quiet == 2 {
+            return;
+        }
+    }
+}
+
 pub type Rewrite = fn(SyncMessage) -> SyncMessage;
 
 type ReadRefusals = Rc<RefCell<BTreeMap<String, &'static str>>>;
 
 impl Transport for Recorded {
     fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+        note_sent();
         let message = match self.rewrite {
             Some(rewrite) => rewrite(message),
             None => message,

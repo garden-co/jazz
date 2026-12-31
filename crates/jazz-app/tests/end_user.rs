@@ -1110,6 +1110,38 @@ async fn a_server_with_another_history_is_reported_as_authority_changed() {
     second.stop().await;
 }
 
+/// What a new device writes before it ever reached its server is uploaded
+/// at its first connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_before_the_first_connection_is_uploaded() {
+    let app = App::start().await;
+    app.relay.set_unreachable(true);
+    let phone = Jazz::open(
+        client_files(),
+        Config::new(app.app_id)
+            .server(&app.relay.endpoint)
+            .user(Auth::Device(DeviceKey::generate().unwrap())),
+    )
+    .await
+    .unwrap();
+    let written = phone
+        .insert(NewTodo::new("Before the first connection", false))
+        .await
+        .unwrap();
+    let waiting = sync_until(&phone, |status| status.pending_uploads == 1).await;
+    assert_ne!(waiting.link, Link::Connected);
+
+    app.relay.set_unreachable(false);
+    connected(&phone).await;
+    phone.wait_for_sync().await.unwrap();
+    assert_eq!(
+        app.backend.all(todos::query()).await.unwrap(),
+        vec![written]
+    );
+    phone.shutdown().await.unwrap();
+    app.stop().await;
+}
+
 /// While the server is unreachable, a backend client's default (`Remote`)
 /// read and subscription wait for it, as TypeScript's do: they neither fail
 /// nor answer from the local store. Once it is back, they answer.

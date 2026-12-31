@@ -340,3 +340,94 @@ fn an_edit_of_an_erased_long_value_is_refused_and_told() {
         }
     }
 }
+
+/// Bob replaces a note's long value while Alice replaces it too; hers lands
+/// last. Her tab, which has not heard that yet, puts Bob's value back. Her
+/// relay knows his version, but nobody read its pieces there. With `then`,
+/// her next edit changes that note again, or another one.
+///
+/// ```text
+/// bob    ──his value──▶ server ──his version, no pieces──▶ relay ──▶ tab
+/// tab    ──her value──▶ relay ──▶ server, which tells the relay
+/// tab    ──his value back──▶ relay ──▶ server
+/// ```
+fn put_back(column: &str, hers: &str, hers_first: bool, then: Option<&str>) {
+    let case = format!(
+        "{column}, her {} characters written first: {hers_first}, then {then:?}",
+        hers.len()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let server = open(0xc0, AuthorSubject::SYSTEM, &dir.path().join("server"));
+    block_on(server.set_authority()).unwrap();
+    let relay = open_relay(&dir.path().join("relay"));
+    let tab = open(1, alice(), &dir.path().join("tab"));
+    block_on(tab.set_non_durable_client());
+    let _up = connect(&relay, &server);
+    let _down = connect(&tab, &relay);
+    let _shown = hold(&tab);
+    let [edited, other] = [letters(5, 150_000), "short".to_owned()].map(|content| {
+        let cells = note(&content, &content);
+        block_on(server.insert("notes", cells, Default::default()))
+            .unwrap()
+            .row_uuid()
+    });
+    pump(&[&tab, &relay, &server]);
+    let set = |db: &Db, row: RowUuid, content: &str| {
+        let cells = BTreeMap::from([(column.to_owned(), value(column, content))]);
+        block_on(db.update("notes", row, cells, Default::default())).unwrap();
+    };
+
+    let his = letters(77, 150_000);
+    if hers_first {
+        set(&tab, edited, hers);
+    }
+    set(&server, edited, &his);
+    if !hers_first {
+        set(&tab, edited, hers);
+    }
+    block_on(server.tick()).unwrap();
+    pump(&[&tab, &relay]);
+    pump(&[&relay, &server]);
+    assert_eq!(cell(&server, edited, column), Some(value(column, hers)));
+
+    set(&tab, edited, &his);
+    match then {
+        Some("the same note") => set(&tab, edited, "later"),
+        Some(_) => set(&tab, other, "later"),
+        None => {}
+    }
+    pump(&[&tab, &relay, &server]);
+
+    let refused = tab.take_upstream_rejections();
+    assert!(refused.is_empty(), "{case}: refused {refused:?}");
+    let same = then == Some("the same note");
+    let expected = [
+        if same { "later" } else { &his },
+        if then == Some("another note") {
+            "later"
+        } else {
+            "short"
+        },
+    ];
+    for db in [&server, &tab] {
+        let ends = [edited, other].map(|row| cell(db, row, column));
+        let expected = expected.map(|content| Some(value(column, content)));
+        assert!(ends == expected, "{case}: ends differently");
+    }
+    assert_eq!(relay.pending_upload_count(), 0, "{case}");
+}
+
+/// Alice's tab puts back a long value Bob wrote. It lands, and so does what
+/// she writes next, though her relay has none of its pieces.
+#[test]
+fn a_long_value_put_back_lands_through_a_relay_that_never_read_it() {
+    for column in ["text", "file"] {
+        for hers in ["short", &letters(9, 150_000)] {
+            for hers_first in [true, false] {
+                for then in [None, Some("the same note"), Some("another note")] {
+                    put_back(column, hers, hers_first, then);
+                }
+            }
+        }
+    }
+}

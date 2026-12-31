@@ -13,6 +13,9 @@ name: Nightly tests
 # - webkit-small-stack: reads many row versions in WebKit with a small stack
 #   and its interpreter only. SQL nested one level per version overflows a
 #   Safari worker's stack (jazz#6844), and no other job runs WebKit.
+# - unoptimised-stack: seven Rust tests that need deep stacks, with
+#   third-party code unoptimised (dev/gates/unoptimised-stack-tests.sh), as an
+#   app that uses Jazz gets it in development mode.
 # - benchmark-api: benchmark-smoke.sh --compile-ci, which checks every
 #   maintained benchmark API (including `cargo check -p jazz-sim --benches`).
 #   This is its only CI home since the realistic benchmark workflow was
@@ -29,6 +32,13 @@ name: Nightly tests
 # - text-merge-differential-fuzz: an hour of random edit scripts through the
 #   jazz-text merge natively and as wasm32, which must agree byte for byte
 #   (crates/jazz-text/conformance). PR CI runs two minutes.
+# - ci-suite: all of ci-suite.yml. Merge groups skip its Kotlin, Go, Swift,
+#   React Native and Durable Object suites unless they change those suites'
+#   own code (dev/gates/nightly-suites.mjs).
+# - release-packages: release-artifacts.yml, every release package built from
+#   main as a release builds it.
+# - rn-native-artifacts: the React Native relay linked into an Android and an
+#   iOS app.
 # - example-builds: `next build` of every Next.js example, installed fresh from
 #   packed packages, and the Expo bundle of the React Native device acceptance
 #   app (dev/gates/example-builds.mjs). Otherwise only a release run makes
@@ -36,7 +46,11 @@ name: Nightly tests
 #   first at a release. Before merging such an upgrade, start this workflow by
 #   hand on its branch: there it runs this job only.
 #
-# A scheduled failure opens (or reopens) one issue per job.
+# Each run on main ends in one `nightly` commit status on the commit it tested,
+# which names what failed, and opens (or reopens) one issue per failed job.
+# ci-suite, release-packages and rn-native-artifacts skip a commit whose
+# `nightly` status is already green. The other jobs draw new random seeds or
+# install what npm serves that night, so they always run.
 
 on:
   schedule:
@@ -52,6 +66,60 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  already-passed:
+    name: Look for a green nightly of this commit
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      statuses: read
+    outputs:
+      passed: ${{ steps.status.outputs.passed }}
+    steps:
+      - id: status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          state="$(gh api "repos/${REPO}/commits/${SHA}/statuses?per_page=100" \
+            --jq '[.[] | select(.context == "nightly" and .creator.login == "github-actions[bot]")][0].state // ""')"
+          echo "nightly status of ${SHA}: ${state:-none}"
+          if [ "${state}" = success ]; then echo "passed=true" >> "${GITHUB_OUTPUT}"; fi
+
+  ci-suite:
+    needs: [already-passed]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.already-passed.outputs.passed != 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    uses: ./.github/workflows/ci-suite.yml
+    with:
+      trusted-cache: true
+      sccache-write: true
+    secrets: inherit
+
+  # After ci-suite, so the two don't take every runner at once.
+  release-packages:
+    needs: [already-passed, ci-suite]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.already-passed.outputs.passed != 'true' }}
+    # What release-artifacts.yml's own jobs ask for. On main it attests and
+    # publishes nothing.
+    permissions:
+      contents: write
+      actions: read
+      attestations: write
+      id-token: write
+    uses: ./.github/workflows/release-artifacts.yml
+    with:
+      ref: ${{ github.sha }}
+
+  rn-native-artifacts:
+    needs: [already-passed, ci-suite]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && needs.already-passed.outputs.passed != 'true' }}
+    uses: ./.github/workflows/rn-native-artifacts.yml
+
   oracle-300:
     name: 300-seed maintained-vs-one-shot oracle
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -272,6 +340,29 @@ jobs:
           # The test skips itself when the stack is not small.
           grep -E "Tests +1 passed" "${RUNNER_TEMP}/webkit-small-stack.log"
 
+  unoptimised-stack:
+    name: Stack use with unoptimised third-party code
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          sccache-s3: false
+          # No other job builds with this setting, so a saved cache would
+          # serve this job alone.
+          rust-cache: "false"
+      - name: Run the stack-sensitive tests
+        run: dev/gates/unoptimised-stack-tests.sh
+
   benchmark-api:
     name: Benchmark API compile
     if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -399,16 +490,21 @@ jobs:
         run: node dev/gates/example-builds.mjs
 
   report:
-    name: Report nightly failures
-    if: ${{ always() && github.event_name == 'schedule' }}
+    name: Report the nightly result
+    if: ${{ always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     needs:
       [
+        already-passed,
+        ci-suite,
+        release-packages,
+        rn-native-artifacts,
         oracle-300,
         e2ee-text-merge-fuzz,
         e2ee-text-merge-editors,
         e2ee-text-merge-load,
         browser-soak,
         webkit-small-stack,
+        unoptimised-stack,
         benchmark-api,
         durable-object-release-host,
         commit-seq-older-core,
@@ -417,8 +513,10 @@ jobs:
       ]
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       issues: write
+      statuses: write
     steps:
       - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         env:
@@ -427,7 +525,42 @@ jobs:
           script: |
             const results = JSON.parse(process.env.RESULTS);
             const url = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const failed = Object.entries(results).filter(([, job]) => job.result !== "success");
+            // Skipped only because this commit's last nightly was green.
+            const passedBefore = results["already-passed"].outputs.passed === "true";
+            const skippable = ["ci-suite", "release-packages", "rn-native-artifacts"];
+            const failed = Object.entries(results).filter(
+              ([job, { result }]) =>
+                result !== "success" &&
+                !(passedBefore && result === "skipped" && skippable.includes(job)),
+            );
+            // A called workflow is one job here: name the jobs in it that failed.
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              ...context.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            const failedIn = (job) =>
+              jobs
+                .filter(({ name, conclusion }) =>
+                  name.startsWith(`${job} / `) && !["success", "skipped", null].includes(conclusion))
+                .map(({ name }) => name.slice(job.length + 3));
+            const names = failed.flatMap(([job]) => {
+              const inner = failedIn(job);
+              return inner.length ? inner : [job];
+            });
+            const summary = names.length ? `Failed: ${names.join(", ")}` : "Every nightly suite passed";
+            await core.summary
+              .addHeading(`Nightly on ${context.sha}`, 3)
+              .addRaw(summary)
+              .write();
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: context.sha,
+              context: "nightly",
+              state: names.length ? "failure" : "success",
+              description: summary.length > 140 ? `${summary.slice(0, 139)}…` : summary,
+              target_url: url,
+            });
             if (!failed.length) return;
             const issues = await github.paginate(github.rest.issues.listForRepo, {
               ...context.repo,
@@ -435,9 +568,10 @@ jobs:
               per_page: 100,
             });
             for (const [job, { result }] of failed) {
+              const inner = failedIn(job);
               const marker = `<!-- nightly-tests:${job} -->`;
               const title = `Nightly tests failing: ${job}`;
-              const body = `🤖 The nightly \`${job}\` job ended \`${result}\` on \`${context.sha}\`.\n${marker}\n\n[Run](${url})`;
+              const body = `🤖 The nightly \`${job}\` job ended \`${result}\` on \`${context.sha}\`.${inner.length ? ` Failed in it: ${inner.join(", ")}.` : ""}\n${marker}\n\n[Run](${url})`;
               const existing = issues.find((issue) => issue.body?.includes(marker));
               if (existing) {
                 await github.rest.issues.update({ ...context.repo, issue_number: existing.number, title, body, state: "open" });

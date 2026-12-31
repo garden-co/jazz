@@ -20,6 +20,10 @@ on:
         required: false
         type: string
         default: full
+    outputs:
+      skipped:
+        description: The nightly suites this run skipped because nothing changed their code, comma-separated.
+        value: ${{ jobs.text-merge-changes.outputs.skipped }}
 
 env:
   CACHE_SCOPE_REPOSITORY_ID: ${{ github.event.pull_request.head.repo.id || github.repository_id }}
@@ -202,7 +206,8 @@ jobs:
   # suite under its limits. Its own job: on test-storage-compat's runner it ran
   # after the corpus and oracle and was most of that job's wall time.
   test-durable-object-limits:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.durable-object-limits != 'false') }}
     # A full workspace test build and run, like test-rust-workspace.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 20
@@ -249,7 +254,8 @@ jobs:
   # Miniflare. jazz-tools' Durable Object suite (typescript-tools-other) runs
   # against the -O1 host; this one needs test-only dev builds of its own.
   test-wasm-durable-object:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.durable-object-runtime != 'false') }}
     # Two dev wasm32 builds of jazz-wasm (one compile), then its three test
     # files in parallel.
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -289,10 +295,50 @@ jobs:
           sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent jazz-wasm Durable Object partition
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition wasm-durable-object
-      # The bindings' encryption tests and jazz-e2ee's wasm32 vectors: builds of
-      # their own, here because this job finishes early.
+      - name: Report sccache statistics
+        if: always()
+        run: sccache --show-stats
+
+  # The bindings' encryption tests and jazz-e2ee's wasm32 vectors: builds of
+  # their own, on every merge.
+  test-binding-encryption:
+    if: inputs.scope == 'full'
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 15
+    container:
+      image: ghcr.io/garden-co/jazz-ci-toolchain@sha256:5ef7e5bf3ff2f172760891f4ddb9737c2b231581d61f546f79ee6f12c3bb05ff
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - name: Authenticate trusted sccache writer
+        if: inputs.trusted-cache && inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        with:
+          role-to-assume: ${{ vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.SCCACHE_REGION }}
+      - name: Authenticate trusted sccache reader
+        if: inputs.trusted-cache && !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        with:
+          role-to-assume: ${{ vars.SCCACHE_PR_READER_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.SCCACHE_REGION }}
+      - name: Export trusted sccache configuration
+        if: inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '')
+        env:
+          CACHE_BUCKET: ${{ vars.SCCACHE_BUCKET }}
+          CACHE_REGION: ${{ vars.SCCACHE_REGION }}
+        run: |
+          echo "SCCACHE_BUCKET=${CACHE_BUCKET}" >> "${GITHUB_ENV}"
+          echo "SCCACHE_REGION=${CACHE_REGION}" >> "${GITHUB_ENV}"
+          echo "SCCACHE_S3_USE_SSL=true" >> "${GITHUB_ENV}"
+          echo "SCCACHE_S3_KEY_PREFIX=jazz-ci/v1/production/blacksmith-v1" >> "${GITHUB_ENV}"
+      - uses: ./.github/actions/setup-blacksmith
+        with:
+          rust-cache: "false"
+          sccache-s3: ${{ inputs.trusted-cache && (inputs.sccache-write && vars.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN != '' || !inputs.sccache-write && vars.SCCACHE_PR_READER_AWS_ROLE_ARN != '') }}
       - name: Run CI-equivalent binding encryption partition
-        if: ${{ !cancelled() }}
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition rust-binding-encryption
       - name: Report sccache statistics
         if: always()
@@ -301,7 +347,8 @@ jobs:
   # jazz-ffi's generated Kotlin and Swift must compile and load the library:
   # runs on the runner image (JDK, kotlinc, swiftc), not the Rust container.
   test-jazz-ffi-bindings:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.bindings != 'false') }}
     # Five cargo builds (jazz-ffi, uniffi-bindgen, jazz-codegen's tests and
     # the jazz-tools and relay binaries) took over half the job on four cores
     # without a compile cache: 16 vCPUs and the trusted shared compile cache,
@@ -346,7 +393,9 @@ jobs:
       - name: Upload jazz-ffi Swift and Kotlin bindings
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: jazz-ffi-bindings
+          # Not jazz-ffi-*: nightly-tests.yml runs this beside
+          # attach-language-artifacts.yml, which downloads that pattern.
+          name: uniffi-bindings
           path: target/jazz-ffi-bindings
           if-no-files-found: error
       - name: Report sccache statistics
@@ -410,6 +459,9 @@ jobs:
   # (text-merge-changes, dev/gates/text-merge-changed.mjs), so an unrelated
   # group pays for no macOS or Windows runner. If the detection fails, they
   # run: a skip passes test-rust only when the detection said "unchanged".
+  # The same job decides, the same way, which of the suites that otherwise run
+  # once a night (nightly-tests.yml) a merge group or main push runs, because
+  # it changes their own code (dev/gates/nightly-suites.mjs).
   text-merge-changes:
     if: inputs.scope == 'full'
     runs-on: blacksmith-4vcpu-ubuntu-2404
@@ -418,6 +470,13 @@ jobs:
       contents: read
     outputs:
       merge: ${{ steps.changes.outputs.merge }}
+      kotlin: ${{ steps.nightly.outputs.kotlin }}
+      go: ${{ steps.nightly.outputs.go }}
+      bindings: ${{ steps.nightly.outputs.bindings }}
+      react-native: ${{ steps.nightly.outputs.react-native }}
+      durable-object-limits: ${{ steps.nightly.outputs.durable-object-limits }}
+      durable-object-runtime: ${{ steps.nightly.outputs.durable-object-runtime }}
+      skipped: ${{ steps.nightly.outputs.skipped }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -426,6 +485,11 @@ jobs:
       - name: Run CI-equivalent text merge change detection partition
         id: changes
         run: node dev/gates/local-ci-equivalent.mjs --ci-partition text-merge-changes
+      - name: Run CI-equivalent nightly suite change detection partition
+        id: nightly
+        env:
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: node dev/gates/local-ci-equivalent.mjs --ci-partition nightly-suite-changes
 
   test-text-merge-corpus-macos:
     needs: [text-merge-changes]
@@ -505,29 +569,36 @@ jobs:
           KOTLIN_ANDROID_EMULATOR_RESULT: ${{ needs.test-kotlin-android-emulator.result }}
           TEXT_MERGE_CHANGES_RESULT: ${{ needs.text-merge-changes.result }}
           TEXT_MERGE_CHANGED: ${{ needs.text-merge-changes.outputs.merge }}
+          DURABLE_OBJECT_LIMITS_CHANGED: ${{ needs.text-merge-changes.outputs.durable-object-limits }}
+          BINDINGS_CHANGED: ${{ needs.text-merge-changes.outputs.bindings }}
+          KOTLIN_CHANGED: ${{ needs.text-merge-changes.outputs.kotlin }}
           TEXT_MERGE_CORPUS_MACOS_RESULT: ${{ needs.test-text-merge-corpus-macos.result }}
           TEXT_MERGE_CORPUS_WINDOWS_RESULT: ${{ needs.test-text-merge-corpus-windows.result }}
         run: |
           test "${WORKSPACE_RESULT}" = success
           test "${STORAGE_COMPAT_RESULT}" = success
-          test "${DURABLE_OBJECT_LIMITS_RESULT}" = success
-          test "${JAZZ_FFI_BINDINGS_RESULT}" = success
           test "${CRATES_PACKAGE_RESULT}" = success
-          test "${KOTLIN_RESULT}" = success
-          test "${KOTLIN_ANDROID_RESULT}" = success
-          test "${KOTLIN_ANDROID_EMULATOR_RESULT}" = success
-          # The corpus jobs pass, or skip only on a detected "unchanged".
-          for corpus in "${TEXT_MERGE_CORPUS_MACOS_RESULT}" "${TEXT_MERGE_CORPUS_WINDOWS_RESULT}"; do
-            if [ "${corpus}" = success ]; then continue; fi
-            if [ "${corpus}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${TEXT_MERGE_CHANGED}" = false ]; then continue; fi
-            echo "text merge corpus: ${corpus}" >&2
+          # The rest pass, or skip only on a detected "unchanged".
+          for job in \
+            "durable-object-limits ${DURABLE_OBJECT_LIMITS_RESULT} ${DURABLE_OBJECT_LIMITS_CHANGED}" \
+            "jazz-ffi-bindings ${JAZZ_FFI_BINDINGS_RESULT} ${BINDINGS_CHANGED}" \
+            "kotlin ${KOTLIN_RESULT} ${KOTLIN_CHANGED}" \
+            "kotlin-android ${KOTLIN_ANDROID_RESULT} ${KOTLIN_CHANGED}" \
+            "kotlin-android-emulator ${KOTLIN_ANDROID_EMULATOR_RESULT} ${KOTLIN_CHANGED}" \
+            "text-merge-corpus-macos ${TEXT_MERGE_CORPUS_MACOS_RESULT} ${TEXT_MERGE_CHANGED}" \
+            "text-merge-corpus-windows ${TEXT_MERGE_CORPUS_WINDOWS_RESULT} ${TEXT_MERGE_CHANGED}"; do
+            read -r name result changed <<<"${job}"
+            if [ "${result}" = success ]; then continue; fi
+            if [ "${result}" = skipped ] && [ "${TEXT_MERGE_CHANGES_RESULT}" = success ] && [ "${changed}" = false ]; then continue; fi
+            echo "${name}: ${result}" >&2
             exit 1
           done
 
   # The Go bindings (packages/jazz-go over crates/jazz-ffi's C ABI) and
   # the StagePlan Go example, on Linux: see dev/gates/go-bindings.sh.
   test-go:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.go != 'false') }}
     # Three jazz-ffi/jazz-tools cargo builds, then go vet and the Go suites
     # against jazz-tools' Rust server: 16 vCPUs and the trusted shared compile
     # cache, like the other Rust jobs.
@@ -581,7 +652,8 @@ jobs:
   # pair and jazz-tools build it needs took ~2 of test-go's ~4 minutes, and
   # the jazz-napi cdylib's optimized build can't come from sccache.
   test-go-ts-backend:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.go != 'false') }}
     # Compile-bound, like the test-ts shards that build the same pair.
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
@@ -886,7 +958,8 @@ jobs:
   # their own named partition so a green web framework suite cannot stand in
   # for native bridge coverage.
   test-react-native:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.react-native != 'false') }}
     # The Turbo signing key lives in this environment, whose deployment
     # branches are main and merge-group/* only. Other runs (pull requests,
     # dispatches) get no environment, so they can neither read the key nor
@@ -949,7 +1022,8 @@ jobs:
   # and the docs' Kotlin snippets (examples/docs/todo-client-kotlin) on the JVM,
   # against jazz-ffi and an in-memory `jazz-tools server`.
   test-kotlin:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false') }}
     # 16 vCPUs like the other test jobs: on 4, its cargo and Gradle builds
     # made it the slowest merge-group job (250-300 s, g880-g884).
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -996,7 +1070,8 @@ jobs:
   # jazz-kotlin-android: a build check of the AAR, with jazz-ffi cross-compiled
   # for arm64-v8a, armeabi-v7a and x86_64 (test-kotlin-android-emulator runs it).
   test-kotlin-android:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false') }}
     # Three cargo-ndk builds of jazz-ffi (arm64-v8a, armeabi-v7a, x86_64) and
     # Gradle: with the S3 tier already hitting ~100 %, the rest is cdylib
     # links, build scripts and proc macros, which want cores.
@@ -1046,7 +1121,8 @@ jobs:
   # (dev/scripts/test-kotlin-android-emulator.sh). Beside test-kotlin-android,
   # not after it: it builds its one ABI while the emulator boots.
   test-kotlin-android-emulator:
-    if: inputs.scope == 'full'
+    needs: [text-merge-changes]
+    if: ${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.kotlin != 'false') }}
     # The runner image, not the toolchain container: the emulator needs
     # /dev/kvm and the image's X and audio libraries.
     runs-on: blacksmith-16vcpu-ubuntu-2404

@@ -331,8 +331,8 @@ export default defineConfig({
         sessionTabNavigationType: async (_context, id) => sessionTabNavigationType(id),
         pageCacheKeepsSharedWorkerPages: async ({ context, page }) =>
           pageCacheKeepsSharedWorkerPages(context, page),
-        jazzAppSignUp: async (_context, frontUrl, originUrl, userId) =>
-          jazzAppSignUp(frontUrl, originUrl, userId),
+        jazzAppSignUp: async (_context, frontUrl, originUrl, userId, claims) =>
+          jazzAppSignUp(frontUrl, originUrl, userId, claims),
         jazzAppRequest: async (_context, url, init) => jazzAppRequest(url, init),
         jazzServerStop: async (_context, serverUrl) => stopJazzServerByUrl(serverUrl),
         ...jazzServerTransportControlCommands(),

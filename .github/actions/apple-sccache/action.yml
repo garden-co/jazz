@@ -4,7 +4,7 @@ description: |
   Linux-only, and Blacksmith's sticky disks don't mount on macOS).
 
   The shared trusted S3 tier when this run may use it: the writer role for
-  pushes and dispatches on main; on release and changeset-release/* the
+  pushes, schedules and dispatches on main; on release and changeset-release/* the
   writer role if its OIDC trust covers them, else the reader role (once its
   trust does); the reader role for trusted pull requests (same repository,
   trusted author, as ci.yml grants). Otherwise, or if
@@ -109,7 +109,7 @@ runs:
       run: |
         role="" then_role=""
         case "${EVENT}:${REF}" in
-          push:refs/heads/main|workflow_dispatch:refs/heads/main)
+          push:refs/heads/main|schedule:refs/heads/main|workflow_dispatch:refs/heads/main)
             role="${WRITER}" ;;
           # release writes if the writer role trusts it, else reads main's
           # entries. Not changeset-release/*: neither role trusts that ref

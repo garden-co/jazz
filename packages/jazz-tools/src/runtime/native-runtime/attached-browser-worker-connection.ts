@@ -47,8 +47,8 @@ export class AttachedBrowserWorkerConnection implements BrowserWorkerConnection 
     this.connection.updateAuth(authJson, sessionClaims);
   }
 
-  disconnect(): Promise<void> {
-    return this.connection.disconnect();
+  disconnect(options?: { repeat?: true }): Promise<void> {
+    return this.connection.disconnect(options);
   }
 
   reconnect(authJson: string, sessionClaims: Record<string, unknown>): Promise<void> {

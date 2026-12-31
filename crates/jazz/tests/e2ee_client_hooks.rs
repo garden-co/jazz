@@ -1945,7 +1945,7 @@ fn a_bindings_partial_large_value_update_seals_its_patch() {
     let row = block_on(alice.insert("notes", note(space, "first"), Default::default()))
         .unwrap()
         .row_uuid();
-    let binding = block_on(jazz::binding_host::Binding::new(alice, identity(1), false));
+    let binding = block_on(jazz::binding_host::Binding::new(alice, identity(1), false)).unwrap();
     let descriptor =
         jazz::records::RecordDescriptor::new([("attachment", jazz::records::ValueType::Bytes)]);
     let patch = jazz::records::OwnedRecord::new(
@@ -2735,7 +2735,7 @@ fn a_binding_reads_the_row_it_mutates_strictly() {
     let row = block_on(alice.insert("notes", note(space, SECRET), Default::default()))
         .unwrap()
         .row_uuid();
-    let binding = block_on(jazz::binding_host::Binding::new(alice, identity(1), false));
+    let binding = block_on(jazz::binding_host::Binding::new(alice, identity(1), false)).unwrap();
     assert!(binding.local_current_row("notes", row.0.as_bytes()).is_ok());
     hooks.forget(space);
     assert!(
@@ -3633,6 +3633,54 @@ fn an_encrypted_app_opens_only_with_encryption_hooks() {
         FileOptions::default(),
     ))
     .unwrap();
+}
+
+/// An encrypted store also notes, as it becomes a replica, that it sent
+/// nothing yet. When only that note cannot be written, the store reports why
+/// and stays as it was. It becomes a replica, whose writes upload, once there
+/// is room.
+#[test]
+fn an_encrypted_store_that_cannot_become_a_replica_says_so_and_can_try_again() {
+    let hooks = Fake::new();
+    let space = uuid::Uuid::new_v4();
+    hooks.hold(space);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("client.sqlite");
+    let db = client_at(&hooks, &path);
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON _jazz_meta \
+             WHEN NEW.k = 'uploads_unnoted_through' \
+             BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
+        )
+        .unwrap();
+    let kept = || -> i64 {
+        other
+            .query_row(
+                "SELECT count(*) FROM _jazz_meta \
+                 WHERE k IN ('client', 'stranded', 'uploads_unnoted_through')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let error = block_on(db.become_replica()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Storage, "{error:?}");
+        assert!(error.to_string().contains("disk is full"), "{error}");
+        assert_eq!(kept(), 0, "nothing of it was saved");
+    }
+    // Opened again while there is still no room, it is no replica either.
+    drop(db);
+    let db = client_at(&hooks, &path);
+    block_on(db.become_replica()).unwrap_err();
+
+    other.execute_batch("DROP TRIGGER full").unwrap();
+    block_on(db.become_replica()).unwrap();
+    assert_eq!(kept(), 2);
+    block_on(db.insert("notes", note(space, SECRET), Default::default())).unwrap();
+    assert_eq!(db.upload_status().pending, 1, "its write waits for upload");
 }
 
 /// The bodies a live result holds after its opening.
