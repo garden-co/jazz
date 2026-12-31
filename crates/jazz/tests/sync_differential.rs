@@ -8,11 +8,11 @@
 //! in `jazz-db` (`sync.rs`).
 
 use crate::common;
+use crate::common::net::cells;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use crate::common::duplex_transport;
 
-use std::collections::BTreeMap;
 use std::future::Future;
 
 use duplex_transport::duplex;
@@ -49,13 +49,6 @@ fn row(kind: u8, n: usize) -> RowUuid {
     let mut bytes = [kind; 16];
     bytes[8..].copy_from_slice(&(n as u64).to_be_bytes());
     RowUuid::from_bytes(bytes)
-}
-
-fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
-        .collect()
 }
 
 struct Rng(u64);
