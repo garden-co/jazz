@@ -55,9 +55,9 @@ concurrency:
 jobs:
   ceiling:
     name: Memory ceiling
-    # GitHub's own machine, which costs nothing for a public repository: 4 cores
-    # and 16 GB, like the machines the numbers in the README came from. The
-    # budgets, not the runner, bound what the processes may use.
+    # GitHub's standard Linux machine: 4 cores and 16 GB, like the machines the
+    # numbers in the README came from. The budgets, not the runner, bound what
+    # the processes may use.
     runs-on: ubuntu-24.04
     cache-mode: none
     timeout-minutes: 180
