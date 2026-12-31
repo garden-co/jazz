@@ -36,14 +36,16 @@ trusted_cache_test=false
 if gh api "repos/${GH_REPO}/contents/dev/gates/test/release-artifacts-trusted-caches.test.mjs?ref=${SHA}" --silent 2>/dev/null; then
   trusted_cache_test=true
 fi
-producer_ok() { # <run id> -> prints the run's head_sha when it may be imported
+# <run id> -> prints the run's head_sha when it may be imported; 1 when it may
+# not, 2 when GitHub didn't answer or it has no manifest to judge it by.
+producer_ok() {
   local dir head head_tree
   dir="$(mktemp -d)"
-  gh api "repos/${GH_REPO}/actions/runs/$1" > "${dir}/run.json" || return 1
+  gh api "repos/${GH_REPO}/actions/runs/$1" > "${dir}/run.json" || return 2
   head="$(jq -r .head_sha "${dir}/run.json")"
-  head_tree="$(gh api "repos/${GH_REPO}/git/commits/${head}" --jq .tree.sha 2>/dev/null || true)"
+  head_tree="$(gh api "repos/${GH_REPO}/git/commits/${head}" --jq .tree.sha)" || return 2
   gh run download "$1" -R "${GH_REPO}" -n release-manifest -D "${dir}" >/dev/null 2>&1 ||
-    { echo "run $1: no release-manifest" >&2; return 1; }
+    { echo "run $1: no release-manifest" >&2; return 2; }
   SHA="${SHA}" TREE="${tree}" VERSION="${VERSION}" GH_REPO="${GH_REPO}" HEAD_TREE="${head_tree}" \
     RELEASE_ARTIFACTS_WORKFLOW="${workflow_at_sha}" TRUSTED_CACHE_TEST_PRESENT="${trusted_cache_test}" \
     node "${here}/producer-run.mjs" "${dir}/run.json" "${dir}/manifest.json" >&2 || return 1
@@ -69,6 +71,9 @@ for run in "${candidates[@]}"; do
   seen="${seen}${run} "
   if source_sha="$(producer_ok "${run}")"; then
     fits+=("${run} ${source_sha}")
+  elif [ $? -eq 2 ]; then
+    echo "::error::couldn't read release-artifacts run ${run}, which may be a second build of ${VERSION}. Start again, or name the build with artifacts-run-id."
+    exit 1
   fi
 done
 if [ "${#fits[@]}" -gt 1 ]; then

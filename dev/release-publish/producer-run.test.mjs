@@ -188,6 +188,7 @@ const args = process.argv.slice(2);
 const runs = JSON.parse(process.env.RUNS);
 const flag = (name) => args[args.indexOf(name) + 1];
 if (args[0] === "run") {
+  if (args[2] === process.env.UNREADABLE) process.exit(1);
   const { head_sha } = runs.find(({ id }) => id === Number(args[2]));
   const manifest = { sha: head_sha, tree: "${tree}", version: "${version}" };
   writeFileSync(flag("-D") + "/manifest.json", JSON.stringify(manifest));
@@ -252,6 +253,14 @@ process.stdout.write(execFileSync("jq", filter, { input: json }));
   const unread = resolve({ LIST_FAILS: "1" });
   assert.equal(unread.status, 1);
   assert.match(unread.said, /::error::couldn't list/);
+  // Nor may a build that can't be read be passed over for the other one.
+  for (const id of ["11", "22"]) {
+    const one = resolve({ UNREADABLE: id });
+    assert.equal(one.status, 1);
+    assert.equal(one.taken, undefined);
+    assert.match(one.said, new RegExp(`::error::couldn't read release-artifacts run ${id}`));
+  }
+  assert.equal(resolve({ UNREADABLE: "11", ARTIFACTS_RUN_ID: "22" }).taken, "22");
 });
 
 test("unusable expected values fail closed", () => {
