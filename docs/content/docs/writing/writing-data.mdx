@@ -403,6 +403,11 @@ confirmation the caller waits for:
 
 <WriteTierDiagram />
 
+In a browser, a write is safe once its `wait({ tier: "local" })` has finished, usually within a fraction of a
+second: it is then stored on the device, or Core has accepted it. If the page is closed or reloaded before that,
+the write can be lost without a warning. The exception is a client that keeps its data only in memory: there,
+wait for `tier: "global"`, because a reload loses any write that Core hasn't accepted yet.
+
 Offline, only `local` can resolve. A `global` wait stays pending until the device
 reconnects and Core accepts or rejects the queued write, however long the outage
 lasts. Both choices apply the initial mutation locally and upload it when connected.
@@ -549,6 +554,9 @@ other's.
 - Builds Jazz can't order don't take the store from each other: the newer tab waits. That is so when
   neither history contains the other (unrelated builds on one origin), when one ships none, or when both
   ship the same versions and no migration leads from one build's version to the other's.
+- When the deploy also gave Jazz's worker file a new address, the older tab isn't asked to reload: the
+  newer one [starts without the local store or waits for it](/docs/setup/web-client/local-first-client),
+  depending on `localFirst`.
 
 To decide when the old tab reloads (after a "a new version is available" notice, or once a form is
 saved), pass `onNewerBuild` to `createJazzClient`. It gets the reload to call:
@@ -569,7 +577,8 @@ A brief drop shows as `connecting`, not `offline`, so a status badge doesn't fli
 `true` when nothing waits for upload and the link is `connected` (or `local-only`).
 
 In Node and React Native, `pendingUploads` includes transactions recovered from local storage after a
-restart. In the browser, each tab counts only the transactions it committed itself. Transactions
+restart. In both, it includes them once the app has run its first query.
+In the browser, each tab counts only the transactions it committed itself. Transactions
 recovered after a reload, or written by another tab, are uploaded by the shared worker and are not
 counted, and `db.waitForSync()` does not wait for them. On a backend, every `Db` of one
 backend client reports the uploads of all of them.
@@ -597,6 +606,11 @@ write recovered after a reload or made in another tab may still be waiting when 
 ```ts
 await db.waitForSync({ timeoutMs: 10_000 });
 ```
+
+In Node, run a query first after a restart. Until then the client hasn't opened its store, and
+`db.waitForSync()` can return before changes from an earlier run are sent. In React Native, run a
+query and wait until `db.getSyncStatus().synced` is true instead: `db.waitForSync()` can return early
+there.
 
 ### Which rows are still waiting
 

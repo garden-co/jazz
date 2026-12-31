@@ -953,10 +953,33 @@ impl<'a> Ctx<'a> {
     }
 
     /// Whether a rule makes the images of rows changed since `cut` once per
-    /// statement ([`past_once`]): a snapshot's position is the same for
-    /// every row judged, where a `past` condition's is each version's own.
+    /// statement ([`past_once`]): the position of a snapshot, or of a
+    /// reader's prior result, is the same for every row judged, where a
+    /// `past` condition's is each version's own.
     fn reads_past_once(&self, cut: &Cut) -> bool {
-        cut.kind == CutKind::AsOf && self.cut_seq_sql.is_none() && self.past_once
+        matches!(cut.kind, CutKind::AsOf | CutKind::PriorResult)
+            && self.cut_seq_sql.is_none()
+            && self.past_once
+    }
+
+    /// The columns a cut or a branch view lists of `table`: its own, as a
+    /// schema view reads its own columns of the physical (unioned) table,
+    /// then [`Ctx::governing_columns`].
+    fn source_columns(&self, table: &Table) -> String {
+        let governing = self.governing_columns(table);
+        column_list(&table.stored().chain(governing).collect::<Vec<_>>())
+    }
+
+    /// The columns of `table` only the version its policies come from has:
+    /// a rule names that version's columns, whichever the reader knows.
+    fn governing_columns(&self, table: &Table) -> Vec<&'a crate::values::Column> {
+        let governing = self.schema.policies_from.as_deref();
+        let governing = governing.and_then(|schema| schema.by_stored(&table.stored));
+        governing
+            .into_iter()
+            .flat_map(Table::stored)
+            .filter(|column| table.stored().all(|own| own.stored != column.stored))
+            .collect()
     }
 
     /// The arms of a plain read's root rows through a cut, when its window
@@ -967,10 +990,7 @@ impl<'a> Ctx<'a> {
         if query.limit.is_none() || (self.view.is_some() && !table.branch_by.is_empty()) {
             return None;
         }
-        let mut columns = "rid, id, _branch, _clock, _writer, _state".to_owned();
-        for column in table.stored() {
-            columns.push_str(&format!(", {}", quote(&column.stored)));
-        }
+        let columns = self.source_columns(table);
         let cut = self.cut.clone();
         self.cut_arms(table, &columns, cut, None, false)
     }
@@ -1078,12 +1098,12 @@ impl<'a> Ctx<'a> {
     /// `judging`: the stored columns a rule reads, if one does.
     fn source_of(&mut self, table: &Table, judging: Option<&[&Column]>) -> Result<String, Error> {
         // Explicit columns: a schema view reads its own columns of the
-        // physical (unioned) table.
-        let stored = match judging {
-            Some(read) => read.to_vec(),
-            None => table.stored().collect(),
+        // physical (unioned) table. A rule's are its own version's already.
+        let (stored, governing) = match judging {
+            Some(read) => (read.to_vec(), Vec::new()),
+            None => (table.stored().collect(), self.governing_columns(table)),
         };
-        let columns = column_list(&stored);
+        let columns = column_list(&[&stored[..], &governing].concat());
         let view = self.view.clone().filter(|_| !table.branch_by.is_empty());
         let Some(view) = view else {
             return Ok(self.rows_at(table, &columns, self.cut.clone(), judging));
@@ -1109,6 +1129,11 @@ impl<'a> Ctx<'a> {
                         }
                         None => inherited.push_str(&format!(", m.{}", quote(&column.stored))),
                     }
+                }
+                // The reader's selectors name no branch column it doesn't
+                // know: head and base rows both have its default.
+                for column in governing {
+                    inherited.push_str(&format!(", m.{}", quote(&column.stored)));
                 }
                 let base = self.bind(Sql::Blob(table.selector_key(&base)?));
                 // Gate inherited versions before projecting them onto the
@@ -4717,6 +4742,8 @@ fn past_once(
     images: impl FnOnce(&str) -> String,
 ) -> String {
     let name = quote(&table.stored);
+    // Not the name of a table the images are read from.
+    let past = quote(&format!("{}__past", table.stored));
     let mut kept = "h.id, h._branch, h._clock, h._writer, h._state".to_owned();
     let mut arm =
         "CAST(NULL AS INTEGER), i.id, i._branch, i._clock, i._writer, i._state".to_owned();
@@ -4741,7 +4768,7 @@ fn past_once(
         String::new()
     };
     format!(
-        "SELECT * FROM (WITH past AS MATERIALIZED ({}) SELECT {arm} FROM past AS i{values}) \
+        "SELECT * FROM (WITH {past} AS MATERIALIZED ({}) SELECT {arm} FROM {past} AS i{values}) \
          WHERE EXISTS (SELECT 1 FROM {name} WHERE _clock > {seq})",
         images(&kept)
     )

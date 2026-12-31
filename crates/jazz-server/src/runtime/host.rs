@@ -46,15 +46,10 @@ pub(super) enum Job {
         JobReply<(usize, Result<(), CatalogueApplyError>)>,
     ),
     Reload(JobReply<()>),
-    TruncateHistory(
-        String,
-        Vec<jazz::ids::RowUuid>,
-        JobReply<Result<jazz::db::HistoryTruncation, jazz::db::Error>>,
-    ),
-    EraseRows(
-        String,
-        Vec<jazz::ids::RowUuid>,
-        JobReply<Result<jazz::db::RowErasure, jazz::db::Error>>,
+    RemoveRows(
+        crate::portable::history::Removal,
+        crate::portable::history::RowsRequest,
+        JobReply<Result<crate::portable::history::RowsResponse, jazz::db::Error>>,
     ),
     Encrypts(JobReply<bool>),
     Registry(JobReply<bool>),
@@ -141,11 +136,10 @@ impl Job {
             Self::Reload(reply) => {
                 let _ = reply.send(owner.reload_catalogue());
             }
-            Self::TruncateHistory(table, ids, reply) => {
-                let _ = reply.send(Ok(block_on(owner.db.truncate_history(&table, &ids))));
-            }
-            Self::EraseRows(table, ids, reply) => {
-                let _ = reply.send(Ok(block_on(owner.db.erase_rows(&table, &ids))));
+            Self::RemoveRows(removal, request, reply) => {
+                let _ = reply.send(Ok(block_on(crate::portable::history::remove_rows(
+                    &owner.db, removal, &request,
+                ))));
             }
             Self::Encrypts(reply) => {
                 let _ = reply.send(Ok(owner.encrypts()));
@@ -2540,26 +2534,15 @@ impl ServerRuntimeHandle {
             .await
     }
 
-    /// Truncate the history of rows `ids` of table `table`
-    /// ([`jazz::db::Db::truncate_history`]): the outer error is the
+    /// Truncate the history of rows, or erase them
+    /// ([`crate::portable::history::remove_rows`]): the outer error is the
     /// runtime's, the inner one the store's refusal.
-    pub async fn truncate_history(
+    pub async fn remove_rows(
         &self,
-        table: String,
-        ids: Vec<jazz::ids::RowUuid>,
-    ) -> Result<Result<jazz::db::HistoryTruncation, jazz::db::Error>, String> {
-        self.request(|reply| Job::TruncateHistory(table, ids, reply))
-            .await
-    }
-
-    /// Erase rows `ids` of table `table` ([`jazz::db::Db::erase_rows`]):
-    /// the outer error is the runtime's, the inner one the store's refusal.
-    pub async fn erase_rows(
-        &self,
-        table: String,
-        ids: Vec<jazz::ids::RowUuid>,
-    ) -> Result<Result<jazz::db::RowErasure, jazz::db::Error>, String> {
-        self.request(|reply| Job::EraseRows(table, ids, reply))
+        removal: crate::portable::history::Removal,
+        request: crate::portable::history::RowsRequest,
+    ) -> Result<Result<crate::portable::history::RowsResponse, jazz::db::Error>, String> {
+        self.request(|reply| Job::RemoveRows(removal, request, reply))
             .await
     }
 

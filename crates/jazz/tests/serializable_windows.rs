@@ -370,6 +370,250 @@ fn a_windowed_read_hydrates_the_rows_a_staged_write_can_promote() {
     assert_eq!(net.claims(), 0, "B is not claimed twice");
 }
 
+/// Alice has fetched only A. In her mergeable transaction the server
+/// supplies B after she marks A done, then C after she deletes B.
+#[test]
+fn a_mergeable_remote_read_fetches_the_next_queued_job() {
+    let net = Net::new();
+    seed_abc(&net);
+    let db = &net.alice;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_mergeable(open)).unwrap();
+    let tx = db.tx_ref(open);
+    let first = db.prepare_query(&queued().limit(1)).unwrap();
+    let next_job = || {
+        net.drive(tx.all_prepared_at(&first, false, None, ReadTier::Remote))
+            .unwrap()
+            .iter()
+            .map(|row| row.row_uuid())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(next_job(), vec![a()]);
+    net.update(db, open, a(), "done");
+    assert_eq!(next_job(), vec![b()]);
+    net.drive(tx.delete("jobs", b(), Default::default()))
+        .unwrap();
+    assert_eq!(next_job(), vec![c()]);
+}
+
+/// Alice moves A to the back of the queue. The second page now needs C,
+/// which the server would normally leave out of the first two jobs.
+#[test]
+fn a_mergeable_remote_page_accounts_for_a_staged_sort_change() {
+    let net = Net::new();
+    seed_abc(&net);
+    let db = &net.alice;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_mergeable(open)).unwrap();
+    let tx = db.tx_ref(open);
+    let page = db.prepare_query(&queued().offset(1).limit(1)).unwrap();
+    let second_job = || {
+        let rows = net
+            .drive(tx.all_prepared_at(&page, false, None, ReadTier::Remote))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0].row_uuid()
+    };
+    assert_eq!(second_job(), b());
+    let later = BTreeMap::from([("created".to_owned(), Value::I32(4))]);
+    net.drive(tx.update("jobs", a(), later, Default::default()))
+        .unwrap();
+    assert_eq!(second_job(), c());
+}
+
+/// Alice's tab reads the first job whose queue exists. Staging another
+/// queue in a mergeable transaction must still let her read that job
+/// from the worker, even though the policy depends on the queues table.
+#[test]
+fn a_mergeable_window_still_reads_after_a_write_to_a_policy_table() {
+    let schema = compile_schema(
+        &SchemaBuilder::new()
+            .table(
+                TableSchemaBuilder::new("queues")
+                    .column("name", ColumnType::Text)
+                    .policies(allow_all_policies()),
+            )
+            .table(
+                TableSchemaBuilder::new("jobs")
+                    .column("queue", ColumnType::Text)
+                    .policies(common::allow_all_writes().with_select(common::exists(
+                        "queues",
+                        vec![common::outer_eq("name", "queue")],
+                    ))),
+            )
+            .build(),
+    );
+    let alice = author(ALICE);
+    let db = |node| {
+        block_on(Db::open(DbConfig::new(
+            schema.clone(),
+            DbIdentity {
+                node: NodeUuid::from_bytes([node; 16]),
+                author: alice,
+            },
+        )))
+        .unwrap()
+    };
+    let worker = db(WORKER);
+    let tab = db(ALICE);
+    let name = |name: &str| BTreeMap::from([("name".to_owned(), text(name))]);
+    block_on(worker.insert("queues", name("q"), Default::default())).unwrap();
+    let job = block_on(worker.insert(
+        "jobs",
+        BTreeMap::from([("queue".to_owned(), text("q"))]),
+        Default::default(),
+    ))
+    .unwrap();
+    block_on(tab.set_non_durable_client());
+    let (up, down) = duplex();
+    block_on(tab.connect_upstream(up));
+    worker.accept_subscriber(down, alice).unwrap();
+
+    let open = OpenTransactionId::new();
+    block_on(tab.begin_mergeable(open)).unwrap();
+    let tx = tab.tx_ref(open);
+    block_on(tx.insert("queues", name("other"), Default::default())).unwrap();
+    let first = tab.prepare_query(&Query::from("jobs").limit(1)).unwrap();
+    let mut read = pin!(tx.all_prepared_at(&first, false, Some(alice), ReadTier::LocalFirst));
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..MAX_TURNS {
+        if let Poll::Ready(result) = read.as_mut().poll(&mut context) {
+            let rows = result.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].row_uuid(), job.row_uuid());
+            return;
+        }
+        block_on(tab.tick()).unwrap();
+        block_on(worker.tick()).unwrap();
+    }
+    panic!("the worker did not answer the limited read");
+}
+
+fn remote_page(
+    net: &Net,
+    open: OpenTransactionId,
+    query: &Query,
+    include_deleted: bool,
+) -> Vec<RowUuid> {
+    let db = &net.alice;
+    let prepared = db.prepare_query(query).unwrap();
+    net.drive(
+        db.tx_ref(open)
+            .all_prepared_at(&prepared, include_deleted, None, ReadTier::Remote),
+    )
+    .unwrap()
+    .iter()
+    .map(|row| row.row_uuid())
+    .collect()
+}
+
+fn assert_no_local_jobs(db: &Db) {
+    let jobs = db.prepare_query(&queued()).unwrap();
+    let local = ReadOpts::for_read_tier(ReadTier::LocalOnly);
+    assert!(block_on(db.all(&jobs, local)).unwrap().is_empty());
+}
+
+/// Alice's staged claim has no bearing on the history of job A.
+#[test]
+fn a_mergeable_limit_on_history_still_reads_the_stored_version() {
+    let net = Net::new();
+    seed_abc(&net);
+    let db = &net.alice;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_mergeable(open)).unwrap();
+    net.claim(db, open, a());
+    let history = Query::from("history.jobs")
+        .filter(eq(col("id"), lit(Value::Uuid(a().0))))
+        .limit(1);
+    assert_eq!(remote_page(&net, open, &history, false).len(), 1);
+}
+
+/// Alice includes deleted queues and orders by deletion time. Her staged
+/// claim must not make the required jobs relation lose that read option.
+#[test]
+fn a_mergeable_limited_relation_can_order_by_deletion_time() {
+    let net = Net::new();
+    seed_abc(&net);
+    net.seed_queues(&[(1, "q")]);
+    let db = &net.alice;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_mergeable(open)).unwrap();
+    net.claim(db, open, a());
+    let busy = Query::from("queues")
+        .array_subquery(
+            ArraySubquery::new("open", "jobs", "queue", "name")
+                .requirement(ArraySubqueryRequirement::AtLeastOne),
+        )
+        .order_by("$deletedAt", OrderDirection::Desc)
+        .limit(1);
+    assert_eq!(
+        remote_page(&net, open, &busy, true),
+        vec![RowUuid::from_bytes([1; 16])]
+    );
+}
+
+fn stage_older_job(net: &Net) -> OpenTransactionId {
+    let db = &net.alice;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_mergeable(open)).unwrap();
+    let cells = BTreeMap::from([
+        ("queue".to_owned(), text("q")),
+        ("status".to_owned(), text("queued")),
+        ("created".to_owned(), Value::I32(0)),
+    ]);
+    net.drive(db.tx_ref(open).insert("jobs", cells, Default::default()))
+        .unwrap();
+    open
+}
+
+/// Alice's staged insert pushes B onto the page. The original prefix
+/// just fits in a usize, so asking the server for another row would overflow.
+#[test]
+fn a_mergeable_page_keeps_the_original_prefix_when_it_cannot_grow() {
+    let net = Net::new();
+    seed_abc(&net);
+    let open = stage_older_job(&net);
+    let page = queued().offset(2).limit(usize::MAX - 2);
+    assert_eq!(remote_page(&net, open, &page, false), vec![b(), c()]);
+}
+
+/// Alice's zero limit fetches no jobs from the authority even after an insert.
+#[test]
+fn a_mergeable_zero_limit_leaves_the_replica_cold() {
+    let net = Net::new();
+    seed_abc(&net);
+    let open = stage_older_job(&net);
+    assert!(remote_page(&net, open, &queued().limit(0), false).is_empty());
+    assert_no_local_jobs(&net.alice);
+}
+
+/// Alice deletes the first queue. Fetching a second parent would bring
+/// all its jobs to her device even though she asked for just one per queue.
+#[test]
+fn a_mergeable_parent_window_does_not_fetch_the_next_queues_children() {
+    let net = Net::new();
+    net.seed_queues(&[(1, "empty"), (2, "q")]);
+    seed_abc(&net);
+    let db = &net.alice;
+    let open = OpenTransactionId::new();
+    block_on(db.begin_mergeable(open)).unwrap();
+    let tx = db.tx_ref(open);
+    let queues = Query::from("queues")
+        .order_by("name", OrderDirection::Asc)
+        .limit(1)
+        .array_subquery(
+            ArraySubquery::new("next", "jobs", "queue", "name")
+                .order_by("created", OrderDirection::Asc)
+                .limit(1),
+        );
+    let empty = RowUuid::from_bytes([1; 16]);
+    assert_eq!(remote_page(&net, open, &queues, false), vec![empty]);
+    net.drive(tx.delete("queues", empty, Default::default()))
+        .unwrap();
+    remote_page(&net, open, &queues, false);
+    assert_no_local_jobs(db);
+}
+
 /// Without a concurrent change the widened read still holds at the
 /// authority: alice's claim commits, directly and from her tab, whether
 /// her replica held the queue or hydrated only what she read.

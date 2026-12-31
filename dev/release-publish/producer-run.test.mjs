@@ -3,7 +3,7 @@
 // commit with the published tree, with a manifest naming that commit, the
 // tree and the version.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -150,18 +150,117 @@ test("resolve-artifacts.sh holds every input to the rule", () => {
     /for run in "\$\{candidates\[@\]\}"; do\n(?:  [^\n]*\n){2}  if source_sha="\$\(producer_ok "\$\{run\}"\)"; then/,
   );
   assert.match(script, /candidates=\("\$\{ARTIFACTS_RUN_ID\}"\)/);
-  // The published commit's own runs are tried first, then release, then the VP branch.
+  // The published commit's own runs, release and the VP branch are all searched.
   assert.match(script, /"branch=release&" "branch=changeset-release%2Frelease&"; do/);
   assert.match(script, /for query in "head_sha=\$\{SHA\}&" "branch=release&"/);
   // The inspector comes from that same run.
   assert.match(script, /echo "inspector_run_id=\$\{run\}"/);
-  // Legacy runs can't meet it: refused when publishing.
-  assert.match(
-    script,
-    /if \[ -n "\$\{LEGACY_RUN_IDS:-\}" \] && \[ "\$\{MODE\}" != dry-run \]; then[^\n]*\n[^\n]*\n  exit 1/,
+  // The rule is the same for a dry run, and without a producer it fails.
+  assert.doesNotMatch(script, /\bMODE\b/);
+  assert.match(script, /\necho "::error::No successful [^\n]*\nexit 1\n$/);
+  assert.match(script, /: "\$\{SHA:\?\}" "\$\{VERSION:\?\}" "\$\{GH_REPO:\?\}"\n/);
+});
+
+test("resolve-artifacts.sh refuses to choose between two builds", () => {
+  const dir = mkdtempSync(join(tmpdir(), "resolve-artifacts-"));
+  const other = "c".repeat(40);
+  const runs = [
+    { ...run({ id: 11 }), head_commit: { tree_id: tree } },
+    {
+      ...run({ id: 22, event: "workflow_dispatch", head_branch: "changeset-release/release" }),
+      head_sha: vpHead,
+      head_commit: { tree_id: tree },
+    },
+    { ...run({ id: 33, head_sha: other }), head_commit: { tree_id: "e".repeat(40) } },
+  ].map((r) => ({
+    ...r,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: `2026-01-01T00:${r.id}:00Z`,
+    html_url: `https://github.com/${repo}/actions/runs/${r.id}`,
+  }));
+  // A stand-in for gh: the runs in RUNS, and each one's manifest.
+  writeFileSync(
+    join(dir, "gh"),
+    `#!/usr/bin/env node
+const { execFileSync } = require("node:child_process");
+const { writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+const runs = JSON.parse(process.env.RUNS);
+const flag = (name) => args[args.indexOf(name) + 1];
+if (args[0] === "run") {
+  if (args[2] === process.env.UNREADABLE) process.exit(1);
+  const { head_sha } = runs.find(({ id }) => id === Number(args[2]));
+  const manifest = { sha: head_sha, tree: "${tree}", version: "${version}" };
+  writeFileSync(flag("-D") + "/manifest.json", JSON.stringify(manifest));
+  process.exit();
+}
+const url = new URL(args[1], "https://api.github.com/");
+const id = url.pathname.match(/actions\\/runs\\/(\\d+)$/)?.[1];
+let answer = {};
+if (id) answer = runs.find((r) => r.id === Number(id));
+else if (url.pathname.endsWith("/runs")) {
+  if (process.env.LIST_FAILS) process.exit(1);
+  const { searchParams: q } = url;
+  const by = (key) => !q.get(key) ? () => true : (r) => r[key === "branch" ? "head_branch" : key] === q.get(key);
+  answer = { workflow_runs: runs.filter(by("branch")).filter(by("head_sha")) };
+} else if (url.pathname.includes("/git/commits/")) answer = { tree: { sha: "${tree}" } };
+else if (url.pathname.includes("/contents/"))
+  answer = { content: Buffer.from(process.env.WORKFLOW).toString("base64") };
+const json = JSON.stringify(answer);
+const filter = args.includes("--jq") ? ["-r", flag("--jq")] : ["."];
+process.stdout.write(execFileSync("jq", filter, { input: json }));
+`,
+    { mode: 0o755 },
   );
-  // MODE is required: no mode, no default.
-  assert.match(script, /: "\$\{SHA:\?\}" "\$\{VERSION:\?\}" "\$\{GH_REPO:\?\}" "\$\{MODE:\?\}"/);
+  const resolve = (env, list = runs) => {
+    const output = join(dir, "output");
+    writeFileSync(output, "");
+    const result = spawnSync(
+      "bash",
+      [fileURLToPath(new URL("./resolve-artifacts.sh", import.meta.url))],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${dir}:${process.env.PATH}`,
+          RUNS: JSON.stringify(list),
+          WORKFLOW: `env:\n  ${TRUSTED_CACHE_GUARD}\n`,
+          GITHUB_OUTPUT: output,
+          GH_REPO: repo,
+          SHA: sha,
+          VERSION: version,
+          ...env,
+        },
+      },
+    );
+    const taken = readFileSync(output, "utf8").match(/^run_id=(.*)$/m)?.[1];
+    return { status: result.status, taken, said: result.stdout + result.stderr };
+  };
+
+  const both = resolve();
+  assert.equal(both.status, 1, both.said);
+  assert.equal(both.taken, undefined);
+  assert.match(both.said, /::error::2 builds fit .*artifacts-run-id/);
+  assert.match(both.said, /- 11: commit a{10} on release, finished \S+, https:\S+\/runs\/11/);
+  assert.match(both.said, /- 22: commit b{10} on changeset-release\/release, .*\/runs\/22/);
+  assert.doesNotMatch(both.said, /runs\/33|run 33/, "another tree isn't even looked at");
+
+  // Named, or the only one: taken.
+  assert.equal(resolve({ ARTIFACTS_RUN_ID: "22" }).taken, "22");
+  assert.equal(resolve({ ARTIFACTS_RUN_ID: "11" }).taken, "11");
+  assert.equal(resolve({}, runs.slice(1)).taken, "22");
+  // A list that can't be read may hide a second build.
+  const unread = resolve({ LIST_FAILS: "1" });
+  assert.equal(unread.status, 1);
+  assert.match(unread.said, /::error::couldn't list/);
+  // Nor may a build that can't be read be passed over for the other one.
+  for (const id of ["11", "22"]) {
+    const one = resolve({ UNREADABLE: id });
+    assert.equal(one.status, 1);
+    assert.equal(one.taken, undefined);
+    assert.match(one.said, new RegExp(`::error::couldn't read release-artifacts run ${id}`));
+  }
+  assert.equal(resolve({ UNREADABLE: "11", ARTIFACTS_RUN_ID: "22" }).taken, "22");
 });
 
 test("unusable expected values fail closed", () => {
