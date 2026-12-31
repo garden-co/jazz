@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import { VERSION_PR_CHECKS } from "../ci/dispatch-release-checks.mjs";
 import { RELEASE_TEST_WORKFLOWS, evaluateReleaseTestGate } from "./release-test-gate.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
@@ -145,10 +146,6 @@ test("fails closed without release PR metadata", async () => {
   assert.equal(result.ok, false);
 });
 
-const releasePr = fs.readFileSync(
-  path.join(root, ".github/workflows/changesets-release-pr.yml"),
-  "utf8",
-);
 const publish = fs.readFileSync(path.join(root, ".github/workflows/release-publish.yml"), "utf8");
 
 function job(source, name) {
@@ -162,7 +159,7 @@ test("the release PR workflow dispatches every release test workflow on the rele
   for (const workflow of RELEASE_TEST_WORKFLOWS) {
     const files = [workflow.file, ...workflow.alternatives.map((alternative) => alternative.file)];
     const dispatched = files.filter((file) =>
-      releasePr.includes(`gh workflow run ${file} --repo "\${REPO}" --ref "\${RELEASE_BRANCH}"`),
+      VERSION_PR_CHECKS.some((check) => check.file === file),
     );
     assert.ok(dispatched.length > 0, `missing dispatch of ${files.join(" or ")}`);
   }
