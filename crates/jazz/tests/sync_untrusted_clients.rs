@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
+use crate::common::net::Pipe;
 use crate::common::stored;
 
 use jazz::db::{
@@ -71,21 +72,6 @@ fn client(node: u8, author: AuthorSubject) -> Db {
 }
 
 type Q = Rc<RefCell<VecDeque<SyncMessage>>>;
-
-struct Pipe {
-    out: Q,
-    inbound: Q,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
-}
 
 /// (client side, server side, client->server queue, server->client queue)
 fn pipe() -> (Box<dyn Transport>, Box<dyn Transport>, Q, Q) {

@@ -19,6 +19,7 @@
 //! `dev/gates/storage-compat.sh` runs these by exact name.
 
 use crate::common;
+use crate::common::net::cells;
 use jazz_types::legacy_test_future::ResultFutureExt;
 
 use crate::common::duplex_transport;
@@ -250,13 +251,6 @@ fn open_client(path: &Path) -> Db {
         FileOptions::default(),
     ))
     .unwrap()
-}
-
-fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(column, value)| ((*column).to_owned(), value.clone()))
-        .collect()
 }
 
 fn string(value: &str) -> Value {

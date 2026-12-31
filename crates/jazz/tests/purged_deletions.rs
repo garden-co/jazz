@@ -33,6 +33,7 @@ use jazz::schema::JazzSchema;
 use jazz::tools::deployment::artifact::system_tables::{SPACE_DELIVERIES, with_e2ee_fragment};
 use jazz::tools::{ColumnType, OpenTransactionId, SchemaBuilder, TableSchemaBuilder};
 
+use crate::common::net::Pipe;
 use crate::common::{allow_all_policies, compile_schema};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
@@ -95,22 +96,6 @@ fn authority(path: &Path, clock: &Clock, horizon_ms: u64) -> Db {
 
 fn replica(node: u8, path: &Path) -> Db {
     block_on(Db::open_at(config(node), path, FileOptions::default())).unwrap()
-}
-
-struct Pipe {
-    out: Rc<RefCell<VecDeque<SyncMessage>>>,
-    inbound: Rc<RefCell<VecDeque<SyncMessage>>>,
-}
-
-impl Transport for Pipe {
-    fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
-        self.out.borrow_mut().push_back(message);
-        Ok(())
-    }
-
-    fn try_recv(&mut self) -> Option<SyncMessage> {
-        self.inbound.borrow_mut().pop_front()
-    }
 }
 
 fn link(client: &Db, server: &Db) -> jazz::db::Upstream {
