@@ -156,9 +156,16 @@ approval of the `publish` environment. It has published every release since
 2.0.0-alpha.68; the old per-registry workflows are retired:
 
 ```sh
-gh workflow run release-publish.yml --ref main \
-  -f version=2.0.0-alpha.N -f sha=<release merge commit> -f mode=dry-run
+gh workflow run release-publish.yml --ref release \
+  -f version=2.0.0-beta.N -f sha=<release merge commit> \
+  -f artifacts-run-id=<release-artifacts.yml run> -f mode=dry-run
 ```
+
+- Start it from `release`, so that its checks match the code it publishes. A fix
+  to publishing must be on `release` before the release that needs it; on `main`
+  alone it isn't used.
+- Always give `artifacts-run-id`, also when only one finished build fits: a
+  second one can finish later.
 
 - Before the approval it takes the prebuilt artifacts of a
   `release-artifacts.yml` run on `release` or `changeset-release/*` that
@@ -355,8 +362,8 @@ crates are published with a short-lived token the first time:
 ## Kotlin
 
 `dev/release-publish/kotlin-channel.sh` is the one switch for where Kotlin is
-released. It's read from the workflow's commit, so dispatch
-`release-publish.yml` with `--ref main`: an older commit's workflow has no switch.
+released. It's read from the workflow's commit, so a change to it must be on
+`release` before the release it is for.
 
 - **`github-release` (now, from beta.1):** Maven Central is paused
   ([jazz#6020](https://github.com/garden-co/jazz/issues/6020)). Users install
