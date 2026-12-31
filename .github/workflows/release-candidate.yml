@@ -4,8 +4,8 @@ name: Release candidate
 run-name: ${{ inputs.probe-tag != '' && format('Cloud RC probe only, {0}', inputs.probe-tag) || (inputs.version != '' && !inputs.dry-run) && format('Release candidate v{0}', inputs.version) || format('Release candidate dry run, {0}', github.ref_name) }}
 
 # The release candidate gate: from a commit to a go/no-go verdict, verifying
-# the artifacts release-artifacts.yml built for that commit (after every merge
-# to release) instead of rebuilding them. If no run of the commit
+# the artifacts release-artifacts.yml built for that commit (started together
+# with this gate by changesets-release-pr.yml) instead of rebuilding them. If no run of the commit
 # exists, it builds them here first; one still running is waited for.
 #
 # Gates, all in parallel once the artifacts exist:
@@ -872,7 +872,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Not GitHub's macOS machines: the organisation gets five at a time, and
+        # pull requests use them (swift-mirror.yml), so a release would queue.
+        os: [ubuntu-latest, blacksmith-6vcpu-macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:

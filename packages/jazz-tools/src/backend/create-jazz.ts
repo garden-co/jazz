@@ -864,14 +864,15 @@ export interface Jazz {
    * removed version is refused with reason `base_truncated`. Compatible
    * clients discard removed versions when they sync the truncation.
    * Older or offline clients can keep their copies. A device that already
-   * synced the row's ordinary deletion can keep its copy. Removed versions
-   * may remain on the core's disk until it scrubs freed pages.
+   * synced the row's ordinary deletion can keep its copy. Removed data can
+   * remain in the database file until the database reuses the space.
    *
    * Ids the table doesn't hold are skipped. All rows go in one transaction
    * on the core. Throws
    * for an unknown table, a system table, or one that isn't supported yet:
    * a table with `branchBy` (its drafts read frozen bases from history) or
-   * with encrypted text-merge columns. A row that stays busy (written
+   * with encrypted text-merge columns, in any deployed version of the
+   * app's schema. A row that stays busy (written
    * moments ago, or held by a cross-shard commit) throws with `status` 503
    * after a few tries: retry later.
    */
@@ -892,13 +893,14 @@ export interface Jazz {
    * that sync the erasure drop the row's current content. Compatible
    * clients also discard its history. Older or offline clients can keep
    * their copies. A device that already synced the row's ordinary deletion
-   * can keep its copy. Removed versions may remain on the core's disk until
-   * it scrubs freed pages. A backup taken before the erasure can still hold
-   * the rows.
+   * can keep its copy. Removed data can remain in the database file until
+   * the database reuses the space. A backup taken before the erasure can
+   * still hold the rows.
    *
    * Ids the table doesn't hold, or erased already, are skipped. All rows go
    * in one transaction on the core. Throws for an unknown table, a system
-   * table, or a table with `branchBy` (not supported yet). A row that stays
+   * table, or a table with `branchBy` in any deployed version of the app's
+   * schema (not supported yet). A row that stays
    * busy (written moments ago, or held by a cross-shard commit) throws with
    * `status` 503 after a few tries: retry later.
    */
@@ -4430,6 +4432,11 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
       throw new Error(`${name}: pass a table of your app, as in \`app.todos\``);
     if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string"))
       throw new Error(`${name}: pass the ids of the rows, as strings`);
+    // The table is named as this app's schema version names it: a migration
+    // may have created or renamed it. A core from before it read the hash
+    // ignores it.
+    const { current: schemaHash } = await compiledApp(options);
+    const body = new TextEncoder().encode(JSON.stringify({ table: tableName, ids, schemaHash }));
     const request = () =>
       core.handle(
         "POST",
@@ -4438,7 +4445,7 @@ async function openJazz(initial: CreateJazzOptions, store: JazzStore): Promise<O
           ["x-jazz-admin-secret", core.adminSecret],
           ["content-type", "application/json"],
         ],
-        new TextEncoder().encode(JSON.stringify({ table: tableName, ids })),
+        body,
         "admin",
       );
     // A row written moments ago is busy until the core has sent the

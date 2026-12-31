@@ -16,6 +16,7 @@
 //! derived policies decide them.
 
 use crate::common;
+use crate::common::net::cells;
 
 use crate::common::duplex_transport;
 
@@ -1440,13 +1441,6 @@ fn id_of(row: RowUuid) -> Value {
 
 fn text(value: &str) -> Value {
     Value::String(value.to_owned())
-}
-
-fn cells(pairs: &[(&str, Value)]) -> Cells {
-    pairs
-        .iter()
-        .map(|(column, value)| ((*column).to_owned(), value.clone()))
-        .collect()
 }
 
 /// A session with no account, signed in anonymously.

@@ -36,8 +36,9 @@ use jazz_types::legacy_test_future::ResultFutureExt;
 mod common;
 
 use crate::common::duplex_transport;
+use crate::common::net::cells;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use duplex_transport::duplex;
 use jazz::db::{
@@ -78,13 +79,6 @@ fn row(kind: u8, n: usize) -> RowUuid {
     let mut bytes = [kind; 16];
     bytes[8..].copy_from_slice(&(n as u64).to_be_bytes());
     RowUuid::from_bytes(bytes)
-}
-
-fn cells(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
-    pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_owned(), v.clone()))
-        .collect()
 }
 
 struct Rng(u64);

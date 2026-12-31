@@ -635,13 +635,18 @@ fn durable_object_storage(storage: ObjectStorage) -> Storage<ObjectSql> {
 #[cfg(feature = "durable-object-tests")]
 mod smoke {
     use super::{durable_object_storage, ObjectSql, ObjectStorage};
-    use jazz::db::{block_on, Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier};
+    use jazz::db::{
+        block_on, Db, DbConfig, DbIdentity, InsertOptions, ReadOpts, ReadTier, SyncMessage,
+        Transport, TransportError,
+    };
     use jazz::ids::{AuthorSubject, NodeUuid, RowUuid};
-    use jazz::query::Query;
+    use jazz::query::{ArraySubquery, Query};
     use jazz::records::Value;
     use jazz::schema::JazzSchema;
     use jazz::tools::{ColumnType, PolicyExpr, SchemaBuilder, TablePolicies, TableSchemaBuilder};
-    use std::collections::BTreeMap;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::rc::Rc;
     use wasm_bindgen::prelude::*;
 
     fn open(storage: ObjectStorage) -> Result<Db<ObjectSql>, JsValue> {
@@ -762,6 +767,152 @@ mod smoke {
             }
         }
         serde_json::to_string(&same).map_err(|e| Error::new(ErrorCode::Storage, e.to_string()))
+    }
+
+    /// One direction of a [`Pipe`].
+    type Messages = Rc<RefCell<VecDeque<SyncMessage>>>;
+
+    /// One end of a connection within this isolate.
+    struct Pipe {
+        out: Messages,
+        inbound: Messages,
+    }
+
+    impl Transport for Pipe {
+        fn send(&mut self, message: SyncMessage) -> Result<(), TransportError> {
+            self.out.borrow_mut().push_back(message);
+            Ok(())
+        }
+
+        fn try_recv(&mut self) -> Option<SyncMessage> {
+            self.inbound.borrow_mut().pop_front()
+        }
+    }
+
+    /// Alice's device watches a project with her 250 tasks in it, more than
+    /// the 100 values one statement takes here. While it is away one task
+    /// changes. How many tasks it was sent, when it first read them and when
+    /// it came back, and how many of them it then lists, as JSON.
+    fn resume(storage: ObjectStorage) -> Result<String, jazz::db::Error> {
+        const TASKS: u8 = 250;
+        let alice = AuthorSubject::authenticated("https://issuer.example", "alice")
+            .expect("a user identity")
+            .with_account(jazz::account_registry::AccountId(uuid::Uuid::from_bytes(
+                [7; 16],
+            )));
+        let all = |select: PolicyExpr| {
+            TablePolicies::new()
+                .with_select(select)
+                .with_insert(PolicyExpr::True)
+                .with_update(Some(PolicyExpr::True), PolicyExpr::True)
+                .with_delete(PolicyExpr::True)
+        };
+        let own = PolicyExpr::eq_session("owner", vec!["identity".into(), "subject".into()]);
+        let schema = JazzSchema::new(
+            &SchemaBuilder::new()
+                .table(
+                    TableSchemaBuilder::new("projects")
+                        .column("name", ColumnType::Text)
+                        .policies(all(PolicyExpr::True)),
+                )
+                .table(
+                    TableSchemaBuilder::new("tasks")
+                        .column("title", ColumnType::Text)
+                        .column("owner", ColumnType::Text)
+                        .fk_column("project", "projects")
+                        .policies(all(own)),
+                )
+                .build(),
+        )
+        .expect("the fixture's schema");
+        let config = |node: u8, author| {
+            let node = NodeUuid::from_bytes([node; 16]);
+            DbConfig::new(schema.clone(), DbIdentity { node, author })
+        };
+        let text = |text: &str| Value::String(text.to_owned());
+        let row = |table: u8, n: u8| {
+            let mut id = [table; 16];
+            id[15] = n;
+            RowUuid::from_bytes(id)
+        };
+        block_on(async {
+            let server = Db::open_storage(
+                config(1, AuthorSubject::SYSTEM),
+                durable_object_storage(storage),
+            )
+            .await?;
+            server.set_authority().await?;
+            let at = |id| InsertOptions {
+                row_id: Some(id),
+                ..Default::default()
+            };
+            let project = BTreeMap::from([("name".to_owned(), text("garden"))]);
+            server.insert("projects", project, at(row(1, 0))).await?;
+            for n in 0..TASKS {
+                let task = BTreeMap::from([
+                    ("title".to_owned(), text("water")),
+                    ("owner".to_owned(), text("alice")),
+                    ("project".to_owned(), Value::Uuid(row(1, 0).0)),
+                ]);
+                server.insert("tasks", task, at(row(2, n))).await?;
+            }
+
+            let device = Db::open(config(2, alice.clone())).await?;
+            let tasks = ArraySubquery::new("tasks", "tasks", "project", "id");
+            let query = Query::from("projects").array_subquery(tasks);
+            let prepared = device.prepare_query(&query)?;
+            let mut live = None;
+            let mut sent = Vec::new();
+            for visit in 0..2 {
+                let (up, down) = (Messages::default(), Messages::default());
+                let link = Box::new(Pipe {
+                    out: up.clone(),
+                    inbound: down.clone(),
+                });
+                let upstream = device.connect_upstream(link).await;
+                let link = Box::new(Pipe {
+                    out: down.clone(),
+                    inbound: up,
+                });
+                server.accept_subscriber(link, alice.clone()).await?;
+                if live.is_none() {
+                    live = Some(device.subscribe(&prepared, ReadOpts::default()).await?);
+                }
+                let mut tasks = 0;
+                for _ in 0..6 {
+                    device.tick().await?;
+                    server.tick().await?;
+                    for message in down.borrow().iter() {
+                        if let SyncMessage::Rows { images, .. } = message {
+                            tasks += images.iter().filter(|row| row.table == "tasks").count();
+                        }
+                    }
+                }
+                device.tick().await?;
+                sent.push(tasks);
+                if visit == 0 {
+                    device.detach_connection(&upstream);
+                    let title = BTreeMap::from([("title".to_owned(), text("prune"))]);
+                    server
+                        .update("tasks", row(2, 7), title, Default::default())
+                        .await?;
+                }
+            }
+            let listed = device.prepare_query(&Query::from("tasks"))?;
+            let local = ReadOpts::for_read_tier(ReadTier::LocalOnly);
+            let titles: Vec<Option<Value>> = device
+                .all(&listed, local)
+                .await?
+                .iter()
+                .map(|task| task.cell("title"))
+                .collect();
+            let changed = titles
+                .iter()
+                .filter(|title| **title == Some(text("prune")))
+                .count();
+            sent.extend([titles.len(), changed]);
+            Ok(serde_json::to_string(&sent).expect("JSON"))
+        })
     }
 
     /// A thin client's wire, for the host test (`host.test.mjs`): one
@@ -1095,6 +1246,7 @@ mod smoke {
         match step {
             "scopes" => return scopes(storage).map_err(js),
             "integers" => return integers(storage).map_err(js),
+            "resume" => return resume(storage).map_err(js),
             _ => {}
         }
         let db = open(storage)?;
@@ -2824,9 +2976,13 @@ mod core_host {
 
         /// `jazz.truncateHistory` and `jazz.eraseRows`, as native's `POST
         /// admin/history/truncate` and `POST admin/rows/erase`.
-        fn remove_rows(&mut self, erase: bool, body: &[u8]) -> HttpAnswer {
+        fn remove_rows(
+            &mut self,
+            removal: jazz_server::portable::history::Removal,
+            body: &[u8],
+        ) -> HttpAnswer {
             use jazz::tools::transport_error::ErrorResponse;
-            use jazz_server::portable::history::{refusal_status, RowsRequest, RowsResponse};
+            use jazz_server::portable::history::{refusal_status, RowsRequest};
             let request = match serde_json::from_slice::<RowsRequest>(body) {
                 Ok(request) => request,
                 Err(error) => return refusal(400, ErrorResponse::bad_request(error.to_string())),
@@ -2834,13 +2990,11 @@ mod core_host {
             let Some(core) = self.core.as_mut() else {
                 return refusal(503, ErrorResponse::internal("no admitted schema"));
             };
-            let db = core.db();
-            let result: Result<RowsResponse, jazz::db::Error> = if erase {
-                jazz::db::block_on(db.erase_rows(&request.table, &request.rows())).map(Into::into)
-            } else {
-                jazz::db::block_on(db.truncate_history(&request.table, &request.rows()))
-                    .map(Into::into)
-            };
+            let result = jazz::db::block_on(jazz_server::portable::history::remove_rows(
+                core.db(),
+                removal,
+                &request,
+            ));
             match result {
                 Ok(response) => answer(200, response),
                 Err(error) => match refusal_status(&error) {
@@ -2886,9 +3040,11 @@ mod core_host {
                     Ok(index) => answer(200, published_bundles(&index)),
                     Err(error) => refusal(500, ErrorResponse::internal(error)),
                 },
-                ("POST", jazz_server::portable::history::ROUTE) => self.remove_rows(false, body),
+                ("POST", jazz_server::portable::history::ROUTE) => {
+                    self.remove_rows(jazz_server::portable::history::Removal::Truncate, body)
+                }
                 ("POST", jazz_server::portable::history::ERASE_ROUTE) => {
-                    self.remove_rows(true, body)
+                    self.remove_rows(jazz_server::portable::history::Removal::Erase, body)
                 }
                 // The core secret is configured and outlives every
                 // deployment, so the key derives from it (jazz#5553).

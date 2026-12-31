@@ -509,6 +509,9 @@ struct GroupKey {
     /// The array relations nested in each row: queries that differ only
     /// in them compile to the same root SQL.
     relations: String,
+    /// The branch view those relations are read in: the root SQL names it
+    /// only where the root table is branched.
+    relations_view: Option<String>,
     /// The parts of large values each row is read in: queries that differ
     /// only in them compile to the same SQL too.
     partial: String,
@@ -1205,6 +1208,10 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             identity: (session_used || !prepared.query.array_subqueries.is_empty())
                 .then(|| format!("{identity:?} {:?}", prepared.fixed_claims_for(effective))),
             relations: format!("{:?}", prepared.query.array_subqueries),
+            relations_view: (!prepared.query.array_subqueries.is_empty())
+                .then(|| read.view.clone())
+                .flatten()
+                .map(|view| format!("{view:?}")),
             partial: format!("{:?}", compiled.partial),
             splices: read.splices.clone(),
             position: format!("{:?}", read.position),
@@ -1919,7 +1926,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
 
     /// The stored tables `table`'s read policy reads, `table` itself
     /// included when the policy reads other rows of it.
-    fn policy_reads(
+    pub(super) fn policy_reads(
         &self,
         policies: &Schema,
         table: &str,

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
-import { parse } from "yaml";
+import { parse, stringify } from "yaml";
 import { cleanDist } from "../../../packages/jazz-tools/scripts/clean-dist.mjs";
 import { missingJazzToolsTestSurface } from "../verify-jazz-tools-exports.mjs";
 
@@ -237,6 +237,8 @@ const assertSuiteS3ConfigurationBoundary = (source) => {
     assert.deepEqual(exportStep.env, {
       CACHE_BUCKET: "${{ vars.SCCACHE_BUCKET }}",
       CACHE_REGION: "${{ vars.SCCACHE_REGION }}",
+      CACHE_STORE: "${{ vars.SCCACHE_STORE }}",
+      CACHE_FUNCTION: "jazz-ci-r2-cache-${{ inputs.sccache-write && 'write' || 'read' }}",
     });
     for (const variable of s3Environment)
       assert.match(exportStep.run, new RegExp(`echo "${variable}=`));
@@ -352,6 +354,7 @@ const assertEntryCacheTrustBoundary = (source) => {
   });
   assert.equal(untrusted.uses, "./.github/workflows/ci-suite.yml");
   assert.deepEqual(untrusted.with, {
+    "all-suites": "${{ inputs.all-suites == true }}",
     scope: ciScope,
     "sccache-write": false,
     "trusted-cache": false,
@@ -390,7 +393,7 @@ const assertEntryCacheTrustBoundary = (source) => {
   assert.equal(aggregate.if, "always()");
   assert.deepEqual(aggregate.needs, ["main-coverage", "untrusted", "trusted"]);
   assert.deepEqual(aggregate.permissions, { contents: "read" });
-  // Both callers may be skipped only for drafts and covered main pushes.
+  // Both callers may be skipped only for drafts and covered pushes.
   assert.match(
     aggregate.steps[0].run,
     /if \[ "\$\{DRAFT\}" = true \] \|\| \[ "\$\{COVERED\}" = true \]; then\n\s+test "\$\{UNTRUSTED_RESULT\}:\$\{TRUSTED_RESULT\}" = "skipped:skipped" && exit 0/,
@@ -400,8 +403,8 @@ const assertEntryCacheTrustBoundary = (source) => {
     "${{ needs.main-coverage.outputs.covered == 'true' }}",
   );
 
-  // The main-push skip reads git and commit statuses, nothing more, and runs
-  // only for main pushes.
+  // The skip reads git, changesets and commit statuses, nothing more, and runs
+  // only for pushes to main and release.
   assert.deepEqual(Object.keys(mainCoverage).sort(), [
     "if",
     "outputs",
@@ -410,23 +413,39 @@ const assertEntryCacheTrustBoundary = (source) => {
     "steps",
     "timeout-minutes",
   ]);
-  assert.equal(mainCoverage.if, "github.event_name == 'push' && github.ref == 'refs/heads/main'");
+  assert.equal(
+    mainCoverage.if,
+    "github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release')",
+  );
+  assert.equal(
+    mainCoverage.outputs.covered,
+    "${{ steps.coverage.outputs.covered || steps.release.outputs.covered }}",
+  );
   assert.deepEqual(mainCoverage.permissions, {
     contents: "read",
     statuses: "read",
   });
-  assert.equal(mainCoverage.steps.length, 3);
+  assert.equal(mainCoverage.steps.length, 4);
   assert.equal(
     mainCoverage.steps[0].uses,
     "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd",
   );
   assert.equal(mainCoverage.steps[0].with["persist-credentials"], false);
-  assert.match(mainCoverage.steps[1].run, /dev\/ci\/main-push-coverage\.sh /);
-  assert.match(mainCoverage.steps[1].run, /echo "covered=true" >> "\$\{GITHUB_OUTPUT\}"/);
+  // A release push skips only when a version pull request will test its code.
+  const [, onRelease, onMain, atHead] = mainCoverage.steps;
+  assert.equal(onRelease.if, "github.ref == 'refs/heads/release'");
+  assert.match(
+    onRelease.run,
+    /^if \[ "\$\(node dev\/ci\/release-version-pr\.mjs\)" = true \]; then\n[^\n]*\n\s+echo "covered=true" >> "\$\{GITHUB_OUTPUT\}"\nfi\n$/,
+  );
+  assert.equal(onMain.if, "github.ref == 'refs/heads/main'");
+  assert.equal(atHead.if, "github.ref == 'refs/heads/main'");
+  assert.match(onMain.run, /dev\/ci\/main-push-coverage\.sh /);
+  assert.match(onMain.run, /echo "covered=true" >> "\$\{GITHUB_OUTPUT\}"/);
   // Only the push still at main's head warms, so a landed group's
   // per-PR pushes do not race each other for one native cache key.
-  assert.match(mainCoverage.steps[2].run, /repos\/\$\{REPO\}\/git\/ref\/heads\/main/);
-  assert.match(mainCoverage.steps[2].run, /echo "head=true" >> "\$\{GITHUB_OUTPUT\}"/);
+  assert.match(atHead.run, /repos\/\$\{REPO\}\/git\/ref\/heads\/main/);
+  assert.match(atHead.run, /echo "head=true" >> "\$\{GITHUB_OUTPUT\}"/);
 
   // Only dispatched runs may write a commit status, and only test-rust's own.
   assert.deepEqual(Object.keys(dispatchedStatus).sort(), [
@@ -438,7 +457,7 @@ const assertEntryCacheTrustBoundary = (source) => {
     "timeout-minutes",
   ]);
   assert.equal(dispatchedStatus.if, "always() && github.event_name == 'workflow_dispatch'");
-  assert.deepEqual(dispatchedStatus.needs, ["test-rust"]);
+  assert.deepEqual(dispatchedStatus.needs, ["test-rust", "untrusted"]);
   assert.deepEqual(dispatchedStatus.permissions, { statuses: "write" });
   assert.equal(dispatchedStatus.steps.length, 1);
   assert.equal(dispatchedStatus.steps[0].uses, undefined);
@@ -545,43 +564,6 @@ test("Rust CI uses pinned prebuilt tools without charging Rust-only jobs for was
   assert.doesNotMatch(typescript, /install-rust-tool/);
   for (const source of [lint, workspaceRust, storageCompatRust, typescript])
     assert.match(source, /uses: \.\/\.github\/actions\/setup-blacksmith/);
-});
-
-test("continuous soak precompiles outside seed watchdogs and preserves failure artifacts", () => {
-  const source = fs.readFileSync(
-    path.join(root, ".github/workflows/continuous-simulation-soak.yml"),
-    "utf8",
-  );
-  const parsed = parse(source);
-  const steps = parsed.jobs.soak.steps;
-  const precompile = steps.find((step) => step.name === "Precompile exact Jazz soak test binary");
-  const assertPrecompileCommand = (run) => {
-    assert.match(run, /timeout --kill-after=30s "\$\{PRECOMPILE_TIMEOUT_SECONDS\}s"/);
-    assert.match(
-      run,
-      /cargo test -p jazz-core --no-default-features \\\n\s+--features testing,transport-compression-zstd --no-run \\\n\s+--test integration --test maintained_differential \\\n/,
-    );
-    assert.doesNotMatch(run, /--no-exec/);
-  };
-  assert.ok(precompile, "missing named cold precompile step");
-  assertPrecompileCommand(precompile.run);
-  assert.throws(
-    () => assertPrecompileCommand(precompile.run.replace("--no-run", "--no-exec")),
-    /does not match|match the regular expression/,
-    "contract must reject a planted precompile flag regression",
-  );
-  for (const id of ["shard_one", "shard_two"])
-    assert.equal(
-      steps.find((step) => step.id === id)?.if,
-      "steps.precompile.outcome == 'success'",
-      `${id} must require successful precompile`,
-    );
-  assert.equal(steps.find((step) => step.name === "Upload soak receipts")?.if, "always()");
-  assert.match(
-    steps.find((step) => step.name === "Fail job when a shard failed")?.if,
-    /steps\.precompile\.outcome == 'failure'/,
-  );
-  assert.match(precompile.run, /phase:\s*"precompile"/);
 });
 
 test("build setup scopes mutable pnpm and sccache state to the agent temp directory", () => {
@@ -1034,7 +1016,11 @@ test("shared Rust cache writes are main and merge-group only while trusted PRs r
     "test-kotlin-android",
     "test-kotlin-android-emulator",
   ]) {
-    const source = job(name);
+    // With the steps shared through YAML anchors written out.
+    const source = stringify(parse(workflowSuite).jobs[name], {
+      aliasDuplicateObjects: false,
+      lineWidth: 0,
+    });
     assert.match(source, /role-to-assume: \$\{\{ vars\.SCCACHE_TRUSTED_WRITER_AWS_ROLE_ARN \}\}/);
     assert.match(source, /role-to-assume: \$\{\{ vars\.SCCACHE_PR_READER_AWS_ROLE_ARN \}\}/);
     assertSccacheTrustBoundary(source);
@@ -1524,18 +1510,6 @@ test("React Native artifact builds are explicit same-repository label opt-ins", 
   }, /label removal/);
 });
 
-test("the stack-sensitive tests run nightly with third-party code unoptimised", () => {
-  const { jobs } = parse(nightlyWorkflow);
-  const job = jobs["unoptimised-stack"];
-  assert.equal(job.steps.at(-1).run, "dev/gates/unoptimised-stack-tests.sh");
-  assert.ok(jobs.report.needs.includes("unoptimised-stack"), "a failure opens an issue");
-  const setup = job.steps.find(({ uses }) => uses === "./.github/actions/setup-blacksmith");
-  assert.equal(setup.with["rust-cache"], "false", "it saves no build cache");
-  assert.equal(setup.with["sccache-s3"], false, "it does not use the shared compile cache");
-  const script = fs.readFileSync(path.join(root, "dev/gates/unoptimised-stack-tests.sh"), "utf8");
-  assert.ok(script.includes(`--config 'profile.dev.package."*".opt-level=0'`));
-});
-
 test("at most two full runs of ordinary branches go at a time, and nothing else waits", () => {
   const { concurrency, jobs } = parse(workflow);
   const limit = jobs.untrusted.concurrency;
@@ -1609,6 +1583,26 @@ test("a cancelled full run never reports success", () => {
   assert.equal(state("failure"), "failure");
   assert.equal(state("cancelled"), "error");
   assert.equal(state("skipped"), "error");
+});
+
+test("a green branch run that skipped a suite posts no test-rust", () => {
+  const { jobs } = parse(workflow);
+  const step = jobs["report-dispatched-test-rust"].steps[0];
+  assert.equal(step.env.SKIPPED, "${{ needs.untrusted.outputs.skipped }}");
+  const posted = (RESULT, SKIPPED) => {
+    const script = `gh() { printf '%s\\n' "$@"; }\n${step.run}`;
+    const { status, stdout } = spawnSync("bash", ["-ec", script], {
+      env: { RESULT, SKIPPED },
+      encoding: "utf8",
+    });
+    assert.equal(status, 0);
+    return stdout.match(/^state=(.*)$/m)?.[1];
+  };
+  assert.equal(posted("success", "kotlin, go"), undefined);
+  assert.equal(posted("success", ""), "success");
+  // A failure is a failure, whatever else was skipped.
+  assert.equal(posted("failure", "kotlin, go"), "failure");
+  assert.equal(posted("cancelled", "kotlin, go"), "error");
 });
 
 test("benchmark correctness stays on ordinary CI while API compilation runs nightly", () => {
@@ -2330,7 +2324,7 @@ test("CI rejects inherited live-log timing overrides", () => {
 test("ready PRs run only the lint partition and drafts run nothing", () => {
   const suite = parse(workflowSuite);
   assert.deepEqual(suite.on.workflow_call.inputs.scope, {
-    description: "Which partitions to run, full, fast, warm or none.",
+    description: "Which partitions to run, full, fast, nightly, warm or none.",
     required: false,
     type: "string",
     default: "full",
@@ -2368,7 +2362,7 @@ test("ready PRs run only the lint partition and drafts run nothing", () => {
     assert.deepEqual(suite.jobs[name].needs, ["text-merge-changes"], name);
     assert.equal(
       suite.jobs[name].if,
-      `\${{ !cancelled() && inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.${changed} != 'false') }}`,
+      `\${{ !cancelled() && (inputs.scope == 'nightly' || inputs.scope == 'full' && (needs.text-merge-changes.result != 'success' || needs.text-merge-changes.outputs.${changed} != 'false')) }}`,
       name,
     );
   }

@@ -38,7 +38,7 @@ test("a change runs the nightly suites whose own code it touches", () => {
     assert.deepEqual(suitesFor(["README.md", file]), suites, file);
 });
 
-test("only merge groups and main pushes skip a nightly suite", () => {
+test("only merge groups, main pushes and branch dispatches skip a nightly suite", () => {
   const unchanged = () => ["README.md"];
   assert.deepEqual(decide(group, unchanged), []);
   const before = "a".repeat(40);
@@ -49,11 +49,21 @@ test("only merge groups and main pushes skip a nightly suite", () => {
     [],
   );
   assert.equal(base, before, "main is compared with what it was before the push");
+  const branch = { event: "workflow_dispatch", ref: "refs/heads/feature/main" };
+  assert.deepEqual(
+    decide(branch, (from) => ((base = from), ["packages/jazz-go/client.go"])),
+    ["go"],
+  );
+  assert.equal(base, undefined, "a branch is compared with its merge base with main");
   for (const run of [
     { event: "push", ref: "refs/heads/release" },
     { event: "pull_request", ref: "refs/pull/1/merge" },
     { event: "workflow_dispatch", ref: "refs/heads/changeset-release/release" },
     { event: "workflow_dispatch", ref: "refs/heads/main" },
+    { event: "workflow_dispatch", ref: "refs/heads/release" },
+    { event: "workflow_dispatch", ref: "refs/heads/merge-group/7" },
+    { event: "workflow_dispatch", ref: "refs/tags/v2.0.0" },
+    { ...branch, all: true },
     { event: "schedule", ref: "refs/heads/main" },
     {},
   ])
@@ -70,6 +80,55 @@ test("a detection that fails runs every nightly suite", () => {
       decide({ event: "push", ref: "refs/heads/main", before }, () => []),
       all,
     );
+});
+
+test("the nightly runs what merge groups can skip, or everything on an untested tree", () => {
+  const nightly = workflow("nightly-tests.yml").jobs;
+  const { scope } = nightly["ci-suite"].with;
+  assert.equal(
+    scope,
+    "${{ needs.already-passed.outputs.covered == 'true' && 'nightly' || 'full' }}",
+  );
+  const coverage = nightly["already-passed"].steps.find(({ id }) => id === "coverage");
+  assert.match(
+    coverage.run,
+    /^if group="\$\(dev\/ci\/main-push-coverage\.sh "\$\{SHA\}"\)"; then\n/,
+  );
+
+  // The operators mean the same in JavaScript, so this runs the real conditions.
+  const { jobs } = workflow("ci-suite.yml");
+  const runs = (scope, answer) => {
+    const needs = {
+      changes: answer
+        ? { result: "success", outputs: new Proxy({}, { get: () => answer }) }
+        : { result: "skipped", outputs: {} },
+    };
+    return Object.keys(jobs)
+      .filter((name) => {
+        const condition = jobs[name].if
+          .replace(/^\$\{\{|\}\}$/g, "")
+          .replaceAll("needs.text-merge-changes", "needs.changes")
+          .replace(/outputs\.([a-z-]+)/g, 'outputs["$1"]');
+        return new Function("inputs", "needs", "cancelled", "always", `return (${condition});`)(
+          { scope },
+          needs,
+          () => false,
+          () => true,
+        );
+      })
+      .sort();
+  };
+  // Skippable is what a full run leaves out when nothing changed.
+  const full = runs("full", "true");
+  const unchanged = runs("full", "false");
+  const skippable = full.filter((name) => !unchanged.includes(name));
+  // These two are decided by text-merge-changed.mjs and are not nightly suites.
+  const corpus = ["test-text-merge-corpus-macos", "test-text-merge-corpus-windows"];
+  assert.equal(skippable.length, 11);
+  assert.deepEqual(
+    runs("nightly"),
+    skippable.filter((name) => !corpus.includes(name)),
+  );
 });
 
 test("the suite's detection job hands on every nightly suite's answer", () => {
