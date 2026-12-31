@@ -88,6 +88,14 @@ HTTP 408, 425, 429, 500, 502, 503, and 504 responses before authenticated wire
 admission are likewise retryable; other statuses, including authorization
 denials and unsupported server capabilities, remain terminal.
 
+A device account proves itself to the relay with its own token (`jwt`), at
+begin and at each refresh. Once its composite key is published, `jwt` is a
+composite token, which is checked against that published key; the relay has no
+registry to find it in, so the session also sends the token's Ed25519 twin as
+`author_token` (native relay ABI 9). The relay verifies the twin against the
+claimed account and requires `jwt` to name the same principal. The socket
+presents `jwt`, which the core verifies.
+
 A disallowed remote plaintext endpoint returns
 `JAZZ_NATIVE_RELAY_REMOTE_PLAINTEXT_ENDPOINT`. React Native maps that status to
 a fixed diagnostic with the stable `error.code` `remote_plaintext_endpoint`: it

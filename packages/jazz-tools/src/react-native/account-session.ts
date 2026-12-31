@@ -2,6 +2,7 @@ import { getTrustedReservedSession } from "../runtime/db-internal-session.js";
 import { resolveClientInternalSessionSync } from "../runtime/client-session.js";
 import type { DbConfig } from "../runtime/db.js";
 import { clientScope } from "../runtime/client-scope.js";
+import { authorTokenFor } from "../runtime/local-first-sign-in.js";
 import type { Session } from "../runtime/context.js";
 import { assertAccountConfig } from "../accounts/config-capability.js";
 import type { NativeForegroundFactory } from "./native-foreground-db.js";
@@ -31,7 +32,7 @@ export function beginNativeAccountSession(
   // the app's backend presents the app's bearer, which the backend reads.
   const credential = config.cookieSession
     ? { bearer: requireBearer(bearer) }
-    : { jwt: config.jwtToken };
+    : deviceAccountCredential(config.jwtToken);
   const deviceAccountSecret =
     encrypted &&
     !config.cookieSession &&
@@ -61,6 +62,20 @@ export function beginNativeAccountSession(
       server_url: config.serverUrl ?? null,
     }),
   );
+}
+
+/**
+ * What a device account proves itself to the native relay with, at begin and
+ * at each renewal: `jwt` is what its socket presents. When that is a composite
+ * token, its Ed25519 twin goes along as the proof the relay itself checks: it
+ * has no registry to find the account's published key in.
+ */
+export function deviceAccountCredential(jwt: string | undefined): {
+  jwt: string | undefined;
+  author_token?: string;
+} {
+  const authorToken = jwt === undefined ? undefined : authorTokenFor(jwt);
+  return authorToken === jwt ? { jwt } : { jwt, author_token: authorToken };
 }
 
 /** Schema attachment consumes the one-shot setup on success or failure. */

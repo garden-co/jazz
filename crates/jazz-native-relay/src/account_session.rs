@@ -37,6 +37,12 @@ struct AccountSessionRequest {
     /// its socket presents.
     #[serde(default)]
     jwt: Option<String>,
+    /// The Ed25519 twin of a composite `jwt`, which proves the account here
+    /// instead: a composite token is checked against its account's published
+    /// key, and this runtime has no registry to find one in. The socket still
+    /// presents `jwt`, which the core checks.
+    #[serde(default)]
+    author_token: Option<String>,
     /// Optional self-recovery secret, sent only with a matching device proof.
     #[serde(default, deserialize_with = "account_secret", skip_serializing)]
     device_account_secret: Option<DeviceAccountSecret>,
@@ -72,7 +78,8 @@ impl AccountSessionRequest {
     }
 }
 
-/// Verify a device account's token for `app_id` (its audience), with its
+/// Verify the token that proves a device account to this runtime (its
+/// `author_token`, else its `jwt`) for `app_id` (its audience), with its
 /// account founded under `founding` where given (else `app_id`).
 fn verify_founded_author(
     jwt: &str,
@@ -113,6 +120,9 @@ fn account_secret<'de, D: serde::Deserializer<'de>>(
 struct AccountSessionRefresh {
     #[serde(default)]
     jwt: Option<String>,
+    /// As in [`AccountSessionRequest`].
+    #[serde(default)]
+    author_token: Option<String>,
     #[serde(default)]
     bearer: Option<String>,
     claims: BTreeMap<String, serde_json::Value>,
@@ -197,8 +207,9 @@ impl AccountSessionRequest {
         }
         // Exactly one credential, of the account's kind: a core admits no
         // other token, and an app's backend reads only its own bearer.
-        let (author, bearer, backend_session) = match (local_first, self.jwt, self.bearer) {
-            (true, Some(jwt), None) => {
+        let credential = (local_first, self.jwt, self.author_token, self.bearer);
+        let (author, bearer, backend_session) = match credential {
+            (true, Some(jwt), author_token, None) => {
                 let projected = jazz::tools::unverified_jwt_scope_subject(&jwt)
                     .ok_or(JazzNativeRelayStatus::LifecycleFailure)?;
                 if projected != (self.issuer.clone(), self.subject.clone()) {
@@ -210,11 +221,15 @@ impl AccountSessionRequest {
                     self.subject.clone(),
                 ])
                 .map_err(|_| JazzNativeRelayStatus::LifecycleFailure)?;
-                let author =
-                    verify_founded_author(&jwt, &self.app_id, founded.as_deref(), &claimed)?;
+                let author = verify_founded_author(
+                    author_token.as_deref().unwrap_or(&jwt),
+                    &self.app_id,
+                    founded.as_deref(),
+                    &claimed,
+                )?;
                 (author, jwt, None)
             }
-            (false, None, Some(bearer)) if !bearer.is_empty() => {
+            (false, None, None, Some(bearer)) if !bearer.is_empty() => {
                 // Signed in through the app's backend: it decides who the
                 // bearer is and vouches for the session the socket states.
                 // This projection cannot admit a forged remote write.
@@ -432,11 +447,17 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_refresh_account_session(
         };
         let local_first =
             author.principal_parts().0 == jazz::tools::identity::DEVICE_ACCOUNT_ISSUER;
-        let token = match (local_first, &refresh.jwt, &refresh.bearer) {
-            (true, Some(jwt), None) => {
+        let credential = (
+            local_first,
+            &refresh.jwt,
+            &refresh.author_token,
+            &refresh.bearer,
+        );
+        let token = match credential {
+            (true, Some(jwt), author_token, None) => {
                 if jazz::tools::unverified_jwt_scope_subject(jwt) != Some(author.principal_parts())
                     || verify_founded_author(
-                        jwt,
+                        author_token.as_deref().unwrap_or(jwt),
                         &owner.app_id,
                         owner.founding.as_deref(),
                         author.canonical(),
@@ -449,7 +470,7 @@ pub unsafe extern "C" fn jazz_native_relay_host_lease_refresh_account_session(
             }
             // The app's backend decides who a new bearer is: a different
             // user is refused there, against the session the socket states.
-            (false, None, Some(bearer)) if !bearer.is_empty() => bearer.as_str(),
+            (false, None, None, Some(bearer)) if !bearer.is_empty() => bearer.as_str(),
             _ => return Err(JazzNativeRelayStatus::LifecycleFailure),
         };
         let claims = advisory_claims(author, refresh.claims)?;
@@ -569,6 +590,7 @@ mod tests {
             issuer: "https://issuer.example".into(),
             subject: subject.into(),
             jwt: None,
+            author_token: None,
             device_account_secret: None,
             // The app's own bearer for its backend: opaque to the relay.
             bearer: Some(format!("x.app-session-{subject}")),
@@ -1205,6 +1227,7 @@ mod tests {
             issuer: issuer.clone(),
             subject: subject.clone(),
             jwt: Some(jwt.clone()),
+            author_token: None,
             device_account_secret: None,
             bearer: None,
             server_url: Some(SERVER.into()),
@@ -1552,6 +1575,144 @@ mod tests {
             jazz_native_relay_host_lease_free(first);
             jazz_native_relay_host_lease_free(other);
             jazz_native_relay_host_free(host);
+        }
+    }
+
+    /// A device account whose composite key is published signs in with a
+    /// composite token, which this runtime can't check (it has no registry to
+    /// find the key in): the token's Ed25519 twin proves the account, at
+    /// begin and at each renewal, while the socket presents the composite one.
+    #[test]
+    fn a_composite_token_is_admitted_with_its_ed25519_twin() {
+        use jazz::tools::identity::{
+            DEVICE_ACCOUNT_ISSUER, mint_jazz_composite_token_at, mint_jazz_self_signed_token_at,
+        };
+        const SERVER: &str = "https://app.example.com/jazz";
+        const APP: &str = "6f1c1a0e-2b4d-4f7a-9c3e-0d5b8a7e6f10";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let root = tempfile::tempdir().unwrap();
+        let root_bytes = root.path().to_str().unwrap().as_bytes();
+
+        // Scoped by its app id, and by its endpoint with the app id as founding.
+        for (scope, founding) in [(APP, None), (SERVER, Some(APP))] {
+            let scope_uuid = *jazz::tools::AppId::from_string(scope)
+                .unwrap_or_else(|_| jazz::tools::AppId::from_name(scope))
+                .uuid();
+            let classical = |seed: u8, audience: &str| {
+                mint_jazz_self_signed_token_at(
+                    &[seed; 32],
+                    DEVICE_ACCOUNT_ISSUER,
+                    audience,
+                    3600,
+                    now,
+                )
+                .unwrap()
+            };
+            let ed25519 = classical(9, scope);
+            let composite = mint_jazz_composite_token_at(&[9; 32], scope, 3600, now).unwrap();
+            let another = mint_jazz_composite_token_at(&[8; 32], scope, 3600, now).unwrap();
+            let renewed = mint_jazz_composite_token_at(&[9; 32], scope, 3600, now + 1).unwrap();
+            let (issuer, subject) = jazz::tools::unverified_jwt_scope_subject(&composite).unwrap();
+            let account = jazz::account_registry::device_account_id(APP.parse().unwrap(), &subject);
+            // Neither another account's proof nor one for another app will do.
+            let refused = [
+                None,
+                Some(classical(8, scope)),
+                Some(classical(9, "https://other.example.com")),
+                Some(composite.clone()),
+            ];
+
+            let host = jazz_native_relay_host_new();
+            // The host and lease are owned here until their frees below.
+            unsafe {
+                let lease = jazz_native_relay_host_retain(host, 1);
+                let begin = |jwt: &str, author_token: Option<&str>| {
+                    let mut request = serde_json::json!({
+                        "registry": format!("{SERVER}/apps/{scope_uuid}/accounts"),
+                        "app_id": scope,
+                        "env": "dev",
+                        "account_id": account.0.to_string(),
+                        "issuer": issuer,
+                        "subject": subject,
+                        "jwt": jwt,
+                        "server_url": SERVER,
+                        "claims": {},
+                    });
+                    if let Some(founding) = founding {
+                        request["founding"] = founding.into();
+                    }
+                    if let Some(author_token) = author_token {
+                        request["author_token"] = author_token.into();
+                    }
+                    let request = serde_json::to_vec(&request).unwrap();
+                    let mut out = JazzNativeRelayBytes::EMPTY;
+                    let status = jazz_native_relay_host_lease_begin_account_session_json(
+                        lease,
+                        request.as_ptr(),
+                        request.len(),
+                        root_bytes.as_ptr(),
+                        root_bytes.len(),
+                        &mut out,
+                    );
+                    let capability = (status == JazzNativeRelayStatus::Ok).then(|| {
+                        <[u8; 32]>::try_from(std::slice::from_raw_parts(out.data, out.len)).unwrap()
+                    });
+                    jazz_native_relay_bytes_free(&mut out);
+                    capability.ok_or(status)
+                };
+                for proof in &refused {
+                    assert_eq!(
+                        begin(&composite, proof.as_deref()),
+                        Err(JazzNativeRelayStatus::LifecycleFailure)
+                    );
+                }
+                assert_eq!(
+                    begin(&another, Some(&ed25519)),
+                    Err(JazzNativeRelayStatus::LifecycleFailure),
+                    "both tokens name the same account"
+                );
+                let capability = begin(&composite, Some(&ed25519)).unwrap();
+                let presented = || {
+                    let host = (*lease).lock().unwrap();
+                    let pending = host.pending_private_sessions.values().next().unwrap();
+                    pending.socket.as_ref().unwrap().bearer.clone()
+                };
+                assert_eq!(presented(), composite, "the core gets the composite token");
+
+                let refresh = |jwt: &str, author_token: Option<&str>| {
+                    let mut request = serde_json::json!({ "jwt": jwt, "claims": {} });
+                    if let Some(author_token) = author_token {
+                        request["author_token"] = author_token.into();
+                    }
+                    let request = serde_json::to_vec(&request).unwrap();
+                    jazz_native_relay_host_lease_refresh_account_session(
+                        lease,
+                        capability.as_ptr(),
+                        capability.len(),
+                        request.as_ptr(),
+                        request.len(),
+                    )
+                };
+                for proof in &refused {
+                    assert_eq!(
+                        refresh(&renewed, proof.as_deref()),
+                        JazzNativeRelayStatus::LifecycleFailure
+                    );
+                }
+                assert_eq!(
+                    refresh(&another, Some(&ed25519)),
+                    JazzNativeRelayStatus::LifecycleFailure
+                );
+                assert_eq!(presented(), composite, "a refused renewal changes nothing");
+                assert_eq!(refresh(&renewed, Some(&ed25519)), JazzNativeRelayStatus::Ok);
+                assert_eq!(presented(), renewed);
+
+                jazz_native_relay_host_lease_free(lease);
+                jazz_native_relay_host_free(host);
+            }
         }
     }
 }

@@ -532,7 +532,7 @@ it("a native build from another Jazz version fails with a typed error naming bot
     name: "NativeRelayAbiMismatchError",
     code: "native-relay-abi-mismatch",
     nativeAbi: 6,
-    javascriptAbi: { minimum: 8, maximum: 8 },
+    javascriptAbi: { minimum: 9, maximum: 9 },
   });
   mocks.install.mockImplementation(() => {
     throw mismatch;
@@ -545,9 +545,9 @@ it("a native build from another Jazz version fails with a typed error naming bot
   await expect(opening).rejects.toMatchObject({
     code: "native-relay-version-mismatch",
     nativeAbi: 6,
-    javascriptAbi: { minimum: 8, maximum: 8 },
+    javascriptAbi: { minimum: 9, maximum: 9 },
     cause: mismatch,
-    message: expect.stringMatching(/speaks ABI 6, and this jazz-tools needs ABI 8\.\.=8/),
+    message: expect.stringMatching(/speaks ABI 6, and this jazz-tools needs ABI 9\.\.=9/),
   });
   mocks.install.mockReset();
 });
