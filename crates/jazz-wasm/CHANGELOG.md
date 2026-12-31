@@ -1,5 +1,7 @@
 # jazz-wasm
 
+## 2.0.0-beta.12
+
 ## 2.0.0-beta.11
 
 ### Minor Changes
