@@ -15,6 +15,11 @@ const ENCRYPTION_STAGE_TAG: u32 = 24;
 const CURRENT_HIDDEN_TAG: u32 = 25;
 const HELD_UPLOADS_TAG: u32 = 28;
 const SETTLE_UPLOAD_TAG: u32 = 29;
+/// Appended after the highest tag main reads, each written and read at its
+/// own tag here.
+const CHUNKS_STORED_TAG: u32 = 30;
+const HELD_CHUNKS_TAG: u32 = 31;
+const HELD_TAG: u32 = 32;
 // No admissible message can hold this many images, even if each took one byte.
 const VERSIONED_ROWS: usize = u32::MAX as usize;
 const ROWS_V1: u8 = 1;
@@ -84,6 +89,37 @@ impl Serialize for ForPeer<'_> {
                 "SettleUpload",
                 settled,
             );
+        }
+        if !serializer.is_human_readable()
+            && let SyncMessage::ChunksStored { through } = self.message
+        {
+            return serializer.serialize_newtype_variant(
+                "SyncMessage",
+                CHUNKS_STORED_TAG,
+                "ChunksStored",
+                through,
+            );
+        }
+        if !serializer.is_human_readable() {
+            match self.message {
+                SyncMessage::HeldChunks { id, hashes } => {
+                    return serializer.serialize_newtype_variant(
+                        "SyncMessage",
+                        HELD_CHUNKS_TAG,
+                        "HeldChunks",
+                        &(id, hashes),
+                    );
+                }
+                SyncMessage::Held { id, held } => {
+                    return serializer.serialize_newtype_variant(
+                        "SyncMessage",
+                        HELD_TAG,
+                        "Held",
+                        &(id, held),
+                    );
+                }
+                _ => {}
+            }
         }
         let SyncMessage::Rows {
             images,
@@ -170,6 +206,15 @@ impl<'de> Visitor<'de> for MessageVisitor {
             CURRENT_HIDDEN_TAG => body.newtype_variant().map(SyncMessage::CurrentHidden),
             HELD_UPLOADS_TAG => body.newtype_variant().map(SyncMessage::HeldUploads),
             SETTLE_UPLOAD_TAG => body.newtype_variant().map(SyncMessage::SettleUpload),
+            CHUNKS_STORED_TAG => body
+                .newtype_variant()
+                .map(|through| SyncMessage::ChunksStored { through }),
+            HELD_CHUNKS_TAG => body
+                .newtype_variant::<(u64, Vec<[u8; 32]>)>()
+                .map(|(id, hashes)| SyncMessage::HeldChunks { id, hashes }),
+            HELD_TAG => body
+                .newtype_variant::<(u64, Vec<u8>)>()
+                .map(|(id, held)| SyncMessage::Held { id, held }),
             _ => SyncMessage::deserialize(EnumAccessDeserializer::new(MessageTag { tag, body })),
         }
     }

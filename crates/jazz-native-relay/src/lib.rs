@@ -596,6 +596,23 @@ pub enum ForegroundDbCommandRequest {
         descriptors_json: String,
         options_json: String,
     },
+    /// The foreground's uploads of large values under way, and the few that
+    /// finished last (SPEC 19.12), answered with
+    /// [`ForegroundDbCommandResponse::Transfers`]. Append-only: an older
+    /// native build answers it with an error, and the host reports none.
+    Transfers,
+    /// The uploads whose progress changed since the last drain, answered
+    /// with [`ForegroundDbCommandResponse::Transfers`]. The first drain
+    /// starts watching, and answers every upload under way. Append-only.
+    DrainTransfers,
+    /// How much of a large value the device holds, in the scope's
+    /// persistent store (SPEC 19.12),
+    /// answered with [`ForegroundDbCommandResponse::Progress`]. Append-only.
+    DownloadProgress {
+        table: String,
+        row_id: [u8; 16],
+        column: String,
+    },
 }
 
 /// One refusal of a scope's credential by its upstream. Every refusal gets a
@@ -858,6 +875,18 @@ pub enum ForegroundDbCommandResponse {
         answered_at: u64,
         rows: Vec<u8>,
         unreadable_json: String,
+    },
+    /// Answer to [`ForegroundDbCommandRequest::Transfers`] and
+    /// [`ForegroundDbCommandRequest::DrainTransfers`]: a JSON array of
+    /// `{ direction: "upload", txId, totalBytes, doneBytes, state }` (builds
+    /// before downloads were reported leave `direction` out).
+    Transfers {
+        transfers_json: String,
+    },
+    /// Answer to [`ForegroundDbCommandRequest::DownloadProgress`]:
+    /// `{ totalBytes, doneBytes, state }`, or `null` for a value held inline.
+    Progress {
+        progress_json: String,
     },
 }
 

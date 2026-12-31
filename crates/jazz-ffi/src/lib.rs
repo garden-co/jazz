@@ -22,7 +22,7 @@ mod relational;
 mod session;
 mod store;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub use error::JazzError;
 pub use store::{PrivateStore, PrivateStoreError, ScopeDocument, StoredDocument};
@@ -218,6 +218,47 @@ impl JazzHandle {
         self.core().surface(self.core().sync_status())
     }
 
+    /// Every upload of large values under way, and the few that finished
+    /// last, then the watched downloads (`watch_download`), as JSON:
+    /// `[{"direction": "upload", "transaction", "totalBytes", "doneBytes",
+    /// "state"}, {"direction": "download", "table", "id", "column", ...}]`,
+    /// state `"staging"`, `"waiting"`, `"transferring"`, `"done"` or
+    /// `"failed"`.
+    pub fn transfers(&self) -> Result<String> {
+        self.core().surface(self.core().transfers())
+    }
+
+    /// How far the upload of one write's large values (`transaction`, as an
+    /// `Upload` or `transfers` names it) has got, as JSON:
+    /// `{"totalBytes", "doneBytes", "state"}`, or `null` for a write without
+    /// large values, or one finished long enough ago to be forgotten.
+    pub fn transfer_progress(&self, transaction: String) -> Result<String> {
+        self.core()
+            .surface(self.core().transfer_progress(&transaction))
+    }
+
+    /// How much of the large value in `column` of row `id` this client
+    /// holds, as JSON: `{"totalBytes", "doneBytes", "state"}`, or `null`
+    /// for a value held inline.
+    pub fn download_progress(&self, table: String, id: String, column: String) -> Result<String> {
+        self.core()
+            .surface(self.core().download_progress(&table, &id, &column))
+    }
+
+    /// Watches the download of the large value in `column` of row `id`:
+    /// its progress reaches `watch_transfers` listeners as chunks land, and
+    /// `transfers` lists it, until `unwatch_download`. Returns the watch's
+    /// id, or `None` for a value held inline. Watching fetches nothing.
+    pub fn watch_download(&self, table: String, id: String, column: String) -> Result<Option<u64>> {
+        self.core()
+            .surface(self.core().watch_download(&table, &id, &column))
+    }
+
+    /// Stops a `watch_download` watch; an unknown id does nothing.
+    pub fn unwatch_download(&self, watch: u64) {
+        self.core().unwatch_download(watch);
+    }
+
     /// Asks the token provider for a fresh token (reason `refresh`).
     pub fn refresh(&self) -> Result<()> {
         self.core().surface(self.core().refresh())
@@ -245,6 +286,13 @@ impl JazzHandle {
     /// Calls `listener` with each sync status, the current one first.
     pub fn watch_sync(&self, listener: Arc<dyn StateListener>) -> Result<Arc<Watch>> {
         self.watch("sync", listener)
+    }
+
+    /// Calls `listener` with the transfers whose progress changed, as
+    /// `transfers` lists them: each change of state at once, progress
+    /// within a state at most every 100 ms.
+    pub fn watch_transfers(&self, listener: Arc<dyn StateListener>) -> Result<Arc<Watch>> {
+        self.watch("transfers", listener)
     }
 
     /// Not part of the documented surface (the backend publish mode); `None`
@@ -484,6 +532,7 @@ impl JazzHandle {
             handle: self,
             upload,
             open: std::sync::atomic::AtomicBool::new(true),
+            transaction: Mutex::new(None),
         }))
     }
 
@@ -1036,6 +1085,8 @@ pub struct Upload {
     upload: u64,
     /// Not yet finished or aborted: dropped, it aborts.
     open: std::sync::atomic::AtomicBool,
+    /// Once finished: the transaction its value uploads under.
+    transaction: Mutex<Option<String>>,
 }
 
 impl Drop for Upload {
@@ -1054,14 +1105,26 @@ impl Upload {
             .surface(self.handle.core().upload_push(self.upload, bytes))
     }
 
-    /// Commits the row with its value; returns the row.
+    /// Commits the row with its value; returns the row. Then
+    /// [`Upload::transaction`] names the write, for its progress.
     pub fn finish(&self) -> Result<String> {
         self.open.store(false, std::sync::atomic::Ordering::Release);
-        self.handle.core().surface(
+        let (row, transaction) = self.handle.core().surface(
             self.handle
                 .core()
                 .upload_finish(self.upload, &Default::default()),
-        )
+        )?;
+        *self.transaction.lock().unwrap_or_else(|e| e.into_inner()) = transaction;
+        Ok(row)
+    }
+
+    /// Once finished, the transaction the value uploads under: pass it to
+    /// `JazzHandle.transfer_progress`, or find it in `transfers`.
+    pub fn transaction(&self) -> Option<String> {
+        self.transaction
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn abort(&self) -> Result<()> {

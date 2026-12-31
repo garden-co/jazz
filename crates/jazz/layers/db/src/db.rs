@@ -122,12 +122,13 @@ use row_history::row_erased;
 pub use row_history::{HistoryTruncation, RowErasure};
 pub use sync::{
     AccessProof, Acting, AskedUpload, BuiltOn, CatalogueCell, CatalogueSchema, CatalogueUpdate,
-    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, FirstLoad, FrameJoiner,
-    HeldUploads, HiddenCurrent, Image, MAX_SEQ, MergeAnnotation, Outcome, PinnedRead, Pos,
-    ReadSpan, RejectedTransaction, RelationSnapshot, RemoteLinkHint, SerializedReadResult,
-    SettledUpload, Since, SubscriberId, SyncMessage, Transport, TransportError, TxName,
-    UnreadableRow, UploadRefusal, UploadStatus, UploadVerdict, Upstream, WireBase, WireChunk,
-    WireChunkRef, WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget, WireTransport,
+    CatalogueVersion, Cell as SyncCell, CellDelta, CorpusReader, DownloadWatch, FirstLoad,
+    FrameJoiner, HeldUploads, HiddenCurrent, Image, MAX_SEQ, MergeAnnotation, Outcome, PinnedRead,
+    Pos, ReadSpan, RejectedTransaction, RelationSnapshot, RemoteLinkHint, SerializedReadResult,
+    SettledUpload, Since, SubscriberId, SyncMessage, Transfer, TransferOf, TransferProgress,
+    TransferState, TransferSubscription, Transport, TransportError, TxName, UnreadableRow,
+    UploadRefusal, UploadStatus, UploadVerdict, Upstream, WireBase, WireChunk, WireChunkRef,
+    WireDelta, WireError, WireKind, WireOp, WirePull, WireTarget, WireTransport,
     WireTransportAdapter, WireWrite, decode_message, duplex, encode_frames, encode_frames_for_peer,
     validate_frame_batch_for_corpus,
 };
@@ -2625,6 +2626,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 operation: futures::lock::Mutex::new(()),
                 staging_policy: Cell::default(),
                 base_wait: Cell::new(sync::BASE_WAIT),
+                transfer_listeners: sync::TransferListeners::default(),
+                downloads: RefCell::default(),
+                resumable_grants: RefCell::default(),
                 unit_inserts: RefCell::default(),
                 account_registry: RefCell::default(),
                 #[cfg(feature = "e2ee-client")]
@@ -3594,6 +3598,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
         }
         chunks.landed(wanted);
+        self.inner.downloads.borrow_mut().landed += 1;
         self.inner.without_overlay().retry_awaiting().await;
     }
 
@@ -13518,6 +13523,16 @@ struct Store<
     staging_policy: Cell<LargeValueStagingPolicy>,
     /// See [`sync::BASE_WAIT`].
     base_wait: Cell<std::time::Duration>,
+    /// Callbacks told of uploads' progress ([`Db::subscribe_transfers`]),
+    /// by id, and the next id.
+    pub(crate) transfer_listeners: sync::TransferListeners,
+    /// The values whose downloads are watched ([`Db::watch_download`]).
+    pub(crate) downloads: RefCell<sync::Downloads>,
+    /// Per receipt author: when its resumable-age window started (ms)
+    /// and the node bytes granted that age in it
+    /// ([`LargeValueStagingPolicy::resumable_quota_bytes`]). In memory: a
+    /// restart starts every window afresh.
+    pub(crate) resumable_grants: RefCell<HashMap<Vec<u8>, (i64, u64)>>,
     /// Dropped uploads queue cleanup without recursively borrowing the owner.
     upload_cleanup: Rc<RefCell<Vec<[u8; 32]>>>,
     /// `conn.total_changes()` after the last large-value reclaim pass that

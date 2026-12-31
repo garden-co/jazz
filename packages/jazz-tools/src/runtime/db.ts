@@ -62,7 +62,13 @@ import {
   WriteWaitTimeoutError,
 } from "./client.js";
 import { assertBacklogRows } from "./backlog-rows.js";
-import { samePendingUploadRows, sameSyncStatus, type SyncStatus } from "./sync-status.js";
+import {
+  samePendingUploadRows,
+  sameSyncStatus,
+  type SyncStatus,
+  type Transfer,
+  type TransferProgress,
+} from "./sync-status.js";
 import type { TextAnchors } from "./text-anchors.js";
 import {
   type BrowserForegroundNodeLease,
@@ -3946,6 +3952,60 @@ export class Db {
     }
     this.syncStatusSnapshot = next;
     return next;
+  }
+
+  /**
+   * This Db's transfers of large values (files, long text): `list()` gives
+   * every upload under way and the few that finished last, then the
+   * downloads followed with {@link onDownloadProgress}, and
+   * `subscribe(listener)` calls `listener` with those whose progress changed
+   * (each change of state at once, progress at most every 100 ms), for an
+   * app-wide "syncing 3 files" indicator. Each has a `direction`, `"upload"`
+   * or `"download"`. Follow one write with its handle's `onProgress`.
+   *
+   * ```ts
+   * const stop = db.transfers.subscribe(() => {
+   *   const active = db.transfers.list().filter((t) => t.state !== "done");
+   *   setSyncing(active.length);
+   * });
+   * ```
+   */
+  get transfers(): {
+    list(): Transfer[];
+    subscribe(listener: (transfers: Transfer[]) => void): () => void;
+  } {
+    return {
+      list: () => this.getCurrentClient()?.transfers() ?? [],
+      subscribe: (listener) =>
+        this.getCurrentClient()?.subscribeTransfers(listener) ?? (() => undefined),
+    };
+  }
+
+  /**
+   * Follow the download of the large value in `column` of row `id`:
+   * `listener` hears how much of it this device holds, where it starts at
+   * once, then as its chunks land (each change of state at once, progress
+   * at most every 100 ms), until the returned stop is called. While
+   * followed, it is also in `db.transfers`. Nothing is heard for a value
+   * held inline. Following fetches nothing: reading the value (or keeping
+   * it offline) does.
+   *
+   * ```ts
+   * const stop = db.onDownloadProgress(app.files, file.id, "data", (p) => {
+   *   setPercent(p.totalBytes ? (100 * p.doneBytes) / p.totalBytes : 100);
+   * });
+   * ```
+   */
+  onDownloadProgress<T, Init>(
+    table: TableProxy<T, Init>,
+    id: string,
+    column: string,
+    listener: (progress: TransferProgress) => void,
+  ): () => void {
+    return (
+      this.getCurrentClient()?.onDownloadProgress(table._table, id, column, listener) ??
+      (() => undefined)
+    );
   }
 
   /**

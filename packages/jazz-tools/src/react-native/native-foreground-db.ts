@@ -1,7 +1,13 @@
 import type * as Relay from "jazz-rn/relay";
 import type { MutationErrorEvent } from "../runtime/client.js";
 import { UnsupportedSnapshotError } from "../runtime/snapshot-ref.js";
-import { NO_UPLOADS, uploadStatusFromCount, type UploadStatus } from "../runtime/sync-status.js";
+import {
+  NO_UPLOADS,
+  uploadStatusFromCount,
+  type Transfer,
+  type TransferProgress,
+  type UploadStatus,
+} from "../runtime/sync-status.js";
 import { formatUuid } from "../runtime/hex.js";
 import { REACT_NATIVE_UNSUPPORTED_ERROR } from "./errors.js";
 import { runtimeClosedError } from "../runtime/native-runtime/native-error-code.js";
@@ -79,6 +85,15 @@ export class NativeForegroundDb {
   private pendingUploadCountUnsupported = false;
   private uploadStatusUnsupported = false;
   private pendingUploadRowsUnsupported = false;
+  /** A native build without the (append-only) transfer commands. */
+  private transfersUnsupported = false;
+  private readonly transferListeners = new Map<number, (transfers: Transfer[]) => void>();
+  /** The values whose downloads are watched ({@link watchDownload}), by key. */
+  private readonly watchedDownloads = new Map<string, WatchedDownload>();
+  /** Each watch's value key, by watch id. */
+  private readonly downloadWatches = new Map<number, string>();
+  private nextDownloadWatch = 0;
+  private nextTransferListener = 0;
   /**
    * A tick failure met while an encryption call waited. The call is not its
    * owner, so the next `tick()` (the core's own driver) throws it, or the
@@ -256,6 +271,8 @@ export class NativeForegroundDb {
 
   private driveTick(): void {
     this.runtime.tick();
+    if (this.transferListeners.size > 0) this.drainTransfers();
+    if (this.watchedDownloads.size > 0) this.countDownloads();
     if (!this.mutationErrorCallback && !this.authRejectedCallback && !this.upstreamFailureCallback)
       return;
     // One call drains everything a tick reports.
@@ -365,6 +382,153 @@ export class NativeForegroundDb {
       return uploadStatusFromCount(this.pendingUploadCount());
     }
     return JSON.parse(response.statusJson) as UploadStatus;
+  }
+
+  /**
+   * The answer to an append-only transfer command, or `undefined` from an
+   * older native build without it (which then is not asked again).
+   */
+  private transferAnswer(
+    command: ForegroundCommand,
+    type: "transfers" | "progress",
+  ): string | undefined {
+    if (this.closed || this.transfersUnsupported) return undefined;
+    let response: ForegroundResponse;
+    try {
+      response = this.execute(command);
+    } catch (error) {
+      // A native build, or a jazz-rn codec, from before the commands.
+      if (rejectsCommand(error) || isUnencodedCommand(error)) {
+        this.transfersUnsupported = true;
+        return undefined;
+      }
+      throw error;
+    }
+    if (response.type === "operationError") throw foregroundOperationError(response);
+    if (response.type === "transfers" && type === "transfers") return response.transfersJson;
+    if (response.type === "progress" && type === "progress") return response.progressJson;
+    this.transfersUnsupported = true;
+    return undefined;
+  }
+
+  /**
+   * Every upload of large values under way, and the few that finished last,
+   * then the watched downloads.
+   */
+  transfers(): Transfer[] {
+    const json = this.transferAnswer({ type: "transfers" }, "transfers");
+    const uploads = json === undefined ? [] : parseTransfers(json);
+    return [...uploads, ...[...this.watchedDownloads.values()].map(downloadTransfer)];
+  }
+
+  /** How far one write's upload has got; `null` without large values. */
+  transferProgress(txId: string): TransferProgress | null {
+    const transfer = this.transfers().find(
+      (candidate) => candidate.direction === "upload" && candidate.txId === txId,
+    );
+    if (!transfer) return null;
+    const { totalBytes, doneBytes, state } = transfer;
+    return { totalBytes, doneBytes, state };
+  }
+
+  /**
+   * Call `listener` with the uploads whose progress changed, after each
+   * tick that changed some; returns an id for {@link unsubscribeTransfers}.
+   */
+  subscribeTransfers(listener: (transfers: Transfer[]) => void): number {
+    const id = ++this.nextTransferListener;
+    this.transferListeners.set(id, listener);
+    return id;
+  }
+
+  unsubscribeTransfers(id: number): void {
+    this.transferListeners.delete(id);
+  }
+
+  private drainTransfers(): void {
+    const json = this.transferAnswer({ type: "drainTransfers" }, "transfers");
+    if (json === undefined) return;
+    this.tellTransferListeners(parseTransfers(json));
+  }
+
+  private tellTransferListeners(transfers: Transfer[]): void {
+    if (transfers.length === 0) return;
+    for (const listener of [...this.transferListeners.values()])
+      queueMicrotask(() => {
+        if (!this.closed) listener(transfers);
+      });
+  }
+
+  /**
+   * Watch the download of the value in `column` of row `rowId` (16 bytes):
+   * its progress joins {@link transfers} and the transfer listeners, where
+   * it starts at once, then counted again at most every 100 ms after a
+   * tick. Returns an id for {@link unwatchDownload}, or `null` for a value
+   * held inline (or an older native build).
+   */
+  watchDownload(table: string, rowId: Uint8Array, column: string): number | null {
+    const id = formatUuid(rowId);
+    const key = `${table}\u0000${id}\u0000${column}`;
+    let watched = this.watchedDownloads.get(key);
+    if (!watched) {
+      const progress = this.downloadProgress(table, rowId, column);
+      if (!progress) return null;
+      watched = { table, rowId, id, column, watchers: 0, progress, countedAt: Date.now() };
+      this.watchedDownloads.set(key, watched);
+    }
+    watched.watchers += 1;
+    const watch = ++this.nextDownloadWatch;
+    this.downloadWatches.set(watch, key);
+    this.tellTransferListeners([downloadTransfer(watched)]);
+    return watch;
+  }
+
+  unwatchDownload(watch: number): void {
+    const key = this.downloadWatches.get(watch);
+    if (key === undefined) return;
+    this.downloadWatches.delete(watch);
+    const watched = this.watchedDownloads.get(key);
+    if (watched && --watched.watchers === 0) this.watchedDownloads.delete(key);
+  }
+
+  /** Count the watched downloads again, at most every 100 ms each, and report what changed. */
+  private countDownloads(): void {
+    const now = Date.now();
+    const changed: Transfer[] = [];
+    for (const watched of this.watchedDownloads.values()) {
+      if (now - watched.countedAt < 100) continue;
+      watched.countedAt = now;
+      // A value gone, or now held inline, is done.
+      const progress = this.downloadProgress(watched.table, watched.rowId, watched.column) ?? {
+        totalBytes: watched.progress.totalBytes,
+        doneBytes: watched.progress.totalBytes,
+        state: "done" as const,
+      };
+      const last = watched.progress;
+      if (
+        progress.totalBytes === last.totalBytes &&
+        progress.doneBytes === last.doneBytes &&
+        progress.state === last.state
+      ) {
+        continue;
+      }
+      watched.progress = progress;
+      changed.push(downloadTransfer(watched));
+    }
+    this.tellTransferListeners(changed);
+  }
+
+  /**
+   * How much of the large value in `column` of row `rowId` (16 bytes) this
+   * device holds (in its scope's persistent store); `null` for a value held inline, or from an older
+   * native build.
+   */
+  downloadProgress(table: string, rowId: Uint8Array, column: string): TransferProgress | null {
+    const json = this.transferAnswer(
+      { type: "downloadProgress", table, rowId, column },
+      "progress",
+    );
+    return json === undefined ? null : (JSON.parse(json) as TransferProgress | null);
   }
 
   /**
@@ -1263,6 +1427,8 @@ type NativeForegroundWrite = {
   readonly rowId: Uint8Array;
   wait(tier: string, observeOnly?: boolean): Promise<void>;
   writeState(): unknown;
+  /** How far its upload of large values has got; `null` without them. */
+  progress(): TransferProgress | null;
   close(): boolean;
 };
 
@@ -1285,6 +1451,7 @@ function nativeWrite(
       if (closed) throw new Error("write state is unavailable");
       return db.writeState(txId);
     },
+    progress: () => db.transferProgress(id),
     close: () => {
       if (closed) return false;
       closed = true;
@@ -1392,3 +1559,30 @@ type PendingForegroundRows = {
   /** The position a read of the past was answered at; null for a read of the present. */
   answeredAt(): number | null;
 };
+
+interface WatchedDownload {
+  table: string;
+  rowId: Uint8Array;
+  id: string;
+  column: string;
+  watchers: number;
+  progress: TransferProgress;
+  countedAt: number;
+}
+
+function downloadTransfer(watched: WatchedDownload): Transfer {
+  return {
+    direction: "download",
+    table: watched.table,
+    id: watched.id,
+    column: watched.column,
+    ...watched.progress,
+  };
+}
+
+/** The native transfers; builds before downloads were reported leave `direction` out. */
+function parseTransfers(json: string): Transfer[] {
+  return (JSON.parse(json) as object[]).map(
+    (transfer) => ({ direction: "upload", ...transfer }) as Transfer,
+  );
+}

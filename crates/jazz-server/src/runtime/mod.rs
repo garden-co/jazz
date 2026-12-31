@@ -3170,6 +3170,7 @@ mod tests {
                     incoming_bytes_per_window: LARGE as u64,
                     window_ms: 60_000,
                     max_age_ms: 10 * 60 * 1_000,
+                    ..jazz::db::LargeValueStagingPolicy::default()
                 });
             let room = Arc::new(tokio::sync::Semaphore::new(usize::MAX >> 4));
             let (alice_out, mut alice_rx) = tokio_mpsc::unbounded_channel();
@@ -3318,6 +3319,7 @@ mod tests {
                     incoming_bytes_per_window: u64::MAX,
                     window_ms: 60_000,
                     max_age_ms: 10 * 60 * 1_000,
+                    ..jazz::db::LargeValueStagingPolicy::default()
                 });
             let mut answered = false;
             for _ in 0..12 {

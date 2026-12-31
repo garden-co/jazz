@@ -186,6 +186,34 @@ public class CAbiNative private constructor(
     }
     override fun sessionState(): String? = nullable(call("session"))
     override fun syncStatus(): String = call("syncStatus")
+    override fun transfers(): String = call("transfers")
+    override fun transferProgress(transaction: String): String? =
+        nullable(call("transferProgress", buildJsonObject { put("transaction", transaction) }))
+    override fun downloadProgress(table: String, id: String, column: String): String? =
+        nullable(
+            call(
+                "downloadProgress",
+                buildJsonObject {
+                    put("table", table)
+                    put("id", id)
+                    put("column", column)
+                },
+            ),
+        )
+    override fun watchDownload(table: String, id: String, column: String): Long? =
+        nullable(
+            call(
+                "watchDownload",
+                buildJsonObject {
+                    put("table", table)
+                    put("id", id)
+                    put("column", column)
+                },
+            ),
+        )?.toLong()
+    override fun unwatchDownload(watch: Long) {
+        call("unwatchDownload", buildJsonObject { put("watch", watch) })
+    }
     override fun refresh() {
         call("refresh")
     }
@@ -238,7 +266,13 @@ public class CAbiNative private constructor(
             override fun push(bytes: ByteArray) {
                 call("uploadPush", buildJsonObject { put("upload", upload); put("bytes", Base64.encode(bytes)) })
             }
-            override fun finish(): String = call("uploadFinish", buildJsonObject { put("upload", upload) })
+            private var transaction: String? = null
+            override fun finish(): String {
+                val finished = callJson("uploadFinish", buildJsonObject { put("upload", upload); put("handle", true) }) as JsonObject
+                transaction = (finished["transaction"] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.content
+                return finished["row"].toString()
+            }
+            override fun transaction(): String? = transaction
             override fun abort() {
                 call("uploadAbort", buildJsonObject { put("upload", upload) })
             }
@@ -327,6 +361,7 @@ public class CAbiNative private constructor(
         watchWith(if (sync) "sync" else "session", onChange)
 
     override fun watchMutationErrors(onError: (String) -> Unit): () -> Unit = watchWith("mutationErrors", onError)
+    override fun watchTransfers(onChange: (String) -> Unit): () -> Unit = watchWith("transfers", onChange)
 
     private fun watchWith(what: String, onChange: (String) -> Unit): () -> Unit {
         // A watch's last call is kind "error" with {"kind":"closed"}: as UniffiNative's

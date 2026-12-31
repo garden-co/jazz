@@ -100,6 +100,7 @@ fn expire_uploads_now(db: &Db) -> usize {
         incoming_bytes_per_window: u64::MAX,
         window_ms: 60_000,
         max_age_ms: 0,
+        ..LargeValueStagingPolicy::default()
     });
     std::thread::sleep(std::time::Duration::from_millis(2));
     block_on(db.evict_expired_staged_large_values()).unwrap()

@@ -2056,3 +2056,74 @@ fn a_subscription_that_is_not_drained_buffers_a_bounded_number_of_events() {
     );
     fixture.close(alice);
 }
+
+#[test]
+fn transfer_commands_have_pinned_bytes_and_answer() {
+    // Appended commands and answers: existing ordinals stay fixed.
+    // `crates/jazz-rn`'s codec writes and reads these same bytes.
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandRequest::Transfers).unwrap(),
+        vec![48]
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandRequest::DrainTransfers).unwrap(),
+        vec![49]
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandRequest::DownloadProgress {
+            table: "t".to_owned(),
+            row_id: [0xab; 16],
+            column: "c".to_owned(),
+        })
+        .unwrap(),
+        [vec![50, 1, b't'], vec![0xab; 16], vec![1, b'c']].concat()
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::Transfers {
+            transfers_json: "[]".to_owned()
+        })
+        .unwrap(),
+        vec![41, 2, b'[', b']']
+    );
+    assert_eq!(
+        postcard::to_allocvec(&ForegroundDbCommandResponse::Progress {
+            progress_json: "{}".to_owned()
+        })
+        .unwrap(),
+        vec![42, 2, b'{', b'}']
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new();
+    let capability = fixture.admit(&directory.path().join("alice.sqlite"), "alice", 0x13);
+    let foreground = fixture.open(&capability);
+    fixture.insert_todo(foreground, [0xa1; 16], "no large values");
+    fixture.tick(foreground);
+    for command in [
+        ForegroundDbCommandRequest::Transfers,
+        ForegroundDbCommandRequest::DrainTransfers,
+        ForegroundDbCommandRequest::DrainTransfers,
+    ] {
+        assert_eq!(
+            fixture.execute(foreground, command),
+            ForegroundDbCommandResponse::Transfers {
+                transfers_json: "[]".to_owned()
+            }
+        );
+    }
+    // A value held inline has nothing to download.
+    assert_eq!(
+        fixture.execute(
+            foreground,
+            ForegroundDbCommandRequest::DownloadProgress {
+                table: "todos".to_owned(),
+                row_id: [0xa1; 16],
+                column: "title".to_owned(),
+            }
+        ),
+        ForegroundDbCommandResponse::Progress {
+            progress_json: "null".to_owned()
+        }
+    );
+    fixture.close(foreground);
+}

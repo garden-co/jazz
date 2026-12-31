@@ -16,42 +16,43 @@ const StreamChunk = 256 << 10
 // from r, a chunk at a time, so a large file is never held in memory
 // whole. The row appears whole once the upload finishes; if reading r
 // fails, or ctx ends before r is read to its end, nothing is written.
-// If ctx ends during finish, the write may still apply.
-func InsertStreaming[N, R any](ctx context.Context, q Querier, table string, row N, column string, r io.Reader, opts ...WriteOption) (R, error) {
+// If ctx ends during finish, the write may still apply. The Write it
+// returns follows the value's upload to the server.
+func InsertStreaming[N, R any](ctx context.Context, q Querier, table string, row N, column string, r io.Reader, opts ...WriteOption) (R, *Write, error) {
 	var out R
 	encoded, err := encode(q, row)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
-	raw, err := upload(ctx, q, map[string]any{"table": table, "column": column, "kind": "insert", "row": encoded}, r, opts)
+	raw, w, err := upload(ctx, q, map[string]any{"table": table, "column": column, "kind": "insert", "row": encoded}, r, opts)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	err = decodeRow(q.computed(), table, raw, &out)
-	return out, err
+	return out, w, err
 }
 
 // UpdateStreaming replaces the bytes column of the row of table with id
 // by what r holds, streamed a chunk at a time.
-func UpdateStreaming(ctx context.Context, q Querier, table, id, column string, r io.Reader, opts ...WriteOption) error {
-	_, err := upload(ctx, q, map[string]any{"table": table, "column": column, "kind": "update", "id": id}, r, opts)
-	return err
+func UpdateStreaming(ctx context.Context, q Querier, table, id, column string, r io.Reader, opts ...WriteOption) (*Write, error) {
+	_, w, err := upload(ctx, q, map[string]any{"table": table, "column": column, "kind": "update", "id": id}, r, opts)
+	return w, err
 }
 
 // UpsertStreaming writes the row of table with id (inserting it with row's
 // columns if there is none) with its bytes column streamed from r.
-func UpsertStreaming[N any](ctx context.Context, q Querier, table, id string, row N, column string, r io.Reader, opts ...WriteOption) error {
+func UpsertStreaming[N any](ctx context.Context, q Querier, table, id string, row N, column string, r io.Reader, opts ...WriteOption) (*Write, error) {
 	encoded, err := encode(q, row)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = upload(ctx, q, map[string]any{"table": table, "column": column, "kind": "upsert", "id": id, "row": encoded}, r, opts)
-	return err
+	_, w, err := upload(ctx, q, map[string]any{"table": table, "column": column, "kind": "upsert", "id": id, "row": encoded}, r, opts)
+	return w, err
 }
 
-func upload(ctx context.Context, q Querier, begin map[string]any, r io.Reader, opts []WriteOption) (json.RawMessage, error) {
+func upload(ctx context.Context, q Querier, begin map[string]any, r io.Reader, opts []WriteOption) (json.RawMessage, *Write, error) {
 	if _, ok := q.(*Tx); ok {
-		return nil, &Error{Kind: KindNotSupported, Message: "streaming uploads don't run inside a transaction"}
+		return nil, nil, &Error{Kind: KindNotSupported, Message: "streaming uploads don't run inside a transaction"}
 	}
 	var begun struct {
 		Upload string `json:"upload"`
@@ -65,7 +66,7 @@ func upload(ctx context.Context, q Querier, begin map[string]any, r io.Reader, o
 		}
 	}
 	if err, _ := callOr(ctx, q, "uploadBegin", begin, &begun, abortLate); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	abort := func() {
 		_ = q.call(context.WithoutCancel(ctx), "uploadAbort", map[string]any{"upload": begun.Upload}, nil)
@@ -77,7 +78,7 @@ func upload(ctx context.Context, q Querier, begin map[string]any, r io.Reader, o
 			chunk := base64.StdEncoding.EncodeToString(buf[:n])
 			if err := q.call(ctx, "uploadPush", map[string]any{"upload": begun.Upload, "bytes": chunk}, nil); err != nil {
 				abort()
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
@@ -85,19 +86,22 @@ func upload(ctx context.Context, q Querier, begin map[string]any, r io.Reader, o
 		}
 		if err != nil {
 			abort()
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	// Nothing is written if ctx ends before the stream is complete.
 	if err := ctx.Err(); err != nil {
 		abort()
-		return nil, err
+		return nil, nil, err
 	}
-	var raw json.RawMessage
+	var finished struct {
+		Row         json.RawMessage `json:"row"`
+		Transaction *string         `json:"transaction"`
+	}
 	// Finish may fail before it takes ownership of the upload. If ctx
 	// ends while finish is running, its eventual answer owns cleanup:
 	// aborting before that answer could race a commit that may still apply.
-	err, handedOff := callOr(ctx, q, "uploadFinish", withOptions(map[string]any{"upload": begun.Upload}, opts), &raw, func(_ string, err error) {
+	err, handedOff := callOr(ctx, q, "uploadFinish", withOptions(map[string]any{"upload": begun.Upload, "handle": true}, opts), &finished, func(_ string, err error) {
 		if err != nil {
 			abort()
 		}
@@ -105,7 +109,15 @@ func upload(ctx context.Context, q Querier, begin map[string]any, r io.Reader, o
 	if err != nil && !handedOff {
 		abort()
 	}
-	return raw, err
+	if err != nil {
+		return nil, nil, err
+	}
+	w := &Write{}
+	w.db, _ = q.(*DB)
+	if finished.Transaction != nil {
+		w.Transaction = *finished.Transaction
+	}
+	return finished.Row, w, nil
 }
 
 // ReadBytes is the bytes column of the row of table with id, as a reader.

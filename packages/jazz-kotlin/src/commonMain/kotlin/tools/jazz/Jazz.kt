@@ -238,6 +238,70 @@ public class Jazz internal constructor(
         awaitClose { cancel() }
     }.buffer(Channel.UNLIMITED)
 
+    /** Every upload of large values under way, and the few that finished last, oldest first, then the followed downloads ([downloadProgressChanges]). */
+    public suspend fun transfers(): List<Transfer> = io { Transfer.parseList(native.transfers()) }
+
+    /**
+     * The transfers whose progress changed, as they change: each change of
+     * state at once, progress within a state at most every 100 ms.
+     * Collecting starts watching.
+     */
+    public val transferChanges: Flow<List<Transfer>> get() = callbackFlow {
+        val cancel = startHandle(dispatcher, giveBack = { it() }) {
+            checkOpen()
+            native.watchTransfers { json ->
+                // The app closing ends the watch: the Flow completes.
+                if (isClosedNotice(json)) close() else trySend(Transfer.parseList(json))
+            }
+        }
+        awaitClose { cancel() }
+    }.buffer(Channel.UNLIMITED)
+
+    /** How far one write's upload ([transaction], as a [Write] or [Transfer] names it) has got; `null` if unknown. */
+    internal suspend fun transferProgress(transaction: String): TransferProgress? =
+        io { native.transferProgress(transaction)?.let(TransferProgress::parse) }
+
+    /** How much of [column]'s large value in row [id] this app holds; `null` for a value held inline. */
+    public suspend fun downloadProgress(table: BaseTable<*, *>, id: String, column: Column<*>): TransferProgress? =
+        io { native.downloadProgress(table.tableName, id, column.name)?.let(TransferProgress::parse) }
+
+    /**
+     * Follows the download of [column]'s large value in row [id]: how much
+     * of it this app holds, where it starts first, then as its chunks land
+     * (each change of state at once, progress within a state at most every
+     * 100 ms), until collection stops. While followed, the value is in
+     * [transfers]. For a value held inline it emits nothing. Following
+     * fetches nothing: reading the value does.
+     */
+    public fun downloadProgressChanges(table: BaseTable<*, *>, id: String, column: Column<*>): Flow<TransferProgress> =
+        callbackFlow {
+            val name = table.tableName
+            val ours = { t: Transfer -> t.direction == TransferDirection.Download && t.table == name && t.id == id && t.column == column.name }
+            // Listening before the watch starts: the watch reports where it starts.
+            val stopListening = startHandle(dispatcher, giveBack = { it() }) {
+                checkOpen()
+                native.watchTransfers { json ->
+                    if (isClosedNotice(json)) close() else Transfer.parseList(json).filter(ours).forEach { trySend(it.progress) }
+                }
+            }
+            val watch = try {
+                io { native.watchDownload(name, id, column.name) }
+            } catch (e: Throwable) {
+                stopListening()
+                throw e
+            }
+            // A value held inline has nothing to download.
+            if (watch == null) close()
+            awaitClose {
+                stopListening()
+                if (watch != null) native.unwatchDownload(watch)
+            }
+        }.buffer(Channel.UNLIMITED)
+
+    private fun isClosedNotice(json: String): Boolean =
+        json.contains("\"kind\"") &&
+            ((jazzJson.parseToJsonElement(json) as? JsonObject)?.get("kind") as? JsonPrimitive)?.content == "closed"
+
     /** Asks the [JazzAuth.Bearer] provider for a fresh token ([TokenReason.Refresh]), e.g. after an `Expired` session. */
     public suspend fun refreshSession(): Unit = io { native.refresh() }
 
@@ -298,21 +362,22 @@ public class Jazz internal constructor(
      * Inserts [row] with [column]'s value streamed from [data] (e.g. a file:
      * `jazz.insertStreaming(Files, NewFile(name = "a.mov"), Files.content, file.inputStream().chunks())`).
      * Nothing is written if [data] fails or the call is cancelled before [data]
-     * completes; a cancellation after that may still write it.
+     * completes; a cancellation after that may still write it. The [Write]
+     * holds the row ([Write.value]) and follows its value's upload.
      */
     public suspend fun <Row : Any, Insert : Any> insertStreaming(
         table: BaseTable<Row, Insert>,
         row: Insert,
         column: Column<*>,
         data: Flow<ByteArray>,
-    ): Row = stream(table, column, "insert", null, insertJson(table, row), data)
+    ): Write<Row> = stream(table, column, "insert", null, insertJson(table, row), data)
 
     /**
      * Replaces [column] of row [id] with a value streamed from [data].
      * Nothing is written if [data] fails or the call is cancelled before [data]
      * completes; a cancellation after that may still write it.
      */
-    public suspend fun <Row : Any> updateStreaming(table: Table<Row, *, *>, id: String, column: Column<*>, data: Flow<ByteArray>): Row =
+    public suspend fun <Row : Any> updateStreaming(table: Table<Row, *, *>, id: String, column: Column<*>, data: Flow<ByteArray>): Write<Row> =
         stream(table, column, "update", id, null, data)
 
     /**
@@ -326,7 +391,7 @@ public class Jazz internal constructor(
         row: Insert,
         column: Column<*>,
         data: Flow<ByteArray>,
-    ): Row = stream(table, column, "upsert", id, insertJson(table, row), data)
+    ): Write<Row> = stream(table, column, "upsert", id, insertJson(table, row), data)
 
     private suspend fun <Row : Any> stream(
         table: BaseTable<Row, *>,
@@ -335,11 +400,12 @@ public class Jazz internal constructor(
         id: String?,
         row: String?,
         data: Flow<ByteArray>,
-    ): Row {
+    ): Write<Row> {
         val upload = startHandle(dispatcher, giveBack = { it.abort() }) { checkOpen(); native.beginUpload(table.tableName, column.name, kind, id, row) }
         try {
             data.collect { chunk -> io { upload.push(chunk) } }
-            return decodeStored(table, io { upload.finish() })
+            val stored = decodeStored(table, io { upload.finish() })
+            return Write(stored, upload.transaction(), this)
         } catch (e: Throwable) {
             // Even once the app is closed: aborting gives the upload back.
             withContext(NonCancellable) { ioAlways { runCatching { upload.abort() } } }

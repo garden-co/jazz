@@ -1,3 +1,31 @@
+it("encodes the transfer commands and decodes their answers with the native relay's pinned bytes", () => {
+  const relay = loadRelay(null);
+  // Pinned beside transfer_commands_have_pinned_bytes_and_answer.
+  expect(relay.encodeNativeForegroundCommand({ type: "transfers" })).toEqual(Uint8Array.of(48));
+  expect(relay.encodeNativeForegroundCommand({ type: "drainTransfers" })).toEqual(
+    Uint8Array.of(49),
+  );
+  const id = new Uint8Array(16).fill(0xab);
+  expect(
+    relay.encodeNativeForegroundCommand({
+      type: "downloadProgress",
+      table: "t",
+      rowId: id,
+      column: "c",
+    }),
+  ).toEqual(Uint8Array.of(50, 1, "t".charCodeAt(0), ...id, 1, "c".charCodeAt(0)));
+  expect(
+    relay.decodeNativeForegroundResponse(
+      Uint8Array.of(41, 2, "[".charCodeAt(0), "]".charCodeAt(0)),
+    ),
+  ).toEqual({ type: "transfers", transfersJson: "[]" });
+  expect(
+    relay.decodeNativeForegroundResponse(
+      Uint8Array.of(42, 2, "{".charCodeAt(0), "}".charCodeAt(0)),
+    ),
+  ).toEqual({ type: "progress", progressJson: "{}" });
+});
+
 type FixtureNativeRelay = {
   getAbiVersion(): number;
   execute(commandBase64: string): Promise<string>;
@@ -17,6 +45,9 @@ type NativeForegroundCommand =
   | { type: "setSlowQueryThresholdMs"; ms: number }
   | { type: "deleteStore" }
   | { type: "pendingUploadRows"; table: string }
+  | { type: "transfers" }
+  | { type: "drainTransfers" }
+  | { type: "downloadProgress"; table: string; rowId: Uint8Array; column: string }
   | {
       type: "updateLargeValuesWithOptions";
       table: string;

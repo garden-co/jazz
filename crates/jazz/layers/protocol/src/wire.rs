@@ -145,6 +145,26 @@ pub const NULL_DEFAULTS_REQUIRED: &str =
 /// this at once.
 pub const FEATURE_HOLDS_UPLOADS: WireFeatures = 1 << 27;
 
+/// The peer acknowledges stored large-value pushes: a server sends
+/// `ChunksStored` (sync message tag 30) to a client that negotiated this,
+/// once the nodes of its `PushChunks` are stored, and the client counts
+/// its upload's progress by them. Without it, a client counts what it
+/// handed to its transport. Acknowledgements are end to end: a relay
+/// acknowledges a session's push once its own upstream stored the nodes
+/// (or, an upstream without this feature, was handed them), so a client
+/// behind a local relay (a browser's worker, React Native's) sees its
+/// upload reach the server.
+pub const FEATURE_CHUNK_ACKS: WireFeatures = 1 << 28;
+
+/// The peer resumes interrupted large-value pushes: a client sends
+/// `HeldChunks` (sync message tag 31) before pushing again the nodes of a
+/// commit whose push started on an earlier link, and the server answers
+/// `Held` (tag 32), naming those it holds under that session's own
+/// unexpired receipts. A session that negotiated this also gets the
+/// staging policy's longer resumable receipt age, within its author's
+/// quota. Without it, a client pushes every node again.
+pub const FEATURE_CHUNK_RESUME: WireFeatures = 1 << 29;
+
 /// Bitset of optional protocol features advertised by one peer.
 pub type WireFeatures = u64;
 
@@ -722,6 +742,8 @@ pub fn current_wire_features() -> WireFeatures {
         | FEATURE_ENCRYPTED_TEXT_MERGE
         | FEATURE_HOLDS_UPLOADS
         | FEATURE_NULL_DEFAULTS
+        | FEATURE_CHUNK_ACKS
+        | FEATURE_CHUNK_RESUME
         | runtime_transport_compression_features()
 }
 

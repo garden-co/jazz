@@ -1765,6 +1765,18 @@ impl Write {
         Err(not_supported("write state snapshots").into())
     }
 
+    /// How far this write's upload of large values has got
+    /// (`{ totalBytes, doneBytes, state }`), or `null` for a write without
+    /// them.
+    #[napi(js_name = "progress")]
+    pub fn progress(&self) -> js::Result<JsonValue> {
+        let Some(inner) = &self.inner else {
+            return Ok(JsonValue::Null);
+        };
+        serde_json::to_value(inner.binding.transfer_progress(&self.write))
+            .map_err(|error| napi::Error::from_reason(error.to_string()).into())
+    }
+
     /// Resolve once the write reached `tier`: at once for `none` and
     /// `local` (the commit is in the store when the write call returns), on
     /// the server's acceptance for `global`, rejecting if it refused.
@@ -3484,6 +3496,91 @@ impl NapiDb {
             .map_err(|error| napi::Error::from_reason(error.to_string()).into())
     }
 
+    /// Every upload of large values under way, and the few that finished
+    /// last, then the watched downloads: `[{ direction: "upload", txId,
+    /// totalBytes, doneBytes, state }, { direction: "download", table, id,
+    /// column, ... }]`.
+    #[napi(js_name = "transfers")]
+    pub fn transfers(&self) -> js::Result<JsonValue> {
+        Ok(transfers_json(self.binding()?.transfers()))
+    }
+
+    /// Call `callback` with the transfers whose progress changed, as
+    /// `transfers` lists them; returns an id for `unsubscribeTransfers`.
+    #[napi(
+        js_name = "subscribeTransfers",
+        ts_args_type = "callback: (transfers: any) => void"
+    )]
+    pub fn subscribe_transfers(&self, callback: Function<'_, JsonValue, ()>) -> js::Result<f64> {
+        let callback = callback
+            .build_threadsafe_function::<serde_json::Value>()
+            .callee_handled::<false>()
+            .weak::<true>()
+            .build()?;
+        let subscription = self.binding()?.subscribe_transfers(move |transfers| {
+            callback.call(
+                transfers_json(transfers),
+                ThreadsafeFunctionCallMode::NonBlocking,
+            );
+        });
+        Ok(subscription.0 as f64)
+    }
+
+    #[napi(js_name = "unsubscribeTransfers")]
+    pub fn unsubscribe_transfers(&self, id: f64) -> js::Result<()> {
+        self.binding()?
+            .unsubscribe_transfers(jazz::db::TransferSubscription(id as u64));
+        Ok(())
+    }
+
+    /// How much of `column` of row `row` (its id's 16 bytes) this replica
+    /// holds: `{ totalBytes, doneBytes, state }`, or `null` for a value
+    /// held inline.
+    #[napi(js_name = "downloadProgress")]
+    pub fn download_progress(
+        &self,
+        table: String,
+        row: Uint8Array,
+        column: String,
+    ) -> js::Result<JsonValue> {
+        // Reads only this store: nothing to wait for but SQLite.
+        let progress = block_on(
+            self.binding()?
+                .download_progress(table, &row, column)
+                .map_err(host_error)?,
+        )
+        .map_err(host_error)?;
+        serde_json::to_value(progress)
+            .map_err(|error| napi::Error::from_reason(error.to_string()).into())
+    }
+
+    /// Watch the download of the value in `column` of row `row` (its id's
+    /// 16 bytes): its progress joins `transfers` and the transfer
+    /// listeners as chunks land. An id for `unwatchDownload`, or `null`
+    /// for a value held inline.
+    #[napi(js_name = "watchDownload")]
+    pub fn watch_download(
+        &self,
+        table: String,
+        row: Uint8Array,
+        column: String,
+    ) -> js::Result<Option<f64>> {
+        // Counts only this store: nothing to wait for but SQLite.
+        let watch = block_on(
+            self.binding()?
+                .watch_download(table, &row, column)
+                .map_err(host_error)?,
+        )
+        .map_err(host_error)?;
+        Ok(watch.map(|watch| watch as f64))
+    }
+
+    #[napi(js_name = "unwatchDownload")]
+    pub fn unwatch_download(&self, watch: f64) -> js::Result<()> {
+        self.binding()?.unwatch_download(watch as u64);
+        Ok(())
+    }
+
     /// Ids of `table`'s rows with a write the server has neither accepted
     /// nor refused yet (recovered ones included), sorted.
     #[napi(js_name = "pendingUploadRows")]
@@ -4692,4 +4789,9 @@ impl Default for NapiThinRouter {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Uploads as JavaScript sees them: `[{ txId, totalBytes, doneBytes, state }]`.
+fn transfers_json(transfers: Vec<binding_host::HostTransfer>) -> JsonValue {
+    serde_json::to_value(transfers).unwrap_or(JsonValue::Null)
 }

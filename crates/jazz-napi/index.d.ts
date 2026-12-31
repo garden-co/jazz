@@ -285,6 +285,33 @@ export declare class NapiDb {
    */
   uploadStatus(): JsonValue
   /**
+   * Every upload of large values under way, and the few that finished
+   * last, then the watched downloads: `[{ direction: "upload", txId,
+   * totalBytes, doneBytes, state }, { direction: "download", table, id,
+   * column, ... }]`.
+   */
+  transfers(): JsonValue
+  /**
+   * Call `callback` with the transfers whose progress changed, as
+   * `transfers` lists them; returns an id for `unsubscribeTransfers`.
+   */
+  subscribeTransfers(callback: (transfers: any) => void): number
+  unsubscribeTransfers(id: number): void
+  /**
+   * How much of `column` of row `row` (its id's 16 bytes) this replica
+   * holds: `{ totalBytes, doneBytes, state }`, or `null` for a value
+   * held inline.
+   */
+  downloadProgress(table: string, row: Uint8Array, column: string): JsonValue
+  /**
+   * Watch the download of the value in `column` of row `row` (its id's
+   * 16 bytes): its progress joins `transfers` and the transfer
+   * listeners as chunks land. An id for `unwatchDownload`, or `null`
+   * for a value held inline.
+   */
+  watchDownload(table: string, row: Uint8Array, column: string): number | null
+  unwatchDownload(watch: number): void
+  /**
    * Ids of `table`'s rows with a write the server has neither accepted
    * nor refused yet (recovered ones included), sorted.
    */
@@ -579,6 +606,12 @@ export declare class Write {
   get payload(): Uint8Array
   get rowId(): Uint8Array
   writeState(): JsonValue
+  /**
+   * How far this write's upload of large values has got
+   * (`{ totalBytes, doneBytes, state }`), or `null` for a write without
+   * them.
+   */
+  progress(): JsonValue
   /**
    * Resolve once the write reached `tier`: at once for `none` and
    * `local` (the commit is in the store when the write call returns), on

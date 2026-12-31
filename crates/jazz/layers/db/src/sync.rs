@@ -60,7 +60,9 @@ use crate::values::{
 use crate::wire::FEATURE_ROWS_V1;
 use std::cell::Cell as StdCell;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::poll_fn;
@@ -1615,6 +1617,223 @@ impl WireChunk {
 /// fewer ends its answer, and every answer has one ([`answers`]): part of
 /// the protocol, not to be changed on its own.
 const CHUNK_BATCH_BYTES: usize = jazz_protocol::protocol_limits::MAX_WIRE_FRAME_BYTES / 2;
+
+/// A commit's large-value nodes still to push ahead of it. Only their
+/// hashes are held: their bytes are read a batch at a time as the
+/// transport takes them, so a push holds at most a batch in memory
+/// beyond what the transport queued, however large its values.
+struct PushJob {
+    /// The commit's local seq, when it is this store's own: its upload's
+    /// progress counts the batches.
+    tx: Option<u64>,
+    nodes: VecDeque<crate::large::PlannedNode>,
+    /// A batch read but refused by a full queue: it goes first, before
+    /// more is read.
+    ready: Option<ReadyBatch>,
+    /// For a push that started on an earlier link: `HeldChunks` asks
+    /// still to send, by id, and those sent and not yet answered. The push
+    /// waits for every answer, then skips what the server holds.
+    asks: VecDeque<(u64, Vec<[u8; 32]>)>,
+    asked: HashMap<u64, Vec<[u8; 32]>>,
+}
+
+/// The most hashes one `HeldChunks` names (1 MiB of them): a larger
+/// push asks in several.
+const HELD_CHUNKS_HASHES: usize = 32 * 1024;
+
+/// A `PushChunks` batch, with what its nodes count for.
+struct ReadyBatch {
+    message: SyncMessage,
+    bytes: u64,
+    hashes: Vec<[u8; 32]>,
+}
+
+/// A `PushChunks` sent on the current link and not yet acknowledged
+/// (`ChunksStored`), oldest first.
+struct UnackedPush {
+    /// For a `HeldChunks`: its id, until its answer says what it counts.
+    ask: Option<u64>,
+    tx: Option<u64>,
+    bytes: u64,
+    hashes: Vec<[u8; 32]>,
+}
+
+/// How far an upload of a commit's large values has got (SPEC 19.12):
+/// bytes and a coarse state, never nodes, attempts or retry timing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransferProgress {
+    /// The bytes the upload sends: its new nodes' encoded bytes. Until the
+    /// upload starts (offline, say) it is the new values' length, refined
+    /// once it does.
+    pub total_bytes: u64,
+    /// Of those, the bytes the server stored (or, over a link that does
+    /// not acknowledge them, that were handed to it); all of them once
+    /// the commit is accepted.
+    pub done_bytes: u64,
+    pub state: TransferState,
+}
+
+/// An upload's coarse state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransferState {
+    /// Committed here; its upload has not started on this link yet.
+    Staging,
+    /// Offline, or waiting to try again: which is not said.
+    Waiting,
+    /// Going up, or waiting for the commit's verdict.
+    Transferring,
+    /// The commit was accepted with its values.
+    Done,
+    /// The commit was refused.
+    Failed,
+}
+
+/// What a transfer moves: one commit's upload (`tx` is its local seq), or
+/// the download of one watched value ([`Db::watch_download`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TransferOf {
+    Upload {
+        tx: u64,
+    },
+    Download {
+        table: String,
+        row: crate::ids::RowUuid,
+        column: String,
+    },
+}
+
+/// One transfer's progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transfer {
+    pub of: TransferOf,
+    pub progress: TransferProgress,
+}
+
+impl Transfer {
+    /// The commit an upload is for (its local seq); `None` for a download.
+    pub fn upload_tx(&self) -> Option<u64> {
+        match self.of {
+            TransferOf::Upload { tx } => Some(tx),
+            TransferOf::Download { .. } => None,
+        }
+    }
+}
+
+/// A [`Db::watch_download`] registration; pass it to
+/// [`Db::unwatch_download`] to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DownloadWatch(pub u64);
+
+/// The values whose downloads are watched ([`Db::watch_download`]), with
+/// what was last reported of each.
+#[derive(Default)]
+pub(crate) struct Downloads {
+    next: u64,
+    /// Bumped as chunks or rows land: a watched value is counted again
+    /// only after something landed since its last count.
+    pub(crate) landed: u64,
+    watches: HashMap<u64, (String, crate::ids::RowUuid, String)>,
+    cells: BTreeMap<(String, crate::ids::RowUuid, String), WatchedDownload>,
+}
+
+struct WatchedDownload {
+    watchers: usize,
+    /// As last computed, and when it was last reported.
+    progress: TransferProgress,
+    reported_at: Option<i64>,
+    /// Computed but not reported yet (throttled).
+    unreported: bool,
+    /// [`Downloads::landed`] when it was last counted.
+    counted: u64,
+}
+
+/// What a client knows of one of its own commits' uploads.
+#[derive(Clone, Copy, Debug, Default)]
+struct UploadState {
+    /// The new values' length, until the upload is planned.
+    estimate: u64,
+    /// The planned nodes' bytes, once planned on the current link.
+    planned: Option<u64>,
+    done: u64,
+    /// The commit's verdict: accepted or refused.
+    outcome: Option<bool>,
+}
+
+impl UploadState {
+    fn progress(&self, connected: bool) -> TransferProgress {
+        let total = self.planned.unwrap_or(self.estimate);
+        let (done, state) = match self.outcome {
+            Some(true) => (total, TransferState::Done),
+            Some(false) => (self.done.min(total), TransferState::Failed),
+            None if !connected => (self.done.min(total), TransferState::Waiting),
+            None if self.planned.is_none() => (0, TransferState::Staging),
+            None => (self.done.min(total), TransferState::Transferring),
+        };
+        TransferProgress {
+            total_bytes: total,
+            done_bytes: done,
+            state,
+        }
+    }
+}
+
+/// The length of a commit's large values: its upload's size until it is
+/// planned. `None` when it has none.
+fn large_estimate(commit: &SyncMessage) -> Option<u64> {
+    let SyncMessage::Commit { ops, .. } = commit else {
+        return None;
+    };
+    fn add(value: &Value, total: &mut Option<u64>) {
+        match value {
+            Value::Large(value) => {
+                *total = Some(total.unwrap_or(0).saturating_add(value.byte_length));
+            }
+            Value::Nullable(Some(inner)) => add(inner, total),
+            _ => {}
+        }
+    }
+    let mut total = None;
+    for op in ops {
+        match &op.write {
+            WireWrite::Upsert { cells, created, .. } => {
+                cells
+                    .values()
+                    .chain(created.values())
+                    .for_each(|v| add(v, &mut total));
+            }
+            WireWrite::Insert { cells, .. }
+            | WireWrite::Update { cells, .. }
+            | WireWrite::Restore {
+                cells: Some(cells), ..
+            } => cells.values().for_each(|v| add(v, &mut total)),
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Callbacks told of uploads' progress, by id ([`Db::subscribe_transfers`]).
+#[derive(Default)]
+pub(crate) struct TransferListeners {
+    next: StdCell<u64>,
+    listeners: RefCell<Vec<(u64, Box<dyn FnMut(&[Transfer])>)>>,
+    /// Ids unsubscribed while the listeners ran.
+    dropped: RefCell<HashSet<u64>>,
+}
+
+/// A [`Db::subscribe_transfers`] registration; pass it to
+/// [`Db::unsubscribe_transfers`] to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransferSubscription(pub u64);
+
+/// Finished uploads kept for [`Db::transfer_progress`] after they were
+/// reported.
+const FINISHED_TRANSFERS_KEPT: usize = 64;
+/// The least time between two progress reports of one upload whose state
+/// did not change.
+const TRANSFER_REPORT_MS: i64 = 100;
 /// The most node bytes one range pull is answered with: a read past them
 /// pulls again for the rest.
 pub(crate) const PULL_BYTES: usize = 4 << 20;
@@ -1999,6 +2218,34 @@ pub enum SyncMessage {
     /// Replica → its relay (tag 29), only with the same feature: what
     /// becomes of one of them.
     SettleUpload(SettledUpload),
+    /// Server → client (tag 30), only with
+    /// [`crate::wire::FEATURE_CHUNK_ACKS`]: the session's first `through`
+    /// `PushChunks` on this link are stored (each under the session's
+    /// receipt). Sent once per push, after its nodes' store commits;
+    /// `through` counts from 1 and only grows.
+    ChunksStored {
+        through: u64,
+    },
+    /// Client → server (tag 31), only with
+    /// [`crate::wire::FEATURE_CHUNK_RESUME`]: before pushing again the
+    /// nodes of a commit whose push started on an earlier link, which of
+    /// `hashes` the server holds under this session's own receipts. Counts
+    /// as a push for `ChunksStored`: acknowledged once those held nodes are
+    /// stored end to end.
+    HeldChunks {
+        id: u64,
+        hashes: Vec<[u8; 32]>,
+    },
+    /// Server → client (tag 32): the answer to `HeldChunks` `id`, a bit
+    /// per hash in order (least significant bit first), set where an
+    /// unexpired receipt of this session's author holds it. Only the
+    /// session's own receipts count (SPEC 19.8): nothing says whether
+    /// anyone else holds a node. Answering extends those receipts so they
+    /// last until the commit.
+    Held {
+        id: u64,
+        held: Vec<u8>,
+    },
 }
 
 /// The changes to what a relay holds for its replicas' word, since it last
@@ -2378,6 +2625,9 @@ impl SyncMessage {
             Self::CurrentHidden(_) => "CurrentHidden",
             Self::HeldUploads(_) => "HeldUploads",
             Self::SettleUpload(_) => "SettleUpload",
+            Self::ChunksStored { .. } => "ChunksStored",
+            Self::HeldChunks { .. } => "HeldChunks",
+            Self::Held { .. } => "Held",
         }
     }
 }
@@ -2444,6 +2694,9 @@ fn log_message(hop: &'static str, message: &SyncMessage) {
         SyncMessage::Commit { id, ops, .. } => format!("tx={id:?} ops={}", ops.len()),
         SyncMessage::ConnectionSettled { through } => format!("through={through}"),
         SyncMessage::EncryptionStage(stages) => format!("stage={stages:?}"),
+        SyncMessage::ChunksStored { through } => format!("through={through}"),
+        SyncMessage::HeldChunks { id, hashes } => format!("id={id} hashes={}", hashes.len()),
+        SyncMessage::Held { id, held } => format!("id={id} bytes={}", held.len()),
         _ => String::new(),
     };
     tracing::debug!(target: "jazz::sync", hop, kind = message.kind(), bytes, "{detail}");
@@ -3502,6 +3755,31 @@ pub(crate) struct Client {
     parked_advice: HashMap<u64, ParkedAdvice>,
     /// Nodes pushed for each unsettled commit.
     pushed: HashMap<u64, Vec<jazz_types::large_values::ContentHash>>,
+    /// Commits whose large-value nodes are still going out ahead of them,
+    /// read from the store a batch at a time as the transport takes them
+    /// ([`Store::push_ahead`]). The commit waits in the outbox behind
+    /// its push; a new link plans it again.
+    pushing: HashMap<TxId, PushJob>,
+    /// Commits whose push started on some link (or before a restart):
+    /// pushed again, they first ask what the server still holds.
+    attempted: HashSet<TxId>,
+    /// `HeldChunks` asked and not yet answered, by id: whose push.
+    asks: HashMap<u64, TxId>,
+    next_ask: u64,
+    /// This store's own commits with large values, by local seq: how far
+    /// their uploads got.
+    uploads: BTreeMap<u64, UploadState>,
+    /// Uploads whose progress changed since it was last reported, and
+    /// when and what each last reported.
+    uploads_changed: BTreeSet<u64>,
+    uploads_reported: HashMap<u64, (i64, TransferProgress)>,
+    /// This link's `PushChunks` awaiting `ChunksStored`, oldest first, and
+    /// how many it acknowledged.
+    unacked: VecDeque<UnackedPush>,
+    acked_through: u64,
+    /// As a relay: nodes its upstream stored on this link whose commits
+    /// have not settled, so a session pushing one again learns at once.
+    stored_upstream: HashSet<[u8; 32]>,
     /// Chunks arrived this tick: results waiting for them run again.
     arrived: bool,
     /// As a relay: sessions' one-shot reads asked of the upstream, served
@@ -4383,6 +4661,15 @@ pub(crate) struct Session {
     /// Pushed chunk bytes admitted in the current staging-policy window,
     /// and when it started (the ingress rate limit).
     ingress: (Instant, usize),
+    /// The session's `PushChunks` stored here and not yet acknowledged,
+    /// oldest first: each with its nodes a relay's upstream has yet to
+    /// store (none here at the authority). `ChunksStored` acknowledges
+    /// them in order, end to end: a relay's session sees its upload's
+    /// progress to the server, not to the relay.
+    pushes: VecDeque<HashSet<[u8; 32]>>,
+    /// Of the session's `PushChunks` on this link, how many were
+    /// acknowledged.
+    pushes_acked: u64,
     /// Inbound messages held back by the rate limit, reads waiting for
     /// large-value chunks from this relay's upstream, or a commit waiting
     /// for the one it was built on (see `base_waits`), in order.
@@ -4571,6 +4858,8 @@ impl Session {
             open: true,
             generation: 0,
             ingress: (Instant::now(), 0),
+            pushes: VecDeque::new(),
+            pushes_acked: 0,
             backlog: VecDeque::new(),
             base_waits: HashMap::new(),
             held_for_base: false,
@@ -10908,6 +11197,259 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
         Ok(())
     }
 
+    /// Nodes this relay's upstream stored (or, one that does not
+    /// acknowledge, was handed): the sessions' pushes waiting for them
+    /// are acknowledged once all theirs are.
+    fn stored_upstream(&self, hashes: Vec<[u8; 32]>) {
+        if self.sessions.borrow().is_empty() || hashes.is_empty() {
+            return;
+        }
+        if let Some(mut client) = self.client_mut() {
+            client.stored_upstream.extend(hashes.iter().copied());
+        }
+        let count = self.sessions.borrow().len();
+        for index in 0..count {
+            {
+                let mut sessions = self.sessions.borrow_mut();
+                let session = &mut sessions[index];
+                if !session.open || session.pushes.is_empty() {
+                    continue;
+                }
+                for pending in &mut session.pushes {
+                    for hash in &hashes {
+                        pending.remove(hash);
+                    }
+                }
+            }
+            self.flush_push_acks(index);
+        }
+    }
+
+    /// When a node `author` pushes now is released if its commit never
+    /// comes: the staging policy's maximum age, or for a session that
+    /// resumes (`resumes`) its longer resumable age while the author's
+    /// pushes in the current window stay within its quota (`bytes` more
+    /// counted against it).
+    fn receipt_expiry(&self, author: &[u8], resumes: bool, bytes: u64) -> i64 {
+        let policy = self.staging_policy.get();
+        let now = now_ms();
+        let short = i64::try_from(policy.max_age_ms).unwrap_or(i64::MAX);
+        let long =
+            i64::try_from(policy.resumable_max_age_ms.max(policy.max_age_ms)).unwrap_or(i64::MAX);
+        if !resumes || long <= short {
+            return now.saturating_add(short);
+        }
+        let mut grants = self.resumable_grants.borrow_mut();
+        // Windows that ended hold nothing: forget them as the map grows.
+        if grants.len() > 1024 {
+            grants.retain(|_, (start, _)| now.saturating_sub(*start) < long);
+        }
+        let grant = grants.entry(author.to_vec()).or_insert((now, 0));
+        if now.saturating_sub(grant.0) >= long {
+            *grant = (now, 0);
+        }
+        if grant.1.saturating_add(bytes) <= policy.resumable_quota_bytes {
+            grant.1 += bytes;
+            now.saturating_add(long)
+        } else {
+            now.saturating_add(short)
+        }
+    }
+
+    /// The wire features session `index`'s link negotiated.
+    fn session_link_features(&self, index: usize) -> crate::wire::WireFeatures {
+        let subscriber = SubscriberId {
+            slot: index,
+            generation: self.sessions.borrow()[index].generation,
+        };
+        self.transports
+            .borrow()
+            .get(&subscriber)
+            .map_or(crate::wire::FEATURE_NONE, |port| {
+                port.transport.borrow().features()
+            })
+    }
+
+    /// Acknowledge, in order, the session's pushes whose nodes are all
+    /// stored upstream (here, for the authority).
+    fn flush_push_acks(&self, index: usize) {
+        let acks = self.session_link_features(index) & crate::wire::FEATURE_CHUNK_ACKS != 0;
+        let mut sessions = self.sessions.borrow_mut();
+        let session = &mut sessions[index];
+        let before = session.pushes_acked;
+        while session.pushes.front().is_some_and(HashSet::is_empty) {
+            session.pushes.pop_front();
+            session.pushes_acked += 1;
+        }
+        if acks && session.pushes_acked != before {
+            session.outbox.push(SyncMessage::ChunksStored {
+                through: session.pushes_acked,
+            });
+        }
+    }
+
+    /// The upstream's answer to `HeldChunks` `ask`: the push it was for
+    /// skips what the server holds, which counts as uploaded once
+    /// acknowledged (at once over a link that does not acknowledge).
+    fn held_answer(&self, ask: u64, held: &[u8]) {
+        let settled = {
+            let Some(mut client) = self.client_mut() else {
+                return;
+            };
+            let client = &mut *client;
+            let Some(id) = client.asks.remove(&ask) else {
+                return;
+            };
+            let Some(job) = client.pushing.get_mut(&id) else {
+                return;
+            };
+            let Some(hashes) = job.asked.remove(&ask) else {
+                return;
+            };
+            let held: HashSet<[u8; 32]> = hashes
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| {
+                    held.get(index / 8)
+                        .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+                })
+                .map(|(_, hash)| *hash)
+                .collect();
+            let mut bytes = 0;
+            job.nodes.retain(|node| {
+                let keep = !held.contains(&node.request.object_hash);
+                if !keep {
+                    bytes += node.size;
+                }
+                keep
+            });
+            let tx = job.tx;
+            let held: Vec<[u8; 32]> = held.into_iter().collect();
+            if let Some(entry) = client
+                .unacked
+                .iter_mut()
+                .find(|entry| entry.ask == Some(ask))
+            {
+                entry.bytes = bytes;
+                entry.hashes = held;
+                Vec::new()
+            } else {
+                if let Some(tx) = tx {
+                    client.credit_upload(tx, bytes);
+                }
+                held
+            }
+        };
+        self.stored_upstream(settled);
+    }
+
+    /// The upstream stored this link's first `through` pushes.
+    fn chunks_stored(&self, through: u64) {
+        let hashes = {
+            let Some(mut client) = self.client_mut() else {
+                return;
+            };
+            let client = &mut *client;
+            let mut hashes = Vec::new();
+            while client.acked_through < through
+                && let Some(push) = client.unacked.pop_front()
+            {
+                client.acked_through += 1;
+                if let Some(tx) = push.tx {
+                    client.credit_upload(tx, push.bytes);
+                }
+                hashes.extend(push.hashes);
+            }
+            hashes
+        };
+        self.stored_upstream(hashes);
+    }
+
+    /// A commit of this store settled upstream, with `hashes` its pushed
+    /// nodes: they are the upstream's now (or no longer needed), and its
+    /// upload, if it is this store's own, is done or failed.
+    fn upload_settled(
+        &self,
+        tx: Option<u64>,
+        hashes: &[jazz_types::large_values::ContentHash],
+        accepted: bool,
+    ) {
+        let hashes: Vec<[u8; 32]> = hashes.iter().map(|hash| hash.0).collect();
+        if let Some(mut client) = self.client_mut() {
+            let client = &mut *client;
+            for hash in &hashes {
+                client.stored_upstream.remove(hash);
+            }
+            if let Some(tx) = tx
+                && let Some(upload) = client.uploads.get_mut(&tx)
+            {
+                upload.outcome = Some(accepted);
+                client.uploads_changed.insert(tx);
+            }
+        }
+        // A session's push waiting on a node of a commit that settled
+        // waits no more, whatever was acknowledged of it.
+        self.stored_upstream(hashes);
+    }
+
+    /// The uploads whose progress is due to be reported: every change of
+    /// state, and others at most every [`TRANSFER_REPORT_MS`]. A change
+    /// held back stays due.
+    fn due_transfers(&self) -> Vec<Transfer> {
+        let Some(mut client) = self.client_mut() else {
+            return Vec::new();
+        };
+        let client = &mut *client;
+        if client.no_server() {
+            // Nothing uploads without a server: nothing to report.
+            client.uploads_changed.clear();
+            return Vec::new();
+        }
+        if client.uploads_changed.is_empty() {
+            return Vec::new();
+        }
+        let now = now_ms();
+        let connected = client.port.connected();
+        let mut due = Vec::new();
+        let mut kept = BTreeSet::new();
+        for tx in std::mem::take(&mut client.uploads_changed) {
+            let Some(upload) = client.uploads.get(&tx) else {
+                continue;
+            };
+            let progress = upload.progress(connected);
+            match client.uploads_reported.get(&tx) {
+                Some((_, last)) if *last == progress => continue,
+                Some((at, last))
+                    if last.state == progress.state && now - at < TRANSFER_REPORT_MS =>
+                {
+                    kept.insert(tx);
+                    continue;
+                }
+                _ => {}
+            }
+            client.uploads_reported.insert(tx, (now, progress));
+            due.push(Transfer {
+                of: TransferOf::Upload { tx },
+                progress,
+            });
+        }
+        client.uploads_changed = kept;
+        // Finished uploads past the newest few are forgotten.
+        let finished: Vec<u64> = client
+            .uploads
+            .iter()
+            .filter(|(tx, upload)| upload.outcome.is_some() && !client.uploads_changed.contains(tx))
+            .map(|(tx, _)| *tx)
+            .collect();
+        if finished.len() > FINISHED_TRANSFERS_KEPT {
+            for tx in &finished[..finished.len() - FINISHED_TRANSFERS_KEPT] {
+                client.uploads.remove(tx);
+                client.uploads_reported.remove(tx);
+            }
+        }
+        due
+    }
+
     /// The nodes a commit's large values need pushed first: (their
     /// hashes, the batches carrying them). Every node goes but those under
     /// the trees of the settled version each op names as its access proof
@@ -10915,18 +11457,23 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     /// lacks (a value copied from a row it holds only partly): they are
     /// asked for, and the commit waits. A session's commit a relay uploads
     /// never waits: its writer pushed here every node it did not name.
+    #[allow(clippy::type_complexity)]
     async fn pushes_for(
         &self,
         commit: &SyncMessage,
-    ) -> Result<Option<(Vec<jazz_types::large_values::ContentHash>, Vec<SyncMessage>)>, Error> {
+    ) -> Result<
+        Option<(
+            Vec<jazz_types::large_values::ContentHash>,
+            Vec<crate::large::PlannedNode>,
+        )>,
+        Error,
+    > {
         let SyncMessage::Commit { id, ops, .. } = commit else {
             return Ok(Some((Vec::new(), Vec::new())));
         };
         let relayed = id.node != self.identity.node;
         let mut hashes = Vec::new();
-        let mut batches = Vec::new();
-        let mut batch = Vec::new();
-        let mut size = 0;
+        let mut planned = Vec::new();
         let mut absent = Vec::new();
         for op in ops {
             // An upsert's created cells (the defaults it fills in when it
@@ -10965,28 +11512,18 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             }
             for value in &values {
                 let nodes =
-                    match crate::large::to_push(&self.conn, &self.chunks, value, &named, relayed)
-                        .await?
-                    {
+                    match crate::large::push_plan(&self.conn, value, &named, relayed).await? {
                         Ok(nodes) => nodes,
                         Err(missing) => {
                             absent.extend(missing);
                             continue;
                         }
                     };
-                for (request, bytes) in nodes {
-                    hashes.push(jazz_types::large_values::ContentHash(request.object_hash));
-                    size += bytes.len();
-                    batch.push(WireChunk {
-                        hash: request.object_hash,
-                        bytes,
-                    });
-                    if size >= CHUNK_BATCH_BYTES {
-                        batches.push(SyncMessage::PushChunks {
-                            nodes: std::mem::take(&mut batch),
-                        });
-                        size = 0;
-                    }
+                for node in nodes {
+                    hashes.push(jazz_types::large_values::ContentHash(
+                        node.request.object_hash,
+                    ));
+                    planned.push(node);
                 }
             }
         }
@@ -10995,10 +11532,152 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             client.port.queues.wanted.borrow_mut().extend(absent);
             return Ok(None);
         }
-        if !batch.is_empty() {
-            batches.push(SyncMessage::PushChunks { nodes: batch });
+        Ok(Some((hashes, planned)))
+    }
+
+    /// Send what is left of commit `id`'s push ahead of it, a batch at a
+    /// time, reading each batch's nodes only as the transport takes it.
+    /// `false` while some is left: the transport's queue is full, or a
+    /// node must reach this store first (it is asked for). The commit then
+    /// waits, and so does what follows it.
+    async fn push_ahead(
+        &self,
+        id: &TxId,
+        transport: &Rc<RefCell<Box<dyn Transport>>>,
+    ) -> Result<bool, Error> {
+        loop {
+            let Some(mut job) = self.client_mut().expect("client").pushing.remove(id) else {
+                return Ok(true);
+            };
+            // A resumed push asks first, and waits for every answer.
+            while let Some((ask, hashes)) = job.asks.pop_front() {
+                let message = SyncMessage::HeldChunks {
+                    id: ask,
+                    hashes: hashes.clone(),
+                };
+                let sent = transport.borrow_mut().send(message.clone());
+                match sent {
+                    Ok(()) => {
+                        log_message("client→upstream", &message);
+                        let acks =
+                            transport.borrow().features() & crate::wire::FEATURE_CHUNK_ACKS != 0;
+                        if acks {
+                            self.client_mut()
+                                .expect("client")
+                                .unacked
+                                .push_back(UnackedPush {
+                                    ask: Some(ask),
+                                    tx: job.tx,
+                                    bytes: 0,
+                                    hashes: Vec::new(),
+                                });
+                        }
+                        job.asked.insert(ask, hashes);
+                    }
+                    Err(TransportError::Backpressure) => {
+                        job.asks.push_front((ask, hashes));
+                        self.client_mut().expect("client").pushing.insert(*id, job);
+                        return Ok(false);
+                    }
+                    Err(e) => return Err(Error::new(ErrorCode::Storage, format!("{e:?}"))),
+                }
+            }
+            if !job.asked.is_empty() {
+                self.client_mut().expect("client").pushing.insert(*id, job);
+                return Ok(false);
+            }
+            let batch = match job.ready.take() {
+                Some(batch) => batch,
+                None => {
+                    let mut nodes = Vec::new();
+                    let mut size = 0;
+                    let mut bytes_counted = 0;
+                    let mut hashes = Vec::new();
+                    while size < CHUNK_BATCH_BYTES
+                        && let Some(node) = job.nodes.front()
+                    {
+                        let request = node.request.clone();
+                        let counted = node.size;
+                        match crate::large::push_bytes(&self.conn, &self.chunks, &request).await? {
+                            crate::large::PushBytes::Bytes(bytes) => {
+                                size += bytes.len();
+                                bytes_counted += counted;
+                                hashes.push(request.object_hash);
+                                nodes.push(WireChunk {
+                                    hash: request.object_hash,
+                                    bytes,
+                                });
+                                job.nodes.pop_front();
+                            }
+                            crate::large::PushBytes::Absent => {
+                                let client = self.client().expect("client");
+                                client.port.queues.wanted.borrow_mut().insert(request);
+                                break;
+                            }
+                            // Its chunk store's fetch wakes a later tick.
+                            crate::large::PushBytes::Fetching => break,
+                        }
+                    }
+                    if nodes.is_empty() {
+                        if job.nodes.is_empty() {
+                            return Ok(true);
+                        }
+                        self.client_mut().expect("client").pushing.insert(*id, job);
+                        return Ok(false);
+                    }
+                    ReadyBatch {
+                        message: SyncMessage::PushChunks { nodes },
+                        bytes: bytes_counted,
+                        hashes,
+                    }
+                }
+            };
+            let sent = transport.borrow_mut().send(batch.message.clone());
+            match sent {
+                Ok(()) => {
+                    log_message("client→upstream", &batch.message);
+                    let acks = transport.borrow().features() & crate::wire::FEATURE_CHUNK_ACKS != 0;
+                    let ReadyBatch { bytes, hashes, .. } = batch;
+                    let done = job.nodes.is_empty();
+                    let tx = job.tx;
+                    let handed = {
+                        let client = &mut *self.client_mut().expect("client");
+                        client.attempted.insert(*id);
+                        if !done {
+                            client.pushing.insert(*id, job);
+                        }
+                        if acks {
+                            client.unacked.push_back(UnackedPush {
+                                ask: None,
+                                tx,
+                                bytes,
+                                hashes,
+                            });
+                            Vec::new()
+                        } else {
+                            if let Some(tx) = tx {
+                                client.credit_upload(tx, bytes);
+                            }
+                            hashes
+                        }
+                    };
+                    // An upstream that does not acknowledge: handed on is
+                    // as far as this store can tell.
+                    if !handed.is_empty() {
+                        self.stored_upstream(handed);
+                    }
+                    if done {
+                        return Ok(true);
+                    }
+                }
+                Err(TransportError::Backpressure) => {
+                    job.ready = Some(batch);
+                    self.client_mut().expect("client").pushing.insert(*id, job);
+                    return Ok(false);
+                }
+                Err(e) => return Err(Error::new(ErrorCode::Storage, format!("{e:?}"))),
+            }
         }
-        Ok(Some((hashes, batches)))
     }
 
     /// Record the version each chunked value of a received image
@@ -11179,7 +11858,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
             _ => BTreeSet::new(),
         };
         for value in values {
-            let nodes = crate::large::to_push(&self.conn, &self.chunks, value, &named, false);
+            let nodes = crate::large::push_plan(&self.conn, value, &named, false);
             if nodes.await?.is_err() {
                 return Ok(true);
             }
@@ -13662,6 +14341,22 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
                 self.owner_version.get(),
                 &self.owner(),
             );
+            // It may have pushed some of its nodes before the restart.
+            if large_estimate(&commit).is_some() {
+                client.attempted.insert(id);
+            }
+            if *id.node.as_bytes() == client.node
+                && let Some(estimate) = large_estimate(&commit)
+            {
+                client.uploads.insert(
+                    tx,
+                    UploadState {
+                        estimate,
+                        ..UploadState::default()
+                    },
+                );
+                client.uploads_changed.insert(tx);
+            }
             client.pending.borrow_mut().push(Pending {
                 tx,
                 clock,
@@ -13828,6 +14523,34 @@ impl Client {
         })
     }
 
+    /// Count `bytes` of upload `tx` as stored upstream.
+    fn credit_upload(&mut self, tx: u64, bytes: u64) {
+        if let Some(upload) = self.uploads.get_mut(&tx) {
+            upload.done = upload.done.saturating_add(bytes);
+            self.uploads_changed.insert(tx);
+        }
+    }
+
+    /// Every unfinished upload's state may have changed (its link came
+    /// or went).
+    fn touch_uploads(&mut self) {
+        let open: Vec<u64> = self
+            .uploads
+            .iter()
+            .filter(|(_, upload)| upload.outcome.is_none())
+            .map(|(tx, _)| *tx)
+            .collect();
+        self.uploads_changed.extend(open);
+    }
+
+    /// A new link: what the old one was told and acknowledged is gone.
+    fn reset_push_acks(&mut self) {
+        self.unacked.clear();
+        self.acked_through = 0;
+        self.stored_upstream.clear();
+        self.touch_uploads();
+    }
+
     fn forget_once(&mut self, id: u64) {
         self.answers.remove(&id);
         self.answered_removals.remove(&id);
@@ -13968,6 +14691,16 @@ impl Client {
             #[cfg(feature = "e2ee-client")]
             parked_advice: HashMap::new(),
             pushed: HashMap::new(),
+            pushing: HashMap::new(),
+            attempted: HashSet::new(),
+            asks: HashMap::new(),
+            next_ask: 0,
+            uploads: BTreeMap::new(),
+            uploads_changed: BTreeSet::new(),
+            uploads_reported: HashMap::new(),
+            unacked: VecDeque::new(),
+            acked_through: 0,
+            stored_upstream: HashSet::new(),
             arrived: false,
             relayed_fetches: Vec::new(),
             relay_ready: false,
@@ -14119,6 +14852,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 .collect();
             // Commits, their chunk pushes and chunk requests a full queue held
             // back are sent again below from what is still owed.
+            client.pushing.clear();
+            client.asks.clear();
+            client.reset_push_acks();
             client.port.queues.outbox.borrow_mut().retain(|m| {
                 !matches!(
                     m,
@@ -14129,6 +14865,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                         | SyncMessage::ResendWhole { .. }
                         | SyncMessage::Commit { .. }
                         | SyncMessage::PushChunks { .. }
+                        | SyncMessage::HeldChunks { .. }
                         | SyncMessage::ChunkRequests { .. }
                 )
             });
@@ -15018,6 +15755,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                 {
                     let client = &mut *inner.client_mut().expect("client");
                     client.baselines.extend(baselines);
+                    if let Some(estimate) = large_estimate(&commit) {
+                        client.uploads.insert(
+                            seq,
+                            UploadState {
+                                estimate,
+                                ..UploadState::default()
+                            },
+                        );
+                        client.uploads_changed.insert(seq);
+                    }
                     client.reseals.note(&commit);
                     client.port.queues.unsent.borrow_mut().push(commit.clone());
                     client.pending.borrow_mut().push(Pending {
@@ -16121,6 +16868,251 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         ids
     }
 
+    /// Whether a link to an upstream is up.
+    pub fn connected_upstream(&self) -> bool {
+        self.inner
+            .upstream
+            .borrow()
+            .as_ref()
+            .is_some_and(|port| port.connected())
+    }
+
+    /// How far the upload of this store's commit `tx` (its local seq) has
+    /// got, if it carries large values: its bytes and a coarse state
+    /// (SPEC 19.12). `None` for a commit without them, or one that
+    /// finished long enough ago to be forgotten.
+    pub fn transfer_progress(&self, tx: u64) -> Option<TransferProgress> {
+        let inner = self.inner.without_overlay();
+        let client = inner.client()?;
+        if client.no_server() {
+            return None;
+        }
+        let connected = client.port.connected();
+        client
+            .uploads
+            .get(&tx)
+            .map(|upload| upload.progress(connected))
+    }
+
+    /// Every upload this store has under way, and the few it finished
+    /// last, oldest first.
+    pub fn transfers(&self) -> Vec<Transfer> {
+        let inner = self.inner.without_overlay();
+        let Some(client) = inner.client() else {
+            return Vec::new();
+        };
+        let mut transfers: Vec<Transfer> = if client.no_server() {
+            Vec::new()
+        } else {
+            let connected = client.port.connected();
+            client
+                .uploads
+                .iter()
+                .map(|(tx, upload)| Transfer {
+                    of: TransferOf::Upload { tx: *tx },
+                    progress: upload.progress(connected),
+                })
+                .collect()
+        };
+        transfers.extend(self.inner.downloads.borrow().cells.iter().map(
+            |((table, row, column), cell)| Transfer {
+                of: TransferOf::Download {
+                    table: table.clone(),
+                    row: *row,
+                    column: column.clone(),
+                },
+                progress: cell.progress,
+            },
+        ));
+        transfers
+    }
+
+    /// Call `listener` with the uploads whose progress changed, after the
+    /// tick that changed it: each change of state at once, and progress
+    /// within a state at most every 100 ms per upload.
+    pub fn subscribe_transfers(
+        &self,
+        listener: Box<dyn FnMut(&[Transfer])>,
+    ) -> TransferSubscription {
+        let listeners = &self.inner.transfer_listeners;
+        let id = listeners.next.get();
+        listeners.next.set(id + 1);
+        listeners.listeners.borrow_mut().push((id, listener));
+        TransferSubscription(id)
+    }
+
+    /// Stop a [`Db::subscribe_transfers`] listener.
+    pub fn unsubscribe_transfers(&self, subscription: TransferSubscription) {
+        self.inner
+            .transfer_listeners
+            .listeners
+            .borrow_mut()
+            .retain(|(id, _)| *id != subscription.0);
+        self.inner
+            .transfer_listeners
+            .dropped
+            .borrow_mut()
+            .insert(subscription.0);
+    }
+
+    /// Watch the download of the large value in `column` of `row`: its
+    /// progress (the bytes of its tree this replica holds, as
+    /// [`Db::download_progress`] counts them) reaches the
+    /// [`Db::subscribe_transfers`] listeners as it changes, at most every
+    /// 100 ms within a state, and [`Db::transfers`] lists it. The
+    /// listeners hear its progress at once, as it starts. `None` for a
+    /// value held inline, which has nothing to download. Watching fetches
+    /// nothing: reads (or keeping the value offline) do.
+    pub async fn watch_download(
+        &self,
+        table: &str,
+        row: crate::ids::RowUuid,
+        column: &str,
+    ) -> Result<Option<DownloadWatch>, Error> {
+        let Some(progress) = self.download_progress(table, row, column).await? else {
+            return Ok(None);
+        };
+        let key = (table.to_owned(), row, column.to_owned());
+        let id = {
+            let mut downloads = self.inner.downloads.borrow_mut();
+            let id = downloads.next;
+            downloads.next += 1;
+            downloads.watches.insert(id, key.clone());
+            let counted = downloads.landed;
+            let cell = downloads
+                .cells
+                .entry(key.clone())
+                .or_insert(WatchedDownload {
+                    watchers: 0,
+                    progress,
+                    reported_at: None,
+                    unreported: false,
+                    counted,
+                });
+            cell.watchers += 1;
+            cell.progress = progress;
+            cell.counted = counted;
+            cell.unreported = false;
+            cell.reported_at = Some(now_ms());
+            id
+        };
+        // The listeners hear where it starts.
+        self.tell_transfer_listeners(&[Transfer {
+            of: TransferOf::Download {
+                table: key.0,
+                row: key.1,
+                column: key.2,
+            },
+            progress,
+        }]);
+        Ok(Some(DownloadWatch(id)))
+    }
+
+    /// Stop a [`Db::watch_download`] watch.
+    pub fn unwatch_download(&self, watch: DownloadWatch) {
+        let mut downloads = self.inner.downloads.borrow_mut();
+        let Some(key) = downloads.watches.remove(&watch.0) else {
+            return;
+        };
+        if let Some(cell) = downloads.cells.get_mut(&key) {
+            cell.watchers -= 1;
+            if cell.watchers == 0 {
+                downloads.cells.remove(&key);
+            }
+        }
+    }
+
+    /// The watched downloads whose progress is due to be reported: each is
+    /// counted again when something landed since its last count, at most
+    /// every 100 ms, and reported when it changed (a change of state at
+    /// once).
+    async fn due_downloads(&self) -> Vec<Transfer> {
+        let now = now_ms();
+        let throttled = |cell: &WatchedDownload| {
+            cell.reported_at
+                .is_some_and(|at| now - at < TRANSFER_REPORT_MS)
+        };
+        let (landed, stale): (u64, Vec<_>) = {
+            let downloads = self.inner.downloads.borrow();
+            let stale = downloads
+                .cells
+                .iter()
+                .filter(|(_, cell)| cell.unreported || cell.counted != downloads.landed)
+                .map(|(key, _)| key.clone())
+                .collect();
+            (downloads.landed, stale)
+        };
+        let mut due = Vec::new();
+        for key in stale {
+            // A value gone, or now held inline, is reported done.
+            let counted = self
+                .download_progress(&key.0, key.1, &key.2)
+                .await
+                .ok()
+                .flatten();
+            let mut downloads = self.inner.downloads.borrow_mut();
+            let Some(cell) = downloads.cells.get_mut(&key) else {
+                continue;
+            };
+            cell.counted = landed;
+            let progress = counted.unwrap_or(TransferProgress {
+                total_bytes: cell.progress.total_bytes,
+                done_bytes: cell.progress.total_bytes,
+                state: TransferState::Done,
+            });
+            let state_changed = progress.state != cell.progress.state;
+            cell.unreported |= progress != cell.progress;
+            cell.progress = progress;
+            if cell.unreported && (state_changed || !throttled(cell)) {
+                cell.unreported = false;
+                cell.reported_at = Some(now);
+                due.push(Transfer {
+                    of: TransferOf::Download {
+                        table: key.0.clone(),
+                        row: key.1,
+                        column: key.2.clone(),
+                    },
+                    progress,
+                });
+            }
+        }
+        due
+    }
+
+    /// Tell the listeners what changed of transfers' progress: uploads,
+    /// and the watched `downloads` due.
+    fn report_transfers(&self, downloads: Vec<Transfer>) {
+        let listeners = &self.inner.transfer_listeners;
+        if listeners.listeners.borrow().is_empty() {
+            // Nothing listens: the changes still count down the throttle.
+            let _ = self.inner.without_overlay().due_transfers();
+            return;
+        }
+        let mut due = self.inner.without_overlay().due_transfers();
+        due.extend(downloads);
+        self.tell_transfer_listeners(&due);
+    }
+
+    /// Call the [`Db::subscribe_transfers`] listeners with `due`, unless
+    /// it is empty.
+    fn tell_transfer_listeners(&self, due: &[Transfer]) {
+        let listeners = &self.inner.transfer_listeners;
+        if due.is_empty() || listeners.listeners.borrow().is_empty() {
+            return;
+        }
+        // A listener may subscribe or unsubscribe as it runs.
+        let mut taken = std::mem::take(&mut *listeners.listeners.borrow_mut());
+        for (_, listener) in &mut taken {
+            listener(due);
+        }
+        let dropped = std::mem::take(&mut *listeners.dropped.borrow_mut());
+        taken.retain(|(id, _)| !dropped.contains(id));
+        let mut current = listeners.listeners.borrow_mut();
+        let added = std::mem::take(&mut *current);
+        *current = taken;
+        current.extend(added);
+    }
+
     /// This replica's uploads as its host reports them: what still awaits
     /// the upstream's verdict, since when, and what the upstream refused
     /// since the store opened. Refusals of the sessions it relays are
@@ -16472,7 +17464,10 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             self.inner.without_overlay().retry_awaiting().await;
         }
         self.flush_settled();
-        self.client_send().await
+        self.client_send().await?;
+        let downloads = self.due_downloads().await;
+        self.report_transfers(downloads);
+        Ok(())
     }
 
     async fn client_apply(&self) -> Result<(), Error> {
@@ -16531,11 +17526,16 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             // Chunks are not ordered with rows; everything else is applied
             // in arrival order.
             let mut queue = VecDeque::new();
+            if !inbound.is_empty() {
+                inner.downloads.borrow_mut().landed += 1;
+            }
             for message in inbound {
                 match message {
                     SyncMessage::Chunks { nodes, missing } => {
                         inner.receive_chunks(nodes, missing).await?;
                     }
+                    SyncMessage::ChunksStored { through } => inner.chunks_stored(through),
+                    SyncMessage::Held { id, held } => inner.held_answer(id, &held),
                     other => queue.push_back(other),
                 }
             }
@@ -17271,14 +18271,20 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                 client.pending.borrow_mut().settled_upstream += 1;
                             }
                             let node = client.node;
+                            client.attempted.remove(&id);
                             (node, client.pushed.remove(&tx), released)
                         };
                         // Before its record goes: a store that stops in
                         // between still names the roots when it reopens.
                         crate::large::release(&inner.conn, &released).await?;
-                        if let Some(hashes) = hashes {
-                            crate::large::mark_pushed(&inner.conn, &hashes).await?;
+                        if let Some(hashes) = &hashes {
+                            crate::large::mark_pushed(&inner.conn, hashes).await?;
                         }
+                        inner.upload_settled(
+                            (!relayed).then_some(tx),
+                            hashes.as_deref().unwrap_or_default(),
+                            accepted,
+                        );
                         inner
                             .record_settled(node, tx, accepted.then_some(landed))
                             .await?;
@@ -17774,27 +18780,28 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         let waiting = commits.split_off(pushes.len());
         let trusted = inner.identity.author == AuthorSubject::SYSTEM;
-        let mut client_guard = inner.client_mut().expect("client");
-        let client = &mut *client_guard;
-        client.port.queues.behind_reseal.set(behind_reseal);
-        if !hold {
-            client.port.queues.unsent.replace(waiting);
-        }
-        // An untrusted session's server joins no message over its budget
-        // and would end the session on every resend: a commit that large is
-        // refused here, for good, as a rejected fate.
-        if !trusted {
-            let limit = jazz_protocol::protocol_limits::MAX_UNTRUSTED_MESSAGE_BYTES;
-            let mut kept = Vec::with_capacity(commits.len());
-            for (commit, push) in commits.into_iter().zip(pushes) {
-                let size = postcard::serialize_with_flavor(
-                    &commit,
-                    postcard::ser_flavors::Size::default(),
-                )
-                .unwrap_or(usize::MAX);
-                match &commit {
-                    SyncMessage::Commit { id, .. } if size > limit => {
-                        client.refused.push(SyncMessage::Fate {
+        let (out, transport, connection, features) = {
+            let mut client_ref = inner.client_mut().expect("client");
+            let client = &mut *client_ref;
+            client.port.queues.behind_reseal.set(behind_reseal);
+            if !hold {
+                client.port.queues.unsent.replace(waiting);
+            }
+            // An untrusted session's server joins no message over its budget
+            // and would end the session on every resend: a commit that large is
+            // refused here, for good, as a rejected fate.
+            if !trusted {
+                let limit = jazz_protocol::protocol_limits::MAX_UNTRUSTED_MESSAGE_BYTES;
+                let mut kept = Vec::with_capacity(commits.len());
+                for (commit, push) in commits.into_iter().zip(pushes) {
+                    let size = postcard::serialize_with_flavor(
+                        &commit,
+                        postcard::ser_flavors::Size::default(),
+                    )
+                    .unwrap_or(usize::MAX);
+                    match &commit {
+                        SyncMessage::Commit { id, .. } if size > limit => {
+                            client.refused.push(SyncMessage::Fate {
                             id: *id,
                             outcome: Outcome::Refused {
                                 through: client.known,
@@ -17808,125 +18815,186 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                             },
                             global: false,
                         });
+                        }
+                        _ => kept.push((commit, push)),
                     }
-                    _ => kept.push((commit, push)),
                 }
+                (commits, pushes) = kept.into_iter().unzip();
             }
-            (commits, pushes) = kept.into_iter().unzip();
-        }
-        // A commit with a read through a branch view is checked against
-        // that view only by an upstream that negotiated it (jazz#5806). It
-        // is made like any serializable commit, offline too, and decided
-        // here, when a link is up: one without the feature (an older
-        // server) would check it as a root read, against other rows, so
-        // it is refused, for good, as a rejected fate.
-        let features = client
-            .port
-            .transport
-            .borrow()
-            .as_ref()
-            .map_or(crate::wire::FEATURE_NONE, |transport| {
-                transport.borrow().features()
-            });
-        if features & crate::wire::FEATURE_SERIALIZABLE_BRANCH_READS == 0 {
-            let mut kept = Vec::with_capacity(commits.len());
-            for (commit, push) in commits.into_iter().zip(pushes) {
-                match &commit {
-                    SyncMessage::Commit { id, kind, .. } if kind.reads_branch_views() => {
-                        client.refused.push(SyncMessage::Fate {
-                            id: *id,
-                            outcome: Outcome::Refused {
-                                through: client.known,
-                                error: WireError::Rejected {
-                                    reason: None,
-                                    message: "a serializable transaction that read through a \
+            // A commit with a read through a branch view is checked against
+            // that view only by an upstream that negotiated it (jazz#5806). It
+            // is made like any serializable commit, offline too, and decided
+            // here, when a link is up: one without the feature (an older
+            // server) would check it as a root read, against other rows, so
+            // it is refused, for good, as a rejected fate.
+            let features = client
+                .port
+                .transport
+                .borrow()
+                .as_ref()
+                .map_or(crate::wire::FEATURE_NONE, |transport| {
+                    transport.borrow().features()
+                });
+            if features & crate::wire::FEATURE_SERIALIZABLE_BRANCH_READS == 0 {
+                let mut kept = Vec::with_capacity(commits.len());
+                for (commit, push) in commits.into_iter().zip(pushes) {
+                    match &commit {
+                        SyncMessage::Commit { id, kind, .. } if kind.reads_branch_views() => {
+                            client.refused.push(SyncMessage::Fate {
+                                id: *id,
+                                outcome: Outcome::Refused {
+                                    through: client.known,
+                                    error: WireError::Rejected {
+                                        reason: None,
+                                        message: "a serializable transaction that read through a \
                                               branch view: not supported yet by this server"
-                                        .to_owned(),
+                                            .to_owned(),
+                                    },
                                 },
-                            },
-                            global: false,
-                        });
+                                global: false,
+                            });
+                        }
+                        _ => kept.push((commit, push)),
                     }
-                    _ => kept.push((commit, push)),
                 }
+                (commits, pushes) = kept.into_iter().unzip();
             }
-            (commits, pushes) = kept.into_iter().unzip();
-        }
-        // A read or commit with a text prefix/suffix predicate is sent
-        // only to an upstream that negotiated it: an older server cannot
-        // decode it and would drop the whole link. Otherwise it is refused
-        // here, for good, as one read's error or a rejected fate.
-        if features & crate::wire::FEATURE_TEXT_AFFIX_PREDICATES == 0 {
-            const UNSUPPORTED: &str =
-                "a starts/ends-with predicate: not supported yet by this server";
-            reads.retain(|message| match message {
-                SyncMessage::Read { id, query, .. } if query.uses_text_affix() => {
-                    client.refused.push(SyncMessage::Refused {
-                        id: *id,
-                        code: ErrorCode::Query,
-                        message: UNSUPPORTED.to_owned(),
-                    });
-                    false
-                }
-                _ => true,
-            });
-            let mut kept = Vec::with_capacity(commits.len());
-            for (commit, push) in commits.into_iter().zip(pushes) {
-                match &commit {
-                    SyncMessage::Commit { id, kind, .. } if kind.reads_text_affix() => {
-                        client.refused.push(SyncMessage::Fate {
+            // A read or commit with a text prefix/suffix predicate is sent
+            // only to an upstream that negotiated it: an older server cannot
+            // decode it and would drop the whole link. Otherwise it is refused
+            // here, for good, as one read's error or a rejected fate.
+            if features & crate::wire::FEATURE_TEXT_AFFIX_PREDICATES == 0 {
+                const UNSUPPORTED: &str =
+                    "a starts/ends-with predicate: not supported yet by this server";
+                reads.retain(|message| match message {
+                    SyncMessage::Read { id, query, .. } if query.uses_text_affix() => {
+                        client.refused.push(SyncMessage::Refused {
                             id: *id,
-                            outcome: Outcome::Refused {
-                                through: client.known,
-                                error: WireError::Rejected {
-                                    reason: None,
-                                    message: UNSUPPORTED.to_owned(),
-                                },
-                            },
-                            global: false,
+                            code: ErrorCode::Query,
+                            message: UNSUPPORTED.to_owned(),
                         });
+                        false
                     }
-                    _ => kept.push((commit, push)),
+                    _ => true,
+                });
+                let mut kept = Vec::with_capacity(commits.len());
+                for (commit, push) in commits.into_iter().zip(pushes) {
+                    match &commit {
+                        SyncMessage::Commit { id, kind, .. } if kind.reads_text_affix() => {
+                            client.refused.push(SyncMessage::Fate {
+                                id: *id,
+                                outcome: Outcome::Refused {
+                                    through: client.known,
+                                    error: WireError::Rejected {
+                                        reason: None,
+                                        message: UNSUPPORTED.to_owned(),
+                                    },
+                                },
+                                global: false,
+                            });
+                        }
+                        _ => kept.push((commit, push)),
+                    }
                 }
+                (commits, pushes) = kept.into_iter().unzip();
             }
-            (commits, pushes) = kept.into_iter().unzip();
-        }
-        for commit in &commits {
-            client.sent.record(commit);
-        }
-        // A commit names tables and columns by stored names, whichever
-        // version wrote it, so no version travels with it. One naming
-        // what the server does not hold was written under a version it
-        // never deployed, and is refused (INV-SYNC-52).
-        for (commit, (hashes, batches)) in commits.into_iter().zip(pushes) {
-            if let SyncMessage::Commit { id, .. } = &commit
-                && let Some(tx) = client.local_tx(id)
-                && !hashes.is_empty()
-            {
-                client.pushed.insert(tx, hashes);
+            for commit in &commits {
+                client.sent.record(commit);
             }
-            out.extend(batches);
-            out.push(commit);
-        }
-        #[cfg(feature = "e2ee-client")]
-        out.extend(client.discards_to_send());
-        if hold {
-            // Reads stay behind the commits they follow (INV-SYNC-49).
-            client.port.queues.outbox.borrow_mut().splice(0..0, reads);
-        } else {
-            out.extend(reads);
-        }
-        // A full outbound queue keeps the rest, in order, for the flush its
-        // drain wakes.
-        let Some(transport) = client.port.transport.borrow().clone() else {
-            return Ok(());
+            // A commit names tables and columns by stored names, whichever
+            // version wrote it, so no version travels with it. One naming
+            // what the server does not hold was written under a version it
+            // never deployed, and is refused (INV-SYNC-52).
+            for (commit, (hashes, nodes)) in commits.into_iter().zip(pushes) {
+                if let SyncMessage::Commit { id, .. } = &commit {
+                    let local = client.local_tx(id);
+                    if let Some(tx) = local
+                        && !hashes.is_empty()
+                    {
+                        client.pushed.insert(tx, hashes);
+                    }
+                    // This store's own upload starts over on this link.
+                    let own = local.filter(|_| *id.node.as_bytes() == client.node);
+                    if let Some(tx) = own
+                        && let Some(upload) = client.uploads.get_mut(&tx)
+                    {
+                        // Progress counts logical bytes, so the total
+                        // stays the values' length: what this link need
+                        // not push (held already, or repeated) counts as
+                        // done from the start.
+                        let left: u64 = nodes.iter().map(|node| node.size).sum();
+                        upload.planned = Some(upload.estimate.max(left));
+                        upload.done = upload.estimate.saturating_sub(left);
+                        client.uploads_changed.insert(tx);
+                    }
+                    if !nodes.is_empty() {
+                        // Started on an earlier link: ask what the server
+                        // still holds before pushing it again.
+                        let mut asks = VecDeque::new();
+                        if client.attempted.contains(id)
+                            && features & crate::wire::FEATURE_CHUNK_RESUME != 0
+                        {
+                            for part in nodes.chunks(HELD_CHUNKS_HASHES) {
+                                let ask = client.next_ask;
+                                client.next_ask += 1;
+                                client.asks.insert(ask, *id);
+                                asks.push_back((
+                                    ask,
+                                    part.iter().map(|node| node.request.object_hash).collect(),
+                                ));
+                            }
+                        }
+                        client.pushing.insert(
+                            *id,
+                            PushJob {
+                                tx: own,
+                                nodes: nodes.into(),
+                                ready: None,
+                                asks,
+                                asked: HashMap::new(),
+                            },
+                        );
+                    }
+                }
+                out.push(commit);
+            }
+            #[cfg(feature = "e2ee-client")]
+            out.extend(client.discards_to_send());
+            if hold {
+                // Reads stay behind the commits they follow (INV-SYNC-49).
+                client.port.queues.outbox.borrow_mut().splice(0..0, reads);
+            } else {
+                out.extend(reads);
+            }
+            // A full outbound queue keeps the rest, in order, for the flush its
+            // drain wakes.
+            let Some(transport) = client.port.transport.borrow().clone() else {
+                return Ok(());
+            };
+            let connection = client.connection;
+            // A commit's push reads the store as it goes: no borrow of the
+            // client is held across it.
+            (out, transport, connection, features)
         };
-        let connection = client.connection;
         let mut out = out.into_iter();
         while let Some(message) = out.next() {
-            if !client.port.connected() {
+            if !inner.client().expect("client").port.connected() {
                 return Ok(());
             }
+            // A commit's large-value nodes go out ahead of it. While some
+            // are left, the commit and what follows it wait in the outbox
+            // for the flush the queue's drain (or the node's arrival)
+            // wakes.
+            if let SyncMessage::Commit { id, .. } = &message
+                && !inner.push_ahead(id, &transport).await?
+            {
+                let client = inner.client().expect("client");
+                let mut held: Vec<SyncMessage> = std::iter::once(message).chain(out).collect();
+                held.append(&mut client.port.queues.outbox.borrow_mut());
+                client.port.queues.outbox.replace(held);
+                break;
+            }
+            let client = &mut *inner.client_mut().expect("client");
             let mut outgoing = message.clone();
             if let Err(id) = negotiate_pinned_read(&mut outgoing, features) {
                 client.refused.push(SyncMessage::Refused {
@@ -17986,6 +19054,7 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
         }
         // With nothing new to send, the rest of a split message still goes
         // out as the queue drains.
+        let client = &mut *inner.client_mut().expect("client");
         if !client.port.connected() {
             return Ok(());
         }
@@ -18279,6 +19348,7 @@ impl<Driver: SqlConnection + Send> Store<Driver> {
     fn detach_upstream(&self) {
         if let Some(mut client) = self.client_mut() {
             client.lose_link();
+            client.touch_uploads();
         }
     }
 
@@ -20401,7 +21471,9 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
     /// Record what a message held for session `index` may change.
     fn note_held(&self, barrier: &mut HeldWrites, message: &SyncMessage) {
         match message {
-            SyncMessage::PushChunks { .. } | SyncMessage::ChunkRequests { .. } => {}
+            SyncMessage::PushChunks { .. }
+            | SyncMessage::HeldChunks { .. }
+            | SyncMessage::ChunkRequests { .. } => {}
             SyncMessage::Read { id, .. } => {
                 barrier.reads.insert(*id);
             }
@@ -24543,18 +25615,31 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
             }
             SyncMessage::PushChunks { nodes } => {
                 let inner = self.inner.without_overlay();
-                let max_age =
-                    i64::try_from(self.inner.staging_policy.get().max_age_ms).unwrap_or(i64::MAX);
-                let expires = now_ms().saturating_add(max_age);
+                let author = receipt_author(&inner.sessions.borrow()[index].identity);
+                let resumes = self.session_features(index) & crate::wire::FEATURE_CHUNK_RESUME != 0;
+                let bytes: u64 = nodes.iter().map(|node| node.bytes.len() as u64).sum();
+                let expires = inner.receipt_expiry(&author, resumes, bytes);
                 // A relay pushes what its sessions push on to its upstream,
                 // ahead of the commits that name it.
                 let relay = inner.client().is_some();
-                let author = receipt_author(&inner.sessions.borrow()[index].identity);
+                // What a relay's upstream must still store before the
+                // session's push is acknowledged (end to end).
+                let mut pending = HashSet::new();
+                let stored_upstream = inner
+                    .client()
+                    .map(|client| client.stored_upstream.clone())
+                    .unwrap_or_default();
                 inner
                     .conn
                     .clone()
                     .scope("jazz_lv_push", async |conn| {
                         for node in nodes {
+                            if relay
+                                && !stored_upstream.contains(&node.hash)
+                                && !crate::large::settled_here(conn, &node.hash).await?
+                            {
+                                pending.insert(node.hash);
+                            }
                             // A node that fails authentication is dropped; a
                             // commit that needs it is then rejected for missing
                             // chunks.
@@ -24574,11 +25659,53 @@ impl<Driver: SqlConnection + Send> Db<Driver> {
                                     &jazz_types::large_values::ContentHash(request.object_hash),
                                 )
                                 .await?;
+                            } else if received.is_err() {
+                                // Dropped: its commit is refused for it,
+                                // so nothing waits on it upstream.
+                                pending.remove(&request.object_hash);
                             }
                         }
                         Ok(())
                     })
                     .await?;
+                inner.sessions.borrow_mut()[index].pushes.push_back(pending);
+                inner.flush_push_acks(index);
+            }
+            SyncMessage::HeldChunks { id, hashes } => {
+                let inner = self.inner.without_overlay();
+                let author = receipt_author(&inner.sessions.borrow()[index].identity);
+                let now = now_ms();
+                let max_age =
+                    i64::try_from(self.inner.staging_policy.get().max_age_ms).unwrap_or(i64::MAX);
+                let held = crate::large::held_receipts(
+                    &inner.conn,
+                    &hashes,
+                    &author,
+                    now,
+                    now.saturating_add(max_age),
+                )
+                .await?;
+                // Held counts as a push: a relay acknowledges it once its
+                // upstream stored the held nodes too.
+                let mut pending = HashSet::new();
+                if let Some(stored_upstream) =
+                    inner.client().map(|client| client.stored_upstream.clone())
+                {
+                    for (index, hash) in hashes.iter().enumerate() {
+                        if held[index / 8] & (1 << (index % 8)) != 0
+                            && !stored_upstream.contains(hash)
+                            && !crate::large::settled_here(&inner.conn, hash).await?
+                        {
+                            pending.insert(*hash);
+                        }
+                    }
+                }
+                {
+                    let session = &mut inner.sessions.borrow_mut()[index];
+                    session.outbox.push(SyncMessage::Held { id, held });
+                    session.pushes.push_back(pending);
+                }
+                inner.flush_push_acks(index);
             }
             other => return Err(unsupported(format!("server received {other:?}"))),
         }

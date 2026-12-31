@@ -1038,10 +1038,27 @@ impl WasmWrite {
         Ok(host_promise(fate, |()| JsValue::UNDEFINED))
     }
 
+    /// How far this write's upload of large values has got
+    /// (`{ totalBytes, doneBytes, state }`), or `null` for a write without
+    /// them.
+    #[wasm_bindgen(js_name = progress)]
+    pub fn progress(&self) -> Result<JsValue, JsValue> {
+        let Some(db) = &self.inner else {
+            return Ok(JsValue::NULL);
+        };
+        to_json_value(&db.binding.transfer_progress(&self.write))
+    }
+
     #[wasm_bindgen]
     pub fn close(&mut self) -> bool {
         self.inner.take().is_some()
     }
+}
+
+fn to_json_value<T: serde::Serialize>(value: &T) -> Result<JsValue, JsValue> {
+    value
+        .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(|error| JsValue::from_str(&error.to_string()))
 }
 
 /// A large value uploaded in chunks, then published as one row mutation.
@@ -2043,6 +2060,81 @@ impl WasmDb {
             .upload_status()
             .serialize(&serde_wasm_bindgen::Serializer::json_compatible())
             .map_err(|error| JsValue::from_str(&error.to_string()))
+    }
+
+    /// Every upload of large values under way, and the few that finished
+    /// last, then the watched downloads: `[{ direction: "upload", txId,
+    /// totalBytes, doneBytes, state }, { direction: "download", table, id,
+    /// column, ... }]`.
+    #[wasm_bindgen(js_name = transfers)]
+    pub fn transfers(&self) -> Result<JsValue, JsValue> {
+        to_json_value(&self.binding()?.transfers())
+    }
+
+    /// Call `callback` with the transfers whose progress changed, as
+    /// [`Self::transfers`] lists them; returns an id for
+    /// `unsubscribeTransfers`.
+    #[wasm_bindgen(js_name = subscribeTransfers)]
+    pub fn subscribe_transfers(&self, callback: js_sys::Function) -> Result<f64, JsValue> {
+        let subscription = self.binding()?.subscribe_transfers(move |transfers| {
+            if let Ok(value) = to_json_value(&transfers) {
+                let _ = callback.call1(&JsValue::NULL, &value);
+            }
+        });
+        Ok(subscription.0 as f64)
+    }
+
+    #[wasm_bindgen(js_name = unsubscribeTransfers)]
+    pub fn unsubscribe_transfers(&self, id: f64) -> Result<(), JsValue> {
+        self.binding()?
+            .unsubscribe_transfers(jazz::db::TransferSubscription(id as u64));
+        Ok(())
+    }
+
+    /// How much of `column` of row `row` (its id's 16 bytes) this replica
+    /// holds: `{ totalBytes, doneBytes, state }`, or `null` for a value
+    /// held inline.
+    #[wasm_bindgen(js_name = downloadProgress)]
+    pub fn download_progress(
+        &self,
+        table: String,
+        row: Vec<u8>,
+        column: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        let future = self
+            .binding()?
+            .download_progress(table, &row, column)
+            .map_err(host_error)?;
+        Ok(host_promise(future, |progress| {
+            to_json_value(&progress).unwrap_or(JsValue::NULL)
+        }))
+    }
+
+    /// Watch the download of the value in `column` of row `row` (its id's
+    /// 16 bytes): its progress joins `transfers` and the transfer
+    /// listeners as chunks land. Resolves to an id for `unwatchDownload`,
+    /// or `null` for a value held inline.
+    #[wasm_bindgen(js_name = watchDownload)]
+    pub fn watch_download(
+        &self,
+        table: String,
+        row: Vec<u8>,
+        column: String,
+    ) -> Result<js_sys::Promise, JsValue> {
+        let future = self
+            .binding()?
+            .watch_download(table, &row, column)
+            .map_err(host_error)?;
+        Ok(host_promise(future, |watch| match watch {
+            Some(watch) => JsValue::from_f64(watch as f64),
+            None => JsValue::NULL,
+        }))
+    }
+
+    #[wasm_bindgen(js_name = unwatchDownload)]
+    pub fn unwatch_download(&self, watch: f64) -> Result<(), JsValue> {
+        self.binding()?.unwatch_download(watch as u64);
+        Ok(())
     }
 
     /// Ids of `table`'s rows with a write the server has neither accepted

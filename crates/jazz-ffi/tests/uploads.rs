@@ -4,7 +4,10 @@ mod common;
 
 use base64::Engine as _;
 use common::*;
-use jazz_ffi::JazzHandle;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
+
+use jazz_ffi::{JazzHandle, StateListener};
 use serde_json::json;
 
 /// A bytes value uploaded in pieces becomes one row's value; an update
@@ -35,6 +38,30 @@ fn uploads_stream_a_value_in_pieces() {
     );
     assert_eq!(stored["label"], "big");
     let id = stored["id"].as_str().unwrap().to_owned();
+    // A local app holds all of its own value.
+    let held = parse(
+        &jazz
+            .download_progress("things".into(), id.clone(), "blob".into())
+            .unwrap(),
+    );
+    assert_eq!(
+        held,
+        json!({ "totalBytes": bytes.len(), "doneBytes": bytes.len(), "state": "done" })
+    );
+    // Without a server nothing uploads.
+    assert_eq!(parse(&jazz.transfers().unwrap()), json!([]));
+    // A watched download is listed until unwatched.
+    let watch = jazz
+        .watch_download("things".into(), id.clone(), "blob".into())
+        .unwrap()
+        .expect("a chunked value");
+    assert_eq!(
+        parse(&jazz.transfers().unwrap()),
+        json!([{ "direction": "download", "table": "things", "id": id, "column": "blob",
+            "totalBytes": bytes.len(), "doneBytes": bytes.len(), "state": "done" }])
+    );
+    jazz.unwatch_download(watch);
+    assert_eq!(parse(&jazz.transfers().unwrap()), json!([]));
 
     let update = jazz
         .clone()
@@ -172,6 +199,22 @@ fn uploads_refuse_what_would_escape_and_work_through_the_c_abi() {
     let stored = call("uploadFinish", json!({ "upload": upload, "tier": "local" })).unwrap();
     assert_eq!(stored["blob"], "AQID");
     assert!(call("uploadPush", json!({ "upload": upload, "bytes": "AQID" })).is_err());
+    // With "handle", the row comes with the transaction to follow its
+    // upload by; a value held inline has none to follow.
+    let handled = call(
+        "uploadBegin",
+        json!({ "table": "things", "column": "blob", "row": row }),
+    )
+    .unwrap()["upload"]
+        .clone();
+    call("uploadPush", json!({ "upload": handled, "bytes": "AQID" })).unwrap();
+    let finished = call("uploadFinish", json!({ "upload": handled, "handle": true })).unwrap();
+    assert_eq!(finished["row"]["blob"], "AQID", "{finished}");
+    let transaction = finished["transaction"].as_str().expect("a transaction");
+    assert_eq!(
+        call("transferProgress", json!({ "transaction": transaction })).unwrap(),
+        json!(null)
+    );
     let aborted = call(
         "uploadBegin",
         json!({ "table": "things", "column": "blob", "row": row }),
@@ -193,7 +236,101 @@ fn uploads_refuse_what_would_escape_and_work_through_the_c_abi() {
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
     unsafe { jazz_close(h) };
+}
+
+struct States(Mutex<mpsc::Sender<serde_json::Value>>);
+impl StateListener for States {
+    fn on_change(&self, state_json: String) {
+        let _ = self.0.lock().unwrap().send(parse(&state_json));
+    }
+}
+
+/// An upload's progress reaches `transfers` and the `transfers` watch,
+/// named by its transaction, until it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uploads_progress_is_reported_until_done() {
+    let app_id = jazz_app_support::AppId::random();
+    let server = jazz_server::JazzServer::builder()
+        .with_app_id(app_id)
+        .start()
+        .await
+        .unwrap();
+    let config = json!({
+        "app": KITCHEN_APP,
+        "permissions": json!({ "$schema": "https://jazz.tools/schemas/jazz.permissions.v1.json",
+            "tables": { "things": {
+            "read": "true", "insert": "true", "update": "true", "delete": "true" } } })
+            .to_string(),
+        "appId": app_id.to_string(),
+        "serverUrl": server.base_url(),
+        "backendSecret": server.backend_secret(),
+        "adminSecret": server.admin_secret(),
+        "session": { "issuer": "jazz:backend", "subject": "uploader" },
+        "contract": 2,
+    })
+    .to_string();
+    tokio::task::spawn_blocking(move || {
+        let jazz = JazzHandle::open(config).unwrap();
+        assert_eq!(parse(&jazz.transfers().unwrap()), json!([]));
+        let (sender, changes) = mpsc::channel();
+        let watch = jazz
+            .watch_transfers(Arc::new(States(Mutex::new(sender))))
+            .unwrap();
+        let bytes: Vec<u8> = (0..3_000_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let upload = jazz
+            .clone()
+            .begin_upload(
+                "things".into(),
+                "blob".into(),
+                "insert".into(),
+                None,
+                Some(json!({ "label": "big", "count": 1, "flag": true, "tags": [] }).to_string()),
+            )
+            .unwrap();
+        for piece in bytes.chunks(256 * 1024) {
+            upload.push(piece.to_vec()).unwrap();
+        }
+        upload.finish().unwrap();
+        let transaction = upload.transaction().expect("the upload's transaction");
+        jazz.wait_for_sync("global".into()).unwrap();
+
+        // The watch reports the upload until it is done.
+        let mut last = None;
+        while let Ok(reported) = changes.recv_timeout(Duration::from_secs(10)) {
+            let transfer = reported.as_array().unwrap()[0].clone();
+            assert_eq!(transfer["direction"], "upload", "{transfer}");
+            assert_eq!(transfer["transaction"], transaction, "{transfer}");
+            // In the value's bytes, however its leaves are stored.
+            assert_eq!(transfer["totalBytes"], bytes.len(), "{transfer}");
+            let done = transfer["state"] == "done";
+            last = Some(transfer);
+            if done {
+                break;
+            }
+        }
+        let last = last.expect("a report");
+        assert_eq!(last["doneBytes"], last["totalBytes"], "{last}");
+        assert_eq!(
+            parse(&jazz.transfer_progress(transaction.clone()).unwrap()),
+            {
+                let mut progress = last.clone();
+                let fields = progress.as_object_mut().unwrap();
+                fields.remove("transaction");
+                fields.remove("direction");
+                progress
+            }
+        );
+        let listed = parse(&jazz.transfers().unwrap());
+        assert_eq!(listed.as_array().unwrap().last(), Some(&last), "{listed}");
+
+        watch.cancel();
+        jazz.shutdown().unwrap();
+    })
+    .await
+    .unwrap();
 }

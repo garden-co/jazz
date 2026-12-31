@@ -201,6 +201,16 @@ public class UniffiNative internal constructor(private val root: JazzHandle) : N
     override fun waitForSync(tier: String): Unit = live { handle.waitForSync(tier) }
     override fun sessionState(): String? = live { handle.sessionState() }
     override fun syncStatus(): String = live { handle.syncStatus() }
+    override fun transfers(): String = live { handle.transfers() }
+    override fun transferProgress(transaction: String): String? =
+        live { handle.transferProgress(transaction) }.takeUnless { it == "null" }
+    override fun downloadProgress(table: String, id: String, column: String): String? =
+        live { handle.downloadProgress(table, id, column) }.takeUnless { it == "null" }
+    override fun watchDownload(table: String, id: String, column: String): Long? =
+        live { handle.watchDownload(table, id, column) }?.toLong()
+    override fun unwatchDownload(watch: Long) {
+        live { handle.unwatchDownload(watch.toULong()) }
+    }
     override fun refresh(): Unit = live { handle.refresh() }
     override fun bundle(): String? = live { handle.bundle() }
     override fun memberAdd(table: String, id: String, accountId: String, tier: String?): String =
@@ -214,9 +224,15 @@ public class UniffiNative internal constructor(private val root: JazzHandle) : N
     override fun beginUpload(table: String, column: String, kind: String, id: String?, rowJson: String?): NativeUpload {
         val upload = live { handle.beginUpload(table, column, kind, id, rowJson) }
         return object : NativeUpload {
+            @Volatile private var transaction: String? = null
             override fun push(bytes: ByteArray): Unit = call { upload.push(bytes) }
-            override fun finish(): String = try { call { upload.finish() } } finally { upload.destroy() }
+            override fun finish(): String = try {
+                call { upload.finish() }.also { transaction = upload.transaction() }
+            } finally {
+                upload.destroy()
+            }
             override fun abort(): Unit = try { call { upload.abort() } } finally { upload.destroy() }
+            override fun transaction(): String? = transaction
         }
     }
     override fun link(bearer: String): String = live { handle.link(bearer) }
@@ -281,6 +297,20 @@ public class UniffiNative internal constructor(private val root: JazzHandle) : N
             override fun onChange(stateJson: String) = onError(stateJson)
         }
         val watch = live { handle.watchMutationErrors(listener) }
+        return {
+            try {
+                watch.cancel()
+            } finally {
+                watch.destroy()
+            }
+        }
+    }
+
+    override fun watchTransfers(onChange: (String) -> Unit): () -> Unit {
+        val listener = object : uniffi.jazz_ffi.StateListener {
+            override fun onChange(stateJson: String) = onChange(stateJson)
+        }
+        val watch = live { handle.watchTransfers(listener) }
         return {
             try {
                 watch.cancel()

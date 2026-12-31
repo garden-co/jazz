@@ -252,7 +252,29 @@ another thread.
   Refusals from before the first watch come first. With `outcome_unknown` the
   server may have applied the write already: read the row before writing it
   again.
-- Every watch (session, sync, mutation errors) ends when the app closes,
+- `transfers()` / `"transfers"`: the uploads of large values under way,
+  and the few that finished last, then the watched downloads, as
+  `[{"direction": "upload", "transaction", "totalBytes", "doneBytes",
+  "state"}, {"direction": "download", "table", "id", "column", …}]` (state
+  `staging`, `waiting`, `transferring`, `done` or `failed`; `transaction`
+  as `mutationErrors` names it). `watch_transfers(listener)` /
+  `jazz_watch(h, "transfers", …)` reports the transfers whose progress
+  changed: each change of state at once, progress within a state at most
+  every 100 ms.
+- One write's upload: `Upload.transaction()` after `finish()` (C:
+  `"uploadFinish"` with `"handle": true` returns `{"row", "transaction"}`)
+  names it, and `transfer_progress(transaction)` / `"transferProgress"`
+  reports its `{"totalBytes", "doneBytes", "state"}`, or `null` once
+  forgotten (the last 64 finished are kept) or for a value held inline.
+- `download_progress(table, id, column)` / `"downloadProgress"`: how much
+  of a large value this app holds, `{"totalBytes", "doneBytes", "state"}`,
+  or `null` for a value held inline.
+- `watch_download(table, id, column)` / `"watchDownload"` returns a watch
+  id (or `null` for a value held inline): the value's download then joins
+  `transfers` and the transfers watch as its chunks land, until
+  `unwatch_download(watch)` / `"unwatchDownload" {"watch"}`. Watching
+  fetches nothing; reading the value (or keeping it offline) does.
+- Every watch (session, sync, mutation errors, transfers) ends when the app closes,
   whichever way (`shutdown`, `sign_out`, `delete_client_storage`): a last
   state `{"kind": "closed", "message"}` (UniFFI), or a last callback with
   kind `"error"` and `{"kind": "closed", …}` (C), after which nothing

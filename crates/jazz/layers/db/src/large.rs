@@ -2062,59 +2062,178 @@ async fn held_bytes<Driver: SqlConnection + Send>(
     }
 }
 
-/// The nodes of `value` to push for a commit: all but those under the
-/// trees of `named` (roots of the settled version the commit names as its
-/// source), which the upstream counts as the writer's (SPEC 19.4). A
-/// node held by the upstream for others proves nothing, so nothing else
-/// is skipped. `Err` lists the nodes this replica must fetch first.
+/// One node of a push plan ([`push_plan`]): its bytes are read only as it
+/// goes out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlannedNode {
+    pub(crate) request: ChunkRequest,
+    /// What progress counts for it: a leaf's logical bytes (as its parent
+    /// counts them), none for a branch. Batches are cut by encoded bytes.
+    pub(crate) size: u64,
+}
+
+/// The nodes of `value` to push for a commit, without their bytes: all
+/// but those under the trees of `named` (roots of the settled version the
+/// commit names as its source), which the upstream counts as the writer's
+/// (SPEC 19.4). A node held by the upstream for others proves nothing, so
+/// nothing else is skipped. `Err` lists the nodes this replica must fetch
+/// first.
+///
+/// Only branches are read (they name their children); a leaf is sized
+/// from its stored row, so planning a value costs its branch bytes, not
+/// its leaves'. The leaves are read a batch at a time as the transport
+/// takes them ([`push_bytes`]).
 ///
 /// `relayed`: the commit is a session's. Its writer pushed here every node
 /// not under the version it names, which this relay may lack or hold only
 /// partly: a node missing here is one the upstream has, or refuses the
 /// commit for.
-pub(crate) async fn to_push<Driver: SqlConnection + Send>(
+pub(crate) async fn push_plan<Driver: SqlConnection + Send>(
     conn: &Storage<Driver>,
-    chunks: &Chunks,
     value: &LargeValueRef,
     named: &BTreeSet<[u8; 32]>,
     relayed: bool,
-) -> Result<Result<Vec<(ChunkRequest, Vec<u8>)>, Vec<ChunkRequest>>, Error> {
+) -> Result<Result<Vec<PlannedNode>, Vec<ChunkRequest>>, Error> {
     let covered = named_nodes(conn, named).await?;
     let mut out = Vec::new();
     let mut absent = Vec::new();
-    let mut stack = vec![request_of(&value.root)];
+    let mut stack = vec![(request_of(&value.root), value.byte_length)];
     let mut seen = BTreeSet::new();
-    while let Some(request) = stack.pop() {
+    while let Some((request, logical)) = stack.pop() {
         if covered.contains(&request.object_hash) || !seen.insert(request.object_hash) {
             continue;
         }
-        let bytes = match stored_bytes(conn, chunks, &request).await {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) if relayed => continue,
-            Ok(None) => {
-                absent.push(request);
-                continue;
+        let found: Option<(i64, bool)> = (async {
+            let mut statement = conn.prepare(
+                "SELECT length(bytes), EXISTS (SELECT 1 FROM _jazz_lv_edge WHERE parent = n.hash) \
+                 FROM _jazz_lv_node n WHERE hash = ?1",
+                true,
+            )?;
+            {
+                statement
+                    .query_row([request.object_hash.as_slice()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .await
+                    .optional()
             }
-            // In the chunk store: a fetch is under way.
-            Err(error) if is_missing(&error) => {
+        })
+        .await
+        .map_err(storage)?;
+        let Some((_, branch)) = found else {
+            if !relayed {
                 absent.push(request);
-                continue;
             }
-            Err(error) => return Err(error),
+            continue;
         };
-        // Stored nodes were verified on the way in.
-        if let ChunkNode::Branch { children, .. } =
-            lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
-        {
-            stack.extend(children.iter().map(|child| request_of(&child.node_ref)));
+        // Progress counts the logical bytes leaves carry; a branch
+        // carries none of its own.
+        let size = if branch { 0 } else { logical };
+        if branch {
+            // A branch's bytes stay in this store; stored nodes were
+            // verified on the way in.
+            let Some(bytes) = node(conn, &request.object_hash).await? else {
+                if !relayed {
+                    absent.push(request);
+                }
+                continue;
+            };
+            if let ChunkNode::Branch { children, .. } =
+                lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
+            {
+                stack.extend(
+                    children
+                        .iter()
+                        .map(|child| (request_of(&child.node_ref), child.metrics.byte_length)),
+                );
+            }
         }
-        out.push((request, bytes));
+        out.push(PlannedNode { request, size });
     }
     Ok(if absent.is_empty() {
         Ok(out)
     } else {
         Err(absent)
     })
+}
+
+/// How much of the tree under `root` (`length` logical bytes, the root's
+/// as its descriptor counts it) this store holds: (held, total) logical
+/// bytes. Only branches are read; a leaf counts as held once its node is
+/// stored, here or in the chunk store. A subtree whose branch is missing
+/// counts whole, as not held.
+pub(crate) async fn held_under<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    root: &[u8; 32],
+    length: u64,
+) -> Result<(u64, u64), Error> {
+    let mut held = 0u64;
+    let mut total = 0u64;
+    let mut stack = vec![(*root, length)];
+    while let Some((hash, logical)) = stack.pop() {
+        let found: Option<bool> = (async {
+            let mut statement = conn.prepare(
+                "SELECT EXISTS (SELECT 1 FROM _jazz_lv_edge WHERE parent = n.hash) \
+                 FROM _jazz_lv_node n WHERE hash = ?1",
+                true,
+            )?;
+            {
+                statement
+                    .query_row([hash.as_slice()], |r| r.get(0))
+                    .await
+                    .optional()
+            }
+        })
+        .await
+        .map_err(storage)?;
+        match found {
+            None => total = total.saturating_add(logical),
+            Some(false) => {
+                total = total.saturating_add(logical);
+                held = held.saturating_add(logical);
+            }
+            Some(true) => {
+                let Some(bytes) = node(conn, &hash).await? else {
+                    total = total.saturating_add(logical);
+                    continue;
+                };
+                if let ChunkNode::Branch { children, .. } =
+                    lv::decode_node_untyped_verified(&bytes).map_err(corrupt)?
+                {
+                    stack.extend(
+                        children
+                            .iter()
+                            .map(|child| (child.node_ref.object_hash.0, child.metrics.byte_length)),
+                    );
+                }
+            }
+        }
+    }
+    Ok((held, total))
+}
+
+/// What [`push_bytes`] finds of a planned node.
+pub(crate) enum PushBytes {
+    Bytes(Vec<u8>),
+    /// This store no longer holds it: it must be fetched first.
+    Absent,
+    /// Only a chunk store holds it, and answers asynchronously: the read
+    /// is demand for its next fetch.
+    Fetching,
+}
+
+/// A planned node's bytes, to push now.
+pub(crate) async fn push_bytes<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    chunks: &Chunks,
+    request: &ChunkRequest,
+) -> Result<PushBytes, Error> {
+    match stored_bytes(conn, chunks, request).await {
+        Ok(Some(bytes)) => Ok(PushBytes::Bytes(bytes)),
+        Ok(None) => Ok(PushBytes::Absent),
+        Err(error) if is_missing(&error) => Ok(PushBytes::Fetching),
+        Err(error) => Err(error),
+    }
 }
 
 /// The upstream accepted (or finally refused) the commit these nodes were
@@ -2156,6 +2275,62 @@ pub(crate) async fn install_fetched<Driver: SqlConnection + Send>(
         },
     )
     .await
+}
+
+/// Whether this store holds `hash` and owes its upstream nothing for it:
+/// a relay counts a session's push of such a node as stored upstream.
+pub(crate) async fn settled_here<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hash: &[u8; 32],
+) -> Result<bool, Error> {
+    conn.cached_row(
+        "SELECT EXISTS (SELECT 1 FROM _jazz_lv_node WHERE hash = ?1) \
+         AND NOT EXISTS (SELECT 1 FROM _jazz_lv_unpushed WHERE hash = ?1)",
+        [hash.as_slice()],
+        |r| r.get(0),
+    )
+    .await
+    .map_err(storage)
+}
+
+/// Which of `hashes` `author` holds under a receipt unexpired at `now`,
+/// a bit per hash in order (least significant first). Those it holds are
+/// kept until `extend_to` at least, so they last until the commit.
+pub(crate) async fn held_receipts<Driver: SqlConnection + Send>(
+    conn: &Storage<Driver>,
+    hashes: &[[u8; 32]],
+    author: &[u8],
+    now: i64,
+    extend_to: i64,
+) -> Result<Vec<u8>, Error> {
+    let mut bits = vec![0u8; hashes.len().div_ceil(8)];
+    for (index, hash) in hashes.iter().enumerate() {
+        let held: bool = conn
+            .cached_row(
+                "SELECT EXISTS (SELECT 1 FROM _jazz_lv_receipt \
+                 WHERE hash = ?1 AND author = ?2 AND expires > ?3)",
+                crate::storage::params![hash.as_slice(), author, now],
+                |r| r.get(0),
+            )
+            .await
+            .map_err(storage)?;
+        if held {
+            bits[index / 8] |= 1 << (index % 8);
+            (async {
+                let mut statement = conn.prepare(
+                    "UPDATE _jazz_lv_receipt SET expires = MAX(expires, ?3) \
+                     WHERE hash = ?1 AND author = ?2",
+                    true,
+                )?;
+                statement
+                    .execute(crate::storage::params![hash.as_slice(), author, extend_to])
+                    .await
+            })
+            .await
+            .map_err(storage)?;
+        }
+    }
+    Ok(bits)
 }
 
 /// Store a node a session (`author`) pushed ahead of its commit, held by

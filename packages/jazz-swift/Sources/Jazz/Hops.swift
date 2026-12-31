@@ -228,16 +228,17 @@ extension Client {
 /// The bytes of a streamed upload.
 extension Client {
     /// Inserts `row` with `column` (bytes or text) streamed from `bytes`.
+    /// The `Write` holds the row (`value`) and follows its value's upload.
     public func upload<I: Insert, S: AsyncSequence & Sendable>(
         _ row: I, column: String, from bytes: S
-    ) async throws -> I.Row where S.Element == Data {
+    ) async throws -> Write<I.Row> where S.Element == Data {
         try await upload(I.Row.self, column: column, kind: "insert", id: nil, row: row, from: bytes)
     }
 
     /// Replaces `column` of row `id` with what `bytes` streams.
     public func upload<R: Updatable, S: AsyncSequence & Sendable>(
         _ type: R.Type, id: Jazz.ID, column: String, from bytes: S
-    ) async throws -> R where S.Element == Data {
+    ) async throws -> Write<R> where S.Element == Data {
         try await upload(R.self, column: column, kind: "update", id: id, row: Optional<NoRow>.none, from: bytes)
     }
 
@@ -246,7 +247,7 @@ extension Client {
 
     func upload<R: Row, E: Encodable, S: AsyncSequence & Sendable>(
         _ type: R.Type, column: String, kind: String, id: Jazz.ID?, row: E?, from bytes: S
-    ) async throws -> R where S.Element == Data {
+    ) async throws -> Write<R> where S.Element == Data {
         try await Self.typed {
             let rowJSON = try row.map { try Coding.json($0, userInfo) }
             let upload = try await self.controlled { handle in
@@ -257,7 +258,9 @@ extension Client {
                     try await Self.run { try upload.push(bytes: chunk) }
                 }
                 let stored = try await Self.run { try upload.finish() }
-                return try Coding.decode(R.self, stored, userInfo)
+                return Write(
+                    value: try Coding.decode(R.self, stored, userInfo), transaction: upload.transaction(),
+                    client: self)
             } catch {
                 try? await Self.run { try upload.abort() }
                 throw error

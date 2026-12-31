@@ -80,6 +80,24 @@ public interface Native : AutoCloseable {
     /** Calls [onError] with each refused write nobody waited on (JSON); returns a cancel. */
     public fun watchMutationErrors(onError: (String) -> Unit): () -> Unit = {}
 
+    /** Uploads of large values under way, and the few that finished last, then watched downloads, as JSON. */
+    public fun transfers(): String = "[]"
+
+    /** Calls [onChange] with the transfers whose progress changed (JSON); returns a cancel. */
+    public fun watchTransfers(onChange: (String) -> Unit): () -> Unit = {}
+
+    /** How far one write's upload ([transaction]) has got, as JSON, or `null`. */
+    public fun transferProgress(transaction: String): String? = null
+
+    /** How much of [column]'s large value in row [id] this app holds, as JSON, or `null` (held inline). */
+    public fun downloadProgress(table: String, id: String, column: String): String? = null
+
+    /** Watches [column]'s large value in row [id]: a watch id for [unwatchDownload], or `null` (held inline). */
+    public fun watchDownload(table: String, id: String, column: String): Long? = null
+
+    /** Stops a [watchDownload] watch. */
+    public fun unwatchDownload(watch: Long) {}
+
     /** The end user's session as JSON, or `null` for a local app or a backend. */
     public fun sessionState(): String? = null
 
@@ -211,6 +229,9 @@ public interface NativeUpload {
     public fun push(bytes: ByteArray)
     public fun finish(): String
     public fun abort()
+
+    /** Once finished: the transaction the value uploads under, for [Native.transferProgress]. */
+    public fun transaction(): String? = null
 }
 
 /** One call that can be cut short: see [Native.newCall]. */

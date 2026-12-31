@@ -314,6 +314,25 @@ pub unsafe extern "C" fn jazz_call(
             }
             "session" => core.session_state()?.unwrap_or_else(|| "null".into()),
             "syncStatus" => core.sync_status()?,
+            "transfers" => core.transfers()?,
+            "transferProgress" => core.transfer_progress(&string("transaction")?)?,
+            "downloadProgress" => {
+                core.download_progress(&string("table")?, &string("id")?, &string("column")?)?
+            }
+            "watchDownload" => Json::from(core.watch_download(
+                &string("table")?,
+                &string("id")?,
+                &string("column")?,
+            )?)
+            .to_string(),
+            "unwatchDownload" => {
+                let watch = args
+                    .get("watch")
+                    .and_then(Json::as_u64)
+                    .ok_or_else(|| refused("\"watch\" must be a watch id"))?;
+                core.unwatch_download(watch);
+                "null".into()
+            }
             "refresh" => {
                 core.refresh()?;
                 "null".into()
@@ -390,7 +409,14 @@ pub unsafe extern "C" fn jazz_call(
                         "streaming uploads inside a transaction",
                     ));
                 }
-                core.upload_finish(parse_tx(&string("upload")?)?, &opts(false)?)?
+                let (row, transaction) =
+                    core.upload_finish(parse_tx(&string("upload")?)?, &opts(false)?)?;
+                if args.get("handle").and_then(Json::as_bool) == Some(true) {
+                    let row: Json = serde_json::from_str(&row).unwrap_or(Json::Null);
+                    json!({ "row": row, "transaction": transaction }).to_string()
+                } else {
+                    row
+                }
             }
             "uploadAbort" => {
                 core.upload_abort(parse_tx(&string("upload")?)?)?;

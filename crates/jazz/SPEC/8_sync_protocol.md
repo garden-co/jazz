@@ -166,6 +166,9 @@ Messages, with their postcard variant tags:
 | 25  | `CurrentHidden`      | server → client | Ahead of a history or past read's rows: a listed row's current version the reader may not read (§8.4), only with `FEATURE_HIDDEN_CURRENT` |
 | 28  | `HeldUploads`        | server → client | What a relay holds for a replica with the keys (§8.13), only with `FEATURE_HOLDS_UPLOADS`                                                 |
 | 29  | `SettleUpload`       | client → server | What a replica says of such a commit (§8.13), only with `FEATURE_HOLDS_UPLOADS`                                                           |
+| 30  | `ChunksStored`       | server → client | The session's first `through` pushes are stored, end to end (§8.12), only with `FEATURE_CHUNK_ACKS`                                       |
+| 31  | `HeldChunks`         | client → server | Before a push resumes: which of these nodes the server holds for this session (§8.12), only with `FEATURE_CHUNK_RESUME`                   |
+| 32  | `Held`               | server → client | The answer to `HeldChunks`, a bit per hash (§8.12)                                                                                        |
 
 A replica stores pending uploads as rows of their parts, never as encoded
 messages (§8.3), so no tag needs to stay put for storage. No server-sent message has tag 0 or 1, which lets a client tell a
@@ -1329,6 +1332,21 @@ each citing the row version that holds the value (by stored names), and the
 server answers only for a version the reader may read, with nodes of that
 version's tree (`Chunks { nodes, missing }`). A row is installed only once its
 chunks are present (`INV-SYNC-46`).
+
+Two optional exchanges are negotiated by `Hello` feature bits; protocol
+version 6 is unchanged, and their messages take new tags after the existing
+ones, so a peer without the bit neither sends nor receives them:
+
+- `FEATURE_CHUNK_ACKS` (`1 << 28`): the server answers each `PushChunks`, once
+  its nodes are stored, with `ChunksStored { through }` (tag 30), `through`
+  counting the session's pushes on this link from 1. A relay sends it only
+  once its own upstream stored the nodes (SPEC 19.8, Relays).
+- `FEATURE_CHUNK_RESUME` (`1 << 29`): before pushing again the nodes of a
+  commit whose push started on an earlier link, the client sends
+  `HeldChunks { id, hashes }` (tag 31) and waits for `Held { id, held }`
+  (tag 32), a bit per hash (least significant first) set where an unexpired
+  receipt of the session's author holds it. `HeldChunks` counts as a push for
+  `ChunksStored`.
 
 Within a session the server ships later versions' chunked cells as deltas over
 the version it last shipped of that row. A replica that cannot apply a delta

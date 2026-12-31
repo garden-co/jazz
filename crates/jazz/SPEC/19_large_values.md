@@ -31,7 +31,9 @@ Invariant digest:
   same logical value, however the epoch grows.
 - `INV-CONTENT-3`: nodes and edits are disclosed only through a readable row
   version that reaches them; knowing a hash or holding a cached node grants
-  nothing, and the server never reveals whether it holds a node.
+  nothing, and the server never reveals whether it holds a node, except to a
+  session asking about nodes it pushed itself, under its own unexpired receipt
+  (§19.8, resumable pushes).
 - `INV-CONTENT-4`: staging nodes creates no readable state and authorizes no
   write.
 - `INV-CONTENT-5`: only an ordinarily authorized write of the owning row adds
@@ -214,7 +216,10 @@ and the binding upload APIs). Those nodes are held by an upload lease
 (`_jazz_lv_receipt`) until the commit referencing them lands or the staging
 maximum age passes. A relay keeps every receipt while it has a commit left to
 upload: one it has not applied (SPEC 8 §8.2) holds its nodes by nothing else.
-A streamed value staged in an open transaction keeps its
+A session that resumes interrupted pushes (§19.8) gets the longer resumable age
+instead, for as many bytes per that age as its author's quota allows
+(`resumable_max_age_ms`, `resumable_quota_bytes`; 24 h and 1 GiB by default);
+past the quota its pushes get the maximum age. A streamed value staged in an open transaction keeps its
 upload lease in the transaction until the transaction commits or is
 abandoned; a commit whose lease expired meanwhile is refused, since its nodes
 may be gone.
@@ -441,11 +446,32 @@ A client keeps the trees its waiting commits name until they settle, also
 when its rows hold them no more, so that it can send them again on a new
 link.
 
+The push is planned from the tree's branches alone and its leaves are read a
+batch at a time as the link takes them, so pushing a value holds at most a
+batch of it in memory beyond what the link queued; the commit waits behind
+its last batch. Over a link that negotiated `FEATURE_CHUNK_ACKS`, the server
+acknowledges each push once its nodes are stored (`ChunksStored`, §8.12), and
+the client counts its upload's progress by them; otherwise by what it handed
+to the link.
+
+**Resumable pushes.** A commit whose push started on an earlier link, or
+before the client restarted, is not pushed again whole over a link that
+negotiated `FEATURE_CHUNK_RESUME`: the client first names the nodes it would
+push (`HeldChunks`), and the server answers, a bit per node, which it holds
+under an unexpired receipt of this session's author, extending those receipts
+to the commit. The client pushes only the rest. Only the asker's own receipts
+count: a node held for anyone else reads as not held, so the answer reveals
+nothing the asker did not push (`INV-CONTENT-3`).
+
 **Relays.** A relay resolves its sessions' deltas against its own store and
 re-encodes against what its upstream link knows, per direction, as above. When
 that leaves nodes the relay lacks and the version it names does not hold, it
 sends the op naming the version the session named. A worker is its tabs'
-authority for pulls.
+authority for pulls. A relay acknowledges a session's push, and its `Held`
+answer, end to end: only once its own upstream stored those nodes (or, an
+upstream that does not acknowledge, was handed them), so a tab behind a worker
+sees its upload reach the server, not the worker. Each hop resumes its own
+pushes.
 
 **Lazy, range-shaped pulls.** Receiving a descriptor never pulls nodes by
 itself: a node is pulled when a read needs it. A partial read (§19.5) maps its
@@ -830,6 +856,23 @@ age bounds abandoned uploads.
 
 Bindings copy completed results into host-owned buffers. The public API does
 not expose epochs, cells, node hashes, tree nodes, leases or retry state.
+
+**Transfer progress.** It may expose how far a transfer got, in bytes and a
+coarse state, and nothing finer. An upload is a commit's: `totalBytes` is its
+values' logical length, `doneBytes` the part of it the server stored (§19.8,
+acknowledged end to end; nodes it already held count as stored), and its
+state one of `staging` (not started on this link), `waiting` (offline or
+waiting to try again, without saying which), `transferring`, `done` (the
+commit was accepted) or `failed` (refused). A download is a cell's: the bytes
+of its tree the replica holds out of all of them, `done` once it holds them
+all. A download is reported only while the app watches its cell, by table, row
+and column: watching fetches nothing, and the replica counts the cell again
+only after chunks or rows landed. Progress only grows within a link; a new link
+may restart an upload that cannot resume. Listeners hear each change of state
+at once and progress within a state at most every 100 ms per transfer, a
+watched download where it starts as soon as it is watched (Rust:
+`Db::transfer_progress`, `Db::transfers`, `Db::subscribe_transfers`,
+`Db::download_progress`, `Db::watch_download`).
 
 ## Open questions
 

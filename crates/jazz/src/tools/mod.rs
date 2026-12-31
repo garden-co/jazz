@@ -45,7 +45,7 @@ pub use transaction::OpenTransactionId;
 #[cfg(feature = "runtime")]
 pub use client::{
     ClientEncryption, EncryptionRuntime, JazzClient, JazzTransaction, MutationError,
-    PermissionAdviceRequest, StartEncryption, StreamingUpload,
+    PermissionAdviceRequest, StartEncryption, StreamingUpload, TransferTarget,
 };
 
 pub use crate::object::{BranchName, ObjectId, ResultKey};
