@@ -169,9 +169,27 @@ gh workflow run release-publish.yml --ref main \
 - Every publish leg (npm, crates.io, Go tag, Swift mirror, and Maven while
   Kotlin's channel is `central`)
   waits on `publish` at the same moment: approve them together. Inspector
-  stages and promotes after npm; the draft is published as Latest last.
+  stages and promotes after npm; the draft is published as Latest after every
+  leg but Swift, and only once npm serves every package but the React Native ones.
+- npm lists a version minutes after accepting it. "npm serves every package"
+  waits up to 20 min, then fails and names what is missing; the release stays a
+  draft. "Re-run failed jobs" waits again, without a new npm approval or upload.
+  It doesn't wait for `jazz-rn`, `jazz-rn-android` and `jazz-rn-ios`, which npm can
+  list much later: a warning names those still missing. Say so when announcing the
+  release, until they can be installed.
+  If a package stays missing, see on npmjs.com whether it awaits approval.
+  It also fails, at once, if npm's file differs from this run's: the release was
+  partly published from another build. Continue with that build (`artifacts-run-id`).
+- The Swift leg starts with the others, but pushes its tag only once the public
+  release serves the library its package downloads (up to 45 min). If another
+  leg fails, the release stays a draft and Swift gives up soon after, with
+  nothing pushed.
+  If only Swift fails, the release is public without its Swift version until
+  the re-run.
 - Each leg skips what is already published: after a partial failure, use
   "Re-run failed jobs" (the re-run waits for approval again).
+  A new run may take a different build of the same tree (the release commit's own,
+  once it is done): give it the first run's `artifacts-run-id`.
 - While Maven Central is paused ([Kotlin](#kotlin)), the Maven leg needs no
   approval: it signs the bundle with a throwaway key, checks it and uploads
   nothing. It must still succeed. "Maven Central serves it" is skipped. The
