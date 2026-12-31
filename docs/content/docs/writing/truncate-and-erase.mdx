@@ -43,7 +43,7 @@ You can erase live rows and rows you have already deleted, including in [latest-
 
 Both operations are unsupported on [branched tables](/docs/recipes/drafts-and-branches). Truncation also excludes tables with encrypted mergeable text columns. This applies if any deployed version of your schema defines the table that way.
 
-If you pass a table's name as a string, use its current name. An old name also works, unless it has meant more than one table: the call then throws and lists the tables it could mean.
+If you pass a table's name as a string, use its current name. An old name also works, unless it has meant more than one table: the call then throws and lists the tables it could mean. This check needs a backend on the same Jazz version or newer; an older backend's calls work as before.
 
 Each call runs as one transaction, and other writes wait until it finishes. To process many rows, split them into calls of about 1,000 IDs.
 
