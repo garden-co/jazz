@@ -102,7 +102,7 @@ impl Job {
             Self::PublishLens(schema, lens, reply) => {
                 let _ = reply.send((|| {
                     LensEffects::of(&lens).map_err(|error| error.to_string())?;
-                    if !owner.catalogue.schemas.contains_key(&lens.source) {
+                    if !owner.catalogue.schemas.contains(&lens.source) {
                         return Err("lens source schema is not admitted".to_owned());
                     }
                     let id = schema.version_id();
@@ -121,7 +121,7 @@ impl Job {
                 })());
             }
             Self::ContainsSchema(schema, reply) => {
-                let _ = reply.send(Ok(owner.catalogue.schemas.contains_key(&schema)));
+                let _ = reply.send(Ok(owner.catalogue.schemas.contains(&schema)));
             }
             Self::Catalogue(reply) => {
                 let _ =
@@ -152,7 +152,7 @@ impl Job {
             }
             Self::Contains(schema, lens, reply) => {
                 let _ = reply.send(Ok((
-                    owner.catalogue.schemas.contains_key(&schema),
+                    owner.catalogue.schemas.contains(&schema),
                     owner
                         .catalogue
                         .incoming

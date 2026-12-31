@@ -31,7 +31,7 @@ pub use read_workers::{ReadWorkers, ReadWorkersState, ReadWorkersUsage};
 pub use thin::{ThinRegistration, ThinRegistrationObserver};
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1384,31 +1384,36 @@ impl Transport for SessionTransport {
 /// [`jazz::catalogue`]) after every change.
 #[derive(Default)]
 struct Catalogue {
-    schemas: BTreeMap<SchemaVersionId, JazzSchema>,
+    /// The admitted versions' ids. The store keeps their schemas; a
+    /// compiled copy of each here would grow with the app's history.
+    schemas: BTreeSet<SchemaVersionId>,
     /// Every admitted lens, keyed by target schema.
     incoming: BTreeMap<SchemaVersionId, Vec<MigrationLens>>,
 }
 
 impl Catalogue {
     fn load(rows: &CatalogueRows) -> Result<Self, String> {
-        let compile = |schema: &jazz::tools::public_schema::Schema| {
-            JazzSchema::new(schema).map_err(|error| format!("catalogue schema: {error}"))
+        let mut catalogue = Self {
+            schemas: rows.schemas.iter().filter_map(|s| s.version).collect(),
+            incoming: BTreeMap::new(),
         };
-        let mut catalogue = Self::default();
-        for schema in &rows.schemas {
-            if let Some(version) = schema.version {
-                catalogue.schemas.insert(version, compile(&schema.schema)?);
-            }
-        }
+        // The store recorded an admitted schema's version. One published
+        // without being admitted has none, but may compile to an admitted
+        // version (their single-column indexes differ).
+        let version_of = |schema: &jazz::catalogue::CatalogueSchema| match schema.version {
+            Some(version) => Ok(version),
+            None => JazzSchema::new(&schema.schema)
+                .map(|schema| schema.version_id())
+                .map_err(|error| format!("catalogue schema: {error}")),
+        };
         for lens in &rows.lenses {
             let (Some(source), Some(target)) =
                 (rows.schema(&lens.source), rows.schema(&lens.target))
             else {
                 continue;
             };
-            let target_version = compile(&target.schema)?.version_id();
-            if compile(&source.schema)?.version_id() == target_version
-                || !catalogue.schemas.contains_key(&target_version)
+            let target_version = version_of(target)?;
+            if version_of(source)? == target_version || !catalogue.schemas.contains(&target_version)
             {
                 continue;
             }
@@ -2511,6 +2516,87 @@ mod tests {
                 .build(),
         )
         .unwrap()
+    }
+
+    /// The runtime keeps the admitted versions' ids and, by target version,
+    /// the lenses into them. `v2` was published twice: admitted, and again
+    /// with an index on `title`, which the version id leaves out, so that
+    /// row records no version. A migration published into the second still
+    /// leads into the admitted `v2`; one between the two leads nowhere new.
+    ///
+    /// A unit test: only `Catalogue` tells a lens it lost from one it never
+    /// had; the store below it keeps both.
+    ///
+    /// ```text
+    /// v1 --add title--> v2 + index (not admitted) == v2 (admitted)
+    /// ```
+    #[test]
+    fn a_lens_into_an_unadmitted_twin_leads_into_its_admitted_version() {
+        use jazz::catalogue::{CatalogueLens, CatalogueSchema};
+        use jazz::tools::public_schema::{Schema, SchemaHash, Value as PublicValue};
+        use jazz::tools::schema_lens::{LensOp, LensTransform};
+
+        let todos = |indexed: bool| {
+            let table = TableSchema::builder("todos")
+                .column("done", ColumnType::Boolean)
+                .nullable_column("title", ColumnType::Text);
+            // Every other column goes unindexed unless named here.
+            let table = if indexed {
+                table.index_only(["title"])
+            } else {
+                table.index_only(["done"])
+            };
+            SchemaBuilder::new().table(table).build()
+        };
+        let v1 = SchemaBuilder::new()
+            .table(TableSchema::builder("todos").column("done", ColumnType::Boolean))
+            .build();
+        let (v2, twin) = (todos(false), todos(true));
+        let version = |schema: &Schema| JazzSchema::new(schema).unwrap().version_id();
+        assert_eq!(version(&v2), version(&twin), "an index is not in the id");
+        let row = |schema: &Schema, admitted: Option<u64>| CatalogueSchema {
+            hash: SchemaHash::compute(schema),
+            admitted,
+            version: admitted.map(|_| version(schema)),
+            published_at: Some(1),
+            schema: schema.clone(),
+        };
+        let lens = |source: &Schema, target: &Schema, ops| CatalogueLens {
+            source: SchemaHash::compute(source),
+            target: SchemaHash::compute(target),
+            published_at: 1,
+            forward: LensTransform::with_ops(ops),
+        };
+        let rows = CatalogueRows {
+            schemas: vec![row(&v1, Some(1)), row(&v2, Some(2)), row(&twin, None)],
+            lenses: vec![
+                lens(
+                    &v1,
+                    &twin,
+                    vec![LensOp::AddColumn {
+                        table: "todos".into(),
+                        column: "title".into(),
+                        column_type: ColumnType::Text,
+                        default: PublicValue::Null,
+                    }],
+                ),
+                lens(&v2, &twin, Vec::new()),
+            ],
+            ..Default::default()
+        };
+
+        let catalogue = Catalogue::load(&rows).unwrap();
+
+        assert_eq!(
+            catalogue.schemas,
+            BTreeSet::from([version(&v1), version(&v2)])
+        );
+        let into: Vec<_> = catalogue
+            .incoming
+            .iter()
+            .flat_map(|(target, lenses)| lenses.iter().map(|lens| (lens.source, *target)))
+            .collect();
+        assert_eq!(into, vec![(version(&v1), version(&v2))]);
     }
 
     const PROBE: HostTable = HostTable::new("probe");
