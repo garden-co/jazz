@@ -72,6 +72,9 @@ export const wasmPackageFilesFor = (kind = "wasm") => {
 // jazz-wasm, the final crate, is built for size: its opt-level picks the
 // whole LTO pipeline, which makes the bundle about 9% smaller gzip for
 // IndexedDB reads up to 7% slower. Native release builds are unaffected.
+// jazz-e2ee-client instantiates the database core as well, so it needs the
+// same opt-level: LTO only merges copies that were compiled alike, and the
+// encrypted engine would otherwise hold that core twice.
 const wasmReleaseCargoArgs = [
   "--config",
   'profile.release.lto="fat"',
@@ -79,6 +82,8 @@ const wasmReleaseCargoArgs = [
   "profile.release.codegen-units=1",
   "--config",
   'profile.release.package.jazz-wasm.opt-level="s"',
+  "--config",
+  'profile.release.package.jazz-e2ee-client.opt-level="s"',
 ];
 /** wasm-pack's command, its arguments and cargo's, for each profile of a browser build. */
 export const wasmBuildCommands = (kind) => {
