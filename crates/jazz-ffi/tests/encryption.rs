@@ -786,6 +786,79 @@ async fn the_c_abi_opens_an_encrypted_app_with_a_store_callback() {
     result.unwrap();
 }
 
+/// Contract: through the C ABI, which Swift, Kotlin and Go wrap too, a device
+/// account is refused a recovery key of its own with the code
+/// `device-account`, and the error quotes neither phrase nor secret.
+///
+/// ```text
+/// lena (device account) ──jazz_call recoveryCreate/Register/Restore──✗ device-account
+/// ```
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_c_abi_refuses_a_device_account_a_separate_recovery_key() {
+    use std::ffi::{CStr, CString, c_char, c_void};
+    let app = start().await;
+    let config = CString::new(app.config()).unwrap();
+    let result = tokio::task::spawn_blocking(move || {
+        let store = Arc::new(HostStore::default());
+        let mut err: *mut c_char = std::ptr::null_mut();
+        // SAFETY: valid strings, a store that outlives the handle and a
+        // writable error slot.
+        let handle = unsafe {
+            jazz_ffi::c_abi::jazz_open_encrypted(
+                config.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                Some(c_store),
+                Arc::as_ptr(&store) as *mut c_void,
+                &mut err,
+            )
+        };
+        assert!(!handle.is_null());
+        let call = |op: &str, args: Value| {
+            let args = CString::new(json!({ "op": op, "args": args }).to_string()).unwrap();
+            let mut err: *mut c_char = std::ptr::null_mut();
+            // SAFETY: a live handle, NUL-terminated strings, and one answer
+            // or error that jazz allocated, freed once.
+            unsafe {
+                let out = jazz_ffi::c_abi::jazz_call(
+                    handle,
+                    c"encryptionCall".as_ptr(),
+                    args.as_ptr(),
+                    &mut err,
+                );
+                let answered = !out.is_null();
+                let text = if answered { out } else { err };
+                let value = parse(CStr::from_ptr(text).to_str().unwrap());
+                jazz_ffi::c_abi::jazz_string_free(text);
+                if answered { Ok(value) } else { Err(value) }
+            }
+        };
+        let status = call("waitUntilReady", json!({ "timeoutMs": 30000 }));
+        assert_eq!(status, Ok(json!("active")));
+
+        let phrase = format!("{}art", "abandon ".repeat(23));
+        for (op, args) in [
+            ("recoveryCreate", json!({})),
+            ("recoveryRegister", json!({ "phrase": phrase })),
+            ("recoveryRegister", json!({ "secret": "42".repeat(32) })),
+            ("recoveryRestore", json!({ "phrase": phrase })),
+        ] {
+            let Err(failure) = call(op, args) else {
+                panic!("{op} was accepted on a device account");
+            };
+            assert_eq!(failure["kind"], "refused", "{op}: {failure}");
+            assert_eq!(failure["code"], "device-account", "{op}: {failure}");
+            let text = failure.to_string();
+            assert!(!text.contains("abandon") && !text.contains("4242"));
+        }
+        // SAFETY: the handle is live and closed once.
+        unsafe { jazz_ffi::c_abi::jazz_close(handle) };
+    })
+    .await;
+    app.stop().await;
+    result.unwrap();
+}
+
 /// Contract: closing a handle ends a host's `waitUntilReady` (Go's, Swift's
 /// and Kotlin's) at once with kind "closed", while the device waits for an
 /// unreachable server: the close doesn't wait out the wait's timeout.

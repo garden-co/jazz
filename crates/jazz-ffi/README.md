@@ -522,6 +522,9 @@ Use `encryption_call(op, args_json)` for the runtime operations below. In C, pas
 | `retryWrite`                                                                              | Wait for the refused write’s space. Returns `"retry"`, `"last"` (one attempt with the current key), or `"stop"`.                                                            |
 | `mergeResolutionMetrics`                                                                  | How saving merged values of encrypted text columns is going on this device: `unresolved`, `oldestUnresolvedMs` (or `null`), `inFlight`, and saved merges by trigger.        |
 
+A device account's recovery is its account secret, so `recoveryCreate`, `recoveryRegister` and
+`recoveryRestore` are refused there with the code `device-account`.
+
 `keysRotate` returns `{"delivered": number}` with the number of deliveries in the
 transaction that commits the new key, up to 100. The runtime delivers the key to the
 remaining members in the background. A failure in this pass produces a `delivery-failed`

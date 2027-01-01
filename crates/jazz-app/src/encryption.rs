@@ -609,7 +609,9 @@ impl Encryption {
     ///
     /// `recoveryCreate` answers `{ "phrase": ... }`, the recovery secret
     /// itself: take the string out of the answer (`Value::take`) into a
-    /// zeroizing buffer, and keep no other copy.
+    /// zeroizing buffer, and keep no other copy. A device account's recovery
+    /// is its account secret: `recoveryCreate`, `recoveryRegister` and
+    /// `recoveryRestore` are refused there with `device-account`.
     pub async fn call(&self, op: &str, args: Value) -> Result<Value> {
         with_runtime!(self, (op, args), {
             let op = op.to_owned();
