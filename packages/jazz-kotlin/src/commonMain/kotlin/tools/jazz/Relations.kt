@@ -138,7 +138,7 @@ private fun subQuery(
  * ```
  */
 public class JazzRow<Row : Any> internal constructor(
-    /** The row as the native core returned it. */
+    /** The row as the native core returned it, but without the `$key` that a subscription's rows have there. */
     public val json: JsonObject,
     private val serializer: KSerializer<Row>,
 ) {

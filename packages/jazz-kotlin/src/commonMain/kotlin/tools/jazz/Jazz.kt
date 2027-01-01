@@ -672,8 +672,11 @@ public class Jazz internal constructor(
         return if (tier == null) native.subscribe(query, onDelta, onError) else native.subscribeAt(query, tier.wire, onDelta, onError)
     }
 
-    private fun <Row : Any> decode(query: Query<Row>, row: JsonObject): Row =
-        jazzJson.decodeFromJsonElement(query.rowSerializer, prepareRow(query.source, query.includes, row, implementations))
+    /** A query's [row] as the app reads it, without the `$key` that only a subscription's rows have. */
+    private fun <Row : Any> decode(query: Query<Row>, row: JsonObject): Row {
+        val own = if ("\$key" in row) JsonObject(row - "\$key") else row
+        return jazzJson.decodeFromJsonElement(query.rowSerializer, prepareRow(query.source, query.includes, own, implementations))
+    }
 
     /** The background teardown [close] started, once started. */
     private val closing = AtomicReference<kotlinx.coroutines.CompletableDeferred<Unit>?>(null)
