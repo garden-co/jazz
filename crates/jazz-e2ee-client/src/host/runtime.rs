@@ -3980,6 +3980,77 @@ mod tests {
         Encryption::new_native(built, bridge_store, db, wake)
     }
 
+    /// Stopping Alice's encrypted replica releases it even when a recent
+    /// write has kept its space subscriptions open. Check a weak reference
+    /// to observe the allocation without keeping the state alive.
+    #[test]
+    fn stopping_releases_state_held_by_watches_for_a_recent_write() {
+        use jazz::db::{DbConfig, DbIdentity};
+        use jazz::ids::AuthorSubject;
+        use jazz::schema::JazzSchema;
+        use jazz::tools::deployment::artifact::system_tables::with_system_tables_version;
+        use jazz::tools::{AppId, SchemaBuilder};
+
+        let built = run(build_native(
+            E2eeDeclarations {
+                app_id: AppId::from_name("stop-encrypted-replica"),
+                environment: "test".into(),
+                settings: Default::default(),
+                tables: Default::default(),
+            },
+            uuid::Uuid::new_v4().to_string(),
+            Rc::new(crate::MemoryStore::new()),
+            None,
+        ))
+        .unwrap();
+        let schema = with_system_tables_version(&SchemaBuilder::new().build(), 1).unwrap();
+        let db = Rc::new(
+            run(Db::open(
+                DbConfig::new(
+                    JazzSchema::new(&schema).unwrap(),
+                    DbIdentity {
+                        node: NodeUuid::from_bytes([1; 16]),
+                        author: AuthorSubject::SYSTEM,
+                    },
+                )
+                .with_e2ee(built.client().hooks()),
+            ))
+            .unwrap(),
+        );
+        run(db.become_replica()).unwrap();
+        let runtime = Encryption::new_native(built, None, db, Rc::new(|| {}));
+        let shared = Rc::downgrade(&runtime.client.shared);
+        {
+            let mut watch = run(runtime.client.watch_spaces(&runtime.db)).unwrap();
+            // Start at the notification from the write hook so the test
+            // needs neither a settled key nor a transport to a server.
+            let space = jazz_e2ee::protocol::records::space::SpaceAddress::new(
+                &uuid::Uuid::new_v4().to_string(),
+                &uuid::Uuid::new_v4().to_string(),
+            )
+            .unwrap();
+            runtime.client.shared.note_write(&space);
+            run(runtime.client.sync_spaces(&runtime.db, &mut watch)).unwrap();
+            assert!(
+                !runtime
+                    .client
+                    .shared
+                    .member_watch
+                    .borrow()
+                    .space_streams
+                    .is_empty()
+            );
+        }
+
+        runtime.stop();
+        drop(runtime);
+
+        assert!(
+            shared.upgrade().is_none(),
+            "the replica's hooks still own its encryption state"
+        );
+    }
+
     /// A space's row answers from the local catalogue, even while the loop's
     /// work holds the runtime (verification, a delivery pass).
     #[test]
