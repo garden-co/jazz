@@ -3981,8 +3981,8 @@ mod tests {
     }
 
     /// Stopping Alice's encrypted replica releases it even when a recent
-    /// write has kept its space subscriptions open. Check a weak reference
-    /// to observe the allocation without keeping the state alive.
+    /// write has kept space and member account subscriptions open. Check a
+    /// weak reference to observe the allocation without keeping it alive.
     #[test]
     fn stopping_releases_state_held_by_watches_for_a_recent_write() {
         use jazz::db::{DbConfig, DbIdentity};
@@ -4029,17 +4029,21 @@ mod tests {
                 &uuid::Uuid::new_v4().to_string(),
             )
             .unwrap();
-            runtime.client.shared.note_write(&space);
+            let shared = &runtime.client.shared;
+            shared.note_write(&space);
+            // The replica has already observed Alice's membership.
+            shared
+                .member_watch
+                .borrow_mut()
+                .spaces
+                .get_mut(&space)
+                .unwrap()
+                .members
+                .insert(runtime.client.account_id().to_owned());
             run(runtime.client.sync_spaces(&runtime.db, &mut watch)).unwrap();
-            assert!(
-                !runtime
-                    .client
-                    .shared
-                    .member_watch
-                    .borrow()
-                    .space_streams
-                    .is_empty()
-            );
+            let watches = shared.member_watch.borrow();
+            assert!(!watches.space_streams.is_empty());
+            assert!(!watches.streams.is_empty(), "Alice's account is watched");
         }
 
         runtime.stop();

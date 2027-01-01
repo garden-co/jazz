@@ -742,6 +742,8 @@ impl<Driver: SqlConnection + Send> Drop for SubscriptionStream<Driver> {
 impl<Driver: SqlConnection + Send> SubscriptionStream<Driver> {
     /// For internal subscriptions retained by the store's hooks. Let the
     /// store drop independently, and detach the remote read if it still lives.
+    /// Once the store is gone, the stream queues no new events and emits no
+    /// [`SubscriptionEvent::Closed`] for its loss.
     #[doc(hidden)]
     pub fn with_weak_store(mut self) -> Self {
         if let Some((store, ..)) = &mut self.remote
